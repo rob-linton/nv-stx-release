@@ -173,6 +173,43 @@ pub trait PolicySnapshot: Send {
         end: Vec<u8>,
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send;
+
+    /// (S6.28 step 2) A LIST's read of the ObjectHead range `[start, end)`: at most `limit` heads, and how many stored
+    /// rows it walked. Under a head-in-group layout it walks each object's other grouped rows too, so it stops after a
+    /// bounded number of them and names where to resume ([`HeadBatch::resume`]); the page charges the walked rows to
+    /// its scan budget (`list::PageBuilder::charge`). The default is [`PolicySnapshot::scan`]: every walked row a head.
+    ///
+    /// # Errors
+    /// As [`PolicySnapshot::scan`].
+    fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<HeadBatch, MdError>> + Send {
+        async move {
+            let rows = self.scan(start, end, limit).await?;
+            let walked = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            Ok(HeadBatch {
+                rows,
+                walked,
+                resume: None,
+            })
+        }
+    }
+}
+
+/// (S6.28 step 2) One [`PolicySnapshot::scan_heads`] read.
+#[derive(Debug, Default)]
+pub struct HeadBatch {
+    /// The heads read, `(logical key, value)` in key order.
+    pub rows: ScanPairs,
+    /// The stored rows the read walked, heads included.
+    pub walked: u32,
+    /// `Some(head key)`: the read stopped on its row budget before `limit` heads or the range's end. Every head up to
+    /// and including that object's was read; the next read starts strictly after that object. `None`: `rows` is the
+    /// whole answer (`limit` heads, or the range's end).
+    pub resume: Option<Vec<u8>>,
 }
 
 /// A borrowed snapshot reads as the snapshot itself (so a [`Prefetch`] can wrap either `&mut P` or an owned one).
@@ -210,6 +247,15 @@ impl<P: PolicySnapshot> PolicySnapshot for &mut P {
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send {
         (**self).scan(start, end, limit)
+    }
+
+    fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<HeadBatch, MdError>> + Send {
+        (**self).scan_heads(start, end, limit)
     }
 }
 

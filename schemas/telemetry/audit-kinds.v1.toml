@@ -616,6 +616,21 @@ details_schema = "audit-event.v1.proto#MgtAccountChanged"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
 
+# WP-D1-18 slice 3: a recovery session on agent.recovery.local asked the node to re-evaluate readiness and resume
+# (`POST /v1/recovery/resume`, MGT audit_code 83), written before the agent asks its provider ticker to recompute the run
+# set; nothing is requested when this record cannot be written. Actor the recovery principal with its session, target the
+# node, `origin_flags` bit 1 (recovery-role), origin recovery. Details: whether a reconcile was requested and the key_id
+# (`sha256:` and the hex SHA-256 of the public key) of the recovery key whose session asked. Never key bytes, a token or a
+# nonce.
+[[kind]]
+code           = 0x0007000F
+name           = "mgt.recovery.resumed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryResumed"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 Resume row (re-evaluates readiness; ordinary APIs resume when their authorities are present)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

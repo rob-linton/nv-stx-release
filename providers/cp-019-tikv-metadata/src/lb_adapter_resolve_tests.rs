@@ -2263,6 +2263,7 @@ fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolic
             bucket_policy_generation: 9,
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     );
     m

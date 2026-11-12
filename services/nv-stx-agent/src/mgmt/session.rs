@@ -616,6 +616,11 @@ async fn route<S: AsyncRead + Unpin>(
     if super::upgrades::is_route(&head.method, &head.target) {
         return super::upgrades::route(s, head, &session, host, request).await;
     }
+    // S2.2 task 7b: the native-dependency service-upgrade plan, start and view read their Idempotency-Key from the
+    // head (the list and /cancel stay the registry's Reserved rows, below)
+    if package::service_upgrades::is_route(&head.method, &head.target) {
+        return package::service_upgrades::route(s, head, &session, host, request).await;
+    }
     // WP-D0-07 S1.7 PR-2: the installation create reads its Idempotency-Key from the head before the body; S2.2 task
     // 5b: so does its update, with its If-Match
     if super::installations::is_route(&head.method, &head.target)
@@ -863,9 +868,9 @@ fn readiness(host: &ClaimHost) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
 }
 
-/// The readiness body, the one builder `GET /v1/readiness` and the support bundle's `readiness.json` use; `None` when
-/// the wall clock has no RFC 3339 form.
-fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
+/// The readiness body, the one builder `GET /v1/readiness`, the support bundle's `readiness.json` and
+/// `POST /v1/recovery/resume` use; `None` when the wall clock has no RFC 3339 form.
+pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {

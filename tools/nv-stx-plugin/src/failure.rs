@@ -121,6 +121,7 @@ mod tests {
         VerifyError::Rejected(Rejection {
             code,
             detail: "test detail".into(),
+            raised_at: None,
         })
     }
 

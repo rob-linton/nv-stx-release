@@ -38,6 +38,7 @@ pub mod seams;
 pub mod secrets;
 pub mod unsafe_check;
 pub mod util;
+pub mod vendor_pins;
 pub mod vendored;
 pub mod workspace;
 

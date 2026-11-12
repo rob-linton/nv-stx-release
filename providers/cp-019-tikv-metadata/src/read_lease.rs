@@ -1621,11 +1621,13 @@ impl TikvAuthority {
         let t0 = Instant::now();
         // SEAM-03 INV-MD-21: inside the broker lease's active set before the start timestamp (§3.14)
         let active = self.gc_enter()?;
-        let mut txn = self
+        let txn = self
             .client()
             .begin_with_options(optimistic())
             .await
             .map_err(|e| map_client_error(&e, None))?;
+        // S6.28 step 2: the populate re-reads the GET's own keys (a head among them) through the head placement
+        let mut txn = crate::head_place::PlacedTxn::new(txn, self.placement());
         let ts = txn.start_timestamp().version();
         if let Some(a) = &active {
             a.started(ts);

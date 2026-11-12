@@ -1123,6 +1123,88 @@ fn s627_drive_writers_is_on_by_default() {
     }
 }
 
+/// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered`, no write advice, 1 MiB (CP-014's
+/// default, today's I/O). ALLOW: every read-mode word, both booleans and both threshold bounds load as given. DENY: any
+/// other word, a threshold outside 4096..=64 MiB and a wrongly typed value refuse the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_data_io_keys_default_to_todays_io_and_refuse_anything_else() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    let d = parse_t(&file(values("dio-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.data_io, DataIo::default());
+    assert_eq!(
+        (
+            d.data_io.read_mode,
+            d.data_io.write_dontneed,
+            d.data_io.direct_min_bytes
+        ),
+        (ReadMode::Buffered, false, 1 << 20)
+    );
+    for (word, mode) in [
+        ("buffered", ReadMode::Buffered),
+        ("dontneed", ReadMode::DontNeed),
+        ("direct", ReadMode::Direct),
+    ] {
+        let mut v = values("dio-mode");
+        v[DATA_READ_MODE_KEY] = json!(word);
+        assert_eq!(parse_t(&file(v, ROLE)).expect(word).data_io.read_mode, mode);
+    }
+    for on in [true, false] {
+        let mut v = values("dio-wdn");
+        v[DATA_WRITE_DONTNEED_KEY] = json!(on);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("loads")
+                .data_io
+                .write_dontneed,
+            on
+        );
+    }
+    for n in [4096u64, 1 << 20, 64 << 20] {
+        let mut v = values("dio-min");
+        v[DATA_DIRECT_MIN_BYTES_KEY] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("loads")
+                .data_io
+                .direct_min_bytes,
+            n
+        );
+    }
+    // the field refusal (exit 78) for a word or a number outside the key's set
+    for bad in ["Direct", "mmap", "", "dont-need"] {
+        let mut v = values("dio-mode-bad");
+        v[DATA_READ_MODE_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_read_mode`: buffered, dontneed or direct"
+        );
+    }
+    for bad in [0u64, 4095, (64 << 20) + 1, u64::MAX] {
+        let mut v = values("dio-min-bad");
+        v[DATA_DIRECT_MIN_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_bytes`: 4096 to 67108864 (64 MiB)"
+        );
+    }
+    // a wrongly typed value is refused by the decoder, before any field rule
+    for (key, bad) in [
+        (DATA_READ_MODE_KEY, json!(1)),
+        (DATA_DIRECT_MIN_BYTES_KEY, json!(-1)),
+        (DATA_DIRECT_MIN_BYTES_KEY, json!("4096")),
+        (DATA_WRITE_DONTNEED_KEY, json!("yes")),
+    ] {
+        let mut v = values("dio-type-bad");
+        v[key] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.
@@ -1408,6 +1490,22 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
         !parse_t(&file(off, ROLE))
             .expect("valid")
             .object_meta_one_sync
+    );
+}
+
+/// S6.28 step 2: `object_meta_head_in_group` is off when absent (metadata layout 3), and `true` turns it on (layout 4,
+/// heads in their object group).
+#[cfg(feature = "provider-cp-019")]
+#[test]
+fn the_head_in_group_key_is_off_by_default_and_true_turns_it_on() {
+    let absent = parse_t(&file(values("head-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_head_in_group);
+    let mut on = values("head-on");
+    on[OBJECT_META_HEAD_IN_GROUP_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_head_in_group
     );
 }
 

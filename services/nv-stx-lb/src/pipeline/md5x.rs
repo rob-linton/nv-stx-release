@@ -3,7 +3,7 @@
 //! MD5 is serial within one message, so one body cannot go faster than one core's scalar MD5. Independent bodies can:
 //! [`compress`] (crate nv-stx-md5x) runs the MD5 block function over `N` messages at once, one 64-byte block per lane.
 //! [`Level`] runs it compiled for the widest instruction set the CPU has, chosen once per process (S6.27 b1): 16 lanes
-//! on AVX-512, 8 on AVX2, 4 on the target's baseline (SSE2, NEON). The `unsafe` of that dispatch lives in nv-stx-md5x,
+//! on AVX-512, 8 on AVX2, 16 on aarch64 NEON (S6.27 b2), 4 on the portable baseline. The `unsafe` of that dispatch lives in nv-stx-md5x,
 //! so this crate stays `forbid(unsafe_code)`. [`compress`] with `N = 1` is the scalar block function; padding and the
 //! length block go through it too, so a digest is the same function of the same bytes whatever lane, batch, level or
 //! worker hashed it (checked against the `md-5` crate in the tests here and in nv-stx-md5x).
@@ -22,7 +22,8 @@ pub(crate) use nv_stx_md5x::{INIT, Level, MAX_LANES, compress};
 /// The widest batch at any level (array sizes); a batch holds at most [`Level::lanes`] of the detected level. Measured
 /// on the block function (12 November 2026, one core, 16 bodies in 64 KiB windows): Xeon 8488C 4 lanes baseline 1,552
 /// MiB/s, 8 lanes AVX2 3,410, 16 lanes AVX-512 5,873; Graviton4 4 lanes 1,304, and wider portable lanes lose there (8:
-/// 1,167, 16: 1,021), so aarch64 stays at the baseline's 4.
+/// 1,167, 16: 1,021); the hand-written NEON function through this module's `hash_runs` on Graviton4 (MB/s): 16 lanes on
+/// four chains 2,894, 8 on two 1,663, the portable 4 lanes 1,377.
 pub(crate) const LANES: usize = MAX_LANES;
 
 /// The posted windows a body may have waiting before its relay waits for the pool: about 1 MiB per PUT.

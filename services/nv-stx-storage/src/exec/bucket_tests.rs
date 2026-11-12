@@ -57,6 +57,7 @@ fn create_env(n: u8, claim: &ContextClaim, token: &str, grant: u64, op: u32) -> 
             release_digest: vec![],
             grant_id: vec![],
             expected_generation: 0,
+            object_lock_enabled: false,
         })),
     });
     wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
@@ -378,4 +379,42 @@ fn bucket_delete_deny_another_namespace_another_bucket_or_another_operation() {
         dm::DM_OWNERSHIP,
     );
     assert_eq!(fx.reads(), 0);
+}
+
+/// S4.6 Object Lock slice 2, ALLOW: the lock configuration's write and read name their bucket, as the token's
+/// `Delete { bucket }` target, under operations 40 and 41 (the kernel's, which the token binds). DENY: without a 16-byte
+/// bucket either is a structure fault, never a create or another bucket.
+#[test]
+fn lock_configuration_targets_name_their_bucket_and_operation() {
+    for (wire, want) in [
+        (
+            px::BUCKET_OP_PUT_LOCK_CONFIG,
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+        ),
+        (
+            px::BUCKET_OP_GET_LOCK_CONFIG,
+            op::GET_OBJECT_LOCK_CONFIGURATION,
+        ),
+    ] {
+        let mut t = px::BucketTarget {
+            expected_generation: 0,
+            op: wire,
+            name: vec![],
+            bucket: raw(BUCKET).to_vec(),
+            document: vec![],
+            release_digest: vec![],
+            grant_id: vec![],
+            object_lock_enabled: false,
+        };
+        let Ok(BucketAdminTarget::Delete { bucket }) = crate::exec::bucket::target_of(&t) else {
+            panic!("a bucket target");
+        };
+        assert_eq!(bucket.as_bytes(), &raw(BUCKET));
+        assert_eq!(
+            crate::exec::bucket::operation_of(&t).ok().map(|o| o.0),
+            Some(want.0)
+        );
+        t.bucket = vec![0x66; 15];
+        assert!(crate::exec::bucket::target_of(&t).is_err());
+    }
 }

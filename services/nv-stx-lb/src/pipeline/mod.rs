@@ -166,7 +166,11 @@ pub(crate) use md5x::configure_workers as configure_md5_workers;
 /// The four identity-mapping operations likewise (S4.7, XO ruling (d)): their oracle is CP-021's
 /// `identity::identity_mapping_args`; each is authorized on the namespace target for its owner alone and dispatched as an
 /// `IdentityMapping` target (`identity_mapping`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 47] = [
+/// PutObjectLockConfiguration and GetObjectLockConfiguration likewise (S4.6 Object Lock slice 2): their oracles are
+/// CP-021's `put_object_lock_configuration_args` with `parse_object_lock_configuration`, and `bucket_policy_args`;
+/// both are authorized on the bucket target for its owner and dispatched as `Bucket` targets, storage's provider
+/// deciding and reading the bucket record's field 64 (the lb only relays; it never reads it).
+pub(crate) const SERVED: [S3OperationId; 49] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -214,6 +218,8 @@ pub(crate) const SERVED: [S3OperationId; 47] = [
     S3OperationId::GetIdentityMapping,
     S3OperationId::DeleteIdentityMapping,
     S3OperationId::ListIdentityMappings,
+    S3OperationId::PutObjectLockConfiguration,
+    S3OperationId::GetObjectLockConfiguration,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -453,8 +459,9 @@ pub(crate) enum Streamed {
     /// Head and whole body written and flushed.
     Complete,
     /// The head went out but the body stopped short: the connection is aborted, never reused (the client sees fewer
-    /// bytes than `Content-Length`, never a complete response).
-    Aborted,
+    /// bytes than `Content-Length`, never a complete response). `client_gone`: the client ended its connection (a client
+    /// abort, logged at INFO), not the lb or storage.
+    Aborted { client_gone: bool },
 }
 
 /// A request's root as its connection minted and decided it: the `RequestId` (the trace ID) and the root's trace flags
@@ -873,6 +880,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                 nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(&p).map(|_| ())
             }
             S3OperationId::GetBucketPolicy | S3OperationId::DeleteBucketPolicy => {
+                nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
+            }
+            // S4.6 Object Lock slice 2: PutObjectLockConfiguration's name, refused headers (the lock token, MFA) and
+            // body (1..=1 KiB); GetObjectLockConfiguration's are GetBucketPolicy's (a name, no body, no refused header)
+            S3OperationId::PutObjectLockConfiguration => {
+                nv_stx_cp_021_s3::bucket::put_object_lock_configuration_args(&p).map(|_| ())
+            }
+            S3OperationId::GetObjectLockConfiguration => {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
             }
             _ => Ok(()),
@@ -1442,9 +1457,33 @@ impl<C: MonotonicClock> Pipeline<C> {
                         streamed: None,
                     };
                 }
-                if authz::policy_op(p.op()) || p.op() == S3OperationId::PutBucketVersioning {
+                if authz::policy_op(p.op())
+                    || matches!(
+                        p.op(),
+                        S3OperationId::PutBucketVersioning
+                            | S3OperationId::PutObjectLockConfiguration
+                            | S3OperationId::GetObjectLockConfiguration
+                    )
+                {
                     // the document is read and checked first, so a malformed one is 400 whatever storage's state
-                    let write = if p.op() == S3OperationId::PutBucketVersioning {
+                    let write = if p.op() == S3OperationId::GetObjectLockConfiguration {
+                        // S4.6 Object Lock slice 2: storage reads the configuration; the lb only relays it
+                        create_bucket::BucketWrite::GetLockConfig
+                    } else if p.op() == S3OperationId::PutObjectLockConfiguration {
+                        let Some(key) = body_key.as_ref() else {
+                            tracing::error!(
+                                "a PutObjectLockConfiguration reached its body without a re-fetched grant"
+                            );
+                            return fail(
+                                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                                Stage::Relay,
+                            );
+                        };
+                        match Box::pin(self.lock_config_body(&p, ev, &header, key, body)).await {
+                            Ok(config) => create_bucket::BucketWrite::PutLockConfig(config),
+                            Err(e) => return fail(e, Stage::Relay),
+                        }
+                    } else if p.op() == S3OperationId::PutBucketVersioning {
                         let Some(key) = body_key.as_ref() else {
                             tracing::error!(
                                 "a PutBucketVersioning reached its body without a re-fetched grant"
@@ -1718,7 +1757,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                         op: Some(p.op()),
                         streamed: None,
                     },
-                    Ok(relay::Relayed::Streamed { head, aborted }) => Answer {
+                    Ok(relay::Relayed::Streamed {
+                        head,
+                        aborted,
+                        client_gone,
+                    }) => Answer {
                         response: head,
                         head_only: target.head_only,
                         keep_alive: keep_alive && aborted.is_none(),
@@ -1730,7 +1773,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         code: AnswerCode(aborted),
                         op: Some(p.op()),
                         streamed: Some(if aborted.is_some() {
-                            Streamed::Aborted
+                            Streamed::Aborted { client_gone }
                         } else {
                             Streamed::Complete
                         }),

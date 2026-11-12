@@ -30,8 +30,11 @@
 //!   3. `expected_generation` must be the instance's current generation `n` (the newest `active` record's, else 0):
 //!      otherwise `DEP_GENERATION_CONFLICT`, with nothing journalled;
 //!   4. the artifact must be a served, eligible staged record (`ERR_CONCEALED_NOT_FOUND`, `DEP_DEV_ONLY_ARTIFACT`),
-//!      of kind `provider`: any other kind is refused `DEP_HELPER_REFUSED`, the helper's own code for it, before any
-//!      queue write;
+//!      of kind `provider`, refused before any journal or queue write otherwise ([`kind_refusal`]): `core` and the
+//!      service kinds (`data-service`, `kms-service`, `management-service`, `native-dependency`,
+//!      `third-party-runtime`, `profile`) are `validation_failed` (`MGT_FIELD_INVALID` on
+//!      `release.artifact_digest`), since SEAM-17 §3.14.2 gives them to `/v1/system/upgrades` and
+//!      `/v1/system/service-upgrades`; a `plugin` stays `DEP_HELPER_REFUSED`, the helper's own code for it;
 //!   5. the `InstallationId` (0x0042) and `OperationId` are drawn from the OS CSPRNG, and one batch journals the
 //!      `0x8032` `activating{n + 1}` record, the `plugin_installation` operation (`running`) and the
 //!      `ext.installation.activating` audit record. The 202 is answered only after that batch's `fdatasync`
@@ -165,6 +168,16 @@ pub(crate) const ACTION_PLUGIN_INSTALLATION_REVOKE: u32 = 77;
 /// The audit target's `resource_kind`.
 const RESOURCE_KIND: &str = "plugin_installation";
 
+/// The audit records' SEAM-18 §3.5 `origin_flags` for a request of `origin`: bit 1, recovery-role, for the recovery
+/// surface (as the recovery login and resume mark theirs), else none.
+fn origin_flags(origin: Origin) -> u32 {
+    if origin == Origin::Recovery {
+        crate::recovery::login::ORIGIN_RECOVERY_ROLE
+    } else {
+        0
+    }
+}
+
 /// Whether `method` and `target` are the create (`POST` on the collection).
 pub(crate) fn is_route(method: &str, target: &str) -> bool {
     method == "POST" && target == INSTALLATIONS_PATH
@@ -295,7 +308,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
             };
             update_installation(p, &ask, &body)
         }
-        _ => create(p, owner, origin, &key, &body).await,
+        _ => create(p, owner, origin, ACTION_PLUGIN_INSTALLATION, &key, &body).await,
     }
 }
 
@@ -315,6 +328,9 @@ struct Started {
     seq: u64,
     /// The audit records' `action`: the route's audit_code.
     action: u32,
+    /// The audit records' SEAM-18 §3.5 `origin_flags`: bit 1 (recovery-role) for a create on `/v1/recovery/providers`,
+    /// else 0.
+    origin_flags: u32,
 }
 
 impl Started {
@@ -346,11 +362,14 @@ enum Accepted {
 }
 
 /// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc); the operation
-/// records `origin`.
+/// records `origin`, and its audit records carry `action`, the calling route's audit_code. `POST
+/// /v1/recovery/providers` (WP-D1-18 slice 4) is the same create, for the recovery principal with origin
+/// [`Origin::Recovery`] and its own audit_code; its audit records also carry the recovery-role `origin_flags` bit.
 pub(crate) async fn create(
     p: &Arc<PackageHost>,
     owner: PrincipalId,
     origin: Origin,
+    action: u32,
     key: &str,
     body: &[u8],
 ) -> Answer {
@@ -384,6 +403,7 @@ pub(crate) async fn create(
     let ask = Ask {
         owner,
         origin,
+        action,
         key,
         instance,
         artifact: req.release.artifact_digest,
@@ -403,7 +423,37 @@ pub(crate) async fn create(
             spawn(p, *started);
             Answer::Located(status, body, location)
         }
+        // the store step's only MGT_FIELD_INVALID is the release's kind (kind_refusal): name the member
+        Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(RELEASE_DIGEST_FIELD)),
         Err(code) => refuse(Refusal::problem(code)),
+    }
+}
+
+/// The create body's member that names the release: a `validation_failed` refusal of the release's kind names it.
+pub(crate) const RELEASE_DIGEST_FIELD: &str = "release.artifact_digest";
+
+/// Why a staged release of `kind` is not installed here, or `None` for a `provider` (module doc, step 4).
+///
+/// - `core` and the service kinds: SEAM-17 §3.14.2, "A reference from any other route fails with kind
+///   `validation_failed`": `core` belongs to `/v1/system/upgrades` and the service kinds to
+///   `/v1/system/service-upgrades` (SEAM-19 §3.19), so the request names the wrong release for this route.
+///   `MGT_FIELD_INVALID`, which [`create`] answers on [`RELEASE_DIGEST_FIELD`] (as `upgrades.rs` answers a non-core
+///   `staged_artifact_digest`).
+/// - `plugin`: SEAM-17 does give it to this route, but it is not served: the helper's `ActivateGeneration` refuses a
+///   plugin release (SEAM-16 INV-EXT-01: an installation is a provider process; `nv-stx-helper` `install.rs`), and its
+///   target is an entry of the closed provider list. Serving it needs plugin hosting, not a change here, so it keeps
+///   `DEP_HELPER_REFUSED`, the code the helper itself would answer.
+const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
+    match kind {
+        ArtifactKind::Provider => None,
+        ArtifactKind::Plugin => Some(dep::DEP_HELPER_REFUSED),
+        ArtifactKind::Core
+        | ArtifactKind::DataService
+        | ArtifactKind::KmsService
+        | ArtifactKind::ManagementService
+        | ArtifactKind::NativeDependency
+        | ArtifactKind::ThirdPartyRuntime
+        | ArtifactKind::Profile => Some(mgt::MGT_FIELD_INVALID),
     }
 }
 
@@ -421,6 +471,8 @@ fn unsupported(field: &'static str) -> Refusal {
 struct Ask<'a> {
     owner: PrincipalId,
     origin: Origin,
+    /// The calling route's audit_code.
+    action: u32,
     key: &'a str,
     instance: HostedInstance,
     artifact: ArtifactDigest,
@@ -544,9 +596,9 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
         return Err(dep::DEP_DEV_ONLY_ARTIFACT);
     }
-    // SEAM-16 INV-EXT-01: an installation is a provider process; the helper refuses any other kind with this code
-    if rec.kind != ArtifactKind::Provider {
-        return Err(dep::DEP_HELPER_REFUSED);
+    // SEAM-16 INV-EXT-01: an installation is a provider process; every other kind is refused here, before any write
+    if let Some(code) = kind_refusal(rec.kind) {
+        return Err(code);
     }
     // 4b. SEAM-16 §3.3 RevocationFloor: a release below the highest floor in its node scope (the same instance, or the
     // same package name) never installs; equal to the floor is admitted. No floor in scope reads no version
@@ -612,7 +664,8 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         from: current,
         epoch: t.mode.epoch,
         seq: 0,
-        action: ACTION_PLUGIN_INSTALLATION,
+        action: a.action,
+        origin_flags: origin_flags(a.origin),
     };
     let batch = vec![
         record_entry(&record)?,
@@ -1067,6 +1120,7 @@ fn accept_update(
         epoch: t.mode.epoch,
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_UPDATE,
+        origin_flags: origin_flags(a.origin),
     };
     let batch = vec![
         record_entry(&record)?,
@@ -1661,6 +1715,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         epoch: t.mode.epoch,
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_DELETE,
+        origin_flags: origin_flags(a.origin),
     };
     let mut batch = vec![record_entry(&record)?];
     if let Some(op) = &drain_op {
@@ -1980,6 +2035,7 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         epoch: t.mode.epoch,
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_REVOKE,
+        origin_flags: origin_flags(a.origin),
     };
     let batch = vec![
         record_entry(&record)?,
@@ -2212,6 +2268,7 @@ fn audit_event(
             resource_id: s.installation_id.as_bytes().to_vec(),
         }),
         action: s.action,
+        origin_flags: s.origin_flags,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(outcome),
         }),

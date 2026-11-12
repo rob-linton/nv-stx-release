@@ -837,6 +837,9 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::META_LIST_VERSIONS)
             // S4.6 slice 3c: bit 22, so a DELETE naming a version goes out only to a storage that offers it too
             .with(Feature::EXEC_DELETE_VERSION)
+            // S4.6 Object Lock slice 2: bit 23, so a lock-enabled create or ops 8/9 go out only to a storage
+            // offering it too
+            .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)
@@ -920,7 +923,7 @@ pub(crate) fn with_exec_streams<T>(
 
 /// A structurally valid META `LookupCredential` envelope (SEAM-08 §3.28) around the SEAM-03 golden request body, built
 /// here with nv-stx-rpc's prost mirror (not the lb's META client), for the stream-level tests.
-fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
+pub(crate) fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
     let body = crate::meta::tests::md_golden("lookup-credential");
     let mut request_id = [0x44; 16];
     request_id[15] = request_last;

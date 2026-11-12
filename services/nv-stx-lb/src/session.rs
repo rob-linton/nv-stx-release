@@ -176,20 +176,24 @@ impl Inputs {
             .collect()
     }
 
-    /// A product build's inputs (S1.23): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the
-    /// start resolved, both checked at load.
+    /// A product build's inputs (S1.23), one per storage target (S5.6: [`LbConfig::storage_rpc_sockets`], in configured
+    /// order): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the start resolved, both checked
+    /// at load, the same for every target.
     #[cfg(not(feature = "bed-file-identity"))]
-    pub(crate) fn product(
+    pub(crate) fn product_targets(
         cfg: &LbConfig,
-        anchors: Vec<TrustAnchor<'static>>,
+        anchors: &[TrustAnchor<'static>],
         storage_uid: u32,
-    ) -> Inputs {
-        Inputs {
-            path: cfg.storage_rpc_socket(),
-            anchors,
-            topology: cfg.topology.clone(),
-            peer: PeerRule::Account { uid: storage_uid },
-        }
+    ) -> Vec<Inputs> {
+        cfg.storage_rpc_sockets()
+            .into_iter()
+            .map(|path| Inputs {
+                path,
+                anchors: anchors.to_vec(),
+                topology: cfg.topology.clone(),
+                peer: PeerRule::Account { uid: storage_uid },
+            })
+            .collect()
     }
 
     /// One target's inputs ([`Inputs::load_targets`]) from its parts.
@@ -1102,6 +1106,9 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::META_LIST_VERSIONS)
         // S4.6 slice 3c: a DELETE naming a version is sent only on a session that negotiated bit 22
         .with(Feature::EXEC_DELETE_VERSION)
+        // S4.6 Object Lock slice 2: a lock-enabled CreateBucket and bucket ops 8/9 are sent only on a session that
+        // negotiated bit 23; on any other the lb answers 501 itself (pipeline::create_bucket)
+        .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too

@@ -1358,6 +1358,7 @@ async fn start_and_serve(
             &cfg.pools,
             cfg.bed_plain_pools,
             cfg.small_record_lanes,
+            cfg.data_io,
             cfg.drive_writers,
             b,
             h,
@@ -1401,12 +1402,18 @@ async fn start_and_serve(
             drop(read);
             Box::new(crate::pools::Unhosted)
         };
+        // S6.29: the data I/O keys are data-path keys; a build without a data path keeps CP-014's buffered default
+        #[cfg(feature = "data-path")]
+        let data_io = cfg.data_io;
+        #[cfg(not(feature = "data-path"))]
+        let data_io = nv_stx_cp_014_xfs_store::data_io::DataIo::default();
         Some(crate::pools::product_opening(
             &cfg.pools,
             tokio::runtime::Handle::current(),
             rows,
             product_node,
             cfg.small_record_lanes,
+            data_io,
             host,
         ))
     };

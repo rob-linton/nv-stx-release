@@ -47,7 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
+    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
+    chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -242,6 +243,23 @@ pub(super) fn version_policy()
     {
         None
     }
+}
+
+/// The one place a publication samples qualified time for its bucket's default retention rule (owner ruling
+/// nv-stx-8c 7(iii), 10 November 2026: the storage time Evaluator, once per publication, before the publication
+/// transaction). It returns `None` (time not qualified) in every build: storage's Evaluator runs in reporting mode with
+/// no source (`serve.rs`, SEAM-06 OD-LK-08), and the bed clock is barred from retention (SEAM-06 §3.15.4 item 8,
+/// OD-LK-25). So a PUT or Complete into a bucket with a default rule is refused `LK_TIME_UNQUALIFIED` (SEAM-06
+/// OD-LK-07 interim), never published unprotected.
+///
+/// When time is qualified, this returns `TrustedTime::now()`'s interval, and the CHECK of 7(iii) applies: the version's
+/// `Last-Modified` (its creation) must not be later than the sample its retain-until is computed from. Either stamp the
+/// creation from this same sample, or compute retain-until from the later of the two (SEAM-06 INV-LK-35: from
+/// `upper`).
+// SEAM-06 INV-LK-31: never the system clock, a TSO or a file time
+pub(crate) fn retention_time_sample()
+-> Option<nv_stx_object_io::pipeline::versioning::QualifiedTime> {
+    None
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
@@ -1848,6 +1866,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 job: None,
                 // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
                 versioning: None,
+                // a part commit publishes no version (G11 runs at Complete); unused by `commit_part`
+                retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
             };
@@ -1968,6 +1988,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
             // only)
             versioning: version_policy(),
+            // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in every attempt, on the field 64 it
+            // reads, with the one time sample of this publication (7(iii)), taken here, before the transaction
+            retention: RetentionJudgement::InTransaction(retention_time_sample()),
             // S4.6 slice 3: the holding the opened token named (WriterLockHeld), or none (NoWriterLock)
             writer: self.writer,
         };
@@ -2206,6 +2229,48 @@ pub(crate) enum Early {
     /// publication's `Guard::NoWriterLock` refuses (its code), or one that does not read: nothing was prepared or
     /// published, and the PUT takes the two-sync path, whose publication guard answers it before any answer.
     Locked(nv_stx_errors::ErrorCode),
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): the permit view (at this PUT's `T`) holds the bucket's field 64, so
+    /// the bucket is lock-enabled: nothing was prepared or published, and the PUT takes the two-sync path, answered only
+    /// after its publication (whose G11 judges the default rule).
+    LockEnabled,
+}
+
+/// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
+/// (`route_put::serve_put`), after the PUT's early place was taken (the E3b-2 HIGH-2 order: place, view, issue).
+#[cfg(feature = "data-path")]
+pub(crate) struct EarlyView {
+    /// Taken before the view's snapshot asked for its TSO, so the age measured from it is never less than the view's.
+    pub(crate) read_at: Instant,
+    /// What `ExecReads::view_for_put` answered.
+    pub(crate) view: Result<
+        (
+            super::bed_authority::ExecView,
+            Option<u64>,
+            nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder,
+            nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::KeyLock,
+        ),
+        super::ReadFailed,
+    >,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: this thread's [`early_view_bound`], in place of the read lease's.
+    pub(crate) static EARLY_VIEW_BOUND: core::cell::Cell<Option<core::time::Duration>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The oldest an [`EarlyView`] may be when the permit uses it: the read lease's own bound
+/// (`read_lease::LEASE_TTL`), within which a Dispatch view answered from a lease entry may already show a decision a
+/// revoke has moved (a writer of a leased record waits `WRITER_WAIT` after its commit before it answers). So the early
+/// view's guard decision is never older than what the Dispatch view already accepts at admit.
+#[cfg(feature = "data-path")]
+pub(crate) fn early_view_bound() -> core::time::Duration {
+    #[cfg(test)]
+    if let Some(b) = EARLY_VIEW_BOUND.with(core::cell::Cell::get) {
+        return b;
+    }
+    nv_stx_cp_019_tikv_metadata::read_lease::LEASE_TTL
 }
 
 #[cfg(feature = "data-path")]
@@ -2223,6 +2288,36 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// The request's deadline (its context's), which bounds a key writer's wait (`bench_ack::fence_key_writer`).
     pub(crate) fn deadline(&self) -> nv_stx_errors::Deadline {
         self.ctx.deadline()
+    }
+
+    /// S6.28 A′: whether this stream may still be [`Self::early_eligible`] once its body is in: a PutObject (not a part),
+    /// unconditional, with no writer-lock token, into a raw bucket, whose outcome is open. The body-dependent half (one
+    /// held record, no chunks, quota and gates) is checked by `early_eligible` after the body, which discards the early
+    /// view and place of a stream that turned out ineligible. Only a PUT whose declared length is held as one record
+    /// ([`Self::defer_for_bench`], decided at admit) is a candidate: a larger body never holds an early place while it
+    /// streams, so a GET, listing or key writer of its key is not held behind it (review MED-1, XO 12 Nov 2026).
+    #[cfg(feature = "data-path")]
+    pub(crate) fn early_candidate(&self) -> bool {
+        let raw = self.ctx.bucket().is_some_and(|b| {
+            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
+                && matches!(b.compression, nv_stx_types::profile::Selection::None)
+                && matches!(
+                    b.encryption.mode,
+                    nv_stx_types::context::EncryptionSummary::None
+                )
+        });
+        self.outcome == Outcome::Pending
+            && self.deferring
+            && self.part.is_none()
+            && self.writer.is_none()
+            && matches!(self.req.conditional, PutCondition::None)
+            && raw
+    }
+
+    /// The PUT's object key, as its permit view reads it.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn object_key(&self) -> &nv_stx_types::name::ObjectKey {
+        &self.req.key
     }
 
     /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
@@ -2614,6 +2709,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             p,
             audit,
             at,
+            None,
             super::route_put::ordered_at_ns,
         )
         .await
@@ -2625,6 +2721,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// the BenchAck lock. The caller took the PUT's early place BEFORE this call (`BenchPut::start`, the place a drain
     /// or gate checks), and `issue` is that place's `Slot::issue`; every exit after this returns without an answer
     /// releases the place when the caller drops its slot.
+    ///
+    /// S6.28 A′: `early` is this PUT's permit view read while its body streamed (`route_put::serve_put`, after the place
+    /// was taken); it is used only while younger than [`early_view_bound`], else the view is read here as before.
     #[cfg(feature = "data-path")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_early_with<S, G>(
@@ -2635,6 +2734,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         p: &px::FinalValidationPermit,
         audit: px::AuditEvidence,
         at: Instant,
+        early: Option<EarlyView>,
         issue: impl FnOnce(u64) -> i64,
     ) -> Early
     where
@@ -2675,10 +2775,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 .permit_early_over(session, view, order_ts, p, audit, at, issue)
                 .await;
         }
-        let view = reads
-            .view_for_put(&session.peer, peer_admission, scope, bucket, &self.req.key)
-            .await;
-        t.end("cp019.permit_view", view.is_ok());
+        // S6.28 A′ (XO ruling (a), 12 Nov 2026): the view read while the body streamed answers only while its decision is
+        // no older than a Dispatch view's lease answer may be (`read_lease::LEASE_TTL`, timed from before its TSO was
+        // asked for); a large or slow body discards it and the view is read now, after the body, as before
+        let early = early.filter(|e| e.read_at.elapsed() <= early_view_bound());
+        let view = match early {
+            Some(e) => e.view,
+            None => {
+                let view = reads
+                    .view_for_put(&session.peer, peer_admission, scope, bucket, &self.req.key)
+                    .await;
+                t.end("cp019.permit_view", view.is_ok());
+                view
+            }
+        };
         let (view, order_ts) = match view {
             // SEAM-06 INV-LK-04: S6.25 slice 1 item 1, the key's writer lock read at this PUT's T (the snapshot its
             // guards and order stamp are decided at): a record the publication guard refuses, or one that does not
@@ -2699,6 +2809,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 _,
             )) => {
                 return Early::Normal;
+            }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026).
+            // Field 64 present in the view at this PUT's T: it is answered only after its own publication, whose G11
+            // may refuse it, so a G11 refusal never loses an acknowledged PUT. Absent at T, the bucket had no rule at the
+            // PUT's order stamp, and its publication is never re-judged (`RetentionJudgement::DecidedAtStamp`)
+            Ok((v, _, _, _)) if !v.bucket_lock().is_empty() => {
+                return Early::LockEnabled;
             }
             Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),

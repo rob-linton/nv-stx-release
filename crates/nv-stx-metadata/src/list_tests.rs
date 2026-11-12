@@ -167,6 +167,25 @@ fn hidden_heads_are_not_counted_and_the_scan_budget_resumes_after_the_last_exami
     assert!(scan.resume_start(&resume, flags).unwrap() > last);
 }
 
+/// S6.28 step 2 (the SEAM-03 co-owner's condition 1): stored rows a read walked past without offering them count toward
+/// the scan budget. One head offered, then a charge of the rest of the budget: spent, and the page's continuation
+/// resumes strictly after the charged position. A charge below the budget is not spent.
+#[test]
+fn walked_rows_charged_to_the_page_spend_its_scan_budget_and_resume_after_them() {
+    let (n, b) = (ns(2), bucket(3));
+    let scan = HeadScan::new(&n, &b).unwrap();
+    let mut pb = PageBuilder::new(&scan, b"", b"", 1_000);
+    assert_eq!(pb.offer(&raw(&n, &b, "a"), obj("e")).unwrap(), Step::Next);
+    let walked = raw(&n, &b, "m");
+    assert!(!pb.charge(SCAN_BUDGET - 2, &walked).unwrap());
+    assert!(pb.charge(1, &walked).unwrap());
+    let page = pb.finish(Some(&Step::Budget)).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    let (resume, flags) = page.resume.unwrap();
+    let start = scan.resume_start(&resume, flags).unwrap();
+    assert!(start > walked && start < raw(&n, &b, "m0"));
+}
+
 #[test]
 fn a_resume_position_outside_the_bucket_or_with_bad_flags_is_token_invalid() {
     let (n, b) = (ns(2), bucket(3));

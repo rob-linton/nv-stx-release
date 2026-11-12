@@ -1275,6 +1275,7 @@ async fn s23_fenced_read_with_locks(
         bucket_policy_generation: 7,
         state: state as i32,
         context: context.clone(),
+        provider_attachment: Vec::new(),
     };
     let bk = BucketRecordKey { bucket }.encode(&s).map_err(code)?;
     put_owned(raw, &owner, bk.clone(), &record(BucketState::Active)).await?;
@@ -1756,6 +1757,164 @@ async fn committed_marker(
 /// at consecutive orders: a waiter that loses the head to a committed writer takes its lock again in place
 /// (PessimisticRetry, `LOCK_RETRIES`) instead of failing the transaction as `MD_CONFLICT`. DENY: none is lost, and no
 /// two share an order.
+/// S41 (S6.28 step 2, region locality): with heads in their object group (metadata layout 4) a publication writes its
+/// head at the object group's head key and nothing at the head family's, and every head reader returns what layout 3
+/// returns. One namespace (`0x41`), two buckets drawn for the run: `plain` through `auth` (layout 3), `grouped`
+/// through a second authority on layout 4, the same objects published into each.
+/// 1. Placement: each grouped head is stored at the codec's own group key `ObjectGroup(bucket, key, 0x10)` and absent at
+///    its `0x10` key; each plain head is at its `0x10` key.
+/// 2. Point reads: a second publication of one grouped key reads its head (`get_for_update`) and moves it to seq 2.
+/// 3. LIST, both readers: storage's `heads_after` (from the start, after a key, page size 2) and the LB adapter's
+///    snapshot scan of a `HeadScan` prefix range give the same object keys in the same order in both layouts.
+async fn s41_head_in_group(auth: &TikvAuthority, raw: &TransactionClient) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::head_place::Placement as HeadPlacement;
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::{PolicySnapshot as _, PolicyStateStore as _};
+    use nv_stx_metadata::list::HeadScan;
+    use nv_stx_types::scope::NamespaceScope;
+    const KEYS: [&str; 6] = ["a", "a/b", "ab", "b", "s41-\u{e9}", "z"];
+    let grouped_auth = TikvAuthority::new(raw.clone());
+    grouped_auth.set_placement(HeadPlacement::HEADS_GROUPED);
+    let s = scope(1, 0x41)?;
+    let ns = NamespaceScope {
+        tenant: s.tenant_id().ok_or("tenant")?,
+        namespace: s.namespace_id().ok_or("namespace")?,
+    };
+    let plain = ids(BucketId::from_bytes(run_bytes(0xB4)?), "bucket")?;
+    let grouped = ids(BucketId::from_bytes(run_bytes(0xB5)?), "bucket")?;
+    for (i, k) in (0u8..).zip(KEYS) {
+        for (a, b, tag) in [(auth, plain, 0x70 + i), (&grouped_auth, grouped, 0x80 + i)] {
+            match publish(a, &s, b, k, &generation(tag)?, &run_bytes(tag)?, None).await {
+                Ok(CommitOutcome::Committed { .. }) => {}
+                other => return Err(format!("publish {k}: {other:?}")),
+            }
+        }
+    }
+    // 1. where each head is stored
+    for k in KEYS {
+        let logical = |b: BucketId| {
+            ObjectHeadKey {
+                bucket: b,
+                key: key(k)?,
+            }
+            .encode(&s)
+            .map_err(|e| format!("{k}: {:?}", e.code()))
+        };
+        let group_key = KeyBuf::object_group(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            grouped.as_bytes(),
+            k.as_bytes(),
+            0x10,
+        )
+        .map_err(|e| format!("{k}: {e:?}"))?
+        .as_bytes()
+        .to_vec();
+        if !s34_raw_has(raw, group_key).await? || s34_raw_has(raw, logical(grouped)?).await? {
+            return Err(format!(
+                "{k}: the grouped head is not at its group key alone"
+            ));
+        }
+        if !s34_raw_has(raw, logical(plain)?).await? {
+            return Err(format!("{k}: the plain head is not at its 0x10 key"));
+        }
+    }
+    // 2. a point read of a grouped head: the second publication reads seq 1 and writes seq 2
+    match publish(
+        &grouped_auth,
+        &s,
+        grouped,
+        "ab",
+        &generation(0x8F)?,
+        &run_bytes(0x8F)?,
+        None,
+    )
+    .await
+    {
+        Ok(CommitOutcome::Committed { .. }) => {}
+        other => return Err(format!("republish ab: {other:?}")),
+    }
+    // 3. the LIST readers
+    async fn heads(
+        a: &TikvAuthority,
+        s: &MetadataScope,
+        b: BucketId,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(Vec<u8>, u64)>, String> {
+        let mut t = a
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let got = t
+            .heads_after(b, after.map(|x| x.as_bytes().to_vec()), limit)
+            .await;
+        let _ = t.rollback().await;
+        let got = got.map_err(|e| format!("heads_after: {:?}", e.code()))?;
+        Ok(got
+            .into_iter()
+            .map(|(k, h)| (k.key.as_bytes().to_vec(), h.last_version_seq))
+            .collect())
+    }
+    let all = heads(&grouped_auth, &s, grouped, None, 256).await?;
+    let mut want: Vec<Vec<u8>> = KEYS.iter().map(|k| k.as_bytes().to_vec()).collect();
+    want.sort();
+    if all.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>() != want {
+        return Err(format!("grouped heads_after: {all:?}"));
+    }
+    if all
+        .iter()
+        .any(|(k, seq)| *seq != if k.as_slice() == b"ab" { 2 } else { 1 })
+    {
+        return Err(format!("grouped head seqs: {all:?}"));
+    }
+    for (after, limit) in [
+        (None, 256),
+        (Some("a"), 256),
+        (Some("a"), 2),
+        (Some("ab"), 1),
+        (Some("z"), 5),
+    ] {
+        let p: Vec<_> = heads(auth, &s, plain, after, limit)
+            .await?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let g: Vec<_> = heads(&grouped_auth, &s, grouped, after, limit)
+            .await?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        if p != g {
+            return Err(format!(
+                "heads_after {after:?} {limit}: plain {p:?} grouped {g:?}"
+            ));
+        }
+    }
+    for (prefix, limit) in [("", 256), ("a", 256), ("a", 2), ("s41", 5), ("y", 5)] {
+        let mut pages = Vec::new();
+        for (a, b) in [(auth, plain), (&grouped_auth, grouped)] {
+            let scan = HeadScan::new(&ns, &b).map_err(|e| format!("scan: {:?}", e.code()))?;
+            let r = scan
+                .range(prefix.as_bytes())
+                .map_err(|e| format!("range: {:?}", e.code()))?;
+            let mut snap = a
+                .snapshot()
+                .await
+                .map_err(|e| format!("snapshot: {:?}", e.code()))?;
+            let rows = snap
+                .scan(r.start, r.end, limit)
+                .await
+                .map_err(|e| format!("snapshot scan: {:?}", e.code()))?;
+            let keys: Result<Vec<_>, _> = rows.iter().map(|(k, _)| scan.key_of(k)).collect();
+            pages.push(keys.map_err(|e| format!("key_of: {:?}", e.code()))?);
+        }
+        if pages[0] != pages[1] || (prefix == "a" && limit == 256 && pages[0].len() != 3) {
+            return Err(format!("LIST prefix {prefix:?} {limit}: {pages:?}"));
+        }
+    }
+    Ok(())
+}
+
 async fn s35_distinct_keys_share_one_outbox_head(
     auth: &TikvAuthority,
     s: &MetadataScope,
@@ -2971,6 +3130,7 @@ pub(crate) async fn run(
         "s29_grouped_publication",
         s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
+    out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         out.push((
@@ -5850,6 +6010,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             bucket_policy_generation: 7,
             state: BucketState::Active as i32,
             context: ctx.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     )
     .await?;
@@ -6178,6 +6339,7 @@ async fn s13_exec_reads(auth: &TikvAuthority, raw: &TransactionClient) -> Result
             bucket_policy_generation: 7,
             state: state as i32,
             context: ctx(b)?.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         })
     };
     let stripe0 = |s: &NamespaceScope| {
@@ -7437,8 +7599,8 @@ async fn s34_consume(
     )
 }
 
-/// Whether the store holds `k`, read raw at one fresh timestamp (independent of the adapter under test).
-#[cfg(feature = "test-doubles")]
+/// Whether the store holds `k`, read raw at one fresh timestamp (independent of the adapter under test). In every
+/// feature set: the S6.28 step 2 layout scenario uses it too.
 async fn s34_raw_has(raw: &TransactionClient, k: Vec<u8>) -> Result<bool, String> {
     let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
     let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
@@ -7556,6 +7718,7 @@ async fn s34_size_index_search(
             bucket_policy_generation: 7,
             state: BucketState::Active as i32,
             context: ctx.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     )
     .await?;

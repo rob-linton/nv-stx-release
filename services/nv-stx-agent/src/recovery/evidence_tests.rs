@@ -36,7 +36,7 @@ fn registered_status(code: &str) -> u16 {
 }
 
 /// E9: a refusal renders its registered status with a non-empty problem body naming `want`.
-fn assert_refused(case: &str, (s, head, body): &(u16, String, String), want: &str) {
+pub(super) fn assert_refused(case: &str, (s, head, body): &(u16, String, String), want: &str) {
     assert!(!body.is_empty(), "{case}: an empty answer");
     assert!(
         head.contains("content-type: application/problem+json"),
@@ -83,7 +83,7 @@ fn assert_sections(v: &serde_json::Value) {
     );
 }
 
-fn node_text(bytes: [u8; 16]) -> String {
+pub(super) fn node_text(bytes: [u8; 16]) -> String {
     NodeId::from_bytes(bytes).unwrap().to_text()
 }
 
@@ -93,7 +93,7 @@ fn hex(b: &[u8]) -> String {
 
 /// E7: no 16-byte run of `bytes` appears in `body` raw, as lowercase or uppercase hex, or as unpadded base64url at any
 /// of the three byte alignments.
-fn assert_no_material(body: &str, bytes: &[u8], what: &str) {
+pub(super) fn assert_no_material(body: &str, bytes: &[u8], what: &str) {
     let lower = body.to_ascii_lowercase();
     for w in bytes.windows(16) {
         assert!(
@@ -131,7 +131,7 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// The node's local claim by uid 0 on `agent.mgmt.local`: the claim session's `nvx1a_` access token, a live node
 /// session of a principal that holds an account.
-fn claimed_token(h: &Arc<ClaimHost>) -> String {
+pub(super) fn claimed_token(h: &Arc<ClaimHost>) -> String {
     let body = r#"{"admin":"admin","password":"correct horse battery staple"}"#;
     let req = format!(
         "POST /local/v1/node/claim HTTP/1.1\r\nidempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\n\
@@ -158,7 +158,9 @@ fn card_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
 /// activated card, journal, identity (`production`, epoch 1) and floors are read; the packages store is not attached,
 /// so `providers` and `pending_operations` are `available: false` `ERR_DEPENDENCY_UNAVAILABLE` (a source that cannot be read,
 /// and the answer is still 200); `last_admission` is `ERR_FEATURE_PLANNED`. The read writes no frame. `GET
-/// /v1/recovery` now lists `recovery.evidence.get` possible and the five other §3.19 rows planned.
+/// /v1/recovery` now lists `recovery.evidence.get` possible (with `recovery.resume`, live since slice 3, and
+/// `recovery.providers.create`, live since slice 4, and `recovery.bundles.create`, live since slice 5) and the two other
+/// §3.19 rows planned.
 /// E7: the body holds none of the bed's secrets (the recovery public key, the session token, every token prefix, the
 /// challenge nonce, the `MK` public key and every byte run of the key store's files, the bed's paths); positive
 /// control: it holds the key_id and the node_id.
@@ -230,7 +232,8 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
         v["last_admission"],
         serde_json::json!({"available": false, "reason": "ERR_FEATURE_PLANNED"})
     );
-    // E6: the status lists the evidence row possible, the five others planned
+    // E6: the status lists the evidence row possible (and resume, live since slice 3, providers, since slice 4, and
+    // bundles, since slice 5), the two others planned
     let (s, _, st) = rec(&h, 1000, &get(rp::RECOVERY_PATH, Some(&tok)));
     assert_eq!(s, 200, "{st}");
     let ops = json(&st)["operations"].as_array().unwrap().clone();
@@ -240,12 +243,21 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
         .filter(|o| o["possible"] == true)
         .map(|o| o["operation"].as_str().unwrap())
         .collect();
-    assert_eq!(possible, ["recovery.get", "recovery.evidence.get"]);
+    assert_eq!(
+        possible,
+        [
+            "recovery.get",
+            "recovery.evidence.get",
+            "recovery.bundles.create",
+            "recovery.providers.create",
+            "recovery.resume"
+        ]
+    );
     let planned = ops
         .iter()
         .filter(|o| o["possible"] == false && o["reason"] == "ERR_FEATURE_PLANNED")
         .count();
-    assert_eq!(planned, 5, "{ops:?}");
+    assert_eq!(planned, 2, "{ops:?}");
     // E7: the positive control first, so the absence checks below can fail
     assert!(body.contains(&a.key_id()) && body.contains(&node));
     assert_no_material(&body, &a.pk(), "the recovery public key");

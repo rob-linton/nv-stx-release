@@ -74,6 +74,7 @@ fn card_facts() -> PlatformFacts {
         // as the agent builds them (facts::admit): the installed host only, so no worker_rpc (EX-D0-07's card)
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -93,6 +94,7 @@ fn generic_facts() -> PlatformFacts {
         card: String::new(),
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -5137,3 +5139,6 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
 
 /// SEAM-19 §3.15 step 7's "or supplied" on the staging path (rulings R1, R2), over the reference's v13 goldens.
 mod supplied;
+
+/// SEAM-19 §3.28.2 step 7 through the dependencies (the XO's ruling, 12 Nov 2026), over the reference's v15 goldens.
+mod vendor_linked;

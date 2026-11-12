@@ -206,12 +206,15 @@ pub const RELAY_SLOT_REF_LEN: usize = 12;
 /// the worker serves inline and says so in `Accepted.served_inline`. #40 (arm64, R-E against main): 1 MiB +8.1 % c32,
 /// +1.5 % c1; 8 MiB +6.0 % c32, +1.2 % c1; 256 KiB neutral; 64 KiB and 64 MiB lose. Lengths between the measured sizes
 /// stay inline. R-E read-into-slot (XO order, 8 November 2026) widens the top to 64 MiB in the same change, on a
-/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside).
+/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside). S6.29 B1 (XO ruling, 12 November 2026) drops
+/// the top: a relayed GET streams through the session's slots window by window whatever its length, and the 64 MiB
+/// top was only the largest length measured. Inline, a ~146 MB unet3d GET sent 512 KiB windows whose packets needed
+/// order-7 kernel allocations and failed with ENOBUFS under page-cache pressure.
 pub const RELAY_BAND: core::ops::RangeInclusive<u64> = RELAY_BAND_MIN..=RELAY_BAND_MAX;
-/// The band's smallest served length: 1 MiB (#40).
+/// The band's smallest served length: 1 MiB (#40). Below it the inline path, and a one-window read in place, win.
 pub const RELAY_BAND_MIN: u64 = 1024 * 1024;
-/// The band's largest served length: 64 MiB (R-E read-into-slot; 8 MiB before it, #40).
-pub const RELAY_BAND_MAX: u64 = 64 * 1024 * 1024;
+/// The band's largest served length: none (S6.29 B1; 64 MiB with read-into-slot, 8 MiB before it, #40).
+pub const RELAY_BAND_MAX: u64 = u64::MAX;
 
 /// `ReserveCredits.op_class` codes (SEAM-08 0.5).
 pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;
@@ -658,6 +661,41 @@ pub const BUCKET_OPERATION_CREATE_GRANT: u16 = 56;
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of RevokeDestinationGrant: a `Bucket`
 /// Dispatch's `op` for `REVOKE_GRANT`.
 pub const BUCKET_OPERATION_REVOKE_GRANT: u16 = 57;
+/// (S4.6 Object Lock slice 2) SEAM-07 §3.9 `S3OperationId` of PutObjectLockConfiguration: a `Bucket` Dispatch's `op`
+/// for `PUT_LOCK_CONFIG`.
+pub const BUCKET_OPERATION_PUT_LOCK_CONFIG: u16 = 40;
+/// SEAM-07 §3.9 `S3OperationId` of GetObjectLockConfiguration: a `Bucket` Dispatch's `op` for `GET_LOCK_CONFIG`.
+pub const BUCKET_OPERATION_GET_LOCK_CONFIG: u16 = 41;
+/// The length of a bucket Object Lock configuration on the wire (`PUT_LOCK_CONFIG`'s `document`, `GET_LOCK_CONFIG`'s
+/// `BucketDone.object_lock`): `mode` u8, `unit` u8, `amount` u32 big-endian. All three 0: no default rule; otherwise
+/// `mode` [`LOCK_MODE_GOVERNANCE`] or [`LOCK_MODE_COMPLIANCE`], `unit` [`LOCK_UNIT_DAYS`] or [`LOCK_UNIT_YEARS`] and
+/// `amount` at least 1 (the bounds are the provider's to judge).
+pub const LOCK_CONFIG_LEN: usize = 6;
+/// A configuration's `mode`: `GOVERNANCE`.
+pub const LOCK_MODE_GOVERNANCE: u8 = 1;
+/// A configuration's `mode`: `COMPLIANCE`.
+pub const LOCK_MODE_COMPLIANCE: u8 = 2;
+/// A configuration's `unit`: `Days`.
+pub const LOCK_UNIT_DAYS: u8 = 1;
+/// A configuration's `unit`: `Years`.
+pub const LOCK_UNIT_YEARS: u8 = 2;
+
+/// Whether `b` is a well-formed wire configuration ([`LOCK_CONFIG_LEN`]): no rule (all zero), or a known mode and unit
+/// with an amount of at least 1. Structural only; nothing else is read from it.
+#[must_use]
+pub fn lock_config_well_formed(b: &[u8]) -> bool {
+    match b {
+        [0, 0, 0, 0, 0, 0] => true,
+        [mode, unit, amount @ ..] => {
+            matches!(*mode, LOCK_MODE_GOVERNANCE | LOCK_MODE_COMPLIANCE)
+                && matches!(*unit, LOCK_UNIT_DAYS | LOCK_UNIT_YEARS)
+                && amount.len() == 4
+                && amount.iter().any(|x| *x != 0)
+        }
+        _ => false,
+    }
+}
+
 /// `CREATE_GRANT`'s `release_digest`: an extension release digest is 32 bytes (SEAM-19 `ArtifactDigest`).
 pub const RELEASE_DIGEST_LEN: usize = 32;
 /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `S3OperationId` of GetBucketLimits: a `Bucket` Dispatch's `op`
@@ -1130,6 +1168,8 @@ pub fn validate_dispatch(
             px::BUCKET_OP_REVOKE_GRANT => BUCKET_OPERATION_REVOKE_GRANT,
             px::BUCKET_OP_GET_LIMITS => BUCKET_OPERATION_GET_LIMITS,
             px::BUCKET_OP_PUT_LIMITS => BUCKET_OPERATION_PUT_LIMITS,
+            px::BUCKET_OP_PUT_LOCK_CONFIG => BUCKET_OPERATION_PUT_LOCK_CONFIG,
+            px::BUCKET_OP_GET_LOCK_CONFIG => BUCKET_OPERATION_GET_LOCK_CONFIG,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1482,6 +1522,23 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         });
                     }
                 }
+                // S4.6 Object Lock slice 2: a configuration write names its bucket and carries the 6-byte
+                // configuration; the read names its bucket only (no document: the shared rule below)
+                px::BUCKET_OP_PUT_LOCK_CONFIG | px::BUCKET_OP_GET_LOCK_CONFIG => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if b.op == px::BUCKET_OP_PUT_LOCK_CONFIG
+                        && !lock_config_well_formed(&b.document)
+                    {
+                        return Err(ExecError::Inconsistent {
+                            rule: "PUT_LOCK_CONFIG's document is one 6-byte configuration",
+                        });
+                    }
+                }
                 px::BUCKET_OP_DELETE | px::BUCKET_OP_DELETE_POLICY => {
                     id(&b.bucket, "target.bucket")?;
                     if !b.name.is_empty() {
@@ -1560,10 +1617,18 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             if b.op != px::BUCKET_OP_PUT_POLICY
                 && b.op != px::BUCKET_OP_PUT_VERSIONING
                 && b.op != px::BUCKET_OP_PUT_LIMITS
+                && b.op != px::BUCKET_OP_PUT_LOCK_CONFIG
                 && !b.document.is_empty()
             {
                 return Err(ExecError::Unexpected {
                     field: "target.document",
+                });
+            }
+            // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the Object Lock flag only on a
+            // CREATE, refused on every other op, so no other request is ever read as a lock-enabled create
+            if b.op != px::BUCKET_OP_CREATE && b.object_lock_enabled {
+                return Err(ExecError::Unexpected {
+                    field: "target.object_lock_enabled",
                 });
             }
             // WP-D2-05 task 2 PR-2: each grant field only on its own op, refused on every other
@@ -2381,6 +2446,13 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             // the limits ops)
             if !b.grant_id.is_empty() {
                 id(&b.grant_id, "grant_id")?;
+            }
+            // S4.6 Object Lock slice 2: a GetObjectLockConfiguration's answer, a well-formed configuration when present;
+            // the lb requires it exactly for that op, as for the grant
+            if !b.object_lock.is_empty() && !lock_config_well_formed(&b.object_lock) {
+                return Err(ExecError::Inconsistent {
+                    rule: "BucketDone.object_lock is one 6-byte configuration",
+                });
             }
         }
         // S1.14 task 3: the new principal, its access key ID and secret, and storage's own commit (unary, no Accepted)

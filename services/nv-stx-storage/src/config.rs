@@ -122,6 +122,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): ObjectHead rows stored in their object group (metadata layout
+    /// 4) instead of the head family (layout 3). OFF when absent. It picks the layout an empty store records at this
+    /// start; a store of the other layout refuses the start (never converted). CP-019 builds only.
+    #[cfg(feature = "provider-cp-019")]
+    #[serde(default)]
+    object_meta_head_in_group: bool,
     /// S6.27 ([`DRIVE_WRITERS_KEY`]; XO, 12 November 2026): PUT records written on the per-drive writer threads and
     /// striped over the node's pools. Only a `data-path` build accepts it (every other build: unknown key, exit 78).
     /// ON when absent (since the measured win at N=4 with no loss at N=1); `false` writes every PUT inline as before and
@@ -129,6 +135,22 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "drive_writers_default")]
     drive_writers: bool,
+    /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered` (absent),
+    /// `dontneed` or `direct`. Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
+    /// word refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_mode: Option<String>,
+    /// S6.29 (`data_write_dontneed`): a synced batch's span is advised `DONTNEED` before its receipts. OFF when
+    /// absent. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_write_dontneed: bool,
+    /// S6.29 ([`DATA_DIRECT_MIN_BYTES_KEY`]): the read length from which `dontneed` and `direct` apply, 4096 to 64 MiB;
+    /// 1 MiB when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_direct_min_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -248,9 +270,62 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
+/// The key of S6.28 step 2 (region locality): each ObjectHead row is stored in its object's group, so a PUT's permit
+/// view (head and NoWriterLock key) and its publication's head write share the object's key range. Default off.
+#[cfg(feature = "provider-cp-019")]
+pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_group";
+
 /// S6.27: the key of the per-drive writer path and striping (on by default).
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
+
+/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `buffered` when absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
+
+/// S6.29: the key of the after-sync `DONTNEED` of written batches (off when absent). A boolean has no field rule, so
+/// only the tests name it.
+#[cfg(all(feature = "data-path", test))]
+pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
+
+/// S6.29: the key of the read length from which `dontneed` and `direct` apply (CP-014's bounds, 1 MiB when absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
+
+/// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
+/// clamped or defaulted silently.
+#[cfg(feature = "data-path")]
+fn data_io(
+    read_mode: Option<&str>,
+    write_dontneed: bool,
+    direct_min_bytes: Option<u64>,
+) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
+    use nv_stx_cp_014_xfs_store::data_io::{
+        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
+    };
+    let d = DataIo::default();
+    let read_mode = match read_mode {
+        None => d.read_mode,
+        Some(w) => {
+            ReadMode::parse(w).ok_or(field(DATA_READ_MODE_KEY, "buffered, dontneed or direct"))?
+        }
+    };
+    let direct_min_bytes = match direct_min_bytes {
+        None => d.direct_min_bytes,
+        Some(n) if (DIRECT_MIN_BYTES_FLOOR..=DIRECT_MIN_BYTES_CEILING).contains(&n) => n,
+        Some(_) => {
+            return Err(field(
+                DATA_DIRECT_MIN_BYTES_KEY,
+                "4096 to 67108864 (64 MiB)",
+            ));
+        }
+    };
+    Ok(DataIo {
+        read_mode,
+        write_dontneed,
+        direct_min_bytes,
+    })
+}
 
 /// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
 #[cfg(feature = "data-path")]
@@ -1102,9 +1177,17 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): the metadata layout this start asks for, 4 when on; off by
+    /// default.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) object_meta_head_in_group: bool,
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
+    /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); buffered, no write advice, 1 MiB by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
@@ -1650,8 +1733,16 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "provider-cp-019")]
+        object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
+        #[cfg(feature = "data-path")]
+        data_io: data_io(
+            v.data_read_mode.as_deref(),
+            v.data_write_dontneed,
+            v.data_direct_min_bytes,
+        )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "bed-config-source")]

@@ -114,7 +114,10 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
         | px::BUCKET_OP_REVOKE_GRANT
         // Slice 1 of SEAM-21: and the bucket-limits read and write
         | px::BUCKET_OP_GET_LIMITS
-        | px::BUCKET_OP_PUT_LIMITS => {
+        | px::BUCKET_OP_PUT_LIMITS
+        // S4.6 Object Lock slice 2: the lock configuration's write and read name an existing bucket too
+        | px::BUCKET_OP_PUT_LOCK_CONFIG
+        | px::BUCKET_OP_GET_LOCK_CONFIG => {
             let bucket = id16(&t.bucket)
                 .and_then(|b| BucketId::from_bytes(b).ok())
                 .ok_or_else(structure)?;
@@ -138,6 +141,8 @@ pub(crate) fn operation_of(
         px::BUCKET_OP_REVOKE_GRANT => Ok(authority::op::REVOKE_DESTINATION_GRANT),
         px::BUCKET_OP_GET_LIMITS => Ok(authority::op::GET_BUCKET_LIMITS),
         px::BUCKET_OP_PUT_LIMITS => Ok(authority::op::PUT_BUCKET_LIMITS),
+        px::BUCKET_OP_PUT_LOCK_CONFIG => Ok(authority::op::PUT_OBJECT_LOCK_CONFIGURATION),
+        px::BUCKET_OP_GET_LOCK_CONFIG => Ok(authority::op::GET_OBJECT_LOCK_CONFIGURATION),
         _ => Err(structure()),
     }
 }

@@ -17,7 +17,7 @@ use nv_stx_auth::s3cred::date_start_ms;
 use nv_stx_metadata::authority::{
     NamespaceKey, ObjectHeadKey, PolicyStripeKey, Record, STRIPES, StripeScope,
 };
-use nv_stx_metadata::lb_adapter::LbVerifiedContext;
+use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ListEntry};
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, PolicyStripe,
 };
@@ -696,4 +696,130 @@ fn serve_meta_method_10_is_list_objects() {
     };
     let ans = wire::decode_list_objects_answer(&out).unwrap();
     assert_eq!(keys(&ans), ["a.txt", "zz"]);
+}
+
+// --- S6.28 step 2: heads in their object group (layout 4) ------------------------------------------------------------
+
+/// Other grouped rows per object of A's bucket (RecordDirectory, a family LIST never reads): more than one LIST read's
+/// row budget ([`crate::head_place::LIST_WALK_BUDGET`]) per object, and over the bucket more than a page's scan budget
+/// (`list::SCAN_BUDGET`), so both the read's resume and the page's budget continuation fire. A read that resumes after
+/// an object skips the rest of its group, so each object charges at most one read's budget: the bucket needs more
+/// than `SCAN_BUDGET / LIST_WALK_BUDGET` objects, hence the extra objects `x0`..`x5`.
+const FILLER_PER_OBJECT: u32 = 1_100;
+
+fn with_group_filler(mut m: MemPolicyStore) -> MemPolicyStore {
+    use nv_stx_metadata::authority::FAMILY_RECORD_DIRECTORY;
+    use nv_stx_metadata::key::KeyBuf;
+    let s = a();
+    let extra: Vec<String> = (0..6).map(|i| format!("x{i}")).collect();
+    for k in &extra {
+        let (key, h) = head(&s, bucket(), k, EntryKind::Object, 1);
+        put(&mut m, &s, key, &h);
+    }
+    let objects = [
+        "a.txt",
+        "gone",
+        "k",
+        "n",
+        "old",
+        "photos/1.jpg",
+        "photos/2.jpg",
+        "zz",
+    ];
+    for k in objects.into_iter().chain(extra.iter().map(String::as_str)) {
+        for i in 0..FILLER_PER_OBJECT {
+            let mut kb = KeyBuf::object_group(
+                s.tenant.as_bytes(),
+                s.namespace.as_bytes(),
+                bucket().as_bytes(),
+                k.as_bytes(),
+                FAMILY_RECORD_DIRECTORY,
+            )
+            .unwrap();
+            kb.inv_u64(u64::from(i));
+            m.insert(kb.finish().unwrap(), vec![0xEE]);
+        }
+    }
+    m
+}
+
+/// Every page of `r`, following each token to the end: (pages, all entries, all common prefixes, pages the scan
+/// budget cut short: truncated with fewer than max-keys entries).
+fn all_pages(ad: &Fx<'_>, mut r: ListObjects) -> (usize, Vec<ListEntry>, Vec<Vec<u8>>, usize) {
+    let (mut pages, mut entries, mut prefixes, mut short) = (0, Vec::new(), Vec::new(), 0);
+    loop {
+        let p = ask(ad, &lb(), &r).unwrap();
+        pages += 1;
+        assert!(pages < 500, "no progress");
+        if p.is_truncated && p.entries.len() + p.common_prefixes.len() < usize::from(r.max_keys) {
+            short += 1;
+        }
+        entries.extend(p.entries);
+        prefixes.extend(p.common_prefixes);
+        if !p.is_truncated {
+            return (pages, entries, prefixes, short);
+        }
+        r.continuation = Some(
+            p.next_continuation
+                .expect("a truncated page names its token"),
+        );
+    }
+}
+
+/// S6.28 step 2 (SEAM-03 INV-MD-08; the co-owner's condition 1, the step 2 review's H1): `list_objects` over the same
+/// objects stored in layout 3 and in layout 4 lists the same entries and common prefixes, in the same order, for V2
+/// with and without a delimiter, a prefix, and the versions mode, at max-keys 1, 2 and 1000, following every token.
+/// Layout 4 walks each object's other grouped rows: its reads resume on their row budget and its pages stop on the
+/// scan budget with a continuation (asserted to happen), and still no entry is skipped or listed twice.
+#[test]
+fn list_pages_read_the_same_entries_with_heads_in_their_group() {
+    use crate::head_place::Placement;
+    use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
+    let fx = fixture();
+    let plain = with_group_filler(versioned_store());
+    let mut grouped = with_group_filler(versioned_store());
+    grouped.set_placement(Placement::HEADS_GROUPED);
+    // the harness: every head is stored in its group, none at its plain key
+    assert!(
+        grouped
+            .stored_keys()
+            .iter()
+            .all(|k| k.len() <= 34 || k[34] != FAMILY_OBJECT_HEAD)
+    );
+    assert!(
+        plain
+            .stored_keys()
+            .iter()
+            .any(|k| k.len() > 34 && k[34] == FAMILY_OBJECT_HEAD)
+    );
+    let (off, on) = (adapter(&fx, plain), adapter(&fx, grouped));
+    let mut cut_short = 0;
+    for max_keys in [1, 2, 1_000] {
+        for (what, r) in [
+            ("v2", req("", "", max_keys)),
+            ("v2 /", req("", "/", max_keys)),
+            ("photos/ /", req("photos/", "/", max_keys)),
+            ("versions", versions_req(max_keys)),
+        ] {
+            let (_, want, want_p, short_off) = all_pages(&off, r.clone());
+            let (_, got, got_p, short_on) = all_pages(&on, r);
+            let names = |e: &[ListEntry]| -> Vec<String> {
+                e.iter()
+                    .map(|e| String::from_utf8(e.key.clone()).unwrap())
+                    .collect()
+            };
+            assert!(
+                got == want,
+                "{what} max-keys {max_keys}: {:?} != {:?}",
+                names(&got),
+                names(&want)
+            );
+            assert_eq!(got_p, want_p, "{what} max-keys {max_keys}");
+            assert!(!want.is_empty(), "{what}: the fixture lists something");
+            assert_eq!(short_off, 0, "{what}: layout 3 walks no other rows");
+            cut_short += short_on;
+        }
+    }
+    // the page budget ran out under layout 4 and its continuation resumed without a gap (the equality above)
+    assert!(cut_short > 0, "harness: the scan budget must cut a page");
 }

@@ -237,9 +237,10 @@ where
             if start >= end {
                 return b.finish(None);
             }
-            let batch = snap
-                .scan(start.clone(), end.clone(), list::SCAN_BATCH)
+            let hb = snap
+                .scan_heads(start.clone(), end.clone(), list::SCAN_BATCH)
                 .await?;
+            let batch = hb.rows;
             let full_batch = u32::try_from(batch.len()).unwrap_or(u32::MAX) >= list::SCAN_BATCH;
             let mut seek = None;
             let mut last = None;
@@ -253,6 +254,27 @@ where
                         break;
                     }
                     s @ (Step::Full | Step::Budget) => return b.finish(Some(&s)),
+                }
+            }
+            // S6.28 step 2 (SEAM-03 INV-MD-08, the co-owner's condition 1): the stored rows the read walked past (an
+            // object group's other rows) count toward the page's scan budget; a spent budget ends the page with a
+            // continuation after the last object walked, and a read stopped on its row budget resumes after it
+            if seek.is_none() {
+                let other = hb
+                    .walked
+                    .saturating_sub(u32::try_from(batch.len()).unwrap_or(u32::MAX));
+                let at = hb.resume.as_ref().or(last);
+                if let Some(at) = at
+                    && other > 0
+                    && b.charge(other, at)?
+                {
+                    return b.finish(Some(&Step::Budget));
+                }
+                if let Some(r) = hb.resume {
+                    let mut s = r;
+                    s.push(0x00);
+                    start = s;
+                    continue;
                 }
             }
             start = match (seek, last) {
@@ -445,7 +467,10 @@ async fn versions_page<Q: PolicySnapshot>(
                 if h >= head_end {
                     return b.finish(None);
                 }
-                let batch = snap.scan(h, head_end.clone(), list::SCAN_BATCH).await?;
+                let hb = snap
+                    .scan_heads(h, head_end.clone(), list::SCAN_BATCH)
+                    .await?;
+                let batch = hb.rows;
                 let full_batch = u32::try_from(batch.len()).unwrap_or(u32::MAX) >= list::SCAN_BATCH;
                 let mut next = None;
                 let mut last = None;
@@ -460,6 +485,29 @@ async fn versions_page<Q: PolicySnapshot>(
                             break;
                         }
                         KeyEnd::Stop(s) => return b.finish(Some(&s)),
+                    }
+                }
+                // S6.28 step 2 (SEAM-03 INV-MD-08, the co-owner's condition 1): as in the heads page, the walked rows
+                // count toward the budget, at the position after every version of the last object walked
+                if next.is_none() {
+                    let other = hb
+                        .walked
+                        .saturating_sub(u32::try_from(batch.len()).unwrap_or(u32::MAX));
+                    let walked_key = match hb.resume.as_deref() {
+                        Some(r) => Some(heads.key_of(r)?),
+                        None => last.clone(),
+                    };
+                    if let Some(k) = walked_key.as_deref()
+                        && other > 0
+                        && b.charge(other, &scan.version_position(k, 0))?
+                    {
+                        return b.finish(Some(&Step::Budget));
+                    }
+                    if hb.resume.is_some()
+                        && let Some(k) = walked_key
+                    {
+                        pos = VersionsStart::Heads(heads.after_key(&k));
+                        continue;
                     }
                 }
                 match (next, last) {
