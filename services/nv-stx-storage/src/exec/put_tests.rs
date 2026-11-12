@@ -431,6 +431,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            outbox_events: 1,
             versioned: false,
             unversioned: self.unversioned.get(),
         };
@@ -2677,6 +2678,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -4947,7 +4949,13 @@ mod bed_rerun {
                         .unwrap()
                         .push((req.ctx.clone(), req.put.clone()));
                     let out = crate::exec::route_put::MdPublisher(
-                        &self.mem, None, None, None, None, None,
+                        &self.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
                     )
                     .publish(req)
                     .await?;
@@ -6224,6 +6232,7 @@ mod bed_rerun {
                             now_ns: 0,
                             removed_event_id: None,
                             withdraw: &[],
+                            withdraw_ids: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
@@ -6369,6 +6378,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -8091,9 +8101,17 @@ mod bed_rerun {
                     commit_id: CommitId,
                 ) -> Result<Reconciled, NvStxError> {
                     self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
-                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
-                        .reconcile(ctx, put, commit_id)
-                        .await
+                    crate::exec::route_put::MdPublisher(
+                        &self.md.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    )
+                    .reconcile(ctx, put, commit_id)
+                    .await
                 }
 
                 async fn marker(
@@ -8110,9 +8128,17 @@ mod bed_rerun {
                         )
                         .build());
                     }
-                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
-                        .marker(ctx, put, commit_id)
-                        .await
+                    crate::exec::route_put::MdPublisher(
+                        &self.md.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    )
+                    .marker(ctx, put, commit_id)
+                    .await
                 }
             }
 
@@ -10118,6 +10144,107 @@ mod part_ready_gate {
         let publisher = Pub::new(Then::Commit);
         completed(run(&fx, &mut put, &permit_abc(), &publisher));
         assert!(gate.1.lock().unwrap().is_empty());
+    }
+
+    /// One one-sync UploadPart (part 2 of an `Initiated` UPLOAD, "abc", its one record held as `route_put` holds it
+    /// when one-sync is on) with `gate` bound or not, taken the way `route_put` takes it: `permit_early` when
+    /// `early_eligible`, else the synchronous permit. Returns whether it went early, the answer, the part commits on
+    /// the synchronous port and the PUT's state.
+    fn one_sync_part(gate: Option<Arc<PartGate>>) -> (bool, PutAnswer, usize, PutState) {
+        use crate::exec::bed_authority::ExecReads;
+        use crate::exec::put::Early;
+        use crate::exec::tests::bed_view;
+        use nv_stx_metadata::records::multipart::UploadState;
+        use nv_stx_metadata::records::policy_state::BucketState;
+        let stand_ins = bed_view::fixture();
+        let mut md = bed_view::store(BucketState::Active);
+        bed_view::with_upload(&mut md, UploadState::Initiated, 0);
+        let reads = ExecReads::new(md, &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open_part(&mut fx, &store);
+        assert!(
+            put.defer_for_bench(),
+            "harness: the part's one record is held"
+        );
+        put.set_part_ready(gate.map(|gate| PrePublishGate {
+            gate,
+            package: [0x5A; 32],
+            optional: false,
+            receipts: None,
+        }));
+        send(&fx, &mut put, b"abc");
+        let pb = PartPub::new(Ok(2));
+        if put.early_eligible() {
+            match bed_view::block(put.permit_early(
+                &fx.s,
+                &reads,
+                lb_service().admission,
+                &part_permit(2),
+                audit_ok(),
+                fx.at(3),
+            )) {
+                Early::Acked(c, _job) => {
+                    let commits = pb.parts.borrow().len();
+                    (true, PutAnswer::Completed(c), commits, put.state())
+                }
+                other => panic!("an eligible part was not answered early: {other:?}"),
+            }
+        } else {
+            let a = run_part(&fx, &mut put, &part_permit(2), &pb);
+            let commits = pb.parts.borrow().len();
+            (false, a, commits, put.state())
+        }
+    }
+
+    /// #1804 review finding (SEAM-16 INV-EXT-17, INV-EXT-18): the part-ready gate runs only on the synchronous path,
+    /// so a one-sync part with the gate bound must never be answered `PartStaged` early. DENY: with a gate that
+    /// refuses, the part is not eligible, the gate is asked once and the part is refused under `EXT_HOOK_DENIED` with
+    /// no part commit. ALLOW: with a gate that continues, the part still takes the synchronous path and commits once
+    /// after the gate; with no gate bound, the one-sync early path answers `PartStaged` as before.
+    #[test]
+    fn a_one_sync_part_with_a_part_ready_gate_is_never_answered_early() {
+        let deny = Arc::new(PartGate(
+            Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("part too small"),
+                code: None,
+            }),
+            Mutex::new(Vec::new()),
+            true,
+        ));
+        let (early, a, commits, state) = one_sync_part(Some(deny.clone()));
+        assert!(
+            !early,
+            "DENY: a part-ready-gated part is never answered early"
+        );
+        refused(
+            a,
+            PutCheck::PartReady,
+            RpcStatus::Failed,
+            ext::EXT_HOOK_DENIED,
+        );
+        assert_eq!((commits, state), (0, PutState::Abandoned));
+        assert_eq!(deny.1.lock().unwrap().len(), 1, "the gate was asked once");
+
+        let allow = Arc::new(PartGate(
+            Ok(GateOutcome::Continue),
+            Mutex::new(Vec::new()),
+            true,
+        ));
+        let (early, a, commits, state) = one_sync_part(Some(allow.clone()));
+        assert!(!early, "a gated part takes the synchronous path");
+        completed(a);
+        assert_eq!((commits, state), (1, PutState::Committed));
+        assert_eq!(allow.1.lock().unwrap().len(), 1, "the gate was asked once");
+
+        let (early, a, _, state) = one_sync_part(None);
+        assert!(early, "ALLOW: an ungated one-sync part is answered early");
+        let c = completed(a);
+        assert!(matches!(
+            c.outcome.as_ref().and_then(|o| o.kind.as_ref()),
+            Some(px::outcome::Kind::PartStaged(_))
+        ));
+        assert_eq!(state, PutState::Committed);
     }
 }
 

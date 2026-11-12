@@ -1085,6 +1085,7 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
 
 // S2.2 task 5b: the update route, and both routes and the operation read over the console channel
 mod channel;
+mod provider_edge;
 mod removal;
 mod revoke;
 mod updates;
