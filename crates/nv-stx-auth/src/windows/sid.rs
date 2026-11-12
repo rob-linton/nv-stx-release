@@ -138,8 +138,129 @@ impl fmt::Display for Sid {
     }
 }
 
+/// (S4.7, WP-D3-07 task 2) Why a SID's text form was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidTextError;
+
+impl fmt::Display for SidTextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a SID in its canonical text form")
+    }
+}
+
+impl core::error::Error for SidTextError {}
+
+/// A canonical decimal: `0`, or ASCII digits with no leading zero.
+fn canonical_decimal(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// (S4.7, WP-D3-07 task 2) Exactly the text [`Display`](fmt::Display) writes: `S-1-`, the authority in decimal below
+/// 2^32 or as `0x` and twelve upper-case hex digits at or above it, then 0..=15 decimal `u32` sub-authorities, every
+/// number without a leading zero. Anything else is refused, so text, binary and text again round-trip.
+impl core::str::FromStr for Sid {
+    type Err = SidTextError;
+
+    fn from_str(s: &str) -> Result<Sid, SidTextError> {
+        let rest = s.strip_prefix("S-1-").ok_or(SidTextError)?;
+        let mut parts = rest.split('-');
+        let a = parts.next().ok_or(SidTextError)?;
+        let value = match a.strip_prefix("0x") {
+            Some(hex) => {
+                let ok = hex.len() == 12
+                    && hex
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c));
+                let v = u64::from_str_radix(hex, 16).map_err(|_| SidTextError)?;
+                if !ok || v < (1 << 32) {
+                    return Err(SidTextError);
+                }
+                v
+            }
+            None => canonical_decimal(a)
+                .filter(|v| *v < (1 << 32))
+                .ok_or(SidTextError)?,
+        };
+        let mut authority = [0u8; 6];
+        authority.copy_from_slice(&value.to_be_bytes()[2..]);
+        let mut sub = Vec::with_capacity(MAX_SUB_AUTHORITIES);
+        for p in parts {
+            if sub.len() == MAX_SUB_AUTHORITIES {
+                return Err(SidTextError);
+            }
+            let v = canonical_decimal(p)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(SidTextError)?;
+            sub.push(v);
+        }
+        Sid::new(authority, &sub).ok_or(SidTextError)
+    }
+}
+
 impl fmt::Debug for Sid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Sid({self})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+    use super::*;
+
+    /// S4.7: the text form round-trips through `FromStr`, `encode_into` and `Display`. Oracles: MS-DTYP §2.4.2.1's
+    /// well-known `S-1-5-32-544` (BUILTIN\Administrators), whose binary form is written as a literal, and the 2^32
+    /// authority boundary. DENY every non-canonical spelling, on the same shapes.
+    #[test]
+    fn sid_text_round_trips_and_refuses_non_canonical_forms() {
+        let sid: Sid = "S-1-5-32-544".parse().unwrap();
+        let mut bin = Vec::new();
+        sid.encode_into(&mut bin);
+        assert_eq!(
+            bin,
+            [1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 0x02, 0, 0]
+        );
+        assert_eq!(Sid::decode(&bin).unwrap(), (sid, 16));
+        let fifteen = format!("S-1-5{}", "-4294967295".repeat(15));
+        for text in [
+            "S-1-5-32-544",
+            "S-1-0-0",
+            "S-1-5",
+            "S-1-4294967295-1",
+            "S-1-0x000100000000-7",
+            "S-1-0xFFFFFFFFFFFF-1",
+            "S-1-5-21-3623811015-3361044348-30300820-1013",
+            fifteen.as_str(),
+        ] {
+            let s: Sid = text.parse().expect(text);
+            assert_eq!(s.to_string(), text);
+        }
+        let sixteen = format!("S-1-5{}", "-1".repeat(16));
+        for bad in [
+            "",
+            "S-1-",
+            "S-2-5-32",
+            "s-1-5-32",
+            "S-1-05-32",
+            "S-1-5-032",
+            "S-1-5-",
+            "S-1--5",
+            "S-1-4294967296-1",
+            "S-1-0x0000FFFFFFFF-1",
+            "S-1-0xffffffffffff-1",
+            "S-1-0x1000000000000-1",
+            "S-1-5-4294967296",
+            "S-1-5-+1",
+            " S-1-5-1",
+            sixteen.as_str(),
+        ] {
+            assert_eq!(bad.parse::<Sid>(), Err(SidTextError), "{bad}");
+        }
     }
 }

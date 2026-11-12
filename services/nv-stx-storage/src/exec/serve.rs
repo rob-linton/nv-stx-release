@@ -2968,7 +2968,11 @@ impl<S: ExecSource> SessionExec<S> {
         // currency check reads it, and an absent bucket refuses)
         let bucket = match super::bucket::target_of(t) {
             Ok(BucketAdminTarget::Delete { bucket }) => Some(bucket),
-            Ok(BucketAdminTarget::Create { .. } | BucketAdminTarget::CreatePrincipal) => None,
+            Ok(
+                BucketAdminTarget::Create { .. }
+                | BucketAdminTarget::CreatePrincipal
+                | BucketAdminTarget::IdentityAdmin,
+            ) => None,
             Err(r) => return r.to_response(),
         };
         let view = self.view(scope, bucket);
@@ -2997,8 +3001,9 @@ impl<S: ExecSource> SessionExec<S> {
         let binding = &admitted.capability.body().binding;
         let name = match &binding.target {
             BucketAdminTarget::Create { name } => name,
-            // a Bucket target never verifies as a principal create (`target_of` never names one, and step 5 compares)
-            BucketAdminTarget::CreatePrincipal => {
+            // a Bucket target never verifies as a principal create or an identity-mapping operation (`target_of` never
+            // names one, and step 5 compares)
+            BucketAdminTarget::CreatePrincipal | BucketAdminTarget::IdentityAdmin => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
             }
             // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
@@ -3141,6 +3146,58 @@ impl<S: ExecSource> SessionExec<S> {
                 req,
             ))
         })
+    }
+
+    /// S4.7 (WP-D3-07 task 2, XO ruling (d)): the unary Put/Get/Delete/ListIdentityMappings. Admission
+    /// ([`super::bucket::admit_identity_mapping`]) verifies the kind 13 token (target `IdentityAdmin`, the target's
+    /// operation) and re-mints the context, as for a CreateTenantPrincipal; the `IdentityAdmin` metadata scope comes from
+    /// that context alone (`MetadataScope::for_identity_admin`); then [`super::identity_mapping::serve`] mints the
+    /// `CommitId` of a write, stamps a put's validity at the host's clock and runs CP-019's `identity_admin` call.
+    fn identity_mapping(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::IdentityMappingTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_identity_mapping(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: identity-mapping Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let md_scope = match MetadataScope::for_identity_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let host = &self.host;
+        let store = super::identity_mapping::Cp019Store {
+            authority: host.meta.authority(),
+            rt: &host.rt,
+        };
+        match super::identity_mapping::serve(&md_scope, host.stamp.unix_ms(), t, &store) {
+            Ok(completed) => ok_with(proto::response_envelope::Body::Completed(completed)),
+            Err(e) => {
+                let status = engine_status(&e);
+                // SEAM-18 INV-TEL-10: the code only, never the subject or the SID
+                tracing::info!(status = status.name(), code = %e.code(), "exec: identity-mapping operation refused");
+                failure(status, &e)
+            }
+        }
     }
 
     /// S4.6 writer locks: the unary WriterLock Acquire, Heartbeat, Release, Reconcile or Break. Admission
@@ -5329,6 +5386,10 @@ impl<S: ExecSource> SessionExec<S> {
         if let Some(px::target_identity::Kind::Principal(t)) = target {
             return self.principal(env, d, t, scope, received_at);
         }
+        // S4.7: nor does an identity-mapping operation (the namespace's SID realm)
+        if let Some(px::target_identity::Kind::IdentityMapping(t)) = target {
+            return self.identity_mapping(env, d, t, scope, received_at);
+        }
         // S4.6 writer locks: a kind 15 token has its own admission (verify_writer_lock), never the object rows
         if let Some(px::target_identity::Kind::WriterLock(t)) = target {
             return self.writer_lock(env, d, t, scope, received_at);
@@ -5345,7 +5406,8 @@ impl<S: ExecSource> SessionExec<S> {
             Some(
                 px::target_identity::Kind::Bucket(_)
                 | px::target_identity::Kind::Principal(_)
-                | px::target_identity::Kind::WriterLock(_),
+                | px::target_identity::Kind::WriterLock(_)
+                | px::target_identity::Kind::IdentityMapping(_),
             )
             | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
