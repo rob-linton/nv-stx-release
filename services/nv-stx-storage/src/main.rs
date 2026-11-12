@@ -82,6 +82,10 @@ mod drives;
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
 mod serve;
+// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
+#[cfg(feature = "bed-config-source")]
+mod time_sampler;
+mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;

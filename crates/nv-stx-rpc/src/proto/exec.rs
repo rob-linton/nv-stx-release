@@ -297,6 +297,17 @@ pub struct MetadataTarget {
     /// (S4.6 Object Lock slice 1) PUT_LEGAL_HOLD: [`LEGAL_HOLD_OFF`] or [`LEGAL_HOLD_ON`]; every other op: 0.
     #[prost(uint32, tag = "6")]
     pub legal_hold: u32,
+    /// (S4.6 Object Lock slice 2) PUT_RETENTION: [`RETENTION_MODE_NONE`] (clears), [`RETENTION_MODE_GOVERNANCE`] or
+    /// [`RETENTION_MODE_COMPLIANCE`]; every other op: 0.
+    #[prost(uint32, tag = "7")]
+    pub retention_mode: u32,
+    /// PUT_RETENTION: the RetainUntilDate in Unix ms, non-zero exactly when `retention_mode` is; every other op: 0.
+    #[prost(int64, tag = "8")]
+    pub retain_until_ms: i64,
+    /// PUT_RETENTION only: the lb authorized `s3:BypassGovernanceRetention` and the request carried the header; the
+    /// token must then carry `RETENTION_BYPASS`.
+    #[prost(bool, tag = "9")]
+    pub bypass_governance: bool,
 }
 
 /// `MetadataTarget.op`: PutObjectTagging (replace the version's tag set).
@@ -313,6 +324,18 @@ pub const METADATA_OP_GET_LEGAL_HOLD: u32 = 4;
 pub const LEGAL_HOLD_OFF: u32 = 1;
 /// `MetadataTarget.legal_hold` and `LegalHoldDone.status`: `ON`.
 pub const LEGAL_HOLD_ON: u32 = 2;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 2): PutObjectRetention, with a kind 14 `RETENTION` token (plus
+/// `RETENTION_BYPASS` when `bypass_governance`); the version may be a named one. Answered `Committed`.
+pub const METADATA_OP_PUT_RETENTION: u32 = 5;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 2): GetObjectRetention, with an `ObjectRead` token. Answered
+/// `RetentionDone`.
+pub const METADATA_OP_GET_RETENTION: u32 = 6;
+/// `MetadataTarget.retention_mode` and `RetentionDone.mode`: no retention.
+pub const RETENTION_MODE_NONE: u32 = 0;
+/// `MetadataTarget.retention_mode` and `RetentionDone.mode`: GOVERNANCE.
+pub const RETENTION_MODE_GOVERNANCE: u32 = 1;
+/// `MetadataTarget.retention_mode` and `RetentionDone.mode`: COMPLIANCE.
+pub const RETENTION_MODE_COMPLIANCE: u32 = 2;
 
 /// (S4.6 Object Lock slice 1) The legal hold a `GET_LEGAL_HOLD` read.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -323,6 +346,20 @@ pub struct LegalHoldDone {
     /// [`LEGAL_HOLD_OFF`] or [`LEGAL_HOLD_ON`].
     #[prost(uint32, tag = "2")]
     pub status: u32,
+}
+
+/// (S4.6 Object Lock slice 2) The retention a `GET_RETENTION` read.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RetentionDone {
+    /// 16-byte `InternalGenerationId` of the version read (the one dispatched).
+    #[prost(bytes = "vec", tag = "1")]
+    pub internal_generation: Vec<u8>,
+    /// [`RETENTION_MODE_NONE`], [`RETENTION_MODE_GOVERNANCE`] or [`RETENTION_MODE_COMPLIANCE`].
+    #[prost(uint32, tag = "2")]
+    pub mode: u32,
+    /// Unix ms, non-zero exactly when `mode` is.
+    #[prost(int64, tag = "3")]
+    pub retain_until_ms: i64,
 }
 
 /// (S1.14 task 3, pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR) A CreateTenantPrincipal
@@ -359,6 +396,10 @@ pub struct BucketTarget {
     /// REVOKE_GRANT (WP-D2-05 task 2 PR-2): the 16-byte `DestinationGrantId`; empty otherwise.
     #[prost(bytes = "vec", tag = "6")]
     pub grant_id: Vec<u8>,
+    /// (SEAM-21 slice 1) PUT_LIMITS: the generation the request's `If-Match` names (`"lim-<generation>"`; 0 for a
+    /// bucket with no limits document yet); 0 for every other op. Its `document` is the SEAM-21 JSON change.
+    #[prost(uint64, tag = "7")]
+    pub expected_generation: u64,
 }
 
 /// `BucketTarget.op`: CreateBucket.
@@ -377,6 +418,11 @@ pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
 pub const BUCKET_OP_CREATE_GRANT: u32 = 6;
 /// `BucketTarget.op`: RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the 16-byte `grant_id`.
 pub const BUCKET_OP_REVOKE_GRANT: u32 = 7;
+/// `BucketTarget.op`: GetBucketLimits (SEAM-21 slice 1, pilot): the bucket alone; answered with the limits view.
+pub const BUCKET_OP_GET_LIMITS: u32 = 8;
+/// `BucketTarget.op`: PutBucketLimits (SEAM-21 slice 1, pilot): the bucket, the JSON change in `document` and the
+/// `expected_generation`.
+pub const BUCKET_OP_PUT_LIMITS: u32 = 9;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -809,7 +855,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -842,6 +888,9 @@ pub mod outcome {
         /// (S4.6 Object Lock slice 1) A GetObjectLegalHold's answer.
         #[prost(message, tag = "8")]
         LegalHold(super::LegalHoldDone),
+        /// (S4.6 Object Lock slice 2) A GetObjectRetention's answer.
+        #[prost(message, tag = "9")]
+        Retention(super::RetentionDone),
     }
 }
 
@@ -950,6 +999,14 @@ pub struct BucketDone {
     /// (WP-D2-05 task 2 PR-2) CREATE_GRANT: the storage-minted 16-byte `DestinationGrantId`; empty for every other op.
     #[prost(bytes = "vec", tag = "3")]
     pub grant_id: Vec<u8>,
+    /// (SEAM-21 slice 1) GET_LIMITS: the bucket's limits view (SEAM-21 JSON, storage-rendered); empty for every other
+    /// op. A read commits nothing, so a `BucketDone` with a document carries no `commit_id`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub document: Vec<u8>,
+    /// (SEAM-21 slice 1) GET_LIMITS: the limits document's generation (0: none); PUT_LIMITS: the new generation
+    /// (at least 1); 0 for every other op.
+    #[prost(uint64, tag = "5")]
+    pub limits_generation: u64,
 }
 
 /// A committed multipart part record (pilot).

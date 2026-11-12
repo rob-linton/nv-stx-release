@@ -418,6 +418,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     // WP-D2-05 task 2 PR-2 (pilot): the destination-grant writes
     ("exec", "BucketTarget", "release_digest", 5),
     ("exec", "BucketTarget", "grant_id", 6),
+    // Slice 1 of SEAM-21 (pilot): the bucket-limits write's If-Match generation
+    ("exec", "BucketTarget", "expected_generation", 7),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),
@@ -433,6 +435,14 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Outcome", "legal_hold", 8),
     ("exec", "LegalHoldDone", "internal_generation", 1),
     ("exec", "LegalHoldDone", "status", 2),
+    // S4.6 Object Lock slice 2: PutObjectRetention / GetObjectRetention
+    ("exec", "MetadataTarget", "retention_mode", 7),
+    ("exec", "MetadataTarget", "retain_until_ms", 8),
+    ("exec", "MetadataTarget", "bypass_governance", 9),
+    ("exec", "Outcome", "retention", 9),
+    ("exec", "RetentionDone", "internal_generation", 1),
+    ("exec", "RetentionDone", "mode", 2),
+    ("exec", "RetentionDone", "retain_until_ms", 3),
     // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release
     ("exec", "TargetIdentity", "writer_lock", 11),
     ("exec", "WriterLockTarget", "op", 1),
@@ -507,6 +517,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketDone", "bucket", 1),
     ("exec", "BucketDone", "commit_id", 2),
     ("exec", "BucketDone", "grant_id", 3),
+    ("exec", "BucketDone", "document", 4),
+    ("exec", "BucketDone", "limits_generation", 5),
     ("exec", "Outcome", "principal", 6),
     ("exec", "PrincipalDone", "principal_id", 1),
     ("exec", "PrincipalDone", "access_key_id", 2),

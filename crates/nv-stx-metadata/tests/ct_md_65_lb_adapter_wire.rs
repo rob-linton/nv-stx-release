@@ -17,23 +17,26 @@
 
 use core::num::NonZeroU64;
 use nv_stx_metadata::lb_adapter::wire::{
-    decode_credential_answer, decode_lb_read_plan, decode_list_buckets, decode_list_buckets_answer,
-    decode_lookup_credential, decode_policy_state_answer, decode_read_policy_state,
-    decode_resolve_read, encode_credential_answer, encode_lb_read_plan, encode_list_buckets,
-    encode_list_buckets_answer, encode_lookup_credential, encode_policy_state_answer,
-    encode_read_policy_state, encode_resolve_read,
+    decode_credential_answer, decode_lb_read_plan, decode_limits_answer, decode_list_buckets,
+    decode_list_buckets_answer, decode_lookup_credential, decode_lookup_limits,
+    decode_policy_state_answer, decode_read_policy_state, decode_resolve_read,
+    encode_credential_answer, encode_lb_read_plan, encode_limits_answer, encode_list_buckets,
+    encode_list_buckets_answer, encode_lookup_credential, encode_lookup_limits,
+    encode_policy_state_answer, encode_read_policy_state, encode_resolve_read,
 };
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LIST_BUCKETS_MAX, LayoutTag,
-    LbReadPlan, LbVerifiedContext, ListBuckets, ListBucketsAnswer, ListedBucket, LookupCredential,
-    MembershipFact, NamespaceAuthorityView, PageSummary, PolicyStateAnswer, ReadAudit,
-    ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey, UserMetadataEntry,
+    LbReadPlan, LbVerifiedContext, LimitsAnswer, ListBuckets, ListBucketsAnswer, ListedBucket,
+    LookupCredential, LookupLimits, MembershipFact, NamespaceAuthorityView, PageSummary,
+    PolicyStateAnswer, QuotaScopeRef, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead,
+    SigningKey, UserMetadataEntry,
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
-    BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch,
-    PipelineGeneration, PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
+    BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration,
+    LimitsGeneration, NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
+    ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, InstanceId,
@@ -422,6 +425,33 @@ fn list_buckets_answer() -> ListBucketsAnswer {
     }
 }
 
+/// (SEAM-21 slice 1) The bucket's four rate terms at generation 2, built here from the SEAM-21 §3.5 LimitValue form and
+/// the slice-1 LimitTerms form (ceiling ‖ guaranteed u64 BE ‖ burst), independently of the reference: request_rate
+/// Max(100) with burst UpToCeiling (03 ‖ 100 ‖ 0 ‖ 02), the other three UnlimitedWithinParent with burst None
+/// (02 ‖ 0 ‖ 01).
+fn limits_answer(configured: bool) -> LimitsAnswer {
+    let default = || {
+        let mut t = vec![2];
+        t.extend_from_slice(&0u64.to_be_bytes());
+        t.push(1);
+        t
+    };
+    let mut rate = vec![3];
+    rate.extend_from_slice(&100u64.to_be_bytes());
+    rate.extend_from_slice(&0u64.to_be_bytes());
+    rate.push(2);
+    let b = QuotaScopeRef::Bucket(bucket());
+    LimitsAnswer {
+        terms: vec![
+            (b, 0x0010, if configured { rate } else { default() }),
+            (b, 0x0011, default()),
+            (b, 0x0012, default()),
+            (b, 0x0013, default()),
+        ],
+        limits_generation: configured.then(|| LimitsGeneration::new(2).unwrap()),
+    }
+}
+
 fn request_for(name: &str) -> ReadPolicyState {
     let only = |k: PolicyGuardKey| ReadPolicyState {
         guard_keys: vec![k],
@@ -587,6 +617,30 @@ fn run(c: &Case) -> Result<(), String> {
             assert_eq!(v, ListBuckets { ctx: ctx() }, "{}", c.name);
             assert_eq!(encode_list_buckets(&v).unwrap(), c.bytes, "{}", c.name);
         }
+        // Slice 1 of SEAM-21: LookupLimits (C2 method 6)
+        "lookup-limits" => {
+            let v = decode_lookup_limits(&c.bytes).map_err(e)?;
+            let scope = match c.name.as_str() {
+                "lookup-limits" => QuotaScopeRef::Bucket(bucket()),
+                "lookup-limits-namespace" => QuotaScopeRef::Namespace,
+                other => panic!("no expected value for {other}"),
+            };
+            assert_eq!(
+                v,
+                LookupLimits {
+                    ctx: ctx(),
+                    scopes: vec![scope]
+                },
+                "{}",
+                c.name
+            );
+            assert_eq!(encode_lookup_limits(&v).unwrap(), c.bytes, "{}", c.name);
+        }
+        "limits-answer" => {
+            let v = decode_limits_answer(&c.bytes).map_err(e)?;
+            assert_eq!(v, limits_answer(c.name == "limits-answer"), "{}", c.name);
+            assert_eq!(encode_limits_answer(&v).unwrap(), c.bytes, "{}", c.name);
+        }
         "list-buckets-answer" => {
             let v = decode_list_buckets_answer(&c.bytes).map_err(e)?;
             let want = match c.name.as_str() {
@@ -618,7 +672,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // cases (a request, a two-bucket and an empty answer) and 18 rejects (lb-*, lba-*, lba-zero-policy-generation
     // included); S4.6 slice 2 (field 7) adds two ok answers (Enabled, Suspended) and four rejects (pa-versioning-*,
     // pa-bucket-without-versioning)
-    assert_eq!((ok.len(), bad.len()), (26, 128), "case set changed");
+    // (SEAM-21 slice 1) LookupLimits (C2 method 6) adds four ok cases (two requests, a configured and a no-document
+    // answer) and 14 rejects (ll-*, la-*)
+    assert_eq!((ok.len(), bad.len()), (30, 142), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each

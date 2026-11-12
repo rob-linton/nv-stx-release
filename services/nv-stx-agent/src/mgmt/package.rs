@@ -999,6 +999,27 @@ impl PackageHost {
             .collect())
     }
 
+    /// Every non-terminal operation the store keeps in memory, newest first, and the ids of the operations marked
+    /// corrupt (S6-R18), for `GET /v1/recovery/evidence` (the folded store only; no journal read). `Err` while the
+    /// store is unreadable (S6-R18b).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pending_operations(
+        &self,
+    ) -> Result<(Vec<OperationRecord>, Vec<OperationId>), ()> {
+        let inner = self.lock();
+        if inner.ops.unreadable() {
+            return Err(());
+        }
+        let pending = inner
+            .ops
+            .newest()
+            .into_iter()
+            .filter(|r| !r.state.is_terminal())
+            .cloned()
+            .collect();
+        Ok((pending, inner.ops.corrupt_ids()))
+    }
+
     /// Whether the operations store is unreadable (S6-R18b): every operations GET is then a 500 to any session.
     pub(crate) fn operations_unreadable(&self) -> bool {
         self.lock().ops.unreadable()
@@ -2040,8 +2061,29 @@ impl PackageHost {
         }
     }
 
-    /// Before a new installation of `instance` journals anything (S2.2 M3, the XO's fail-closed ruling): a pending
-    /// revoke drain of the instance stops its provider now (`ProviderSet::preempt_drain`). True when nothing is pending
+    /// Hands the provider set a committed removal's `teardown` for `instance`'s `removed` record at `seq`, with the
+    /// removal's operation end (S2.2 task 5d-b-3, `ProviderSet::note_removal`); non-blocking. Unset (a test's store):
+    /// the end is told `NotStopped` at once (nothing will stop the provider here).
+    pub(crate) fn note_removal(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+        on_end: Option<super::providers::OnTeardownEnd>,
+    ) {
+        match self.providers.get() {
+            Some(set) => set.note_removal(instance, seq, mode, on_end),
+            None => {
+                if let Some(f) = on_end {
+                    f(super::providers::TeardownEnd::NotStopped);
+                }
+            }
+        }
+    }
+
+    /// Before a new installation of `instance` journals anything (S2.2 M3, the XO's fail-closed ruling; S2.2 task
+    /// 5d-b-3: a removal's drain too): a pending revoke or removal drain of the instance stops its provider now
+    /// (`ProviderSet::preempt_drain`). True when nothing is pending
     /// or the Stop executed; false refuses the installation. Unset (a test's store): true. Blocking.
     pub(crate) fn preempt_drain(&self, instance: &str) -> bool {
         self.providers

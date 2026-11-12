@@ -22,6 +22,10 @@
 //! - **Login (slice 1b):** the wire types of `POST /v1/recovery/challenges`, `POST /v1/recovery/sessions` and
 //!   `GET /v1/recovery` on `agent.recovery.local`, and the signed message's framing ([`login_message`]).
 //! - **key_id:** `"sha256:" + hex(SHA-256(public_key))`, derived and never stored; not a TypedId.
+//! - **Evidence (slice 2, rulings D118c-E1..E9):** the body of `GET /v1/recovery/evidence` ([`RecoveryEvidence`]). Every
+//!   section is an [`EvidenceSection`]: `{"available": true, "value": {...}}` when its source was read, else
+//!   `{"available": false, "reason": "<CODE>"}` with a registered, active SEAM-20 code name. A section is never empty or
+//!   missing. No section carries key bytes, a token, a nonce, a seal or a file path (E7).
 
 use core::fmt;
 
@@ -717,6 +721,8 @@ pub const RECOVERY_PATH: &str = "/v1/recovery";
 pub const RECOVERY_CHALLENGES_PATH: &str = "/v1/recovery/challenges";
 /// The session route (pre-authentication).
 pub const RECOVERY_SESSIONS_PATH: &str = "/v1/recovery/sessions";
+/// The evidence route (slice 2), behind the recovery session.
+pub const RECOVERY_EVIDENCE_PATH: &str = "/v1/recovery/evidence";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.
@@ -852,6 +858,252 @@ pub struct RecoveryStatus {
     pub operations: Vec<RecoveryOperationView>,
 }
 
+/// One section of [`RecoveryEvidence`]: the value read from its source, or why it could not be.
+///
+/// Serialized as `{"available": true, "value": {...}}` or `{"available": false, "reason": "<CODE>"}`; decoding refuses
+/// any other combination, an unknown member, and a reason that is not an active registered SEAM-20 code name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvidenceSection<T> {
+    /// The source was read.
+    Available(T),
+    /// The source was not read; `reason` is a registered code name.
+    Unavailable {
+        /// An active registered SEAM-20 code name (`ERR_DEPENDENCY_UNAVAILABLE`, `ERR_FEATURE_PLANNED`, ...).
+        reason: String,
+    },
+}
+
+impl<T> EvidenceSection<T> {
+    /// The section for a source that was not read, refused with `code`; a code this build does not know renders as
+    /// `ERR_INTERNAL`, never as an empty reason.
+    #[must_use]
+    pub fn unavailable(code: nv_stx_errors::ErrorCode) -> Self {
+        let reason = code
+            .name()
+            .or_else(|| nv_stx_errors::err::ERR_INTERNAL.name())
+            .unwrap_or("ERR_INTERNAL")
+            .to_owned();
+        Self::Unavailable { reason }
+    }
+
+    /// Whether the source was read.
+    #[must_use]
+    pub const fn is_available(&self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+}
+
+impl<T: Serialize> Serialize for EvidenceSection<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("EvidenceSection", 2)?;
+        match self {
+            Self::Available(v) => {
+                st.serialize_field("available", &true)?;
+                st.serialize_field("value", v)?;
+            }
+            Self::Unavailable { reason } => {
+                st.serialize_field("available", &false)?;
+                st.serialize_field("reason", reason)?;
+            }
+        }
+        st.end()
+    }
+}
+
+/// The wire form [`EvidenceSection`] decodes through.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceSectionWire<T> {
+    available: bool,
+    #[serde(default = "Option::default")]
+    value: Option<T>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for EvidenceSection<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let w = EvidenceSectionWire::<T>::deserialize(d)?;
+        match (w.available, w.value, w.reason) {
+            (true, Some(v), None) => Ok(Self::Available(v)),
+            (false, None, Some(reason)) => {
+                let registered = nv_stx_errors::registry::lookup_name(&reason)
+                    .is_some_and(|e| e.status() == nv_stx_errors::registry::CodeStatus::Active);
+                if registered {
+                    Ok(Self::Unavailable { reason })
+                } else {
+                    Err(D::Error::custom(
+                        "an evidence section's reason is not an active registered code name",
+                    ))
+                }
+            }
+            _ => Err(D::Error::custom(
+                "an evidence section is {available: true, value} or {available: false, reason}",
+            )),
+        }
+    }
+}
+
+/// The host journal in [`RecoveryEvidence`]: what the journal's own in-memory state says, no scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalEvidence {
+    pub writable: bool,
+    /// The audit reserve tier (SEAM-18 §3.9), its lowercase name, `unknown` when the journal cannot say.
+    pub audit_tier: String,
+    /// The last committed frame's `seq`, a decimal string; `"0"` for an empty journal.
+    pub last_seq: String,
+    /// The frames the journal holds in its live segments (compacted audit excluded), a decimal string.
+    pub live_records: String,
+    /// The state share's used and budget bytes; `null` when the journal cannot say.
+    pub state_share: Option<StateShareEvidence>,
+}
+
+/// The journal's state share in [`JournalEvidence`], decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateShareEvidence {
+    pub used_bytes: String,
+    pub budget_bytes: String,
+}
+
+/// The node's identity and mode in [`RecoveryEvidence`] (SEAM-19 §3.21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityEvidence {
+    pub node_id: String,
+    /// The SEAM-19 §3.21 mode's wire name (`production`, `development`, or a transitional state).
+    pub mode: String,
+    /// A decimal string; `"1"` for a node that never entered development.
+    pub development_epoch: String,
+}
+
+/// The `0x8013 IdentityFloors` values in [`RecoveryEvidence`] (SEAM-13 §3.3). Generations are decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorsEvidence {
+    pub node_id: String,
+    pub cluster_id: Option<String>,
+    pub key_epoch: String,
+    /// The SEAM-13 §3.5 fingerprint of the current `MK` over `node_id` (a digest; never the key).
+    pub mk_fingerprint: String,
+    pub development_epoch: String,
+    pub mode: String,
+    pub trust_bundle_generation: Option<String>,
+    pub revocation_feed_generation: Option<String>,
+    /// The last accepted admission generation per role, in role-code order.
+    pub role_admission: Vec<RoleAdmissionFloor>,
+}
+
+/// One role's admission floor in [`FloorsEvidence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAdmissionFloor {
+    /// The SEAM-02 `ServiceRole` code.
+    pub role_code: u16,
+    pub generation: String,
+}
+
+/// The installed providers in [`RecoveryEvidence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidersEvidence {
+    pub providers: Vec<ProviderEvidence>,
+    /// The latest `0x8032` installation record of each hosted instance that has one, in instance order.
+    pub installations: Vec<InstallationEvidence>,
+}
+
+/// One provider process in [`ProvidersEvidence`], as the services list reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEvidence {
+    /// The SEAM-19 §3.2 service name (`nv-stx-provider@<instance>`).
+    pub name: String,
+    /// The artifact digest of the instance's latest installation record; `null` while it has none.
+    pub release: Option<String>,
+    /// `running`, `unavailable` or `not_installed`.
+    pub state: String,
+}
+
+/// One hosted instance's latest installation record (`0x8032`) in [`ProvidersEvidence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationEvidence {
+    /// The `InstallationId` text.
+    pub installation_id: String,
+    /// The hosted provider instance (SEAM-19 `HOSTABLE_PROVIDERS`).
+    pub instance: String,
+    /// The release's `ArtifactDigest`.
+    pub artifact_digest: String,
+    /// The installation generation, a decimal string.
+    pub generation: String,
+    /// `activating`, `active`, `failed`, `removed` or `revoked`.
+    pub state: String,
+    /// The registered code of a `failed` installation; `null` otherwise.
+    pub dep_code: Option<String>,
+}
+
+/// The pending operations in [`RecoveryEvidence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingOperationsEvidence {
+    /// The non-terminal operations of the operations store, newest first.
+    pub operations: Vec<PendingOperation>,
+    /// The operations marked corrupt (their records do not decode), by id only: never a payload. Listed so evidence
+    /// never hides a broken operation behind `available: true`.
+    pub corrupt_operations: Vec<CorruptOperation>,
+    /// The number of entries in `corrupt_operations`, as a decimal string.
+    pub corrupt_count: String,
+    /// The core upgrade in progress, from its own source.
+    pub core_upgrade: EvidenceSection<PendingOperation>,
+}
+
+/// One operation marked corrupt in [`PendingOperationsEvidence`]: its id and the marker, nothing of its record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorruptOperation {
+    /// The `op_` id.
+    pub id: String,
+    /// Always `true`.
+    pub corrupt: bool,
+}
+
+/// One pending operation in [`PendingOperationsEvidence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingOperation {
+    /// The snake_case operation kind.
+    pub kind: String,
+    pub id: String,
+    /// The snake_case state.
+    pub state: String,
+}
+
+/// The last admission in [`RecoveryEvidence`]. The agent holds no admission record yet, so this section is
+/// `available: false`; the members arrive with the slice that gives the agent an admission source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionEvidence {}
+
+/// The 200 of `GET /v1/recovery/evidence` (SEAM-17 §3.19 Evidence row): journal state, identity, floors, provider and
+/// install states, pending operations and the last admission, each read or refused on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryEvidence {
+    pub node_id: String,
+    pub collected_at: crate::meta::Rfc3339Millis,
+    /// The recovery session that collected it.
+    pub session: RecoverySessionRef,
+    pub journal: EvidenceSection<JournalEvidence>,
+    pub identity: EvidenceSection<IdentityEvidence>,
+    pub floors: EvidenceSection<FloorsEvidence>,
+    pub providers: EvidenceSection<ProvidersEvidence>,
+    pub pending_operations: EvidenceSection<PendingOperationsEvidence>,
+    pub last_admission: EvidenceSection<AdmissionEvidence>,
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -895,6 +1147,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// E2: a section is `{available: true, value}` or `{available: false, reason}` and nothing else. DENY: both
+    /// members, neither, a value beside `false`, an unknown member, an unregistered reason, a retired code name.
+    /// ALLOW: both forms round-trip, and `unavailable` writes the code's registered name.
+    #[test]
+    fn evidence_sections_are_a_value_or_a_registered_reason() {
+        type S = EvidenceSection<StateShareEvidence>;
+        let ok = S::Available(StateShareEvidence {
+            used_bytes: "1".into(),
+            budget_bytes: "2".into(),
+        });
+        let text = serde_json::to_string(&ok).unwrap();
+        assert_eq!(
+            text,
+            r#"{"available":true,"value":{"used_bytes":"1","budget_bytes":"2"}}"#
+        );
+        assert_eq!(serde_json::from_str::<S>(&text).unwrap(), ok);
+        let no = S::unavailable(nv_stx_errors::err::ERR_FEATURE_PLANNED);
+        let text = serde_json::to_string(&no).unwrap();
+        assert_eq!(
+            text,
+            r#"{"available":false,"reason":"ERR_FEATURE_PLANNED"}"#
+        );
+        assert_eq!(serde_json::from_str::<S>(&text).unwrap(), no);
+        assert!(!no.is_available() && ok.is_available());
+        let retired = nv_stx_errors::registry::entries()
+            .find(|e| e.status() == nv_stx_errors::registry::CodeStatus::Retired)
+            .map(|e| e.name().to_owned());
+        let mut bad = vec![
+            r#"{"available":true}"#.to_owned(),
+            r#"{"available":false}"#.to_owned(),
+            r#"{"available":true,"value":{"used_bytes":"1","budget_bytes":"2"},"reason":"ERR_INTERNAL"}"#.to_owned(),
+            r#"{"available":false,"value":{"used_bytes":"1","budget_bytes":"2"},"reason":"ERR_INTERNAL"}"#.to_owned(),
+            r#"{"available":false,"reason":"ERR_INTERNAL","note":1}"#.to_owned(),
+            r#"{"available":false,"reason":"ERR_NOT_A_CODE"}"#.to_owned(),
+            r#"{"available":false,"reason":""}"#.to_owned(),
+            r#"{"value":{"used_bytes":"1","budget_bytes":"2"}}"#.to_owned(),
+        ];
+        if let Some(r) = retired {
+            bad.push(format!(r#"{{"available":false,"reason":"{r}"}}"#));
+        }
+        for b in &bad {
+            assert!(serde_json::from_str::<S>(b).is_err(), "{b}");
+        }
     }
 
     /// R1: a minted principal lands on every key without one, a carried key keeps its own, and a key removed and added

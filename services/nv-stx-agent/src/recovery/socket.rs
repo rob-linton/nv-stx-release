@@ -10,14 +10,17 @@
 //!   two login `POST`s, by `Content-Length`, at most 16 KiB.
 //! - **Order** (R3): head refusals; the two pre-authentication `POST`s; the bearer (anything but a valid `nvx1v_` for
 //!   `Recovery(this node)` is 401); `route::resolve` (no row: concealed 404; a row of another class: 421
-//!   `MGT_AUTHORITY_MISMATCH`); a reserved Recovery row: 501 `ERR_FEATURE_PLANNED`; the handler.
+//!   `MGT_AUTHORITY_MISMATCH`); a reserved Recovery row: 501 `ERR_FEATURE_PLANNED`; the handler (`GET /v1/recovery`,
+//!   or `GET /v1/recovery/evidence` since slice 2), which runs the policy standing check first.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nv_stx_errors::{ErrorCode, auz, err, mgt};
-use nv_stx_mgmt_api::recovery::{RECOVERY_CHALLENGES_PATH, RECOVERY_PATH, RECOVERY_SESSIONS_PATH};
+use nv_stx_mgmt_api::recovery::{
+    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH, RECOVERY_SESSIONS_PATH,
+};
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix, read_group_gid};
 use nv_stx_net::error::NetError;
@@ -271,6 +274,9 @@ fn authenticated(host: &ClaimHost, method: &str, target: &str, headers: &Headers
         }
         RouteClass::Recovery { stage: None } if path == RECOVERY_PATH => {
             login::status(host, &session)
+        }
+        RouteClass::Recovery { stage: None } if path == RECOVERY_EVIDENCE_PATH => {
+            super::evidence::evidence(host, &session)
         }
         RouteClass::Recovery { stage: None } => {
             Reply::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND))

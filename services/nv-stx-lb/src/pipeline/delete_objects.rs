@@ -283,12 +283,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant: b.grant,
             restriction: b.restriction,
             version_selected: false,
+            bypass_requested: false,
         };
-        // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe
+        // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe.
+        // nv-stx2's card profile (10 November 2026: two serial reads per key, 41.6 ms): the entries share the PutObject
+        // bucket hint, so the first entry's read #1 names the bucket and every later entry makes one read, of exactly
+        // read #2's keys at its own stripe; the hint decides nothing (authz::read_policy_state_hinted)
         let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));
-        let answer = authz::read_policy_state(&self.meta, &header, b.ev, bucket, Some(key))
-            .await
-            .map_err(refused)?;
+        let answer = authz::read_policy_state_hinted(
+            &self.bucket_hints,
+            &self.meta,
+            &header,
+            b.ev,
+            bucket,
+            Some(key),
+        )
+        .await
+        .map_err(refused)?;
         let decided = authz::decide(&parts, &answer).map_err(refused)?;
         #[cfg(test)]
         self.probe

@@ -81,6 +81,7 @@ mod multipart;
 pub(crate) mod put_admit;
 mod relay;
 pub(crate) mod render;
+mod retention;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
@@ -153,7 +154,14 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectLegalHold and GetObjectLegalHold likewise (S4.6 Object Lock slice 1): their oracles are CP-021's
 /// `put_object_legal_hold_args` and `get_object_legal_hold_args`; the named or current version is resolved, then one
 /// `Metadata` dispatch (`legal_hold`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 39] = [
+/// PutObjectRetention and GetObjectRetention likewise (S4.6 Object Lock slice 2): CP-021's `put_object_retention_args`
+/// and `get_object_retention_args`, then one `Metadata` dispatch (`retention`).
+/// GetBucketLimits and PutBucketLimits likewise (SEAM-21 slice 1, pilot): their oracles are CP-021's
+/// `get_bucket_limits_args` and `put_bucket_limits_args` (a PUT names exactly one `If-Match`), authorized on the bucket
+/// target for its owner alone, and dispatched as `Bucket` targets: storage renders the view, or checks the change
+/// against its dimension registry and commits it. The production registry enforces no dimension, so every PUT is
+/// storage's 501 `ADM_DIMENSION_UNSUPPORTED` (SEAM-21 INV-ADM-17) until a later slice enforces one.
+pub(crate) const SERVED: [S3OperationId; 43] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -193,6 +201,10 @@ pub(crate) const SERVED: [S3OperationId; 39] = [
     S3OperationId::GetObjectLegalHold,
     S3OperationId::WriterLockReconcile,
     S3OperationId::WriterLockBreak,
+    S3OperationId::PutObjectRetention,
+    S3OperationId::GetObjectRetention,
+    S3OperationId::GetBucketLimits,
+    S3OperationId::PutBucketLimits,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -760,6 +772,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3OperationId::GetObjectLegalHold => {
                 nv_stx_cp_021_s3::adapter::get_object_legal_hold_args(&p).map(|_| ())
             }
+            // S4.6 Object Lock slice 2: likewise
+            S3OperationId::PutObjectRetention => {
+                nv_stx_cp_021_s3::adapter::put_object_retention_args(&p).map(|_| ())
+            }
+            S3OperationId::GetObjectRetention => {
+                nv_stx_cp_021_s3::adapter::get_object_retention_args(&p).map(|_| ())
+            }
             S3OperationId::DeleteObjectTagging => {
                 nv_stx_cp_021_s3::adapter::delete_object_tagging_args(&p)
             }
@@ -806,6 +825,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Ok(grant) => Some(create_bucket::BucketWrite::RevokeGrant(grant)),
                     Err(e) => return fail(e, Stage::Parse),
                 }
+            }
+            // Slice 1 of SEAM-21: GetBucketLimits has DeleteBucket's head; PutBucketLimits a bounded body and exactly one
+            // `If-Match` naming a limits ETag (none: 403 precondition required; two or another form: 412), each before
+            // any lookup. A PUT's change is read after the decision (`limits_body`)
+            S3OperationId::GetBucketLimits => {
+                match nv_stx_cp_021_s3::bucket::get_bucket_limits_args(&p) {
+                    Ok(()) => Some(create_bucket::BucketWrite::GetLimits),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::PutBucketLimits => {
+                if let Err(e) = nv_stx_cp_021_s3::bucket::put_bucket_limits_args(&p) {
+                    return fail(e, Stage::Parse);
+                }
+                None
             }
             _ => None,
         };
@@ -939,6 +973,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 grant: verified.grant,
                 restriction: verified.restriction.as_ref(),
                 version_selected: false,
+                bypass_requested: false,
             };
             let decided = match authz::read_namespace_policy_state(&self.meta, &header, ev).await {
                 Ok(answer) => authz::decide_namespace(&parts, &answer),
@@ -1110,6 +1145,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             // S4.6 slice 3a: the same test the error target uses (`ErrorTarget::for_request`), so a version read is
             // decided, and refused, as one
             version_selected: p.version_selected(),
+            // S4.6 Object Lock slice 2 (the SEAM-14 owner's condition 1): the bypass header, read once, by CP-021, and
+            // only for a PutObjectRetention; the lb never reads the raw header again
+            bypass_requested: p.op() == S3OperationId::PutObjectRetention
+                && nv_stx_cp_021_s3::retention::bypass_governance(&p),
         };
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
@@ -1406,8 +1445,28 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
+                // Slice 1 of SEAM-21: PutBucketLimits' change is read and parsed after the owner's decision, so a malformed
+                // one is 400 whatever storage's registry enforces
+                let grant_write = if p.op() == S3OperationId::PutBucketLimits {
+                    let Some(key) = body_key.as_ref() else {
+                        tracing::error!(
+                            "a PutBucketLimits reached its body without a re-fetched grant"
+                        );
+                        return fail(
+                            S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                            Stage::Relay,
+                        );
+                    };
+                    match Box::pin(self.limits_body(&p, ev, &header, key, body)).await {
+                        Ok(write) => Some(write),
+                        Err(e) => return fail(e, Stage::Relay),
+                    }
+                } else {
+                    grant_write
+                };
                 // 8c''. WP-D2-05 task 2 PR-2: a destination-grant write, after the bucket owner's decision; one unary
-                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed
+                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed. SEAM-21 slice 1: the two
+                // bucket-limits operations likewise (storage renders the view or commits the change)
                 if let Some(write) = grant_write {
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
@@ -1510,6 +1569,19 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.legal_hold(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
+                } else if matches!(
+                    p.op(),
+                    S3OperationId::PutObjectRetention | S3OperationId::GetObjectRetention
+                ) {
+                    // S4.6 Object Lock slice 2: resolved, then one unary Metadata dispatch, never relayed
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    Box::pin(self.retention(&exec, r, body))
+                        .await
+                        .map(relay::Relayed::Response)
                 } else if writer_lock::is_lock_op(p.op()) {
                     // S4.6 writer locks: one unary WriterLock dispatch, never relayed
                     let Some(pool) = self.exec.as_ref() else {
@@ -1552,6 +1624,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
                     // S4.6 Object Lock slice 1: likewise never decided from the cache
                     S3OperationId::PutObjectLegalHold | S3OperationId::GetObjectLegalHold => false,
+                    // S4.6 Object Lock slice 2: likewise
+                    S3OperationId::PutObjectRetention | S3OperationId::GetObjectRetention => false,
                     // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
                     S3OperationId::WriterLockAcquire
                     | S3OperationId::WriterLockHeartbeat

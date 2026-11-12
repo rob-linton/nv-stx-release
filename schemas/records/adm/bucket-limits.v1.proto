@@ -1,0 +1,40 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.5, §3.8.3 (OD-ADM-10) record body for a bucket's configured limits (SEAM-21 slice 1): SEAM-03
+// BucketConfigDocument `0x0A`, keyed `(bucket_id:id128, config_kind:u16)` with `config_kind` 0x0100 (SEAM-03 §3.4.4
+// reserves it for bucket limits), `schema_id` 0x1501 (the first allocation in SEAM-21's 0x15xx range, a pilot
+// allocation), `schema_version` 1. The SEAM-03 §3.6.11 row and the key-layout `schemas` entry are owed in the daily
+// docs PR (key-layout.v1.toml is generated from the SEAM-03 document).
+//
+// The Rust mirror is `nv-stx-metadata::records::bucket_limits` (hand-written; nv-stx-metadata holds the SEAM-21 forms
+// as plain bytes and checks their shape, OD-MD-25). CP-019 writes and reads it; nv-stx-admission decodes the terms.
+//
+// Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
+// - bucket: 16 bytes, not all zero, equal to the key's bucket_id.
+// - limits_generation: >= 1; each write advances it by exactly one. The document's ETag is "lim-<generation>", and a
+//   bucket with no document has ETag "lim-0". A document whose entries are all removed stays (empty), so a generation
+//   is never reused.
+// - entries: at most 64, `dimension` strictly ascending (unique), each a SEAM-21 §3.4 code in 1..=0xFFFF; an absent
+//   dimension takes the SEAM-21 registry default (§3.5).
+// - ceiling: the SEAM-21 §3.5 LimitValue record form (tag 1 Disabled or 2 UnlimitedWithinParent alone; tag 3 Max and a
+//   u64 big-endian); tag 0 and every other tag are refused (INV-ADM-16).
+// - burst: the SEAM-21 BurstPolicy record form (INVENTED in slice 1: tag 1 None or 2 UpToCeiling alone; tag 3 Max and
+//   a u64 big-endian); tag 0 and every other tag are refused.
+// - guaranteed: 0 = none (slice 1 accepts only 0: no guarantee ledger yet, SEAM-21 §3.17.1).
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+message BucketLimitEntry {
+  uint32 dimension = 1;   // SEAM-21 §3.4 DimensionCode
+  bytes ceiling = 2;      // LimitValue record form, 1 or 9 bytes
+  uint64 guaranteed = 3;  // 0 = none
+  bytes burst = 4;        // BurstPolicy record form, 1 or 9 bytes
+}
+
+message BucketLimitsDocument {
+  bytes bucket = 1;                       // BucketId
+  uint64 limits_generation = 2;           // >= 1
+  repeated BucketLimitEntry entries = 3;  // <= 64, dimension strictly ascending
+}

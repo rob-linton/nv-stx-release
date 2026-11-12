@@ -340,12 +340,12 @@ pub struct PutBucketPolicyRequest<'a> {
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
-fn refuse(code: nv_stx_errors::ErrorCode) -> MdError {
+pub(crate) fn refuse(code: nv_stx_errors::ErrorCode) -> MdError {
     NvStxError::builder(code).build()
 }
 
 /// SEAM-03 §3.6.1 (0.32): a bucket-admin transaction runs only under a `BucketAdmin` scope of its own operation.
-fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> {
+pub(crate) fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> {
     // SEAM-03 INV-MD-02: the purpose and operation come from the kernel-minted context only; any other scope opens
     // nothing
     if scope.purpose() != ScopePurpose::BucketAdmin || scope.operation() != Some(op) {
@@ -358,7 +358,7 @@ fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> 
 /// names an object publication (bucket, key, generation); a bucket-admin commit has no object, so its key is empty and
 /// its `generation` carries the bucket's ID bytes (the body requires a non-zero 16-byte value there). A reconciler
 /// reads only whether the `CommitId`'s marker exists.
-fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
+pub(crate) fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
     PublicationMarker {
         commit_id: commit_id.as_bytes().to_vec(),
         outcome: MarkerOutcome::Committed as i32,
@@ -369,7 +369,7 @@ fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
     }
 }
 
-fn integrity(what: &'static str) -> MdError {
+pub(crate) fn integrity(what: &'static str) -> MdError {
     // SEAM-18 INV-TEL-10: the bucket name is customer data and is never logged; the check names itself
     tracing::error!(check = what, "bucket admin found malformed bucket state");
     MdCodecError::ValueMalformed(what).into()
@@ -961,4 +961,4 @@ where
 
 #[cfg(test)]
 #[path = "bucket_admin_tests.rs"]
-mod tests;
+pub(crate) mod tests;

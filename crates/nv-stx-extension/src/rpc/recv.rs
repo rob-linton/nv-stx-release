@@ -247,6 +247,33 @@ pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
     Ok(v)
 }
 
+/// The args of host method 0x0002 `describe` (`DescribeArgs`), read in place from a `HOST_CALL`'s `args` (S3.2,
+/// WP-D2-02).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescribeArgsView<'a> {
+    /// Field 1, the `HandleRef`, borrowed.
+    pub source_handle: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `DescribeArgs` body.
+pub fn read_describe_args(body: &[u8]) -> R<DescribeArgsView<'_>> {
+    let mut v = DescribeArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.source_handle = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
 /// The args of host method 0x0006 `state_get` (`StateGetArgs`), read in place from a `HOST_CALL`'s `args` (WP-D2-02
 /// slice 5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

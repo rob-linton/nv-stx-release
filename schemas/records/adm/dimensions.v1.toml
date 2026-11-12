@@ -1,0 +1,204 @@
+# x-nv-stx-seam: SEAM-21
+# x-nv-stx-seam-version: 1.0
+#
+# SEAM-21 §3.4 dimension registry, the machine-readable form of the §3.4 table (SEAM-21 slice 1, bucket limits).
+# Codes are append-only and never reused. `crates/nv-stx-admission/src/dims.rs` `ROWS` mirrors this file and
+# `crates/nv-stx-admission/tests/ct_adm_dimensions.rs` holds the two equal, row by row.
+#
+# Fields: `code` (u16), `name` (the JSON spelling), `unit`, `kind` (stock | flow | concurrency | class | report |
+# counter), `scopes` (T tenant, N namespace, B bucket, P principal), `default` (the §3.5 ceiling of an absent key:
+# `disabled` for the opt-in counts, `unlimited_within_parent` otherwise; guaranteed 0 and burst none in every case).
+# `report` and `counter` rows are never settable ceilings. Whether a dimension is enforced is a property of the
+# binary and its stage (`DimensionRegistry`), not of this file: in slice 1 the production registry enforces none.
+
+[[dimension]]
+code = 0x0001
+name = "logical_live_bytes"
+unit = "bytes"
+kind = "stock"
+scopes = ["T", "N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0002
+name = "logical_retained_bytes"
+unit = "bytes"
+kind = "stock"
+scopes = ["T", "N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0003
+name = "logical_staged_bytes"
+unit = "bytes"
+kind = "stock"
+scopes = ["T", "N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0004
+name = "logical_total_bytes"
+unit = "bytes"
+kind = "stock"
+scopes = ["T", "N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0005
+name = "object_count"
+unit = "objects"
+kind = "stock"
+scopes = ["T", "N", "B", "P"]
+default = "disabled"
+
+[[dimension]]
+code = 0x0006
+name = "bucket_count"
+unit = "buckets"
+kind = "stock"
+scopes = ["T", "N", "P"]
+default = "disabled"
+
+[[dimension]]
+code = 0x0007
+name = "metadata_index_bytes"
+unit = "bytes"
+kind = "stock"
+scopes = ["T", "N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0008
+name = "multipart_uploads"
+unit = "in-progress uploads"
+kind = "stock"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0009
+name = "active_writer_locks"
+unit = "locks"
+kind = "stock"
+scopes = ["N", "B"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0010
+name = "request_rate"
+unit = "requests/s"
+kind = "flow"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0011
+name = "request_concurrency"
+unit = "requests"
+kind = "concurrency"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0012
+name = "ingress_rate"
+unit = "bytes/s"
+kind = "flow"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0013
+name = "egress_rate"
+unit = "bytes/s"
+kind = "flow"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0020
+name = "plugin_jobs"
+unit = "concurrent jobs/invocations"
+kind = "concurrency"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0021
+name = "plugin_cpu"
+unit = "millicores"
+kind = "concurrency"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0022
+name = "plugin_memory_bytes"
+unit = "bytes"
+kind = "concurrency"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0023
+name = "plugin_scratch_bytes"
+unit = "bytes"
+kind = "concurrency"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0024
+name = "registered_memory_bytes"
+unit = "bytes"
+kind = "concurrency"
+scopes = ["N"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0025
+name = "background_jobs"
+unit = "concurrent jobs"
+kind = "concurrency"
+scopes = ["N", "B"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0030
+name = "allowed_classes"
+unit = "class codes"
+kind = "class"
+scopes = ["T", "N", "B"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0100
+name = "physical_bytes"
+unit = "bytes"
+kind = "report"
+scopes = ["T", "N", "B"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0101
+name = "request_count"
+unit = "requests"
+kind = "counter"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0102
+name = "ingress_bytes"
+unit = "bytes"
+kind = "counter"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"
+
+[[dimension]]
+code = 0x0103
+name = "egress_bytes"
+unit = "bytes"
+kind = "counter"
+scopes = ["N", "B", "P"]
+default = "unlimited_within_parent"

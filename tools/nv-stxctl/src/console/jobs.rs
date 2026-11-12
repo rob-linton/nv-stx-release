@@ -24,6 +24,10 @@
 //!
 //!   The instance is `[a-z][a-z0-9-]{0,63}` (the card's `target_instance` shape; the card decides which instances it
 //!   hosts). A flag of another action, a missing one or a malformed value is a usage error before any connection.
+//! - WP-D1-14 task 3: `console deploy … --wait[=<seconds>]` then polls `GET /v1/system/deployment-jobs/{dj}` every
+//!   second until the job is `completed` (exit 0) or `failed`/`cancelled` (the first unsuccessful card's
+//!   `error_code`'s exit), printing the final job, for at most the limit (bare `--wait`: the node verbs' default; else
+//!   1..=3600 s). A job still running at the limit, or a lost poll, is `outcome_unknown` (12) with the job ID printed.
 //! - `console jobs list`: `GET /v1/system/deployment-jobs`.
 //! - `console jobs show <dj_…>`: `GET /v1/system/deployment-jobs/{dj}`, the job with its per-card rollout states.
 //! - `console jobs devices <dj_…>`: `GET /v1/system/deployment-jobs/{dj}/devices`, the per-card states only.
@@ -33,6 +37,7 @@
 //! job changes an installation, and only through the card's own routes.
 
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::{Effect, registry};
@@ -56,6 +61,8 @@ pub(crate) enum JobsCommand {
         action: DeployAction,
         /// `None`: generated at run time.
         key: Option<String>,
+        /// `--wait`: poll the job to a terminal state for at most this long.
+        wait: Option<Duration>,
     },
     /// `jobs list`.
     List,
@@ -130,6 +137,8 @@ pub(crate) struct DeployFlags<'a> {
     pub(crate) installation: Option<&'a str>,
     pub(crate) desired: Option<&'a str>,
     pub(crate) if_match: Option<&'a str>,
+    /// The `--wait[=<seconds>]` token.
+    pub(crate) wait: Option<&'a str>,
 }
 
 /// The `set_state` values of `desired_state` (SEAM-17 §3.14.3 `DesiredState`; `removed` is a later slice).
@@ -294,11 +303,13 @@ pub(crate) fn parse_deploy(digest: &str, flags: &DeployFlags<'_>) -> Result<Jobs
                 })
         })
         .transpose()?;
+    let wait = flags.wait.map(crate::remote::wait_limit).transpose()?;
     Ok(JobsCommand::Deploy {
         artifact: digest.to_owned(),
         node_id,
         action,
         key,
+        wait,
     })
 }
 
@@ -390,10 +401,11 @@ pub(crate) fn run(
             node_id,
             action,
             key,
+            wait,
         } => {
             return deploy(
                 c,
-                (artifact, node_id, action, key.as_deref()),
+                (artifact, node_id, action, key.as_deref(), *wait),
                 host,
                 token,
                 out,
@@ -416,7 +428,13 @@ pub(crate) fn run(
 
 fn deploy(
     c: &ConsoleRemote,
-    (artifact, node_id, action, key): (&str, &str, &DeployAction, Option<&str>),
+    (artifact, node_id, action, key, wait): (
+        &str,
+        &str,
+        &DeployAction,
+        Option<&str>,
+        Option<Duration>,
+    ),
     host: &str,
     token: Option<&str>,
     out: &mut impl Write,
@@ -446,6 +464,26 @@ fn deploy(
         // the job may have been recorded: replay with the same key
         Err(f) => return failed(host, &f, true, err),
     };
+    let started = Instant::now();
+    if let Some(limit) = wait
+        && (200..300).contains(&status)
+        && refused_at_create(&b).is_none()
+    {
+        let Some(dj) = job_id(&b) else {
+            let _ = answer(c, host, status, &b, out, err);
+            let _ = writeln!(
+                err,
+                "nv-stxctl: the console's answer names no deployment job"
+            );
+            return EXIT_INTERNAL;
+        };
+        let _ = writeln!(
+            err,
+            "deployment job {dj} created; polling every 1 s for up to {} s",
+            limit.as_secs()
+        );
+        return poll_job(c, &dj, host, token, started, limit, out, err);
+    }
     let rc = answer(c, host, status, &b, out, err);
     if rc != 0 {
         return rc;
@@ -461,6 +499,110 @@ fn deploy(
             registry::lookup_name(&code)
                 .and_then(|e| exit_code(e.kind(), Effect::None))
                 .unwrap_or(EXIT_INTERNAL)
+        }
+    }
+}
+
+/// How often `--wait` reads the job.
+const POLL_EVERY: Duration = Duration::from_secs(1);
+
+/// The job ID a create answer names, checked to be one.
+fn job_id(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let d = v["deployment_job_id"].as_str()?;
+    DeploymentJobId::parse_text(d)
+        .ok()
+        .filter(|x| x.to_text() == d)
+        .map(|_| d.to_owned())
+}
+
+/// The exit of a terminal job (SEAM-23 §3.18.4): `completed` 0; `failed` or `cancelled` the first unsuccessful card's
+/// `error_code`'s exit (`ERR_UNKNOWN_CODE`'s when none is named); `None` while the job runs.
+fn job_exit(body: &[u8]) -> Option<u8> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match v["state"].as_str()? {
+        "completed" => Some(0),
+        "failed" | "cancelled" => {
+            let code = v["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|d| d["error_code"].as_str())
+                .unwrap_or("ERR_UNKNOWN_CODE");
+            Some(
+                registry::lookup_name(code)
+                    .and_then(|e| exit_code(e.kind(), e.effect()))
+                    .unwrap_or(EXIT_INTERNAL),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn outcome_unknown() -> u8 {
+    exit_code(nv_stx_errors::ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL)
+}
+
+/// `--wait`: reads `dj` every second until it is terminal or `limit` has passed since `started`; prints the final job.
+#[allow(clippy::too_many_arguments)] // the console call's context plus the bound
+fn poll_job(
+    c: &ConsoleRemote,
+    dj: &str,
+    host: &str,
+    token: Option<&str>,
+    started: Instant,
+    limit: Duration,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(h) = head(
+        "GET",
+        &format!("{DEPLOYMENT_JOBS_PATH}/{dj}"),
+        host,
+        token,
+        None,
+        None,
+    ) else {
+        let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+        return EXIT_USAGE;
+    };
+    let mut last = "created".to_owned();
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= limit {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: deployment job {dj} is still {last} after {} s; read it with `nv-stxctl console jobs show \
+                 {dj}`",
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-14: a job still running is neither success nor "nothing done"
+            return outcome_unknown();
+        }
+        std::thread::sleep(POLL_EVERY.min(limit.saturating_sub(elapsed)));
+        match send(c, &[h.as_bytes()]) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                if let Some(code) = job_exit(&body) {
+                    let _ = answer(c, host, status, &body, out, err);
+                    return code;
+                }
+                last = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["state"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "running".to_owned());
+            }
+            Ok((status, body)) => {
+                let _ = writeln!(err, "nv-stxctl: deployment job {dj}");
+                return answer(c, host, status, &body, out, err);
+            }
+            Err(f) => {
+                let _ = failed(host, &f, false, err);
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: lost the poll of deployment job {dj}; read it with `nv-stxctl console jobs show {dj}`"
+                );
+                return outcome_unknown();
+            }
         }
     }
 }

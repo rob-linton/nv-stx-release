@@ -2588,7 +2588,13 @@ these limits:
        test-doubles fixture and the bed source of item (e) serve it. The product path (a build with neither
        `test-doubles` nor `bed-config-source`; CP-019's `NoStandIns`) serves no value, so `ReadPolicyState` refuses
        there with `MD_VALUE_MALFORMED` before the snapshot opens, and never answers stand-in values (lane nv-stx8's
-       condition C1). The same refusal answers a namespace the stand-in does not list, never a default. A view the
+       condition C1). [PROPOSED] (#1837, #1848 and #1879, S1.23 P6/P11; OD-MD-36 C3) As built, the product path's
+       source is CP-019's `ProductStandIns` (`providers/cp-019-tikv-metadata/src/catalog.rs`): either `None` (no
+       `[metadata] catalog`, or one that failed to load: every port empty, exactly what `NoStandIns` serves, so the
+       refusal above stands) or one root-signed catalog at a generation not below its floor, whose rows answer
+       `namespace_authority`, the mirrors, the namespace owner, the endpoint directory, the assignments and the
+       holders. There is no third source and no fallback, and a partly served catalog never exists. nv-stx-storage
+       loads it once at start (§3.18). The same refusal answers a namespace the stand-in does not list, never a default. A view the
        answer check refuses (a `ConfidentialNamespace` trust class, a stripe that disagrees) is `MD_VALUE_MALFORMED`;
   5. it answers each distinct requested key once, runs `check_against` on its own answer, and encodes it (a failure
      is `ERR_INTERNAL`). Missing records split two ways (lane nv-stx's owner ruling, 3 November 2026, revising this
@@ -2740,8 +2746,12 @@ these limits:
   1. it decodes the request (`ERR_MALFORMED_MESSAGE`);
   2. it applies the acceptance rule of item (c) (Lb role, endpoint at its current generation, `ctx.scope` equal to the
      endpoint's scope, assignment), with the one uniform `AUZ_SERVICE_NOT_ASSIGNED`;
-  3. it serves the `Current` selector only; `Id` and `Null` are `ERR_FEATURE_DISABLED` (OD-MD-29; versioning is a
-     plugin, D37);
+  3. it serves the `Current` selector, and `Null` only on a never-versioned bucket; `Id` is `ERR_FEATURE_DISABLED`
+     (OD-MD-29; versioning is a plugin, D37). [PROPOSED] (#1705, the warp-mixed fix; XO and SEAM-07 owner, 10 November
+     2026) `Null` resolves the current version only when the bucket's BucketRecord, read in the same snapshot after the
+     context check and before the head, says Unversioned; a versioned or suspended bucket answers
+     `ERR_FEATURE_DISABLED` before the head is read, whether or not the key exists, so the answer never says whether a
+     null version exists (`lb_adapter_resolve.rs`);
   4. it screens the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED` (as item (d) step 3); an administrative
      kind, `SystemMirror` or an `NsPolicy` stripe ≥ 16 is `ERR_MALFORMED_MESSAGE`;
   5. it takes trusted time from the clock port; none is `AUZ_TIME_UNTRUSTED` (SEAM-14 OD-AUZ-05; never the local wall
@@ -2917,6 +2927,7 @@ pub trait InfraCatalog: Send + Sync {
 | Membership, budget allocation and placement changes require the infrastructure quorum; during catalog unavailability only operations with a still-valid signed routing/configuration generation and a healthy namespace authority continue; a cached route never grants object access. | [ARCH] (MVP §6 L426; §11 L806) |
 | Cluster membership, rack tags and placement generations are stored in this quorum-controlled state. | [ARCH] (MVP §12 L973) |
 | The signed routing generation is signed by the infrastructure authority identity (SEAM-13); MD stores the signed bytes and validity window. | [PROPOSED] |
+| Product nv-stx-storage verifies the signed metadata catalog (`[metadata] catalog`) once at start, at its durable floor, and hands the one `ProductStandIns` value to the LB adapter's assignments, guards and holders ports and to the pool registration, with no second load (`services/nv-stx-storage/src/product_meta.rs`, `product_start.rs`; storage ignores `SIGHUP`, `serve.rs`). A new catalog generation (an added endpoint or assignment) reaches storage at its next restart; until then storage serves the generation it loaded, and a call that needs a row only the newer generation has is refused by the adapter's acceptance rule (`AUZ_SERVICE_NOT_ASSIGNED` for an unknown or stale endpoint). A live reload would have to swap all of those ports and re-check the durable floor together, so restart is the M0 contract and following generations live is a later change (SEAM-03/SEAM-19 owner decision, lane nv-stx, 11 November 2026; SEAM-19 §3.2). | [PROPOSED] |
 
 ### 3.19 Administrative product domain
 

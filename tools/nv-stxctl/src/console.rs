@@ -421,6 +421,8 @@ pub(crate) fn parse_argv_with(
         (None, None, None, None);
     // slice 3a: the import's poll bound
     let mut timeout_flag = None;
+    // WP-D1-14 task 3: `console deploy --wait[=<seconds>]`, one token (the node verbs' flag, [`remote::is_wait_flag`])
+    let mut wait_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -434,6 +436,12 @@ pub(crate) fn parse_argv_with(
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("{a} needs a value"))?;
             set_flags.push((a, Some(*v)));
+            continue;
+        }
+        if crate::remote::is_wait_flag(a) {
+            if wait_flag.replace(a).is_some() {
+                return Err("--wait given twice".to_owned());
+            }
             continue;
         }
         if a == "--fingerprint" {
@@ -689,6 +697,7 @@ pub(crate) fn parse_argv_with(
                 installation: installation.take(),
                 desired: desired.take(),
                 if_match: if_match.take(),
+                wait: wait_flag.take(),
             },
         )?),
         ["console", "jobs", rest @ ..] => ConsoleCommand::Jobs(jobs::parse(rest)?),
@@ -719,6 +728,9 @@ pub(crate) fn parse_argv_with(
         }
     };
     // `console deploy` took its own: what is left was given to another verb
+    if wait_flag.is_some() {
+        return Err("--wait belongs to `console deploy` among the console verbs".to_owned());
+    }
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
             "--targets, --action and --idempotency-key belong to `console deploy` only".to_owned(),

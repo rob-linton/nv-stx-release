@@ -870,6 +870,12 @@ impl Operation {
                     .then_some(())
                     .ok_or("a LegalHoldDone names the generation dispatched")
             }
+            // S4.6 Object Lock slice 2: a GetObjectRetention's answer names the version it was dispatched for
+            (Kind::Metadata { generation }, Some(px::outcome::Kind::Retention(r))) => {
+                (r.internal_generation == *generation)
+                    .then_some(())
+                    .ok_or("a RetentionDone names the generation dispatched")
+            }
             (Kind::Complete { generation }, Some(px::outcome::Kind::Committed(o))) => {
                 if o.internal_generation != *generation {
                     Err("a Complete's Completed names the generation it was dispatched for")

@@ -33,6 +33,38 @@ pub struct Handle {
     pub kind: HandleKind,
 }
 
+/// The length of a `HandleRef`, a handle as it travels on `nvwk/1` (S3.2; `worker.proto` `DescribeArgs`).
+pub const HANDLE_REF_LEN: usize = 17;
+
+/// A Source handle's kind byte in a `HandleRef` (the only kind issued to a worker so far).
+const REF_KIND_SOURCE: u8 = 1;
+
+/// The `HandleRef` of a Source handle `h` issued by the session tagged `session_tag`: kind (1) | slot (u32 BE) |
+/// generation (u32 BE) | session tag (u64 BE). Opaque to the worker: no address, MR or rkey (INV-EXT-32).
+pub fn handle_ref(h: Handle, session_tag: u64) -> [u8; HANDLE_REF_LEN] {
+    let mut r = [0u8; HANDLE_REF_LEN];
+    r[0] = REF_KIND_SOURCE;
+    r[1..5].copy_from_slice(&h.slot.to_be_bytes());
+    r[5..9].copy_from_slice(&h.generation.to_be_bytes());
+    r[9..17].copy_from_slice(&session_tag.to_be_bytes());
+    r
+}
+
+/// The Source handle a `HandleRef` names in the session tagged `session_tag`; `None` for any other length, kind or
+/// session tag (a handle of another session never names anything here). The result still has to resolve
+/// ([`HandleTable::resolve`]).
+pub fn parse_handle_ref(bytes: &[u8], session_tag: u64) -> Option<Handle> {
+    let r: &[u8; HANDLE_REF_LEN] = bytes.try_into().ok()?;
+    let word = |a: usize| u32::from_be_bytes([r[a], r[a + 1], r[a + 2], r[a + 3]]);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&r[9..17]);
+    (r[0] == REF_KIND_SOURCE && u64::from_be_bytes(tag) == session_tag).then(|| Handle {
+        slot: word(1),
+        generation: word(5),
+        kind: HandleKind::Source,
+    })
+}
+
 #[derive(Debug)]
 struct Entry {
     kind: HandleKind,
