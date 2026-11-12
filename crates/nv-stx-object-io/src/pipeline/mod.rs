@@ -28,6 +28,8 @@ pub(crate) mod capture;
 pub mod committed_event;
 pub mod delete;
 pub mod digest;
+// S6.27: the write path's per-drive submission (storage's `drives::DriveSet` implements it)
+pub mod drive_io;
 pub mod durable;
 pub mod engine;
 pub mod export;
