@@ -27,18 +27,26 @@
 //! - **resume** (slice 3) sends the same token file's token, on the same socket default, as the bearer of a bodiless
 //!   `POST /v1/recovery/resume` (`content-length: 0`) and prints the answer (`--output table|json`): whether a reconcile
 //!   was requested, the providers and the readiness. A refusal is handled as for `evidence`.
+//! - **providers install** (slice 4) sends the same token file's token, on the same socket default, as the bearer of
+//!   `POST /v1/recovery/providers` with the v1 `InstallationCreate` body `plugins install` sends (`remote::install_body`:
+//!   `--release-digest` is the staged release's `sha256:<hex>`, `--instance` a SEAM-19 `HOSTABLE_PROVIDERS` entry,
+//!   `--expected-generation` the instance's current generation) and an `Idempotency-Key`: the one given, else one from
+//!   the OS CSPRNG. It prints the 202 (`--output table|json`); every failure after the request was built ends with one
+//!   stderr line naming the key and the replay command, and a refusal is handled as for `evidence`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use nv_stx_mgmt_api::recovery::{
     self as rp, ALG_ED25519, AlgInput, EvidenceSection, LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN,
     ProvidersEvidence, RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH,
-    RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH, RecoveryChallenge, RecoveryChallengeRequest,
-    RecoveryEvidence, RecoveryKeyInput, RecoveryPolicyRequest, RecoveryPolicyView, RecoveryResumed,
-    RecoverySessionRequest, RecoveryStatus, b64_std_decode, b64url_encode,
+    RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH, RecoveryChallenge,
+    RecoveryChallengeRequest, RecoveryEvidence, RecoveryKeyInput, RecoveryPolicyRequest,
+    RecoveryPolicyView, RecoveryResumed, RecoverySessionRequest, RecoveryStatus, b64_std_decode,
+    b64url_encode,
 };
 
 use crate::local::{DEFAULT_SOCKET, EXIT_INTERNAL, EXIT_TRANSPORT, exchange, idempotency_key};
@@ -50,7 +58,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl recovery policy set --public-ke
      \n       nv-stxctl recovery login --key-file <path> [--token-file <path>] [--socket <path>]\
      \n       nv-stxctl recovery status [--token-file <path>] [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery evidence [--token-file <path>] [--output table|json] [--socket <path>]\
-     \n       nv-stxctl recovery resume [--token-file <path>] [--output table|json] [--socket <path>]";
+     \n       nv-stxctl recovery resume [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery providers install --instance <cp-NNN> --release-digest <sha256:…> \
+     --expected-generation <n> [--idempotency-key <key>] [--token-file <path>] [--output table|json] [--socket <path>]";
 
 /// `agent.recovery.local` (SEAM-12 row 0x0003, SEAM-19 `/run/nv-stx/agent/recovery.sock`).
 pub(crate) const RECOVERY_SOCKET: &str = "/run/nv-stx/agent/recovery.sock";
@@ -101,6 +111,20 @@ pub(crate) enum Cmd {
         output: Output,
         socket: PathBuf,
     },
+    /// `recovery providers install` (slice 4).
+    ProvidersInstall {
+        /// A `HOSTABLE_PROVIDERS` entry.
+        instance: String,
+        /// The staged release, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The instance's current installation generation.
+        expected_generation: u64,
+        /// The caller's key, already validated; `None` sends one `idem::generate` makes.
+        key: Option<String>,
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
 }
 
 /// Whether `argv` is a `recovery` command.
@@ -136,16 +160,19 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             verb @ ("login" | "status" | "evidence" | "resume"),
             rest @ ..,
         ] => (*verb, rest),
+        ["recovery", "providers", "install", rest @ ..] => ("install", rest),
         _ => {
             return Err(
                 "expected `recovery policy set|show`, `recovery login`, `recovery status`, \
-                 `recovery evidence` or `recovery resume`"
+                 `recovery evidence`, `recovery resume` or `recovery providers install`"
                     .into(),
             );
         }
     };
     let (mut files, mut if_match, mut socket, mut output) = (Vec::new(), None, None, None);
     let (mut key_file, mut token_file) = (None, None);
+    // slice 4: `providers install`'s own options, checked as `plugins install` checks them
+    let (mut instance, mut artifact, mut expected, mut key) = (None, None, None, None);
     let mut it = rest.iter();
     while let Some(&flag) = it.next() {
         let value = it
@@ -169,12 +196,53 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                     return Err("--key-file given twice".into());
                 }
             }
-            ("login" | "status" | "evidence" | "resume", "--token-file") => {
+            ("login" | "status" | "evidence" | "resume" | "install", "--token-file") => {
                 if token_file.replace(PathBuf::from(value)).is_some() {
                     return Err("--token-file given twice".into());
                 }
             }
-            ("show" | "status" | "evidence" | "resume", "--output") => {
+            ("install", "--instance") => {
+                // SEAM-19 INV-DEP-36: only an entry of the closed list is ever sent
+                let i = nv_stx_config::helper::HostedInstance::from_str(value)
+                    .map_err(|_| format!("--instance {value} is not a hosted provider instance"))?;
+                if instance.replace(i.as_str().to_owned()).is_some() {
+                    return Err("--instance given twice".into());
+                }
+            }
+            ("install", "--release-digest") => {
+                let d = nv_stx_types::ArtifactDigest::from_str(value).map_err(|_| {
+                    format!("--release-digest {value} is not a sha256:<64 lowercase hex> artifact digest")
+                })?;
+                if artifact.replace(d.to_string()).is_some() {
+                    return Err("--release-digest given twice".into());
+                }
+            }
+            ("install", "--expected-generation") => {
+                // a canonical decimal, as `plugins install` takes it
+                let g = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| {
+                        value.bytes().all(|b| b.is_ascii_digit())
+                            && (value == "0" || !value.starts_with('0'))
+                    })
+                    .ok_or_else(|| {
+                        format!("--expected-generation {value} is not a decimal generation")
+                    })?;
+                if expected.replace(g).is_some() {
+                    return Err("--expected-generation given twice".into());
+                }
+            }
+            ("install", "--idempotency-key") => {
+                let k = nv_stx_mgmt_api::package::idempotency(value).map_err(|_| {
+                    "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                        .to_owned()
+                })?;
+                if key.replace(k.to_owned()).is_some() {
+                    return Err("--idempotency-key given twice".into());
+                }
+            }
+            ("show" | "status" | "evidence" | "resume" | "install", "--output") => {
                 let o = match value {
                     "table" => Output::Table,
                     "json" => Output::Json,
@@ -237,6 +305,21 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             output: output.unwrap_or(Output::Table),
             socket: recovery(),
         }),
+        "install" => {
+            let instance = instance.ok_or("providers install needs --instance <cp-NNN>")?;
+            let artifact = artifact.ok_or("providers install needs --release-digest <sha256:…>")?;
+            let expected_generation =
+                expected.ok_or("providers install needs --expected-generation <n>")?;
+            Ok(Cmd::ProvidersInstall {
+                instance,
+                artifact,
+                expected_generation,
+                key,
+                token_file,
+                output: output.unwrap_or(Output::Table),
+                socket: recovery(),
+            })
+        }
         _ => Err(format!("unknown verb `recovery {verb}`")),
     }
 }
@@ -833,6 +916,129 @@ fn resume(
     }
 }
 
+/// What `recovery providers install` sends: the release, the instance, the generation and the key.
+struct InstallAsk<'a> {
+    instance: &'a str,
+    artifact: &'a str,
+    expected_generation: u64,
+    key: Option<&'a str>,
+}
+
+/// The stderr line a failed `recovery providers install` ends with: the key and the command that replays it (SEAM-20
+/// §3.26). The token file is never named.
+fn providers_replay_line(key: &str, a: &InstallAsk<'_>) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl recovery providers install --instance {} --release-digest {} \
+         --expected-generation {} --idempotency-key {key})",
+        a.instance, a.artifact, a.expected_generation
+    )
+}
+
+/// The 202 as table lines: the installation, its operation, then each warning.
+fn accepted_lines(v: &nv_stx_mgmt_api::installation::InstallationAccepted) -> Vec<String> {
+    let mut l = vec![format!(
+        "installation {} operation {} {} origin {}",
+        v.installation_id.to_text(),
+        v.operation.id.to_text(),
+        serde_json::to_value(v.operation.state)
+            .ok()
+            .and_then(|s| s.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        serde_json::to_value(v.operation.origin)
+            .ok()
+            .and_then(|s| s.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+    )];
+    l.extend(
+        v.warnings
+            .iter()
+            .map(|w| format!("warning {}: {}", w.code, w.text)),
+    );
+    l
+}
+
+/// `recovery providers install` (WP-D1-18 slice 4): `POST /v1/recovery/providers` with the token file's token, the v1
+/// `InstallationCreate` body and an `Idempotency-Key`. A non-202 answer prints the problem to stderr and exits with its
+/// SEAM-20 code; every failure after the request was built names the key and the replay command. The token is never
+/// printed.
+fn providers_install(
+    a: &InstallAsk<'_>,
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let Some(body) = remote::install_body(a.artifact, a.instance, a.expected_generation) else {
+        return EXIT_INTERNAL;
+    };
+    let key = match a.key.map(str::to_owned).map_or_else(idempotency_key, Ok) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_INTERNAL;
+        }
+    };
+    let mut req = format!(
+        "POST {RECOVERY_PROVIDERS_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         idempotency-key: {key}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let replay = providers_replay_line(&key, a);
+    let answer = match exchange(socket, &req) {
+        Ok((202, answer)) => answer,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, problem)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&problem);
+            let _ = writeln!(err);
+            let _ = writeln!(err, "{replay}");
+            return problem_exit(&problem);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            let _ = writeln!(err, "{replay}");
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(v) =
+        serde_json::from_slice::<nv_stx_mgmt_api::installation::InstallationAccepted>(&answer)
+    else {
+        let _ = writeln!(err, "nv-stxctl: the install answer does not decode");
+        let _ = writeln!(err, "{replay}");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&v) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in accepted_lines(&v) {
+                let _ = writeln!(out, "{line}");
+            }
+            0
+        }
+    }
+}
+
 /// Why a key file is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyFileError {
@@ -1017,6 +1223,23 @@ pub(crate) fn run_with(
             output,
             socket,
         } => resume(token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::ProvidersInstall {
+            instance,
+            artifact,
+            expected_generation,
+            key,
+            token_file,
+            output,
+            socket,
+        } => {
+            let ask = InstallAsk {
+                instance,
+                artifact,
+                expected_generation: *expected_generation,
+                key: key.as_deref(),
+            };
+            providers_install(&ask, token_file.as_ref(), *output, socket, ctx, out, err)
+        }
         Cmd::Show { output, socket } => send(socket, &show_request(), *output, out, err),
         Cmd::Set {
             files,
@@ -1952,6 +2175,222 @@ mod tests {
         let tf = d.join("rec.token");
         write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
         assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Resume {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// Slice 4: `providers install` parses with the recovery socket default; each required option is required, and an
+    /// instance off the hosted list, a malformed digest, a non-canonical generation, a malformed key, another verb's
+    /// option, a token in an argument and `--output yaml` are usage errors. It sends the token file's token as the
+    /// bearer of one `POST /v1/recovery/providers` with the key given (else one from the OS CSPRNG, valid per SEAM-20
+    /// §3.17) and the v1 `InstallationCreate` body `plugins install` sends, and prints the 202 as a table (the
+    /// installation, its operation and origin, the warning) or as JSON, never the token. DENY: a problem is printed to
+    /// stderr with the key and the replay command, exit by its kind and nothing on stdout; a token file others can read
+    /// is exit 2 before any connection.
+    #[test]
+    fn recovery_providers_install_posts_the_installation_with_the_token_file_and_a_key() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let base = [
+            "recovery",
+            "providers",
+            "install",
+            "--instance",
+            "cp-023",
+            "--release-digest",
+            digest.as_str(),
+            "--expected-generation",
+            "3",
+        ];
+        assert_eq!(
+            parse(&base),
+            Ok(Cmd::ProvidersInstall {
+                instance: "cp-023".into(),
+                artifact: digest.clone(),
+                expected_generation: 3,
+                key: None,
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        let mut more = base.to_vec();
+        more.extend([
+            "--idempotency-key",
+            "ik_recovery_cli_000001",
+            "--token-file",
+            "/tmp/t",
+            "--output",
+            "json",
+            "--socket",
+            "/tmp/s",
+        ]);
+        assert_eq!(
+            parse(&more),
+            Ok(Cmd::ProvidersInstall {
+                instance: "cp-023".into(),
+                artifact: digest.clone(),
+                expected_generation: 3,
+                key: Some("ik_recovery_cli_000001".into()),
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        let with = |swap: &[(&str, &str)]| -> Vec<String> {
+            let mut v: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+            for (flag, value) in swap {
+                match v.iter().position(|a| a == flag) {
+                    Some(i) => v[i + 1] = (*value).to_owned(),
+                    None => v.extend([(*flag).to_owned(), (*value).to_owned()]),
+                }
+            }
+            v
+        };
+        let refused: Vec<Vec<String>> = vec![
+            base[..7].iter().map(|s| (*s).to_owned()).collect(),
+            ["recovery", "providers", "install", "--instance", "cp-023"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            with(&[("--instance", "cp-999")]),
+            with(&[("--release-digest", "sha256:AB")]),
+            with(&[("--expected-generation", "03")]),
+            with(&[("--idempotency-key", "short")]),
+            with(&[("--key-file", "a")]),
+            with(&[("--output", "yaml")]),
+            with(&[("--token-file", "nvx1v_0123456789")]),
+        ];
+        for bad in &refused {
+            let argv: Vec<&str> = bad.iter().map(String::as_str).collect();
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+        let body = r#"{"installation_id":"in_0123456789abcdefghjkmnpqrs","operation":{"id":"op_0123456789abcdefghjkmnpqrs","kind":"plugin_installation","state":"running","target":{"href":"/v1/system/plugin-installations/in_0123456789abcdefghjkmnpqrs"},"origin":"recovery","cancellable":false,"development_epoch":"1","accepted_at":"2026-11-12T01:02:03.004Z","result_links":[]},"warnings":[{"code":"plugin_change_compatibility","text":"the plugin-change warning"}]}"#;
+        let token = "nvx1v_cHJvdmlkZXJzc2Vzc2lvbnRva2VubWF0ZXJpYWw";
+        let mine: &OwnerCheck = &remote::process_owns;
+        for (output, key) in [
+            (Output::Table, Some("ik_recovery_cli_000001")),
+            (Output::Json, None),
+        ] {
+            let d = dir("providers");
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(202, body)]);
+            let cmd = Cmd::ProvidersInstall {
+                instance: "cp-023".into(),
+                artifact: digest.clone(),
+                expected_generation: 3,
+                key: key.map(str::to_owned),
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+                0,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let req = server.join().unwrap().remove(0);
+            let (head, sent) = req.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with("POST /v1/recovery/providers HTTP/1.1\r\n"),
+                "{head}"
+            );
+            assert!(
+                head.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{head}"
+            );
+            assert!(
+                head.contains("\r\ncontent-type: application/json\r\n"),
+                "{head}"
+            );
+            assert!(
+                head.contains(&format!("\r\ncontent-length: {}\r\n", sent.len())),
+                "{head}"
+            );
+            let sent_key = head
+                .lines()
+                .find_map(|l| l.strip_prefix("idempotency-key: "))
+                .unwrap();
+            match key {
+                Some(k) => assert_eq!(sent_key, k),
+                None => assert!(nv_stx_mgmt_api::package::idempotency(sent_key).is_ok()),
+            }
+            let v: serde_json::Value = serde_json::from_str(sent).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "release": {"artifact_digest": digest},
+                    "target_instance": "cp-023",
+                    "expected_generation": "3",
+                    "desired_state": "active",
+                })
+            );
+            let printed = String::from_utf8(out).unwrap();
+            assert!(!printed.contains(token) && !String::from_utf8_lossy(&err).contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "installation in_0123456789abcdefghjkmnpqrs operation op_0123456789abcdefghjkmnpqrs running origin recovery\n",
+                        "warning plugin_change_compatibility: the plugin-change warning\n",
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["operation"]["origin"], "recovery");
+                    assert_eq!(v["installation_id"], "in_0123456789abcdefghjkmnpqrs");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // DENY: the problem goes to stderr with the key and the replay command, stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:resource_exhausted","title":"Resource exhausted","status":503,"code":"resource_exhausted","detail_code":"MGT_LOCAL_PERSIST_FAILED","detail":"The node could not durably record the change or its audit record; nothing was applied.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
+        let d = dir("providers-refused");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+        let (sock, server) = serve_seq(&d, vec![reply(503, problem)]);
+        let cmd = Cmd::ProvidersInstall {
+            instance: "cp-023".into(),
+            artifact: digest.clone(),
+            expected_generation: 3,
+            key: Some("ik_recovery_cli_000002".into()),
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let printed = String::from_utf8(err).unwrap();
+        assert!(printed.contains("MGT_LOCAL_PERSIST_FAILED") && printed.contains("HTTP 503"));
+        assert!(
+            printed.contains(&format!(
+                "idempotency key: ik_recovery_cli_000002 (replay: nv-stxctl recovery providers install \
+                 --instance cp-023 --release-digest {digest} --expected-generation 3 \
+                 --idempotency-key ik_recovery_cli_000002)"
+            )),
+            "{printed}"
+        );
+        assert!(!printed.contains(token));
+        let _ = std::fs::remove_dir_all(&d);
+        // DENY: a loose token file
+        let d = dir("providers-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::ProvidersInstall {
+            instance: "cp-023".into(),
+            artifact: format!("sha256:{}", "ab".repeat(32)),
+            expected_generation: 3,
+            key: None,
             token_file: Some(tf),
             output: Output::Table,
             socket: sock,

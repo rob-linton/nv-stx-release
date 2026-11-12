@@ -158,8 +158,8 @@ fn card_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
 /// activated card, journal, identity (`production`, epoch 1) and floors are read; the packages store is not attached,
 /// so `providers` and `pending_operations` are `available: false` `ERR_DEPENDENCY_UNAVAILABLE` (a source that cannot be read,
 /// and the answer is still 200); `last_admission` is `ERR_FEATURE_PLANNED`. The read writes no frame. `GET
-/// /v1/recovery` now lists `recovery.evidence.get` possible (with `recovery.resume`, live since slice 3) and the four
-/// other §3.19 rows planned.
+/// /v1/recovery` now lists `recovery.evidence.get` possible (with `recovery.resume`, live since slice 3, and
+/// `recovery.providers.create`, live since slice 4) and the three other §3.19 rows planned.
 /// E7: the body holds none of the bed's secrets (the recovery public key, the session token, every token prefix, the
 /// challenge nonce, the `MK` public key and every byte run of the key store's files, the bed's paths); positive
 /// control: it holds the key_id and the node_id.
@@ -231,7 +231,8 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
         v["last_admission"],
         serde_json::json!({"available": false, "reason": "ERR_FEATURE_PLANNED"})
     );
-    // E6: the status lists the evidence row possible (and resume, live since slice 3), the four others planned
+    // E6: the status lists the evidence row possible (and resume, live since slice 3, and providers, since slice 4),
+    // the three others planned
     let (s, _, st) = rec(&h, 1000, &get(rp::RECOVERY_PATH, Some(&tok)));
     assert_eq!(s, 200, "{st}");
     let ops = json(&st)["operations"].as_array().unwrap().clone();
@@ -243,13 +244,18 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
         .collect();
     assert_eq!(
         possible,
-        ["recovery.get", "recovery.evidence.get", "recovery.resume"]
+        [
+            "recovery.get",
+            "recovery.evidence.get",
+            "recovery.providers.create",
+            "recovery.resume"
+        ]
     );
     let planned = ops
         .iter()
         .filter(|o| o["possible"] == false && o["reason"] == "ERR_FEATURE_PLANNED")
         .count();
-    assert_eq!(planned, 4, "{ops:?}");
+    assert_eq!(planned, 3, "{ops:?}");
     // E7: the positive control first, so the absence checks below can fail
     assert!(body.contains(&a.key_id()) && body.contains(&node));
     assert_no_material(&body, &a.pk(), "the recovery public key");

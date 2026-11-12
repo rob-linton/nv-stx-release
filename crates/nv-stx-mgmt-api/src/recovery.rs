@@ -725,6 +725,9 @@ pub const RECOVERY_SESSIONS_PATH: &str = "/v1/recovery/sessions";
 pub const RECOVERY_EVIDENCE_PATH: &str = "/v1/recovery/evidence";
 /// The resume route (slice 3), behind the recovery session.
 pub const RECOVERY_RESUME_PATH: &str = "/v1/recovery/resume";
+/// The reinstall-provider route (slice 4), behind the recovery session: the node's installation create
+/// ([`crate::installation::InstallationCreate`] in, [`crate::installation::InstallationAccepted`] out).
+pub const RECOVERY_PROVIDERS_PATH: &str = "/v1/recovery/providers";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.
