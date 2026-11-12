@@ -36,7 +36,7 @@
 //! 4 MiB decoding cap. This is far below §3.23's 10,000 examined keys, so it conforms. A key-only read would be
 //! faster; it is not built.
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{Deadline, NvStxError, err, md};
 use nv_stx_metadata::authority::{
     FAMILY_OBJECT_VERSION_ORDER, MdError, MetadataScope, ScopePurpose,
 };
@@ -116,13 +116,22 @@ impl TikvAuthority {
         bucket: BucketId,
     ) -> Result<BucketVersionCount, MdError> {
         // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only, before any lease is written
-        if scope.purpose() != ScopePurpose::MeteringReconcile {
-            return Err(violation());
-        }
-        let (Some(t), Some(n)) = (scope.tenant_id(), scope.namespace_id()) else {
-            return Err(violation());
-        };
-        within(scope)?;
+        let (t, n) = metering(scope)?;
+        self.counted_now(&t, &n, scope.deadline(), bucket).await
+    }
+
+    /// (S4.2 C1) [`TikvAuthority::count_bucket_versions_now`] for namespace `(t, n)` as its caller admitted it: the
+    /// broker's own `CountVersions` operation, whose admission (the principal's `Active` membership and
+    /// `s3:ListBucketVersions` on the bucket, `lb_adapter_counts.rs`) derives the metering authority itself (SEAM-03
+    /// §3.7 [ARCH]: "scope derived by the broker"). Crate-private: no scope is minted for any other caller.
+    pub(crate) async fn counted_now(
+        &self,
+        t: &TenantId,
+        n: &NamespaceId,
+        deadline: Deadline,
+        bucket: BucketId,
+    ) -> Result<BucketVersionCount, MdError> {
+        within(deadline)?;
         let gc = self
             .gc_lease()
             .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
@@ -136,7 +145,7 @@ impl TikvAuthority {
             )
             .await?;
         let id = MvccLeaseId::from_bytes(lease.lease_id).map_err(|_| malformed())?;
-        let counted = self.count_bucket_versions(scope, &id, bucket).await;
+        let counted = count_in(self, t, n, deadline, &id, bucket, COUNT_SCAN_BATCH).await;
         if let Err(e) = gc
             .release_namespace(self.client(), t.as_bytes(), n.as_bytes(), &lease)
             .await
@@ -162,11 +171,23 @@ fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
 
-fn within(scope: &MetadataScope) -> Result<(), MdError> {
-    if scope.deadline().expired(Instant::now()) {
+fn within(deadline: Deadline) -> Result<(), MdError> {
+    if deadline.expired(Instant::now()) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
     Ok(())
+}
+
+/// The namespace of a `MeteringReconcile` scope; any other purpose, or a scope without a namespace, is refused.
+fn metering(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
+    // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only
+    if scope.purpose() != ScopePurpose::MeteringReconcile {
+        return Err(violation());
+    }
+    match (scope.tenant_id(), scope.namespace_id()) {
+        (Some(t), Some(n)) => Ok((t, n)),
+        _ => Err(violation()),
+    }
 }
 
 /// The protected timestamp of `lease` for the namespace `(t, n)`, read in one fresh snapshot (module doc).
@@ -214,18 +235,25 @@ pub(crate) async fn count<S: SnapshotSource>(
     bucket: BucketId,
     batch: u32,
 ) -> Result<BucketVersionCount, MdError> {
-    // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only
-    if scope.purpose() != ScopePurpose::MeteringReconcile {
-        return Err(violation());
-    }
-    let (Some(t), Some(n)) = (scope.tenant_id(), scope.namespace_id()) else {
-        return Err(violation());
-    };
+    let (t, n) = metering(scope)?;
+    count_in(src, &t, &n, scope.deadline(), lease, bucket, batch).await
+}
+
+/// The count of namespace `(t, n)`'s `bucket` under `lease`, its caller's authority already checked.
+pub(crate) async fn count_in<S: SnapshotSource>(
+    src: &S,
+    t: &TenantId,
+    n: &NamespaceId,
+    deadline: Deadline,
+    lease: &MvccLeaseId,
+    bucket: BucketId,
+    batch: u32,
+) -> Result<BucketVersionCount, MdError> {
     if batch == 0 {
         return Err(NvStxError::builder(err::ERR_INTERNAL).build());
     }
-    within(scope)?;
-    let ts = leased_ts(src, &t, &n, lease).await?;
+    within(deadline)?;
+    let ts = leased_ts(src, t, n, lease).await?;
     // SEAM-03 INV-MD-07: both bounds extend the scope's own namespace header and this bucket's group prefix
     let mut k = KeyBuf::namespace(t.as_bytes(), n.as_bytes(), FAMILY_OBJECT_GROUP)?;
     k.id(bucket.as_bytes())?;
@@ -238,7 +266,7 @@ pub(crate) async fn count<S: SnapshotSource>(
     let mut start = prefix.clone();
     let want = usize::try_from(batch).unwrap_or(usize::MAX);
     loop {
-        within(scope)?;
+        within(deadline)?;
         let rows = snap.scan(start.clone(), end.clone(), batch).await?;
         let mut stored_last = None;
         for (key, value) in &rows {
@@ -272,10 +300,10 @@ pub(crate) async fn count<S: SnapshotSource>(
         start.push(0x00);
     }
     // the lease still protects `ts` after the scan: a fence mid-scan is MD_LEASE_FENCED, never a short count
-    if leased_ts(src, &t, &n, lease).await? != ts {
+    if leased_ts(src, t, n, lease).await? != ts {
         return Err(fenced());
     }
-    within(scope)?;
+    within(deadline)?;
     Ok(BucketVersionCount {
         bucket_id: bucket,
         snapshot_ts: ts,

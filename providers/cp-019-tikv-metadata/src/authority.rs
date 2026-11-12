@@ -1443,6 +1443,16 @@ impl PolicyStateStore for TikvAuthority {
         // SEAM-03 INV-MD-34 OD-MD-30: one snapshot at one timestamp; a Snapshot has no write, lock or commit API
         Ok(self.snapshot_at(None).await?.1)
     }
+
+    async fn count_versions_now(
+        &self,
+        ns: &nv_stx_types::NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<crate::count_versions::BucketVersionCount, MdError> {
+        self.counted_now(&ns.tenant, &ns.namespace, deadline, bucket)
+            .await
+    }
 }
 
 impl crate::read_snapshot::SnapshotSource for TikvAuthority {

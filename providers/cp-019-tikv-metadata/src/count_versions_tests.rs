@@ -498,11 +498,14 @@ fn s42_c1_m1_a_layout4_bucket_counts_its_rows_and_skips_its_heads() {
 /// 10,000 examined keys.
 #[test]
 fn s42_c1_m2_one_read_fits_the_client_answer_cap() {
-    let row = MAX_KEY_LEN + MAX_STORED_VALUE_LEN + PAIR_FRAMING;
-    assert!(COUNT_SCAN_BATCH >= 1);
-    assert!(COUNT_SCAN_BATCH <= COUNT_EXAMINED_MAX);
-    assert!(COUNT_SCAN_BATCH as usize * row <= BATCH_ANSWER_BUDGET);
-    assert!(BATCH_ANSWER_BUDGET < 4 << 20);
+    const ROW: usize = MAX_KEY_LEN + MAX_STORED_VALUE_LEN + PAIR_FRAMING;
+    const {
+        assert!(COUNT_SCAN_BATCH >= 1);
+        assert!(COUNT_SCAN_BATCH <= COUNT_EXAMINED_MAX);
+        assert!(BATCH_ANSWER_BUDGET < 4 << 20);
+    }
+    let batch = usize::try_from(COUNT_SCAN_BATCH).unwrap();
+    assert!(batch * ROW <= BATCH_ANSWER_BUDGET);
     // and it is the most that fit: one more row would not
-    assert!((COUNT_SCAN_BATCH as usize + 1) * row > BATCH_ANSWER_BUDGET);
+    assert!((batch + 1) * ROW > BATCH_ANSWER_BUDGET);
 }

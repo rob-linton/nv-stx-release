@@ -89,12 +89,19 @@ def list_indexes(bucket=BUCKET):
     return f_bytes(1, bucket)
 
 
-def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True, li=None):
+def count_versions(bucket=BUCKET):
+    return f_bytes(1, bucket)
+
+
+def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True, li=None,
+            cv=None):
     body = f_bytes(1, principal) + f_bytes(2, tenant) + f_bytes(3, namespace) + f_bytes(4, trace)
     if with_op:
         body += f_msg(10, search() if op is None else op)
     if li is not None:
         body += f_msg(11, li)
+    if cv is not None:
+        body += f_msg(12, cv)
     return body
 
 
@@ -143,10 +150,19 @@ def index_list(statuses=None):
     return b"".join(f_msg(1, s) for s in statuses)
 
 
-def answer(pg=None, refused=0, with_page=True, indexes=None):
+def answer(pg=None, refused=0, with_page=True, indexes=None, counts=None):
     body = f_msg(1, page() if pg is None else pg) if with_page else b""
     body += f_varint(2, refused)
-    return body + (f_msg(3, indexes) if indexes is not None else b"")
+    body += f_msg(3, indexes) if indexes is not None else b""
+    return body + (f_msg(4, counts) if counts is not None else b"")
+
+
+def version_counts(bucket=BUCKET, ts=9, versions=3, delete_markers=1):
+    return f_bytes(1, bucket) + f_varint(2, ts) + f_varint(3, versions) + f_varint(4, delete_markers)
+
+
+def counts_answer(**kw):
+    return answer(with_page=False, counts=version_counts(**kw))
 
 
 def indexes_answer(statuses=None):
@@ -294,6 +310,23 @@ CASES = [
      indexes_answer([status(wm=watermark(frontier=[1] * 257))])),
     ("answer-65-indexes", "answer", "reject", "65 indexes",
      indexes_answer([status(field=b"f%02d" % i) for i in range(65)])),
+    # S4.2 C1: count_versions (request tag 12) and its counts (answer tag 4)
+    ("request-count-versions", "request", "ok", "count_versions of bucket 0x42..., no trace",
+     request(with_op=False, cv=count_versions())),
+    ("request-count-and-list", "request", "reject", "list_indexes and count_versions both present",
+     request(with_op=False, li=list_indexes(), cv=count_versions())),
+    ("request-count-zero-bucket", "request", "reject", "count_versions bucket_id all zero",
+     request(with_op=False, cv=count_versions(bucket=bytes(16)))),
+    ("answer-counts", "answer", "ok", "counts at ts 9: 3 versions, 1 delete marker", counts_answer()),
+    ("answer-counts-empty-bucket", "answer", "ok", "counts at ts 9 of a bucket with no versions (zeros omitted)",
+     counts_answer(versions=0, delete_markers=0)),
+    ("answer-counts-ts-zero", "answer", "reject", "counts at snapshot_ts 0", counts_answer(ts=0)),
+    ("answer-counts-zero-bucket", "answer", "reject", "counts of bucket_id all zero",
+     counts_answer(bucket=bytes(16))),
+    ("answer-counts-and-indexes", "answer", "reject", "counts and indexes",
+     answer(with_page=False, indexes=index_list(), counts=version_counts())),
+    ("answer-counts-and-refused", "answer", "reject", "counts and refused",
+     answer(with_page=False, refused=ERR_CONCEALED_NOT_FOUND, counts=version_counts())),
 ]
 
 
