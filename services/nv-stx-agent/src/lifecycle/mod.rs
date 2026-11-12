@@ -14,6 +14,7 @@ use std::io;
 
 use nv_stx_config::bom::PlatformUnsupported;
 use nv_stx_config::bootstrap::BootstrapError;
+use nv_stx_config::preset::PresetUnfit;
 use nv_stx_errors::ErrorCode;
 
 /// sysexits `EX_CONFIG`: a configuration error, never restarted by the supervisor (SEAM-19 §3.12 step 2). One
@@ -39,6 +40,9 @@ pub(crate) enum StartupError {
     Facts(probe::MissingFacts),
     /// The node is not the platform the preset's BOM qualifies.
     Platform(PlatformUnsupported),
+    /// The selected preset's budget does not fit the node (SEAM-19 §3.8, §3.12; `DEP_PRESET_UNFIT`, exit 78): a
+    /// configuration change is needed, so the supervisor never restarts it.
+    Unfit(PresetUnfit),
 }
 
 impl StartupError {
@@ -50,17 +54,20 @@ impl StartupError {
             | Self::NotUtf8
             | Self::Config(_)
             | Self::Preset(_)
-            | Self::Facts(_) => EX_CONFIG,
+            | Self::Facts(_)
+            | Self::Unfit(_) => EX_CONFIG,
             Self::Platform(_) => EX_UNAVAILABLE,
         }
     }
 
-    /// The registered SEAM-20 code, where one exists (`DEP_CONFIG_UNKNOWN_KEY`, `DEP_PLATFORM_UNSUPPORTED`). The other
+    /// The registered SEAM-20 code, where one exists (`DEP_CONFIG_UNKNOWN_KEY`, `DEP_PLATFORM_UNSUPPORTED`,
+    /// `DEP_PRESET_UNFIT`). The other
     /// refusals have none yet: `DEP_CONFIG_INVALID` is not registered (SEAM-19's owner owes it).
     pub(crate) fn code(&self) -> Option<ErrorCode> {
         match self {
             Self::Config(e) => e.code(),
             Self::Platform(e) => Some(e.code()),
+            Self::Unfit(e) => Some(e.code()),
             Self::Unreadable { .. }
             | Self::TooLarge
             | Self::NotUtf8
@@ -87,6 +94,7 @@ impl fmt::Display for StartupError {
             Self::Preset(e) => e.fmt(f),
             Self::Facts(e) => e.fmt(f),
             Self::Platform(e) => e.fmt(f),
+            Self::Unfit(e) => e.fmt(f),
         }
     }
 }
@@ -95,6 +103,8 @@ impl std::error::Error for StartupError {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fit;
 #[cfg(test)]
 mod tests_probe;
 #[cfg(test)]
