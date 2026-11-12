@@ -2128,6 +2128,30 @@ impl ExecClient {
         }
     }
 
+    /// (S4.7, WP-D3-07) One folder-security operation: a unary `Dispatch` with the `FolderSecurity` target whose only
+    /// answer is `Completed` with `FolderSecurityDone` ([`Self::identity_mapping`]'s shape; never replayed).
+    pub(crate) async fn folder_security(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::FolderSecurityTarget,
+    ) -> Result<px::FolderSecurityDone, ExecFail> {
+        let op = Operation::folder_security(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::FolderSecurity(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::FolderSecurity(done) => Ok(done),
+            _ => Err(internal("a folder-security Completed outside its shape")),
+        }
+    }
+
     /// One CreateBucket (bucket ops PR2b): reserve a Write grant, then a unary `Dispatch` with the `Bucket` target
     /// whose only answer is `Completed` with `BucketDone`. Never replayed: a lost session or a deadline is a retryable
     /// refusal, and a client retry of a create that had committed answers 409 BucketAlreadyOwnedByYou.

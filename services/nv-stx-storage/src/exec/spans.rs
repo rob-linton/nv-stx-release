@@ -102,6 +102,7 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Principal(_)) => "principal",
         Some(Kind::WriterLock(_)) => "writer_lock",
         Some(Kind::IdentityMapping(_)) => "identity_mapping",
+        Some(Kind::FolderSecurity(_)) => "folder_security",
         None => "unknown",
     }
 }

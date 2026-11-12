@@ -654,6 +654,12 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
             | op::DELETE_IDENTITY_MAPPING
             | op::LIST_IDENTITY_MAPPINGS
     );
+    // S4.7 (WP-D3-07): the three folder-security operations act on the namespace's folder records, naming nothing in
+    // the token (the bucket name and the exact prefix are the request's, resolved by CP-019 inside the namespace)
+    let folder = matches!(
+        ctx.operation(),
+        op::PUT_FOLDER_SECURITY | op::GET_FOLDER_SECURITY | op::DELETE_FOLDER_SECURITY
+    );
     // The SEAM-14 §3.10 action of each bucket-admin operation, the kernel's own table (never the caller's mapping)
     let (delete, action) = match ctx.operation() {
         op::CREATE_BUCKET => (false, "s3:CreateBucket"),
@@ -664,6 +670,10 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         op::GET_IDENTITY_MAPPING => (false, "nvstx:GetIdentityMapping"),
         op::DELETE_IDENTITY_MAPPING => (false, "nvstx:DeleteIdentityMapping"),
         op::LIST_IDENTITY_MAPPINGS => (false, "nvstx:ListIdentityMappings"),
+        // S4.7 (WP-D3-07; interim: owner): the folder-security operations act on the namespace, like a mapping
+        op::PUT_FOLDER_SECURITY => (false, "nvstx:PutFolderSecurity"),
+        op::GET_FOLDER_SECURITY => (false, "nvstx:GetFolderSecurity"),
+        op::DELETE_FOLDER_SECURITY => (false, "nvstx:DeleteFolderSecurity"),
         op::DELETE_BUCKET => (true, "s3:DeleteBucket"),
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
@@ -716,6 +726,12 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         (false, None) if identity => {
             return Err(refused("K1", "an identity-mapping request carries a name"));
         }
+        // SEAM-14 INV-AUZ-68: a folder-security operation names nothing but its namespace in the token (the bucket name
+        // and the exact prefix are the request's, resolved by CP-019 inside it), so a request name is refused
+        (false, None) if folder && req.name.is_empty() => BucketAdminTarget::FolderSecurity,
+        (false, None) if folder => {
+            return Err(refused("K1", "a folder-security request carries a name"));
+        }
         // SEAM-14 INV-AUZ-68: a create's context names no bucket (the target is the namespace); the name is the request's
         (false, None) => BucketAdminTarget::Create {
             name: req.name.to_vec(),
@@ -741,7 +757,9 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
 
 /// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`), or (S1.14
 /// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name, or (S4.7)
-/// for one of the four identity-mapping operations, whose target is `IdentityAdmin` and whose request carries no name. The
+/// for one of the four identity-mapping operations, whose target is `IdentityAdmin` and whose request carries no name,
+/// or (S4.7, WP-D3-07) for one of the three folder-security operations, whose target is `FolderSecurity` and whose
+/// request carries no name. The
 /// rules, in order: the acceptance is this request's (its target recomputed from the context: the namespace for a
 /// create, the bucket for a delete); K2 the context's operation is one of the two; K8 its access class is `Admin`; K1
 /// it names no object, a create no bucket, a delete its bucket and no name; K8 it was minted by an lb kernel; K3 the

@@ -46,6 +46,9 @@ pub mod bucket_limits;
 pub mod quota;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
 pub mod identity_mapping;
+// The SEAM-14 §3.14 namespace folder security: FolderSecurity 0x40 and SecurityDescriptor 0x41 (S4.7; pilot
+// 0x032A/0x032B).
+pub mod folder_security;
 // The infrastructure time state: TimePolicy 0x0F (0x0603), TimeFrontier 0x16 (0x0604) and NodeTimeStatus 0x18
 // (0x0605), SEAM-06 §3.15.2 (TrustedTime T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
 pub mod time_state;
