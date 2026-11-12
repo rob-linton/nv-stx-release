@@ -224,3 +224,12 @@ fn detected_is_the_widest_supported_level() {
     assert_eq!(Level::detected(), Level::supported()[0]);
     assert!(Level::detected().lanes() >= Level::BASELINE.lanes());
 }
+
+/// S6.27 b2: an aarch64 build offers the NEON level, eight lanes, widest first, the portable baseline after it.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_offers_neon_eight_lanes_before_the_baseline() {
+    let names: Vec<&str> = Level::supported().iter().map(|l| l.name()).collect();
+    assert_eq!(names, ["neon", "baseline"]);
+    assert_eq!(Level::detected().lanes(), 8);
+}

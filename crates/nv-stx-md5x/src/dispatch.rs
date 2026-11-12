@@ -7,12 +7,19 @@
 //! is the portable block function itself, compiled a second and third time for AVX2 and AVX-512: no intrinsic, no
 //! pointer, no assembly.
 //!
-//! Widths: AVX-512 16 lanes, AVX2 8, every other target and CPU 4 (NEON on aarch64 stays at the baseline's 4 until
-//! the b2 slice, measured on the BF-3). Measured on the block function (12 November 2026, one core, 16 bodies in
+//! On aarch64 (S6.27 b2) the `neon` submodule is a hand-written NEON block function, eight lanes on two interleaved
+//! chains. It needs no run-time check: Advanced SIMD is mandatory in the AArch64 Linux ABI and enabled by default on
+//! `aarch64-unknown-linux-gnu`, so [`Level::supported`] offers it whenever the build has `target_feature = "neon"`
+//! (a compile-time `cfg`); its `unsafe` is only the loads and stores through references.
+//!
+//! Widths: AVX-512 16 lanes, AVX2 8, NEON 8, every other target and CPU 4. Measured on the block function (12 November 2026, one core, 16 bodies in
 //! 64 KiB windows, lane nv-stx8's MD5 note): Xeon 8488C baseline 4 lanes 1,552 MiB/s, AVX2 8 lanes 3,410, AVX-512 16
 //! lanes 5,873; Graviton4 baseline 4 lanes 1,304 (8 lanes 1,167, 16 lanes 1,021, so wider portable lanes lose there).
 
 use std::sync::OnceLock;
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 
 /// The widest batch any [`Level`] hashes.
 pub const MAX_LANES: usize = 16;
@@ -24,6 +31,8 @@ enum Isa {
     Avx2,
     #[cfg(target_arch = "x86_64")]
     Avx512,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    Neon,
 }
 
 /// An instruction set this CPU was checked to run (module doc).
@@ -31,7 +40,8 @@ enum Isa {
 pub struct Level(Isa);
 
 impl Level {
-    /// The target's baseline (SSE2 on x86-64, NEON on aarch64): every CPU runs it.
+    /// The portable block function at the target baseline (SSE2 on x86-64, NEON on aarch64), four lanes: every CPU
+    /// runs it.
     pub const BASELINE: Self = Self(Isa::Baseline);
 
     /// The widest level this CPU runs, checked once per process.
@@ -56,6 +66,8 @@ impl Level {
                 v.push(Self(Isa::Avx2));
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        v.push(Self(Isa::Neon));
         v.push(Self::BASELINE);
         v
     }
@@ -69,6 +81,8 @@ impl Level {
             Isa::Avx2 => 8,
             #[cfg(target_arch = "x86_64")]
             Isa::Avx512 => MAX_LANES,
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Isa::Neon => 8,
         }
     }
 
@@ -81,6 +95,8 @@ impl Level {
             Isa::Avx2 => "avx2",
             #[cfg(target_arch = "x86_64")]
             Isa::Avx512 => "avx512",
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Isa::Neon => "neon",
         }
     }
 
@@ -115,6 +131,16 @@ impl Level {
             // and `Isa::Avx512` is built only in `Level::supported` after both were detected at run time. aliasing:
             // nothing beyond the safe signature's borrows. lifetime: the borrows end with the call.
             Isa::Avx512 => unsafe { avx512::<N>(state, blocks) },
+            // NEON runs whole groups of four lanes; one or two lanes (a lone body, or a batch of two) stay scalar
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: ownership: `state` and `blocks` are the caller's borrows, passed on unchanged. bounds: the
+            // callee's only precondition is a CPU with NEON, and this arm is compiled only when the build's target
+            // features include `neon` (on by default on aarch64-unknown-linux-gnu; Advanced SIMD is mandatory in the
+            // AArch64 Linux ABI), so the binary runs on no CPU without it; its own loads and stores go through
+            // references. aliasing: nothing beyond the safe signature's borrows. lifetime: the borrows end with the call.
+            Isa::Neon if N.is_multiple_of(4) => unsafe { neon::compress::<N>(state, blocks) },
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Isa::Neon => crate::block::compress::<N>(state, blocks),
         }
     }
 }
