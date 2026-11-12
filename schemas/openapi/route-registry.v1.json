@@ -1038,10 +1038,10 @@
       "method": "POST",
       "path_template": "/v1/recovery/bundles",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.bundles.create" },
       "roles": [],
-      "body": { "kind": "none" },
+      "body": { "kind": "json", "max_bytes": 16384 },
       "idempotency": "not_applicable",
       "revision": "none",
       "async_kind": null,
@@ -1050,10 +1050,13 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 87,
+      "request_schema": "RecoveryBundleImport",
+      "response_schema": "RecoveryBundleImported",
       "openapi": {
-        "summary": "Import a signed recovery bundle (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 202, "description": "Staged" },
-        "problems": [401, 501]
+        "summary": "Verify a staged release, configuration or recovery bundle (its staged_artifact_digest from the §3.14.2 uploads) under the node's policy now, for a recovery session on agent.recovery.local (SEAM-17 §3.19 Import bundle): a profile and each artifact it pins, any other kind alone; each is re-checked staged and eligible at the node's mode and epoch, its kept manifest against its digest, its signer against the trust policy in force, and a pin's kind and name against the pin. Stages only: nothing is installed, activated, staged or removed. The verdict's audit record (ext.package.verified when importable, else ext.package.rejected; action 87, the recovery-role origin flag) is written before the answer; a journal that cannot persist it refuses the request. Works without quorum, CP-019, CP-023 or TiKV",
+        "success": { "status": 200, "description": "The bundle's verdict and each member's; importable only when every one is staged" },
+        "problems": [400, 401, 403, 404, 413, 421, 500, 503]
       }
     },
     {

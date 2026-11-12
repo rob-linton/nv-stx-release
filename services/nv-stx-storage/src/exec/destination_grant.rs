@@ -36,6 +36,7 @@ pub(crate) fn completed(
                 grant_id: created.map(|g| g.as_bytes().to_vec()).unwrap_or_default(),
                 document: Vec::new(),
                 limits_generation: 0,
+                object_lock: Vec::new(),
             })),
         }),
         audit: Some(px::AuditEvidence {
@@ -59,6 +60,7 @@ mod tests {
             release_digest: digest,
             grant_id: grant,
             expected_generation: 0,
+            object_lock_enabled: false,
         }
     }
 

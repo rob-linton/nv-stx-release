@@ -293,6 +293,13 @@ pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
 /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
 /// write, which the versioning provider admits.
 pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+/// SEAM-07 §3.9 `PutObjectLockConfiguration` (40; S4.6 Object Lock slice 2): the operation a `BucketAdmin` scope
+/// carries for a write of BucketRecord field 64, which the version-lifecycle provider admits and encodes. Equal to the
+/// kernel's `op::PUT_OBJECT_LOCK_CONFIGURATION`.
+pub const OP_PUT_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(40);
+/// SEAM-07 §3.9 `GetObjectLockConfiguration` (41): the operation a `BucketAdmin` scope carries for the read of field 64
+/// (no write).
+pub const OP_GET_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(41);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; `POST
 /// /{bucket}?x-nv-stx-destination-grants`): the operation a `BucketAdmin` scope carries for a DestinationGrant `0x44`
 /// create. Equal to the kernel's `op::CREATE_DESTINATION_GRANT`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
@@ -429,7 +436,8 @@ impl MetadataScope {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
         // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
-        // slice 1 of SEAM-21, the bucket-limits read and write); any other operation's context never opens one
+        // slice 1 of SEAM-21, the bucket-limits read and write, and S4.6 Object Lock slice 2, the Object Lock
+        // configuration's write and read); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
@@ -440,6 +448,8 @@ impl MetadataScope {
             OP_REVOKE_DESTINATION_GRANT,
             OP_GET_BUCKET_LIMITS,
             OP_PUT_BUCKET_LIMITS,
+            OP_PUT_OBJECT_LOCK_CONFIGURATION,
+            OP_GET_OBJECT_LOCK_CONFIGURATION,
         ]
         .contains(&op)
         {

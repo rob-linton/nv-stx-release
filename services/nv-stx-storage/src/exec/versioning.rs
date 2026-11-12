@@ -17,8 +17,9 @@ use nv_stx_extension_api::version_lifecycle::{
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_object_io::pipeline::versioning::{
-    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Retention,
-    RetentionMode, Supersede, VersionPolicy,
+    DefaultRetention, DeleteDisposition, LegalHold, LockConfig, LockOwner, PublicVersion,
+    PublishDisposition, QualifiedTime, Retention, RetentionMode, RetentionPeriod, RuleRetention,
+    Supersede, VersionPolicy,
 };
 
 /// object-io's view of the installed SEAM-16 provider: the same decisions, in object-io's own types (object-io keeps no
@@ -69,8 +70,29 @@ impl VersionPolicy for Adapter {
             schema: o.schema,
         })
     }
-    fn admit_legal_hold(&self, state: Versioning) -> Result<(), NvStxError> {
-        self.0.admit_legal_hold(state_of(state))
+    fn admit_legal_hold(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        self.0.admit_legal_hold(bucket_lock)
+    }
+    // S4.6 Object Lock slice 2: the bucket's configuration, passed through unread
+    fn lock_config(&self, bucket_lock: Option<&[u8]>) -> Result<Option<LockConfig>, NvStxError> {
+        self.0
+            .lock_config(bucket_lock)
+            .map(|c| c.map(|c| config_from_ext(&c)))
+    }
+    fn admit_lock_config_change(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        state: Versioning,
+    ) -> Result<(), NvStxError> {
+        self.0
+            .admit_lock_config_change(bucket_lock, state_of(state))
+    }
+    fn set_lock_config(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        next: &LockConfig,
+    ) -> Result<Vec<u8>, NvStxError> {
+        self.0.set_lock_config(bucket_lock, &config_to_ext(next))
     }
     fn legal_hold(&self, lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
         self.0.legal_hold(lock).map(hold_of)
@@ -89,8 +111,8 @@ impl VersionPolicy for Adapter {
         )
     }
     // S4.6 Object Lock retention: the same lock state; core decided the change before `set_retention`
-    fn admit_retention(&self, state: Versioning) -> Result<(), NvStxError> {
-        self.0.admit_retention(state_of(state))
+    fn admit_retention(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        self.0.admit_retention(bucket_lock)
     }
     fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
         self.0.retention(lock).map(|r| r.map(retention_of))
@@ -114,6 +136,47 @@ impl VersionPolicy for Adapter {
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
         self.0.admit_removal(lock)
     }
+    // S4.6 Object Lock slice 2 step 2d: the default rule at publication, passed through (pure, 7(iii))
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<RuleRetention>, NvStxError> {
+        let now = now.map(|t| ext::QualifiedTime {
+            lower_ms: t.lower_ms,
+            upper_ms: t.upper_ms,
+        });
+        self.0.effective_retention(bucket_lock, now).map(|r| {
+            r.map(|r| RuleRetention {
+                mode: match r.mode {
+                    ext::RetentionMode::Governance => RetentionMode::Governance,
+                    ext::RetentionMode::Compliance => RetentionMode::Compliance,
+                },
+                retain_until_ms: r.retain_until_ms,
+            })
+        })
+    }
+}
+
+/// SEAM-05 W1 for a PutObject (S4.6 Object Lock slice 2 step 2d, owner ruling nv-stx-8c 7(i)): the bucket's default
+/// retention rule judged on field 64 as the `Dispatch`'s view read it from 0x03 (storage's own read; the lb never sees
+/// it), with this publication's time sample, before `Accepted`, so a refused PUT stages nothing. A request with no view
+/// or no bucket judges no field 64 (its admission is refused elsewhere). G11 at publication stays authoritative.
+///
+/// # Errors
+/// As object-io's `default_retention_gate`: `LK_TIME_UNQUALIFIED` for a rule (no build has qualified time), and the
+/// fail-closed refusals of a lock-enabled bucket with no, an unavailable or another provider.
+// The exec server compiles under `data-path` (main's product default), so W1 does too
+#[cfg(feature = "data-path")]
+pub(crate) fn admit_put_retention(
+    policy: Option<&dyn VersionPolicy>,
+    view: Option<&super::bed_authority::ExecView>,
+) -> Result<(), NvStxError> {
+    nv_stx_object_io::pipeline::versioning::default_retention_gate(
+        policy,
+        view.map_or(&[][..], super::bed_authority::ExecView::bucket_lock),
+        super::put::retention_time_sample(),
+    )
 }
 
 fn retention_of(r: ext::LockRetention) -> Retention {
@@ -130,6 +193,36 @@ fn hold_of(h: ext::LegalHold) -> LegalHold {
     match h {
         ext::LegalHold::Off => LegalHold::Off,
         ext::LegalHold::On => LegalHold::On,
+    }
+}
+
+fn config_from_ext(c: &ext::LockConfig) -> LockConfig {
+    LockConfig {
+        default_retention: c.default_retention.map(|r| DefaultRetention {
+            mode: match r.mode {
+                ext::RetentionMode::Governance => RetentionMode::Governance,
+                ext::RetentionMode::Compliance => RetentionMode::Compliance,
+            },
+            period: match r.period {
+                ext::RetentionPeriod::Days(n) => RetentionPeriod::Days(n),
+                ext::RetentionPeriod::Years(n) => RetentionPeriod::Years(n),
+            },
+        }),
+    }
+}
+
+fn config_to_ext(c: &LockConfig) -> ext::LockConfig {
+    ext::LockConfig {
+        default_retention: c.default_retention.map(|r| ext::DefaultRetention {
+            mode: match r.mode {
+                RetentionMode::Governance => ext::RetentionMode::Governance,
+                RetentionMode::Compliance => ext::RetentionMode::Compliance,
+            },
+            period: match r.period {
+                RetentionPeriod::Days(n) => ext::RetentionPeriod::Days(n),
+                RetentionPeriod::Years(n) => ext::RetentionPeriod::Years(n),
+            },
+        }),
     }
 }
 
@@ -211,6 +304,55 @@ pub(crate) fn requested(document: &[u8]) -> Option<Versioning> {
         [3] => Some(Versioning::Suspended),
         _ => None,
     }
+}
+
+/// S4.6 Object Lock slice 2: the SEAM-08 wire form of a bucket's configuration (`PUT_LOCK_CONFIG`'s document,
+/// `GET_LOCK_CONFIG`'s `BucketDone.object_lock`) as object-io's [`LockConfig`]; `None` for bytes `validate_target`
+/// refuses (`nv_stx_rpc::exec::lock_config_well_formed`). The bounds of a rule are the provider's to judge.
+pub(crate) fn config_from_wire(b: &[u8]) -> Option<LockConfig> {
+    use nv_stx_rpc::exec as wire;
+    if !wire::lock_config_well_formed(b) {
+        return None;
+    }
+    let [mode, unit, a, b2, c, d] = *b else {
+        return None;
+    };
+    let amount = u32::from_be_bytes([a, b2, c, d]);
+    let default_retention = match (mode, unit) {
+        (0, 0) => None,
+        (m, u) => Some(DefaultRetention {
+            mode: match m {
+                wire::LOCK_MODE_GOVERNANCE => RetentionMode::Governance,
+                wire::LOCK_MODE_COMPLIANCE => RetentionMode::Compliance,
+                _ => return None,
+            },
+            period: match u {
+                wire::LOCK_UNIT_DAYS => RetentionPeriod::Days(amount),
+                wire::LOCK_UNIT_YEARS => RetentionPeriod::Years(amount),
+                _ => return None,
+            },
+        }),
+    };
+    Some(LockConfig { default_retention })
+}
+
+/// The wire form of `c`, the inverse of [`config_from_wire`].
+pub(crate) fn config_to_wire(c: &LockConfig) -> Vec<u8> {
+    use nv_stx_rpc::exec as wire;
+    let Some(r) = c.default_retention else {
+        return vec![0; wire::LOCK_CONFIG_LEN];
+    };
+    let mode = match r.mode {
+        RetentionMode::Governance => wire::LOCK_MODE_GOVERNANCE,
+        RetentionMode::Compliance => wire::LOCK_MODE_COMPLIANCE,
+    };
+    let (unit, amount) = match r.period {
+        RetentionPeriod::Days(n) => (wire::LOCK_UNIT_DAYS, n),
+        RetentionPeriod::Years(n) => (wire::LOCK_UNIT_YEARS, n),
+    };
+    let mut out = vec![mode, unit];
+    out.extend_from_slice(&amount.to_be_bytes());
+    out
 }
 
 /// The provider's view of a stored state; `Unspecified` never reaches it (CP-019 and object-io refuse an unknown
@@ -308,6 +450,133 @@ mod tests {
         );
         assert!(a.available() && !a.writes_attachment());
         assert!(!Adapter(&DOWN).available());
+    }
+
+    /// S4.6 Object Lock slice 2. The adapter passes the bucket's bytes through unread and the provider's fail-closed
+    /// defaults unchanged. ALLOW: no attachment is no configuration. DENY: a provider keeping no lock state refuses a
+    /// present attachment, every configuration write and every hold (`ERR_FEATURE_NOT_INSTALLED`).
+    #[test]
+    fn the_adapter_passes_the_fail_closed_lock_defaults_through() {
+        static UP: Double = Double { up: true };
+        let a = Adapter(&UP);
+        assert_eq!(a.lock_config(None).unwrap(), None);
+        let next = LockConfig {
+            default_retention: None,
+        };
+        for b in [None, Some(&[0xB1, 0, 0, 0, 0, 0, 0][..])] {
+            assert_eq!(
+                a.admit_legal_hold(b).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+            assert_eq!(
+                a.admit_lock_config_change(b, Versioning::Enabled)
+                    .unwrap_err()
+                    .code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+            assert_eq!(
+                a.set_lock_config(b, &next).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+        }
+        assert_eq!(
+            a.lock_config(Some(&[0xB1, 0, 0, 0, 0, 0, 0]))
+                .unwrap_err()
+                .code(),
+            err::ERR_FEATURE_NOT_INSTALLED
+        );
+    }
+
+    /// The configuration maps both ways without loss, every mode and unit.
+    #[test]
+    fn the_lock_configuration_maps_both_ways() {
+        let mut all = vec![LockConfig {
+            default_retention: None,
+        }];
+        for mode in [RetentionMode::Governance, RetentionMode::Compliance] {
+            for period in [RetentionPeriod::Days(7), RetentionPeriod::Years(3)] {
+                all.push(LockConfig {
+                    default_retention: Some(DefaultRetention { mode, period }),
+                });
+            }
+        }
+        for c in all {
+            assert_eq!(config_from_ext(&config_to_ext(&c)), c);
+        }
+    }
+
+    /// S4.6 Object Lock slice 2: the SEAM-08 wire form. ALLOW: no rule (six zero bytes), each mode and unit, and the
+    /// largest amount round-trip, with the documented bytes. DENY: every form `validate_target` refuses reads as `None`,
+    /// never as a default configuration.
+    #[test]
+    fn the_wire_configuration_maps_both_ways_and_refuses_the_rest() {
+        let none = LockConfig {
+            default_retention: None,
+        };
+        assert_eq!(config_to_wire(&none), vec![0; 6]);
+        assert_eq!(config_from_wire(&[0; 6]), Some(none));
+        let gov = LockConfig {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Governance,
+                period: RetentionPeriod::Days(30),
+            }),
+        };
+        assert_eq!(config_to_wire(&gov), vec![1, 1, 0, 0, 0, 30]);
+        for c in [
+            gov,
+            LockConfig {
+                default_retention: Some(DefaultRetention {
+                    mode: RetentionMode::Compliance,
+                    period: RetentionPeriod::Years(u32::MAX),
+                }),
+            },
+        ] {
+            assert_eq!(config_from_wire(&config_to_wire(&c)), Some(c));
+        }
+        for bad in [
+            &[][..],
+            &[0; 5],
+            &[0; 7],
+            &[1, 1, 0, 0, 0, 0],
+            &[3, 1, 0, 0, 0, 1],
+            &[1, 3, 0, 0, 0, 1],
+            &[0, 1, 0, 0, 0, 1],
+        ] {
+            assert_eq!(config_from_wire(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The feature build: the reference provider's configuration through the adapter. ALLOW: enabling an Enabled
+    /// bucket, then reading the rule back, then a hold admitted. DENY: enabling a Suspended bucket and a hold in a
+    /// bucket that is not lock-enabled (`LK_OBJECT_LOCK_NOT_ENABLED`).
+    #[cfg(feature = "provider-version-lifecycle")]
+    #[test]
+    fn the_reference_provider_keeps_the_configuration_through_the_adapter() {
+        let a = policy().unwrap();
+        let rule = LockConfig {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Days(30),
+            }),
+        };
+        assert!(
+            a.admit_lock_config_change(None, Versioning::Enabled)
+                .is_ok()
+        );
+        let not_enabled = a
+            .admit_lock_config_change(None, Versioning::Suspended)
+            .unwrap_err();
+        assert_eq!(
+            not_enabled.code(),
+            nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED
+        );
+        let bytes = a.set_lock_config(None, &rule).unwrap();
+        assert_eq!(a.lock_config(Some(&bytes)).unwrap(), Some(rule));
+        assert!(a.admit_legal_hold(Some(&bytes)).is_ok());
+        assert_eq!(
+            a.admit_legal_hold(None).unwrap_err().code(),
+            nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED
+        );
     }
 
     #[test]

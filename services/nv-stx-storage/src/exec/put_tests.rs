@@ -6942,6 +6942,8 @@ mod bed_rerun {
                     placement_generation: 1,
                     checksum_alg: 0,
                     handoff_event_id: tid(0x74),
+                    versioning: None,
+                    retention_time: None,
                 };
                 mrt.block_on(create_upload(&md.mem, &upload(0x72)))
                     .expect("harness: the upload is Initiated");
@@ -8826,6 +8828,96 @@ mod bed_rerun {
                     assert_eq!(normal, 0, "{what}: the normal port untouched");
                     assert_eq!(locked, 0, "{what}: not counted");
                 }
+            }
+
+            /// OL2 D1: a bucket field 64 (a ProviderAttachment) holding `bytes` as provider bytes.
+            fn ol2_field64(bytes: Vec<u8>) -> Vec<u8> {
+                use nv_stx_types::id::{PackageId, ReleaseId};
+                use nv_stx_types::{ArtifactDigest, ProviderAttachment, ProviderRef};
+                let provider = ProviderRef {
+                    package: PackageId::from_bytes([0x4C; 16]).unwrap(),
+                    release: ReleaseId::from_bytes([0x4D; 16]).unwrap(),
+                    release_digest: ArtifactDigest::from_cbe([0x4E; 32]),
+                };
+                ProviderAttachment::new(provider, 1, bytes)
+                    .unwrap()
+                    .to_cbe_vec()
+            }
+
+            /// OL2 D1: one eligible 3-byte PUT whose permit view holds the bucket record with field 64 `field64`
+            /// (empty: none), the normal path's port answering `then`. Answers the PUT's result, the background
+            /// publications, the normal-path publications and the start's lock-enabled count.
+            fn ol2_put_over(
+                field64: Vec<u8>,
+                then: Then,
+            ) -> (Result<px::Completed, PutFailure>, usize, usize, u64) {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{BucketRecordKey, NamespaceKey as _};
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(then);
+                let mut policy = bed_view::store(BucketState::Active);
+                if !field64.is_empty() {
+                    let mut record = bed_view::bucket_record(BucketState::Active);
+                    record.provider_attachment = field64;
+                    let key = BucketRecordKey {
+                        bucket: tid(BUCKET),
+                    }
+                    .encode_in(&ns(A))
+                    .unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    policy.insert(key, value);
+                }
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let r = serve_bench_policy(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                    policy,
+                    |_| {},
+                );
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                (r, held.seen().len(), sync.count(), ack.lock_enabled_count())
+            }
+
+            /// S4.6 Object Lock slice 2 step 2d, the reconciled D1 condition (nv-stx5 + nv-stx-8c, 10 November 2026):
+            /// one-sync is off for lock-enabled buckets. DENY: with one-sync on, a one-sync-eligible PUT into a bucket
+            /// whose permit view (at its `T`) holds field 64 is never answered before its publication: it takes the
+            /// two-sync path (counted), nothing is published in the background, and the normal path's answer is its
+            /// answer, whether the publication commits (no default rule) or G11 refuses it (here the port answers
+            /// `LK_TIME_UNQUALIFIED`, as G11 does for a rule): so a G11 refusal never meets an acknowledged PUT.
+            /// PRESERVE: the same PUT into an unlocked bucket stays one-sync: answered early, published in the
+            /// background, the normal port untouched, nothing counted.
+            #[test]
+            fn ol2_d1_a_lock_enabled_buckets_put_is_never_answered_one_sync() {
+                let no_rule = ol2_field64(vec![0xB1, 0, 0, 0, 0, 0, 0]);
+                let rule = ol2_field64(vec![0xB1, 1, 1, 0, 0, 0, 30]);
+                // DENY of the one-sync path, the publication committing (a lock-enabled bucket with no rule)
+                let (r, background, normal, counted) = ol2_put_over(no_rule, Then::Commit);
+                r.expect("answered after its publication");
+                assert_eq!(background, 0, "never answered before its publication");
+                assert_eq!(normal, 1, "published two-sync, once");
+                assert_eq!(counted, 1, "counted");
+                // DENY, G11 refusing at publication: the refusal is the answer, never a lost acknowledged PUT
+                let (r, background, normal, counted) =
+                    ol2_put_over(rule, Then::Fail(nv_stx_errors::lk::LK_TIME_UNQUALIFIED));
+                let f = r.expect_err("G11's refusal is the answer");
+                assert_eq!(f.error.code(), nv_stx_errors::lk::LK_TIME_UNQUALIFIED);
+                assert_eq!(background, 0, "nothing answered or published early");
+                assert_eq!(normal, 1, "two-sync, once");
+                assert_eq!(counted, 1, "counted");
+                // PRESERVE: an unlocked bucket stays one-sync
+                let (r, background, normal, counted) = ol2_put_over(Vec::new(), Then::Commit);
+                r.expect("one-sync");
+                assert_eq!(background, 1, "answered early, published in the background");
+                assert_eq!(normal, 0, "the normal port untouched");
+                assert_eq!(counted, 0, "not counted");
             }
 
             /// S6.25: the BucketRecord the lock transaction reads (fenced), written to `mem` under `ctx`'s scope as a

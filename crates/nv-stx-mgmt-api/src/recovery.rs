@@ -728,6 +728,9 @@ pub const RECOVERY_RESUME_PATH: &str = "/v1/recovery/resume";
 /// The reinstall-provider route (slice 4), behind the recovery session: the node's installation create
 /// ([`crate::installation::InstallationCreate`] in, [`crate::installation::InstallationAccepted`] out).
 pub const RECOVERY_PROVIDERS_PATH: &str = "/v1/recovery/providers";
+/// The import-bundle route (slice 5), behind the recovery session: [`RecoveryBundleImport`] in,
+/// [`RecoveryBundleImported`] out.
+pub const RECOVERY_BUNDLES_PATH: &str = "/v1/recovery/bundles";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.
@@ -1124,6 +1127,85 @@ pub struct RecoveryResumed {
     pub readiness: crate::discovery::Readiness,
 }
 
+/// The body of `POST /v1/recovery/bundles` (SEAM-17 §3.19 Import bundle row): a digest the §3.14.2 uploads staged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryBundleImport {
+    pub staged_artifact_digest: nv_stx_types::ArtifactDigest,
+}
+
+/// What the import found for one artifact of a bundle: `Staged`, or the first check that failed, in this order.
+/// Append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleVerdict {
+    /// Served, eligible at the node's mode and epoch now, its kept manifest matching its digest and, when signed, a
+    /// signer the trust policy in force still admits for its kind, unrevoked.
+    Staged,
+    /// No served staged record at the digest (a pin only: an unserved bundle is refused).
+    NotStaged,
+    /// Development-verified, and the node is not in development at that record's epoch (`DEP_DEV_ONLY_ARTIFACT`).
+    DevOnlyIneligible,
+    /// Signed, and no recorded signer is a key the trust policy in force admits for the kind, or the digest or a
+    /// signer's key is revoked.
+    Untrusted,
+    /// The kept manifest is missing or does not hash to the digest.
+    ManifestUnreadable,
+    /// A pin whose staged record's kind or name differs from the pin's.
+    PinMismatch,
+}
+
+impl BundleVerdict {
+    /// The SEAM-19 code of a failing verdict (the import's `ext.package.rejected` record and `nv-stxctl`'s exit);
+    /// `None` for `Staged`.
+    #[must_use]
+    pub fn error_code(self) -> Option<nv_stx_errors::ErrorCode> {
+        use nv_stx_errors::dep;
+        match self {
+            Self::Staged => None,
+            Self::NotStaged | Self::PinMismatch => Some(dep::DEP_DEPENDENCY_MISSING),
+            Self::DevOnlyIneligible => Some(dep::DEP_DEV_ONLY_ARTIFACT),
+            Self::Untrusted => Some(dep::DEP_SIGNER_NOT_TRUSTED),
+            Self::ManifestUnreadable => Some(dep::DEP_ARTIFACT_DIGEST_MISMATCH),
+        }
+    }
+}
+
+/// One artifact of [`RecoveryBundleImported`]: the staged record's kind, name and version, or the pin's kind and
+/// name (and an empty version) when nothing is staged at the digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleMember {
+    pub artifact_digest: nv_stx_types::ArtifactDigest,
+    pub kind: nv_stx_types::ArtifactKind,
+    pub name: String,
+    pub version: String,
+    pub verdict: BundleVerdict,
+}
+
+/// The 200 of `POST /v1/recovery/bundles` (SEAM-17 §3.19 Import bundle row: "Verifies signed release/configuration/
+/// recovery bundle; stages only"): the bundle's verdict and, for a `profile`, each pin's in manifest order. Nothing is
+/// installed, activated, staged or removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryBundleImported {
+    pub node_id: String,
+    pub checked_at: crate::meta::Rfc3339Millis,
+    pub bundle: BundleMember,
+    pub members: Vec<BundleMember>,
+    /// `true` exactly when the bundle and every member are [`BundleVerdict::Staged`].
+    pub importable: bool,
+}
+
+impl RecoveryBundleImported {
+    /// Whether `bundle` and every one of `members` are staged: the value [`Self::importable`] carries.
+    #[must_use]
+    pub fn all_staged(bundle: &BundleMember, members: &[BundleMember]) -> bool {
+        bundle.verdict == BundleVerdict::Staged
+            && members.iter().all(|m| m.verdict == BundleVerdict::Staged)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1153,6 +1235,90 @@ mod tests {
         want.extend_from_slice(&[7; 32]);
         want.extend_from_slice(&[9; 32]);
         assert_eq!(m, want);
+    }
+
+    /// The import-bundle wire forms. DENY: an unknown member in the request or a verdict entry, a digest that is not
+    /// `sha256:` + 64 lowercase hex, an unknown verdict, a retired kind. ALLOW: both bodies round-trip with the
+    /// snake_case verdicts and kebab-case kinds the components document names, and `importable` is `all_staged`.
+    #[test]
+    fn the_bundle_bodies_round_trip_and_refuse_unknown_members() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        let req: RecoveryBundleImport =
+            serde_json::from_str(&format!(r#"{{"staged_artifact_digest":"{d}"}}"#)).unwrap();
+        assert_eq!(req.staged_artifact_digest.to_string(), d);
+        for bad in [
+            format!(r#"{{"staged_artifact_digest":"{d}","x":1}}"#),
+            format!(r#"{{"staged_artifact_digest":"{}"}}"#, d.to_uppercase()),
+            r#"{"staged_artifact_digest":"sha256:ab"}"#.to_owned(),
+            "{}".to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<RecoveryBundleImport>(&bad).is_err(),
+                "{bad}"
+            );
+        }
+        let member = |verdict| BundleMember {
+            artifact_digest: req.staged_artifact_digest,
+            kind: nv_stx_types::ArtifactKind::NativeDependency,
+            name: "n".into(),
+            version: "1.0.0".into(),
+            verdict,
+        };
+        let all = [
+            (BundleVerdict::Staged, "staged"),
+            (BundleVerdict::NotStaged, "not_staged"),
+            (BundleVerdict::DevOnlyIneligible, "dev_only_ineligible"),
+            (BundleVerdict::Untrusted, "untrusted"),
+            (BundleVerdict::ManifestUnreadable, "manifest_unreadable"),
+            (BundleVerdict::PinMismatch, "pin_mismatch"),
+        ];
+        for (v, text) in all {
+            let j = serde_json::to_value(member(v)).unwrap();
+            assert_eq!(j["verdict"], text);
+            assert_eq!(j["kind"], "native-dependency");
+            assert_eq!(
+                serde_json::from_value::<BundleMember>(j).unwrap(),
+                member(v)
+            );
+        }
+        let codes: Vec<_> = all
+            .iter()
+            .map(|(v, _)| v.error_code().and_then(|c| c.name()))
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                None,
+                Some("DEP_DEPENDENCY_MISSING"),
+                Some("DEP_DEV_ONLY_ARTIFACT"),
+                Some("DEP_SIGNER_NOT_TRUSTED"),
+                Some("DEP_ARTIFACT_DIGEST_MISMATCH"),
+                Some("DEP_DEPENDENCY_MISSING"),
+            ]
+        );
+        let mut j = serde_json::to_value(member(BundleVerdict::Staged)).unwrap();
+        j["verdict"] = serde_json::json!("installed");
+        assert!(serde_json::from_value::<BundleMember>(j.clone()).is_err());
+        j["verdict"] = serde_json::json!("staged");
+        j["extra"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<BundleMember>(j.clone()).is_err());
+        j.as_object_mut().unwrap().remove("extra");
+        j["kind"] = serde_json::json!("debug-tool");
+        assert!(serde_json::from_value::<BundleMember>(j).is_err());
+        let ok = member(BundleVerdict::Staged);
+        assert!(RecoveryBundleImported::all_staged(&ok, &[]));
+        assert!(RecoveryBundleImported::all_staged(
+            &ok,
+            std::slice::from_ref(&ok)
+        ));
+        assert!(!RecoveryBundleImported::all_staged(
+            &ok,
+            &[ok.clone(), member(BundleVerdict::NotStaged)]
+        ));
+        assert!(!RecoveryBundleImported::all_staged(
+            &member(BundleVerdict::Untrusted),
+            &[]
+        ));
     }
 
     #[test]

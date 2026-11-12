@@ -1261,6 +1261,62 @@
         "required": ["type", "title", "status", "code"],
         "type": "object"
       },
+      "RecoveryBundleImport": {
+        "additionalProperties": false,
+        "description": "The bundle to verify: a digest the §3.14.2 uploads staged (a profile, or any other artifact alone).",
+        "properties": {
+          "staged_artifact_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["staged_artifact_digest"],
+        "type": "object"
+      },
+      "RecoveryBundleImported": {
+        "additionalProperties": false,
+        "description": "Written after the verdict's audit record is durable. Nothing is installed, activated, staged or removed.",
+        "properties": {
+          "bundle": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+          "checked_at": { "format": "date-time", "type": "string" },
+          "importable": {
+            "description": "true exactly when the bundle and every member are staged",
+            "type": "boolean"
+          },
+          "members": {
+            "description": "a profile's pins, in manifest order; empty for any other kind",
+            "items": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+            "type": "array"
+          },
+          "node_id": { "type": "string" }
+        },
+        "required": ["node_id", "checked_at", "bundle", "members", "importable"],
+        "type": "object"
+      },
+      "RecoveryBundleVerdict": {
+        "additionalProperties": false,
+        "description": "One artifact of a bundle. kind, name and version are the staged record's, or the pin's when nothing is staged at the digest.",
+        "properties": {
+          "artifact_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "kind": { "type": "string" },
+          "name": { "type": "string" },
+          "verdict": {
+            "description": "staged: served, eligible at the node's mode and epoch now, its kept manifest matching its digest and (when signed) a signer the trust policy in force still admits for its kind, unrevoked; otherwise the first check that failed",
+            "enum": [
+              "staged",
+              "not_staged",
+              "dev_only_ineligible",
+              "untrusted",
+              "manifest_unreadable",
+              "pin_mismatch"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "description": "empty when nothing is staged at the digest",
+            "type": "string"
+          }
+        },
+        "required": ["artifact_digest", "kind", "name", "version", "verdict"],
+        "type": "object"
+      },
       "RecoveryChallenge": {
         "additionalProperties": false,
         "properties": {
