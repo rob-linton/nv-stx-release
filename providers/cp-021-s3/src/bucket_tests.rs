@@ -955,3 +955,168 @@ fn destination_grant_successes_render() {
     let r = a.render_success(SuccessOutcome::RevokeDestinationGrant, &rid());
     assert_eq!((r.status, r.body.len()), (204, 0));
 }
+
+/// SEAM-21 slice 1: GetBucketLimits' head is DeleteBucket's. PRESERVE: no body, an empty one. DENY: a body
+/// (`S3_OPERATION_UNSUPPORTED`), a conditional (`S3_HEADER_UNSUPPORTED`: the read is never conditional), a bad name.
+#[test]
+fn get_bucket_limits_args_preserve_and_deny() {
+    let get = |bucket: &[u8], framing, headers| {
+        get_bucket_limits_args(&req(
+            S3OperationId::GetBucketLimits,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    assert!(get(b"photos", Framing::None, vec![]).is_ok());
+    assert!(get(b"photos", Framing::Length(0), vec![]).is_ok());
+    assert_eq!(
+        code(get(b"photos", Framing::Length(2), vec![])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(get(
+            b"photos",
+            Framing::None,
+            vec![(b"if-match", b"\"lim-1\"")]
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(get(b"Bad_Name", Framing::None, vec![])),
+        dm::DM_INVALID_NAME
+    );
+}
+
+/// SEAM-21 slice 1: PutBucketLimits' head. PRESERVE: a body with `If-Match: "lim-0"` (no document yet) and
+/// `"lim-17"`, read as generations 0 and 17, with or without a digest; a body at the 4 KiB bound. DENY: no `If-Match`
+/// (`ERR_PRECONDITION_REQUIRED`), two of them, `*`, a weak or another ETag (`ERR_REVISION_CONFLICT`, 412
+/// `PreconditionFailed`), another conditional (`S3_HEADER_UNSUPPORTED`), no body (`S3_MISSING_BODY`), a body over the
+/// bound (`ADM_LIMIT_ENCODING_INVALID`, 400 `InvalidArgument`), a chunked body, a bad name.
+#[test]
+fn put_bucket_limits_args_preserve_and_deny() {
+    let put = |bucket: &[u8], framing, headers| {
+        put_bucket_limits_args(&req(
+            S3OperationId::PutBucketLimits,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(64);
+    let m: &[u8] = b"if-match";
+    let a0 = put(b"photos", n, vec![(m, b"\"lim-0\"")]).expect("lim-0");
+    assert_eq!((a0.body_len, a0.expected_generation), (64, 0));
+    assert!(a0.digest.is_none());
+    let a17 = put(
+        b"photos",
+        n,
+        vec![
+            (b"If-Match", b"\"lim-17\""),
+            (b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg=="),
+        ],
+    )
+    .expect("lim-17");
+    assert_eq!(a17.expected_generation, 17);
+    assert!(matches!(a17.digest, Some(BodyDigest::Md5(_))));
+    assert!(
+        put(
+            b"photos",
+            Framing::Length(LIMITS_BODY_MAX),
+            vec![(m, b"\"lim-1\"")]
+        )
+        .is_ok()
+    );
+    // DENY: the If-Match
+    assert_eq!(
+        code(put(b"photos", n, vec![])),
+        err::ERR_PRECONDITION_REQUIRED
+    );
+    for bad in [
+        &b"*"[..],
+        b"W/\"lim-1\"",
+        b"\"lim-01\"",
+        b"\"lim-\"",
+        b"\"lim-1\", \"lim-2\"",
+        b"\"abc\"",
+        b"lim-1",
+    ] {
+        let e = put(b"photos", n, vec![(m, bad)]).expect_err("a bad If-Match");
+        assert_eq!(
+            e.error().code(),
+            err::ERR_REVISION_CONFLICT,
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+        assert_eq!((s3.http, s3.code), (412, "PreconditionFailed"));
+    }
+    assert_eq!(
+        code(put(
+            b"photos",
+            n,
+            vec![(m, b"\"lim-1\""), (m, b"\"lim-1\"")]
+        )),
+        err::ERR_REVISION_CONFLICT
+    );
+    // DENY: every other conditional is still refused
+    assert_eq!(
+        code(put(
+            b"photos",
+            n,
+            vec![(m, b"\"lim-1\""), (b"if-none-match", b"*")]
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    // DENY: the body
+    assert_eq!(
+        code(put(b"photos", Framing::Length(0), vec![(m, b"\"lim-1\"")])),
+        codes::S3_MISSING_BODY
+    );
+    let e = put(
+        b"photos",
+        Framing::Length(LIMITS_BODY_MAX + 1),
+        vec![(m, b"\"lim-1\"")],
+    )
+    .expect_err("over the bound");
+    assert_eq!(
+        e.error().code(),
+        nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID
+    );
+    let s3 = nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+    assert_eq!((s3.http, s3.code), (400, "InvalidArgument"));
+    assert_eq!(
+        code(put(b"photos", Framing::Chunked, vec![(m, b"\"lim-1\"")])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(put(b"Bad_Name", n, vec![(m, b"\"lim-1\"")])),
+        dm::DM_INVALID_NAME
+    );
+}
+
+/// SEAM-21 slice 1: the success renderings. GetBucketLimits is `200` with the view verbatim, `application/json` and
+/// the document's ETag (`"lim-0"` for none); PutBucketLimits is `200` with no body and the new ETag.
+#[test]
+fn bucket_limits_successes_render() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let view = br#"{"scope":"bucket","generation":"0"}"#.to_vec();
+    let r = a.render_success(
+        SuccessOutcome::GetBucketLimits {
+            document: view.clone(),
+            generation: 0,
+        },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.header("etag"), Some("\"lim-0\""));
+    assert_eq!(r.body, view);
+    let r = a.render_success(SuccessOutcome::PutBucketLimits { generation: 18 }, &rid());
+    assert_eq!((r.status, r.body.len()), (200, 0));
+    assert_eq!(r.header("etag"), Some("\"lim-18\""));
+}
