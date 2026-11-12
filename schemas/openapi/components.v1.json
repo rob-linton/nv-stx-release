@@ -1701,10 +1701,18 @@
       },
       "ObservabilityConfigView": {
         "type": "object",
-        "description": "This node's stored export-sink configuration (nv-stx-mgmt-api observability::ObservabilityConfigView; S4.22 S1): the generation as a decimal string (\"0\" while none is stored, then from \"1\") and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2). audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7), and null for any other",
-        "required": ["generation", "sinks"],
+        "description": "This node's stored export-sink configuration (nv-stx-mgmt-api observability::ObservabilityConfigView; S4.22 S1): the generation as a decimal string (\"0\" while none is stored, then from \"1\") and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2). audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7), and null for any other. provider (S4.22 S2a) is the export provider process this node hosts, instance cp-006, in the state its services-list entry nv-stx-provider@cp-006 reports (GET /v1/system/nodes/{node_id}/services): not_installed while node.toml's interim [providers] does not name it, unavailable while the agent holds no nvpv/1 session with it, running while it does",
+        "required": ["generation", "sinks", "provider"],
         "properties": {
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "provider": {
+            "type": "object",
+            "required": ["instance", "state"],
+            "properties": {
+              "instance": { "type": "string", "enum": ["cp-006"] },
+              "state": { "type": "string", "enum": ["not_installed", "unavailable", "running"] }
+            }
+          },
           "sinks": {
             "type": "array",
             "maxItems": 16,
