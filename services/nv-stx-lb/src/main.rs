@@ -138,7 +138,15 @@ fn main() -> std::process::ExitCode {
     log::install(log::Stderr);
     #[cfg(feature = "bed-file-identity")]
     log::install(&bed_log::LOG);
-    std::process::ExitCode::from(run(std::env::args_os().skip(1)))
+    let code = run(std::env::args_os().skip(1));
+    // the spool writers linger between batches; their statics are never dropped, so the last lines (the exit's own
+    // reason among them) are flushed here, bounded
+    #[cfg(feature = "bed-file-identity")]
+    {
+        bed_spans::SPANS.flush(bed_log::EXIT_FLUSH);
+        bed_log::LOG.flush(bed_log::EXIT_FLUSH);
+    }
+    std::process::ExitCode::from(code)
 }
 
 /// What the start may vary: the product uses [`Start::default`]; tests shorten the session's start budget.
@@ -965,6 +973,7 @@ impl FrontInputs {
             meta,
             policy_cache: pipeline::authz::PolicyCache::default(),
             bucket_hints: pipeline::authz::BucketHints::default(),
+            holder_hints: pipeline::holder_hint::HolderHints::default(),
             keys: signing::LbSigningKeyProvider::new(
                 pipeline::authn::CacheOnly,
                 pipeline::BoottimeClock,

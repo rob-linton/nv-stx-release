@@ -10,6 +10,7 @@
 
 pub mod change;
 pub mod identity;
+pub mod retention;
 pub mod time;
 pub mod token;
 pub mod writer;
