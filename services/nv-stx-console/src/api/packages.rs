@@ -576,7 +576,7 @@ pub(super) fn verify(
             } else {
                 r.code.as_str()
             };
-            return Err(failure(code, Some(r.code.step()), r.detail));
+            return Err(failure(code, Some(r.step()), r.detail));
         }
         Err(e) => {
             return Err(failure(

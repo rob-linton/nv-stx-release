@@ -31,6 +31,7 @@ pub mod dsse;
 mod elf;
 pub mod error;
 pub mod extension;
+mod generated;
 pub mod json;
 pub mod manifest;
 pub mod pinned;

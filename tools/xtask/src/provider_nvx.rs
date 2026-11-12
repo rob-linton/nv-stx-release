@@ -674,7 +674,7 @@ pub fn run_verify(o: &VerifyOpts) -> Result<bool> {
                 Some(r) => println!(
                     "verify-nvx: refused {} (step {}): {}",
                     r.code.as_str(),
-                    r.code.step(),
+                    r.step(),
                     r.detail
                 ),
                 None => println!("verify-nvx: NO DATA (not a verdict): {e:?}"),
