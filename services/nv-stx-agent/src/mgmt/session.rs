@@ -730,6 +730,24 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
         "search.query" => super::search::search(&rq.body, &session, host).await,
+        // S4.2 g: ADMIN B/metadata-indexes through the CP-019 broker, admitted as the search is (SEAM-03 INV-MD-28)
+        "namespaces.buckets.metadata_indexes.list" => {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find_map(|(k, v)| (*k == name).then_some(*v))
+                    .unwrap_or_default()
+            };
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::indexes::list(
+                param("namespace_id"),
+                param("bucket_id"),
+                query,
+                &session,
+                host,
+            )
+            .await
+        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -1203,7 +1221,11 @@ fn system_metrics(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) ->
     let Some(source) = host.metrics.as_ref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let families = source.families();
+    let mut families = source.families();
+    // S4.22 S3: CP-006's export self-metrics, from the report its supervisor left (SEAM-18 ruling Q2)
+    families.extend(super::metrics_read::export_families(
+        host.cp006_export.get().as_ref(),
+    ));
     match super::metrics_read::system_exposition(&families) {
         Ok((text, dropped)) => {
             if dropped > 0 {

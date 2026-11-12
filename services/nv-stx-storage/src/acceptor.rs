@@ -106,6 +106,14 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// A send blocked on a full socket fails only after this long: SEAM-08 §3.18's 60 s exec idle, the same rule as the lb's
 /// send (lane nv-stx8), so a slow but live peer under load never loses its session to a 1 s stall.
 const SEND_IDLE: Duration = Duration::from_secs(60);
+/// The first pause after a send the kernel refused for want of memory (`ENOBUFS`, `ENOMEM`): S6.29 arm B (i8ge, 724 GB of
+/// page cache) saw 7,070 GET window sends fail with ENOBUFS, a transient shortage, and each one lost its GET.
+const SHORT_FIRST: Duration = Duration::from_millis(1);
+/// The longest pause between those retries (each pause doubles up to it).
+const SHORT_CAP: Duration = Duration::from_millis(64);
+/// How long the retries of one packet may go on (within the send's `idle` bound): past it the send fails as
+/// short-of-memory, and the stream answers a retryable overload, never a lost transport.
+const SHORT_BUDGET: Duration = Duration::from_secs(5);
 /// SEAM-08 §3.25 `rpc.max_streams_per_session` default.
 const MAX_STREAMS: u32 = 1_024;
 /// Control-event credits granted per stream (no SEAM-08 tunable names it yet; no stream carries events before D9-1).
@@ -1539,8 +1547,43 @@ enum Recv {
     Wake,
 }
 
+/// The two sends [`send_packet`] makes, so a test can stand in a socket the kernel refuses for want of memory.
+trait PacketSend {
+    fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError>;
+    fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError>;
+    /// The socket's `SO_SNDBUF` as the kernel reports it, for the log of a refusal; `None` when unknown.
+    fn sndbuf(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl PacketSend for SeqpacketSocket {
+    fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError> {
+        SeqpacketSocket::try_send_vectored(self, parts)
+    }
+    fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
+        SeqpacketSocket::send_vectored(self, parts)
+    }
+    fn sndbuf(&self) -> Option<usize> {
+        rustix::net::sockopt::socket_send_buffer_size(self.as_fd()).ok()
+    }
+}
+
+/// `true` for a send the kernel refused for want of memory now (`ENOBUFS`, `ENOMEM`): nothing was sent, and the same
+/// packet may go once memory is free again (S6.29 arm B: a large packet's buffer could not be allocated under page-cache
+/// fragmentation). Never a lost peer.
+fn short_of_memory(e: &SeqpacketError) -> bool {
+    matches!(e, SeqpacketError::Io(io) if io.raw_os_error().is_some_and(|n| {
+        n == rustix::io::Errno::NOBUFS.raw_os_error() || n == rustix::io::Errno::NOMEM.raw_os_error()
+    }))
+}
+
 /// Sends one packet: `try_send` first; on a full socket, blocking sends in `SO_SNDTIMEO` slices ([`SEND_TIMEOUT`]) until
 /// the packet goes or `idle` has passed since the socket was found full. Returns how long it waited, with the error.
+///
+/// A send refused for want of memory ([`short_of_memory`]) sent nothing: the same packet goes again after a pause that
+/// starts at [`SHORT_FIRST`] and doubles up to [`SHORT_CAP`], for at most [`SHORT_BUDGET`] (or `idle`, if shorter) from
+/// the first refusal; past that the send fails with that error, which the stream answers as a retryable overload.
 ///
 /// The session runs on this one thread, so while a send blocks nothing is read: the last packet received from the peer
 /// is never later than the send's start, and the idle clock starts there (the lb's rule, "fail only after 60 s with no
@@ -1548,18 +1591,30 @@ enum Recv {
 /// nothing and the same packet goes again.
 ///
 /// The packet is `parts` joined in order (one `sendmsg`), so a GET window's payload is sent from its own buffer.
-fn send_packet(
-    sock: &SeqpacketSocket,
+fn send_packet<S: PacketSend + ?Sized>(
+    sock: &S,
     parts: &[IoSlice<'_>],
     idle: Duration,
 ) -> Result<Duration, (SeqpacketError, Duration)> {
     let start = Instant::now();
+    let mut short = Short::new(idle);
     loop {
         match sock.try_send_vectored(parts) {
-            Ok(true) => return Ok(Duration::ZERO),
+            Ok(true) => {
+                return Ok(if short.since.is_some() {
+                    start.elapsed()
+                } else {
+                    Duration::ZERO
+                });
+            }
             Ok(false) => break,
             // a signal interrupted the call: nothing was sent
             Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if short_of_memory(&e) => {
+                if !short.wait(sock, parts, &e) {
+                    return Err((e, start.elapsed()));
+                }
+            }
             Err(e) => return Err((e, start.elapsed())),
         }
     }
@@ -1573,8 +1628,64 @@ fn send_packet(
             // one slice passed with no room: the peer has not read yet
             Err(SeqpacketError::Io(e))
                 if e.kind() == std::io::ErrorKind::WouldBlock && full.elapsed() < idle => {}
+            Err(e) if short_of_memory(&e) => {
+                if !short.wait(sock, parts, &e) {
+                    return Err((e, full.elapsed()));
+                }
+            }
             Err(e) => return Err((e, full.elapsed())),
         }
+    }
+}
+
+/// The retries of one packet the kernel refused for want of memory ([`send_packet`]).
+struct Short {
+    /// When the first refusal came.
+    since: Option<Instant>,
+    /// The next pause.
+    pause: Duration,
+    /// How long the retries may go on.
+    budget: Duration,
+}
+
+impl Short {
+    fn new(idle: Duration) -> Self {
+        Self {
+            since: None,
+            pause: SHORT_FIRST,
+            budget: idle.min(SHORT_BUDGET),
+        }
+    }
+
+    /// Pauses before the next try and returns `true`, or returns `false` when the budget is spent. The first refusal of
+    /// a packet is logged with the packet's size and the socket's `SO_SNDBUF` (the XO's instrumentation of the S6.29 arm
+    /// B ENOBUFS: which of the frame size, the send buffer or memory pressure refuses it is not yet known).
+    fn wait<S: PacketSend + ?Sized>(
+        &mut self,
+        sock: &S,
+        parts: &[IoSlice<'_>],
+        e: &SeqpacketError,
+    ) -> bool {
+        if self.since.is_none() {
+            tracing::warn!(
+                bytes = parts.iter().map(|p| p.len()).sum::<usize>(),
+                sndbuf = sock.sndbuf(),
+                errno = ?match e {
+                    SeqpacketError::Io(io) => io.raw_os_error(),
+                    _ => None,
+                },
+                budget_ms = u64::try_from(self.budget.as_millis()).unwrap_or(u64::MAX),
+                "storage: a frame send was refused for want of memory; retrying it"
+            );
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let left = self.budget.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(self.pause.min(left));
+        self.pause = self.pause.saturating_mul(2).min(SHORT_CAP);
+        true
     }
 }
 
@@ -1587,6 +1698,9 @@ struct Conn {
     /// Since when `recv` has found a packet already waiting on every call (the timer deferred); `None` once it found
     /// none, and after a send that blocked (its packets queued unread, so the window starts again).
     reading_since: std::cell::Cell<Option<Instant>>,
+    /// `true` when the last frame send failed for want of memory ([`short_of_memory`]), not for a lost peer: a stream
+    /// answers it as a retryable overload.
+    send_short: std::cell::Cell<bool>,
     /// The one packet buffer of the GET `WindowPosted` frames ([`Conn::send_window`]), reused for every window and
     /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
@@ -1628,6 +1742,27 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 /// `len`, the window's key and length, and `crc32c`, each at its longest varint (41 bytes), rounded up.
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
+
+/// The largest packet, header included, that a GET `WindowPosted` frame is sent in, whatever `SO_SNDBUF` allows.
+/// Linux's `unix_dgram_sendmsg` puts at most `MAX_SKB_FRAGS` pages of a packet in page fragments, and the rest in one
+/// linear head from a single kmalloc charged to the sender's memory cgroup (`GFP_KERNEL_ACCOUNT`). When that
+/// allocation fails, the send fails with ENOBUFS. A 512 KiB window, which a host with a large `wmem_max` allowed,
+/// needs a head of about 450 KB, an order-7 page allocation; under page-cache pressure that failed thousands of times
+/// a minute on the S6.29 arm B host, 12 November 2026. At this size the head stays near 16 KB (4 KiB pages, 17
+/// fragments), well inside a non-costly allocation, and the window, rounded down to a power of two, is 64 KiB.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+const INLINE_PACKET_SAFE: usize = 81_920;
+
+/// The most window bytes one GET `WindowPosted` frame carries: the session's agreed frame bound (`body_bound`), the
+/// socket's packet cap (`send_cap`, a body length) and [`INLINE_PACKET_SAFE`], whichever is lowest, less the event's
+/// own fields.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+fn window_cap_of(body_bound: usize, send_cap: usize) -> usize {
+    body_bound
+        .min(send_cap)
+        .min(INLINE_PACKET_SAFE.saturating_sub(HEADER_LEN))
+        .saturating_sub(WINDOW_EVENT_OVERHEAD)
+}
 
 thread_local! {
     /// Whether this session thread holds one unit of quiet-placement load (each session runs on its own thread).
@@ -1715,6 +1850,8 @@ impl Conn {
             // the send blocked: what the peer sent meanwhile is read before the timer runs (`recv`)
             self.reading_since.set(None);
         }
+        self.send_short
+            .set(sent.as_ref().is_err_and(|(e, _)| short_of_memory(e)));
         match sent {
             Ok(waited) => {
                 if waited >= SEND_TIMEOUT {
@@ -1736,6 +1873,9 @@ impl Conn {
                         _ => None,
                     },
                     waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    short_of_memory = short_of_memory(&e),
+                    bytes = parts.iter().map(|p| p.len()).sum::<usize>(),
+                    send_cap = self.send_cap,
                     error = %e,
                     "storage: a frame send failed"
                 );
@@ -2017,6 +2157,7 @@ fn serve_admitted(
         started: Instant::now(),
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),
+        send_short: std::cell::Cell::new(false),
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         send_cap,
         relay: None,
@@ -3060,6 +3201,10 @@ fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
 
 #[cfg(feature = "data-path")]
 impl crate::exec::route_put::StreamIo for ConnStream<'_> {
+    fn send_failed_short(&self) -> bool {
+        self.conn.send_short.get()
+    }
+
     fn recv_event(
         &mut self,
     ) -> Result<nv_stx_rpc::proto::exec::StreamEvent, crate::exec::route_put::StreamClosed> {
@@ -3246,13 +3391,12 @@ impl Conn {
         }
     }
 
-    /// The most window bytes one GET `WindowPosted` frame can carry on this connection: the session's agreed frame
-    /// bound or the socket's packet cap, whichever is lower, less the event's own fields.
+    /// The most window bytes one GET `WindowPosted` frame can carry on this connection ([`window_cap_of`]).
     fn window_cap(&self) -> usize {
-        usize::try_from(self.session.decode_limits().body_bound())
-            .unwrap_or(0)
-            .min(self.send_cap)
-            .saturating_sub(WINDOW_EVENT_OVERHEAD)
+        window_cap_of(
+            usize::try_from(self.session.decode_limits().body_bound()).unwrap_or(0),
+            self.send_cap,
+        )
     }
 }
 
@@ -3883,6 +4027,7 @@ mod tests {
                 .expect("clock"),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -3968,6 +4113,86 @@ mod tests {
             usize::MAX,
             "the packet arrived"
         );
+    }
+
+    /// A socket whose first `refusals` sends fail with `errno` (nothing sent), then take every packet whole.
+    struct NoMem {
+        errno: rustix::io::Errno,
+        refusals: std::cell::Cell<u32>,
+        tries: std::cell::Cell<u32>,
+        sent: std::cell::RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl NoMem {
+        fn new(errno: rustix::io::Errno, refusals: u32) -> Self {
+            Self {
+                errno,
+                refusals: std::cell::Cell::new(refusals),
+                tries: std::cell::Cell::new(0),
+                sent: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PacketSend for NoMem {
+        fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError> {
+            self.tries.set(self.tries.get() + 1);
+            let left = self.refusals.get();
+            if left > 0 {
+                self.refusals.set(left - 1);
+                return Err(self.errno.into());
+            }
+            self.sent
+                .borrow_mut()
+                .push(parts.iter().flat_map(|p| p.iter().copied()).collect());
+            Ok(true)
+        }
+        fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
+            match self.try_send_vectored(parts)? {
+                true => Ok(()),
+                false => Err(SeqpacketError::Io(std::io::ErrorKind::WouldBlock.into())),
+            }
+        }
+    }
+
+    /// S6.29 arm B: sends the kernel refuses for want of memory (ENOBUFS, then ENOMEM) are retried after a pause, and
+    /// the packet then goes exactly once with its bytes intact; the send reports that it waited.
+    #[test]
+    fn a_send_refused_for_want_of_memory_goes_once_memory_is_free() {
+        for errno in [rustix::io::Errno::NOBUFS, rustix::io::Errno::NOMEM] {
+            let sock = NoMem::new(errno, 3);
+            let waited = send_packet(
+                &sock,
+                &[IoSlice::new(b"the "), IoSlice::new(b"window")],
+                Duration::from_secs(10),
+            )
+            .expect("sent after the refusals");
+            assert_eq!(sock.tries.get(), 4, "{errno:?}");
+            assert_eq!(*sock.sent.borrow(), [b"the window".to_vec()], "{errno:?}");
+            assert!(waited > Duration::ZERO, "{errno:?}: {waited:?}");
+        }
+    }
+
+    /// A shortage that outlasts the retry budget (here the 300 ms idle bound) fails the send as short-of-memory, after
+    /// several paced tries and within the bound; any other error (a lost peer) fails at once, never retried.
+    #[test]
+    fn a_shortage_past_the_budget_fails_as_short_of_memory_and_another_error_is_not_retried() {
+        let sock = NoMem::new(rustix::io::Errno::NOBUFS, u32::MAX);
+        let start = Instant::now();
+        let (e, _) = send_packet(&sock, &[IoSlice::new(b"x")], Duration::from_millis(300))
+            .expect_err("never sent");
+        let took = start.elapsed();
+        assert!(short_of_memory(&e), "{e:?}");
+        assert!(took >= Duration::from_millis(300), "took {took:?}");
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert!(sock.tries.get() > 3, "tries {}", sock.tries.get());
+        assert!(sock.sent.borrow().is_empty());
+
+        let lost = NoMem::new(rustix::io::Errno::PIPE, u32::MAX);
+        let (e, _) = send_packet(&lost, &[IoSlice::new(b"x")], Duration::from_secs(10))
+            .expect_err("a lost peer");
+        assert!(!short_of_memory(&e), "{e:?}");
+        assert_eq!(lost.tries.get(), 1);
     }
 
     #[test]
@@ -4123,6 +4348,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4209,6 +4435,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4307,6 +4534,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4425,6 +4653,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4504,6 +4733,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4626,6 +4856,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4708,6 +4939,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4833,6 +5065,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4919,6 +5152,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -5086,6 +5320,39 @@ mod tests {
         }
     }
 
+    /// S6.29 ENOBUFS: a GET window packet stays within [`INLINE_PACKET_SAFE`] whatever the socket and the session
+    /// allow. Before the cap, a host whose `wmem_max` let `send_cap` reach the 1 MiB frame bound got a window of
+    /// 1 MiB − 64 (512 KiB after the power-of-two round), whose packet needed an order-7 kernel allocation. A session
+    /// before HELLO (64 KiB) and a small socket still bind below the cap.
+    #[test]
+    fn a_get_window_packet_stays_within_the_kernel_safe_size_whatever_the_socket_allows() {
+        let bound = usize::try_from(HARD_MAX_FRAME_BODY).expect("bound");
+        for send_cap in [
+            usize::MAX,
+            2 * 128 * 1024 * 1024,
+            bound,
+            425_952 - HEADER_LEN,
+        ] {
+            let cap = window_cap_of(bound, send_cap);
+            assert!(
+                HEADER_LEN + cap + WINDOW_EVENT_OVERHEAD <= INLINE_PACKET_SAFE,
+                "send_cap {send_cap}: window cap {cap}"
+            );
+            // the power-of-two window a GET then takes (serve.rs `inline_window`) is 64 KiB
+            assert_eq!(
+                1usize << (usize::BITS - 1 - cap.leading_zeros()),
+                65_536,
+                "send_cap {send_cap}"
+            );
+        }
+        // a lower bound still binds: the 64 KiB pre-HELLO session and a small socket
+        assert_eq!(
+            window_cap_of(65_536, usize::MAX),
+            65_536 - WINDOW_EVENT_OVERHEAD
+        );
+        assert_eq!(window_cap_of(bound, 40_000), 40_000 - WINDOW_EVENT_OVERHEAD);
+    }
+
     /// Stage 1 (XO GO, 7 November 2026): a GET window at the lb's 256 KiB plan size. DENY: on a socket with the default
     /// send buffer the packet is refused (it exceeds `SO_SNDBUF` − 32), and a session before HELLO caps a window under
     /// 64 KiB. ALLOW: after [`send_cap`]'s raise the same frame crosses in one packet, decodes as prost's `WindowPosted`
@@ -5122,6 +5389,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: cap,
             relay: None,

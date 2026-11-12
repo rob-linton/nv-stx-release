@@ -29,22 +29,37 @@ use crate::plane::NetworkPlane;
 /// The connect deadline of one dial attempt (R7: connect 10 s).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Who holds a grant (§3.5 `EgressOwner`; only the console's variant exists in this slice).
+/// Who holds a grant (§3.5 `EgressOwner`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EgressOwner {
     /// nv-stx-console (E-17, E-18).
     Console,
+    /// A provider process, by its CP instance name (`Provider("cp-006")` for E-10; S4.22 S2b-2, nv-stx8's Q13).
+    Provider(&'static str),
 }
 
 /// The §3.5 egress row a grant serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EgressPurpose {
+    /// E-10: CP-006's export to an OTLP destination the node's `S/observability/config` names (S4.22 S2b-2).
+    E10,
     /// E-17: nv-stx-console to a marketplace or private registry.
     E17,
     /// E-18: nv-stx-console's package import from a configured source.
     E18,
+}
+
+impl EgressPurpose {
+    /// The §3.5 row name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EgressPurpose::E10 => "E-10",
+            EgressPurpose::E17 => "E-17",
+            EgressPurpose::E18 => "E-18",
+        }
+    }
 }
 
 /// An IP network: `addr` with its first `prefix` bits significant.
@@ -141,6 +156,26 @@ impl ServerIdentity {
             }),
         }
     }
+
+    /// The TLS server name under `destination` (S4.22 S2b-2): an IP literal is admitted only when it is exactly the
+    /// address a literal `Addr` grant names, so the certificate must carry that IP address (an IP SAN); every other
+    /// case is [`Self::server_name`].
+    ///
+    /// # Errors
+    /// [`NetError::EgressDenied`] with [`EgressDenial::Mismatch`].
+    pub fn server_name_for(
+        &self,
+        destination: &Destination,
+    ) -> Result<ServerName<'static>, NetError> {
+        match (self.dns_name.parse::<IpAddr>(), destination) {
+            // SEAM-12 INV-NET-28: an IP identity is the grant's own literal address, never an address a name resolved to
+            (Ok(ip), Destination::Addr(a)) if a.ip() == ip => Ok(ServerName::IpAddress(ip.into())),
+            (Ok(_), _) => Err(NetError::EgressDenied {
+                reason: EgressDenial::Mismatch,
+            }),
+            (Err(_), _) => self.server_name(),
+        }
+    }
 }
 
 /// Redirect handling (§3.5 `RedirectPolicy`; only `Deny` exists in this slice).
@@ -168,6 +203,10 @@ pub struct EgressGrant {
     /// whose holder may not mint 0x0049: the console's `[mint.kinds]` row (SEAM-01 `layers.toml`) does not include it,
     /// so its import grants are unnamed until SEAM-02 §3.2 names an issuer it may use.
     pub grant_id: Option<EgressGrantId>,
+    /// The name the configuration gives the grant's destination, when the grant has no `grant_id`: the DEV-3 E-10
+    /// grant is identified by (`enabled_by`, this name), the sink name (S4.22 S2b-2; nv-stx8's Q13 and nv-stx's Q14:
+    /// no 0x0049 is minted before M1). See [`Self::log_id`].
+    pub config_name: Option<String>,
     /// The holder.
     pub owner: EgressOwner,
     /// The egress row served.
@@ -207,6 +246,7 @@ impl EgressGrant {
     ) -> Self {
         Self {
             grant_id,
+            config_name: None,
             owner,
             purpose,
             plane,
@@ -240,6 +280,17 @@ impl EgressGrant {
         #[cfg(not(test))]
         {
             false
+        }
+    }
+
+    /// The grant's identity for a log line or a refusal: the `xg_` text of `grant_id`, else `<enabled_by>/<config_name>`
+    /// (the DEV-3 E-10 identity: configuration generation and sink name), else `<enabled_by>/-`. It never carries the
+    /// destination (an endpoint is class S3, SEAM-18 §3.2).
+    pub fn log_id(&self) -> String {
+        match (&self.grant_id, &self.config_name) {
+            (Some(id), _) => id.to_string(),
+            (None, Some(name)) => format!("{}/{name}", self.enabled_by.get()),
+            (None, None) => format!("{}/-", self.enabled_by.get()),
         }
     }
 
@@ -743,6 +794,47 @@ mod tests {
         );
         assert!(accepted(&l));
         assert_eq!(g.redirect(), Err(NetError::EgressRedirectDenied));
+    }
+
+    /// CT-NET-19 unit (S4.22 S2b-2): the E-10 grant's identity is (generation, sink name), and its literal-IP server
+    /// identity is admitted only for exactly the `Addr` the grant names (ALLOW); an IP identity under a `Host` grant or
+    /// another address is refused (DENY).
+    #[test]
+    fn the_e10_grant_is_named_by_generation_and_sink_and_an_ip_identity_needs_its_literal() {
+        let addr: SocketAddr = "10.1.2.3:4318".parse().unwrap();
+        let mut g = EgressGrant::new(
+            None,
+            EgressOwner::Provider("cp-006"),
+            EgressPurpose::E10,
+            NetworkPlane::External,
+            Destination::Addr(addr),
+            ServerIdentity {
+                dns_name: "10.1.2.3".to_owned(),
+                trust_anchor: "ca_file:cp-006".to_owned(),
+            },
+            ConfigGeneration::new(7).unwrap(),
+        );
+        assert_eq!(g.log_id(), "7/-");
+        g.config_name = Some("otel".to_owned());
+        assert_eq!(g.log_id(), "7/otel");
+        assert!(!g.log_id().contains("10.1.2.3"));
+        assert_eq!(EgressPurpose::E10.as_str(), "E-10");
+        assert!(matches!(
+            g.server_identity.server_name_for(&g.destination),
+            Ok(ServerName::IpAddress(_))
+        ));
+        let other = Destination::Addr("10.1.2.4:4318".parse().unwrap());
+        assert!(g.server_identity.server_name_for(&other).is_err());
+        assert!(g.server_identity.server_name_for(&host(4318).0).is_err());
+        let named = ServerIdentity {
+            dns_name: "otel.example.com".to_owned(),
+            trust_anchor: "ca_file:cp-006".to_owned(),
+        };
+        assert!(matches!(
+            named.server_name_for(&host(4318).0),
+            Ok(ServerName::DnsName(_))
+        ));
+        assert_eq!(EgressDenial::PrivateByName.as_str(), "private_by_name");
     }
 
     /// DENY: `tls.external` with no anchor (never a fallback to any store) or a non-certificate anchor; the server name

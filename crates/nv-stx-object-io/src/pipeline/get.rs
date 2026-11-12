@@ -137,15 +137,56 @@ pub trait HeldRead {
     fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError>;
 }
 
-/// The admission checks of every GET, before any metadata read.
+/// S6.27 (the SEAM-04 owner's Q1 ruling, Option A, 12 November 2026): the kernel-issued READ scopes a GET reads its
+/// records under, one per allocation of the request's namespace on this node's pools, each minted by the host's own
+/// kernel scope path from the verified context and its allocation table (storage's `store_scope`). The engine never
+/// builds a scope, and a locator only selects among these. A record is read under the scope of its locator's
+/// allocation; a record on one of `local_pools` under an allocation no scope names is refused before any read with
+/// the concealed answer a missing allocation gets (`ERR_NOT_AVAILABLE`), and one on any other pool is another node's
+/// ([`GetError::NotLocal`], E4). One scope with no local pools is the single-scope GET of before S6.27.
+#[derive(Clone, Debug)]
+pub struct ReadScopes {
+    scopes: Vec<StoreScope>,
+    local_pools: Vec<[u8; 16]>,
+}
+
+impl ReadScopes {
+    /// The scopes (at least one) and the pools this node hosts; `None` for no scope.
+    pub fn new(scopes: Vec<StoreScope>, local_pools: Vec<[u8; 16]>) -> Option<Self> {
+        (!scopes.is_empty()).then_some(Self {
+            scopes,
+            local_pools,
+        })
+    }
+}
+
+impl From<StoreScope> for ReadScopes {
+    fn from(scope: StoreScope) -> Self {
+        Self {
+            scopes: vec![scope],
+            local_pools: Vec::new(),
+        }
+    }
+}
+
+/// The admission checks of every GET, before any metadata read: every scope is bound to the request for READ and
+/// carries no WRITE (SEAM-11 INV-TOP-12: a READ scope never doubles as a write grant).
 fn admit_and_bind(
     ctx: &RequestContext,
     req: &GetRequest,
-    store_scope: &StoreScope,
+    scopes: &ReadScopes,
 ) -> Result<(), GetError> {
     // SEAM-05 INV-IO-14: the request's bucket is the context's, so every key below is in its own namespace
     admit_get(ctx, req).map_err(|_| GetError::NotFound)?;
-    bind_store_scope(ctx, store_scope, StoreOps::READ).map_err(GetError::Scope)
+    for s in &scopes.scopes {
+        bind_store_scope(ctx, s, StoreOps::READ).map_err(GetError::Scope)?;
+        if s.ops.contains(StoreOps::WRITE) {
+            return Err(GetError::Scope(
+                NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why a GET refused something it was asked to read.
@@ -1133,8 +1174,9 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// `ctx` was minted for this request and already admitted by the caller: the exec server verified the capability
     /// and the Dispatch (D9-1) before calling. In particular the context's bucket is the request's; this is
     /// `debug_assert!`ed, and the X5-a admission check inside enforces it in every build (a foreign bucket is the
-    /// concealed not-found). `store_scope` is the kernel-issued READ scope of the request's allocation, and `exec` the
-    /// execution generation every lease of this GET is granted under.
+    /// concealed not-found). `store_scope` is the kernel-issued READ scope of the request's allocation (S6.27: or its
+    /// [`ReadScopes`], one per pool holding the namespace's allocation), and `exec` the execution generation every
+    /// lease of this GET is granted under.
     ///
     /// # Errors
     /// [`GetError`]: nothing is read and no lease is granted for any of them.
@@ -1142,7 +1184,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        store_scope: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
     ) -> Result<GetSession, GetError> {
         self.get_with(ctx, req, store_scope, exec, WholeDigest::Verify)
@@ -1158,7 +1200,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        store_scope: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
     ) -> Result<GetSession, GetError> {
@@ -1174,13 +1216,14 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        scopes: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
     ) -> Result<GetSession, GetError> {
-        admit_and_bind(&ctx, req, &store_scope)?;
+        let scopes: ReadScopes = scopes.into();
+        admit_and_bind(&ctx, req, &scopes)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
-        self.open_session(ctx, store_scope, exec, plan)
+        self.open_session(ctx, scopes, exec, plan)
     }
 
     /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
@@ -1194,7 +1237,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        store_scope: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
         held: H,
@@ -1203,31 +1246,48 @@ impl<M: SnapshotSource> GetEngine<M> {
             ctx.bucket().is_some_and(|b| b.bucket == req.bucket),
             "GetEngine::get precondition: the caller admits the context for the request's bucket"
         );
-        admit_and_bind(&ctx, req, &store_scope)?;
+        let scopes: ReadScopes = store_scope.into();
+        admit_and_bind(&ctx, req, &scopes)?;
         let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
             .map_err(GetError::Metadata)?;
         // SEAM-03 INV-MD-62: the held snapshot is re-scoped under this request's own kernel-minted scope, so every
         // key below is built and checked under it, exactly as a fresh snapshot's would be
         let snap = held.scoped(&scope).map_err(md)?;
         let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
-        self.open_session(ctx, store_scope, exec, plan)
+        self.open_session(ctx, scopes, exec, plan)
     }
 
     fn open_session(
         &self,
         ctx: Arc<RequestContext>,
-        store_scope: StoreScope,
+        scopes: ReadScopes,
         exec: ExecutionGeneration,
         plan: Plan,
     ) -> Result<GetSession, GetError> {
-        // E4 (multi-node bed): a version whose records sit in another allocation is not read here; refused before any
-        // read or lease, so the lb routes the GET to the records' holder (SEAM-08 SOURCE_MOVED)
-        if plan
-            .reads
-            .iter()
-            .any(|r| r.req.locator.allocation_id != *store_scope.allocation.as_bytes())
-        {
-            return Err(GetError::NotLocal);
+        // every read's scope, decided before any read or lease (S6.27, the SEAM-04 owner's Q1: the locator only selects
+        // among the kernel's scopes). E4 (multi-node bed): a version whose records sit in an allocation of another
+        // node's pool is not read here, so the lb routes the GET to the records' holder (SEAM-08 SOURCE_MOVED). A record
+        // on this node's pool under an allocation the request has no scope for is refused with the concealed answer.
+        let ReadScopes {
+            scopes,
+            local_pools,
+        } = scopes;
+        let scopes: Vec<Arc<StoreScope>> = scopes.into_iter().map(Arc::new).collect();
+        let mut chosen: Vec<Arc<StoreScope>> = Vec::with_capacity(plan.reads.len());
+        for r in &plan.reads {
+            let loc = &r.req.locator;
+            match scopes
+                .iter()
+                .find(|s| *s.allocation.as_bytes() == loc.allocation_id)
+            {
+                Some(s) => chosen.push(Arc::clone(s)),
+                None if local_pools.contains(&loc.pool_id) => {
+                    return Err(GetError::Scope(
+                        NvStxError::builder(err::ERR_NOT_AVAILABLE).build(),
+                    ));
+                }
+                None => return Err(GetError::NotLocal),
+            }
         }
         let mut session = GetSession {
             meta: plan.meta,
@@ -1281,13 +1341,13 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.ended = true;
             return Ok(session);
         }
-        let store_scope = Arc::new(store_scope);
         session.windows = plan
             .reads
             .into_iter()
-            .map(|p| Window {
+            .zip(chosen)
+            .map(|(p, store_scope)| Window {
                 ctx: Arc::clone(&ctx),
-                store_scope: Arc::clone(&store_scope),
+                store_scope,
                 exec,
                 generation: plan.meta.generation,
                 req: p.req,

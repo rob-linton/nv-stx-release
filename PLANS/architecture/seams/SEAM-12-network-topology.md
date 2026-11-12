@@ -790,7 +790,7 @@ Initial values for the fsp01 BF3 (16 × A78AE, 32 GB) [PROPOSED; M0 measures and
 
 | Class | Listeners | Backlog | Max conns | Per source | Handshakes in flight | Per source | First byte | Handshake | Idle |
 |---|---|---|---|---|---|---|---|---|---|
-| `s3` | `lb.s3`, `lb.s3.proxied` (values: SEAM-07 §3.3) | 1,024 | 8,192 | 256 | 2 × CPU cores reserved for TLS, then a queue of up to 1,024 | 100/s, burst 200 (`handshake_rate.per_source`) | 10 s | 10 s | 60 s (idle keep-alive between requests) |
+| `s3` | `lb.s3`, `lb.s3.proxied` (values: SEAM-07 §3.3) | 1,024 | 8,192 | 4,096 (default; `net.listeners.lb_s3.max_connections_per_source`) | 2 × CPU cores reserved for TLS, then a queue of up to 1,024 | 100/s, burst 200 (`handshake_rate.per_source`) | 10 s | 10 s | 60 s (idle keep-alive between requests) |
 | `mgmt` | `agent.mgmt`, `agent.mgmt.cluster`, `console.api` | 128 | 256 (8 reserved) | 32 | 32 | 8 | 10 s | 10 s | 300 s |
 | `probe` | `lb.readiness` | 64 | 64 | 8 | 16 | 4 | 5 s | 5 s | 30 s |
 | `telemetry` | `lb.telemetry.wt` (sessions) | n/a | 256 sessions | 16 per console identity | 32 | 8 | 5 s | 10 s | session expiry |

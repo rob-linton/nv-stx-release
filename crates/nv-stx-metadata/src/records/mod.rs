@@ -44,6 +44,8 @@ pub mod destination_grant;
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
+// The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
+pub mod identity_mapping;
 // The infrastructure time state: TimePolicy 0x0F (0x0603), TimeFrontier 0x16 (0x0604) and NodeTimeStatus 0x18
 // (0x0605), SEAM-06 §3.15.2 (TrustedTime T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
 pub mod time_state;

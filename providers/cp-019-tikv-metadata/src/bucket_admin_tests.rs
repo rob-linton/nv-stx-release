@@ -235,6 +235,28 @@ impl GuardedTxn for MemTxn<'_> {
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k)
     }
+    // (S4.7) the identity-mapping listing's range read: the range's bounds under this scope, in key order
+    async fn scan<R: Record>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> Result<nv_stx_metadata::authority::ScanRows<R>, MdError>
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        let b = r.bounds(&self.scope)?;
+        let rows = self.mem.rows.lock().unwrap().clone();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, v)| {
+                Ok((
+                    R::Key::decode_under(&self.scope, k)?,
+                    crate::authority::decode_record::<R>(k, v)?,
+                ))
+            })
+            .collect()
+    }
     async fn get_for_update<R: Record>(
         &mut self,
         k: &R::Key,
@@ -1526,3 +1548,8 @@ mod principal_admin;
 #[cfg(test)]
 #[path = "first_tenant_tests.rs"]
 mod first_tenant;
+
+// The identity-mapping unit half reuses it too (S4.7, WP-D3-07 task 2)
+#[cfg(test)]
+#[path = "identity_admin_tests.rs"]
+mod identity_admin;

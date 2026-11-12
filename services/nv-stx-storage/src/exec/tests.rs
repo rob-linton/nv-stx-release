@@ -3848,6 +3848,10 @@ mod audit_s1_tests;
 #[path = "principal_tests.rs"]
 mod principal_tests;
 
+// S4.7: admission of an IdentityMapping Dispatch and the operations after it
+#[path = "identity_mapping_tests.rs"]
+mod identity_mapping_tests;
+
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
     DedupeTerms {

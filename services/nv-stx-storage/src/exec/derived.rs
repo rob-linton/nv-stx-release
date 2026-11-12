@@ -444,7 +444,7 @@ impl DerivedSink {
         };
         let ready = ingest_derived(
             &ctx,
-            &*data.pool,
+            &*data.drives,
             store_scope,
             &put,
             &self.limits,

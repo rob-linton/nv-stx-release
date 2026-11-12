@@ -33,6 +33,8 @@ pub(crate) fn reason(status: u16) -> &'static str {
 /// the status and headers alone, with no `Content-Length` (SEAM-07 §3.22: a HEAD error is the status alone); `close`
 /// adds `Connection: close`.
 pub(crate) fn frame(r: &S3Response, head_only: bool, close: bool) -> Vec<u8> {
+    // every final response head the S3 front end sends is framed here once: counted by status class
+    crate::status_count::note(r.status);
     let mut out = format!("HTTP/1.1 {} {}\r\n", r.status, reason(r.status));
     for (name, value) in &r.headers {
         out.push_str(name);
