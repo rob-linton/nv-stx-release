@@ -5064,7 +5064,9 @@ mod delete_spans {
             commit_id: tid(0x62),
             handoff_event_id: tid(0x63),
             now_ns: 0,
+            removed_event_id: None,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         };
