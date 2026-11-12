@@ -251,7 +251,7 @@ pub(crate) fn run_key_login(
     if let Err(e) = prepare_destination(dest, owned) {
         return usage(e, err);
     }
-    // SEAM-14 §3.5: the client keeps a verifier and names only its hash until `complete`
+    // per SEAM-14 §3.5, the client keeps a verifier and names only its hash until `complete`
     let mut verifier = Wiped(vec![0u8; 32]);
     if SystemRandom::new().fill(&mut verifier.0).is_err() {
         let _ = writeln!(err, "nv-stxctl: the system random source failed");
