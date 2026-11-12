@@ -576,8 +576,10 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_fabric_feature_sets(ws, layers));
     // 4c. the core/plugin boundary: provider edges from artifacts stay optional, and nothing links a plugin (CT-WS-60)
     f.extend(check_core_plugin_boundary(ws, layers));
-    // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
+    // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open, except the allow-listed
+    // (storage data-path, nv-stx.ec.v1) pair, which reaches it only through the family-pinned module (SEAM-16 CT-EXT-95)
     f.extend(check_cabi_prototype_absent(ws, layers));
+    f.extend(check_cabi_family_pinned(ws));
     // 4d''. the mgmt-tls-v1 reporting variant stays test tooling: no product package enables it (S0.19, XO 10 Nov 2026)
     f.extend(check_mgmt_report_confined(ws));
     // 4d'. the local-development launch is compiled only for nv-stx-plugin (SEAM-16 §3.21; SEAM-01 §3.6, 1.0)
@@ -1795,13 +1797,45 @@ fn check_core_plugin_boundary(ws: &Workspace, layers: &Layers) -> Findings {
 /// The feature of `nv-stx-extension` that compiles the provisional `CAbiModule` loader (SEAM-16 0.19, SEAM-01 0.47).
 const CABI_PROTOTYPE: &str = "cabi-prototype";
 
+/// One (artifact, feature, family) the C ABI loader is allowed for (SEAM-16 CT-EXT-95's allow-list).
+#[derive(Clone, Copy, Debug)]
+struct CabiAllow {
+    /// The `[artifacts]` package.
+    artifact: &'static str,
+    /// Its one feature that may forward `nv-stx-extension/cabi-prototype`.
+    feature: &'static str,
+    /// The one contract family it may load, through `nv-stx-extension`'s family-pinned module [`CABI_PINNED_MODULE`].
+    family: &'static str,
+    /// The provider crate of that family, which no core crate names in any Cargo edge (reached through the loader only).
+    provider: &'static str,
+}
+
+/// SEAM-16 CT-EXT-95's allow-list (S4.12; the XO's ruling of 12 November 2026 under OD-EXT-03 interim (b), conditions
+/// 1 and 3): exactly storage's data-path feature, for exactly the family `nv-stx.ec.v1`, provided by CP-012. Baked here
+/// so no manifest edit alone can widen it; every other artifact, feature and family stays refused.
+const CABI_ALLOWED: &[CabiAllow] = &[CabiAllow {
+    artifact: "nv-stx-storage",
+    feature: "data-path",
+    family: "nv-stx.ec.v1",
+    provider: "nv-stx-cp-012-ec",
+}];
+
+/// The `nv-stx-extension` module that pins the allowed family (`pub const EC_FAMILY`), the only way an allowed artifact
+/// reaches the loader.
+const CABI_PINNED_MODULE: &str = "src/providers/ec.rs";
+
 /// SEAM-16 CT-EXT-95: while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open, the provisional C ABI loader is test
-/// tooling. No package in an artifact's release graph (the `[artifacts]` package and every first-party crate it links
-/// over normal edges) enables `nv-stx-extension/cabi-prototype`, neither on its dependency edge nor
-/// through any of its own features (`<dep>/cabi-prototype` or `<dep>?/cabi-prototype`, whatever the dependency key, so
-/// a renamed edge is caught too). And no other feature of `nv-stx-extension` itself chains to `cabi-prototype`: the
-/// services enable `gate` and `full`, so `full = ["gate", "cabi-prototype"]` would put the loader into storage with no
-/// artifact naming it. Every chain has a last link that names `cabi-prototype` directly, so the direct check suffices.
+/// tooling, except for the one allow-listed pair ([`CABI_ALLOWED`]). No package in an artifact's release graph (the
+/// `[artifacts]` package and every first-party crate it links over normal edges) enables
+/// `nv-stx-extension/cabi-prototype` on its dependency edge (an allowed artifact too: the loader comes only with its
+/// allowed feature), and none forwards it through any of its own features (`<dep>/cabi-prototype` or
+/// `<dep>?/cabi-prototype`, whatever the dependency key, so a renamed edge is caught too) unless that (artifact,
+/// feature) is allow-listed (a library the artifact links never is). No other feature of `nv-stx-extension` itself
+/// chains to `cabi-prototype`: the services enable `gate` and `full`, so `full = ["gate", "cabi-prototype"]` would put
+/// the loader into storage with no artifact naming it. Every chain has a last link that names `cabi-prototype`
+/// directly, so the direct check suffices. And the allowed family's provider stays out of every core crate's Cargo
+/// graph: no package of layers L0..L4 or L7 has an edge of any kind (normal, optional, build or dev) to it (zero-plugin
+/// core).
 fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1845,17 +1879,108 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
         }) {
             f.err(format!(
                 "SEAM-16 CT-EXT-95: {} enables nv-stx-extension/{CABI_PROTOTYPE} on its dependency edge{via}; the \
-                 provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
+                 provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open, and only an \
+                 allow-listed feature enables it (storage's data-path, for nv-stx.ec.v1)",
                 p.name
             ));
         }
         for (feat, vals) in &p.features {
-            if vals.iter().any(|v| forwards(v)) {
+            let allowed = CABI_ALLOWED
+                .iter()
+                .any(|a| a.artifact == p.name && a.feature == feat);
+            if !allowed && vals.iter().any(|v| forwards(v)) {
                 f.err(format!(
                     "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}{via}; the \
-                     provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
+                     provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open, except for \
+                     the allow-list (storage's data-path, for nv-stx.ec.v1)",
                     p.name
                 ));
+            }
+        }
+    }
+    // SEAM-01 INV-WS-60: the allowed family's provider is reached only through the C ABI loader (XO condition 3)
+    let core = ["L0", "L1", "L2", "L2n", "L3", "L4", "L7"];
+    for a in CABI_ALLOWED {
+        for p in ws
+            .pkgs
+            .values()
+            .filter(|p| layers.layer_of(&p.name).is_some_and(|l| core.contains(&l)))
+        {
+            for d in p.deps.iter().filter(|d| d.name == a.provider) {
+                f.err(format!(
+                    "SEAM-16 CT-EXT-95: {} has a {:?} edge to {}; the provider of {} is reached only through the \
+                     C ABI loader, never by a Cargo edge from a core crate (zero-plugin core)",
+                    p.name, d.kind, a.provider, a.family
+                ));
+            }
+        }
+    }
+    f
+}
+
+/// SEAM-16 CT-EXT-95, the family half: an allow-listed artifact reaches the loader only through `nv-stx-extension`'s
+/// family-pinned module, so it can load no family but the allowed one. The violations in one artifact's product sources
+/// (`(path, text)`, comments and strings stripped): any naming of the loader module `providers::cabi` or of
+/// `CAbiModule`.
+fn cabi_artifact_violations(sources: &[(String, String)]) -> Vec<String> {
+    let mut v = Vec::new();
+    for (path, text) in sources {
+        let code = strip_rust_noncode(text);
+        for word in ["providers::cabi", "CAbiModule"] {
+            if code.contains(word) {
+                v.push(format!(
+                    "SEAM-16 CT-EXT-95: {path} names `{word}`; an allow-listed artifact reaches the C ABI loader only \
+                     through nv-stx-extension's family-pinned providers::ec"
+                ));
+            }
+        }
+    }
+    v
+}
+
+/// SEAM-16 CT-EXT-95, the family half: the pinned module's text declares `pub const EC_FAMILY: &str = "<family>";` and
+/// names no other contract family literal (`"nv-stx.<...>"`). `None` when it holds.
+fn cabi_pinned_family_violation(text: &str, family: &str) -> Option<String> {
+    let decl = format!("pub const EC_FAMILY: &str = \"{family}\";");
+    if !text.lines().any(|l| l.trim() == decl) {
+        return Some(format!(
+            "SEAM-16 CT-EXT-95: nv-stx-extension {CABI_PINNED_MODULE} does not pin `{decl}`"
+        ));
+    }
+    let lit = Regex::new(r#""(nv-stx\.[a-z0-9.\-]+)""#).ok()?;
+    let other: Vec<String> = lit
+        .captures_iter(text)
+        .map(|c| c[1].to_owned())
+        .filter(|f| f != family)
+        .collect();
+    (!other.is_empty()).then(|| {
+        format!(
+            "SEAM-16 CT-EXT-95: nv-stx-extension {CABI_PINNED_MODULE} names another family {other:?} beside {family}"
+        )
+    })
+}
+
+/// SEAM-16 CT-EXT-95's family half over the workspace: every allow-listed artifact's `src/`, and the pinned module.
+fn check_cabi_family_pinned(ws: &Workspace) -> Findings {
+    let mut f = Findings::default();
+    for a in CABI_ALLOWED {
+        if let Some(p) = ws.pkgs.get(a.artifact) {
+            for e in cabi_artifact_violations(&rust_sources(&p.dir.join("src"))) {
+                f.err(e);
+            }
+        }
+        if let Some(ext) = ws.pkgs.get("nv-stx-extension") {
+            let path = ext.dir.join(CABI_PINNED_MODULE);
+            match read(&path) {
+                Ok(text) => {
+                    if let Some(e) = cabi_pinned_family_violation(&text, a.family) {
+                        f.err(e);
+                    }
+                }
+                Err(e) => f.err(format!(
+                    "SEAM-16 CT-EXT-95: {} cannot be read ({e}); the allowed family is pinned there",
+                    path.display()
+                )),
             }
         }
     }
@@ -10903,6 +11028,146 @@ mod tests {
         dev.deps[1].kind = DepKind::Dev;
         let f = check_cabi_prototype_absent(&ws(vec![dev, lib]), &l);
         assert!(f.ok(), "dev edge: {f:?}");
+    }
+
+    /// SEAM-16 CT-EXT-95's allow-list (S4.12; the XO's ruling of 12 November 2026 under OD-EXT-03 interim (b)).
+    /// ALLOW: storage's `data-path` forwarding the loader (and the real storage manifest, which does). DENY: storage
+    /// forwarding it through any other feature, another artifact through a feature named `data-path`, the lb through
+    /// any feature; and a core crate with an edge of any kind (normal, optional, dev) to CP-012. PRESERVE: the test
+    /// crate `nv-stx-scenarios` depending on CP-012.
+    #[test]
+    fn ct_ext_95_only_storage_data_path_enables_the_loader_and_no_core_crate_links_cp012() {
+        let l = layers();
+        let fwd = |name: &str, feat: &str| {
+            let mut p = test_pkg(name, meta(None), &["nv-stx-extension/full"]);
+            p.features
+                .insert(feat.into(), vec!["nv-stx-extension/cabi-prototype".into()]);
+            p
+        };
+        assert!(
+            check_cabi_prototype_absent(&ws(vec![fwd("nv-stx-storage", "data-path")]), &l).ok(),
+            "ALLOW: storage data-path"
+        );
+        for (name, feat) in [
+            ("nv-stx-storage", "generic"),
+            ("nv-stx-storage", "default"),
+            ("nv-stx-storage", "bed-config-source"),
+            ("nv-stx-lb", "data-path"),
+            ("nv-stx-lb", "default"),
+            ("nv-stx-kms", "data-path"),
+        ] {
+            let f = check_cabi_prototype_absent(&ws(vec![fwd(name, feat)]), &l);
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 CT-EXT-95: {name} feature `{feat}` enables"
+                )),
+                "DENY {name}/{feat}: {f:?}"
+            );
+        }
+        // ALLOW: the real storage manifest, whose data-path forwards the loader
+        let storage = service_from_manifest(
+            "nv-stx-storage",
+            include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+        );
+        assert!(
+            storage.features["data-path"]
+                .iter()
+                .any(|v| v == "nv-stx-extension/cabi-prototype"),
+            "harness: the real data-path forwards the loader"
+        );
+        assert!(check_cabi_prototype_absent(&ws(vec![storage]), &l).ok());
+        // DENY: an edge of any kind from a core crate to CP-012
+        for (name, kind, optional) in [
+            ("nv-stx-storage", DepKind::Normal, true),
+            ("nv-stx-storage", DepKind::Dev, false),
+            ("nv-stx-storage", DepKind::Build, false),
+            ("nv-stx-object-io", DepKind::Dev, false),
+            ("nv-stx-extension", DepKind::Normal, true),
+            ("nv-stx-kernel", DepKind::Dev, false),
+        ] {
+            let mut p = test_pkg(name, meta(None), &["nv-stx-cp-012-ec"]);
+            p.deps[0].kind = kind;
+            p.deps[0].optional = optional;
+            let f = check_cabi_prototype_absent(&ws(vec![p]), &l);
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 CT-EXT-95: {name} has a {kind:?} edge to nv-stx-cp-012-ec"
+                )),
+                "DENY {name} {kind:?}: {f:?}"
+            );
+        }
+        // PRESERVE: the test tooling crate
+        let mut p = test_pkg("nv-stx-scenarios", meta(None), &["nv-stx-cp-012-ec"]);
+        p.deps[0].kind = DepKind::Dev;
+        assert!(check_cabi_prototype_absent(&ws(vec![p]), &l).ok());
+        // PRESERVE: the real storage and object-io manifests name CP-012 in no table (dependencies, dev, build)
+        for (name, manifest) in [
+            (
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            ),
+            (
+                "nv-stx-object-io",
+                include_str!("../../../crates/nv-stx-object-io/Cargo.toml"),
+            ),
+        ] {
+            let t: toml::Table = manifest.parse().unwrap();
+            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let deps = t.get(table).and_then(|v| v.as_table());
+                assert!(
+                    deps.is_none_or(|d| !d.contains_key("nv-stx-cp-012-ec")),
+                    "{name} [{table}] names CP-012"
+                );
+            }
+        }
+    }
+
+    /// SEAM-16 CT-EXT-95's family half. DENY: an allowed artifact's source naming the loader module or `CAbiModule`
+    /// (comments do not count); a pinned module that pins another family, or names a second family. PRESERVE: the
+    /// real storage sources and the real pinned module.
+    #[test]
+    fn ct_ext_95_the_allowed_artifact_loads_only_the_pinned_family() {
+        let src = |t: &str| vec![("services/nv-stx-storage/src/x.rs".to_owned(), t.to_owned())];
+        for bad in [
+            "use nv_stx_extension::providers::cabi::CAbiModule;",
+            "fn f() { let _ = nv_stx_extension::providers::cabi::BASIC_RECORD_FAMILIES; }",
+            "fn f(m: &CAbiModule) {}",
+        ] {
+            assert!(
+                !cabi_artifact_violations(&src(bad)).is_empty(),
+                "DENY {bad}"
+            );
+        }
+        assert!(
+            cabi_artifact_violations(&src(
+                "// CAbiModule is reached through providers::cabi only via providers::ec\n\
+                 use nv_stx_extension::providers::ec::EcModule;"
+            ))
+            .is_empty(),
+            "PRESERVE: the pinned module, and comments"
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let real = rust_sources(&root.join("services/nv-stx-storage/src"));
+        assert!(
+            real.iter().any(|(p, _)| p.ends_with("src/ec/cabi.rs")),
+            "harness: storage's sources are read"
+        );
+        assert_eq!(cabi_artifact_violations(&real), Vec::<String>::new());
+        let pinned = read(
+            &root
+                .join("crates/nv-stx-extension")
+                .join(CABI_PINNED_MODULE),
+        )
+        .unwrap();
+        assert_eq!(cabi_pinned_family_violation(&pinned, "nv-stx.ec.v1"), None);
+        assert!(cabi_pinned_family_violation(&pinned, "nv-stx.test.xor.v1").is_some());
+        let swapped = pinned.replace(
+            "pub const EC_FAMILY: &str = \"nv-stx.ec.v1\";",
+            "pub const EC_FAMILY: &str = \"nv-stx.transform.codec.v1\";",
+        );
+        assert!(cabi_pinned_family_violation(&swapped, "nv-stx.ec.v1").is_some());
+        let second = format!("{pinned}\nconst X: &str = \"nv-stx.test.null.v1\";\n");
+        assert!(cabi_pinned_family_violation(&second, "nv-stx.ec.v1").is_some());
     }
 
     /// S0.19 (XO condition, 10 November 2026), DENY: a fixture manifest enabling `nv-stx-identity/mgmt-report` is
