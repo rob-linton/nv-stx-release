@@ -1,0 +1,14 @@
+// lb release (S2.7, SEAM-16 OD-EXT-04 (a), values ruled by the SEAM-19 owner): installed at
+// /usr/share/polkit-1/rules.d/51-nv-stx-lbworker.rules. nvstx-lb may start, stop and kill nvstx-lbworker@<uid>.service
+// for uid in [1065536, 1069631] (the 4,096 lb slots whose NSS records libexec/nv-stx-worker-slots-userdb writes at
+// boot), and nothing else: every other action of nvstx-lb, StartTransientUnit included (no "unit" detail), and every
+// storage worker unit (nvstx-worker@) is NO. A separate rule from storage's 50-nv-stx-worker.rules, whose subject check
+// leaves nvstx-lb NOT_HANDLED. The range check here is independent of the lb's own (LbSlotUid::parse).
+polkit.addRule(function (action, subject) {
+    if (subject.user !== "nvstx-lb") { return polkit.Result.NOT_HANDLED; }
+    if (action.id !== "org.freedesktop.systemd1.manage-units") { return polkit.Result.NO; }
+    var unit = action.lookup("unit"), verb = action.lookup("verb");
+    var slot = /^nvstx-lbworker@(1065(5(3[6-9]|[4-9][0-9])|[6-9][0-9]{2})|106[6-8][0-9]{3}|1069([0-5][0-9]{2}|6([0-2][0-9]|3[01])))\.service$/;
+    if (slot.test(unit) && (verb === "start" || verb === "stop" || verb === "kill")) { return polkit.Result.YES; }
+    return polkit.Result.NO;
+});

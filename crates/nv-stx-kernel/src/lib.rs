@@ -7,7 +7,8 @@
 //! compiled, [`ids`]: minting the kernel-issued ID kinds from caller-supplied entropy, each kernel-linked service only
 //! the kinds SEAM-02 §3.2 gives it (`ids::mint::<Issuer, Kind>`; the all-kinds issuer `Storage` only under feature
 //! `object`; SEAM-01 0.53, SEAM-02 0.29); and, behind feature `object`, [`placement`]: the placement guard that
-//! validates a CP-013 proposal (SEAM-11 §3.20, the `local-dev` subset; WP-D0-15 task 5).
+//! validates a CP-013 proposal (SEAM-11 §3.20, the `local-dev` subset; WP-D0-15 task 5); and, behind feature `object`,
+//! [`publication`]: the required-receipt aggregation and release decision (SEAM-05 §3.13; WP-D2-03 task 2).
 #![forbid(unsafe_code)]
 
 pub mod authority;
@@ -20,5 +21,9 @@ pub mod buffer_seal_cases;
 pub mod ids;
 #[cfg(feature = "object")]
 pub mod placement;
+// WP-D2-03 task 2: required-receipt aggregation and the release decision (SEAM-05 §3.13; SEAM-16 §3.16.3)
+#[cfg(feature = "object")]
+pub mod publication;
+// `audit-spool` enables `buffers`, so `resources::audit` is compiled exactly when this module is
 #[cfg(feature = "buffers")]
 pub mod resources;

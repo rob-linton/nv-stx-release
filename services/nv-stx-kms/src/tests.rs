@@ -458,7 +458,7 @@ fn startup_refuses_a_missing_store_and_creates_none() {
         serve::open_authority(&ok_dir, &ok.ausk_public, &ok.all_shares(), Separation::Dpu).unwrap();
     assert_eq!(a.authority_id().as_bytes(), &ok.authority);
     assert_eq!(*a.applied.lock().unwrap(), 8, "genesis wrote eight entries");
-    assert_eq!(a.store.lease_count().unwrap(), 0);
+    assert_eq!(a.store().unwrap().lease_count().unwrap(), 0);
 }
 
 /// SEAM-18 INV-TEL-07 (XO): `Authority` holds the unsealed store (its SEK source and AuSK signer), so it is `NeverEmit`
@@ -692,7 +692,7 @@ fn admitted_peer_gets_a_lease_grant_recorded_in_the_store() {
     let own = proc_ids::current().unwrap().euid;
     let b = bed("allow", DEV, vec![own]);
     let f = &b.fixture;
-    assert_eq!(b.authority().store.lease_count().unwrap(), 0);
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 0);
     let (served, (ack, grant_frame, lwk)) = one_session(&b, || {
         let mut tls = connect(&b);
         send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
@@ -751,7 +751,7 @@ fn admitted_peer_gets_a_lease_grant_recorded_in_the_store() {
     assert_eq!(g.revocation_seq, 0);
     assert_eq!(g.mode, u32::from(ReleaseMode::PrewrappedPool.code()));
     // SEAM-22 INV-KMS-05: the grant is a committed lease record, and the refusal wrote none
-    assert_eq!(b.authority().store.lease_count().unwrap(), 1);
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 1);
     assert_eq!(*b.authority().applied.lock().unwrap(), 9);
     // row 8: a working key would leave custody, which this slice never does
     assert_eq!(lwk.status, u32::from(KeyStatus::ModeNotPermitted.code()));
@@ -805,7 +805,7 @@ fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
     let g = active.lease_grant().unwrap();
     assert_eq!(g.key_ref().unwrap().version().get(), 2);
     assert_eq!(g.revocation_seq, 1);
-    assert_eq!(b.authority().store.lease_count().unwrap(), 1);
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 1);
 }
 
 /// DENY from state, paired (SEAM-22 INV-KMS-06): version 1 is granted, then revoked in the store while the session
@@ -830,7 +830,8 @@ fn revocation_committed_while_serving_refuses_the_next_request() {
             let auth = b.authority();
             let mut applied = auth.applied.lock().unwrap();
             let e = auth.entry(*applied + 1, test_now());
-            auth.store
+            auth.store()
+                .unwrap()
                 .transition_version(
                     &e,
                     &f.scope,
@@ -861,7 +862,7 @@ fn revocation_committed_while_serving_refuses_the_next_request() {
     assert_eq!(before.status, u32::from(KeyStatus::Ok.code()));
     assert_eq!(after.status, u32::from(KeyStatus::KeyRevoked.code()));
     assert_ne!(current.status, u32::from(KeyStatus::Ok.code()));
-    assert_eq!(b.authority().store.lease_count().unwrap(), 1);
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 1);
 }
 
 /// DENY: a node the store does not assign to the namespace is refused at HELLO (`DENIED_ADMISSION`); the assigned
@@ -914,7 +915,7 @@ fn entries_continue_across_a_restart() {
     b.restart();
     assert_eq!(*b.authority().applied.lock().unwrap(), 9);
     assert_eq!(grant_index(&b), 10);
-    assert_eq!(b.authority().store.lease_count().unwrap(), 2);
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 2);
 }
 
 /// DENY: the colocated development KMS refuses a production node at HELLO (SESSION_ERROR
@@ -1156,6 +1157,7 @@ const K2N3: Genesis = Genesis {
     n: 3,
     store: true,
     revoke_v1: false,
+    software: false,
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by
@@ -1275,6 +1277,7 @@ fn sealed_bed(tag: &str, g: Genesis, agent_uid: u32) -> SealedBed {
         ids,
         &|_group: &str| Ok(gid),
         nv_stx_runtime::notify::Notifier::Path(notify_path),
+        Some(nv_stx_config::instance_token::InstanceToken::generate().unwrap()),
     )
     .unwrap();
     SealedBed {
@@ -1309,9 +1312,9 @@ fn agent_session<T: Send>(
     let sup = b.started.supervisor.as_ref().expect("a supervisor socket");
     std::thread::scope(|s| {
         let server = s.spawn(|| {
-            let (conn, uid) = sup.accept().unwrap();
+            let (conn, cred) = sup.accept().unwrap();
             let mut slot = sup.recv_slot().unwrap();
-            crate::supervisor::serve_agent(b.svc(), conn, uid, &mut slot)
+            crate::supervisor::serve_agent(b.svc(), conn, cred.uid(), &mut slot)
         });
         let got = client();
         (server.join().unwrap(), got)
@@ -1784,7 +1787,7 @@ fn k_shares_over_the_supervisor_socket_unseal_and_grant() {
         format!("STATUS={}", crate::ceremony::UNSEALED_STATUS)
     );
     let authority = b.svc().authority.get().expect("unsealed");
-    assert_eq!(authority.store.lease_count().unwrap(), 0);
+    assert_eq!(authority.store().unwrap().lease_count().unwrap(), 0);
     let (served, (ack, r)) = sealed_kms_session(&b, || {
         let mut tls = connect_to(&b.kms_socket(), &b.pki);
         send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
@@ -1804,7 +1807,7 @@ fn k_shares_over_the_supervisor_socket_unseal_and_grant() {
     let g = r.lease_grant().expect("a LeaseGrant");
     assert_eq!(*g.key_ref().unwrap().key_id(), f.key_id);
     // SEAM-22 INV-KMS-05: the grant is a committed lease record in the persisted store
-    assert_eq!(authority.store.lease_count().unwrap(), 1);
+    assert_eq!(authority.store().unwrap().lease_count().unwrap(), 1);
     // SEAM-22 INV-KMS-13: no share is ever written: scan every file of the state, the runtime directory and the bed
     let mut files = Vec::new();
     files_under(&b.state_dir, &mut files);
@@ -1921,6 +1924,51 @@ fn config_parsing_refuses_unknown_keys_secrets_and_mixed_forms() {
     assert!(with(&|v| v["client_uids"] = serde_json::json!([0])).is_err());
     assert!(with(&|v| v["client_uids"] = serde_json::json!([])).is_err());
     assert!(with(&|v| v["separation"] = "both".into()).is_err());
+    // slice 3b `values.admin`: absent is every key absent; present keys are carried; unknown keys and relative paths
+    // are refused
+    assert_eq!(
+        with(&|_| {}).unwrap().admin,
+        crate::admin::AdminArgs::default()
+    );
+    let admin = with(&|v| {
+        v["admin"] = serde_json::json!({
+            "svc_ca": "/etc/nv-stx/svc-ca.pem",
+            "trust_domain": "dev-xyz",
+            "cluster_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+            "feed_file": "/run/nv-stx/kms/feed.v1",
+        });
+    })
+    .unwrap()
+    .admin;
+    assert_eq!(admin.svc_ca, Some(p("/etc/nv-stx/svc-ca.pem")));
+    assert_eq!(admin.trust_domain.as_deref(), Some("dev-xyz"));
+    assert_eq!(admin.feed_file, Some(p("/run/nv-stx/kms/feed.v1")));
+    assert_eq!((admin.node_id, admin.verifier_members), (None, None));
+    let e = with(&|v| v["admin"] = serde_json::json!({"bogus": 1})).unwrap_err();
+    assert!(e.contains("DEP_CONFIG_UNKNOWN_KEY"), "{e}");
+    assert!(with(&|v| v["admin"] = serde_json::json!({"feed_file": "feed.v1"})).is_err());
+    // slice 3c: the verifier.api source and the kms svc leaf's chain and key store
+    let admin = with(&|v| {
+        v["admin"] = serde_json::json!({
+            "verifier_api": "10.0.0.7:7443",
+            "verifier_node": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+            "svc_cert_chain": "/var/lib/nv-stx/keys/kms/svc-chain.pem",
+            "svc_key_dir": "/var/lib/nv-stx/keys/kms/svc",
+        });
+    })
+    .unwrap()
+    .admin;
+    assert_eq!(admin.verifier_api.as_deref(), Some("10.0.0.7:7443"));
+    assert_eq!(
+        admin.verifier_node.as_deref(),
+        Some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c")
+    );
+    assert_eq!(
+        admin.svc_cert_chain,
+        Some(p("/var/lib/nv-stx/keys/kms/svc-chain.pem"))
+    );
+    assert_eq!(admin.svc_key_dir, Some(p("/var/lib/nv-stx/keys/kms/svc")));
+    assert!(with(&|v| v["admin"] = serde_json::json!({"svc_key_dir": "keys"})).is_err());
     assert!(crate::config::parse(&effective_config_for("lb", base.clone())).is_err());
     assert!(crate::config::secret_looking(
         "0123456789abcdef0123456789abcdef01234567"
@@ -2011,7 +2059,49 @@ fn serve_arguments_sealed_form() {
     ]))
     .unwrap();
     assert_eq!(a.agent_group, "g");
+    assert_eq!(a.admin, crate::admin::AdminArgs::default());
+    // slice 3b: the KmsAdmin signer-check flags, each optional, only with --agent-uid
+    let a = serve::parse_args(&args(&[
+        "--agent-uid",
+        "990",
+        "--feed-file",
+        "/run/feed.v1",
+        "--node-id",
+        "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    ]))
+    .unwrap();
+    assert_eq!(a.admin.feed_file, Some(PathBuf::from("/run/feed.v1")));
+    assert_eq!(
+        a.admin.node_id.as_deref(),
+        Some("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    );
+    assert_eq!(a.admin.svc_ca, None);
+    // slice 3c: the verifier.api source flags
+    let a = serve::parse_args(&args(&[
+        "--agent-uid",
+        "990",
+        "--verifier-api",
+        "10.0.0.7:7443",
+        "--verifier-node",
+        "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "--svc-cert-chain",
+        "/k/chain.pem",
+        "--svc-key-dir",
+        "/k/svc",
+    ]))
+    .unwrap();
+    assert_eq!(a.admin.verifier_api.as_deref(), Some("10.0.0.7:7443"));
+    assert_eq!(
+        a.admin.verifier_node.as_deref(),
+        Some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c")
+    );
+    assert_eq!(a.admin.svc_cert_chain, Some(PathBuf::from("/k/chain.pem")));
+    assert_eq!(a.admin.svc_key_dir, Some(PathBuf::from("/k/svc")));
     for bad in [
+        &["--verifier-api", "10.0.0.7:7443", "--share-fd", "3"][..],
+        &["--svc-key-dir", "/k/svc", "--share-fd", "3"][..],
+        &["--feed-file", "/run/feed.v1", "--share-fd", "3"][..],
+        &["--agent-uid", "990", "--svc-ca", "/a", "--svc-ca", "/b"][..],
         &["--agent-group", "g", "--share-fd", "3"][..],
         &["--supervisor-socket", "/x", "--share-fd", "3"][..],
         &["--agent-uid", "0"][..],

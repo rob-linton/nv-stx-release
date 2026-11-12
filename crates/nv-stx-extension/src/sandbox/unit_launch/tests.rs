@@ -181,6 +181,7 @@ fn run_launcher(
         pinned_digest: [0x22; 32],
         launched_digest: [0x22; 32],
         spawn_nonce: [0x11; 32],
+        config: Default::default(),
     };
     // the session belongs to the launcher's own pid: the exec was in place, under this test's uid
     let peer = ExpectedPeer {
@@ -215,6 +216,7 @@ fn put(
             hook: 0,
             binding_set_generation: 7,
             deadline_ms: 0,
+            correlation: Vec::new(),
         },
         bp::MetadataInput {
             user_metadata: pairs

@@ -4,7 +4,11 @@
 
 pub(crate) mod accounts;
 pub(crate) mod admin;
+// S4.22 S6: GET /v1/system/observability/alerts, the built-in alerts
+pub(crate) mod alerts;
 pub(crate) mod audit_read;
+// WP-D3-07 slice 4b: the node realm's provider-mechanism login broker (POST /v1/auth/challenges)
+pub(crate) mod authn;
 pub(crate) mod claim_audit;
 pub(crate) mod console;
 pub(crate) mod console_audit;
@@ -15,15 +19,24 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+// GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
+pub(crate) mod events;
+pub(crate) mod idempotency;
 pub(crate) mod identity;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod installations;
 pub(crate) mod listener;
 pub(crate) mod local;
+// GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
+pub(crate) mod inventory;
+// GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
+pub(crate) mod log_read;
 // S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
 pub(crate) mod metrics_read;
 // WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
 pub(crate) mod observability;
+// S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config
+pub(crate) mod observability_store;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
@@ -33,5 +46,8 @@ pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
 pub(crate) mod trust_record;
+pub(crate) mod unit_requests;
+// WP-D0-10 task 2: the J1 audit records of the core-upgrade plan and start (dep.upgrade.planned, dep.upgrade.started)
+pub(crate) mod upgrade_audit;
 // WP-D1-03 T6a: the core-upgrade routes (plan, start, view) on agent.mgmt and over the console channel
 pub(crate) mod upgrades;

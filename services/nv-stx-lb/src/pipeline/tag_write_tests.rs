@@ -49,6 +49,7 @@ fn tag_script(s: &StorageId, d: &Arc<Double>, seen: Seen) -> Script {
                                     public_version_id: Vec::new(),
                                     etag: Vec::new(),
                                     commit_id: vec![0x7E; 16],
+                                    delete_marker: false,
                                 })),
                             }),
                             audit: Some(px::AuditEvidence {

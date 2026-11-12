@@ -1237,6 +1237,75 @@ impl Record for KeyVersionRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 0x2215 NamespaceRootsRecord (family 0x15): chosen here (S4.14 CP-022 slice 1)
+
+/// A namespace's software-custody roots under one ARR generation (struct 0x2215, family 0x15; chosen here, SEAM-22
+/// §3.4 hierarchy table): the NSK escrowed under ARR and the NRK sealed under the NSK. Neither secret is readable
+/// with the SEK alone (SEAM-22 INV-KMS-36): the NSK needs ARR, which only genesis and unseal hold, and the NRK needs
+/// the NSK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceRootsRecord {
+    /// `EscrowRecord` (0x2205): scope `Namespace`, kind NSK, `kms-kwp-ctx-v1(ARR, EscrowContext{Nsk}, NSK)`.
+    pub nsk: crate::seal::manifest::EscrowRecord,
+    /// The NRK version these bytes seal: the domain record's `nrk`.
+    pub nrk: KeyRef,
+    /// `kms-kwp-ctx-v1(NSK, SealContext{key_class NamespaceRoot (3), nrk, hierarchy, recovery_generation}, NRK)`.
+    pub nrk_sealed: [u8; crate::seal::manifest::WRAPPED_LEN],
+    /// `HMAC-SHA-256(NRK, "nvstx-kms-commit-v1" ‖ SealContext)`: checked after every unseal.
+    pub nrk_commitment: [u8; 32],
+}
+
+impl NamespaceRootsRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        use crate::seal::manifest::{EscrowScope, SecretKind};
+        // SEAM-22 INV-KMS-04: the escrow and the sealed NRK name one namespace, the NSK's own
+        match (self.nsk.secret_kind, self.nsk.scope) {
+            (SecretKind::Nsk, EscrowScope::Namespace(s)) if s == *self.nrk.domain().scope() => {
+                Ok(())
+            }
+            _ => Err(RecordError::Invalid("nsk")),
+        }
+    }
+}
+
+impl Record for NamespaceRootsRecord {
+    const FAMILY: Family = Family::NamespaceEscrow;
+    const STRUCT_CODE: u16 = 0x2215;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let nsk = self
+            .nsk
+            .to_cbe_bytes()
+            .map_err(|_| RecordError::Invalid("nsk"))?;
+        let mut w = writer_for::<Self>();
+        enc(w.bytes16(&nsk), "nsk")?;
+        write_keyref(&mut w, &self.nrk);
+        w.raw(&self.nrk_sealed);
+        w.raw(&self.nrk_commitment);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let nsk = crate::seal::manifest::EscrowRecord::from_cbe_bytes(prim(r.bytes16())?)
+            .map_err(|_| RecordError::Invalid("nsk"))?;
+        let nrk = read_keyref(&mut r, "nrk")?;
+        let nrk_sealed = prim(r.array())?;
+        let nrk_commitment = prim(r.array())?;
+        finish(&r)?;
+        let rec = NamespaceRootsRecord {
+            nsk,
+            nrk,
+            nrk_sealed,
+            nrk_commitment,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 0x221A VersionSealLog (family 0x1A): chosen here
 
 /// Most seal nonces one [`VersionSealLog`] holds; a write beyond it marks the log incomplete.
@@ -1607,6 +1676,108 @@ impl Record for AdmissionFeedRecord {
             feed_generation,
             valid_until,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2241 AdminNonceRecord and 0x2242 AdminReplayMark (family 0x41): chosen here (WP-D3-14 task 6 slice 3b)
+
+/// One `KmsAdminAssertion` nonce that passed verification (struct 0x2241, key `41 ‖ expires_ms ‖ nonce`; SEAM-14 owner
+/// decision, 9 Nov 2026): the KMS refuses it again until `expires_ms`, across a restart. It names no principal, key or
+/// namespace, so the record is the same whatever the admitted op was or how its handler answered.
+///
+/// DM-CBE/1: `nonce` (16 bytes), then `expires_ms` u64; both must equal the key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminNonceRecord {
+    /// The assertion's `nonce` (key 12).
+    pub nonce: [u8; 16],
+    /// The assertion's `issued_at_ms + ttl_ms`, Unix milliseconds.
+    pub expires_ms: u64,
+}
+
+impl Record for AdminNonceRecord {
+    const FAMILY: Family = Family::AdminNonce;
+    const STRUCT_CODE: u16 = 0x2241;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.raw(&self.nonce);
+        w.u64(self.expires_ms);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let nonce = prim(r.array::<16>())?;
+        let expires_ms = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdminNonceRecord { nonce, expires_ms })
+    }
+}
+
+/// The admin replay set's monotonic high-water time (struct 0x2242, key `41`; chosen here): the latest trusted time a
+/// `KmsAdmin` verification was judged at. It never decreases, so a clock that is behind after a restart cannot reopen
+/// the window of a nonce already pruned as expired.
+///
+/// DM-CBE/1: `high_water_ms` u64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminReplayMark {
+    /// Unix milliseconds.
+    pub high_water_ms: u64,
+}
+
+impl Record for AdminReplayMark {
+    const FAMILY: Family = Family::AdminNonce;
+    const STRUCT_CODE: u16 = 0x2242;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.u64(self.high_water_ms);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let high_water_ms = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdminReplayMark { high_water_ms })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x227E RevocationFloorRecord (family 0x7F, sealed; S4.14 slice 3, a SEAM-22 additive record)
+
+/// The revocation floor of a restored authority (struct 0x227E, key `7F ‖ "revocation_floor"`; chosen here): every
+/// `RevocationSeq` this store assigns or reports is above `floor`, the bundle's revocation floor plus 2^32 (SEAM-22
+/// §3.11 "Restore jump", INV-KMS-32). Written once, by a restore, before any revocation; sealed under the SEK like the
+/// other families' records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevocationFloorRecord {
+    /// The floor (non-zero).
+    pub floor: u64,
+}
+
+impl Record for RevocationFloorRecord {
+    const FAMILY: Family = Family::Meta;
+    const STRUCT_CODE: u16 = 0x227E;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        if self.floor == 0 {
+            return Err(RecordError::Invalid("floor"));
+        }
+        let mut w = writer_for::<Self>();
+        w.u64(self.floor);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let floor = prim(r.u64())?;
+        finish(&r)?;
+        if floor == 0 {
+            return Err(RecordError::Invalid("floor"));
+        }
+        Ok(RevocationFloorRecord { floor })
     }
 }
 

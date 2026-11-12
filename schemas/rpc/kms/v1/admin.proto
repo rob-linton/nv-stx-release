@@ -1,0 +1,135 @@
+// x-nv-stx-seam: SEAM-22
+// x-nv-stx-seam-version: 1.0
+//
+// KmsAdmin (SEAM-22 §3.19 "Envelope"; OD-KMS-01: the module `nv-stx-kms-proto::admin`, owned by SEAM-22 in a SEAM-15
+// crate). WP-D3-14 task 6 slice 3a: the request and result envelope exactly as §3.19 states it, plus the op 0x0225
+// body (RequestKeyDestruction / CancelKeyDestruction with its approvals and completion). The request reaches
+// nv-stx-kms only over the local SCC from the KMS card's agent (§3.19 "Transport"); the SCC framing is SEAM-17's
+// (§3.21.1) and is not in this file. Field numbers are append-only and never reused.
+//
+// `nv-stx-kms-proto::admin` mirrors this file by hand (as `messages` mirrors session.proto and lease.proto). Decoding
+// is strict: a body that does not re-encode to the same bytes (an unknown field, a repeated singular field, an
+// explicit default, a non-minimal encoding), a missing required field, a zero or wrong-length ID or an op this
+// version does not carry is refused.
+//
+// Choices where §3.19 names a field but not its message, each [PROPOSED] (SEAM-22 owner, slice 3a):
+// - PrincipalContext carries the four fields §3.19's comment lists (principal_id, roles, session_id, authority). It is
+//   the relay's statement and grants nothing: nv-stx-kms authorizes only from `authorization_assertion` (§3.19, SEAM-14
+//   §3.20.1), whose payload names the principal, roles, session and authority again under the minter's signature.
+// - AuthorityScope is SEAM-02 §3.6 as {kind (1 node, 2 cluster), id}; kind 3 (console) is refused.
+// - `op_body` of op 0x0225 is the protobuf encoding of KeyDestructionBody below. §3.19's envelope comment says "DM-CBE
+//   body for the op"; slice 3a follows the XO's order to carry the 0x0225 body as a message of this file (SEAM-22
+//   owner decision, 9 Nov 2026). The assertion's op_digest is SHA-256 over op_body exactly as received, never over a
+//   re-encoding of the decoded message.
+// - KmsAdminResult.status is 0 on success, 1 on refusal; `detail` then holds the SEAM-20 code name and nothing else
+//   that could tell an unknown key from a foreign one.
+
+syntax = "proto3";
+
+package nvstx.kms.v1;
+
+import "rpc/kms/v1/session.proto";
+
+message KmsAdminRequest {
+  uint32 admin_version = 1;               // 1
+  bytes request_id = 2;                   // 16 B, idempotency key (SEAM-20)
+  PrincipalContext principal = 3;         // required; the relay's statement, never an authorization
+  bytes authorization_assertion = 4;      // SEAM-14 §3.20.1 KmsAdminAssertion, COSE_Sign1 ES256, 1..8192 B, required
+  oneof scope {
+    Fleet fleet = 5;
+    bytes member_id = 6;                  // 16-byte KmsMemberId, non-zero
+    NamespaceScope namespace = 7;         // session.proto
+  }
+  uint32 op = 8;                          // SEAM-22 §3.19 op code
+  bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody; 0x0222: RevokeKeyBody;
+                                          // 0x0220: RotateKeyBody; 0x0228: GetKeyBody), 1..4096 B
+  bytes approval_id = 10;                 // 16-byte KmsApprovalId when executing an approved request, else absent
+  bytes trace_context = 11;               // SEAM-18, at most 256 B
+}
+
+message KmsAdminResult {
+  uint32 status = 1;                      // 0 ok, 1 refused
+  bytes body = 2;                         // the op's outcome
+  bytes approval_id = 3;
+  uint64 audit_index = 4;
+  string detail = 5;                      // the SEAM-20 code name on a refusal
+}
+
+message Fleet {}
+
+message PrincipalContext {
+  bytes principal_id = 1;                 // 16-byte PrincipalId, non-zero
+  repeated string roles = 2;              // SEAM-14 §3.9 role names, at most 16
+  bytes session_id = 3;                   // 16-byte CredentialId of the session, non-zero
+  AuthorityScope authority = 4;           // required
+}
+
+message AuthorityScope {
+  uint32 kind = 1;                        // 1 node, 2 cluster
+  bytes id = 2;                           // 16-byte NodeId or ClusterId, non-zero
+}
+
+// Op 0x0225 body (SEAM-22 §3.19 op table; §3.20). One message for the four steps of the destruction walk.
+message KeyDestructionBody {
+  bytes key_id = 1;                       // 16-byte KeyId, non-zero
+  uint64 version = 2;                     // KeyVersion, non-zero
+  uint32 sub_op = 3;                      // 1 Request, 2 Approve, 3 Cancel, 4 Complete
+  uint32 reason = 4;                      // Request and Approve: a §3.11 RevocationReason code (1..7), or 100
+                                          // billing / 101 licensing (refused by guard 8); Cancel and Complete: absent
+  uint32 cooling_days = 5;                // Request and Approve: the cooling period; Cancel and Complete: absent
+}
+
+// Op 0x0222 RevokeKey (§3.7 "Revoke": Active or DecryptOnly -> Revoked, no approval, RevocationSeq + 1, namespace
+// scope, `namespace.key-admin`). Carried as protobuf like KeyDestructionBody; the assertion's op_digest covers op_body
+// exactly as received.
+message RevokeKeyBody {
+  bytes key_id = 1;                       // 16-byte KeyId, non-zero
+  uint64 version = 2;                     // KeyVersion, non-zero
+  uint32 reason = 3;                      // a §3.11 RevocationReason code (1..7); billing and licensing are refused
+}
+
+// Op 0x0220 GenerateKey / RotateKey (§3.7 "Generate / Rotate": the lineage's next version becomes Active and the
+// previous Active one DecryptOnly, no approval, namespace scope, `namespace.key-admin`). This version carries the
+// rotate step only; GenerateKey (a new lineage) is a later sub_op.
+message RotateKeyBody {
+  bytes key_id = 1;                       // 16-byte KeyId of the lineage, non-zero
+  uint32 sub_op = 2;                      // 1 Rotate; anything else is refused
+}
+
+// Op 0x0228 ListKeys / GetKey (§3.19 op table: namespace scope, `namespace.key-admin`, read-only, no state change).
+// sub_op 0 (absent) GetKey: one lineage of the request's namespace; another namespace's lineage answers as an unknown
+// one (AUZ_NOT_FOUND); the answer is GetKeyAnswer. sub_op 1 ListKeys: the request's namespace's lineages after the
+// cursor key_id (absent: from the first) in KeyId byte order, never another namespace's; the answer is ListKeysAnswer.
+// Either answer is in KmsAdminResult.body.
+message GetKeyBody {
+  bytes key_id = 1;                       // GetKey: 16-byte KeyId of the lineage, non-zero; ListKeys: the cursor or absent
+  uint64 after_version = 2;               // GetKey: list the versions above this one (0: from the first); ListKeys: absent
+  uint32 sub_op = 3;                      // 0 GetKey, 1 ListKeys; anything else is refused
+}
+
+message KeySummary {
+  bytes key_id = 1;                       // 16-byte KeyId
+  uint64 current_active = 2;              // the one Active version, absent (0) when none
+  uint64 next_version = 3;                // the next version the lineage creates
+}
+
+// Lineage IDs and version counters only: no material, wrap or provider reference.
+message ListKeysAnswer {
+  repeated KeySummary keys = 1;           // after the cursor, KeyId byte order, at most 64
+  bool more = 2;                          // more follow: ask again with the last key_id as the cursor
+}
+
+message KeyVersionInfo {
+  uint64 version = 1;                     // non-zero
+  uint32 state = 2;                       // §3.7: 1 Active, 2 DecryptOnly, 3 Retired, 4 Revoked, 5 DestroyPending,
+                                          // 6 Destroyed
+}
+
+// Version numbers and states only: no material, wrap or provider reference.
+message GetKeyAnswer {
+  bytes key_id = 1;                       // 16-byte KeyId
+  uint64 current_active = 2;              // the one Active version, absent (0) when none
+  uint64 next_version = 3;                // the next version the lineage creates
+  repeated KeyVersionInfo versions = 4;   // above after_version, ascending, at most 128
+  bool more = 5;                          // more follow: ask again with the last version as after_version
+}

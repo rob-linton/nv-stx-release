@@ -589,7 +589,17 @@ pub async fn seed_credential_in<T: SeedTxn>(
     let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
         None
     } else {
-        Some(namespace_stripe_rows(&rec.scope, s)?)
+        // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) a namespace is created with its BackupCoverage row (never
+        // accepted); CP-019's check refuses a stripe-0 creation without it. An existing namespace gets none (no backfill)
+        let mut rows = namespace_stripe_rows(&rec.scope, s)?;
+        rows.push(crate::backup_coverage::creation_row(&rec.scope)?);
+        let mut stored = Vec::new();
+        for key in crate::backup_coverage::row_reads(&rows)? {
+            let v = txn.get(&key).await?;
+            stored.push((key, v));
+        }
+        crate::backup_coverage::check_rows(&rows, &stored)?;
+        Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
     let mirror = principal_mirror_row(txn, rec).await?;
@@ -830,6 +840,9 @@ pub struct BindingSeed {
     pub schema_digest: [u8; 32],
     /// The hooks, in strictly increasing hook order (R22).
     pub subscriptions: Vec<nv_stx_metadata::records::plugin_binding::Subscription>,
+    /// The binding's settings values (C2, PluginBinding field 32): canonical JSON of one object under a schema that
+    /// has settings, or `None` for a configless binding. Written with capability `md.binding-settings`.
+    pub settings: Option<Vec<u8>>,
 }
 
 /// What the binding seed did. Only `Written` wrote anything.
@@ -871,6 +884,7 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
+        settings: seed.settings.clone(),
     };
     let head = BindingSetHead {
         binding_set_generation: 1,
@@ -972,10 +986,13 @@ async fn emit_binding_changed<T: BindingChangeTxn>(
         policy_generation,
         trace_id: Vec::new(),
         data: data.to_vec(),
+        // the bed seed is a bench write outside the byte budget: uncounted, as an event of before the budget
+        bytes_through: None,
     };
     let head = OutboxPartitionHead {
         next_order,
         last_event_id: event.id.as_bytes().to_vec(),
+        bytes_emitted: None,
     };
     let ev = crate::record_value::encode_owned(scope, &ek, &body)?;
     // SEAM-03 INV-MD-31: the event at the head's next order, the head advanced past it at its revision plus one
@@ -1495,9 +1512,10 @@ impl BedConfigSource {
         self.catalog.pools()
     }
 
-    /// The one node the pool rows name, or `None` when there are no rows (the bed's single-node limit).
-    pub fn pool_node(&self) -> Option<NodeId> {
-        self.catalog.pool_node()
+    /// The nodes the pool rows name, each once, in file order (empty when there are no rows). E4 lifted the bed's
+    /// single-node limit: each storage node opens only its own rows.
+    pub fn pool_nodes(&self) -> Vec<NodeId> {
+        self.catalog.pool_nodes()
     }
 
     /// How many storage nodes the bed names as record holders (`holders[]`, each node listed once): the nodes a read

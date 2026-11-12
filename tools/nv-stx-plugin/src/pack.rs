@@ -107,11 +107,85 @@ pub(crate) fn parse_pack(args: &[String]) -> Result<(BuildArgs, Option<PackOpts>
     Ok((build, Some(opts)))
 }
 
-/// The packed configless `ReleaseDescriptor` (SEAM-17 §3.16.2 packed form, D1) and its 32-byte schema digest.
-pub(crate) fn descriptor(package: &str) -> Result<(Vec<u8>, [u8; 32]), Failure> {
-    // Q5 packed form (SEAM-17 §3.16.2): never carries release_id or artifact_digest; the installer fills them
-    configless_release_descriptor(package, SCOPE)
-        .map_err(|e| Failure::internal(format!("configless descriptor: {e}")))
+/// The marker before a `#[config]` schema in a built worker (`nv-stx-plugin-sdk-macros` `config::MAGIC`): then the
+/// schema's length (u32 little-endian) and the schema. Found in the bytes, so the aarch64 worker is never run here.
+pub(crate) const CONFIG_MAGIC: &[u8] = b"\0nv-stx-plugin-config-schema/v1\0";
+/// The largest embedded schema read (the descriptor bound, `nv_stx_mgmt_api::pcfg::MAX_DESCRIPTOR_BYTES`).
+const MAX_EMBEDDED_SCHEMA: usize = 256 * 1024;
+
+/// The `#[config]` schema embedded in `binary`: `None` when the worker declares no settings (configless), the strictly
+/// parsed schema when exactly one is present. Two markers, a truncated one or a schema that is not I-JSON refuse: the
+/// package is never guessed configless (SEAM-16 INV-EXT-45).
+pub(crate) fn embedded_schema(binary: &[u8]) -> Result<Option<Value>, Failure> {
+    let mut found = None;
+    let mut from = 0;
+    while let Some(at) = find(&binary[from..], CONFIG_MAGIC) {
+        let start = from + at;
+        if found.is_some() {
+            return Err(Failure::invalid(
+                "the worker embeds more than one #[config] schema: one plugin! names one config type",
+            ));
+        }
+        found = Some(start);
+        from = start + CONFIG_MAGIC.len();
+    }
+    let Some(start) = found else {
+        return Ok(None);
+    };
+    let at = start + CONFIG_MAGIC.len();
+    let len = binary
+        .get(at..at + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (2..=MAX_EMBEDDED_SCHEMA).contains(n))
+        .ok_or_else(|| Failure::invalid("the embedded #[config] schema has no valid length"))?;
+    let bytes = binary
+        .get(at + 4..at + 4 + len)
+        .ok_or_else(|| Failure::invalid("the embedded #[config] schema is truncated"))?;
+    let schema = nv_stx_package::json::parse_strict(bytes, false).map_err(|e| {
+        Failure::invalid(format!("the embedded #[config] schema is not I-JSON: {e}"))
+    })?;
+    Ok(Some(schema))
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The packed descriptor's bytes, its 32-byte schema digest and the scope schema file's bytes.
+pub(crate) type Described = (Vec<u8>, [u8; 32], Vec<u8>);
+
+/// The packed `ReleaseDescriptor` (SEAM-17 §3.16.2 packed form, D1) with its 32-byte schema digest and the scope schema
+/// file's bytes: configless when `schema` is `None`, otherwise one `bucket_binding` scope with that schema. The
+/// self-verify then runs the agent's V9 on it (`main::write_package`).
+pub(crate) fn descriptor(package: &str, schema: Option<&Value>) -> Result<Described, Failure> {
+    use nv_stx_package::json::jcs;
+    let Some(schema) = schema else {
+        // Q5 packed form (SEAM-17 §3.16.2): never carries release_id or artifact_digest; the installer fills them
+        let (d, digest) = configless_release_descriptor(package, SCOPE)
+            .map_err(|e| Failure::internal(format!("configless descriptor: {e}")))?;
+        return Ok((d, digest, CONFIGLESS_SCHEMA.to_vec()));
+    };
+    let internal = |e: String| Failure::internal(format!("descriptor: {e}"));
+    let scopes = json!([{"scope": SCOPE, "schema": schema}]);
+    let digest = nv_stx_package::sha256(&jcs(&scopes).map_err(internal)?);
+    let d = json!({
+        "descriptor_version": "1",
+        "schema_version": "1",
+        "schema_digest": format!("sha256:{}", hex(&digest)),
+        "package_id": package,
+        "required_features": [],
+        "scopes": scopes,
+        "fields": [],
+        "callbacks": [],
+        "configless": false,
+    });
+    Ok((
+        jcs(&d).map_err(internal)?,
+        digest,
+        jcs(schema).map_err(internal)?,
+    ))
 }
 
 fn schema_path() -> String {
@@ -176,7 +250,9 @@ pub(crate) fn assemble_plugin(
         other => Failure::invalid(other.to_string()),
     })?;
     // §3.16.2 packed form: a present package_id must equal the manifest's name, which V9 checks
-    let (desc, digest) = descriptor(&core.manifest.name)?;
+    // WP-D1-08 task 2 (C1): a worker built with plugin!(.., config = T, ..) carries its bucket_binding schema
+    let embedded = embedded_schema(d.binary)?;
+    let (desc, digest, scope_schema) = descriptor(&core.manifest.name, embedded.as_ref())?;
     let sbom_path = format!("sbom/{}.cdx.json", d.artifact);
     let mut m = serde_json::to_value(&core.manifest)
         .map_err(|e| Failure::internal(format!("manifest: {e}")))?;
@@ -196,11 +272,7 @@ pub(crate) fn assemble_plugin(
     let files = vec![
         (entry, FileMode::Executable, d.binary.to_vec()),
         (DESCRIPTOR_PATH.into(), FileMode::ReadOnly, desc),
-        (
-            schema_path(),
-            FileMode::ReadOnly,
-            CONFIGLESS_SCHEMA.to_vec(),
-        ),
+        (schema_path(), FileMode::ReadOnly, scope_schema),
         (sbom_path, FileMode::ReadOnly, d.sbom.to_vec()),
         (
             RECORD_PATH.into(),
@@ -556,9 +628,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `bin` with a `#[config]` schema embedded as `plugin!(.., config = T, ..)` leaves it (the macro's byte layout).
+    fn with_schema(bin: &[u8], schema: &[u8]) -> Vec<u8> {
+        let mut b = bin.to_vec();
+        b.extend_from_slice(CONFIG_MAGIC);
+        b.extend_from_slice(&u32::try_from(schema.len()).unwrap().to_le_bytes());
+        b.extend_from_slice(schema);
+        b.extend_from_slice(b"\0trailing code\0");
+        b
+    }
+
+    /// pdk-probe's schema as `#[config]` generates it (plugins/pdk-probe `unit_settings_schema`).
+    const PROBE_SCHEMA: &[u8] = br#"{"additionalProperties":false,"properties":{"max_id_len":{"maximum":256,"minimum":1,"type":"integer"},"mode":{"enum":["enforce","observe"],"maxLength":7,"type":"string"},"probe_key":{"maxLength":64,"type":"string"}},"required":["max_id_len","mode"],"type":"object"}"#;
+
+    /// WP-D1-08 task 2 (C1), ALLOW: a worker with an embedded `#[config]` schema packs into a configured descriptor
+    /// (`configless: false`, the schema as the bucket_binding scope and its file), and the self-verify's V9 (the agent's
+    /// own `pcfg::admit_packed_descriptor`) admits it under node and tenant authority.
+    #[test]
+    fn c1_a_configured_worker_packs_and_v9_admits_it() {
+        let bin = with_schema(&elf(), PROBE_SCHEMA);
+        let c = checked("demo");
+        let pkg = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).unwrap();
+        let file = |p: &str| pkg.files.iter().find(|(f, _, _)| f == p).unwrap().2.clone();
+        let d: Value = serde_json::from_slice(&file(DESCRIPTOR_PATH)).unwrap();
+        assert_eq!(d["configless"], false);
+        assert_eq!(
+            d["scopes"],
+            json!([{"scope": "bucket_binding", "schema": serde_json::from_slice::<Value>(PROBE_SCHEMA).unwrap()}])
+        );
+        // the macro writes canonical text, so the scope file is the same bytes
+        assert_eq!(file(&schema_path()), PROBE_SCHEMA);
+        // the digest over JCS(scopes), spelled out independently of `descriptor`
+        let mut canon = br#"[{"schema":"#.to_vec();
+        canon.extend_from_slice(PROBE_SCHEMA);
+        canon.extend_from_slice(br#","scope":"bucket_binding"}]"#);
+        assert_eq!(pkg.manifest.config.schema_sha256, hex(&sha256(&canon)));
+        let (bytes, digest, m) = bytes_of(pkg);
+        assert_eq!(verify(&bytes, digest, &m), Ok(()));
+        assert_eq!(
+            verify_as(&bytes, digest, &m, InstallAuthority::Tenant),
+            Ok(())
+        );
+    }
+
+    /// WP-D1-08 task 2 (C1), DENY: two embedded schemas, a truncated one and a non-JSON one refuse at pack, and a schema
+    /// outside the admitted subset (a `pattern`) is refused by the self-verify's V9; none is ever packed configless.
+    #[test]
+    fn c1_a_bad_embedded_schema_never_packs() {
+        let c = checked("demo");
+        let refused =
+            |bin: &[u8]| assemble("demo", bin, &record("demo", bin), EMPTY_INV, &c).is_err();
+        let twice = with_schema(&with_schema(&elf(), PROBE_SCHEMA), PROBE_SCHEMA);
+        assert!(refused(&twice), "two schemas");
+        let mut cut = with_schema(&elf(), PROBE_SCHEMA);
+        cut.truncate(elf().len() + CONFIG_MAGIC.len() + 4 + 10);
+        assert!(refused(&cut), "truncated");
+        assert!(refused(&with_schema(&elf(), b"{not json")), "not JSON");
+        let outside = br#"{"additionalProperties":false,"properties":{"k":{"maxLength":4,"pattern":"^a","type":"string"}},"type":"object"}"#;
+        let bin = with_schema(&elf(), outside);
+        let pkg = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).unwrap();
+        let (bytes, digest, m) = bytes_of(pkg);
+        assert_eq!(verify(&bytes, digest, &m), Err(DepCode::ExtPackageRejected));
+        // control: the same worker without a marker is the configless package
+        assert_eq!(embedded_schema(&elf()).unwrap(), None);
+    }
+
     #[test]
     fn descriptor_is_the_packed_form() {
-        let (bytes, digest) = descriptor("demo").unwrap();
+        let (bytes, digest, schema) = descriptor("demo", None).unwrap();
+        assert_eq!(schema, CONFIGLESS_SCHEMA);
         let d: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(d.get("release_id").is_none() && d.get("artifact_digest").is_none());
         assert_eq!(d["package_id"], "demo");

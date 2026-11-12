@@ -9,7 +9,8 @@
 //! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` runs the host unit suite and reports
 //! the physical suite separately (WP-D1-06 task 2, `run.rs`). `dev --invoke <hook>` builds the project for the host and
 //! calls one metadata gate on its worker under the local-development sandbox plan (WP-D1-07 slice 1, `dev.rs`; local
-//! development, never isolation evidence).
+//! development, never isolation evidence). `dev --callback config.options` asks the worker's `#[callback]` for one page
+//! of choices the same way, and `dev --callback config.validate` for its verdict on a candidate (WP-D2-02 task 3).
 //! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
@@ -44,9 +45,14 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-on
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
-nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... \
-[--content-type <type>] [--bucket <b> --key <k> --size <n>, object.committed only]\n       \
-nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>]";
+nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
+[--meta <key>=<value>]... [--content-type <type>] \
+[--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only]\n       \
+nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --worker <exe>] \
+[--config <file.json>] [--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
+nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]... \
+[--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
+nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -254,7 +260,35 @@ fn new_project(a: &NewArgs) -> Result<PathBuf, Failure> {
         .as_deref()
         .map(scaffold::SdkPath::check)
         .transpose()?;
+    let placement = scaffold::placement(&a.dir, sdk.as_ref())?;
     let files = scaffold::render(&a.name, &a.template, sdk.as_ref())?;
+    // WP-D2-01 task 2: in a cargo workspace (the first-party plugins/) the project is a member: no own lockfile, pin
+    // or git repository; the workspace's members and lockfile take it, or nothing is left behind
+    if let scaffold::Placement::Member { workspace, sdk } = &placement {
+        let inherit = scaffold::Inherit::of(workspace, sdk)?;
+        let files = scaffold::as_member(files, &workspace.join(&a.name), sdk, inherit)?;
+        let out = scaffold::write_project(workspace, &a.name, &files, |_| Ok(()))?;
+        if let Err(e) = scaffold::join_workspace(workspace, &a.name, sdk) {
+            let _ = std::fs::remove_dir_all(&out); // best effort; the error is what is reported
+            return Err(e);
+        }
+        eprintln!(
+            "nv-stx-plugin new: {} is a member of the cargo workspace {}; it uses that workspace's Cargo.lock and \
+             rust-toolchain.toml, and is committed with the enclosing repository",
+            out.display(),
+            workspace.display()
+        );
+        if inherit.first_party {
+            // check-layers places every first-party package in exactly one layer; that row and a CP number are
+            // decisions under SEAM-01 that the tool does not make
+            eprintln!(
+                "nv-stx-plugin new: a first-party plugin also needs its row in schemas/workspace/layers.toml L6 \
+                 (SEAM-01 §3.3) before cargo xtask check-layers passes, and `cp` in its [package.metadata.nv-stx] \
+                 once a CP number is assigned"
+            );
+        }
+        return Ok(out);
+    }
     let out = scaffold::write_project(&a.dir, &a.name, &files, |tmp| match &sdk {
         Some(s) => scaffold::lock_project(tmp, &a.name, s),
         None => Ok(()),
@@ -492,7 +526,9 @@ fn main() -> ExitCode {
         }
         _ => fail(
             "",
-            Failure::usage("the verbs are `new`, `pack`, `test` and `dev --invoke`/`dev --serve`"),
+            Failure::usage(
+                "the verbs are `new`, `pack`, `test` and `dev --invoke`/`dev --callback`/`dev --serve`",
+            ),
         ),
     }
 }

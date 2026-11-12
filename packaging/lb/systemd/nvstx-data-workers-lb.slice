@@ -1,0 +1,12 @@
+# lb release (S2.7, SEAM-16 OD-EXT-04 (a), values ruled by the SEAM-19 owner): child of nvstx-data-workers.slice (the
+# name nests it). One nvstx-lbworker@<uid>.service per running lb plugin worker, at most 4 (the lb's launcher admits
+# no fifth). Its MemoryMax bounds the lb's workers together inside the workers' pool budget, so storage admits against
+# that budget less 256 MiB (7 workers) when lb gates are enabled.
+[Unit]
+Description=nv-stx lb plugin workers
+
+[Slice]
+MemoryMax=256M
+MemorySwapMax=0
+# IP packet and byte counters for the slice (SEAM-19 §3.5, §3.23)
+IPAccounting=yes

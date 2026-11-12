@@ -43,6 +43,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "providers/cuobject-rdma",                             # no CP number: cuObject direct-client RDMA (XO ruling (b), 7 Nov 2026)
   "providers/attest-tpm", "providers/attest-bf3",        # no CP number (SEAM-01 §3.2; SEAM-16 §3.19.6, OD-EXT-37)
   "providers/dev-gate",                                  # no CP number: the bed-only development gate (WP-D1-07 slice 2)
+  "providers/version-lifecycle-reference",               # no CP number: the reference versioning provider (S4.6)
   # L8 tools, T build/test tools
   "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask", "tools/nv-stx-build",
   "tests/scenarios",
@@ -135,6 +136,7 @@ nv-stx-cuobject-rdma           = { path = "providers/cuobject-rdma", version = "
 nv-stx-attest-tpm              = { path = "providers/attest-tpm", version = "=0.1.0" }
 nv-stx-attest-bf3              = { path = "providers/attest-bf3", version = "=0.1.0" }
 nv-stx-dev-gate                = { path = "providers/dev-gate", version = "=0.1.0" }
+nv-stx-version-lifecycle-reference = { path = "providers/version-lifecycle-reference", version = "=0.1.0" }
 
 # third-party. Every adopted version is classified in schemas/workspace/dependency-policy.toml (INV-WS-38,
 # `cargo xtask check-deps`) and passes cargo-deny; there is no minimum publication age (SEAM-01 0.4). Security-critical
@@ -213,8 +215,9 @@ h2                  = { version = "=0.4.20", default-features = false }
 url                 = { version = "=2.5.8", default-features = false, features = ["std"] }
 # Safe Linux syscall wrappers (fallocate, pwritev2 with RWF_DSYNC, O_DIRECT, statvfs) for the WP-M0-12 durability
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
-# 1.1.5 (2026-09-16).
-rustix        = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+# 1.1.6: RUSTSEC-2026-0486 (unsound xattr functions with a zero-length buffer) is fixed from 1.1.6; 1.1.5 (2026-09-16)
+# failed cargo deny on main from 11 November 2026.
+rustix        = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 # SEAM-16 OD-EXT-36 (a) (the XO's ruling (i), 8 November 2026): a provider process adopts its systemd socket-unit
 # listener (LISTEN_PID/LISTEN_FDS) through this crate, so nv-stx-provider-sdk stays forbid(unsafe_code). 1.0.2
 # (Apache-2.0); confined to nv-stx-provider-sdk ([first-party.confined]); its winapi side is cfg(windows), never built

@@ -32,7 +32,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -45,6 +45,7 @@ use nv_stx_kms_core::policy::{
     LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
+use nv_stx_kms_core::state::store::NamespaceRoots;
 use nv_stx_kms_core::state::{EntryContext, Store, ViewContext};
 use nv_stx_kms_proto::frame::{
     self, DEFAULT_MAX_BODY, FrameError, FrameHeader, HEADER_LEN, encode_frame,
@@ -103,7 +104,12 @@ const LIMITS: wire::Limits = wire::Limits {
 /// What every session shares: the unsealed state store, the term and member of its entries, the operator's separation
 /// statement, and the last entry index applied (one lock serialises decisions and their writes, as a log would).
 pub(crate) struct Authority {
-    pub(crate) store: Store,
+    /// Sessions read and record leases under the read lock; a `KmsAdmin` destruction step takes the write lock
+    /// (`handle_destroy` needs `&mut Store`, one op at a time; [`crate::admin`]). Lock order: `applied` first, then
+    /// this, never the reverse.
+    store: RwLock<Store>,
+    /// The store's authority (read once at open; it never changes).
+    authority_id: KeyAuthorityId,
     /// The term of every entry: the store's last applied stamp's (the development authority's epoch).
     pub(crate) term: u64,
     /// The single development member that applies every entry.
@@ -111,6 +117,9 @@ pub(crate) struct Authority {
     pub(crate) separation: Separation,
     /// The last entry index applied, from the store's AuSK-authenticated `applied` stamp at open.
     pub(crate) applied: Mutex<u64>,
+    /// Every `local-software` namespace's NRK, opened at unseal (kms-core keeps them in locked slots); lent only to
+    /// a rotation's CP-022 KEK generation ([`crate::admin`]).
+    pub(crate) roots: NamespaceRoots,
 }
 
 impl core::fmt::Debug for Authority {
@@ -121,6 +130,7 @@ impl core::fmt::Debug for Authority {
             .field("term", &self.term)
             .field("member", &self.member)
             .field("separation", &self.separation)
+            .field("roots", &self.roots)
             .finish_non_exhaustive()
     }
 }
@@ -135,13 +145,36 @@ impl Authority {
             term: opened.applied.term(),
             member: opened.applied.member_id(),
             applied: Mutex::new(opened.applied.commit_index()),
-            store: opened.store,
+            authority_id: opened.store.authority(),
+            store: RwLock::new(opened.store),
             separation,
+            roots: opened.roots,
         }
     }
 
     pub(crate) fn authority_id(&self) -> KeyAuthorityId {
-        self.store.authority()
+        self.authority_id
+    }
+
+    /// The store for reads and lease records (a poisoned lock is refused: a writer panicked mid-step).
+    ///
+    /// # Errors
+    /// The lock is poisoned.
+    pub(crate) fn store(&self) -> Result<RwLockReadGuard<'_, Store>, &'static str> {
+        self.store
+            .read()
+            .map_err(|_| "the state store lock is poisoned")
+    }
+
+    /// The store for one `KmsAdmin` destruction step ([`crate::admin`]): exclusive, so the step's reads and writes
+    /// see no lease record land between them.
+    ///
+    /// # Errors
+    /// The lock is poisoned.
+    pub(crate) fn store_mut(&self) -> Result<RwLockWriteGuard<'_, Store>, &'static str> {
+        self.store
+            .write()
+            .map_err(|_| "the state store lock is poisoned")
     }
 
     /// Entry `index` at the leader's time `now`; its K1 audit index is its index.
@@ -204,7 +237,23 @@ pub(crate) fn wall_clock_ms() -> Result<i64, String> {
     i64::try_from(d.as_millis()).map_err(|_| "the wall clock is out of range".to_owned())
 }
 
-fn qualified_now(node: NodeId) -> Result<QualifiedNow, String> {
+/// The revocation feed client's clock (`FeedClientConfig::now_ms`, SEAM-13 §3.16 rule 3 on `QualifiedNow.upper`): the
+/// upper edge of [`qualified_now`]'s stand-in interval. A clock that cannot be read gives 0, so every feed message is
+/// then future-dated and refused (fail closed), never accepted.
+pub(crate) fn feed_clock_ms() -> u64 {
+    wall_clock_ms()
+        .ok()
+        .and_then(|ms| u64::try_from(ms.saturating_add(CLOCK_UNCERTAINTY_MS)).ok())
+        .unwrap_or(0)
+}
+
+/// The time of `backup restore`'s entries: the same wall-clock stand-in as a session's, labelled with the all-ones
+/// node, since a restore has no requesting node. Used only to expire, never to extend.
+pub(crate) fn restore_now() -> Result<QualifiedNow, String> {
+    qualified_now(NodeId::from_bytes([0xff; 16]).map_err(|e| format!("node: {e:?}"))?)
+}
+
+pub(crate) fn qualified_now(node: NodeId) -> Result<QualifiedNow, String> {
     let ms = wall_clock_ms()?;
     QualifiedNow::new(
         UnixMillis::from_millis(ms.saturating_sub(CLOCK_UNCERTAINTY_MS)),
@@ -419,9 +468,11 @@ impl Session<'_> {
             tracing::error!(error = %e, "HELLO refused: no time");
             KeyStatus::KeyUnavailable
         })?;
-        let view = self
-            .auth
-            .store
+        let store = self.auth.store().map_err(|e| {
+            tracing::error!(error = e, "HELLO refused: no store");
+            KeyStatus::KeyUnavailable
+        })?;
+        let view = store
             .view(self.auth.view_ctx(applied, at))
             .map_err(|e| {
                 tracing::error!(code = e.code().unwrap_or("-"), error = %e, "HELLO refused: no store view");
@@ -576,11 +627,8 @@ impl Session<'_> {
             .map_err(|_| "the entry lock is poisoned")?;
         let index = applied.checked_add(1).ok_or("entry index overflow")?;
         let ctx = self.auth.view_ctx(index, at);
-        let view = self
-            .auth
-            .store
-            .view(ctx)
-            .map_err(|e| format!("store view: {e}"))?;
+        let store = self.auth.store()?;
+        let view = store.view(ctx).map_err(|e| format!("store view: {e}"))?;
         // SEAM-22 INV-KMS-05: the answer is the pure decision over the persisted state at this entry (a revocation
         // committed at an earlier entry is read here, INV-KMS-06), and a grant exists only once its record commits
         match decide_lease(&view, &proposal) {
@@ -596,7 +644,7 @@ impl Session<'_> {
                 }
                 drop(view);
                 let grant = lease_grant(version_state, &record, renew_after_ms)?;
-                if let Err(e) = self.auth.store.record_lease(&ctx.entry, &record) {
+                if let Err(e) = store.record_lease(&ctx.entry, &record) {
                     drop(applied);
                     let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
                     tracing::error!(

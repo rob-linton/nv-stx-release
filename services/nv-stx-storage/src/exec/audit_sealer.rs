@@ -21,7 +21,8 @@
 //! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
 //! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
 //! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
-//! `audit.t1.after_commit=abort` (after the commit). This module exists only in a `bed-config-source` build.
+//! `audit.t1.after_commit=abort` (after the commit); only a `bed-config-source` build reads them (a product host arms
+//! none). The module compiles in every `data-path` build since P3b-2 S4.
 //!
 //! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
@@ -35,11 +36,11 @@ use nv_stx_identity::keystore::ServiceKeyStore;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
-    OutboxClassPage, OutboxConsumerKey, TxnOptions, commit_placed,
+    OutboxClassPage, OutboxConsumerKey, OutboxEventKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
-use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_telemetry::audit::batch::{
     AuditBatch, MAX_BATCH_EVENTS, OutboxRange, ROLE_STORAGE, SealHeader, SealedBy, SourceRange,
@@ -51,6 +52,7 @@ use nv_stx_telemetry::audit::proto::{
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitKind, InternalGenerationKind};
 
+use super::audit_reserve::AuditReserve;
 use super::entropy::OsEntropy;
 
 /// How often the sealer thread looks for queued partitions (SEAM-18 §3.8's 200 ms timer is the product's; the bed
@@ -157,7 +159,9 @@ pub(crate) enum SealFailpoint {
 }
 
 impl SealFailpoint {
-    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's.
+    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's. A bed build
+    /// only: a product host arms none.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env() -> Option<Self> {
         let spec = std::env::var(super::failpoint::ENV).ok()?;
         let fp = Self::parse(&spec);
@@ -290,8 +294,8 @@ pub(crate) fn scan_from(acked: u64, hint: Option<(u64, u64)>) -> u64 {
 
 /// What one seal transaction did.
 enum Sealed {
-    /// A batch of this many events committed.
-    Batch(usize),
+    /// A batch of this many events committed, its cursor now at this outbox position.
+    Batch(usize, u64),
     /// Nothing to seal.
     Nothing,
     /// Paused at the skip cap: the hint `(acked, to)` to read on from.
@@ -393,12 +397,24 @@ pub(crate) struct SealRun {
     pub(crate) failed: usize,
 }
 
-/// The T1 sealer: the namespaces and partitions queued for sealing, the signer and the bed failpoint.
+/// The T1 sealer: the namespaces and partitions queued for sealing, the signer and the bed failpoint, and (S6.20
+/// E3b-3) the namespace T1 audit reserve its hooks and thread keep ([`super::audit_reserve`]).
 pub(crate) struct AuditSealer {
     node: [u8; 16],
     signer: Option<SealSigner>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    reserve: AuditReserve,
+    /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
+    stamp: crate::stamp::TickStamp,
+}
+
+impl core::fmt::Debug for AuditSealer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuditSealer")
+            .field("signed", &self.signer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuditSealer {
@@ -406,6 +422,7 @@ impl AuditSealer {
         node: [u8; 16],
         signer: Option<SealSigner>,
         failpoint: Option<SealFailpoint>,
+        stamp: crate::stamp::StampClock,
     ) -> Self {
         if signer.is_none() {
             // SEAM-18 OD-TEL-22: a sealer without its leaf seals unsigned, and readers report it unsigned
@@ -416,12 +433,37 @@ impl AuditSealer {
             signer,
             failpoint,
             spaces: Mutex::new(HashMap::new()),
+            reserve: AuditReserve::default(),
+            stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
     }
 
-    /// After a PUT publication committed its T1 event in `partition`: queue the partition. A namespace seen for the
-    /// first time queues all its partitions (the resume after a restart).
+    /// S6.20 E3b-3: the namespace T1 audit reserve this sealer keeps.
+    pub(crate) fn reserve(&self) -> &AuditReserve {
+        &self.reserve
+    }
+
+    /// After a PUT publication committed its T1 event in `partition`: queue the partition, and count the event in the
+    /// namespace's T1 reserve (E3b-3: one `audit.required` event per publication). A namespace seen for the first time
+    /// queues all its partitions (the resume after a restart).
     pub(crate) fn committed(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
+        // SEAM-18 INV-TEL-02: the reserve's increments come only from this hook
+        #[cfg(feature = "bed-config-source")]
+        self.reserve.committed(ctx, bucket, partition);
+        self.queue(ctx, bucket, partition);
+    }
+
+    /// S6.20 E3b-3: the sealer kick after a refusal at a reserve floor. Every partition of `ctx`'s namespace is queued
+    /// for the next tick (nothing else queues a partition no `committed` call named), so the reserve drains; the reading
+    /// is unchanged.
+    pub(crate) fn kick(&self, ctx: &RequestContext, bucket: BucketId) {
+        for p in 0..PARTITIONS {
+            self.queue(ctx, bucket, p);
+        }
+    }
+
+    /// Queues `partition` of `ctx`'s namespace (a namespace seen for the first time: all its partitions).
+    fn queue(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
         let Ok(mut spaces) = self.spaces.lock() else {
             return;
         };
@@ -447,11 +489,13 @@ impl AuditSealer {
     }
 
     /// After a publication settled as committed by the reconcile, whose outbox position is not known: queue every
-    /// partition of its namespace.
+    /// partition of its namespace. E3b-3: the namespace's T1 reserve is Unknown until its reload lands (never a guessed
+    /// +1 or 0).
     pub(crate) fn committed_somewhere(&self, ctx: &RequestContext, bucket: BucketId) {
-        for p in 0..PARTITIONS {
-            self.committed(ctx, bucket, p);
-        }
+        // SEAM-20 INV-ERR-13: an outcome nobody knows is reloaded, never counted by guess
+        #[cfg(feature = "bed-config-source")]
+        self.reserve.ambiguous(ctx, bucket);
+        self.kick(ctx, bucket);
     }
 
     /// After a publication failed with `e`. An error that names a reconcile (SEAM-20 `ReconcileRef`: the commit may have
@@ -466,6 +510,35 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return SealRun::default();
+        }
+        #[cfg(feature = "bed-config-source")]
+        {
+            // S6.20 E3b-3: the reserve readings due (Unknown, or known for RELOAD_AFTER) load first, one transaction each,
+            // so this pass's seals move a known reading
+            let now = Instant::now();
+            let loads: Vec<(NsKey, RequestContext)> = match self.spaces.lock() {
+                Ok(spaces) => spaces
+                    .iter()
+                    .filter(|(ns, _)| self.reserve.due(**ns, now))
+                    .map(|(ns, s)| (*ns, s.ctx.clone()))
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            for (ns, ctx) in loads {
+                let Some(epoch) = self.reserve.begin_load(ns) else {
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(
+                    &ctx,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                let read = super::audit_reserve::read_parts(md, &scope).await;
+                self.reserve.end_load(ns, epoch, read, Instant::now());
+            }
+        }
         let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
@@ -497,9 +570,14 @@ impl AuditSealer {
                         Deadline::after(Instant::now(), STEP_DEADLINE),
                     );
                     match self.seal_partition(md, &scope, ns, bucket, p, hint).await {
-                        Ok(Sealed::Batch(n)) => {
+                        Ok(Sealed::Batch(n, last_order)) => {
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
+                            // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this committed cursor, nothing else
+                            #[cfg(feature = "bed-config-source")]
+                            self.reserve.sealed(ns, p, last_order);
+                            #[cfg(not(feature = "bed-config-source"))]
+                            let _ = last_order;
                             hint = None;
                             self.set_skip(ns, p, None);
                         }
@@ -556,7 +634,7 @@ impl AuditSealer {
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         match self.queue_seal(&mut t, ns, partition, hint).await {
-            Ok(Queued::Batch(batch_seq, n)) => {
+            Ok(Queued::Batch(batch_seq, n, last_order)) => {
                 // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
                 let marker = PublicationMarker {
                     commit_id: mint_bytes::<CommitKind>()?.to_vec(),
@@ -578,7 +656,7 @@ impl AuditSealer {
                     signed = self.signer.is_some(),
                     "audit sealer: batch sealed"
                 );
-                Ok(Sealed::Batch(n))
+                Ok(Sealed::Batch(n, last_order))
             }
             Ok(Queued::Nothing) => {
                 let _ = t.rollback().await;
@@ -685,9 +763,7 @@ impl AuditSealer {
             return Ok(Queued::Nothing);
         };
         let last_order = p.last_order;
-        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
+        let now_ns = self.stamp.unix_ns()?;
         let b = build(
             p,
             tenant,
@@ -725,17 +801,28 @@ impl AuditSealer {
                 acked_order: last_order,
                 consumer_fence: fence,
                 updated_ns: now_ns,
+                // outbox byte budget: the partition's running byte count through the last event passed (any class)
+                bytes_acked: through(&events.events, last_order),
             },
             revision,
         )?;
-        Ok(Queued::Batch(batch_seq, n))
+        Ok(Queued::Batch(batch_seq, n, last_order))
     }
+}
+
+/// Outbox byte budget: the `bytes_through` of the event at `order` in `events`; `None` when that event carries none
+/// (emitted before the head counted bytes), so the cursor says unknown rather than a count it cannot know.
+pub(crate) fn through(events: &[(OutboxEventKey, OutboxEvent)], order: u64) -> Option<u64> {
+    events
+        .iter()
+        .find(|(k, _)| k.commit_order == order)
+        .and_then(|(_, e)| e.bytes_through)
 }
 
 /// What [`AuditSealer::queue_seal`] queued in its transaction.
 enum Queued {
-    /// A batch `(batch_seq, events)`, written but not committed.
-    Batch(u64, usize),
+    /// A batch `(batch_seq, events, last_order)`, written but not committed.
+    Batch(u64, usize, u64),
     Nothing,
     /// Paused at the skip cap, nothing written: the hint `(acked, to)`.
     Paused(u64, u64),

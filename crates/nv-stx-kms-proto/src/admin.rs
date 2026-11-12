@@ -1,5 +1,15 @@
-//! `KmsAdmin` types relayed by the agent (SEAM-22 §3.1, OD-KMS-01). Owned by SEAM-22; versioned separately
+//! `KmsAdmin` types relayed by the agent (SEAM-22 §3.1, §3.19, OD-KMS-01). Owned by SEAM-22; versioned separately
 //! from this crate's SEAM-15 `SEAM_VERSION`.
+//!
+//! WP-D3-14 task 6 slice 3a: the §3.19 envelope ([`KmsAdminRequest`], [`KmsAdminResult`]) and the op `0x0225` body
+//! ([`KeyDestructionBody`]), written by hand from `schemas/rpc/kms/v1/admin.proto` as `messages` is from session.proto.
+//! Every message implements [`Body`], so decoding is strict in the same way (`messages` module docs, steps 1-4): fields
+//! in ascending order and singular, a body that re-encodes to the same bytes, then the field rules here in field order.
+//! [`decode_request`] refuses a request above [`MAX_REQUEST`] bytes before it decodes anything.
+//!
+//! The agent relays these bytes and adds no authority (SEAM-17 §3.21.1). The `principal` field is the relay's
+//! statement only: nv-stx-kms authorizes from `authorization_assertion` alone (§3.19; SEAM-14 §3.20.1), which
+//! nv-stx-kms-core verifies (`admin::verify_admin_request`).
 //!
 //! **Code first, SEAM-22/SEAM-17 docs owed.** This module holds the smallest member-local unseal set of the SEAM-22
 //! §3.14 officer ceremony (U2), the KMS role's end only: the agent relay, the SEAM-17 §3.21.1 service-control
@@ -22,13 +32,391 @@
 
 use core::fmt;
 
+use nv_stx_types::error::DomainError;
+use nv_stx_types::id::{
+    ClusterId, CredentialId, KeyId, KmsApprovalId, KmsMemberId, NamespaceId, NodeId, PrincipalId,
+    TenantId,
+};
+use nv_stx_types::scope::NamespaceScope as DmNamespaceScope;
 use zeroize::Zeroizing;
 
 use crate::frame::FrameError;
-use crate::messages::Body;
+use crate::keyref::KeyVersion;
+pub use crate::messages::Body;
+use crate::messages::NamespaceScope;
 
 /// Version of `PLANS/architecture/seams/SEAM-22-kms-service.md` this module implements (SEAM-22 §5).
 pub const ADMIN_SEAM_VERSION: &str = "1.0";
+
+/// `KmsAdminRequest.admin_version` (§3.19: 1).
+pub const ADMIN_VERSION: u32 = 1;
+/// The op code of `RequestKeyDestruction` / `CancelKeyDestruction` (§3.19 op table).
+pub const OP_KEY_DESTRUCTION: u32 = 0x0225;
+/// The op code of `RevokeKey` (§3.19 op table; §3.7 "Revoke").
+pub const OP_REVOKE_KEY: u32 = 0x0222;
+/// The op code of `GenerateKey` / `RotateKey` (§3.19 op table; §3.7 "Generate / Rotate"); this version carries the
+/// rotate step only ([`ROTATE_SUB_OP_ROTATE`]). With [`OP_KEY_DESTRUCTION`], [`OP_REVOKE_KEY`] and [`OP_GET_KEY`], the
+/// ops this version carries.
+pub const OP_ROTATE_KEY: u32 = 0x0220;
+/// The op code of `ListKeys` / `GetKey` (§3.19 op table: namespace scope, key-admin, read-only, no state change), told
+/// apart by `GetKeyBody.sub_op`: [`KEY_QUERY_GET`] (answered with [`GetKeyAnswer`]) or [`KEY_QUERY_LIST`] (answered
+/// with [`ListKeysAnswer`]).
+pub const OP_GET_KEY: u32 = 0x0228;
+/// `GetKeyBody.sub_op` of `GetKey` (0, the field absent): one lineage and its versions.
+pub const KEY_QUERY_GET: u32 = 0;
+/// `GetKeyBody.sub_op` of `ListKeys`: the namespace's lineages after the cursor `key_id`.
+pub const KEY_QUERY_LIST: u32 = 1;
+/// The most lineages one [`ListKeysAnswer`] lists ([PROPOSED]): 64 entries of at most 42 bytes keep the answer below
+/// [`MAX_OP_BODY`]; more are read in pages through `GetKeyBody.key_id` as the cursor.
+pub const LIST_KEYS_MAX: usize = 64;
+/// `RotateKeyBody.sub_op` of `RotateKey`: the lineage's next version becomes `Active`, the previous one `DecryptOnly`.
+pub const ROTATE_SUB_OP_ROTATE: u32 = 1;
+/// The most versions one [`GetKeyAnswer`] lists ([PROPOSED]): 128 entries of at most 15 bytes keep the answer far
+/// below [`MAX_OP_BODY`]; a longer lineage is read in pages through `GetKeyBody.after_version`.
+pub const GET_KEY_MAX_VERSIONS: usize = 128;
+/// The largest request, refused before decoding ([PROPOSED]: the 8 KiB assertion cap, a 4 KiB body and the rest).
+pub const MAX_REQUEST: usize = 16_384;
+/// The largest `authorization_assertion` (SEAM-14 CDDL, [PROPOSED]).
+pub const MAX_ASSERTION: usize = 8_192;
+/// The largest `op_body`.
+pub const MAX_OP_BODY: usize = 4_096;
+/// The largest `trace_context`.
+pub const MAX_TRACE_CONTEXT: usize = 256;
+/// The most roles in `PrincipalContext`.
+pub const MAX_ROLES: usize = 16;
+/// The longest role name.
+pub const MAX_ROLE_LEN: usize = 64;
+/// The longest `KmsAdminResult.detail`.
+pub const MAX_DETAIL: usize = 128;
+/// `KeyDestructionBody.reason` for a billing reason (refused by guard 8, SEAM-22 INV-KMS-21).
+pub const REASON_BILLING: u32 = 100;
+/// `KeyDestructionBody.reason` for a licensing reason (refused by guard 8).
+pub const REASON_LICENSING: u32 = 101;
+
+const fn field(name: &'static str) -> FrameError {
+    FrameError::Field(name)
+}
+
+fn ensure(ok: bool, name: &'static str) -> Result<(), FrameError> {
+    if ok { Ok(()) } else { Err(field(name)) }
+}
+
+fn id16<T>(
+    b: &[u8],
+    parse: fn([u8; 16]) -> Result<T, DomainError>,
+    name: &'static str,
+) -> Result<T, FrameError> {
+    let a: [u8; 16] = b.try_into().map_err(|_| field(name))?;
+    parse(a).map_err(|_| field(name))
+}
+
+fn role_ok(r: &str) -> bool {
+    (1..=MAX_ROLE_LEN).contains(&r.len())
+        && r.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+/// `KmsAdminRequest` (§3.19).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct KmsAdminRequest {
+    /// 1.
+    #[prost(uint32, tag = "1")]
+    pub admin_version: u32,
+    /// 16 bytes, the idempotency key.
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_id: Vec<u8>,
+    /// The relay's statement of the principal (never an authorization).
+    #[prost(message, optional, tag = "3")]
+    pub principal: Option<PrincipalContext>,
+    /// The SEAM-14 `KmsAdminAssertion` (COSE_Sign1).
+    #[prost(bytes = "vec", tag = "4")]
+    pub authorization_assertion: Vec<u8>,
+    /// The scope.
+    #[prost(oneof = "kms_admin_request::Scope", tags = "5, 6, 7")]
+    pub scope: Option<kms_admin_request::Scope>,
+    /// The §3.19 op code.
+    #[prost(uint32, tag = "8")]
+    pub op: u32,
+    /// The op's body.
+    #[prost(bytes = "vec", tag = "9")]
+    pub op_body: Vec<u8>,
+    /// 16 bytes when executing an approved request, else empty.
+    #[prost(bytes = "vec", tag = "10")]
+    pub approval_id: Vec<u8>,
+    /// SEAM-18 trace context.
+    #[prost(bytes = "vec", tag = "11")]
+    pub trace_context: Vec<u8>,
+}
+
+/// `KmsAdminRequest.scope`.
+pub mod kms_admin_request {
+    /// The scope.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Scope {
+        /// The fleet.
+        #[prost(message, tag = "5")]
+        Fleet(super::Fleet),
+        /// One member: a 16-byte `KmsMemberId`.
+        #[prost(bytes = "vec", tag = "6")]
+        MemberId(Vec<u8>),
+        /// One namespace.
+        #[prost(message, tag = "7")]
+        Namespace(crate::messages::NamespaceScope),
+    }
+}
+
+/// `Fleet` (no fields).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct Fleet {}
+
+/// `PrincipalContext`: the relay's statement (admin.proto header).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PrincipalContext {
+    /// 16-byte `PrincipalId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub principal_id: Vec<u8>,
+    /// SEAM-14 role names.
+    #[prost(string, repeated, tag = "2")]
+    pub roles: Vec<String>,
+    /// 16-byte session `CredentialId`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub session_id: Vec<u8>,
+    /// Node or cluster.
+    #[prost(message, optional, tag = "4")]
+    pub authority: Option<AuthorityScope>,
+}
+
+/// `AuthorityScope`: SEAM-02 §3.6 as `{kind, id}`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct AuthorityScope {
+    /// 1 node, 2 cluster.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// 16-byte `NodeId` or `ClusterId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub id: Vec<u8>,
+}
+
+impl AuthorityScope {
+    /// The SEAM-02 type.
+    ///
+    /// # Errors
+    /// `Field("principal.authority")` for another kind (console included) or a bad ID.
+    pub fn to_typed(&self) -> Result<nv_stx_types::principal::AuthorityScope, FrameError> {
+        const N: &str = "principal.authority";
+        match self.kind {
+            1 => Ok(nv_stx_types::principal::AuthorityScope::Node(id16(
+                &self.id,
+                NodeId::from_bytes,
+                N,
+            )?)),
+            2 => Ok(nv_stx_types::principal::AuthorityScope::Cluster(id16(
+                &self.id,
+                ClusterId::from_bytes,
+                N,
+            )?)),
+            _ => Err(field(N)),
+        }
+    }
+}
+
+impl PrincipalContext {
+    fn check(&self) -> Result<(), FrameError> {
+        id16(
+            &self.principal_id,
+            PrincipalId::from_bytes,
+            "principal.principal_id",
+        )?;
+        ensure(
+            self.roles.len() <= MAX_ROLES && self.roles.iter().all(|r| role_ok(r)),
+            "principal.roles",
+        )?;
+        id16(
+            &self.session_id,
+            CredentialId::from_bytes,
+            "principal.session_id",
+        )?;
+        self.authority
+            .as_ref()
+            .ok_or(field("principal.authority"))?
+            .to_typed()?;
+        Ok(())
+    }
+}
+
+/// What a request is scoped to, typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminScope {
+    /// The fleet.
+    Fleet,
+    /// One member.
+    Member(KmsMemberId),
+    /// One namespace.
+    Namespace(DmNamespaceScope),
+}
+
+impl KmsAdminRequest {
+    /// The typed scope.
+    ///
+    /// # Errors
+    /// `Field("scope")` when absent or holding a zero or wrong-length ID.
+    pub fn scope_typed(&self) -> Result<AdminScope, FrameError> {
+        use kms_admin_request::Scope;
+        match &self.scope {
+            None => Err(field("scope")),
+            Some(Scope::Fleet(_)) => Ok(AdminScope::Fleet),
+            Some(Scope::MemberId(m)) => Ok(AdminScope::Member(id16(
+                m,
+                KmsMemberId::from_bytes,
+                "scope",
+            )?)),
+            Some(Scope::Namespace(ns)) => Ok(AdminScope::Namespace(DmNamespaceScope {
+                tenant: id16(&ns.tenant_id, TenantId::from_bytes, "scope")?,
+                namespace: id16(&ns.namespace_id, NamespaceId::from_bytes, "scope")?,
+            })),
+        }
+    }
+
+    /// The typed `approval_id`, `None` when absent.
+    ///
+    /// # Errors
+    /// `Field("approval_id")` for a zero or wrong-length ID.
+    pub fn approval_typed(&self) -> Result<Option<KmsApprovalId>, FrameError> {
+        if self.approval_id.is_empty() {
+            return Ok(None);
+        }
+        id16(&self.approval_id, KmsApprovalId::from_bytes, "approval_id").map(Some)
+    }
+
+    /// The op code as the 16-bit §3.19 value (the check refuses anything wider).
+    pub fn op_code(&self) -> u16 {
+        u16::try_from(self.op).unwrap_or(u16::MAX)
+    }
+
+    /// A namespace scope for the wire.
+    pub fn namespace_scope(ns: &DmNamespaceScope) -> kms_admin_request::Scope {
+        kms_admin_request::Scope::Namespace(NamespaceScope {
+            tenant_id: ns.tenant.as_bytes().to_vec(),
+            namespace_id: ns.namespace.as_bytes().to_vec(),
+        })
+    }
+}
+
+impl Body for KmsAdminRequest {
+    fn check(&self) -> Result<(), FrameError> {
+        // SEAM-22 INV-KMS-34: an unknown version, op or field is rejected before anything is issued
+        ensure(self.admin_version == ADMIN_VERSION, "admin_version")?;
+        id16(&self.request_id, Ok::<_, DomainError>, "request_id")?;
+        ensure(self.request_id.iter().any(|b| *b != 0), "request_id")?;
+        self.principal.as_ref().ok_or(field("principal"))?.check()?;
+        ensure(
+            (1..=MAX_ASSERTION).contains(&self.authorization_assertion.len()),
+            "authorization_assertion",
+        )?;
+        self.scope_typed()?;
+        if !matches!(
+            self.op,
+            OP_KEY_DESTRUCTION | OP_REVOKE_KEY | OP_ROTATE_KEY | OP_GET_KEY
+        ) {
+            return Err(FrameError::Method(self.op));
+        }
+        ensure((1..=MAX_OP_BODY).contains(&self.op_body.len()), "op_body")?;
+        self.approval_typed()?;
+        ensure(
+            self.trace_context.len() <= MAX_TRACE_CONTEXT,
+            "trace_context",
+        )?;
+        Ok(())
+    }
+}
+
+/// Decodes one request strictly, refusing one above [`MAX_REQUEST`] bytes before decoding.
+///
+/// # Errors
+/// [`FrameError::Oversize`], then [`Body::decode_body`]'s refusals.
+pub fn decode_request(b: &[u8]) -> Result<KmsAdminRequest, FrameError> {
+    // SEAM-22 INV-KMS-34: a hard size bound before any allocation or parse
+    if b.len() > MAX_REQUEST {
+        return Err(FrameError::Oversize(
+            u32::try_from(b.len()).unwrap_or(u32::MAX),
+        ));
+    }
+    KmsAdminRequest::decode_body(b)
+}
+
+/// `KmsAdminResult` (§3.19).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct KmsAdminResult {
+    /// 0 ok, 1 refused.
+    #[prost(uint32, tag = "1")]
+    pub status: u32,
+    /// The op's outcome.
+    #[prost(bytes = "vec", tag = "2")]
+    pub body: Vec<u8>,
+    /// The approval, if any.
+    #[prost(bytes = "vec", tag = "3")]
+    pub approval_id: Vec<u8>,
+    /// The K1 audit index.
+    #[prost(uint64, tag = "4")]
+    pub audit_index: u64,
+    /// The SEAM-20 code name on a refusal.
+    #[prost(string, tag = "5")]
+    pub detail: String,
+}
+
+/// `KmsAdminResult.status` on success.
+pub const STATUS_OK: u32 = 0;
+/// `KmsAdminResult.status` on a refusal.
+pub const STATUS_REFUSED: u32 = 1;
+
+impl Body for KmsAdminResult {
+    fn check(&self) -> Result<(), FrameError> {
+        ensure(matches!(self.status, STATUS_OK | STATUS_REFUSED), "status")?;
+        ensure(self.body.len() <= MAX_OP_BODY, "body")?;
+        if !self.approval_id.is_empty() {
+            id16(&self.approval_id, KmsApprovalId::from_bytes, "approval_id")?;
+        }
+        ensure(self.detail.len() <= MAX_DETAIL, "detail")?;
+        Ok(())
+    }
+}
+
+/// The step of the op `0x0225` destruction walk (`KeyDestructionBody.sub_op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroySubOp {
+    /// 1: `RequestKeyDestruction`.
+    Request,
+    /// 2: an approval of the exact request.
+    Approve,
+    /// 3: `CancelKeyDestruction`.
+    Cancel,
+    /// 4: completion after the cooling period.
+    Complete,
+}
+
+impl DestroySubOp {
+    /// The wire code.
+    pub const fn code(self) -> u32 {
+        match self {
+            DestroySubOp::Request => 1,
+            DestroySubOp::Approve => 2,
+            DestroySubOp::Cancel => 3,
+            DestroySubOp::Complete => 4,
+        }
+    }
+
+    /// The step for a wire code.
+    pub const fn from_code(c: u32) -> Option<Self> {
+        match c {
+            1 => Some(DestroySubOp::Request),
+            2 => Some(DestroySubOp::Approve),
+            3 => Some(DestroySubOp::Cancel),
+            4 => Some(DestroySubOp::Complete),
+            _ => None,
+        }
+    }
+}
 
 /// `GetMemberStatus` (SEAM-22 §3.16 op table); here it answers the unseal progress only.
 pub const OP_GET_MEMBER_STATUS: u16 = 0x0120;
@@ -73,6 +461,290 @@ impl AdminOp {
             OP_ABORT_CEREMONY => Some(AdminOp::AbortCeremony),
             _ => None,
         }
+    }
+}
+
+/// `KeyDestructionBody`: op `0x0225`'s `op_body`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct KeyDestructionBody {
+    /// 16-byte `KeyId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The version, non-zero.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// [`DestroySubOp`] code.
+    #[prost(uint32, tag = "3")]
+    pub sub_op: u32,
+    /// Request and Approve: a §3.11 reason code (1..7), [`REASON_BILLING`] or [`REASON_LICENSING`]; else 0.
+    #[prost(uint32, tag = "4")]
+    pub reason: u32,
+    /// Request and Approve: the cooling period in days; else 0.
+    #[prost(uint32, tag = "5")]
+    pub cooling_days: u32,
+}
+
+impl KeyDestructionBody {
+    /// The typed key.
+    ///
+    /// # Errors
+    /// `Field("key_id")` or `Field("version")`.
+    pub fn key(&self) -> Result<(KeyId, KeyVersion), FrameError> {
+        Ok((
+            id16(&self.key_id, KeyId::from_bytes, "key_id")?,
+            KeyVersion::new(self.version).map_err(|_| field("version"))?,
+        ))
+    }
+
+    /// The typed step.
+    ///
+    /// # Errors
+    /// `Field("sub_op")`.
+    pub fn sub_op_typed(&self) -> Result<DestroySubOp, FrameError> {
+        DestroySubOp::from_code(self.sub_op).ok_or(field("sub_op"))
+    }
+}
+
+impl Body for KeyDestructionBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.key()?;
+        let step = self.sub_op_typed()?;
+        let reason_known = (1..=7).contains(&self.reason)
+            || matches!(self.reason, REASON_BILLING | REASON_LICENSING);
+        match step {
+            DestroySubOp::Request | DestroySubOp::Approve => ensure(reason_known, "reason"),
+            // Cancel and Complete name only the version (SEAM-22 §3.19); a reason or a cooling period there is refused
+            DestroySubOp::Cancel | DestroySubOp::Complete => {
+                ensure(self.reason == 0, "reason")?;
+                ensure(self.cooling_days == 0, "cooling_days")
+            }
+        }
+    }
+}
+
+/// `RevokeKeyBody`: op `0x0222`'s `op_body` (SEAM-22 §3.7 "Revoke": `Active`/`DecryptOnly` → `Revoked`, no approval,
+/// `RevocationSeq + 1`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RevokeKeyBody {
+    /// 16-byte `KeyId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The version, non-zero.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// A §3.11 revocation reason code (1..7). Billing and licensing are no reason to revoke (SEAM-22 INV-KMS-21).
+    #[prost(uint32, tag = "3")]
+    pub reason: u32,
+}
+
+impl RevokeKeyBody {
+    /// The typed key.
+    ///
+    /// # Errors
+    /// `Field("key_id")` or `Field("version")`.
+    pub fn key(&self) -> Result<(KeyId, KeyVersion), FrameError> {
+        Ok((
+            id16(&self.key_id, KeyId::from_bytes, "key_id")?,
+            KeyVersion::new(self.version).map_err(|_| field("version"))?,
+        ))
+    }
+}
+
+impl Body for RevokeKeyBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.key()?;
+        // SEAM-22 INV-KMS-21: billing or licence never revokes; only a §3.11 reason (1..7) is carried
+        ensure((1..=7).contains(&self.reason), "reason")
+    }
+}
+
+/// `RotateKeyBody`: op `0x0220`'s `op_body` (SEAM-22 §3.7 "Generate / Rotate"; INV-KMS-20: the old version stays
+/// readable as `DecryptOnly`). Only [`ROTATE_SUB_OP_ROTATE`] is carried; `GenerateKey` (a new lineage) is refused.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RotateKeyBody {
+    /// 16-byte `KeyId` of the lineage.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// [`ROTATE_SUB_OP_ROTATE`].
+    #[prost(uint32, tag = "2")]
+    pub sub_op: u32,
+}
+
+impl RotateKeyBody {
+    /// The typed lineage.
+    ///
+    /// # Errors
+    /// `Field("key_id")`.
+    pub fn key_id_typed(&self) -> Result<KeyId, FrameError> {
+        id16(&self.key_id, KeyId::from_bytes, "key_id")
+    }
+}
+
+impl Body for RotateKeyBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.key_id_typed()?;
+        // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
+        ensure(self.sub_op == ROTATE_SUB_OP_ROTATE, "sub_op")
+    }
+}
+
+/// `GetKeyBody`: op `0x0228`'s `op_body`.
+///
+/// - `GetKey` ([`KEY_QUERY_GET`]): one lineage of the request's namespace and its versions above `after_version`, at
+///   most [`GET_KEY_MAX_VERSIONS`] of them.
+/// - `ListKeys` ([`KEY_QUERY_LIST`]): the namespace's lineages in `KeyId` byte order after the cursor `key_id` (absent:
+///   from the first), at most [`LIST_KEYS_MAX`] of them; `after_version` is absent.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct GetKeyBody {
+    /// `GetKey`: the 16-byte `KeyId` of the lineage. `ListKeys`: the cursor, the last lineage of the previous page, or
+    /// absent.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// `GetKey`: list the versions above this one (0 from the first, or the last version of the previous page).
+    #[prost(uint64, tag = "2")]
+    pub after_version: u64,
+    /// [`KEY_QUERY_GET`] or [`KEY_QUERY_LIST`].
+    #[prost(uint32, tag = "3")]
+    pub sub_op: u32,
+}
+
+impl GetKeyBody {
+    /// The typed lineage.
+    ///
+    /// # Errors
+    /// `Field("key_id")`.
+    pub fn key_id_typed(&self) -> Result<KeyId, FrameError> {
+        id16(&self.key_id, KeyId::from_bytes, "key_id")
+    }
+
+    /// `ListKeys`' cursor: `None` from the first lineage.
+    ///
+    /// # Errors
+    /// `Field("key_id")` for a present but zero or wrong-length ID.
+    pub fn list_cursor(&self) -> Result<Option<KeyId>, FrameError> {
+        if self.key_id.is_empty() {
+            Ok(None)
+        } else {
+            self.key_id_typed().map(Some)
+        }
+    }
+}
+
+impl Body for GetKeyBody {
+    fn check(&self) -> Result<(), FrameError> {
+        match self.sub_op {
+            KEY_QUERY_GET => self.key_id_typed().map(|_| ()),
+            KEY_QUERY_LIST => {
+                self.list_cursor()?;
+                ensure(self.after_version == 0, "after_version")
+            }
+            // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
+            _ => Err(field("sub_op")),
+        }
+    }
+}
+
+/// One lineage in a [`ListKeysAnswer`]: its ID, its `Active` version and its next version, nothing of its material.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct KeySummary {
+    /// 16-byte `KeyId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The lineage's one `Active` version, 0 when it has none.
+    #[prost(uint64, tag = "2")]
+    pub current_active: u64,
+    /// The next version the lineage will create.
+    #[prost(uint64, tag = "3")]
+    pub next_version: u64,
+}
+
+/// `ListKeysAnswer`: the `KmsAdminResult.body` of a successful op `0x0228` `ListKeys`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ListKeysAnswer {
+    /// The lineages after the cursor, in `KeyId` byte order, at most [`LIST_KEYS_MAX`].
+    #[prost(message, repeated, tag = "1")]
+    pub keys: Vec<KeySummary>,
+    /// More lineages follow the last one listed: ask again with it as the cursor.
+    #[prost(bool, tag = "2")]
+    pub more: bool,
+}
+
+impl Body for ListKeysAnswer {
+    /// `keys` (field 1) is the one repeated field.
+    const REPEATED: &'static [u32] = &[1];
+
+    fn check(&self) -> Result<(), FrameError> {
+        ensure(self.keys.len() <= LIST_KEYS_MAX, "keys")?;
+        for k in &self.keys {
+            id16(&k.key_id, KeyId::from_bytes, "keys")?;
+            ensure(
+                k.next_version >= 1 && k.current_active < k.next_version,
+                "keys",
+            )?;
+        }
+        let ascending = self
+            .keys
+            .iter()
+            .zip(self.keys.iter().skip(1))
+            .all(|(a, b)| a.key_id < b.key_id);
+        ensure(ascending, "keys")
+    }
+}
+
+/// One version in a [`GetKeyAnswer`]: its number and §3.7 state, nothing of its material.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct KeyVersionInfo {
+    /// The version, non-zero.
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    /// The SEAM-22 §3.7 state code: 1 `Active`, 2 `DecryptOnly`, 3 `Retired`, 4 `Revoked`, 5 `DestroyPending`,
+    /// 6 `Destroyed`.
+    #[prost(uint32, tag = "2")]
+    pub state: u32,
+}
+
+/// `GetKeyAnswer`: the `KmsAdminResult.body` of a successful op `0x0228` `GetKey`. It carries version numbers and
+/// states only: no material, wrap or provider reference.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct GetKeyAnswer {
+    /// 16-byte `KeyId` of the lineage.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The lineage's one `Active` version, 0 when it has none.
+    #[prost(uint64, tag = "2")]
+    pub current_active: u64,
+    /// The next version the lineage will create (above every existing one).
+    #[prost(uint64, tag = "3")]
+    pub next_version: u64,
+    /// The versions above the request's `after_version`, ascending, at most [`GET_KEY_MAX_VERSIONS`].
+    #[prost(message, repeated, tag = "4")]
+    pub versions: Vec<KeyVersionInfo>,
+    /// More versions follow the last one listed: ask again with it as `after_version`.
+    #[prost(bool, tag = "5")]
+    pub more: bool,
+}
+
+impl Body for GetKeyAnswer {
+    /// `versions` (field 4) is the one repeated field.
+    const REPEATED: &'static [u32] = &[4];
+
+    fn check(&self) -> Result<(), FrameError> {
+        id16(&self.key_id, KeyId::from_bytes, "key_id")?;
+        ensure(self.next_version >= 1, "next_version")?;
+        ensure(self.current_active < self.next_version, "current_active")?;
+        ensure(self.versions.len() <= GET_KEY_MAX_VERSIONS, "versions")?;
+        let ascending = self
+            .versions
+            .iter()
+            .zip(self.versions.iter().skip(1))
+            .all(|(a, b)| a.version < b.version);
+        ensure(
+            ascending
+                && self.versions.iter().all(|v| {
+                    (1..self.next_version).contains(&v.version) && (1..=6).contains(&v.state)
+                }),
+            "versions",
+        )
     }
 }
 
@@ -151,10 +823,6 @@ impl UnsealRefusal {
             _ => return None,
         })
     }
-}
-
-fn field(name: &'static str) -> FrameError {
-    FrameError::Field(name)
 }
 
 /// The request packet: one op and, for `SubmitUnsealShare` only, one share. Not `Clone`; `Debug` never shows the
@@ -347,7 +1015,10 @@ impl Body for UnsealProgress {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod unseal_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
     use super::*;

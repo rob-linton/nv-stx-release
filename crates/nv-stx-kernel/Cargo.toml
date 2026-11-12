@@ -30,6 +30,11 @@ test-doubles = []
 # replay publishes an acknowledged PUT under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled
 # only by its `data-path` feature (in storage's `default`, `generic` and `bed-config-source`; P1 of the product data path)
 recovery-mint = []
+# the S1 node spool and its after-the-answer writer (`resources::audit`, SEAM-18 §3.7-§3.9). Granted to nv-stx-storage
+# alone in SEAM-01 `[kernel-features]` (0.77; nv-stx's OK of 10 Nov 2026). It carries the kernel's only edges to
+# nv-stx-journal (the NVJ1 codec), rustix (`fs`) and nv-stx-telemetry, all optional and enabled by nothing else, so
+# the lb, kms and core-only kernel builds never resolve them (INV-WS-61, feature-resolved)
+audit-spool = ["buffers", "object", "dep:nv-stx-journal", "dep:rustix", "dep:nv-stx-telemetry"]
 # S6.25 (F) (SEAM-14 ruling of 9 November 2026): `authority::mint_outbox_scan_grant` and
 # `authority::revalidate_outbox_scan`, the sealed read-only grant an idle namespace's outbox is delivered under after a
 # restart. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by its data path
@@ -58,6 +63,12 @@ nv-stx-auth = { workspace = true, optional = true }
 # owner's condition: an unserved fact is logged, never defaulted). `bind` is not behind `capabilities`, so `tracing`
 # ([library]) is a normal edge
 tracing = { workspace = true }
+# feature `audit-spool` only (SEAM-01 0.77): the NVJ1 framing codec and the v2 header (L3 -> L2, downward)
+nv-stx-journal = { workspace = true, optional = true }
+# feature `audit-spool` only: the spool's directory and file calls (openat, linkat, fallocate, fdatasync), `fs` only
+rustix = { workspace = true, optional = true, features = ["fs"] }
+# feature `audit-spool` only: the audit envelope codec and the S1 fold and dedupe tables (L3 -> L2, downward)
+nv-stx-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 # the test-only counting allocator (SEAM-01 0.18, CT-WS-56): the broker's zero-allocation test (MVP §18 L1229)
@@ -94,7 +105,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-11", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-11", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24", "SEAM-25"]
 layer          = "kernel"
 role           = "library"
 unsafe-policy  = "forbid"

@@ -24,8 +24,11 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # and GET write and read in every build that has a data path: the OBJECT_META TLV codec (SEAM-04), its CP-014 scan,
 # object-io's commit lane and the kernel's recovery mint (SEAM-01 `[kernel-features]` grants it to storage alone). In
 # `default`, `generic` and `bed-config-source`, so a product build and the bed read and write the same records
-# (xtask `dist::tests::option_a_is_on_the_data_path_and_its_bench_names_are_gone`). It adds no exec server, pool source or identity: those are P3, P7 and P2.
-data-path = ["nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
+# (xtask `dist::tests::option_a_is_on_the_data_path_and_its_bench_names_are_gone`). It adds no pool source or identity:
+# those are P7 and P2. S1.23 P3b-2 S4: it also names CP-014 and CP-019 (both already in `default` and `generic`), so
+# `cfg(feature = "data-path")` is the one condition the exec server compiles under (its pool store and its metadata
+# reads); a product build compiles the exec server, and the start wires it from S5.
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -44,12 +47,12 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # DoD row (C4)
 # D9 E2b: it also names CP-014, whose `PoolLifecycle::open` opens the bed file's pools and whose store the GET engine
 # reads (already in `default`; named here so the bed build never depends on the default set)
-# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
-# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
-# (tests/bed_log.rs).
+# The log subscriber (tracing-subscriber) is no longer bed-only: since the XO's S1.23 e2e finding (11 November 2026,
+# the lb's ruling of 10 November 2026) every build installs it (the plain dependency below, tests/bed_log.rs). The bed
+# keeps only the pool spool its lines move to.
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "data-path", "nv-stx-kernel/outbox-scan-mint"]
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "data-path", "nv-stx-kernel/outbox-scan-mint"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
@@ -73,12 +76,18 @@ bench-ack-before-publish = ["bed-config-source"]
 # (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
 # (`nv_stx_build::graph::forbidden_feature`).
 dev-failpoints = []
+# S4.6 slice 2: installs the reference version-lifecycle provider (SEAM-16 nv-stx.version-lifecycle.v1), so a bucket can
+# be versioned. In neither default nor generic nor any dist build (XO D2, 9 November 2026): without it every
+# PutBucketVersioning is 501 and every bucket stays unversioned.
+provider-version-lifecycle = ["dep:nv-stx-version-lifecycle-reference"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true, features = ["placement"] }
-nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
+# `audit-spool` (SEAM-01 0.77, [kernel-features]): the S1 node spool and its writer (SEAM-18 §3.7), the kernel's only
+# edge to nv-stx-journal; storage is the feature's one grantee (layers.toml INV-WS-61 `optional_via`)
+nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers", "audit-spool"] }
 nv-stx-object-io = { workspace = true }
-nv-stx-extension = { workspace = true, features = ["full"] }
+nv-stx-extension = { workspace = true, features = ["full", "systemd-units"] }
 nv-stx-extension-api = { workspace = true }
 nv-stx-rpc = { workspace = true }
 nv-stx-mgmt-api = { workspace = true }
@@ -111,6 +120,8 @@ nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 # `dev-gate` only (bed): the development gate provider's HookDispatcher
 nv-stx-dev-gate = { workspace = true, optional = true }
+# `provider-version-lifecycle` only: the reference versioning provider (S4.6 slice 2)
+nv-stx-version-lifecycle-reference = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
 # D36 D9-1a: the `nv-stx.storage-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
 # provider crate, as in nv-stx-lb
@@ -130,8 +141,9 @@ rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"
 prost = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
-# The bed's stderr log, `bed-config-source` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
-tracing-subscriber = { workspace = true, optional = true }
+# The process log, every build (`src/log.rs`: the nvstx.log.v1 subscriber `main` installs first; the XO's S1.23 e2e
+# finding of 11 November 2026, as in nv-stx-lb; [library], confined to lb and storage)
+tracing-subscriber = { workspace = true }
 # D9-4 pilot: the exec server finds a namespace's allocation by decoding the open pool's ALLOC.desc files (decode only;
 # the [artifacts] row names it). Also the PUT executor's tests' `DurabilityReceipt` types (D9-3b)
 nv-stx-format = { workspace = true }

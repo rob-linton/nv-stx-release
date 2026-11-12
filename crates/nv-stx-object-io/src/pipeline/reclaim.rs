@@ -33,24 +33,24 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut, MetadataAuthority,
-    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectTagsKey,
-    ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, RecordOwnerKey,
-    TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
+    MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey,
+    RecordOwnerKey, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
 use nv_stx_metadata::records::object_tags::ObjectTags;
-use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
-    PublicationMarker, VersionReleaseRow,
+    PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry, RecordOwner,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use nv_stx_types::id::{
@@ -62,6 +62,14 @@ const ORIGIN: &str = "io.reclaim";
 
 /// Row writes per reclamation transaction, below SEAM-03 §3.23's 256 mutations with room for the marker.
 pub const ROWS_PER_TXN: usize = 200;
+
+/// Debug target of the per-step timing lines (XO, 11 Nov 2026: run 15d's reclaimer retired ~55 versions/s; which
+/// step holds a handoff is measured before any batching). Numbers only (SEAM-18): no key, name or ID.
+const STEP: &str = "io.reclaim.step";
+
+fn us_since(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
 
 /// A version an overwrite or a DELETE took out of the head, as storage hands it to CP-017 after the commit.
 #[derive(Clone, Debug, PartialEq)]
@@ -286,23 +294,41 @@ fn marker(s: &Superseded, commit_id: CommitId) -> PublicationMarker {
     }
 }
 
-/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`: the bucket of `s` is unversioned (a
-/// superseded version of a versioned bucket stays readable by its versionId) and its head names another generation.
+/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`, on the bucket's state now:
+/// - unversioned: the head names another generation;
+/// - Suspended (S4.6 slice 2): the head names it neither as current nor as its null version, and the version is a
+///   `null` one (a Suspended publication or `null` marker replaced it); a Versioned version stays noncurrent;
+/// - Enabled, or any other state: never (every version stays readable by its versionId).
 async fn out_of_head<T: GuardedTxn>(txn: &mut T, s: &Superseded) -> Result<bool, NvStxError> {
-    match txn
+    let suspended = match txn
         .get::<BucketRecord>(&BucketRecordKey { bucket: s.bucket })
         .await?
     {
-        Some(b) if b.record.versioning == Versioning::Unversioned as i32 => {}
+        Some(b) if b.record.versioning == Versioning::Unversioned as i32 => false,
+        Some(b) if b.record.versioning == Versioning::Suspended as i32 => true,
         _ => return Ok(false),
-    }
+    };
     let head = txn
         .get::<ObjectHead>(&ObjectHeadKey {
             bucket: s.bucket,
             key: s.key.clone(),
         })
         .await?;
-    Ok(!head.is_some_and(|h| h.record.current == s.generation.as_bytes().as_slice()))
+    let g = s.generation.as_bytes().as_slice();
+    if !suspended {
+        return Ok(!head.is_some_and(|h| h.record.current == g));
+    }
+    if head.is_some_and(|h| h.record.current == g || h.record.null_version == g) {
+        return Ok(false);
+    }
+    let version = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket: s.bucket,
+            key: s.key.clone(),
+            generation: s.generation,
+        })
+        .await?;
+    Ok(version.is_some_and(|v| v.record.public_version == PublicVersionKind::Null as i32))
 }
 
 /// B4 (M1): an overwritten version stored inline has no record to retire; its bytes live in its ObjectVersion row,
@@ -328,6 +354,13 @@ async fn drop_inline_in<T: GuardedTxn>(
     }
     // SEAM-05 INV-IO-33: the same recheck as a record retirement, in the transaction that deletes
     if !out_of_head(txn, s).await? {
+        return Ok(Some(false));
+    }
+    // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3, INV-MD-44/45; nv-stx's SEAM-05 shape) a
+    // version whose row, read for update here, still carries lock state (field 64) is never retired by CP-017, which
+    // has no provider to read it: still reachable, and the handoff is consumed. The destructive gates keep a held
+    // version from being displaced; this is their backstop
+    if !v.record.provider_attachment.is_empty() {
         return Ok(Some(false));
     }
     txn.delete::<ObjectVersion>(&key)?;
@@ -401,6 +434,9 @@ async fn unreachable_root<T: GuardedTxn>(
         })
         .await?;
     Ok(match (&s.root, version) {
+        // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, R5 condition 3, INV-MD-44/45) a version whose row still carries
+        // lock state (field 64) is never retired here: still reachable, nothing retired (the gates' backstop)
+        (_, Some(v)) if !v.record.provider_attachment.is_empty() => None,
         // design v2 H1: a Complete's version (linked to its upload, field 23) owns no record: its parts belong to the
         // upload, which a later acked Complete of it may still publish over them; only the upload-level gate reclaims
         (None, Some(v)) if v.record.upload_link().is_some() => None,
@@ -527,7 +563,9 @@ pub async fn retire<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    let t0 = std::time::Instant::now();
     if let Some(dropped) = drop_inline(md, scope, s, &mut mint).await? {
+        tracing::debug!(target: STEP, step = "retire-inline", inline_us = us_since(t0), rows = dropped, "io.reclaim: step");
         if dropped > 0 {
             tracing::info!(
                 rows = dropped,
@@ -558,7 +596,20 @@ pub async fn retire<M: MetadataAuthority>(
             None => return Ok(0),
         }
     };
+    // the inline check's transaction plus the read transaction (reachability, manifest pages)
+    let read_us = us_since(t0);
+    let t1 = std::time::Instant::now();
     let flipped = flip(md, scope, &records, now_ms, &mut mint, Recheck::Version(s)).await?;
+    tracing::debug!(
+        target: STEP,
+        step = "retire",
+        read_us,
+        flip_us = us_since(t1),
+        flip_txns = records.len().div_ceil(ROWS_PER_TXN),
+        records = records.len(),
+        rows = flipped,
+        "io.reclaim: step"
+    );
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
@@ -574,8 +625,8 @@ pub async fn retire<M: MetadataAuthority>(
 enum Recheck<'a> {
     /// The superseded version is still unreachable.
     Version(&'a Superseded),
-    /// The upload is still `Aborted` (terminal: no Complete can reference its parts).
-    Upload(&'a AbortedUpload),
+    /// q87 MP2c: the upload still passes its gate's check (`Reclaimed`, or `Completed` as planned).
+    Upload(&'a AbortedUpload, UploadCheck<'a>),
     /// (PR-2) No version of the chunked PUT's generation exists, read locked, so a version commit of that generation
     /// conflicts with the flip instead of publishing over `Retiring` rows.
     Staged(&'a StagedChunks),
@@ -589,7 +640,7 @@ impl<'a> Recheck<'a> {
                 bucket: s.bucket,
                 key: &s.key,
             },
-            Self::Upload(u) => Obj {
+            Self::Upload(u, _) => Obj {
                 bucket: u.bucket,
                 key: &u.key,
             },
@@ -603,7 +654,9 @@ impl<'a> Recheck<'a> {
     async fn holds<T: GuardedTxn>(self, txn: &mut T) -> Result<bool, NvStxError> {
         match self {
             Self::Version(s) => Ok(unreachable_root(txn, s).await?.is_some()),
-            Self::Upload(u) => aborted(txn, u).await,
+            Self::Upload(u, check) => Ok(upload_of(txn, u, true)
+                .await?
+                .is_some_and(|r| check.holds_for(&r.record))),
             Self::Staged(c) => Ok(txn
                 .get_for_update::<ObjectVersion>(&ObjectVersionKey {
                     bucket: c.bucket,
@@ -618,14 +671,7 @@ impl<'a> Recheck<'a> {
     fn marker(self, commit_id: CommitId) -> PublicationMarker {
         match self {
             Self::Version(s) => marker(s, commit_id),
-            Self::Upload(u) => PublicationMarker {
-                commit_id: commit_id.as_bytes().to_vec(),
-                outcome: MarkerOutcome::Committed as i32,
-                bucket_id: u.bucket.as_bytes().to_vec(),
-                key: u.key.as_bytes().to_vec(),
-                generation: u.generation.as_bytes().to_vec(),
-                expires_after_ns: 0,
-            },
+            Self::Upload(u, _) => upload_marker(u, commit_id),
             Self::Staged(c) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
@@ -796,19 +842,6 @@ const MAX_PART: u16 = 10_000;
 /// Part numbers read per transaction when an aborted upload's parts are found.
 pub const PARTS_PER_TXN: u16 = 500;
 
-/// The upload of `u` is `Aborted` under its key (terminal: no Complete can reference its parts).
-async fn aborted<T: GuardedTxn>(txn: &mut T, u: &AbortedUpload) -> Result<bool, NvStxError> {
-    let upload = txn
-        .get::<MultipartUpload>(&MultipartUploadKey {
-            bucket: u.bucket,
-            upload: u.upload,
-        })
-        .await?;
-    Ok(upload.is_some_and(|r| {
-        r.record.key == u.key.as_bytes() && r.record.state == UploadState::Aborted as i32
-    }))
-}
-
 /// The records of one committed part: its staged manifest's page 0, decoded and checked as Complete checks it (a root
 /// leaf page of this manifest and this namespace; SEAM-04 INV-PF-33). A page that is not is `ERR_INTERNAL`.
 async fn part_records<T: GuardedTxn>(
@@ -863,20 +896,314 @@ async fn staged_page_records<T: GuardedTxn>(
         .collect()
 }
 
-/// Marks the records of every committed part of the aborted upload `u` `Retiring` at `now_ms` (the abort handoff;
-/// SEAM-05 INV-IO-23: cleanup through CP-017's rechecked path, never a hook). The parts are found by reading part
-/// numbers 1..=10,000 under the upload ([`PARTS_PER_TXN`] per read transaction), each read and each flip batch only
-/// while the upload is still `Aborted`. Returns the rows flipped; an upload that is not `Aborted` retires nothing.
-///
-/// # Errors
-/// Store errors, an undetermined commit (a flip is idempotent), and a damaged part manifest page (`ERR_INTERNAL`).
-pub async fn retire_aborted_upload<M: MetadataAuthority>(
+/// q87 MP2c (design v2 §3.5): what the transaction that flips a batch of an upload's part records rechecks first.
+#[derive(Clone, Copy)]
+pub(crate) enum UploadCheck<'a> {
+    /// The upload is `Reclaimed` (final: a late Complete meeting it commits an `Abandoned` marker, never a version).
+    Reclaimed,
+    /// The upload is still `Completed` with this `completed_ts`, holds nothing, and records exactly these completions
+    /// (by generation, in order): the referenced set the batch was planned against is still the upload's.
+    Completed {
+        completed_ts: u64,
+        generations: &'a [Vec<u8>],
+    },
+}
+
+impl UploadCheck<'_> {
+    fn holds_for(self, r: &MultipartUpload) -> bool {
+        match self {
+            Self::Reclaimed => r.state == UploadState::Reclaimed as i32,
+            Self::Completed {
+                completed_ts,
+                generations,
+            } => {
+                r.state == UploadState::Completed as i32
+                    && r.completed_ts == completed_ts
+                    && r.holds.is_empty()
+                    && r.completions.len() == generations.len()
+                    && r.completions
+                        .iter()
+                        .zip(generations)
+                        .all(|(c, g)| c.generation == *g)
+            }
+        }
+    }
+}
+
+/// The upload of `u` under its key (another key's upload under the same ID is not this one), read for update with
+/// `lock`.
+async fn upload_of<T: GuardedTxn>(
+    txn: &mut T,
+    u: &AbortedUpload,
+    lock: bool,
+) -> Result<Option<Versioned<MultipartUpload>>, NvStxError> {
+    let k = MultipartUploadKey {
+        bucket: u.bucket,
+        upload: u.upload,
+    };
+    let row = if lock {
+        txn.get_for_update::<MultipartUpload>(&k).await?
+    } else {
+        txn.get::<MultipartUpload>(&k).await?
+    };
+    Ok(row.filter(|r| r.record.key == u.key.as_bytes()))
+}
+
+/// The publication marker a gate transaction on `u` commits under (in the upload object's group, D37 K1).
+fn upload_marker(u: &AbortedUpload, commit_id: CommitId) -> PublicationMarker {
+    PublicationMarker {
+        commit_id: commit_id.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: u.bucket.as_bytes().to_vec(),
+        key: u.key.as_bytes().to_vec(),
+        generation: u.generation.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    }
+}
+
+/// Commits `txn` when `step` wrote and answered `true`, under a fresh marker of `u`; rolls back otherwise.
+async fn commit_upload_step<T: GuardedTxn>(
+    txn: T,
+    u: &AbortedUpload,
+    step: Result<bool, NvStxError>,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<bool, NvStxError> {
+    match step {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = txn.rollback().await;
+            return Ok(false);
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    }
+    let id = match mint() {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    commit_placed(txn, MarkerPut::object, upload_marker(u, id)).await?;
+    Ok(true)
+}
+
+/// q87 MP2 question 2 (the XO's ruling): stamps the upload of `u`, still in `state` (`Aborted` or `Completed`) and not
+/// yet stamped, with `abort_ts` or `completed_ts`. The stamp is the start TSO of this transaction, which began after
+/// the gate's read that saw `state`, so it is later than the commit of the transition into `state`: an upper bound of
+/// that commit TSO, which is all the gate needs. `false` when the upload changed (the gate re-reads).
+async fn stamp<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     u: &AbortedUpload,
+    state: UploadState,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<bool, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let ts = txn.start_ts();
+    let step = async {
+        if ts == 0 {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let Some(row) = upload_of(&mut txn, u, true).await? else {
+            return Ok(false);
+        };
+        let mut r = row.record;
+        if r.state != state as i32 {
+            return Ok(false);
+        }
+        let slot = match state {
+            UploadState::Aborted => &mut r.abort_ts,
+            UploadState::Completed => &mut r.completed_ts,
+            _ => return Ok(false),
+        };
+        if *slot != 0 {
+            return Ok(false);
+        }
+        *slot = ts;
+        txn.put_if_revision(
+            &MultipartUploadKey {
+                bucket: u.bucket,
+                upload: u.upload,
+            },
+            &r,
+            Some(row.revision),
+        )?;
+        Ok(true)
+    }
+    .await;
+    commit_upload_step(txn, u, step, mint).await
+}
+
+/// Design v2 §3.5 step 3: the CAS `Aborted → Reclaimed` of the upload of `u`, in its own transaction that re-reads it:
+/// still `Aborted` with `abort_ts`, not overridden, and holding nothing. `false` when it is not (the gate re-reads).
+async fn to_reclaimed<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    abort_ts: u64,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<bool, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let step = async {
+        let Some(row) = upload_of(&mut txn, u, true).await? else {
+            return Ok(false);
+        };
+        let r = &row.record;
+        if r.state != UploadState::Aborted as i32 || r.abort_ts != abort_ts || !r.holds.is_empty() {
+            return Ok(false);
+        }
+        let reclaimed = MultipartUpload {
+            state: UploadState::Reclaimed as i32,
+            ..r.clone()
+        };
+        txn.put_if_revision(
+            &MultipartUploadKey {
+                bucket: u.bucket,
+                upload: u.upload,
+            },
+            &reclaimed,
+            Some(row.revision),
+        )?;
+        Ok(true)
+    }
+    .await;
+    commit_upload_step(txn, u, step, mint).await
+}
+
+/// The part manifests an ASSEMBLY manifest of `root` lists, from every level-0 page (walked as [`manifest_records`]
+/// walks, each page checked against its parent first, SEAM-04 INV-PF-33). `None` for a form that is not an ASSEMBLY
+/// of this page format, or a page no longer there.
+async fn assembly_parts<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    root: &ManifestRootRef,
+) -> Result<Option<Vec<[u8; 16]>>, NvStxError> {
+    if root.page_format_version != 1 {
+        return Ok(None);
+    }
+    let bad = || refuse(err::ERR_INTERNAL);
+    let manifest_bytes: [u8; 16] = root.manifest_id.as_slice().try_into().map_err(|_| bad())?;
+    let manifest = ManifestId::from_bytes(manifest_bytes).map_err(|_| bad())?;
+    let digest: [u8; 32] = root.root_digest.as_slice().try_into().map_err(|_| bad())?;
+    let Some(page) = txn.get::<ManifestPageBody>(&obj.page(manifest, 0)).await? else {
+        return Ok(None);
+    };
+    let page = verify_root(
+        page.record.as_bytes(),
+        &digest,
+        AuthTagPolicy::Absent,
+        &sha256,
+    )
+    .map_err(|_| bad())?;
+    let mut walk = Descent::new(page, root.page_count, None).map_err(|_| bad())?;
+    let mut out = Vec::new();
+    loop {
+        if let Some(level0) = walk.take_level0() {
+            let (Entries::Part(parts), true) = (&level0.entries, level0.assembly) else {
+                return Ok(None);
+            };
+            out.extend(parts.iter().map(|p| p.part_manifest_id));
+        }
+        match walk.next().map_err(|_| bad())? {
+            Next::Done => break,
+            Next::Fetch(child) => {
+                let Some(bytes) = txn
+                    .get::<ManifestPageBody>(&obj.page(manifest, child))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                walk.child(bytes.record.as_bytes(), AuthTagPolicy::Absent, &sha256)
+                    .map_err(|_| bad())?;
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Design v2 §3.5 (H2) with the MP2a review's liveness: the part manifests the live completions of the `Completed`
+/// upload `r` of `u` reference. A completion is live in an unversioned bucket while it is the key's head (an
+/// overwritten version's row stays there, unreachable, as [`unreachable_root`] reads it), and in any other bucket while
+/// its version row exists (a noncurrent version still reads its parts). `None` when a live completion's ASSEMBLY cannot
+/// be read: the gate reclaims nothing.
+async fn referenced_parts<T: GuardedTxn>(
+    txn: &mut T,
+    u: &AbortedUpload,
+    r: &MultipartUpload,
+) -> Result<Option<BTreeSet<[u8; 16]>>, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    let Some(b) = txn
+        .get::<BucketRecord>(&BucketRecordKey { bucket: u.bucket })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let unversioned = b.record.versioning == Versioning::Unversioned as i32;
+    let head = if unversioned {
+        txn.get::<ObjectHead>(&ObjectHeadKey {
+            bucket: u.bucket,
+            key: u.key.clone(),
+        })
+        .await?
+        .map(|h| h.record.current)
+    } else {
+        None
+    };
+    let obj = Obj {
+        bucket: u.bucket,
+        key: &u.key,
+    };
+    let mut keep = BTreeSet::new();
+    for c in &r.completions {
+        if unversioned && head.as_deref() != Some(c.generation.as_slice()) {
+            continue;
+        }
+        let g: [u8; 16] = c.generation.as_slice().try_into().map_err(|_| bad())?;
+        let generation = InternalGenerationId::from_bytes(g).map_err(|_| bad())?;
+        let Some(v) = txn
+            .get::<ObjectVersion>(&ObjectVersionKey {
+                bucket: u.bucket,
+                key: u.key.clone(),
+                generation,
+            })
+            .await?
+        else {
+            continue;
+        };
+        let Some(root) = v.record.manifest_root else {
+            return Ok(None);
+        };
+        let Some(parts) = assembly_parts(txn, obj, &root).await? else {
+            return Ok(None);
+        };
+        keep.extend(parts);
+    }
+    Ok(Some(keep))
+}
+
+/// Marks `Retiring` at `now_ms` the records of every committed part of the upload of `u` whose staged manifest is not
+/// in `keep`. The parts are found by reading part numbers 1..=10,000 ([`PARTS_PER_TXN`] per read transaction), each
+/// read and each flip batch only while `check` holds. Returns the rows flipped.
+async fn retire_upload_parts<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    check: UploadCheck<'_>,
+    keep: &BTreeSet<[u8; 16]>,
     now_ms: u64,
-    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    let obj = Obj {
+        bucket: u.bucket,
+        key: &u.key,
+    };
     let mut records = Vec::new();
     let mut first = 1u16;
     while first <= MAX_PART {
@@ -885,7 +1212,10 @@ pub async fn retire_aborted_upload<M: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let found = async {
-            if !aborted(&mut txn, u).await? {
+            if !upload_of(&mut txn, u, false)
+                .await?
+                .is_some_and(|r| check.holds_for(&r.record))
+            {
                 return Ok(None);
             }
             let mut out = Vec::new();
@@ -895,11 +1225,15 @@ pub async fn retire_aborted_upload<M: MetadataAuthority>(
                     upload: u.upload,
                     part,
                 };
-                if let Some(p) = txn.get::<MultipartPart>(&key).await? {
-                    out.extend(
-                        part_records(&mut txn, scope, Recheck::Upload(u).obj(), &p.record).await?,
-                    );
+                let Some(p) = txn.get::<MultipartPart>(&key).await? else {
+                    continue;
+                };
+                if <[u8; 16]>::try_from(p.record.staged_manifest_id.as_slice())
+                    .is_ok_and(|m| keep.contains(&m))
+                {
+                    continue;
                 }
+                out.extend(part_records(&mut txn, scope, obj, &p.record).await?);
             }
             Ok::<_, NvStxError>(Some(out))
         }
@@ -913,15 +1247,162 @@ pub async fn retire_aborted_upload<M: MetadataAuthority>(
     }
     records.sort_unstable();
     records.dedup();
-    let flipped = flip(md, scope, &records, now_ms, &mut mint, Recheck::Upload(u)).await?;
+    let flipped = flip(md, scope, &records, now_ms, mint, Recheck::Upload(u, check)).await?;
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
             origin = ORIGIN,
-            "io.reclaim: an aborted upload's part records are retiring"
+            f.upload_id = %u.upload.to_text(),
+            "io.reclaim: a closed upload's unreferenced part records are retiring"
         );
     }
     Ok(flipped)
+}
+
+/// q87 MP2c: the upload a superseded version of `s` is linked to (ObjectVersion field 23, set by every Complete since
+/// MP2a), as the gate's handle; `None` for an unlinked or absent version. One read, rolled back.
+async fn linked_upload<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    s: &Superseded,
+) -> Result<Option<AbortedUpload>, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let v = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket: s.bucket,
+            key: s.key.clone(),
+            generation: s.generation,
+        })
+        .await;
+    let _ = txn.rollback().await;
+    let Some(link) = v?.and_then(|v| v.record.upload_link()) else {
+        return Ok(None);
+    };
+    let upload = UploadId::from_bytes(link).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(Some(AbortedUpload {
+        bucket: s.bucket,
+        key: s.key.clone(),
+        upload,
+        generation: s.generation,
+    }))
+}
+
+/// Gate passes: a stamp or a CAS that loses to a concurrent change re-reads the upload, at most this many times.
+const GATE_PASSES: usize = 4;
+
+/// q87 MP2c, CP-017's upload-level reclaim gate (design v2 §3.5; S6.21/S6.22 q87; SEAM-05 INV-IO-23: cleanup through
+/// CP-017's rechecked path). `lwm` is the low-water mark below which every write is published or withdrawn: the local
+/// window's on one node (MP2), the cluster LWM (MP3). Returns `None` while not due (the outbox cursor waits), else the
+/// part rows flipped `Retiring` at `now_ms`.
+/// - `Aborted`: the first pass stamps `abort_ts` ([`stamp`]); once `lwm` passes it, and with no hold, a CAS
+///   `Aborted → Reclaimed` (a Complete that overrode the Abort meanwhile makes it fail), then every part retires in
+///   batches, each rechecking `Reclaimed`. A `Reclaimed` upload (a crash after the CAS) resumes the batches.
+/// - `Completed`: the first pass stamps `completed_ts`; once `lwm` passes it, and with no hold, every part no live
+///   completion references retires ([`referenced_parts`]), each batch rechecking the upload as planned. Run again
+///   whenever one of its completions stops being live (MP2a: a Complete's version is retired without its parts).
+/// - A hold (a given-up acked Complete, design v2 H3), a `Completed` upload with no recorded completion (completed
+///   before MP2), or a live completion whose ASSEMBLY cannot be read reclaims nothing. `Initiated`, `Expired` or an
+///   absent upload: nothing.
+///
+/// # Errors
+/// Store errors, an undetermined commit (every step is idempotent), and a damaged part or ASSEMBLY page
+/// (`ERR_INTERNAL`).
+pub async fn reclaim_upload<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    lwm: u64,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    for _ in 0..GATE_PASSES {
+        let row = {
+            let mut txn = md
+                .begin(scope, TxnOptions::publication(scope.deadline()))
+                .await?;
+            let row = upload_of(&mut txn, u, false).await;
+            let _ = txn.rollback().await;
+            row?
+        };
+        let Some(row) = row else {
+            return Ok(Some(0));
+        };
+        let r = row.record;
+        let state = r.upload_state().map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let ts = match state {
+            UploadState::Reclaimed => {
+                let check = UploadCheck::Reclaimed;
+                return retire_upload_parts(
+                    md,
+                    scope,
+                    u,
+                    check,
+                    &BTreeSet::new(),
+                    now_ms,
+                    &mut mint,
+                )
+                .await
+                .map(Some);
+            }
+            UploadState::Aborted => r.abort_ts,
+            UploadState::Completed if !r.completions.is_empty() => r.completed_ts,
+            _ => return Ok(Some(0)),
+        };
+        if !r.holds.is_empty() {
+            // design v2 H3: a given-up acked Complete may reference any part; a DELETE of the key clears the hold
+            tracing::info!(
+                origin = ORIGIN,
+                f.upload_id = %u.upload.to_text(),
+                "io.reclaim: a held upload's parts are kept"
+            );
+            return Ok(Some(0));
+        }
+        if ts == 0 {
+            stamp(md, scope, u, state, &mut mint).await?;
+            continue;
+        }
+        // design v2 §3.5: every write ordered before the stamp is published, withdrawn or held once `lwm` passes it
+        if lwm <= ts {
+            return Ok(None);
+        }
+        if state == UploadState::Aborted {
+            if !to_reclaimed(md, scope, u, ts, &mut mint).await? {
+                continue;
+            }
+            let check = UploadCheck::Reclaimed;
+            return retire_upload_parts(md, scope, u, check, &BTreeSet::new(), now_ms, &mut mint)
+                .await
+                .map(Some);
+        }
+        let keep = {
+            let mut txn = md
+                .begin(scope, TxnOptions::publication(scope.deadline()))
+                .await?;
+            let keep = referenced_parts(&mut txn, u, &r).await;
+            let _ = txn.rollback().await;
+            keep?
+        };
+        let Some(keep) = keep else {
+            tracing::warn!(
+                origin = ORIGIN,
+                f.upload_id = %u.upload.to_text(),
+                "io.reclaim: a live completion's ASSEMBLY cannot be read; the upload's parts are kept"
+            );
+            return Ok(Some(0));
+        };
+        let generations: Vec<Vec<u8>> =
+            r.completions.iter().map(|c| c.generation.clone()).collect();
+        let check = UploadCheck::Completed {
+            completed_ts: ts,
+            generations: &generations,
+        };
+        return retire_upload_parts(md, scope, u, check, &keep, now_ms, &mut mint)
+            .await
+            .map(Some);
+    }
+    Ok(None)
 }
 
 /// Proposes every clean segment of `read`'s allocation whose every record is dead at `now_ms` (module doc): its row
@@ -950,10 +1431,13 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
     let scanned = segments.len();
     for seg in segments {
         if !seg.clean {
+            // per pass, never a mark: every tick rescans every segment (cp-014 `scan_blocking` keeps no state), so a
+            // segment scanned while a write was landing is reclaimed on a later, clean pass (cp-014 store_io
+            // `a_segment_scanned_mid_write_is_clean_on_a_later_scan_and_is_then_reclaimed`)
             tracing::warn!(
                 records = seg.records.len(),
                 origin = ORIGIN,
-                "io.reclaim: a scanned segment is not clean; it is never reclaimed"
+                "io.reclaim: a scanned segment is not clean on this pass; it is not reclaimed until a clean scan"
             );
             continue;
         }
@@ -1186,7 +1670,7 @@ pub struct Consumed {
 /// (PR-2) CP-017's durable consumer of `partition` (WP-D0-13 task 6; the XO's ruling of 7 November 2026): reads the
 /// `gc.handoff` events after its persisted cursor (at most `MAX_OUTBOX_READ` read, SEAM-03 `outbox_class_after`: the
 /// broker answers only that class and how far it read, so every other class is passed unseen), acts on each in order
-/// through the rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), and stops
+/// through the rechecked retire paths ([`retire`], [`reclaim_upload`] under `lwm`, [`retire_staged_chunks`]), and stops
 /// at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
 /// transaction at the revision it was read at (a concurrent consumer's advance wins and this one's work, idempotent,
 /// is simply repeated by nobody). A crash between a retire and the advance repeats the retire, which finds the rows
@@ -1196,12 +1680,17 @@ pub struct Consumed {
 ///
 /// # Errors
 /// Store errors reading the cursor or the events, or advancing the cursor; a retire's error only stops the run.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "q87 MP2c adds the low-water mark beside the clocks"
+)]
 pub async fn consume_handoffs<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     partition: u16,
     marker_bucket: BucketId,
     live: &LiveLeases,
+    lwm: u64,
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Consumed, NvStxError> {
@@ -1209,6 +1698,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         consumer_id: RECLAIM_CONSUMER.into(),
         partition,
     };
+    let t_read = std::time::Instant::now();
     let (cursor, page) = {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -1231,7 +1721,11 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     // the orders are gap-free (INV-MD-31): the read covered everything up to `through`, and a stop at a handoff
     // consumes everything before it, other classes included
     let mut reached = page.through;
+    let read_us = us_since(t_read);
+    let t_handoffs = std::time::Instant::now();
+    let (mut handoffs, mut slowest_us) = (0usize, 0u64);
     for (k, ev) in &page.events {
+        let t_one = std::time::Instant::now();
         let Some(h) = Handoff::decode(&ev.data) else {
             // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
             tracing::warn!(
@@ -1254,7 +1748,17 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     generation,
                     root: None,
                 };
-                retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+                // q87 MP2c: a Complete's version (linked, field 23) retires nothing itself; its upload's gate runs
+                match retire(md, scope, &s, now_ms, &mut mint).await {
+                    Ok(n) => match linked_upload(md, scope, &s).await {
+                        Ok(Some(u)) => reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint)
+                            .await
+                            .map(|r| r.map(|m| m + n)),
+                        Ok(None) => Ok(Some(n)),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                }
             }
             Handoff::Deleted {
                 bucket,
@@ -1282,13 +1786,25 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     upload,
                     generation,
                 };
-                retire_aborted_upload(md, scope, &u, now_ms, &mut mint)
-                    .await
-                    .map(Some)
+                // q87 MP2c: through the upload gate, never at once (design v2 §3.5)
+                reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
             }
-            // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and only the
-            // upload-level gate (MP2c) reclaims them
-            Handoff::CompletionRemoved { .. } => Ok(Some(0)),
+            // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and the
+            // upload-level gate (MP2c) reclaims what no live completion references
+            Handoff::CompletionRemoved {
+                bucket,
+                key,
+                generation,
+                upload,
+            } => {
+                let u = AbortedUpload {
+                    bucket,
+                    key,
+                    upload,
+                    generation,
+                };
+                reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
+            }
             Handoff::StagedChunks {
                 bucket,
                 key,
@@ -1306,6 +1822,8 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
             }
         };
+        handoffs += 1;
+        slowest_us = slowest_us.max(us_since(t_one));
         match r {
             Ok(Some(n)) => done.retired_rows += n,
             Ok(None) => {
@@ -1323,7 +1841,25 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         }
     }
     done.events = usize::try_from(reached.saturating_sub(acked)).unwrap_or(usize::MAX);
+    let handoffs_us = us_since(t_handoffs);
+    let t_advance = std::time::Instant::now();
+    let page_step = |advance_us: u64| {
+        tracing::debug!(
+            target: STEP,
+            step = "page",
+            partition,
+            events = done.events,
+            handoffs,
+            rows = done.retired_rows,
+            read_us,
+            handoffs_us,
+            slowest_us,
+            advance_us,
+            "io.reclaim: step"
+        );
+    };
     if reached == acked {
+        page_step(0);
         return Ok(done);
     }
     let mut txn = md
@@ -1339,10 +1875,20 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
             &ck,
             &OutboxConsumer {
                 consumer_id: RECLAIM_CONSUMER.into(),
-                mandatory: false,
+                // Outbox retention (SEAM-03 §3.12): a gc.handoff trimmed before this consumer acted on it would leak its
+                // records for good, so the trim waits for this cursor
+                mandatory: true,
                 class_filter: vec![EventClass::GcHandoff.as_str().into()],
                 max_evidence_version: 0,
                 acked_order: reached,
+                // outbox byte budget: the partition's running byte count through the last event passed. The class-filtered
+                // read carries only gc.handoff events, so when the cursor stops on an event of another class the count is
+                // unknown (`None`, allowed by the record) until the next gc.handoff passes
+                bytes_acked: page
+                    .events
+                    .iter()
+                    .find(|(k, _)| k.commit_order == reached)
+                    .and_then(|(_, e)| e.bytes_through),
                 consumer_fence: fence,
                 updated_ns: i64::try_from(now_ms)
                     .unwrap_or(i64::MAX)
@@ -1373,6 +1919,106 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         expires_after_ns: 0,
     };
     // D37 K1: the cursor advance publishes no object; its marker stays at `0x16 commit_id`
+    commit_placed(txn, MarkerPut::standalone, marker).await?;
+    page_step(us_since(t_advance));
+    Ok(done)
+}
+
+/// The outbox retention window (SEAM-03 §3.12): an event is kept at least this long after its `time_ns`.
+pub const OUTBOX_RETENTION_NS: i64 = 24 * 3_600 * 1_000_000_000;
+
+/// The most events one [`trim_outbox`] deletes: with its standalone marker, the write set stays within
+/// `MAX_MUTATIONS` (CP-019 refuses a 257th mutation with `MD_BOUND_EXCEEDED`).
+pub const TRIM_BATCH: u32 = MAX_MUTATIONS as u32 - 1;
+
+/// The marker key of a retention trim's commit (no object is published).
+const TRIM_MARKER_KEY: &[u8] = b"outbox-trim";
+
+/// What one [`trim_outbox`] did in its partition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trimmed {
+    /// The events deleted.
+    pub trimmed: usize,
+    /// The first mandatory consumer whose cursor stopped the trim at an event already past the window, if any: it lags
+    /// by more than the window.
+    pub held_by: Option<String>,
+}
+
+/// Outbox retention (SEAM-03 §3.12): deletes the front of `partition`'s outbox, oldest first, while each event is acknowledged
+/// by every consumer in `mandatory` (its `acked_order` is at or past the event) and its `time_ns` is at least
+/// [`OUTBOX_RETENTION_NS`] before `now_ns`. It stops at the first event that fails either test, so retained events
+/// stay gap-free and a trimmed prefix is all an optional consumer can meet (`MD_FEED_GAP`). A mandatory consumer with
+/// no cursor row holds the trim at order 0. At most [`TRIM_BATCH`] events per call, in one transaction committed
+/// under a standalone marker naming `marker_bucket`. The cursors are read at the transaction's snapshot; a cursor
+/// only moves forward, so a stale read only trims less. `now_ns` is the caller's commit clock, never a wall clock.
+///
+/// # Errors
+/// Store errors reading the cursors or the events, or committing the deletes.
+pub async fn trim_outbox<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    partition: u16,
+    mandatory: &[&str],
+    marker_bucket: BucketId,
+    now_ns: i64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Trimmed, NvStxError> {
+    let cutoff = now_ns.saturating_sub(OUTBOX_RETENTION_NS);
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let plan = async {
+        let mut cursors = Vec::with_capacity(mandatory.len());
+        for id in mandatory {
+            let ck = OutboxConsumerKey {
+                consumer_id: (*id).into(),
+                partition,
+            };
+            let acked = txn
+                .get::<OutboxConsumer>(&ck)
+                .await?
+                .map_or(0, |c| c.record.acked_order);
+            cursors.push((*id, acked));
+        }
+        let acked_by_all = cursors.iter().map(|(_, a)| *a).min().unwrap_or(0);
+        let front = txn.outbox_from(partition, 1, TRIM_BATCH).await?;
+        let mut done = Trimmed::default();
+        for (k, ev) in &front {
+            if ev.time_ns > cutoff {
+                break;
+            }
+            if k.commit_order > acked_by_all {
+                done.held_by = cursors
+                    .iter()
+                    .find(|(_, a)| *a < k.commit_order)
+                    .map(|(id, _)| (*id).to_owned());
+                break;
+            }
+            txn.delete::<OutboxEvent>(k)?;
+            done.trimmed += 1;
+        }
+        Ok::<_, NvStxError>(done)
+    }
+    .await;
+    let done = match plan {
+        Ok(d) if d.trimmed > 0 => d,
+        Ok(d) => {
+            let _ = txn.rollback().await;
+            return Ok(d);
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let marker = PublicationMarker {
+        commit_id: mint()?.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: marker_bucket.as_bytes().to_vec(),
+        key: TRIM_MARKER_KEY.to_vec(),
+        generation: mint()?.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
     commit_placed(txn, MarkerPut::standalone, marker).await?;
     Ok(done)
 }

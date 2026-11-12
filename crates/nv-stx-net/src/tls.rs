@@ -42,6 +42,8 @@ use rustls::{NoKeyLog, ServerConfig};
 
 #[cfg(all(feature = "bed-file-identity", unix))]
 pub mod bed_file;
+#[cfg(feature = "nts")]
+pub mod nts_ke;
 
 /// A listener TLS policy (SEAM-12 §3.6 policy table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -490,6 +492,73 @@ pub fn server_config(
         // A later policy reports unsupported, never a weaker profile.
         (TlsPolicyId::Service | TlsPolicyId::Kms | TlsPolicyId::Quic, _) => {
             Err(TlsConfigError::PolicyNotImplemented(policy))
+        }
+    }
+}
+
+/// An outbound (client) TLS policy (WP-D3-29 task 2 slice 2, for §3.5 egress rows E-17/E-18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientTlsPolicy {
+    /// `tls.external`: an nv-stx client to a server outside the cluster, verified only against explicit anchors.
+    External,
+}
+
+impl ClientTlsPolicy {
+    /// The policy's name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientTlsPolicy::External => "tls.external",
+        }
+    }
+}
+
+/// `tls.external` key exchange preference: hybrid first, then the classical groups an external server may offer.
+const EXTERNAL_KX_GROUPS: &[&'static dyn SupportedKxGroup] = &[
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+    aws_lc_rs::kx_group::SECP256R1,
+];
+
+/// The client configuration of `policy`, verifying servers against `roots` only.
+///
+/// - `builder_with_provider(aws-lc-rs)` (SEAM-01 INV-WS-52); TLS 1.3 only, because the workspace builds rustls without
+///   `tls12` (the `tls.s3` row's note);
+/// - no early data and no resumption, so nothing is sent before the handshake proves the server;
+/// - ALPN `http/1.1`;
+/// - the chain is verified against `roots` alone, never the OS trust store (SEAM-01 INV-WS-53); the server name the
+///   caller connects with ([`crate::egress::ServerIdentity::server_name`]) is what the certificate must cover.
+///
+/// # Errors
+/// [`TlsConfigError::Tls`] when `roots` is empty or holds a certificate that is not a usable anchor.
+pub fn client_config(
+    policy: ClientTlsPolicy,
+    roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig, TlsConfigError> {
+    let general = |what: &str| TlsConfigError::Tls(rustls::Error::General(what.to_owned()));
+    match policy {
+        ClientTlsPolicy::External => {
+            let mut store = rustls::RootCertStore::empty();
+            for r in roots {
+                store.add(r.clone()).map_err(|_| {
+                    general("tls.external: a trust anchor is not a usable certificate")
+                })?;
+            }
+            // SEAM-01 INV-WS-53: no OS store and no empty store: an anchor must be named explicitly
+            if store.is_empty() {
+                return Err(general("tls.external: no trust anchor"));
+            }
+            let mut cfg =
+                rustls::ClientConfig::builder_with_provider(Arc::new(provider(EXTERNAL_KX_GROUPS)))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(TlsConfigError::Tls)?
+                    .with_root_certificates(store)
+                    .with_no_client_auth();
+            // SEAM-12 INV-NET-06: no 0-RTT on any nv-stx TLS, client side included
+            cfg.enable_early_data = false;
+            cfg.resumption = rustls::client::Resumption::disabled();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Ok(cfg)
         }
     }
 }

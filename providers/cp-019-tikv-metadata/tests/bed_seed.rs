@@ -291,6 +291,61 @@ fn usage_errors_exit_2() {
     }
 }
 
+/// Bed e2e (S4.2 h): `--principal` seeds the given principal as the credential's principal and the namespace owner
+/// (the DENY half: a value that is not a principal ID is usage, nothing written); without it one is minted (PRESERVE).
+#[test]
+fn principal_flag_seeds_the_given_principal_and_refuses_a_non_principal_id() {
+    let (pd, conns) = pd_stub();
+    let i = inputs("principal-deny", "dev-t1", &pd);
+    let given = PrincipalId::from_bytes([0x50; 16]).unwrap().to_text();
+    let not_principal = NodeId::from_bytes([0x50; 16]).unwrap().to_text();
+    for bad in [not_principal.as_str(), "", "pr_"] {
+        let rec = Recording::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = seed::run_with(argv(&i, &[("--principal", bad)]), &mut out, &mut err, &rec);
+        assert_eq!(code, seed::EXIT_USAGE, "--principal {bad:?}");
+        assert!(rec.0.lock().unwrap().is_empty(), "nothing written");
+    }
+    settle();
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        0,
+        "refused before any connection"
+    );
+    for (tag, extra) in [
+        ("principal-given", vec![("--principal", given.as_str())]),
+        ("principal-minted", vec![]),
+    ] {
+        let i = inputs(tag, "dev-t1", &pd);
+        let rec = Recording::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = seed::run_with(argv(&i, &extra), &mut out, &mut err, &rec);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, seed::EXIT_WRITTEN, "{tag}: {err}");
+        let report: serde_json::Value =
+            serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        let written = rec.0.lock().unwrap();
+        assert_eq!(written.len(), 1, "{tag}");
+        assert_eq!(
+            report["principal"],
+            written[0].principal_id.to_text(),
+            "{tag}"
+        );
+        let f: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&i.emit).unwrap()).unwrap();
+        assert_eq!(f["namespaces"][0]["owner"], report["principal"], "{tag}");
+        if extra.is_empty() {
+            assert_ne!(
+                report["principal"],
+                given.as_str(),
+                "minted, not the given one"
+            );
+        } else {
+            assert_eq!(report["principal"], given.as_str(), "the given principal");
+        }
+    }
+}
+
 #[test]
 fn c5_no_flag_carries_a_secret() {
     // every secret input is a file: the flag table has no flag that takes a secret value
@@ -669,16 +724,25 @@ fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_
     let mirror = nv_stx_metadata::authority::PrincipalMirrorKey { principal: p }
         .encode_in(&scope)
         .unwrap();
+    // SEAM-24 INV-BAK-28: (XO ruling (ii) condition 3) the namespace is created with its BackupCoverage row
+    let coverage = nv_stx_metadata::authority::BackupCoverageKey {
+        namespace: scope.namespace,
+    }
+    .encode_in(&scope)
+    .unwrap();
     let mut want: Vec<&Vec<u8>> = stripes
         .iter()
-        .chain([&k08, &k45, &fence, &mirror])
+        .chain([&k08, &k45, &fence, &mirror, &coverage])
         .collect();
     want.sort();
     let got: Vec<&Vec<u8>> = store.keys().collect();
     assert_eq!(
         got, want,
-        "exactly the credential pair, the 16 stripes, the fence and the mirror row"
+        "exactly the credential pair, the 16 stripes, the fence, the mirror row and the coverage row"
     );
+    let c: nv_stx_metadata::records::backup::BackupCoverage =
+        support::decode(&coverage, &store[&coverage]);
+    assert_eq!(c.first_accepted_seq, None, "created as never accepted");
     let m: nv_stx_metadata::records::principal_mirror::PrincipalMirror =
         support::decode(&mirror, &store[&mirror]);
     assert_eq!((m.generation, m.membership_active().unwrap()), (1, true));
@@ -742,6 +806,17 @@ fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
         .encode_in(&scope)
         .unwrap();
     assert!(inserts.contains(&mirror));
+    // XO ruling (ii) amendment: a namespace that existed before the rule gets no coverage row (no backfill: it reads
+    // Unknown until an operator-decided one), and its re-seed still commits
+    let coverage = nv_stx_metadata::authority::BackupCoverageKey {
+        namespace: scope.namespace,
+    }
+    .encode_in(&scope)
+    .unwrap();
+    assert!(
+        !store.contains_key(&coverage),
+        "a coverage row was backfilled"
+    );
     // a further seed in the same namespace keeps the fence and the principal's mirror row as stored: no second
     // insert of either
     let rec2 = support::credential(scope, p, [0x68; 16], 'E');

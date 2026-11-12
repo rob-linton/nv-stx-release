@@ -461,6 +461,14 @@ impl Flat {
                     let p = f.m("details.con_device_group_changed");
                     f.u(&format!("{p}change"), u64::from(x.change));
                 }
+                Some(Details::LkWriterLockBroken(x)) => {
+                    let p = f.m("details.lk_writer_lock_broken");
+                    f.s(&format!("{p}reason"), &x.reason);
+                    f.u(
+                        &format!("{p}expected_fencing_counter"),
+                        x.expected_fencing_counter,
+                    );
+                }
                 Some(Details::ConSourceChanged(x)) => {
                     let p = f.m("details.con_source_changed");
                     f.b(&format!("{p}source_id"), &x.source_id);
@@ -477,6 +485,81 @@ impl Flat {
                         f.u(&format!("{p}to_role"), u64::from(r));
                     }
                 }
+                Some(Details::ConEnrollmentRequested(x)) => {
+                    let p = f.m("details.con_enrollment_requested");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::ConEnrollmentApproved(x)) => {
+                    let p = f.m("details.con_enrollment_approved");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}action_groups"), &x.action_groups);
+                    f.u(
+                        &format!("{p}unrecognized_count"),
+                        u64::from(x.unrecognized_count),
+                    );
+                }
+                Some(Details::ConEnrollmentDenied(x)) => {
+                    let p = f.m("details.con_enrollment_denied");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                }
+                Some(Details::ConEnrollmentRedeemed(x)) => {
+                    let p = f.m("details.con_enrollment_redeemed");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}delivery"), u64::from(x.delivery));
+                }
+                Some(Details::ConDeviceUpdated(x)) => {
+                    let p = f.m("details.con_device_updated");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}changed_fields"), &x.changed_fields);
+                }
+                Some(Details::ConJobCreated(x)) => {
+                    let p = f.m("details.con_job_created");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.u(&format!("{p}job_kind"), u64::from(x.job_kind));
+                    f.u(&format!("{p}device_count"), u64::from(x.device_count));
+                }
+                Some(Details::ConDevSessionCreated(x)) => {
+                    let p = f.m("details.con_dev_session_created");
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.b(&format!("{p}node_ids"), &x.node_ids);
+                }
+                Some(Details::ConDevSessionOperation(x)) => {
+                    let p = f.m("details.con_dev_session_operation");
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.u(&format!("{p}op"), u64::from(x.op));
+                    if let Some(s) = x.seq {
+                        f.0.push(format!("{p}seq={s}"));
+                    }
+                    f.b(&format!("{p}digest"), &x.digest);
+                }
+                Some(Details::ConStoreRecovered(x)) => {
+                    let p = f.m("details.con_store_recovered");
+                    f.b(&format!("{p}poisoned_boot_id"), &x.poisoned_boot_id);
+                    f.b(&format!("{p}current_boot_id"), &x.current_boot_id);
+                    f.u(&format!("{p}chain_index"), x.chain_index);
+                }
+                Some(Details::ConEnrollmentMismatch(x)) => {
+                    let p = f.m("details.con_enrollment_mismatch");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}expected_fingerprint"), &x.expected_fingerprint);
+                    f.b(
+                        &format!("{p}presented_fingerprint"),
+                        &x.presented_fingerprint,
+                    );
+                }
+                Some(Details::ConEnrollmentExpired(x)) => {
+                    let p = f.m("details.con_enrollment_expired");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.u(&format!("{p}observed_by"), u64::from(x.observed_by));
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -490,6 +573,25 @@ impl Flat {
                     );
                     f.t(&format!("{p}unchanged"), x.unchanged);
                     f.u(&format!("{p}initiator"), u64::from(x.initiator));
+                }
+                Some(Details::DepUpgradePlanned(x)) => {
+                    let p = f.m("details.dep_upgrade_planned");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}upgrade_id"), &x.upgrade_id);
+                    f.b(&format!("{p}from_digest"), &x.from_digest);
+                    f.b(&format!("{p}to_digest"), &x.to_digest);
+                }
+                Some(Details::DepUpgradeStarted(x)) => {
+                    let p = f.m("details.dep_upgrade_started");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}upgrade_id"), &x.upgrade_id);
+                    f.b(&format!("{p}from_digest"), &x.from_digest);
+                    f.b(&format!("{p}to_digest"), &x.to_digest);
+                    f.t(&format!("{p}drain_required"), x.drain_required);
                 }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
@@ -515,6 +617,20 @@ impl Flat {
                     f.u(
                         &format!("{p}unreadable_skipped"),
                         u64::from(x.unreadable_skipped),
+                    );
+                }
+                Some(Details::TelObservabilityConfigChanged(x)) => {
+                    let p = f.m("details.tel_observability_config_changed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.s(&format!("{p}document_sha256"), &x.document_sha256);
+                    f.u(&format!("{p}sink_count"), u64::from(x.sink_count));
+                    f.u(
+                        &format!("{p}audit_sink_count"),
+                        u64::from(x.audit_sink_count),
                     );
                 }
                 Some(Details::MgtAccountCreated(x) | Details::MgtAccountDisabled(x)) => {
@@ -556,6 +672,12 @@ impl Flat {
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
                 }
+                Some(Details::IoObjectWithdrawn(x)) => {
+                    let p = f.m("details.io_object_withdrawn");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                    f.b(&format!("{p}withdrawn_by"), &x.withdrawn_by);
+                }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
                     f.b(&format!("{p}segment_id"), &x.segment_id);
@@ -564,6 +686,12 @@ impl Flat {
                     f.u(&format!("{p}reason_code"), u64::from(x.reason_code));
                     f.b(&format!("{p}commit_id"), &x.commit_id);
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                }
+                Some(Details::IoPublicationSuperseded(x)) => {
+                    let p = f.m("details.io_publication_superseded");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.u(&format!("{p}unadmitted"), u64::from(x.unadmitted));
                 }
                 Some(Details::ExtInstallationActivating(x)) => {
                     let p = f.m("details.ext_installation_activating");
@@ -578,6 +706,49 @@ impl Flat {
                     f.b(&format!("{p}artifact"), &x.artifact);
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtInstallationDisabled(x)) => {
+                    let p = f.m("details.ext_installation_disabled");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.u(&format!("{p}old_revision"), x.old_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.e(&format!("{p}desired_state"), x.desired_state);
+                }
+                Some(Details::ExtInstallationEnabled(x)) => {
+                    let p = f.m("details.ext_installation_enabled");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.u(&format!("{p}old_revision"), x.old_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.e(&format!("{p}desired_state"), x.desired_state);
+                }
+                Some(Details::ExtPackageStagedRemoved(x)) => {
+                    let p = f.m("details.ext_package_staged_removed");
+                    f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
+                    f.u(&format!("{p}size_bytes"), x.size_bytes);
+                    f.e(&format!("{p}origin"), x.origin);
+                    f.b(&format!("{p}initiator_id"), &x.initiator_id);
+                    f.s(&format!("{p}package_name"), &x.package_name);
+                    f.s(&format!("{p}package_version"), &x.package_version);
+                    f.s(&format!("{p}publisher_key_id"), &x.publisher_key_id);
+                }
+                Some(Details::ExtInstallationRemoved(x)) => {
+                    let p = f.m("details.ext_installation_removed");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
+                    f.e(&format!("{p}prior_state"), x.prior_state);
+                    f.e(&format!("{p}teardown"), x.teardown);
+                }
+                Some(Details::ExtInstallationRevoked(x)) => {
+                    let p = f.m("details.ext_installation_revoked");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
+                    f.e(&format!("{p}prior_state"), x.prior_state);
+                    f.u(&format!("{p}revocation_floor"), x.revocation_floor);
+                    f.e(&format!("{p}mode"), x.mode);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
@@ -675,6 +846,61 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         assert!(
             v.get(name).is_some_and(is_refusal),
             "{name}: missing from the vectors"
+        );
+    }
+}
+
+/// CT-TEL-60 (S6.23 D2-3; the SEAM-18 owner's rule of 10 November 2026): `io.object.withdrawn`'s `withdrawn_by` is
+/// absent iff a blind withdraw-only DELETE made the withdrawal; present, it is the DELETE's own 16-byte commit, never the
+/// withdrawn `commit_id`. Pinned by name so dropping a vector from the reference and the file together turns this red,
+/// and checked on both codec directions.
+#[test]
+fn ct_tel_60_withdrawn_by_absent_or_another_commit() {
+    let v = vectors();
+    let event = |name: &str| -> AuditEvent {
+        let c = v.get(name).unwrap_or_else(|| panic!("no vector {name}"));
+        assert!(!is_refusal(c), "{name}: a golden");
+        decode(&c.bytes)
+            .unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()))
+            .event()
+            .clone()
+    };
+    fn withdrawn(e: &mut AuditEvent) -> &mut proto::IoObjectWithdrawn {
+        match e.details.as_mut().and_then(|d| d.details.as_mut()) {
+            Some(Details::IoObjectWithdrawn(w)) => w,
+            other => panic!("not io.object.withdrawn: {other:?}"),
+        }
+    }
+    // ALLOW: present and another commit (delete_current's path)
+    let mut by = event("kind-io-object-withdrawn");
+    let present = withdrawn(&mut by).clone();
+    assert_eq!(present.withdrawn_by.len(), 16);
+    assert_ne!(present.withdrawn_by, present.commit_id);
+    assert!(encode(&by).is_ok(), "present, another commit: encodes");
+    // ALLOW: absent (the blind withdraw-only DELETE's form)
+    let mut blind = event("kind-io-object-withdrawn-blind");
+    assert!(withdrawn(&mut blind).withdrawn_by.is_empty());
+    assert!(encode(&blind).is_ok(), "absent: encodes");
+    // DENY: present and equal to commit_id, and present but not 16 bytes, refused by both directions
+    for (name, value) in [
+        ("refuse-withdrawn-by-itself", present.commit_id.clone()),
+        ("refuse-withdrawn-by-short", vec![1; 15]),
+    ] {
+        let c = v
+            .get(name)
+            .unwrap_or_else(|| panic!("{name}: missing from the vectors"));
+        assert!(is_refusal(c), "{name}: a refusal");
+        assert_eq!(
+            decode(&c.bytes).err().map(|e| e.reason()),
+            Some("Invalid(details.withdrawn_by)".to_owned()),
+            "{name}: decode"
+        );
+        let mut e = blind.clone();
+        withdrawn(&mut e).withdrawn_by = value;
+        assert_eq!(
+            encode(&e).err().map(|e| e.reason()),
+            Some("Invalid(details.withdrawn_by)".to_owned()),
+            "{name}: encode"
         );
     }
 }

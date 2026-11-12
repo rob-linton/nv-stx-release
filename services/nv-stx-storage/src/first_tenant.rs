@@ -1,8 +1,8 @@
 //! P9 9b-2: storage's first-tenant driver, the one listed product caller of the kernel's bootstrap funnel (check-layers
 //! `BOOTSTRAP_CALLERS`). It turns a configured statement into CP-019's start decision:
-//! 1. [`check_statement`]: a statement in its window is held verified; an expired one whose signature, signer and
-//!    binding still verify is held by its payload digest only (`verify_bootstrap_digest`, XO ruling of 10 November
-//!    2026); any other refusal ends the start.
+//! 1. `crate::product_start::check_statement` (the start's step 4): a statement in its window is held verified; an
+//!    expired one whose signature, signer and binding still verify is held by its payload digest only
+//!    (`verify_bootstrap_digest`, XO ruling of 10 November 2026); any other refusal ends the start.
 //! 2. [`run`]: the kernel mints the system-scope [`ClusterBootstrapGrant`](nv_stx_types::context::ClusterBootstrapGrant)
 //!    for this admitted storage instance and that digest, which becomes the `ClusterBootstrap` scope; a current
 //!    statement draws the first tenant's pair (the funnel) and claims the latch, and an expired one is a no-op only
@@ -10,70 +10,258 @@
 //!    latched` with the latched `tenant` and `namespace`: the catalog's `endpoints[].front` row is armed from that
 //!    pair after bootstrap, never before (XO ruling of 10 November 2026, option (a); CP-019 `check_front`).
 //!
-//! The generic storage start has no metadata authority yet (the product MetaHost is P6), so the start does not call
-//! [`run`] until then; a configured expired statement is still refused there (fail closed: no latch can be read).
-#![allow(
-    dead_code,
-    reason = "the product start calls it with the product MetaHost (P6); CP-019 and the kernel test the halves"
-)]
+//! S1.23 P6 wiring: the product start ([`start`]) and the `check-front` subcommand ([`front`]) run on the product META
+//! host's store (`crate::product_meta`), as this admitted storage instance: its own admission, from the decision the
+//! start verified at the synchronised kernel clock ([`StartAdmission`]), is the only live answer the kernel's mint
+//! asks for.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::first_tenant::{
-    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, first_tenant_start,
+    BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front, first_tenant_start,
+    read_latch,
 };
-use nv_stx_errors::Deadline;
-use nv_stx_identity::bootstrap::{
-    BootstrapError, VerifiedBootstrap, verify_bootstrap, verify_bootstrap_digest,
-};
-use nv_stx_identity::trust::VerifiedTrustBundle;
-use nv_stx_kernel::authority::{LiveAuthority, LocalService};
+use nv_stx_errors::{Deadline, md};
+use nv_stx_identity::service_identity::ServiceIdentity;
+use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
 use nv_stx_kernel::bootstrap::{draw_first_tenant_ids, mint_cluster_bootstrap_grant};
+use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
-use nv_stx_types::id::{CommitId, IdEntropy, NamespaceId, TenantId};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::context::{AdmissionRef, BucketContext};
+use nv_stx_types::generation::{AdmissionGeneration, EndpointGeneration};
+use nv_stx_types::id::{
+    AdmissionId, BucketId, CommitId, CommitKind, EndpointId, IdEntropy, NamespaceId, TenantId,
+};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
-/// A configured statement after its check.
-pub(crate) enum Checked {
-    /// Verified in its window.
-    Current(VerifiedBootstrap),
-    /// Expired, every other check passed: its payload digest only.
-    Expired([u8; 32]),
-}
+use crate::config::StorageConfig;
+use crate::exec::entropy::OsEntropy;
+use crate::product_start::Checked;
 
-impl Checked {
-    fn digest(&self) -> [u8; 32] {
-        match self {
-            Checked::Current(v) => v.payload_digest(),
-            Checked::Expired(d) => *d,
-        }
+/// The budget of one first-tenant step: the start's claim or resume, or one `check-front` latch read.
+const STEP_BUDGET: Duration = Duration::from_secs(10);
+
+/// A product start's live view (no admission feed exists yet): only this instance's own admission, from the decision
+/// `crate::product_start` verified at the synchronised kernel clock; it answers no other instance, namespace, endpoint
+/// or bucket.
+pub(crate) struct StartAdmission(AdmissionRef);
+
+impl LiveAuthority for StartAdmission {
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        // SEAM-13 INV-ID-09: only the instance the verified decision names; every other is unadmitted
+        (*service == self.0.service).then_some(self.0)
+    }
+    fn namespace(&self, _: &NamespaceScope) -> Option<LiveNamespace> {
+        None
+    }
+    fn endpoint(&self, _: &NamespaceScope, _: EndpointId) -> Option<EndpointGeneration> {
+        None
+    }
+    fn bucket(&self, _: &NamespaceScope, _: BucketId) -> Option<BucketContext> {
+        None
     }
 }
 
-/// Step 1 at the caller's synchronised time `now_ms`.
+/// This storage instance and its live view, from `admission` (the verified decision's).
+pub(crate) fn as_admitted(admission: AdmissionRef) -> (LocalService, StartAdmission) {
+    (
+        LocalService {
+            issuer: admission.service,
+            admission,
+        },
+        StartAdmission(admission),
+    )
+}
+
+/// The storage admission `si`'s verified decision names.
 ///
 /// # Errors
-/// Every [`BootstrapError`] of [`verify_bootstrap`] but `Expired`, and for an expired statement every error of
-/// [`verify_bootstrap_digest`].
-pub(crate) fn check_statement(
-    bytes: &[u8],
-    bundle: &VerifiedTrustBundle,
-    now_ms: u64,
-) -> Result<Checked, BootstrapError> {
-    match verify_bootstrap(bytes, bundle, now_ms) {
-        Ok(v) => Ok(Checked::Current(v)),
-        // an expired statement is never acted on (XO ruling, 10 November 2026): its digest may only match a latch
-        Err(BootstrapError::Expired) => {
-            Ok(Checked::Expired(verify_bootstrap_digest(bytes, bundle)?))
-        }
-        Err(e) => Err(e),
+/// An all-zero admission ID or a zero generation (a decision the identity load would not have verified).
+pub(crate) fn own_admission(si: &ServiceIdentity) -> Result<AdmissionRef, String> {
+    Ok(AdmissionRef {
+        admission: AdmissionId::from_bytes(si.admission_id())
+            .map_err(|_| "the verified decision's admission ID is all zero".to_owned())?,
+        generation: AdmissionGeneration::new(si.admission_generation())
+            .ok_or("the verified decision's generation is 0")?,
+        service: ServiceInstanceRef {
+            node: si.node_id(),
+            role: ServiceRole::Storage,
+        },
+    })
+}
+
+/// The `check-front` run (S1.23 P6) for the storage config `cfg`: [`front`] on the product META host's store, through
+/// [`latch_reader`].
+///
+/// # Errors
+/// Any step that could not run: [`front_report`] makes it `front: unchecked <reason>`.
+pub(crate) async fn check_front_run(
+    cfg: &StorageConfig,
+    tenant: TenantId,
+    namespace: NamespaceId,
+) -> Result<Result<(), FrontRefusal>, String> {
+    let (store, admission, checked) = latch_reader(cfg).await?;
+    front(&store, admission, &checked, tenant, namespace).await
+}
+
+/// The `read-latch` run (S1.23 P6, nv-stx8's launcher contract) for the storage config `cfg`: [`latched`] on the
+/// product META host's store, through [`latch_reader`].
+///
+/// # Errors
+/// Any step that could not run: [`latch_report`] makes it `latch: unchecked <reason>`.
+pub(crate) async fn read_latch_run(cfg: &StorageConfig) -> Result<Option<BootstrapLatch>, String> {
+    let (store, admission, checked) = latch_reader(cfg).await?;
+    latched(&store, admission, &checked).await
+}
+
+/// What `check-front` and `read-latch` read the latch with, for the storage config `cfg` as the product start reads
+/// it: the synchronised kernel clock, storage's product identity and meta-plane credential, the configured statement
+/// (current or expired: only its digest names the grant), this instance's own admission, and the product META host's
+/// store alone (`product_meta::connect`). It installs no ring and writes nothing, so it can run beside the service.
+async fn latch_reader(
+    cfg: &StorageConfig,
+) -> Result<(TikvAuthority, AdmissionRef, Checked), String> {
+    let store = cfg
+        .identity_store
+        .as_ref()
+        .ok_or("no [identity.store]: not a product storage configuration")?;
+    let statement = store
+        .bootstrap_statement
+        .as_ref()
+        .ok_or("no identity.store.bootstrap_statement: nothing names the latch")?;
+    let (now_ms, _) = crate::product_start::synced_clock();
+    if now_ms == 0 {
+        return Err("the kernel clock is unsynchronised (SEAM-06 OD-LK-25 widened)".to_owned());
     }
+    let meta = store.meta.as_ref().ok_or(
+        "no identity.store meta-plane credential: the latch is read through the META host",
+    )?;
+    // the product start's own loads (`product_start::check`): the service identity once, then the META identity half
+    let (_, si) = crate::acceptor::Identity::load_product_with_source(
+        store,
+        crate::product_start::synced_clock,
+        "kernel-synced",
+    )
+    .map_err(|e| format!("product identity refused: {e}"))?;
+    let id = crate::product_meta::identity(si, meta, now_ms).map_err(|e| e.to_string())?;
+    let checked = crate::product_start::read_statement(statement, id.service.bundle(), now_ms)?;
+    let admission = own_admission(&id.service)?;
+    let authority = crate::product_meta::connect(cfg, &id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((authority, admission, checked))
+}
+
+fn step_deadline() -> Deadline {
+    Deadline::after(Instant::now(), STEP_BUDGET)
+}
+
+fn fresh_commit() -> Result<CommitId, String> {
+    ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
+        .map_err(|e| format!("first-tenant CommitId not drawn: {e:?}"))
+}
+
+/// Why the first-tenant step refused the start, with its exit class (SEAM-19: 78 never restarted, 70 internal).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartRefused {
+    /// A decision a restart cannot change (exit 78): this instance's admission no longer holds at the claim, or
+    /// CP-019 answers `MD_CONFLICT` (another statement's latch, or an expired statement no latch records).
+    Config(String),
+    /// Anything else (exit 70): the store unreachable or failing, the CSPRNG, an answer CP-019 never gives.
+    Internal(String),
+}
+
+impl core::fmt::Display for StartRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Config(s) | Self::Internal(s) => f.write_str(s),
+        }
+    }
+}
+
+/// The product start's first-tenant step (P6): [`run`] on `authority` (the product META host's store), with the OS
+/// CSPRNG and a fresh CommitId, as the storage instance `admitted` answers for. `admitted` is the own-admission probe
+/// (`acceptor::OwnAdmission::admitted_now`, `own_admission::admitted_at` at the identity's clock and revocation
+/// source), asked immediately before the claim: the latch write is irreversible, so an admission that expired or was
+/// revoked since the start's identity check claims nothing.
+///
+/// # Errors
+/// [`StartRefused::Config`] when `admitted` answers `None` (nothing is written), and [`run`]'s.
+pub(crate) async fn start<A: MetadataAuthority>(
+    authority: &A,
+    admitted: &dyn Fn() -> Option<AdmissionRef>,
+    checked: &Checked,
+) -> Result<StartOutcome, StartRefused> {
+    let commit = fresh_commit().map_err(StartRefused::Internal)?;
+    // SEAM-13 INV-ID-01: no first-tenant latch without a current admission, re-verified at the claim (XO ruling, MED-1)
+    let Some(admission) = admitted() else {
+        return Err(StartRefused::Config(
+            "first tenant: this storage instance's admission no longer holds; nothing is claimed"
+                .to_owned(),
+        ));
+    };
+    let (local, live) = as_admitted(admission);
+    run(
+        authority,
+        &live,
+        &local,
+        checked,
+        &mut OsEntropy::new(),
+        commit,
+        step_deadline(),
+    )
+    .await
+}
+
+/// `check-front`'s check (P6): the front row's pair against the latch on `authority`, read under the
+/// `ClusterBootstrap` scope the kernel mints for the storage instance `admission` names and the configured statement's
+/// digest (the read writes nothing, so its CommitId is never recorded).
+///
+/// # Errors
+/// The grant refused or the latch not read: [`front_report`] makes it `front: unchecked`, never a verdict code.
+pub(crate) async fn front<A: MetadataAuthority>(
+    authority: &A,
+    admission: AdmissionRef,
+    checked: &Checked,
+    tenant: TenantId,
+    namespace: NamespaceId,
+) -> Result<Result<(), FrontRefusal>, String> {
+    let latch = latched(authority, admission, checked).await?;
+    Ok(check_front(latch.as_ref(), tenant, namespace))
+}
+
+/// `read-latch`'s read (P6; nv-stx's condition: the launcher takes the first pair from the latch record through a
+/// CP-019 read, never from a log line): the latch on `authority` (CP-019 `read_latch`), read under the
+/// `ClusterBootstrap` scope the kernel mints for the storage instance `admission` names and the configured statement's
+/// digest (the read writes nothing, so its CommitId is never recorded); `None` when nothing is latched yet.
+///
+/// # Errors
+/// The grant refused or the latch not read: [`latch_report`] makes it `latch: unchecked`, never a verdict code.
+pub(crate) async fn latched<A: MetadataAuthority>(
+    authority: &A,
+    admission: AdmissionRef,
+    checked: &Checked,
+) -> Result<Option<BootstrapLatch>, String> {
+    let (local, live) = as_admitted(admission);
+    let deadline = step_deadline();
+    let grant =
+        mint_cluster_bootstrap_grant(&live, &local, checked.digest(), fresh_commit()?, deadline)
+            .map_err(|e| format!("bootstrap grant refused: {e:?}"))?;
+    let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
+    read_latch(authority, &scope)
+        .await
+        .map_err(|e| format!("latch not read: {}", e.code()))
 }
 
 /// Step 2 (module docs). `commit` is the CommitId this attempt's latch would record; `entropy` the OS CSPRNG.
 ///
 /// # Errors
-/// A refusal reason for the start: the kernel's grant refused (not an admitted storage instance), the draw failed,
-/// or CP-019's decision (`MD_CONFLICT` for another statement's latch or an unlatched expired statement).
+/// [`StartRefused::Config`]: the kernel's grant refused (not an admitted storage instance), or CP-019's `MD_CONFLICT`
+/// (another statement's latch or an unlatched expired statement). [`StartRefused::Internal`]: the draw failed, any
+/// other store error.
 pub(crate) async fn run<A: MetadataAuthority>(
     authority: &A,
     live: &dyn LiveAuthority,
@@ -82,16 +270,19 @@ pub(crate) async fn run<A: MetadataAuthority>(
     entropy: &mut impl IdEntropy,
     commit: CommitId,
     deadline: Deadline,
-) -> Result<StartOutcome, String> {
+) -> Result<StartOutcome, StartRefused> {
     let digest = checked.digest();
-    let grant = mint_cluster_bootstrap_grant(live, local, digest, commit, deadline)
-        .map_err(|e| format!("first-tenant bootstrap grant refused: {e:?}"))?;
+    let grant =
+        mint_cluster_bootstrap_grant(live, local, digest, commit, deadline).map_err(|e| {
+            StartRefused::Config(format!("first-tenant bootstrap grant refused: {e:?}"))
+        })?;
     let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
     let statement = match checked {
         Checked::Current(_) => {
             // SEAM-02 INV-DM-32: the pair is drawn once per attempt; a resume answers the latched pair instead
-            let ids = draw_first_tenant_ids(entropy)
-                .map_err(|e| format!("first-tenant IDs not drawn: {e:?}"))?;
+            let ids = draw_first_tenant_ids(entropy).map_err(|e| {
+                StartRefused::Internal(format!("first-tenant IDs not drawn: {e:?}"))
+            })?;
             StartStatement::Current(BootstrapLatch {
                 statement_digest: digest,
                 tenant: ids.tenant,
@@ -104,7 +295,15 @@ pub(crate) async fn run<A: MetadataAuthority>(
     };
     let outcome = first_tenant_start(authority, &scope, &statement)
         .await
-        .map_err(|e| format!("first-tenant start refused: {}", e.code()))?;
+        .map_err(|e| {
+            let why = format!("first-tenant start refused: {}", e.code());
+            // a latch of another statement, or an expired statement no latch records: no restart changes it (78)
+            if e.code() == md::MD_CONFLICT {
+                StartRefused::Config(why)
+            } else {
+                StartRefused::Internal(why)
+            }
+        })?;
     let (kind, tenant, namespace) = match (&outcome, &statement) {
         (StartOutcome::Claimed, StartStatement::Current(l)) => ("claimed", l.tenant, l.namespace),
         (StartOutcome::Resumed { tenant, namespace }, _) => ("resumed", *tenant, *namespace),
@@ -113,7 +312,9 @@ pub(crate) async fn run<A: MetadataAuthority>(
         }
         // CP-019 answers `Claimed` only for a current statement
         (StartOutcome::Claimed, StartStatement::Expired { .. }) => {
-            return Err("first-tenant start: Claimed for an expired statement".to_owned());
+            return Err(StartRefused::Internal(
+                "first-tenant start: Claimed for an expired statement".to_owned(),
+            ));
         }
     };
     // XO ruling of 10 November 2026, option (a): the launcher arms the catalog's `endpoints[].front` row from this
@@ -131,8 +332,8 @@ pub(crate) async fn run<A: MetadataAuthority>(
 /// a launcher signs the catalog generation whose `endpoints[].front` row names the first tenant, storage checks that
 /// pair against its own latch (CP-019 `check_front_against_latch`). It is a storage subcommand, never a standalone
 /// tool: only the kernel mints the `ClusterBootstrap` scope the read needs, for this admitted instance (the funnel).
-/// This is its pure half: name, flags, argument parsing, the output line and the exit codes. The run needs the product
-/// MetaHost and is wired with P6. The name, the three flags, the line and the codes are a contract with #1834.
+/// This is its pure half: name, flags, argument parsing, the output line and the exit codes; [`front`] is the check and
+/// `main`'s `check_front` the run (P6). The name, the three flags, the line and the codes are a contract with #1834.
 pub(crate) const CHECK_FRONT: &str = "check-front";
 
 /// Exit code of `check-front` when the row names the latched pair.
@@ -213,6 +414,44 @@ pub(crate) fn front_report(checked: &Result<Result<(), FrontRefusal>, String>) -
             FRONT_OTHER_NAMESPACE,
         ),
         Err(reason) => (format!("front: unchecked {reason}"), FRONT_UNCHECKED),
+    }
+}
+
+/// The `read-latch` subcommand (S1.23 P6, nv-stx8's launcher contract; nv-stx's condition (a)): the launcher learns
+/// the latched first pair, to initialise the pool allocation and arm the catalog's `endpoints[].front` row, from the
+/// latch record through CP-019 ([`latched`]), never from a log line (a log line is diagnostics, not a contract). Like
+/// `check-front` it is a storage subcommand, since only the kernel mints the `ClusterBootstrap` scope the read needs.
+/// The name, the flag, the line and the codes are a contract with the launcher.
+pub(crate) const READ_LATCH: &str = "read-latch";
+
+/// Exit code of `read-latch` when a statement holds the latch: `latch: <tn_…> <ns_…>`.
+pub(crate) const LATCH_HELD: i32 = 0;
+/// Exit code of `read-latch` when nothing is latched yet: `latch: none`.
+pub(crate) const LATCH_NONE: i32 = 3;
+/// Exit code when the latch could not be read (bad arguments, a refused grant, no store): `latch: unchecked <reason>`.
+pub(crate) const LATCH_UNCHECKED: i32 = 1;
+
+/// Parses the arguments after `read-latch`: exactly `--config <path>`.
+///
+/// # Errors
+/// A missing, repeated or unknown flag, or a flag without its value.
+pub(crate) fn parse_read_latch(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [flag, path] if flag == "--config" => Ok(PathBuf::from(path)),
+        [flag] if flag == "--config" => Err("--config needs a value".to_owned()),
+        [] => Err("--config is required".to_owned()),
+        _ => Err("read-latch takes exactly --config <path>".to_owned()),
+    }
+}
+
+/// The one output line and the exit code of `read-latch`: `latch: <tn_…> <ns_…>` ([`LATCH_HELD`]), `latch: none`
+/// ([`LATCH_NONE`]); a read that could not run is `latch: unchecked <reason>` ([`LATCH_UNCHECKED`]). The pair is
+/// printed in its public text forms only; the statement digest and every key stay unprinted.
+pub(crate) fn latch_report(read: &Result<Option<BootstrapLatch>, String>) -> (String, i32) {
+    match read {
+        Ok(Some(l)) => (format!("latch: {} {}", l.tenant, l.namespace), LATCH_HELD),
+        Ok(None) => ("latch: none".to_owned(), LATCH_NONE),
+        Err(reason) => (format!("latch: unchecked {reason}"), LATCH_UNCHECKED),
     }
 }
 
@@ -339,6 +578,52 @@ mod check_front_tests {
             argv(&["--config", "/c", "--tenant", &t, "--namespace"]),
         ] {
             assert!(parse_check_front(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // ---- `read-latch` (nv-stx8's launcher contract): one test per exit code, and the parser ----
+
+    #[test]
+    fn read_latch_exit_0_prints_the_latched_pair_in_public_text_only() {
+        let l = latched();
+        let (line, code) = latch_report(&Ok(Some(latched())));
+        assert_eq!(code, 0);
+        assert_eq!(line, format!("latch: {} {}", l.tenant, l.namespace));
+        let mut words = line.split(' ');
+        assert_eq!(words.next(), Some("latch:"));
+        assert!(words.next().unwrap().starts_with("tn_"));
+        assert!(words.next().unwrap().starts_with("ns_"));
+        assert_eq!(words.next(), None, "the digest is never printed");
+    }
+
+    #[test]
+    fn read_latch_exit_3_nothing_latched() {
+        assert_eq!(latch_report(&Ok(None)), ("latch: none".to_owned(), 3));
+    }
+
+    #[test]
+    fn read_latch_exit_1_unchecked_is_neither_verdict() {
+        let (line, code) = latch_report(&Err("latch not read: MD_UNAVAILABLE".to_owned()));
+        assert_eq!(line, "latch: unchecked latch not read: MD_UNAVAILABLE");
+        assert_eq!(code, 1);
+        assert!(![LATCH_HELD, LATCH_NONE].contains(&code));
+    }
+
+    #[test]
+    fn read_latch_takes_exactly_config() {
+        assert_eq!(
+            parse_read_latch(&argv(&["--config", "/etc/s.json"])).unwrap(),
+            PathBuf::from("/etc/s.json")
+        );
+        assert_eq!(READ_LATCH, "read-latch");
+        for bad in [
+            argv(&[]),
+            argv(&["--config"]),
+            argv(&["--cfg", "/c"]),
+            argv(&["--config", "/c", "--config", "/d"]),
+            argv(&["--config", "/c", "--tenant", "tn_x"]),
+        ] {
+            assert!(parse_read_latch(&bad).is_err(), "{bad:?}");
         }
     }
 }
