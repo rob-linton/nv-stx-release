@@ -68,6 +68,9 @@ pub mod route;
 pub mod scc;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
+/// Role and provider upgrades, served for `native-dependency` only (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b):
+/// `/v1/system/service-upgrades`.
+pub mod service_upgrade;
 /// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.
 pub mod support_bundle;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.

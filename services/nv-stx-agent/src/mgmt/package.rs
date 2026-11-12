@@ -4056,6 +4056,8 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
     }
 }
 
+/// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
+pub(crate) mod service_upgrades;
 pub(crate) mod staged_manifest;
 pub(crate) mod staged_remove;
 

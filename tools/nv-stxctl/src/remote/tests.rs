@@ -785,6 +785,14 @@ fn cli_calls_resolve_to_their_operations() {
         ("plugins uploads delete", client.delete(PU).unwrap()),
         ("plugins install", client.install_head(key, 2).unwrap()),
         (
+            "service-upgrades plan",
+            client.service_upgrade_plan_head(key, 2).unwrap(),
+        ),
+        (
+            "service-upgrades start",
+            client.service_upgrade_start(OP, key).unwrap(),
+        ),
+        (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
         ),
@@ -1379,6 +1387,175 @@ fn plugins_install_sends_the_v1_body_under_its_key() {
             assert_eq!(
                 key_lines(&err),
                 [install_replay_line(&sent, INSTALL_DIGEST, "cp-020", 3).as_str()]
+            );
+        }
+    }
+}
+
+/// Runs `command` once against a double answering `answer`: (exit code, stdout, stderr, the request bytes).
+fn run_once(tag: &str, command: Command, answer: (u16, String)) -> (u8, String, String, Vec<u8>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve_trust(cfg, vec![Some(answer)]);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = command;
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+        req,
+    )
+}
+
+/// `service-upgrades plan` (S2.2 task 7b). The verb parses with and without `--idempotency-key`; a malformed digest,
+/// an invalid key and `--instance` on it are usage errors. It sends `POST /v1/system/service-upgrades` with the session
+/// token, the key given (or a generated `ik_…` one), the JSON Content-Type and exactly the native-dependency body, which
+/// the server's own strict `ServiceUpgradePlanRequest` reads. The 201 exits 0 with the body on stdout.
+#[test]
+fn service_upgrades_plan_sends_the_native_dependency_body_under_its_key() {
+    use nv_stx_mgmt_api::service_upgrade::ServiceUpgradePlanRequest;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let plan = |key: Option<&str>| Command::ServiceUpgradePlan {
+        artifact: INSTALL_DIGEST.to_owned(),
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(
+        parse(&["service-upgrades", "plan", INSTALL_DIGEST]),
+        Ok(plan(None))
+    );
+    assert_eq!(
+        parse(&[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--idempotency-key",
+            "ik_service_key_000001"
+        ]),
+        Ok(plan(Some("ik_service_key_000001")))
+    );
+    for bad in [
+        &["service-upgrades", "plan", "sha256:XYZ"][..],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--idempotency-key",
+            "short",
+        ],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let planned = r#"{"upgrade_id":"op_x","state":"planned"}"#;
+    for (key, tag) in [(Some("ik_service_key_000001"), "su-key"), (None, "su-gen")] {
+        let (code, out, err, req) = run_once(tag, plan(key), (201, planned.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/service-upgrades HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert_eq!(operation_of(&text), "system.service_upgrades.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "artifact_kind": "native-dependency",
+                "staged_artifact_digest": INSTALL_DIGEST,
+            })
+        );
+        let parsed: ServiceUpgradePlanRequest = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            parsed.artifact_kind,
+            nv_stx_types::ArtifactKind::NativeDependency
+        );
+        assert_eq!((code, out.as_str()), (0, planned), "{err}");
+        assert!(key_lines(&err).is_empty(), "{err}");
+    }
+}
+
+/// `service-upgrades start` (S2.2 task 7b). The verb parses with and without `--idempotency-key`; a malformed upgrade
+/// ID is a usage error. It sends `POST /v1/system/service-upgrades/{upgrade_id}/start` with the session token, the key
+/// and no body. The 202 exits 0 with the body on stdout; a refusal exits non-zero and ends with the key line naming the
+/// replay.
+#[test]
+fn service_upgrades_start_sends_no_body_under_its_key() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let start = |key: Option<&str>| Command::ServiceUpgradeStart {
+        upgrade_id: OP.to_owned(),
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(parse(&["service-upgrades", "start", OP]), Ok(start(None)));
+    assert_eq!(
+        parse(&[
+            "service-upgrades",
+            "start",
+            OP,
+            "--idempotency-key",
+            "ik_service_key_000002"
+        ]),
+        Ok(start(Some("ik_service_key_000002")))
+    );
+    assert!(parse(&["service-upgrades", "start", "op_X/../x"]).is_err());
+    let started = r#"{"upgrade_id":"op_x","state":"installing"}"#;
+    let refused = r#"{"type":"about:blank","title":"t","status":409,"detail_code":"ERR_FAILED_PREREQUISITE"}"#;
+    for (key, answer, tag) in [
+        (Some("ik_service_key_000002"), (202, started), "su-start"),
+        (None, (409, refused), "su-start-409"),
+    ] {
+        let (code, out, err, req) = run_once(tag, start(key), (answer.0, answer.1.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with(&format!(
+                "POST /v1/system/service-upgrades/{OP}/start HTTP/1.1\r\n"
+            )),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-length: 0"));
+        assert!(body.is_empty(), "{body}");
+        assert_eq!(operation_of(&text), "system.service_upgrades.start");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_str()), (0, started), "{err}");
+            assert!(key_lines(&err).is_empty(), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            assert_eq!(
+                key_lines(&err),
+                [format!(
+                    "idempotency key: {sent} (replay: nv-stxctl ... service-upgrades start {OP} --idempotency-key {sent})"
+                )
+                .as_str()]
             );
         }
     }

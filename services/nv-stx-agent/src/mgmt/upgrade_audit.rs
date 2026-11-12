@@ -16,6 +16,13 @@
 //!   replay under the same `Idempotency-Key` write no event (the `mgt.trust.updated` pattern).
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 //!
+//! Native-dependency service upgrades (S2.2 task 7b; [`service_audit_record`]) reuse the two kinds: the plan's
+//! `dep.upgrade.planned` (action 85, `system.service_upgrades.create`) and the start's `dep.upgrade.started` (action
+//! 86, `system.service_upgrades.start`), each in the batch of the upgrade's `0x0040` operation record and its `0x0042`
+//! idempotency record. The target is `service_upgrade` and its operation ID; `from_digest` is all zero (nothing is
+//! replaced), `to_digest` the staged artifact, `drain_required` false. The helper's outcome is journalled without an
+//! audit record (like a core upgrade's completion today; `dep.helper.*` is owed).
+//!
 //! The local verb (`nv-stxctl core update`, `POST /local/v1/core/update` on `agent.admin.local`, [`Asker::LocalRoot`];
 //! #upgrade-audit review LOW-1): it plans and starts in one call, so its one `0x8041` record is `started` (no
 //! `planned` record is journalled; [`crate::mgmt::package::PackageHost::start_core_update`]) and it writes ONE
@@ -51,6 +58,14 @@ pub(crate) const ACTION_UPGRADES_START: u32 = 78;
 /// `action` of the local verb's `dep.upgrade.started`: MGT audit_code 79, `local.core.update` (the next free code;
 /// not a registry row, as `local.trust.reprovision`'s 12; the SEAM-17 §3.2 row is owed by the seam owner).
 pub(crate) const ACTION_LOCAL_CORE_UPDATE: u32 = 79;
+/// `action` of a native-dependency service upgrade's `dep.upgrade.planned`: SEAM-17's MGT audit_code 85,
+/// `system.service_upgrades.create` (S2.2 task 7b; 83 and 84 are the recovery routes').
+pub(crate) const ACTION_SERVICE_UPGRADES_CREATE: u32 = 85;
+/// `action` of a native-dependency service upgrade's `dep.upgrade.started`: MGT audit_code 86,
+/// `system.service_upgrades.start`.
+pub(crate) const ACTION_SERVICE_UPGRADES_START: u32 = 86;
+/// The target's `resource_kind` of a service upgrade (SEAM-17 §3.12, `service_upgrade`).
+pub(crate) const SERVICE_RESOURCE_KIND: &str = "service_upgrade";
 /// The local verb's operation name (`details.common.operation_name`).
 const LOCAL_OPERATION: &str = "local.core.update";
 /// The target's `resource_kind` (SEAM-17 §3.15 `core_upgrade`).
@@ -110,6 +125,22 @@ fn step(record: &CoreUpgradeRecord, by: Asker<'_>) -> Option<(u32, u32, &'static
     }
 }
 
+/// What one `dep.upgrade.planned` or `dep.upgrade.started` event says about its upgrade: the core upgrade's from its
+/// `0x8041` record ([`event`]), a native-dependency service upgrade's from its operation ([`service_event`]).
+struct Facts {
+    kind_code: u32,
+    action: u32,
+    operation: &'static str,
+    /// The target's `resource_kind`: `core_upgrade` or `service_upgrade`.
+    resource_kind: &'static str,
+    upgrade_id: [u8; 16],
+    from_digest: [u8; 32],
+    to_digest: [u8; 32],
+    /// A `started` event (`dep.upgrade.started`), else `planned`.
+    started: bool,
+    drain_required: bool,
+}
+
 /// The event of `by` journalling `record` (its state `planned` or `started`) on `node` at `occurred_unix_ns` in `mode`,
 /// unencoded; `None` for any other state, and for a local `planned`.
 pub(crate) fn event(
@@ -121,12 +152,118 @@ pub(crate) fn event(
     mode: ModeState,
 ) -> Option<AuditEvent> {
     let (kind_code, action, operation) = step(record, by)?;
+    let f = Facts {
+        kind_code,
+        action,
+        operation,
+        resource_kind: RESOURCE_KIND,
+        upgrade_id: *record.upgrade_id.as_bytes(),
+        from_digest: record.from_digest,
+        to_digest: record.to_digest,
+        started: record.state == StateCode::Started,
+        drain_required: matches!(record.drain, Drain::Required { .. }),
+    };
+    Some(build(event_id, node, occurred_unix_ns, by, &f, mode))
+}
+
+/// A native-dependency service upgrade's plan or start, as its audit event names it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServiceStep {
+    /// The upgrade's operation ID.
+    pub(crate) upgrade_id: [u8; 16],
+    /// The staged artifact it installs.
+    pub(crate) to_digest: [u8; 32],
+    /// The start (`dep.upgrade.started`), else the plan (`dep.upgrade.planned`).
+    pub(crate) started: bool,
+}
+
+/// The event of a native-dependency service upgrade's plan (`started` false) or start (S2.2 task 7b): the same kinds
+/// as a core upgrade's, `dep.upgrade.planned` (action 85, `system.service_upgrades.create`) or `dep.upgrade.started`
+/// (action 86, `system.service_upgrades.start`), with the target `service_upgrade` and its operation ID. The details'
+/// `from_digest` is all zero (no release is replaced: the bootstrap "unknown" form), `to_digest` the staged artifact,
+/// and `drain_required` false (SEAM-19 §3.19 step 3 does not apply).
+pub(crate) fn service_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    by: &UpgradeActor,
+    step: ServiceStep,
+    mode: ModeState,
+) -> AuditEvent {
+    let ServiceStep {
+        upgrade_id,
+        to_digest,
+        started,
+    } = step;
+    let (kind_code, action, operation) = if started {
+        (
+            DEP_UPGRADE_STARTED,
+            ACTION_SERVICE_UPGRADES_START,
+            "system.service_upgrades.start",
+        )
+    } else {
+        (
+            DEP_UPGRADE_PLANNED,
+            ACTION_SERVICE_UPGRADES_CREATE,
+            "system.service_upgrades.create",
+        )
+    };
+    let f = Facts {
+        kind_code,
+        action,
+        operation,
+        resource_kind: SERVICE_RESOURCE_KIND,
+        upgrade_id,
+        from_digest: [0; 32],
+        to_digest,
+        started,
+        drain_required: false,
+    };
+    build(event_id, node, occurred_unix_ns, Asker::Route(by), &f, mode)
+}
+
+/// The journal record of [`service_event`], under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
+pub(crate) fn service_audit_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    by: &UpgradeActor,
+    step: ServiceStep,
+    mode: ModeState,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(aws_lc_rs::rand::SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let ev = service_event(*id.as_bytes(), node, occurred_unix_ns, by, step, mode);
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((AUDIT_RECORD, version, bytes))
+}
+
+/// One upgrade event from its facts `f`.
+fn build(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    by: Asker<'_>,
+    f: &Facts,
+    mode: ModeState,
+) -> AuditEvent {
+    let Facts {
+        kind_code,
+        action,
+        operation,
+        resource_kind,
+        started,
+        ..
+    } = *f;
     let scope = TelemetryScope {
         kind: proto::ScopeKind::Node as i32,
         node_id: node.to_vec(),
         ..Default::default()
     };
-    let started = record.state == StateCode::Started;
     let common = proto::MgtCommon {
         origin: match by {
             Asker::Route(UpgradeActor {
@@ -145,21 +282,21 @@ pub(crate) fn event(
         // is the resource
         accepted_async: started,
     };
-    let upgrade_id = record.upgrade_id.as_bytes().to_vec();
+    let upgrade_id = f.upgrade_id.to_vec();
     let details = if started {
         Details::DepUpgradeStarted(proto::DepUpgradeStarted {
             common: Some(common),
             upgrade_id: upgrade_id.clone(),
-            from_digest: record.from_digest.to_vec(),
-            to_digest: record.to_digest.to_vec(),
-            drain_required: matches!(record.drain, Drain::Required { .. }),
+            from_digest: f.from_digest.to_vec(),
+            to_digest: f.to_digest.to_vec(),
+            drain_required: f.drain_required,
         })
     } else {
         Details::DepUpgradePlanned(proto::DepUpgradePlanned {
             common: Some(common),
             upgrade_id: upgrade_id.clone(),
-            from_digest: record.from_digest.to_vec(),
-            to_digest: record.to_digest.to_vec(),
+            from_digest: f.from_digest.to_vec(),
+            to_digest: f.to_digest.to_vec(),
         })
     };
     // SEAM-18 INV-TEL-44: the mode stamp records the development epoch and the signature bypass
@@ -171,7 +308,7 @@ pub(crate) fn event(
     } else {
         Mode::Production(proto::Production {})
     };
-    Some(AuditEvent {
+    AuditEvent {
         schema_version: SCHEMA_VERSION,
         event_id: event_id.to_vec(),
         kind_code,
@@ -212,7 +349,7 @@ pub(crate) fn event(
         }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
-            resource_kind: RESOURCE_KIND.into(),
+            resource_kind: resource_kind.into(),
             resource_id: upgrade_id.clone(),
         }),
         action,
@@ -231,7 +368,7 @@ pub(crate) fn event(
             details: Some(details),
         }),
         ..Default::default()
-    })
+    }
 }
 
 /// The journal record (`0x0100`, schema version, the event's exact SEAM-18 bytes) of [`event`], under a fresh event

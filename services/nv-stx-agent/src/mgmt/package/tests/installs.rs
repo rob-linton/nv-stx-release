@@ -1192,4 +1192,5 @@ mod channel;
 mod provider_edge;
 mod removal;
 mod revoke;
+mod service_upgrades;
 mod updates;

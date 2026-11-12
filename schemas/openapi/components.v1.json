@@ -413,7 +413,7 @@
         "required": ["id", "kind", "state", "target", "origin", "cancellable", "development_epoch", "accepted_at", "result_links"],
         "properties": {
           "id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation"] },
+          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation", "service_upgrade"] },
           "state": { "type": "string", "enum": ["queued", "running", "cancelling", "awaiting_reconciliation", "succeeded", "failed", "cancelled"] },
           "target": {
             "type": "object",
@@ -1808,6 +1808,40 @@
           "from_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "to_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "loaded_digest_after_restart": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "signature_status": { "type": "string" },
+          "provenance_status": { "type": "string" }
+        }
+      },
+      "ServiceUpgradePlanRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "required": ["artifact_kind", "staged_artifact_digest"],
+        "properties": {
+          "artifact_kind": { "type": "string", "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"] },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+        }
+      },
+      "ServiceUpgradeView": {
+        "type": "object",
+        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state",
+        "required": ["id", "kind", "parents", "authority_scope", "authority_id", "revision", "lifecycle_state", "created_at", "updated_at", "links", "permitted_actions", "upgrade_id", "request", "state", "release", "signature_status", "provenance_status"],
+        "properties": {
+          "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+          "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
+          "state": { "type": "string", "enum": ["planned", "installing", "installed", "failed"] },
+          "release": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "release_id", "artifact_digest"],
+            "properties": {
+              "name": { "type": "string" },
+              "release_id": { "type": "string" },
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+            }
+          },
+          "installed_path": { "type": "string" },
           "failure": { "$ref": "#/components/schemas/Problem" },
           "signature_status": { "type": "string" },
           "provenance_status": { "type": "string" }
