@@ -927,6 +927,46 @@ fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// E5b tail run, DENY half (XO ruling 3, 12 November 2026): a build without `bed-config-source` (default, `generic`)
+/// refuses `[metadata] bench_publication_hold_file` as an unknown key (exit 78), so a product config can never hold a
+/// publication. PRESERVE: the same values without the key load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn e5b_bench_publication_hold_file_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-hold-ok"), ROLE)).is_ok());
+}
+
+/// E5b tail run, ALLOW half: a `bed-config-source` build takes an absolute hold file path; absent is `None` (nothing
+/// held); a relative path is refused, never read as absent.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5b_the_bed_build_takes_an_absolute_bench_publication_hold_file() {
+    let mut v = values("hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        Some(PathBuf::from("/run/nvstx-bed/publication-hold"))
+    );
+    assert_eq!(
+        parse_t(&file(values("hold-absent"), ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        None
+    );
+    let mut v = values("hold-relative");
+    v["metadata"]["bench_publication_hold_file"] = json!("run/publication-hold");
+    let e = parse_t(&file(v, ROLE)).expect_err("a relative path");
+    assert!(
+        e.to_string().contains(BENCH_PUBLICATION_HOLD_FILE_KEY),
+        "{e}"
+    );
+}
+
 /// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
 /// other word is refused rather than read as the default.
 #[cfg(feature = "bed-config-source")]
@@ -1311,6 +1351,31 @@ fn s627c_data_write_direct_is_on_by_default() {
     for bad in [json!("yes"), json!(1)] {
         let mut v = values("wd-bad");
         v[DATA_WRITE_DIRECT_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.28 P1 DIAGNOSTIC: `data_zero_ahead_off` is OFF when absent, so a start without it keeps zero-ahead on as today.
+/// ALLOW: `true` turns zero-ahead off and `false` keeps it on, with the other data I/O keys unchanged. DENY: a wrongly
+/// typed value refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s628_data_zero_ahead_off_is_off_by_default() {
+    let d = parse_t(&file(values("za-default"), ROLE)).expect("the default config starts");
+    assert!(d.data_io.zero_ahead, "zero-ahead must stay on by default");
+    for off in [true, false] {
+        let mut v = values("za-set");
+        v["data_zero_ahead_off"] = json!(off);
+        let c = parse_t(&file(v, ROLE)).expect("data_zero_ahead_off loads");
+        assert_eq!(c.data_io.zero_ahead, !off);
+        assert_eq!(
+            c.data_io.write_direct, d.data_io.write_direct,
+            "write_direct keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("za-bad");
+        v["data_zero_ahead_off"] = bad;
         let _ = refused(v);
     }
 }
