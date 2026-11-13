@@ -222,6 +222,43 @@ fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
 }
 
 #[test]
+fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-06")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let covered: Vec<&str> = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["covered"] == true)
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        covered,
+        [
+            "enable through the local privileged path",
+            "epoch persisted across agent restart",
+            "disable reaches `ProductionIneligible`"
+        ]
+    );
+    // every other clause stays owed until a counted record shows it
+    let owed: Vec<&str> = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["covered"] == false)
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    assert_eq!(owed.len(), 7);
+    assert!(owed.contains(&"preconditions evaluated and passed before enable"));
+    let why = h["why"].as_str().unwrap();
+    for c in owed {
+        assert!(why.contains(c), "{why}");
+    }
+}
+
+#[test]
 fn a_record_that_declares_a_row_the_map_does_not_link_makes_the_map_stale() {
     let d = scratch("stale");
     // declared through `qualifies`

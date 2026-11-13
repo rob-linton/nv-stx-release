@@ -10,7 +10,9 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
-use nv_stx_config::bootstrap::{BootstrapError, DECLARED_KEYS, NodeBootstrap};
+use nv_stx_config::bootstrap::{
+    BootstrapError, DECLARED_KEYS, IDENTITY_KEYS, IdentityInput, NodeBootstrap,
+};
 
 fn root() -> String {
     format!("{}/../..", env!("CARGO_MANIFEST_DIR"))
@@ -493,22 +495,36 @@ fn schema_keys() -> BTreeSet<(String, String)> {
     assert_eq!(v["x-nv-stx-seam"], "SEAM-19");
     assert_eq!(v["additionalProperties"], false);
     let mut out = BTreeSet::new();
-    for (k, sub) in v["properties"].as_object().unwrap() {
-        out.insert((String::new(), k.clone()));
-        if let Some(props) = sub.get("properties").and_then(|p| p.as_object()) {
-            assert_eq!(sub["additionalProperties"], false, "{k} must be closed");
-            for kk in props.keys() {
-                out.insert((k.clone(), kk.clone()));
-            }
+    walk(&v, "", &mut out);
+    out
+}
+
+/// Every (table path, key) of `node`'s properties, recursing into nested tables and array-of-table items (S4.17's
+/// `[identity]` nests `store`, `feed` and `feed.voters`); every table is closed.
+fn walk(node: &serde_json::Value, path: &str, out: &mut BTreeSet<(String, String)>) {
+    let Some(props) = node.get("properties").and_then(|p| p.as_object()) else {
+        return;
+    };
+    assert_eq!(node["additionalProperties"], false, "{path} must be closed");
+    for (k, sub) in props {
+        out.insert((path.to_owned(), k.clone()));
+        let child = if path.is_empty() {
+            k.clone()
+        } else {
+            format!("{path}.{k}")
+        };
+        walk(sub, &child, out);
+        if let Some(items) = sub.get("items") {
+            walk(items, &child, out);
         }
     }
-    out
 }
 
 #[test]
 fn ct_dep_33_json_schema_matches_the_parser_and_the_document() {
     let parser: BTreeSet<(String, String)> = DECLARED_KEYS
         .iter()
+        .chain(IDENTITY_KEYS)
         .flat_map(|(t, ks)| ks.iter().map(move |k| ((*t).to_owned(), (*k).to_owned())))
         .collect();
     assert_eq!(schema_keys(), parser);
@@ -545,5 +561,119 @@ fn ct_dep_33_providers_hosted_accepts_authn_reference() {
             .unwrap()
             .providers
             .hosts("authn-reference")
+    );
+}
+
+/// S4.17 `[identity]`: storage's key names, parsed. ALLOW: both tables set, defaults applied; absent is absent.
+#[test]
+fn ct_dep_33_identity_store_and_feed_parse_with_storage_names() {
+    let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let text = format!(
+        "{MINIMAL}[identity.store]\nroot_spki_sha256 = \"{}\"\ntrust_bundle = \"/var/lib/nv-stx/trust/bundle.cbor\"\n\
+         [identity.feed]\ncluster_id = \"{}\"\n[[identity.feed.voters]]\nmember_id = \"{}\"\nnode = \"{node}\"\n\
+         addr = \"10.0.0.9:7470\"\n",
+        "ab".repeat(32),
+        "c1".repeat(16),
+        "4d".repeat(16)
+    );
+    let b = NodeBootstrap::parse(&text).unwrap();
+    let IdentityInput::Set(s) = &b.identity.store else {
+        panic!("{:?}", b.identity.store)
+    };
+    assert_eq!(s.root_spki_sha256, [0xab; 32]);
+    assert_eq!(
+        s.trust_bundle,
+        std::path::Path::new("/var/lib/nv-stx/trust/bundle.cbor")
+    );
+    let IdentityInput::Set(f) = &b.identity.feed else {
+        panic!("{:?}", b.identity.feed)
+    };
+    assert_eq!(f.cluster_id, [0xc1; 16]);
+    assert_eq!(f.voters.len(), 1);
+    assert_eq!(f.voters[0].member_id, [0x4d; 16]);
+    assert_eq!((f.max_staleness_s, f.max_clock_skew_s), (120, 300));
+    let b = NodeBootstrap::parse(MINIMAL).unwrap();
+    assert_eq!(b.identity.store, IdentityInput::Absent);
+    assert_eq!(b.identity.feed, IdentityInput::Absent);
+}
+
+/// S4.17, the SEAM-19 owner's rule 1: nothing under `[identity]` fails the parse. DENY (of the input, never of the
+/// file): a bad pin, a relative or unnormalized path, a missing key, storage's `metadata_trust_bundle` and any other
+/// unknown key, a feed with no voter, a bad skew, and a non-table `identity`, each held as `Refused` with its path.
+/// PRESERVE: an unknown key outside `[identity]` still refuses the whole file (DEP 20).
+#[test]
+fn ct_dep_33_identity_refusals_never_fail_the_parse() {
+    let pin = "ab".repeat(32);
+    let store = |body: &str| format!("{MINIMAL}[identity.store]\n{body}\n");
+    let refused = |text: &str| -> String {
+        let b = NodeBootstrap::parse(text).expect("[identity] never fails the parse");
+        match (&b.identity.store, &b.identity.feed) {
+            (IdentityInput::Refused(e), _) | (_, IdentityInput::Refused(e)) => match e {
+                BootstrapError::UnknownKey { path }
+                | BootstrapError::Missing { path }
+                | BootstrapError::Invalid { path, .. } => path.clone(),
+                e => panic!("{e:?}"),
+            },
+            other => panic!("not refused: {other:?} for {text}"),
+        }
+    };
+    let bundle = "trust_bundle = \"/b\"";
+    for (text, path) in [
+        (
+            store(&format!("root_spki_sha256 = \"zz\"\n{bundle}")),
+            "identity.store.root_spki_sha256",
+        ),
+        (
+            store(&format!(
+                "root_spki_sha256 = \"{pin}\"\ntrust_bundle = \"b\""
+            )),
+            "identity.store.trust_bundle",
+        ),
+        (
+            store(&format!(
+                "root_spki_sha256 = \"{pin}\"\ntrust_bundle = \"/a/../b\""
+            )),
+            "identity.store.trust_bundle",
+        ),
+        (
+            store(&format!(
+                "root_spki_sha256 = \"{pin}\"\ntrust_bundle = \"/a//b\""
+            )),
+            "identity.store.trust_bundle",
+        ),
+        (store(bundle), "identity.store.root_spki_sha256"),
+        (
+            store(&format!(
+                "root_spki_sha256 = \"{pin}\"\n{bundle}\nmetadata_trust_bundle = \"/m\""
+            )),
+            "identity.store.metadata_trust_bundle",
+        ),
+        (
+            format!(
+                "{MINIMAL}[identity.feed]\ncluster_id = \"{}\"\nvoters = []\n",
+                "c1".repeat(16)
+            ),
+            "identity.feed.voters",
+        ),
+        (
+            format!(
+                "{MINIMAL}[identity]\nmax_clock_skew_s = 4000\n[identity.feed]\ncluster_id = \"{}\"\nvoters = []\n",
+                "c1".repeat(16)
+            ),
+            "identity.max_clock_skew_s",
+        ),
+        (
+            format!("{MINIMAL}[identity]\nfiles = 1\n"),
+            "identity.files",
+        ),
+        (format!("identity = 1\n{MINIMAL}"), "identity"),
+    ] {
+        assert_eq!(refused(&text), path, "{text}");
+    }
+    assert_eq!(
+        unknown(&with("time", "trust_bundle = \"/b\"")),
+        "time.trust_bundle"
     );
 }

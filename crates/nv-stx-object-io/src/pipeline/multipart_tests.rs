@@ -2672,7 +2672,7 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
 }
 
 /// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
-fn part_at(
+pub(crate) fn part_at(
     md: &Mem,
     ctx: &RequestContext,
     n: u16,
