@@ -2060,6 +2060,28 @@ fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
     }
 }
 
+/// q79 C10 (design note 2): `object_meta_one_sync_chained` is ON when absent and off only for an explicit `false`.
+#[cfg(feature = "data-path")]
+#[test]
+fn c10_chained_one_sync_key_is_on_when_absent() {
+    let absent = parse_t(&file(values("chained-absent"), ROLE)).expect("valid");
+    assert!(absent.object_meta_one_sync_chained, "on by default");
+    assert!(
+        absent.object_meta_one_sync_multi_record,
+        "multi-record unchanged"
+    );
+    for (tag, v) in [("chained-on", true), ("chained-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_CHAINED_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_chained,
+            v
+        );
+    }
+}
+
 /// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
 /// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
 /// pool roots than k + m.

@@ -58,7 +58,17 @@ pub struct NodeWindow {
     /// listing once `seen >= L′`. Never above `s`, because the reader reads the rows before the writer takes `S`.
     #[prost(uint64, tag = "6")]
     pub seen: u64,
+    /// q79 C10 (XO must-fix, 14 November 2026): what the writing node's build advertises, as bits; 0 (absent) for a
+    /// row from an older build. Bit [`NODE_WINDOW_UPLOAD_BARRIER`]: the node's CP-017 waits on other nodes' windows
+    /// before an upload-level retire (q79 C8d). An advertisement only: a reader acts on the bits it knows and grants
+    /// nothing for a bit it does not, so an unknown bit is not refused.
+    #[prost(uint32, tag = "7")]
+    pub features: u32,
 }
+
+/// [`NodeWindow::features`] bit 0: the writing node's CP-017 holds an upload-level retire while another node's window
+/// lists the bucket (q79 C8d). A multi-node one-sync Complete needs it on every holder's row (q79 C10).
+pub const NODE_WINDOW_UPLOAD_BARRIER: u32 = 1 << 0;
 
 impl Body for NodeWindow {
     const SCHEMA_ID: u16 = NODE_WINDOW_SCHEMA_ID;
@@ -129,7 +139,26 @@ mod tests {
             buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
             epoch: 1,
             seen: 80,
+            features: 0,
         }
+    }
+
+    /// q79 C10: `features` round-trips; a row from a build before field 7 (absent, 0) has exactly the bytes it had
+    /// (prost omits a 0 field, so R4's canonical re-encode holds), and a set bit adds field 7.
+    #[test]
+    fn c10_features_round_trip_and_an_older_row_keeps_its_bytes() {
+        let old = row(&[1, 2]);
+        let bytes = encode_body(&old).unwrap();
+        assert_eq!(decode_body::<NodeWindow>(&bytes).unwrap().features, 0);
+        let mut new = old.clone();
+        new.features = NODE_WINDOW_UPLOAD_BARRIER;
+        let with = encode_body(&new).unwrap();
+        assert_eq!(decode_body::<NodeWindow>(&with).unwrap(), new);
+        assert_eq!(
+            with.len(),
+            bytes.len() + 2,
+            "field 7: one tag byte, one value byte"
+        );
     }
 
     #[test]

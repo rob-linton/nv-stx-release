@@ -3149,3 +3149,77 @@ fn s625_a_superseded_ordered_complete_writes_no_record() {
 // q79 C7: parts over 16 records (leaf pages under an Interior root)
 #[path = "multipart_c7_tests.rs"]
 pub(crate) mod c7;
+
+/// q79 C8c (review MED: a restart's replay re-quarantines a given-up Complete and holds its upload again): a commit
+/// whose marker is already `Abandoned` (the S6.23 DELETE withdrew it, and the gate dropped its hold) is never held
+/// again, so the dropped hold stays dropped across restarts. ALLOW: a commit with no marker is held as before.
+#[test]
+fn c8c_a_withdrawn_given_up_complete_is_never_held_again() {
+    use nv_stx_metadata::authority::{PublicationMarkerKey, Record, ScopePurpose};
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let given_up = CommitId::from_bytes([0xD7; 16]).unwrap();
+    let hold = |m: u8| {
+        block_on(hold_upload(
+            &md,
+            &ctx,
+            bucket_ctx().bucket,
+            &k,
+            upload_id(),
+            given_up,
+            T0 + 100,
+            (
+                CommitId::from_bytes([m; 16]).unwrap(),
+                InternalGenerationId::from_bytes([0xE8; 16]).unwrap(),
+            ),
+        ))
+    };
+    // the DELETE's withdrawal: the given-up Complete's marker reads Abandoned
+    let marker = PublicationMarker {
+        commit_id: given_up.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Abandoned as i32,
+        bucket_id: bucket_ctx().bucket.as_bytes().to_vec(),
+        key: KEY.to_vec(),
+        generation: vec![0x6A; 16],
+        expires_after_ns: 0,
+    };
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let mk = PublicationMarkerKey::Object {
+        bucket: bucket_ctx().bucket,
+        key: k.clone(),
+        commit: given_up,
+    }
+    .encode(&scope)
+    .unwrap();
+    let mut body = Vec::new();
+    marker.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(mk, (body, 1));
+    hold(0xE7).unwrap();
+    assert!(
+        upload_row(&md, &ctx).holds.is_empty(),
+        "a withdrawn commit is not held again"
+    );
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Aborted);
+    // ALLOW: no marker, held
+    let md2 = Mem::default();
+    two_parts(&md2, &ctx);
+    block_on(hold_upload(
+        &md2,
+        &ctx,
+        bucket_ctx().bucket,
+        &k,
+        upload_id(),
+        given_up,
+        T0 + 100,
+        (
+            CommitId::from_bytes([0xE7; 16]).unwrap(),
+            InternalGenerationId::from_bytes([0xE8; 16]).unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(upload_row(&md2, &ctx).holds.len(), 1);
+}

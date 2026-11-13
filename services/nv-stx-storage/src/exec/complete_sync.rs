@@ -35,29 +35,35 @@ pub(crate) static COMPLETE_TWO_SYNC: AtomicU64 = AtomicU64::new(0);
 /// Completes answered after their carrier's fdatasync, before their publication. Process-wide.
 pub(crate) static COMPLETE_EARLY: AtomicU64 = AtomicU64::new(0);
 
-/// q120 (operator ruling, 13 November 2026: "Interim + make C8d urgent"; nv-stx's SEAM-05 GATE): one-sync Completes a
-/// bed with other than exactly one storage node sent to two-sync. Process-wide; the metric
-/// `nvstx_multipart_complete_multi_holder_total` once the telemetry seam registers it.
+/// q120 / q79 C10: one-sync Completes sent to two-sync because the start's storage membership did not admit them
+/// ([`one_sync_membership`]). Process-wide; the metric `nvstx_multipart_complete_multi_holder_total` once the telemetry
+/// seam registers it.
 pub(crate) static COMPLETE_MULTI_HOLDER: AtomicU64 = AtomicU64::new(0);
 
-/// q120 (the interim until q79 C8d, "cross-node pending-Complete visibility"): whether a Complete may take the one-sync
-/// path on a start whose source names `holders` storage nodes (`ExecSource::window_source`; `None` when it names none).
-/// A one-sync Complete's pinned ASSEMBLY lives only in its carrier until the background publication, and another node's
-/// CP-017 cannot see that pending Complete (q79 C8a review, HIGH): so only exactly ONE holder answers one-sync. Fail
-/// closed: none, an unknown count or more than one takes two-sync, which records the completion before its answer. The
-/// client never sees a refusal; only the mode falls back (counted in [`COMPLETE_MULTI_HOLDER`]).
+/// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d ruling, condition 3): whether a Complete may take the
+/// one-sync path on a start whose source names `holders` storage nodes (`ExecSource::window_source`: `None` when it
+/// keeps no NodeWindow rows), with `cross_node` whether CP-017's cross-node barrier is installed
+/// (`LiveLeases::has_remote`, C8d). A one-sync Complete's pinned ASSEMBLY lives only in its carrier until its background
+/// publication: one storage node sees it through its own pending-Complete hold (C8a); another node's CP-017 sees it only
+/// through that barrier, which waits on the NodeWindow rows. So exactly one holder answers one-sync, and more than one
+/// only with the barrier installed. Fail closed: no window, an unknown or zero count, or several holders without the
+/// barrier take two-sync, which records the completion before its answer. The client never sees a refusal; only the
+/// mode falls back (counted in [`COMPLETE_MULTI_HOLDER`]).
 #[cfg_attr(
     not(feature = "bed-config-source"),
     allow(dead_code, reason = "the one-sync Complete arm is bed-only")
 )]
-pub(crate) fn one_sync_single_holder(holders: Option<usize>) -> bool {
-    if holders == Some(1) {
-        return true;
+pub(crate) fn one_sync_membership(holders: Option<usize>, cross_node: bool) -> bool {
+    match holders {
+        Some(1) => return true,
+        Some(n) if n > 1 && cross_node => return true,
+        _ => {}
     }
     COMPLETE_MULTI_HOLDER.fetch_add(1, Ordering::Relaxed);
     tracing::info!(
         holders = ?holders,
-        "q120: a Complete on other than exactly one storage node takes two-sync"
+        cross_node,
+        "q79 C10: a Complete whose storage membership does not admit one-sync takes two-sync"
     );
     false
 }
@@ -270,6 +276,8 @@ pub(crate) fn complete_early(
         audit_event_id: ids.audit_event_id,
         outbox_event_id: ids.outbox_event_id,
         handoff_event_id: req.handoff_event_id,
+        chunks: Vec::new(),
+        staged_event_id: None,
         part: None,
         // SEAM-21 INV-ADM-02: only an unlimited bucket's Complete takes this path ([`one_sync_unlimited`]): nothing to
         // convert at E8 and no in-process hold

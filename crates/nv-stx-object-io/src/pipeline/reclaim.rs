@@ -38,11 +38,15 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey,
-    RecordOwnerKey, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
+    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, TxnOptions, VersionReleaseRowKey,
+    Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
-use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
+use nv_stx_metadata::records::multipart::{
+    HELD_ATTEMPT_REPLACED, HELD_ATTEMPT_STAGED_PAGES, HeldAttempt, MAX_HELD_ATTEMPTS,
+    MultipartPart, MultipartUpload, UploadState,
+};
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
@@ -184,6 +188,13 @@ impl LiveLeases {
     /// q79 C8d: installs the cross-node hook (once; a second is ignored and answered `false`).
     pub fn set_remote(&self, remote: std::sync::Arc<dyn RemoteWindows>) -> bool {
         self.remote.set(remote).is_ok()
+    }
+
+    /// q79 C10: whether the cross-node hook is installed ([`Self::set_remote`]): a multi-node one-sync Complete is
+    /// admitted only where it is (nv-stx's C8d condition 3).
+    #[must_use]
+    pub fn has_remote(&self) -> bool {
+        self.remote.get().is_some()
     }
 
     /// q79 C8d: whether an upload-level retire of `bucket` must wait for another node's window: `false` with no hook
@@ -941,11 +952,19 @@ enum Recheck<'a> {
     /// (PR-2) No version of the chunked PUT's generation exists, read locked, so a version commit of that generation
     /// conflicts with the flip instead of publishing over `Retiring` rows.
     Staged(&'a StagedChunks),
+    /// (q79 C3b, lane nv-stx's ruling, condition 3) The answered chunked PUT's own marker reads `Abandoned` and no
+    /// version of its generation exists, both read locked in the flip's own transaction: a marker that is absent or
+    /// `Committed`, or a version, retires nothing.
+    Answered(&'a StagedChunks, CommitId),
     /// q79 C7: no part row of the upload names the part's manifest, or the upload is aborted, reclaimed or gone; the
     /// upload and the part row read locked, so a part commit naming the manifest conflicts with the flip.
     PartPages(&'a PartStagedPages),
     /// q79 C8a: as `PartPages`, for the manifest a re-upload's part row replaced.
     PartReplaced(&'a PartReplaced),
+    /// q79 C8b (lane nv-stx's SEAM-05 ruling, 13 November 2026): an answered part's own marker is terminal (Abandoned,
+    /// or Committed for this part's object), read locked, and nothing names its manifest ([`part_names_manifest`]'s
+    /// predicate: Free, so neither Named nor Held), in the flip's own transaction.
+    AnsweredPart(&'a PartStagedPages, CommitId),
 }
 
 impl<'a> Recheck<'a> {
@@ -960,11 +979,11 @@ impl<'a> Recheck<'a> {
                 bucket: u.bucket,
                 key: &u.key,
             },
-            Self::Staged(c) => Obj {
+            Self::Staged(c) | Self::Answered(c, _) => Obj {
                 bucket: c.bucket,
                 key: &c.key,
             },
-            Self::PartPages(p) => Obj {
+            Self::PartPages(p) | Self::AnsweredPart(p, _) => Obj {
                 bucket: p.bucket,
                 key: &p.key,
             },
@@ -981,16 +1000,24 @@ impl<'a> Recheck<'a> {
             Self::Upload(u, check) => Ok(upload_of(txn, u, true)
                 .await?
                 .is_some_and(|r| check.holds_for(&r.record))),
-            Self::Staged(c) => Ok(txn
-                .get_for_update::<ObjectVersion>(&ObjectVersionKey {
-                    bucket: c.bucket,
-                    key: c.key.clone(),
-                    generation: c.generation,
-                })
-                .await?
-                .is_none()),
+            Self::Staged(c) => no_version(txn, c).await,
+            Self::Answered(c, commit) => {
+                let marker = txn
+                    .get_for_update::<PublicationMarker>(&PublicationMarkerKey::Object {
+                        bucket: c.bucket,
+                        key: c.key.clone(),
+                        commit,
+                    })
+                    .await?;
+                if !marker.is_some_and(|m| m.record.outcome == MarkerOutcome::Abandoned as i32) {
+                    return Ok(false);
+                }
+                no_version(txn, c).await
+            }
             Self::PartPages(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
             Self::PartReplaced(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
+            Self::AnsweredPart(p, commit) => Ok(answered_part_settled(txn, p, commit).await?
+                && part_names_manifest(txn, p.at()).await? == PartRef::Free),
         }
     }
 
@@ -998,7 +1025,7 @@ impl<'a> Recheck<'a> {
         match self {
             Self::Version(s) => marker(s, commit_id),
             Self::Upload(u, _) => upload_marker(u, commit_id),
-            Self::Staged(c) => PublicationMarker {
+            Self::Staged(c) | Self::Answered(c, _) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
                 bucket_id: c.bucket.as_bytes().to_vec(),
@@ -1006,7 +1033,7 @@ impl<'a> Recheck<'a> {
                 generation: c.generation.as_bytes().to_vec(),
                 expires_after_ns: 0,
             },
-            Self::PartPages(p) => PublicationMarker {
+            Self::PartPages(p) | Self::AnsweredPart(p, _) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
                 bucket_id: p.bucket.as_bytes().to_vec(),
@@ -1024,6 +1051,18 @@ impl<'a> Recheck<'a> {
             },
         }
     }
+}
+
+/// No version of the chunked PUT's generation exists, read locked (a version commit of that generation conflicts).
+async fn no_version<T: GuardedTxn>(txn: &mut T, c: &StagedChunks) -> Result<bool, NvStxError> {
+    Ok(txn
+        .get_for_update::<ObjectVersion>(&ObjectVersionKey {
+            bucket: c.bucket,
+            key: c.key.clone(),
+            generation: c.generation,
+        })
+        .await?
+        .is_none())
 }
 
 /// Flips every `Protected` row of `records` to `Retiring` at `now_ms`, in batches of [`ROWS_PER_TXN`], each its own
@@ -1644,8 +1683,11 @@ const GATE_PASSES: usize = 4;
 /// - `Completed`: the first pass stamps `completed_ts`; once `lwm` passes it, and with no hold, every part no live
 ///   completion references retires ([`referenced_parts`]), each batch rechecking the upload as planned. Run again
 ///   whenever one of its completions stops being live (MP2a: a Complete's version is retired without its parts).
-/// - A hold (a given-up acked Complete, design v2 H3), a `Completed` upload with no recorded completion (completed
-///   before MP2), or a live completion whose ASSEMBLY cannot be read reclaims nothing. q79 C8d: `None` (not due)
+/// - A hold (a given-up acked Complete, design v2 H3), in any state, reclaims nothing until it drops. q79 C8c: each
+///   hold drops once its marker is terminal ([`drop_terminal_holds`]); with none left, the part attempts recorded while
+///   held retire first ([`retire_held_attempts`]), at most [`GATE_ATTEMPTS`] per pass.
+/// - A `Completed` upload with no recorded completion (completed before MP2), or a live completion whose ASSEMBLY
+///   cannot be read reclaims nothing. q79 C8d: `None` (not due)
 ///   while another storage node's window lists the bucket ([`LiveLeases::remote_pending`]). `Initiated`, `Expired` or an
 ///   absent upload: nothing.
 ///
@@ -1680,6 +1722,29 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
         };
         let r = row.record;
         let state = r.upload_state().map_err(|_| refuse(err::ERR_INTERNAL))?;
+        if !r.holds.is_empty() {
+            // design v2 H3: a given-up acked Complete may reference any part, in any upload state. q79 C8c: a hold
+            // drops only once its marker is terminal (the S6.23 DELETE withdrawal writes Abandoned and wakes this gate)
+            if drop_terminal_holds(md, scope, u, &mut mint).await? {
+                continue;
+            }
+            tracing::info!(
+                origin = ORIGIN,
+                f.upload_id = %u.upload.to_text(),
+                "io.reclaim: a held upload's parts are kept"
+            );
+            return Ok(Some(0));
+        }
+        if !r.held_attempts.is_empty() {
+            // q79 C8c: the attempts recorded while held, retired directly before the upload's own parts
+            match retire_held_attempts(md, scope, u, &r.held_attempts, live, now_ms, &mut mint)
+                .await?
+            {
+                Attempts::Done => continue,
+                Attempts::Wait => return Ok(None),
+                Attempts::HeldAgain => return Ok(Some(0)),
+            }
+        }
         let ts = match state {
             UploadState::Reclaimed => {
                 let check = UploadCheck::Reclaimed;
@@ -1699,15 +1764,6 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
             UploadState::Completed if !r.completions.is_empty() => r.completed_ts,
             _ => return Ok(Some(0)),
         };
-        if !r.holds.is_empty() {
-            // design v2 H3: a given-up acked Complete may reference any part; a DELETE of the key clears the hold
-            tracing::info!(
-                origin = ORIGIN,
-                f.upload_id = %u.upload.to_text(),
-                "io.reclaim: a held upload's parts are kept"
-            );
-            return Ok(Some(0));
-        }
         if ts == 0 {
             stamp(md, scope, u, state, &mut mint).await?;
             continue;
@@ -2151,11 +2207,41 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    match replaced_part_step(md, scope, p, live, now_ms, &mut mint).await? {
+        Step::Wait => Ok(None),
+        Step::Named => Ok(Some(0)),
+        Step::Flipped(n) => Ok(Some(n)),
+        Step::Held => {
+            // q79 C8c: recorded on the held upload's own row before the handoff is consumed
+            let a = HeldAttempt {
+                kind: HELD_ATTEMPT_REPLACED,
+                part_number: u32::from(p.part_number),
+                manifest_id: p.manifest.as_bytes().to_vec(),
+                generation: p.generation.as_bytes().to_vec(),
+                staging_lease: Vec::new(),
+                leaves: 0,
+                root_sha256: p.root_digest.to_vec(),
+            };
+            record_held_attempt(md, scope, p.at(), a, &mut mint).await
+        }
+    }
+}
+
+/// q79 C8a/C8c: [`retire_replaced_part`]'s decision and flips, shared with the upload gate's held attempts
+/// ([`retire_held_attempts`]), which handles [`Step::Held`] itself.
+async fn replaced_part_step<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartReplaced,
+    live: &LiveLeases,
+    now_ms: u64,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Step, NvStxError> {
     // q79 C8a (iii): an answered one-sync Complete of the upload this process has not yet published may name the
     // manifest; its completion is not in metadata yet, so wait (bounded: it publishes, or is quarantined and held)
     // q79 C8d: and another node's (its window lists the bucket), before the locked recheck
     if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
-        return Ok(None);
+        return Ok(Step::Wait);
     }
     let records = {
         let mut txn = md
@@ -2176,29 +2262,11 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
                 r.dedup();
                 r
             }
-            Kept::Named => return Ok(Some(0)),
-            Kept::Held => {
-                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    origin = ORIGIN,
-                    upload = ?p.upload.as_bytes(),
-                    part_number = p.part_number,
-                    manifest = ?p.manifest.as_bytes(),
-                    "io.reclaim: a held upload's replaced part is left in place; the handoff is consumed"
-                );
-                return Ok(Some(0));
-            }
+            Kept::Named => return Ok(Step::Named),
+            Kept::Held => return Ok(Step::Held),
         }
     };
-    let flipped = flip(
-        md,
-        scope,
-        &records,
-        now_ms,
-        &mut mint,
-        Recheck::PartReplaced(p),
-    )
-    .await?;
+    let flipped = flip(md, scope, &records, now_ms, mint, Recheck::PartReplaced(p)).await?;
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
@@ -2206,7 +2274,7 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
             "io.reclaim: a replaced multipart part's records are retiring"
         );
     }
-    Ok(Some(flipped))
+    Ok(Step::Flipped(flipped))
 }
 
 /// q79 C8a: the records of the replaced manifest `p` names, walked from its digest-checked root (see
@@ -2261,6 +2329,312 @@ async fn replaced_records<T: GuardedTxn>(
     }
 }
 
+/// q79 C8c (nv-stx's SEAM-05 ruling of 13 November 2026, riders 1 and 2): records attempt `a` of the held upload `at`
+/// names on the upload's own row, in one locked transaction, so the gate can re-hand it off when the last hold drops
+/// (attribution by construction: only this upload's own handoffs ever add to its list). `Some(0)` (the handoff is
+/// consumed, nothing retired) once recorded, already listed (unique by kind, part number and manifest), or past
+/// [`MAX_HELD_ATTEMPTS`] (left in place, unrecorded: warned and counted, a bounded leak, never a retire); `None` (not
+/// consumed, rechecked on a later pass) when the upload is gone, another key's or no longer held. A failed write is
+/// the error, and the handoff is never consumed without its record. Every recorded or left attempt is counted
+/// ([`PART_PAGES_HELD`]).
+async fn record_held_attempt<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    at: PartAt<'_>,
+    a: HeldAttempt,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    let u = AbortedUpload {
+        bucket: at.bucket,
+        key: at.key.clone(),
+        upload: at.upload,
+        generation: at.generation,
+    };
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut outcome = Some(0);
+    let step = async {
+        let Some(row) = upload_of(&mut txn, &u, true).await? else {
+            outcome = None;
+            return Ok(false);
+        };
+        let r = &row.record;
+        if r.holds.is_empty() {
+            outcome = None;
+            return Ok(false);
+        }
+        PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let listed = r
+            .held_attempts
+            .iter()
+            .any(|b| (b.kind, b.part_number, &b.manifest_id) == (a.kind, a.part_number, &a.manifest_id));
+        if listed {
+            return Ok(false);
+        }
+        if r.held_attempts.len() >= MAX_HELD_ATTEMPTS {
+            HELD_ATTEMPTS_UNRECORDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                origin = ORIGIN,
+                upload = ?at.upload.as_bytes(),
+                part_number = at.part_number,
+                manifest = ?at.manifest.as_bytes(),
+                "io.reclaim: a held upload already records the most part attempts; this one is left in place, \
+                 unrecorded"
+            );
+            return Ok(false);
+        }
+        let mut held = r.clone();
+        held.held_attempts.push(a);
+        txn.put_if_revision(
+            &MultipartUploadKey {
+                bucket: u.bucket,
+                upload: u.upload,
+            },
+            &held,
+            Some(row.revision),
+        )?;
+        tracing::info!(
+            origin = ORIGIN,
+            upload = ?at.upload.as_bytes(),
+            part_number = at.part_number,
+            "io.reclaim: a held upload's part attempt is recorded for its gate; the handoff is consumed"
+        );
+        Ok(true)
+    }
+    .await;
+    commit_upload_step(txn, &u, step, mint).await?;
+    Ok(outcome)
+}
+
+/// q79 C8c: held part attempts left in place unrecorded, their upload's list full ([`MAX_HELD_ATTEMPTS`]). Process-wide.
+pub static HELD_ATTEMPTS_UNRECORDED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q79 C8c: holds kept because their commit's marker is `Committed` but the upload records no live completion of that
+/// commit at the marker's generation, more than one hold is `Committed`, or the marker's outcome is unknown: an
+/// integrity fault (nv-stx's SEAM-05 ruling (a)), nothing retired, no repair. Process-wide.
+pub static HOLDS_COMMITTED_UNRECORDED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q79 C8c (nv-stx's ruling, the bounded gate pass): at most this many held part attempts one gate pass retires; past
+/// it the gate answers not due (`None`), and the cursor runs it again.
+pub(crate) const GATE_ATTEMPTS: usize = 8;
+
+/// q79 C8c (nv-stx's SEAM-05 ruling (a)-(c) of 13 November 2026): drops, in one locked transaction of the upload, each
+/// hold whose given-up Complete's PublicationMarker is terminal, read locked in the same transaction: `Abandoned` (the
+/// S6.23 DELETE withdrawal), or `Committed` when the upload already records that commit as a live completion at the
+/// marker's generation. An absent marker keeps its hold (never on time, never on absence); `Committed` without that
+/// completion, a second `Committed` hold or an unknown outcome keeps every hold, is an error and is counted
+/// ([`HOLDS_COMMITTED_UNRECORDED`]). `true` when it dropped any (the gate re-reads the upload).
+async fn drop_terminal_holds<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<bool, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let step = async {
+        let Some(row) = upload_of(&mut txn, u, true).await? else {
+            return Ok(false);
+        };
+        let r = &row.record;
+        let mut keep = Vec::with_capacity(r.holds.len());
+        let (mut committed, mut fault) = (0usize, false);
+        for h in &r.holds {
+            let commit = <[u8; 16]>::try_from(h.commit_id.as_slice())
+                .ok()
+                .and_then(|b| CommitId::from_bytes(b).ok())
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            let marker = txn
+                .get_for_update::<PublicationMarker>(&PublicationMarkerKey::Object {
+                    bucket: u.bucket,
+                    key: u.key.clone(),
+                    commit,
+                })
+                .await?
+                .map(|m| m.record);
+            match marker {
+                // (c): an absent marker keeps the hold
+                None => keep.push(h.clone()),
+                Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => {}
+                Some(m) if m.outcome == MarkerOutcome::Committed as i32 => {
+                    committed += 1;
+                    let recorded = m.bucket_id.as_slice() == u.bucket.as_bytes()
+                        && m.key.as_slice() == u.key.as_bytes()
+                        && r.completions
+                            .iter()
+                            .any(|c| c.commit_id == h.commit_id && c.generation == m.generation);
+                    if !recorded {
+                        fault = true;
+                        keep.push(h.clone());
+                    }
+                }
+                Some(_) => {
+                    fault = true;
+                    keep.push(h.clone());
+                }
+            }
+        }
+        if committed > 1 {
+            fault = true;
+        }
+        if fault {
+            HOLDS_COMMITTED_UNRECORDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            tracing::error!(
+                origin = ORIGIN,
+                f.upload_id = %u.upload.to_text(),
+                holds = r.holds.len(),
+                committed,
+                "io.reclaim: a held upload's given-up Complete is Committed without its completion recorded; \
+                 every hold is kept and nothing retires"
+            );
+            return Ok(false);
+        }
+        if keep.len() == r.holds.len() {
+            return Ok(false);
+        }
+        let mut next = r.clone();
+        next.holds = keep;
+        txn.put_if_revision(
+            &MultipartUploadKey {
+                bucket: u.bucket,
+                upload: u.upload,
+            },
+            &next,
+            Some(row.revision),
+        )?;
+        tracing::info!(
+            origin = ORIGIN,
+            f.upload_id = %u.upload.to_text(),
+            dropped = r.holds.len() - next.holds.len(),
+            kept = next.holds.len(),
+            "io.reclaim: a held upload's settled holds are dropped"
+        );
+        Ok(true)
+    }
+    .await;
+    commit_upload_step(txn, u, step, mint).await
+}
+
+/// q79 C8c: what the gate's pass over a cleared upload's held attempts did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempts {
+    /// Every listed attempt is retired or named, and removed from the list.
+    Done,
+    /// An attempt is not due, or the pass reached [`GATE_ATTEMPTS`]: the gate answers not due.
+    Wait,
+    /// The upload is held again: every remaining attempt stays listed, and the gate's wake is answered.
+    HeldAgain,
+}
+
+/// q79 C8c (nv-stx's direct-retire rules of 13 November 2026): with every hold dropped, retires the part attempts the
+/// upload recorded while held ([`record_held_attempt`]), each through its own part-level step and its locked recheck:
+/// (1) retired or named: removed from the list in its own transaction after the retire; (2) not due: kept, and the pass
+/// stops ([`Attempts::Wait`]); (3) held again: kept with every remaining one, and the pass stops
+/// ([`Attempts::HeldAgain`]). At most [`GATE_ATTEMPTS`] per pass. Only the upload's own list is read, so nothing another
+/// upload staged under the key is touched (attribution by construction).
+///
+/// # Errors
+/// Store errors, a listed attempt that does not decode, and a part step's damaged root or leaf (`ERR_INTERNAL`).
+#[allow(clippy::too_many_arguments, reason = "the gate's inputs, one each")]
+async fn retire_held_attempts<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    listed: &[HeldAttempt],
+    live: &LiveLeases,
+    now_ms: u64,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Attempts, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    let id16 = |b: &[u8]| <[u8; 16]>::try_from(b).map_err(|_| bad());
+    for a in listed.iter().take(GATE_ATTEMPTS) {
+        let part_number = u16::try_from(a.part_number).map_err(|_| bad())?;
+        let manifest = ManifestId::from_bytes(id16(&a.manifest_id)?).map_err(|_| bad())?;
+        let generation =
+            InternalGenerationId::from_bytes(id16(&a.generation)?).map_err(|_| bad())?;
+        let step = match a.kind {
+            HELD_ATTEMPT_STAGED_PAGES => {
+                let p = PartStagedPages {
+                    bucket: u.bucket,
+                    key: u.key.clone(),
+                    generation,
+                    upload: u.upload,
+                    part_number,
+                    manifest,
+                    lease: StagingLeaseId::from_bytes(id16(&a.staging_lease)?)
+                        .map_err(|_| bad())?,
+                    leaves: u16::try_from(a.leaves).map_err(|_| bad())?,
+                };
+                part_pages_step(md, scope, &p, live, now_ms, mint).await?
+            }
+            HELD_ATTEMPT_REPLACED => {
+                let p = PartReplaced {
+                    bucket: u.bucket,
+                    key: u.key.clone(),
+                    generation,
+                    upload: u.upload,
+                    part_number,
+                    manifest,
+                    root_digest: <[u8; 32]>::try_from(a.root_sha256.as_slice())
+                        .map_err(|_| bad())?,
+                };
+                replaced_part_step(md, scope, &p, live, now_ms, mint).await?
+            }
+            _ => return Err(bad()),
+        };
+        match step {
+            Step::Wait => return Ok(Attempts::Wait),
+            Step::Held => return Ok(Attempts::HeldAgain),
+            Step::Named | Step::Flipped(_) => unlist_held_attempt(md, scope, u, a, mint).await?,
+        }
+    }
+    Ok(match listed.len() > GATE_ATTEMPTS {
+        true => Attempts::Wait,
+        false => Attempts::Done,
+    })
+}
+
+/// q79 C8c: removes attempt `a` (by kind, part number and manifest) from the upload's list, in one locked transaction.
+async fn unlist_held_attempt<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    a: &HeldAttempt,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<(), NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let step = async {
+        let Some(row) = upload_of(&mut txn, u, true).await? else {
+            return Ok(false);
+        };
+        let same = |b: &HeldAttempt| {
+            (b.kind, b.part_number, &b.manifest_id) == (a.kind, a.part_number, &a.manifest_id)
+        };
+        if !row.record.held_attempts.iter().any(same) {
+            return Ok(false);
+        }
+        let mut next = row.record.clone();
+        next.held_attempts.retain(|b| !same(b));
+        txn.put_if_revision(
+            &MultipartUploadKey {
+                bucket: u.bucket,
+                upload: u.upload,
+            },
+            &next,
+            Some(row.revision),
+        )?;
+        Ok(true)
+    }
+    .await;
+    commit_upload_step(txn, u, step, mint).await.map(|_| ())
+}
+
 /// q79 C7: what one locked read of [`retire_part_pages`] decided.
 enum Kept {
     Free(Vec<RecordId>),
@@ -2276,10 +2650,10 @@ enum PartRef {
     /// A live (or held) upload's part row names it: the upload-level gate decides it, walking its root.
     Named,
     /// No part row names it, but the upload holds a given-up ordered Complete that may: nothing retires. The handoff
-    /// is consumed (nothing on main clears a hold, so waiting would stop the cursor for good: nv-stx's ruling (c) of
-    /// 13 November 2026), warned and counted ([`PART_PAGES_HELD`]); the leaves stay `Protected` and their pages stay
-    /// under the key and manifest, so the path that first clears a hold (owed to C8) can re-hand them off from durable
-    /// state. A bounded leak, never data loss.
+    /// is consumed (a hold clears only when its marker turns terminal, so waiting would stop the cursor meanwhile:
+    /// nv-stx's ruling (c) of 13 November 2026), warned and counted ([`PART_PAGES_HELD`]); the leaves stay `Protected` and their pages stay
+    /// under the key and manifest, and q79 C8c records the attempt on the upload row ([`record_held_attempt`]) so the
+    /// gate retires it once the last hold drops ([`retire_held_attempts`]). A bounded leak, never data loss.
     Held,
 }
 
@@ -2398,12 +2772,42 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    match part_pages_step(md, scope, p, live, now_ms, &mut mint).await? {
+        Step::Wait => Ok(None),
+        Step::Named => Ok(Some(0)),
+        Step::Flipped(n) => Ok(Some(n)),
+        Step::Held => {
+            // q79 C8c: recorded on the held upload's own row before the handoff is consumed
+            let a = HeldAttempt {
+                kind: HELD_ATTEMPT_STAGED_PAGES,
+                part_number: u32::from(p.part_number),
+                manifest_id: p.manifest.as_bytes().to_vec(),
+                generation: p.generation.as_bytes().to_vec(),
+                staging_lease: p.lease.as_bytes().to_vec(),
+                leaves: u32::from(p.leaves),
+                root_sha256: Vec::new(),
+            };
+            record_held_attempt(md, scope, p.at(), a, &mut mint).await
+        }
+    }
+}
+
+/// q79 C7/C8c: [`retire_part_pages`]'s decision and flips, shared with the upload gate's held attempts
+/// ([`retire_held_attempts`]), which handles [`Step::Held`] itself.
+async fn part_pages_step<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartStagedPages,
+    live: &LiveLeases,
+    now_ms: u64,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Step, NvStxError> {
     // q79 C8d: before the locked recheck, whose snapshot is then taken after the barrier
     if live.is_live(p.lease)
         || live.completes_pending(p.upload)
         || live.remote_pending(scope, p.bucket).await
     {
-        return Ok(None);
+        return Ok(Step::Wait);
     }
     let records = {
         let mut txn = md
@@ -2425,18 +2829,119 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
                 r.dedup();
                 r
             }
-            Kept::Named => return Ok(Some(0)),
-            Kept::Held => {
-                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
+            Kept::Named => return Ok(Step::Named),
+            Kept::Held => return Ok(Step::Held),
+        }
+    };
+    let flipped = flip(md, scope, &records, now_ms, mint, Recheck::PartPages(p)).await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: an unreferenced multipart part's staged leaf records are retiring"
+        );
+    }
+    Ok(Step::Flipped(flipped))
+}
+
+/// q79 C8b: whether the answered part `commit`'s own marker is terminal, read locked: `Abandoned` (withdrawn), or
+/// `Committed` for this part's bucket, key and generation (an ordered part commit, whose `Stored` fate writes its part
+/// row in that same transaction, so a Committed part with no row naming its manifest was superseded or orphaned).
+/// Absent is `false`.
+async fn answered_part_settled<T: GuardedTxn>(
+    txn: &mut T,
+    p: &PartStagedPages,
+    commit: CommitId,
+) -> Result<bool, NvStxError> {
+    let m = txn
+        .get_for_update::<PublicationMarker>(&PublicationMarkerKey::Object {
+            bucket: p.bucket,
+            key: p.key.clone(),
+            commit,
+        })
+        .await?;
+    Ok(m.is_some_and(|m| {
+        m.record.outcome == MarkerOutcome::Abandoned as i32
+            || (m.record.outcome == MarkerOutcome::Committed as i32
+                && m.record.bucket_id.as_slice() == p.bucket.as_bytes()
+                && m.record.key.as_slice() == p.key.as_bytes()
+                && m.record.generation.as_slice() == p.generation.as_bytes())
+    }))
+}
+
+/// q79 C8b: kind 9 handoffs consumed as a skip, their answered part's marker not yet terminal (the writer of that
+/// marker emits its own kind 9). Process-wide.
+pub static ANSWERED_PART_SKIPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q79 C8b (lane nv-stx's SEAM-05 ruling of 13 November 2026): marks the records of the leaf pages an ANSWERED part
+/// `commit` staged `Retiring` at `now_ms` once its own marker is terminal and nothing names its manifest, both read
+/// locked in each flip transaction ([`Recheck::AnsweredPart`]). Never waits on the lease (a replay may commit an answered
+/// part after its lease is gone) and never stops the cursor on an unsettled part: a marker not yet terminal is consumed
+/// as a skip ([`ANSWERED_PART_SKIPS`]), and every writer of that marker emits its own kind 9. `None` only while a
+/// one-sync Complete of the upload is pending here or on another node (C8a (iii), C8d). Named: `Some(0)`; Held: recorded
+/// on the upload row for its gate ([`record_held_attempt`]); otherwise the rows flipped.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged leaf page (`ERR_INTERNAL`).
+pub async fn retire_answered_part_pages<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartStagedPages,
+    commit: CommitId,
+    live: &LiveLeases,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
+        return Ok(None);
+    }
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !answered_part_settled(&mut txn, p, commit).await? {
+                return Ok(None);
+            }
+            match part_names_manifest(&mut txn, p.at()).await? {
+                PartRef::Named => Ok(Some(Kept::Named)),
+                PartRef::Held => Ok(Some(Kept::Held)),
+                PartRef::Free => part_page_records(&mut txn, scope, p)
+                    .await
+                    .map(|r| Some(Kept::Free(r))),
+            }
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            None => {
+                ANSWERED_PART_SKIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    commit_id = %commit.to_text(),
                     origin = ORIGIN,
-                    upload = ?p.upload.as_bytes(),
-                    part_number = p.part_number,
-                    manifest = ?p.manifest.as_bytes(),
-                    leaves = p.leaves,
-                    "io.reclaim: a held upload's unnamed staged part leaves are left in place; the handoff is consumed"
+                    "io.reclaim: an answered part is not settled; its leaves stay (handoff skipped)"
                 );
                 return Ok(Some(0));
+            }
+            Some(Kept::Named) => return Ok(Some(0)),
+            Some(Kept::Held) => {
+                // q79 C8c: settled but held, so recorded for the upload gate (its kind 7 step: the marker is terminal)
+                let a = HeldAttempt {
+                    kind: HELD_ATTEMPT_STAGED_PAGES,
+                    part_number: u32::from(p.part_number),
+                    manifest_id: p.manifest.as_bytes().to_vec(),
+                    generation: p.generation.as_bytes().to_vec(),
+                    staging_lease: p.lease.as_bytes().to_vec(),
+                    leaves: u32::from(p.leaves),
+                    root_sha256: Vec::new(),
+                };
+                return record_held_attempt(md, scope, p.at(), a, &mut mint).await;
+            }
+            Some(Kept::Free(mut r)) => {
+                r.sort_unstable();
+                r.dedup();
+                r
             }
         }
     };
@@ -2446,17 +2951,97 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
         &records,
         now_ms,
         &mut mint,
-        Recheck::PartPages(p),
+        Recheck::AnsweredPart(p, commit),
     )
     .await?;
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
             origin = ORIGIN,
-            "io.reclaim: an unreferenced multipart part's staged leaf records are retiring"
+            "io.reclaim: a settled answered part's unreferenced staged leaf records are retiring"
         );
     }
     Ok(Some(flipped))
+}
+
+/// q79 C8c: what one part-level retire step decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Not due: a live lease, a pending one-sync Complete here or on another node.
+    Wait,
+    /// A part row (or a live completion's ASSEMBLY) names the manifest: the upload-level gate decides it.
+    Named,
+    /// No part row names it and the upload holds a given-up ordered Complete: nothing retires.
+    Held,
+    /// The rows flipped `Retiring`.
+    Flipped(usize),
+}
+
+/// (q79 C3b) The kind-6 handoffs [`retire_answered_chunks`] skipped (the PUT's marker not `Abandoned`, or a version
+/// exists): each consumed, its chunks left to the version or to the withdrawal's own handoff (lane nv-stx's ruling,
+/// condition 4).
+pub static ANSWERED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) Marks the records of the chunks `c` names `Retiring` at
+/// `now_ms` when the ANSWERED chunked PUT `commit` that staged them was withdrawn: its own marker reads `Abandoned` and
+/// no version of its generation exists, both read locked in each flip transaction ([`Recheck::Answered`]). Never waits
+/// on the lease (a replay may publish an answered PUT after its lease is gone) and never blocks the cursor: otherwise
+/// the handoff is consumed as a skip ([`ANSWERED_SKIPS`], a debug line with the commit), and the writer of a later
+/// `Abandoned` marker emits its own handoff. A second handoff over chunks already retired flips nothing (idempotent).
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged chunk page (`ERR_INTERNAL`).
+pub async fn retire_answered_chunks<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    c: &StagedChunks,
+    commit: CommitId,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
+    let check = Recheck::Answered(c, commit);
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !check.holds(&mut txn).await? {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for m in &c.chunks {
+                out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
+            }
+            Ok::<_, NvStxError>(Some(out))
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Some(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            None => {
+                ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    commit_id = %commit.to_text(),
+                    origin = ORIGIN,
+                    "io.reclaim: an answered chunked PUT is not withdrawn; its chunks stay (handoff skipped)"
+                );
+                return Ok(0);
+            }
+        }
+    };
+    let flipped = flip(md, scope, &records, now_ms, &mut mint, check).await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a withdrawn answered chunked PUT's staged records are retiring"
+        );
+    }
+    Ok(flipped)
 }
 
 /// (PR-2) The consumer ID of CP-017's persisted outbox cursor rows (OutboxConsumer `0x72`, one per partition).
@@ -2651,6 +3236,50 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     leaves,
                 };
                 retire_part_pages(md, scope, &p, live, now_ms, &mut mint).await
+            }
+            // q79 C3b: never `None` (never stops the cursor): retired under the Abandoned marker, or skipped
+            Handoff::AnsweredStagedChunks {
+                bucket,
+                key,
+                generation,
+                lease,
+                chunks,
+                commit,
+            } => {
+                let c = StagedChunks {
+                    bucket,
+                    key,
+                    generation,
+                    lease,
+                    chunks,
+                };
+                retire_answered_chunks(md, scope, &c, commit, now_ms, &mut mint)
+                    .await
+                    .map(Some)
+            }
+            // q79 C8b: an answered part's staged leaf pages, retired only once its own marker is terminal
+            Handoff::AnsweredPartStagedPages {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                lease,
+                leaves,
+                commit,
+            } => {
+                let p = PartStagedPages {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    lease,
+                    leaves,
+                };
+                retire_answered_part_pages(md, scope, &p, commit, live, now_ms, &mut mint).await
             }
             // q79 C8a: the manifest a part re-upload replaced
             Handoff::PartReplaced {

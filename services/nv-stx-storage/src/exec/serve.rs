@@ -1483,12 +1483,11 @@ impl<S: ExecSource> ExecHost<S> {
                 earlier: Box::new(move |earlier, carrier| {
                     read_earlier(node, cap, earlier, carrier)
                 }),
+                link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
-            // the carriers' own segments and every segment their `records` name (S6.27: on any pool; review H1 of lane
-            // nv-stx on cd3564762), so a refused carrier's data records are held with it, never swept as orphans
-            let meta_segments = super::bench_replay::carrier_segments(&metas);
+            let holds = Unpublished::of(&metas);
             let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
             let n = replay_namespace_quarantining(
@@ -1513,7 +1512,7 @@ impl<S: ExecSource> ExecHost<S> {
                 settle_floor(store, &read, &scanned, "start");
             } else {
                 // their records have no metadata row, so the sweep would take them as orphans: kept
-                self.reclaim.hold(meta_segments);
+                holds.hold(&self.reclaim, &scope);
                 tracing::warn!(
                     namespace = %scope.namespace,
                     refused = n.refused,
@@ -2190,6 +2189,56 @@ fn read_earlier(
     })
 }
 
+/// q79 C5: one link record of an OBJECT_META v6 carrier's chain (`entry`, the previous link's entry), read whole from
+/// whichever of the node's pools (`node`) its locator names, under that pool's allocation's READ scope, as
+/// [`read_earlier`] reads an earlier record, with the verified header's CHUNK_LINK value
+/// ([`nv_stx_cp_014_xfs_store::store::XfsStore::read_link_blocking`]). The replay's [`super::bench_replay::walk_chain`]
+/// checks it against its entry.
+///
+/// # Errors
+/// `ERR_NOT_AVAILABLE` when the record is on no pool of this node; the store's read error.
+fn read_link(
+    node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
+    cap: [u8; 16],
+    e: &nv_stx_format::object_meta::MetaEarlierRecord,
+    carrier: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+) -> Result<super::bench_replay::LinkRead, NvStxError> {
+    use nv_stx_encoded_store::store::ReadRequest;
+    let unreadable = || NvStxError::builder(err::ERR_NOT_AVAILABLE).build();
+    // SEAM-04 INV-PF-09: the pool the locator names, under the allocation it names, of the carrier's namespace
+    let (st, a) = node
+        .iter()
+        .filter(|(st, _)| st.config().pool_id == e.locator.pool_id)
+        .find_map(|(st, allocs)| {
+            allocs
+                .iter()
+                .find(|a| {
+                    a.id == e.locator.allocation_id
+                        && a.tenant == *carrier.tenant.as_bytes()
+                        && a.namespace == *carrier.namespace.as_bytes()
+                })
+                .map(|a| (*st, a))
+        })
+        .ok_or_else(unreadable)?;
+    let read = replay_read_scope(a, cap)?;
+    let record_id =
+        nv_stx_types::id::RecordId::from_bytes(e.record_id).map_err(|_| unreadable())?;
+    let len = usize::try_from(e.locator.span_len).map_err(|_| unreadable())?;
+    let mut buf = vec![0u8; len];
+    let (r, n, link) = st.read_link_blocking(
+        &read,
+        ReadRequest {
+            record_id,
+            security_domain: carrier.security_domain,
+            locator: e.locator,
+            range: None,
+        },
+        &mut buf,
+    )?;
+    buf.truncate(n);
+    Ok((r, buf, link))
+}
+
 /// The READ scope of the crash replay's scan of allocation `a` (and of its replay floor), under capability `cap`.
 ///
 /// # Errors
@@ -2219,16 +2268,53 @@ pub(crate) fn withdraw_list(
     given_up.of(bucket, key)
 }
 
+/// q79 C5: the chunks of each given-up chained PUT in `withdraw`, each under a kernel-minted `gc.handoff` event ID
+/// (SEAM-02 0x0022) and the DELETE's advisory time; `None` on an entropy failure, which refuses the DELETE (never a
+/// substitute ID, SEAM-02 INV-DM-24).
+fn answered_chunks(
+    given_up: &super::bench_replay::GivenUp,
+    withdraw: &[(nv_stx_types::id::CommitId, InternalGenerationId)],
+    now_ns: i64,
+) -> Option<Vec<nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks>> {
+    given_up
+        .chunks_of(withdraw)
+        .into_iter()
+        .map(|(commit, lease, chunks, part)| {
+            Some(nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks {
+                commit,
+                lease,
+                chunks,
+                event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()).ok()?,
+                time_ns: now_ns,
+                part,
+            })
+        })
+        .collect()
+}
+
 /// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
 /// kernel-minted (SEAM-02 0x00A3, 0x0022); `None` on an entropy failure, which refuses the DELETE, never a substitute
 /// ID (SEAM-02 INV-DM-24).
-fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
-    (0..n)
-        .map(|_| {
+/// q79 C8c: with each withdrawn given-up Complete's upload (`uploads`, parallel to the list), the ID of the `gc.handoff`
+/// that wakes the upload's reclaim gate in the withdrawal's transaction (SEAM-02 0x0022).
+fn mint_withdrawal_ids(
+    uploads: &[Option<nv_stx_types::id::UploadId>],
+) -> Option<Vec<WithdrawalIds>> {
+    uploads
+        .iter()
+        .map(|u| {
+            let wake = match u {
+                Some(u) => Some((
+                    *u,
+                    ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()).ok()?,
+                )),
+                None => None,
+            };
             Some(WithdrawalIds {
                 audit_event_id: ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()).ok()?,
                 outbox_event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
                     .ok()?,
+                wake,
             })
         })
         .collect()
@@ -2237,6 +2323,41 @@ fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
 fn segment_hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a start's replay of one namespace's metas makes the reclaimer keep when it leaves any of them unpublished
+/// (refused or quarantined): their records have no metadata row, so the sweep would take them as orphans.
+pub(super) struct Unpublished {
+    /// The carriers' own segments and every segment their `records` and `earlier` name (S6.27: on any pool; review H1
+    /// of lane nv-stx on cd3564762), and a v6 carrier's last link record's.
+    segments: std::collections::HashSet<[u8; 16]>,
+    /// q79 C5: a v6 carrier's chain sits on segments and pools no scanned meta names (its v6 lists only its final
+    /// chunk and its last link), so while one is unpublished its namespace's row-less records are held (C0b), with no
+    /// read.
+    chained: bool,
+}
+
+impl Unpublished {
+    /// The holds of `metas`, taken before the replay consumes them.
+    pub(super) fn of(
+        metas: &[(
+            nv_stx_format::object_meta::ObjectMetaV1,
+            nv_stx_encoded_store::receipt::DurabilityReceipt,
+        )],
+    ) -> Self {
+        Self {
+            segments: super::bench_replay::carrier_segments(metas),
+            chained: metas.iter().any(|(m, _)| m.chain.is_some()),
+        }
+    }
+
+    /// Makes `reclaim` keep them, for namespace `scope`.
+    pub(super) fn hold(self, reclaim: &Reclaimer, scope: &NamespaceScope) {
+        reclaim.hold(self.segments);
+        if self.chained {
+            reclaim.hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+        }
+    }
 }
 
 /// What the start's scan of one allocation of `scope` makes the reclaimer keep:
@@ -4716,7 +4837,8 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
-        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+        let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
+        let Some(withdraw_ids) = mint_withdrawal_ids(&uploads) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
@@ -4733,6 +4855,10 @@ impl<S: ExecSource> SessionExec<S> {
                 Err(_) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             },
         };
+        // q79 C5 (C3b condition 2): a given-up chained PUT's withdrawal hands its chunks to CP-017 in this transaction
+        let Some(withdraw_chunks) = answered_chunks(&self.host.given_up, &withdraw, now_ns) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -4744,6 +4870,7 @@ impl<S: ExecSource> SessionExec<S> {
             now_ns,
             withdraw: &withdraw,
             withdraw_ids: &withdraw_ids,
+            withdraw_chunks: &withdraw_chunks,
             versioning,
             marker_generation,
         };
@@ -4839,7 +4966,8 @@ impl<S: ExecSource> SessionExec<S> {
             return failure(engine_status(&gone), &gone);
         }
         // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
-        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+        let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
+        let Some(withdraw_ids) = mint_withdrawal_ids(&uploads) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         // P3b-2 S2: the record time from the trusted stamp, as the key DELETE's (SEAM-06 INV-LK-31)
@@ -4848,12 +4976,17 @@ impl<S: ExecSource> SessionExec<S> {
         };
         // the records' scope, principal and request ID come from this DELETE's kernel-minted context (`a.ctx`), never
         // from the records (D2-3's owner ruling); the principal goes only into the audit record, never into a log line
+        // q79 C5 (C3b condition 2): a given-up chained PUT's withdrawal hands its chunks to CP-017 in this transaction
+        let Some(withdraw_chunks) = answered_chunks(&self.host.given_up, &withdraw, now_ns) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         let req = WithdrawRequest {
             ctx: &a.ctx,
             bucket,
             key: &key,
             withdraw: &withdraw,
             withdraw_ids: &withdraw_ids,
+            withdraw_chunks: &withdraw_chunks,
             now_ns,
         };
         let done = withdraw_commit(
@@ -5548,6 +5681,7 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
                     bucket,
                     key,
                     generation,
+                    chunks: None,
                 };
                 match reconcile_commit(meta, ctx, commit_id, &target).await {
                     // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
@@ -5676,10 +5810,17 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
-        // q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE): only a start naming exactly one storage node
-        // answers a Complete one-sync; none, unknown or more than one takes two-sync, decided before anything is written
-        if !super::complete_sync::one_sync_single_holder(
-            self.host.source.window_source().map(|(holders, _)| holders),
+        // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE): one storage node answers a Complete one-sync, several
+        // only under CP-017's cross-node barrier (C8d), installed here AND advertised by every holder's fresh window row
+        // (XO must-fix (1): a peer on an older build, or one rolled back, has no barrier); none, unknown, or several
+        // without it take two-sync, decided before anything is written
+        let holders = self.host.source.window_source().map(|(holders, _)| holders);
+        if !super::complete_sync::one_sync_membership(
+            holders,
+            self.host.reclaim.live().has_remote()
+                && holders.is_some_and(|n| {
+                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)
+                }),
         ) {
             ack.fell_back();
             return two_sync();
