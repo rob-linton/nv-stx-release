@@ -34,8 +34,9 @@
 //! removed), or kind 4's fields then the PUT's `commit_id` 16 B (6, answered staged chunks; an older build decodes it as
 //! `None` and skips it: a leak, never a loss), or (7, q79 C7, part staged pages) `upload` 16 B, `part_number` u16
 //! (1..=10,000), `manifest` 16 B, `staging_lease` 16 B and `leaves` u16 (1..=509: pages 1..=leaves), or (8, q79 C8a,
-//! part replaced) `upload` 16 B, `part_number` u16 (1..=10,000), `manifest` 16 B and `root_digest` 32 B. Every ID is a
-//! non-zero SEAM-02 ID; anything else decodes as `None`, never as a default.
+//! part replaced) `upload` 16 B, `part_number` u16 (1..=10,000), `manifest` 16 B and `root_digest` 32 B, or (9, q79
+//! C8b, answered part staged pages) kind 7's fields then the part's `commit_id` 16 B. Every ID is a non-zero SEAM-02
+//! ID; anything else decodes as `None`, never as a default.
 use nv_stx_metadata::authority::{
     OutboxEventDraft, outbox_partition_from_digest, stripe_hash_input,
 };
@@ -115,6 +116,21 @@ pub enum Handoff {
         lease: StagingLeaseId,
         leaves: u16,
     },
+    /// (q79 C8b; lane nv-stx's SEAM-05 ruling, 13 November 2026) An ANSWERED (one-sync, chained) part's staged leaf
+    /// pages, as [`Self::PartStagedPages`] names them, plus the part's own `commit`: they are unreferenced staging only
+    /// once `commit`'s marker is terminal (Abandoned, or Committed) and nothing names `manifest` (never on the lease
+    /// alone: a replay may still commit an answered part). A kind of its own, so an older build never retires on it.
+    AnsweredPartStagedPages {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+        upload: UploadId,
+        part_number: u16,
+        manifest: ManifestId,
+        lease: StagingLeaseId,
+        leaves: u16,
+        commit: CommitId,
+    },
     /// (q79 C8a, review M1) A re-upload of `part_number` of `upload` (staged as `generation`) replaced the part row that
     /// named `manifest`, whose root (page 0) had the SHA-256 `root_digest`; its records are unreferenced staging once no
     /// part row of the upload names `manifest`.
@@ -148,6 +164,7 @@ impl Handoff {
             Self::AnsweredStagedChunks { .. } => 6,
             Self::PartStagedPages { .. } => 7,
             Self::PartReplaced { .. } => 8,
+            Self::AnsweredPartStagedPages { .. } => 9,
         }
     }
 
@@ -195,6 +212,12 @@ impl Handoff {
                 ..
             }
             | Self::PartReplaced {
+                bucket,
+                key,
+                generation,
+                ..
+            }
+            | Self::AnsweredPartStagedPages {
                 bucket,
                 key,
                 generation,
@@ -257,15 +280,18 @@ impl Handoff {
                 lease,
                 leaves,
                 ..
+            } => put_part_pages(&mut out, *upload, *part_number, *manifest, *lease, *leaves)?,
+            Self::AnsweredPartStagedPages {
+                upload,
+                part_number,
+                manifest,
+                lease,
+                leaves,
+                commit,
+                ..
             } => {
-                if !part_pages_in_bounds(*part_number, *leaves) {
-                    return None;
-                }
-                out.extend_from_slice(upload.as_bytes());
-                out.extend_from_slice(&part_number.to_be_bytes());
-                out.extend_from_slice(manifest.as_bytes());
-                out.extend_from_slice(lease.as_bytes());
-                out.extend_from_slice(&leaves.to_be_bytes());
+                put_part_pages(&mut out, *upload, *part_number, *manifest, *lease, *leaves)?;
+                out.extend_from_slice(commit.as_bytes());
             }
             Self::PartReplaced {
                 upload,
@@ -361,15 +387,22 @@ impl Handoff {
                 generation,
                 upload: UploadId::from_bytes(r.id()?).ok()?,
             },
-            7 => {
-                let upload = UploadId::from_bytes(r.id()?).ok()?;
-                let part_number = r.u16()?;
-                let manifest = ManifestId::from_bytes(r.id()?).ok()?;
-                let lease = StagingLeaseId::from_bytes(r.id()?).ok()?;
-                let leaves = r.u16()?;
-                if !part_pages_in_bounds(part_number, leaves) {
-                    return None;
+            9 => {
+                let (upload, part_number, manifest, lease, leaves) = take_part_pages(&mut r)?;
+                Self::AnsweredPartStagedPages {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    lease,
+                    leaves,
+                    commit: CommitId::from_bytes(r.id()?).ok()?,
                 }
+            }
+            7 => {
+                let (upload, part_number, manifest, lease, leaves) = take_part_pages(&mut r)?;
                 Self::PartStagedPages {
                     bucket,
                     key,
@@ -403,6 +436,42 @@ impl Handoff {
         };
         r.0.is_empty().then_some(h)
     }
+}
+
+/// Kinds 7 and 9: `upload`, `part_number`, `manifest`, `lease` and `leaves`; `None` out of bounds.
+fn put_part_pages(
+    out: &mut Vec<u8>,
+    upload: UploadId,
+    part_number: u16,
+    manifest: ManifestId,
+    lease: StagingLeaseId,
+    leaves: u16,
+) -> Option<()> {
+    if !part_pages_in_bounds(part_number, leaves) {
+        return None;
+    }
+    out.extend_from_slice(upload.as_bytes());
+    out.extend_from_slice(&part_number.to_be_bytes());
+    out.extend_from_slice(manifest.as_bytes());
+    out.extend_from_slice(lease.as_bytes());
+    out.extend_from_slice(&leaves.to_be_bytes());
+    Some(())
+}
+
+/// [`put_part_pages`] back.
+fn take_part_pages(r: &mut Reader<'_>) -> Option<(UploadId, u16, ManifestId, StagingLeaseId, u16)> {
+    let upload = UploadId::from_bytes(r.id()?).ok()?;
+    let part_number = r.u16()?;
+    let manifest = ManifestId::from_bytes(r.id()?).ok()?;
+    let lease = StagingLeaseId::from_bytes(r.id()?).ok()?;
+    let leaves = r.u16()?;
+    part_pages_in_bounds(part_number, leaves).then_some((
+        upload,
+        part_number,
+        manifest,
+        lease,
+        leaves,
+    ))
 }
 
 /// Kinds 4 and 6: `lease`, `count` u16 (1..=[`MAX_CHUNKS`]) and the chunk manifest IDs; `None` for a count out of bounds.
