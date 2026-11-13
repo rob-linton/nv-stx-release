@@ -293,6 +293,7 @@ where
         development_epoch: NonZeroU64::MIN,
         loaded_core: [0; 32],
         core_generation: 0,
+        data_ready: false,
     };
     // each session its own key store and renewal journal
     let n = SESSIONS.fetch_add(1, Ordering::SeqCst);

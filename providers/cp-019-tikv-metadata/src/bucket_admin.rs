@@ -35,6 +35,8 @@ use core::future::Future;
 
 use nv_stx_errors::{NvStxError, dm, err, md};
 use nv_stx_metadata::MdCodecError;
+#[cfg(test)]
+use nv_stx_metadata::authority::NamespaceSecurityProfileKey;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, DestinationGrantKey,
     GuardedTxn, MarkerPut, MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET,
@@ -49,6 +51,7 @@ use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::{
     ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
 };
+use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
@@ -62,7 +65,7 @@ use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CommitId, DestinationGrantId, OutboxEventId, PrincipalId,
     SecurityDomainId,
 };
-use nv_stx_types::profile::{BucketTransformConfig, EncryptionMode};
+use nv_stx_types::profile::{BucketTransformConfig, EncryptionDefault, EncryptionMode};
 use nv_stx_types::{Cbe, Selection};
 
 /// The bucket policy document a new bucket gets: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
@@ -103,6 +106,9 @@ pub(crate) struct NewBucket<'a> {
     pub(crate) owner: PrincipalId,
     pub(crate) encryption_profile: BucketEncryptionProfileId,
     pub(crate) security_domain: SecurityDomainId,
+    /// The bucket's creation-time encryption (SEAM-02 INV-DM-13): explicit `none`, or the namespace default's
+    /// encrypted profile (KMS slice 2e, [`resolve_encryption`]).
+    pub(crate) encryption: EncryptionMode,
     pub(crate) created_at_ns: i64,
 }
 
@@ -131,7 +137,7 @@ pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, 
     let context = config.bucket_context(
         b.bucket,
         BucketGeneration::new(1).ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
-        &EncryptionMode::None,
+        &b.encryption,
         b.security_domain,
     );
     Ok(NewBucketRecords {
@@ -207,6 +213,17 @@ pub trait BucketAdminTxn: GuardedTxn + Send + sealed::Sealed {
         after: Option<&[u8]>,
         limit: u32,
     ) -> impl Future<Output = Result<crate::lb_adapter::ScanPairs, MdError>> + Send;
+
+    /// The transaction namespace's current NamespaceSecurityProfile `0xC0` (its highest `profile_version`), read at the
+    /// transaction's start timestamp; `None` when the namespace has no profile row (KMS slice 2e).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for a stored row that does not decode, is stamped for another
+    /// namespace or names another version than its key (fail closed: never `None` in place of a bad row); the store's
+    /// failure class otherwise.
+    fn current_namespace_profile(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<NamespaceSecurityProfile>, MdError>> + Send;
 }
 
 /// The bounds of one [`content_page`](BucketAdminTxn::content_page): `bucket`'s `which` range under `scope`, starting
@@ -435,6 +452,37 @@ fn keeps_lock(current: &BucketRecord, next: &BucketRecord) -> Result<(), MdError
 
 /// CreateBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
 /// with.
+/// The new bucket's encryption and security domain from its namespace's current NamespaceSecurityProfile `0xC0` (KMS
+/// slice 2e; SEAM-07 OD-S3-28 (a): an S3-created bucket takes the namespace's configured default). No profile row, or
+/// a default of explicit `none`, is `none` with the storage-minted stand-in domain, exactly as before. A selected
+/// default is that encrypted profile, and the bucket joins the security domain the namespace registered with its key
+/// authority (KmsAdmin 0x0201, XO ruling (B)); the storage-minted domain is not used.
+///
+/// The mapping is `CreateTransforms::resolve`'s encryption branch for a create that names no encryption (S3 carries
+/// none). The provider admission half of `resolve` is checked when the default is written (part (ii)): the partial
+/// body holds no admission set to check against, and nothing absent is defaulted (nv-stx condition 2).
+///
+/// # Errors
+/// The read's errors: a present row that does not decode, is another namespace's, names another version than its key,
+/// or breaks a body rule fails the create closed (`MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH`), never `none`, because
+/// a fallback would create an unencrypted bucket in an encrypted namespace (nv-stx5 condition 3).
+pub(crate) async fn resolve_encryption<T: BucketAdminTxn>(
+    txn: &mut T,
+    stand_in: SecurityDomainId,
+) -> Result<(EncryptionMode, SecurityDomainId), MdError> {
+    let Some(profile) = txn.current_namespace_profile().await? else {
+        return Ok((EncryptionMode::None, stand_in));
+    };
+    // SEAM-03 INV-MD-38: the read already applied the body rules; a selected default without its domain is corrupt
+    match profile.encryption_default()? {
+        (EncryptionDefault::None, _) => Ok((EncryptionMode::None, stand_in)),
+        (EncryptionDefault::Selected(p), Some(sd)) => Ok((EncryptionMode::Encrypted(p), sd)),
+        (EncryptionDefault::Selected(_), None) => Err(integrity(
+            "a selected namespace encryption default names no security domain",
+        )),
+    }
+}
+
 pub(crate) async fn stage_create<T: BucketAdminTxn>(
     txn: &mut T,
     req: &CreateBucketRequest<'_>,
@@ -475,12 +523,14 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
             refuse(md::MD_BUCKET_EXISTS)
         });
     }
+    let (encryption, security_domain) = resolve_encryption(txn, req.security_domain).await?;
     let mut new = new_bucket_records(&NewBucket {
         bucket: req.bucket,
         name: req.name,
         owner,
         encryption_profile: req.encryption_profile,
-        security_domain: req.security_domain,
+        security_domain,
+        encryption,
         created_at_ns: req.created_at_ns,
     })?;
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled bucket is born versioning Enabled with its
