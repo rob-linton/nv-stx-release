@@ -2416,9 +2416,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         &self.req.key
     }
 
-    /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
-    /// `If-None-Match`, guard G3), written as records (not B4 inline), in one publication (no chunks), with no selected
-    /// transform, whose body is complete and whose outcome is still open. Everything else takes the normal path.
+    /// Whether this stream may be answered before its publication: a whole, unconditional PutObject or UploadPart (no
+    /// `If-Match` / `If-None-Match`, guard G3), written as records (not B4 inline), in one publication (no chunks), with
+    /// no selected transform, whose body is complete and whose outcome is still open. Everything else takes the normal
+    /// path.
     pub(crate) fn early_eligible(&self) -> bool {
         let Some(ready) = self.ready.as_ref() else {
             return false;
@@ -2456,7 +2457,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let ungated = self.pre_publish.is_none() && self.part_ready.is_none();
         #[cfg(not(feature = "data-path"))]
         let ungated = true;
-        // q87 MP1: a part is answered early only with its one record held (its OBJECT_META v3 rides that record)
+        // q87 MP1, q117: a part is answered early only with a record held (its one record, or its last record of 2..=16
+        // with OBJECT_META v5), which carries its part section
         let part_ok = self.part.is_none() || self.deferred.is_some();
         self.outcome == Outcome::Pending
             && quota_ok
