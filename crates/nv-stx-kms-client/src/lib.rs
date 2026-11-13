@@ -14,13 +14,19 @@
 //! and `HELLO` succeeded. It serves no key-using request yet: [`KeyProviderHandle::admit`] refuses every one.
 //!
 //! SEAM-15 OD-KEY-07 (b), slice 1: [`secret::DekArena`], the client's locked, non-dumpable arena from the shared
-//! `nv-stx-secret-mem` crate, built fail closed and not yet used by the session.
+//! `nv-stx-secret-mem` crate, built fail closed.
+//!
+//! WP-M0-20 task 4c slice 2a: pool-mode DEKs. [`KeyProviderHandle::issue_dek_batch`] and
+//! [`KeyProviderHandle::unwrap_deks`] receive DEKs over `nvkm/1` (`IssueDekBatch`, `UnwrapDeks`) into that arena; their
+//! bytes reach only a [`secret::KeyImportSink`]. `Absent` makes no call. [`KeyProviderHandle::admit`] still refuses
+//! every key-using request until storage consumes them (slice 2b).
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
 pub mod filter;
 pub mod lease;
+pub mod pool;
 pub mod provider;
 pub mod secret;
 pub mod session;
@@ -64,17 +70,20 @@ pub enum KeyError {
     LeaseExpired,
     /// A grant's authority stamp or revocation sequence is lower than one already seen (SEAM-15 INV-KEY-08).
     StaleAuthority,
-    /// The release mode would deliver key material, which this client cannot hold before its locked arena
-    /// (SEAM-15 OD-KEY-07).
+    /// The release mode would deliver a working key, which this client does not receive yet (only pool DEKs land in
+    /// its locked arena; SEAM-15 INV-KEY-12).
     ModeNotSupported,
     /// The OS random source could not mint a request ID: no request is made.
     RequestIdUnavailable,
     /// A data-KMS is configured but unreachable, or it did not admit this service's session: the key-using request
     /// fails closed, never on the raw path or another authority (SEAM-15 INV-KEY-03).
     AuthorityUnavailable,
-    /// The data-KMS is configured, but this client serves no key-using purpose yet (no consumer, no locked arena,
-    /// OD-KEY-07): the request fails closed (SEAM-15 §6 client-only `PurposeNotImplemented`).
+    /// The data-KMS is configured, but no key-using consumer of it exists yet (storage's CP-011 path arrives in slice
+    /// 2b): the request fails closed (SEAM-15 §6 client-only `PurposeNotImplemented`).
     PurposeNotImplemented,
+    /// The locked arena could not be built, is full, or a slot could not be read: no key is requested or held
+    /// outside it (SEAM-15 INV-KEY-12, fail closed).
+    SecretMemory,
 }
 
 /// The data-KMS status a service reports (SEAM-15 §6 status row; the §3.23 values).
@@ -170,10 +179,50 @@ impl KeyProviderHandle {
             },
         }
     }
+
+    /// Pool-mode write DEKs (SEAM-15 §3.13 `IssueDekBatch`; slice 2a): `count` single-use DEKs for `bep` and record
+    /// suite `suite` in the provider's locked arena, each with its envelope values. Taken one at a time with
+    /// [`pool::DekBatch::next_write_key`].
+    ///
+    /// # Errors
+    /// [`session::ClientError::Key`] with [`KeyError::NotConfigured`] on an [`Self::Absent`] handle, which makes no call
+    /// (SEAM-15 INV-KEY-01, -03); otherwise [`provider::KmsProvider::issue_dek_batch`]'s errors.
+    pub fn issue_dek_batch(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        bep: nv_stx_types::id::BucketEncryptionProfileId,
+        suite: u16,
+        count: u16,
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+        clock: &dyn nv_stx_locks::MonotonicClock,
+    ) -> Result<pool::DekBatch, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.issue_dek_batch(domain, bep, suite, count, trace_context, clock),
+        }
+    }
+
+    /// Read DEKs (SEAM-15 §3.13 `UnwrapDeks`; slice 2a): one DEK in the provider's locked arena, or the item's
+    /// refusal, per record envelope, in order.
+    ///
+    /// # Errors
+    /// As [`Self::issue_dek_batch`].
+    pub fn unwrap_deks(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        items: &[pool::UnwrapRequest],
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<pool::Unwrapped>, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.unwrap_deks(domain, items, trace_context),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -189,6 +238,40 @@ mod tests {
         let h = KeyProviderHandle::default();
         assert_eq!(h.admit(false), Ok(()));
         assert_eq!(h.admit(true), Err(KeyError::NotConfigured));
+    }
+
+    /// SEAM-15 INV-KEY-01/-03, slice 2a. DENY: an `Absent` handle refuses `IssueDekBatch` and `UnwrapDeks` with
+    /// `NotConfigured`; it has no provider, so no session, socket or arena exists for the call to use.
+    #[test]
+    fn absent_refuses_dek_requests_without_a_call() {
+        use nv_stx_kms_proto::keyref::KeyDomain;
+        use nv_stx_kms_proto::registry::KeyPurpose;
+        use nv_stx_types::id::{BucketEncryptionProfileId, NamespaceId, TenantId};
+        use nv_stx_types::scope::NamespaceScope;
+        struct NoClock;
+        impl nv_stx_locks::MonotonicClock for NoClock {
+            fn boottime_ns(&self) -> u64 {
+                panic!("an Absent handle read the clock")
+            }
+        }
+        let h = KeyProviderHandle::Absent;
+        let scope = NamespaceScope {
+            tenant: TenantId::from_bytes([1; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([2; 16]).unwrap(),
+        };
+        let sd = nv_stx_types::id::SecurityDomainId::from_bytes([4; 16]).unwrap();
+        let domain = KeyDomain::new(scope, Some(sd), KeyPurpose::ObjectRecord).unwrap();
+        let bep = BucketEncryptionProfileId::from_bytes([3; 16]).unwrap();
+        let issued = h.issue_dek_batch(domain, bep, 1, 1, [0; 32], &NoClock);
+        assert!(matches!(
+            issued,
+            Err(session::ClientError::Key(KeyError::NotConfigured))
+        ));
+        let unwrapped = h.unwrap_deks(domain, &[], [0; 32]);
+        assert!(matches!(
+            unwrapped,
+            Err(session::ClientError::Key(KeyError::NotConfigured))
+        ));
     }
 
     #[test]
