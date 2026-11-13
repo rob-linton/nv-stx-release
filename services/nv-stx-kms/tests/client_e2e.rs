@@ -5,8 +5,11 @@
 //! The bed, per test: a fresh state directory written by the development genesis (`src/test_fixtures.rs`, the same
 //! fixture `serve`'s in-crate tests use, included here by `#[path]`: the unseal manifest and the SEAM-22 state store), a
 //! real development root (`nv_stx_identity::cert::dev_root::DevRoot`) issuing the KMS leaf (`role/kms` on the genesis
-//! node) and the storage client leaf, and the binary (`CARGO_BIN_EXE_nv-stx-kms`) started with `serve`'s own command
-//! line, its officer share on an inherited descriptor (`--share-fd 3`, opened by the shell that execs it; SEAM-22
+//! node) and the storage client leaf, a fixture SEAM-13 admission-signer member (`AdmissionFixture`: its §3.15a signers
+//! file names it, and it signs the storage client's kind-2 decision for the `kms` audience, bound to the client
+//! leaf's SPKI, in the development root's trust domain and the genesis node's cluster), and the binary
+//! (`CARGO_BIN_EXE_nv-stx-kms`) started with `serve`'s own command line (`--admission-*` naming that signers file),
+//! its officer share on an inherited descriptor (`--share-fd 3`, opened by the shell that execs it; SEAM-22
 //! INV-KMS-13), ready once it sends `READY=1` on a test-owned `NOTIFY_SOCKET`.
 //!
 //! Oracles: the genesis's IDs (what the store serve unseals holds), the IANA code points of the negotiated TLS values,
@@ -38,7 +41,8 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use nv_stx_errors::err;
 use nv_stx_identity::cert::IssueTime;
-use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_svc_uri, pop_message};
+use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_cluster, dev_svc_uri, pop_message};
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_kms_client::filter::{ClientRoleFilter, FilterError};
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
 use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
@@ -52,7 +56,9 @@ use nv_stx_types::id::{InstanceId, KeyId, NodeId};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, Error as TlsError};
 
-use test_fixtures::{DEV, Fixture, Genesis, Scratch, genesis, pem, random16, write_file};
+use test_fixtures::{
+    AdmissionFixture, DEV, Fixture, Genesis, Scratch, genesis, pem, random16, write_file,
+};
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
 const TLS13: u16 = 0x0304;
@@ -173,11 +179,22 @@ struct Bed {
     socket: PathBuf,
     client_chain: Vec<CertificateDer<'static>>,
     client_key: PrivateKeyDer<'static>,
+    /// The fixture admission signer serve's signers file names (whether or not serve was given it).
+    adm: AdmissionFixture,
+    /// SHA-256 of the client leaf's SPKI, read from the issued certificate.
+    client_spki_sha256: [u8; 32],
+    /// The storage client's valid decision: what every admitted HELLO presents.
+    admission: Vec<u8>,
     _serve: Serve,
 }
 
 /// A genesis'd state store (`g`), the development root's leaves, and `nv-stx-kms serve` unsealed, bound and ready.
 fn bed(tag: &str, g: Genesis) -> Bed {
+    bed_with(tag, g, true)
+}
+
+/// [`bed`], with serve given the admission inputs (`signers`) or none (every HELLO refused).
+fn bed_with(tag: &str, g: Genesis, signers: bool) -> Bed {
     let scratch = Scratch::new(tag);
     let dir = scratch.0.clone();
     let mkdir = |name: &str| {
@@ -227,6 +244,26 @@ fn bed(tag: &str, g: Genesis) -> Bed {
         .unwrap();
     // this process's uid and gid, as the kernel records them on a directory it created
     let own = fs::metadata(&dir).unwrap();
+    // the admission signer of the development root's domain and the genesis node's cluster, its signers file, and
+    // the storage client's decision bound to the client leaf (SEAM-13 §3.10, §3.15a)
+    let cluster = *dev_cluster(&node).unwrap().as_bytes();
+    let adm = AdmissionFixture::new(root.trust_domain(), cluster);
+    let signers_file = dir.join("signers.cbor");
+    write_file(&signers_file, &adm.signers_file(), 0o644);
+    let client_spki_sha256 = leaf_spki_sha256(client_leaf.cert_der.as_ref()).unwrap();
+    let admission = adm.service(fixture.node, ServiceRole::Storage, client_spki_sha256);
+    let cluster_hex: String = cluster.iter().map(|b| format!("{b:02x}")).collect();
+    let mut admission_args: Vec<std::ffi::OsString> = Vec::new();
+    if signers {
+        admission_args.extend([
+            "--admission-signers".into(),
+            signers_file.clone().into(),
+            "--admission-trust-domain".into(),
+            root.trust_domain().into(),
+            "--admission-cluster-id".into(),
+            cluster_hex.into(),
+        ]);
+    }
     // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor, never as an argument: the shell
     // opens the share file onto descriptor 3 and execs the binary in its place (as tests/backup_export_cli.rs does)
     let child = Command::new("/bin/sh")
@@ -251,6 +288,7 @@ fn bed(tag: &str, g: Genesis) -> Bed {
         .args(["--client-group", &group_name(own.gid())])
         .arg("--socket")
         .arg(&socket)
+        .args(&admission_args)
         .env("NOTIFY_SOCKET", &notify_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -294,6 +332,9 @@ fn bed(tag: &str, g: Genesis) -> Bed {
         socket,
         client_chain: vec![client_leaf.cert_der],
         client_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key)),
+        adm,
+        client_spki_sha256,
+        admission,
         _serve: serve,
     }
 }
@@ -326,7 +367,7 @@ impl Bed {
             node_id: self.node(),
             instance_id: InstanceId::from_bytes(f.instance).unwrap(),
             instance_generation: 1,
-            admission_result: b"development-admission".to_vec(),
+            admission_result: self.admission.clone(),
             node_mode: NODE_MODE_DEVELOPMENT,
             development_epoch: 1,
             software_digest: [7u8; 32],
@@ -377,7 +418,8 @@ fn refused(r: Result<Lease, ClientError>) -> (KeyStatus, u32) {
 // ---------------------------------------------------------------------------------------------------------------
 // tests
 
-/// ALLOW: a storage client acquires an `object-record` lease from serve. The lease names the genesis's authority,
+/// ALLOW: a storage client presenting its signed SEAM-13 service decision (audience `kms`, bound to its leaf) acquires
+/// an `object-record` lease from serve. The lease names the genesis's authority,
 /// domain, key and its one active version, the requested ops and pool mode, the genesis store's term as the stamp term,
 /// the genesis member and the entry after genesis's (serve's first recorded lease), policy generation 1 and the
 /// store's revocation sequence 0; a TTL above the policy is clamped by serve to 900 s, and the deadline is the first
@@ -460,6 +502,68 @@ fn e2e_storage_client_acquires_a_lease_from_serve() {
         "serve's entry log spans sessions"
     );
     assert_ne!(third.lease_id(), second.lease_id());
+}
+
+/// The session `connect` refused, as serve's raw `SESSION_ERROR` status.
+fn session_closed(r: Result<KmsSession, ClientError>) -> u32 {
+    match r {
+        Err(ClientError::SessionClosed(status)) => status,
+        Err(other) => panic!("expected serve's SESSION_ERROR, got {other:?}"),
+        Ok(_) => panic!("serve admitted the session"),
+    }
+}
+
+/// SEAM-22 INV-KMS-39 against the real binary. DENY: serve refuses at HELLO, with `SESSION_ERROR`
+/// `DENIED_ADMISSION`, a storage client presenting arbitrary bytes, a decision signed by a member its signers file
+/// does not name, a decision bound to another key than the client's leaf, and an lb decision on a storage HELLO; a
+/// serve started without admission inputs refuses the valid decision too. ALLOW (PRESERVE): the valid decision on the
+/// same serve acquires a lease at the entry after genesis's, so the refused sessions recorded nothing.
+#[test]
+fn e2e_serve_refuses_an_unverified_admission_at_hello() {
+    let b = bed("e2e-deny-admission", DEV);
+    let node = b.fixture.node;
+    let spki = b.client_spki_sha256;
+    let stranger = AdmissionFixture::new(&b.adm.trust_domain, b.adm.cluster_id);
+    let denied = u32::from(KeyStatus::DeniedAdmission.code());
+    for (case, decision) in [
+        ("arbitrary bytes", b"development-admission".to_vec()),
+        (
+            "a signer not in the signers file",
+            stranger.service(node, ServiceRole::Storage, spki),
+        ),
+        (
+            "bound to another key",
+            b.adm.service(node, ServiceRole::Storage, [0x5a; 32]),
+        ),
+        (
+            "an lb decision on a storage HELLO",
+            b.adm.service(node, ServiceRole::Lb, spki),
+        ),
+    ] {
+        let mut hello = b.hello(KmsClientRole::Storage);
+        hello.admission_result = decision;
+        assert_eq!(
+            session_closed(KmsSession::connect(&b.client(), hello)),
+            denied,
+            "{case}"
+        );
+    }
+    // PRESERVE
+    let granted = b.acquire_once(KeySelector::CurrentForWrite).unwrap();
+    assert_eq!(
+        granted.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
+    // a serve without admission inputs refuses the valid decision (fail closed)
+    let closed = bed_with("e2e-deny-no-signers", DEV, false);
+    assert_eq!(
+        session_closed(KmsSession::connect(
+            &closed.client(),
+            closed.hello(KmsClientRole::Storage)
+        )),
+        denied
+    );
 }
 
 /// DENY, decided by serve: requests the client's role filter passes (storage, `object-record`, WRAP|UNWRAP) but serve's

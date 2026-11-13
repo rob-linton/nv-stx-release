@@ -1976,6 +1976,26 @@ fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
     );
 }
 
+/// q79 slice 4 (the default flip, after lane nv-stx's two conditions on #2180): `object_meta_one_sync_multi_record` is a
+/// product key, ON when absent and off only for an explicit `false`; one-sync itself is unchanged.
+#[cfg(feature = "data-path")]
+#[test]
+fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
+    let absent = parse_t(&file(values("multi-absent"), ROLE)).expect("valid");
+    assert!(absent.object_meta_one_sync_multi_record, "on by default");
+    assert!(absent.object_meta_one_sync, "one-sync itself unchanged");
+    for (tag, v) in [("multi-on", true), ("multi-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_multi_record,
+            v
+        );
+    }
+}
+
 /// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
 /// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
 /// pool roots than k + m.

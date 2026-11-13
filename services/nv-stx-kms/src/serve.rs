@@ -6,6 +6,7 @@
 //! nv-stx-kms serve --state-dir D --ausk-public P [--share-fd F ...] --separation dpu|host
 //!                  --cert-chain F --key-file F --client-ca F
 //!                  --client-uid U [--client-uid U ...] [--client-group G] [--socket S]
+//!                  [--admission-signers F --admission-trust-domain T --admission-cluster-id HEX]
 //!                  [--agent-uid U [--agent-group G] [--supervisor-socket S]
 //!                   [--svc-ca F] [--trust-domain T] [--cluster-id HEX] [--node-id HEX] [--feed-file F]
 //!                   [--verifier-members F]
@@ -59,6 +60,10 @@
 //!   (`keystore::check_owned_by_process`) with no group or other permission bits. The development root's `kms` leaf
 //!   cannot replace these inputs yet: it carries only a URI SAN, and `kms_client_config` verifies the server by the
 //!   DNS name `kms.local`.
+//! - **Client admission** ([`crate::client_admission`]): `--admission-signers`, `--admission-trust-domain` and
+//!   `--admission-cluster-id` (`values.admission`) are given together or not at all; a partial set is a usage error
+//!   (64; in `--config`, 78), a malformed or inconsistent one refuses the start (78). Without them the start goes on,
+//!   one error line says so, and every `HELLO` is refused `DENIED_ADMISSION` (fail closed).
 //! - **The session** is [`crate::session`]: decisions over the store's view, grants recorded in the store.
 //!
 //! Exits (`nv_stx_runtime::exit`): 64 usage (`--config` beside another option among them), 78 an invalid
@@ -106,6 +111,7 @@ use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
 
 use crate::admin::{AdminArgs, AdminState, Signer, load_signer};
 use crate::ceremony::{self, Ceremony, Unsealer};
+use crate::client_admission::{self, Admission, AdmissionArgs};
 use crate::refusal_line;
 use crate::session::{self, Authority, CUSTODY_DEV, Ended};
 use crate::supervisor::{
@@ -199,6 +205,8 @@ pub(crate) struct ServeArgs {
     pub(crate) agent_group: String,
     /// The `KmsAdmin` signer-check inputs ([`crate::admin`]), each optional; only with `agent_uid`.
     pub(crate) admin: AdminArgs,
+    /// The `kms.local` client admission inputs ([`crate::client_admission`]): all three or none.
+    pub(crate) admission: AdmissionArgs,
 }
 
 /// What `serve`'s command line asks for.
@@ -249,7 +257,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
         opts.push((name, value));
     }
-    const KNOWN: [&str; 23] = [
+    const KNOWN: [&str; 26] = [
+        "admission-signers",
+        "admission-trust-domain",
+        "admission-cluster-id",
         "verifier-api",
         "verifier-node",
         "svc-cert-chain",
@@ -340,6 +351,23 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                 .to_owned(),
         );
     }
+    let admission = AdmissionArgs {
+        signers: one("admission-signers")?.map(PathBuf::from),
+        trust_domain: one("admission-trust-domain")?.map(str::to_owned),
+        cluster_id: one("admission-cluster-id")?.map(str::to_owned),
+    };
+    // SEAM-22 INV-KMS-39: a partial set would leave the check half configured; refused, never defaulted
+    let given = [
+        admission.signers.is_some(),
+        admission.trust_domain.is_some(),
+        admission.cluster_id.is_some(),
+    ];
+    if given.contains(&true) && given.contains(&false) {
+        return Err(
+            "--admission-signers, --admission-trust-domain and --admission-cluster-id are given together or not at all"
+                .to_owned(),
+        );
+    }
     // SEAM-22 INV-KMS-13: without shares at start the member starts sealed, and only the agent's supervisor socket
     // can bring the ceremony's shares (SEAM-22 §3.14), never an argument
     if share_fds.is_empty() && agent_uid.is_none() {
@@ -387,6 +415,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             .unwrap_or(AGENT_GROUP_DEFAULT)
             .to_owned(),
         admin,
+        admission,
     })
 }
 
@@ -729,6 +758,8 @@ pub(crate) struct Service {
     pub(crate) signer: Signer,
     /// The `KmsAdmin` path's feed view and replay cache, one request at a time ([`crate::admin`]).
     pub(crate) admin: Mutex<AdminState>,
+    /// What every `HELLO`'s admission decision is verified against ([`crate::client_admission`]).
+    pub(crate) admission: Admission,
 }
 
 impl std::fmt::Debug for Service {
@@ -769,6 +800,8 @@ impl Service {
             scc: None,
             signer: Signer::Missing(Vec::new()),
             admin: Mutex::new(AdminState::default()),
+            // fail closed until [`start`] loads the configured inputs: every HELLO is refused
+            admission: Admission::NotConfigured,
         }
     }
 
@@ -792,6 +825,7 @@ impl Service {
             scc: None,
             signer: Signer::Missing(Vec::new()),
             admin: Mutex::new(AdminState::default()),
+            admission: Admission::NotConfigured,
         }
     }
 }
@@ -819,7 +853,7 @@ pub(crate) fn serve_connection(svc: &Service, sock: UnixStream, cred: &PeerCred)
     // SEAM-22 INV-KMS-14: while sealed (no authority published) every key operation is refused; the authority is
     // read once per connection, so a session runs wholly sealed or wholly over the opened store
     let ran = match svc.authority.get() {
-        Some(authority) => session::run(authority, Arc::clone(&svc.tls), sock),
+        Some(authority) => session::run(authority, &svc.admission, Arc::clone(&svc.tls), sock),
         None => session::run_sealed(Arc::clone(&svc.tls), sock),
     };
     match ran {
@@ -987,6 +1021,9 @@ pub(crate) fn start(
         }
         (None, _) => None,
     };
+    // SEAM-22 INV-KMS-39: absent admission inputs refuse every HELLO, never the start; partial or malformed ones do
+    // (checked before the feed client below is started)
+    let admission = client_admission::load(&args.admission, &args.admin)?;
     // WP-D3-14 task 6 slice 3b: absent signer-check inputs refuse every KmsAdmin, never the start; malformed ones do
     let signer = if args.agent_uid.is_some() {
         load_signer(&args.admin)?
@@ -1047,6 +1084,7 @@ pub(crate) fn start(
         notifier,
         scc,
         signer,
+        admission,
         ..svc
     });
     match svc.authority.get() {

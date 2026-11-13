@@ -2182,6 +2182,39 @@ impl core::fmt::Debug for ExecPeer {
     }
 }
 
+// D503 (the bed's pipeline tests): a second node's session peer in a two-node pool
+#[cfg(all(test, feature = "bed-file-identity", feature = "provider-cp-021"))]
+impl ExecPeer {
+    /// This peer's facts as storage instance `instance` would present them, with a fresh capability key of its own and
+    /// no relay pool: the peer of another node's session.
+    #[allow(clippy::expect_used, reason = "test harness")]
+    pub(crate) fn twin(&self, instance: InstanceRef) -> ExecPeer {
+        let ours = CapKeyShare::generate().expect("harness: a share");
+        let theirs = CapKeyShare::generate().expect("harness: a share");
+        let cap_key = SessionCapKey::derive_uds(
+            ours,
+            &theirs.public_share(),
+            &[0x31; 32],
+            &[0x32; 32],
+            self.cap_key.key_id().wrapping_add(1),
+        )
+        .expect("harness: a capability key");
+        ExecPeer {
+            cap_key,
+            permit_key: self.permit_key.clone(),
+            storage: StorageFacts {
+                instance,
+                ..self.storage
+            },
+            own: self.own,
+            own_admission: self.own_admission,
+            hop: self.hop,
+            relay: None,
+            early_windows: self.early_windows,
+        }
+    }
+}
+
 impl Ready {
     /// Splits the session into the task's part and the exec path's part.
     fn split(self) -> (Live, ExecPeer) {
