@@ -2105,6 +2105,8 @@ impl SegmentReader {
             r => r,
         }
         .map_err(open_err)?;
+        // LAB ONLY (q121 single-stream GET A/B, never merged): the file advice the arm names, on every reader open
+        crate::lab::advise_reader(seg.as_fd());
         let mut image = vec![0u8; SEGMENT_HEADER_LEN];
         read_exact_at(seg.as_fd(), &mut image, 0)?;
         let header = decode_segment_header(&image, DecodeOptions::default())?;
