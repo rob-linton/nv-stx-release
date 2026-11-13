@@ -1386,6 +1386,18 @@ impl<S: ExecSource> ExecHost<S> {
                     .map(|r| r.segment_id)
                     .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
             );
+            // C0b (XO ruling, 13 November 2026): a quarantined region may be a carrier this build cannot read (a newer
+            // build's OBJECT_META after a rollback, PF_FORMAT_UNSUPPORTED) whose earlier records sit on other segments
+            // and pools with no row: the namespace's sweep takes no row-less record while this process runs
+            if !scan.quarantined.is_empty() {
+                self.reclaim.hold_orphans(a.tenant, a.namespace);
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    quarantined,
+                    "BENCH REPLAY: the scan quarantined a region of this namespace; its row-less records are kept (no \
+                     orphan is reclaimed in it until a start reads every region)"
+                );
+            }
             // the scan's quarantines, audited by the namespace's replay: a stop refused on consecutive attempts names
             // its code, a region reached by resync after a damaged record is PF_CHECKSUM_MISMATCH's
             let scan_quarantined: Vec<super::bench_replay::QuarantineAudit> = scan
