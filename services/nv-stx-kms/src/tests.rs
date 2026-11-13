@@ -66,7 +66,7 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_types::topology::ServiceRole;
 
 use crate::admin::AdminArgs;
-use crate::client_admission::{self, AdmissionArgs};
+use crate::client_admission::{self, Admission, AdmissionArgs};
 use crate::serve::{self, Served, Service, manifest_path, store_dir};
 use crate::session::{Authority, Ended, wall_clock_ms};
 // the scratch directories, the store genesis and PEM writing, shared with tests/client_e2e.rs
@@ -215,9 +215,9 @@ struct Bed {
     socket: PathBuf,
     listener: nv_stx_net::bind::UnixListenerHandle,
     client_uids: Vec<u32>,
-    /// The fixture admission-signer member, and the admission inputs the service is started with.
+    /// The fixture admission-signer member, and the admission the service is started with (its member key, or none).
     adm: AdmissionFixture,
-    admission_args: AdmissionArgs,
+    ready: Admission,
     /// A valid storage decision for the genesis node, bound to the client leaf: the HELLO every admitted session sends.
     admission: Vec<u8>,
     /// `None` only while a test restarts the service.
@@ -239,7 +239,7 @@ impl Bed {
             &self.fixture,
             &self.pki,
             self.client_uids.clone(),
-            &self.admission_args,
+            &self.ready,
         ));
     }
 }
@@ -248,7 +248,8 @@ impl Bed {
 const TRUST_DOMAIN: &str = "dev-kmstest";
 
 /// The admission inputs naming `adm`'s signers file, written under `dir` (the KMS's own domain and cluster are
-/// `adm`'s).
+/// `adm`'s). The file exists only in a `dev-admission-signers` build (SEAM-13 §3.15a, INV-ID-56).
+#[cfg(feature = "dev-admission-signers")]
 fn admission_args(dir: &Path, adm: &AdmissionFixture) -> AdmissionArgs {
     let signers = dir.join("signers.cbor");
     write_file(&signers, &adm.signers_file(), 0o644);
@@ -268,17 +269,17 @@ fn service(
     f: &Fixture,
     pki: &Pki,
     client_uids: Vec<u32>,
-    admission: &AdmissionArgs,
+    admission: &Admission,
 ) -> Arc<Service> {
     // the pre-unseal checks first, as `serve`'s start runs them (the opened store then holds the file lock)
     let k = serve::check_sealed(state_dir, &f.ausk_public).unwrap().k;
     let authority =
         serve::open_authority(state_dir, &f.ausk_public, &f.all_shares(), Separation::Dpu).unwrap();
     let tls = serve::load_tls(&pki.cert_chain, &pki.key_file, &pki.client_ca).unwrap();
-    // the admission inputs through serve's own loader, as `start` loads them
-    let admission = client_admission::load(admission, &AdminArgs::default()).unwrap();
+    // the admission the fixture's member key gives (`Admission::ready_from_keys`), or none: the session's check is the
+    // same in every build; the signers-file loader has its own tests (`dev-admission-signers` builds)
     Arc::new(Service {
-        admission,
+        admission: admission.clone(),
         ..Service::unsealed(
             Arc::new(tls),
             authority,
@@ -320,19 +321,13 @@ fn bed_admitting(tag: &str, g: Genesis, client_uids: Vec<u32>, signers: bool) ->
     let s = fs::symlink_metadata(&socket).unwrap();
     assert_eq!((s.mode() & 0o7777, s.gid()), (0o660, gid));
     let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
-    let admission_args = if signers {
-        admission_args(&scratch.0, &adm)
+    let ready = if signers {
+        Admission::ready_from_keys(TRUST_DOMAIN, adm.cluster_id, vec![adm.member_key()])
     } else {
-        AdmissionArgs::default()
+        Admission::NotConfigured
     };
     let admission = adm.service(fixture.node, ServiceRole::Storage, pki.client_spki_sha256);
-    let svc = service(
-        &state_dir,
-        &fixture,
-        &pki,
-        client_uids.clone(),
-        &admission_args,
-    );
+    let svc = service(&state_dir, &fixture, &pki, client_uids.clone(), &ready);
     Bed {
         _scratch: scratch,
         state_dir,
@@ -342,7 +337,7 @@ fn bed_admitting(tag: &str, g: Genesis, client_uids: Vec<u32>, signers: bool) ->
         listener,
         client_uids,
         adm,
-        admission_args,
+        ready,
         admission,
         svc: Some(svc),
     }
@@ -1135,20 +1130,42 @@ fn a_kms_without_admission_signers_refuses_every_hello() {
     assert_eq!(grant.unwrap().status, u32::from(KeyStatus::Ok.code()));
 }
 
-/// The admission inputs at start (DENY and ALLOW of the loader): all three load; none is `NotConfigured` (the start
-/// goes on, every HELLO refused); a partial set, a signers file of another domain or cluster, a garbled signers file,
-/// a non-hex cluster, and a `KmsAdmin` trust domain or cluster that names another KMS are refused (exit 78 at start).
-/// The flag and config forms refuse a partial set before anything starts.
+/// The admission inputs at start (DENY and ALLOW of the signers-file loader, a `dev-admission-signers` build): all
+/// three load, and the loaded member key admits the fixture member's decision; none is `NotConfigured` (the start goes
+/// on, every HELLO refused); a partial set, a signers file of another domain or cluster, a garbled signers file, a
+/// non-hex cluster, and a `KmsAdmin` trust domain or cluster that names another KMS are refused (exit 78 at start).
+#[cfg(feature = "dev-admission-signers")]
 #[test]
 fn admission_inputs_load_complete_and_consistent_or_refuse_the_start() {
     let s = Scratch::new("adm-load");
     let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
     let good = admission_args(&s.0, &adm);
     let none = AdminArgs::default();
-    assert!(matches!(
-        client_admission::load(&good, &none).unwrap(),
-        client_admission::Admission::Ready(_)
-    ));
+    let loaded = client_admission::load(&good, &none).unwrap();
+    assert!(matches!(loaded, Admission::Ready(_)));
+    // ALLOW through the loaded keys: the fixture member's decision verifies, a stranger's (not in the file) does not
+    let node = NodeId::from_bytes(random16()).unwrap();
+    let spki = [7u8; 32];
+    let now_ms = u64::try_from(crate::session::wall_clock_ms().unwrap()).unwrap();
+    fn presented(
+        decision: &[u8],
+        spki: [u8; 32],
+        node: NodeId,
+        now_ms: u64,
+    ) -> client_admission::Presented<'_> {
+        client_admission::Presented {
+            decision,
+            client_spki_sha256: spki,
+            role: nv_stx_kms_proto::registry::KmsClientRole::Storage,
+            node,
+            now_ms,
+        }
+    }
+    let d = adm.service(*node.as_bytes(), ServiceRole::Storage, spki);
+    assert!(client_admission::verify(&loaded, &presented(&d, spki, node, now_ms)).is_ok());
+    let stranger = AdmissionFixture::new(TRUST_DOMAIN, adm.cluster_id);
+    let d = stranger.service(*node.as_bytes(), ServiceRole::Storage, spki);
+    assert!(client_admission::verify(&loaded, &presented(&d, spki, node, now_ms)).is_err());
     assert!(matches!(
         client_admission::load(&AdmissionArgs::default(), &none).unwrap(),
         client_admission::Admission::NotConfigured
@@ -1184,7 +1201,66 @@ fn admission_inputs_load_complete_and_consistent_or_refuse_the_start() {
         ..AdminArgs::default()
     };
     assert!(client_admission::load(&good, &admin_same).is_ok());
+}
 
+/// SEAM-13 §3.15a, INV-ID-56: a build without `dev-admission-signers` (`default`, `generic`: every product build)
+/// contains no signers-file decoder. DENY: all three admission inputs refuse the start (exit 78), naming the missing
+/// feature, even with a valid signers path; a partial set is refused as in every build. ALLOW (fail closed, PRESERVE):
+/// none configured is `NotConfigured`, the start goes on, and `verify` refuses every decision, a validly signed one
+/// included (`NotConfigured`), while the same decision verifies against the member's key (`ready_from_keys`).
+#[cfg(not(feature = "dev-admission-signers"))]
+#[test]
+fn a_build_without_the_signers_feature_refuses_the_signers_file_and_admits_nothing() {
+    let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
+    let none = AdminArgs::default();
+    let all = AdmissionArgs {
+        signers: Some(PathBuf::from("/etc/nv-stx/kms/signers.cbor")),
+        trust_domain: Some(TRUST_DOMAIN.to_owned()),
+        cluster_id: Some(hex(&adm.cluster_id)),
+    };
+    let e = client_admission::load(&all, &none).unwrap_err();
+    assert!(
+        e.contains(client_admission::SIGNERS_FEATURE),
+        "the refusal names the missing feature: {e}"
+    );
+    for partial in [
+        AdmissionArgs {
+            signers: None,
+            ..all.clone()
+        },
+        AdmissionArgs {
+            cluster_id: None,
+            ..all.clone()
+        },
+    ] {
+        assert!(client_admission::load(&partial, &none).is_err());
+    }
+    let loaded = client_admission::load(&AdmissionArgs::default(), &none).unwrap();
+    assert!(matches!(loaded, Admission::NotConfigured));
+    let node = NodeId::from_bytes(random16()).unwrap();
+    let spki = [7u8; 32];
+    let d = adm.service(*node.as_bytes(), ServiceRole::Storage, spki);
+    let presented = client_admission::Presented {
+        decision: &d,
+        client_spki_sha256: spki,
+        role: nv_stx_kms_proto::registry::KmsClientRole::Storage,
+        node,
+        now_ms: u64::try_from(crate::session::wall_clock_ms().unwrap()).unwrap(),
+    };
+    assert_eq!(
+        client_admission::verify(&loaded, &presented),
+        Err(client_admission::Refused::NotConfigured)
+    );
+    // PRESERVE: the same decision against its member's key is admitted, so the refusal above is the missing inputs'
+    let ready = Admission::ready_from_keys(TRUST_DOMAIN, adm.cluster_id, vec![adm.member_key()]);
+    assert!(client_admission::verify(&ready, &presented).is_ok());
+}
+
+/// The flag form of the admission inputs (every build): all three or none, a partial set refused before anything
+/// starts.
+#[test]
+fn admission_flags_are_all_three_or_none() {
+    let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
     // the flag form: all three or none
     let base = [
         "--state-dir",
@@ -1608,15 +1684,24 @@ fn sealed_bed(tag: &str, g: Genesis, agent_uid: u32) -> SealedBed {
     write_file(&ausk, &fixture.ausk_public, 0o644);
     let ids = proc_ids::current().unwrap();
     let cfg = scratch.0.join("current.json");
-    // `values.admission`: the fixture signer's file, this KMS's domain and cluster (the config path of the inputs)
     let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
-    let a = admission_args(&scratch.0, &adm);
+    #[cfg_attr(not(feature = "dev-admission-signers"), allow(unused_mut))]
     let mut values = kms_values(&state_dir, &ausk, &pki, &run, ids.euid, agent_uid);
-    values["admission"] = serde_json::json!({
-        "signers": a.signers.as_ref().unwrap().display().to_string(),
-        "trust_domain": a.trust_domain,
-        "cluster_id": a.cluster_id,
-    });
+    // `values.admission` (a `dev-admission-signers` build): the fixture signer's file, this KMS's domain and cluster
+    // (the config path of the inputs). A build without the feature starts with none (every HELLO refused), since one
+    // naming the file is refused at start (`a_build_without_the_signers_feature_refuses_the_signers_file_...`).
+    #[cfg(feature = "dev-admission-signers")]
+    let a = {
+        let a = admission_args(&scratch.0, &adm);
+        values["admission"] = serde_json::json!({
+            "signers": a.signers.as_ref().unwrap().display().to_string(),
+            "trust_domain": a.trust_domain,
+            "cluster_id": a.cluster_id,
+        });
+        a
+    };
+    #[cfg(not(feature = "dev-admission-signers"))]
+    let a = AdmissionArgs::default();
     write_file(&cfg, &effective_config(values), 0o600);
     let args = crate::config::load(&cfg).unwrap();
     assert_eq!(args.admission, a, "the config carries the admission inputs");
@@ -2106,8 +2191,10 @@ fn corrupted_share_set_stays_sealed_and_zeroizes_held_shares() {
 
 /// ALLOW (SEAM-22 §3.14 U2): k = 2 valid shares over the supervisor socket unseal the member: the completing answer and
 /// `Status` say Unsealed, a third share is refused as already unsealed, the `STATUS=` line says unsealed, and an
-/// admitted client then gets a lease grant decided over the persisted state and recorded in it. No share byte (the
-/// 33-byte encoding or its 32-byte y) is in any file under the state or runtime directory, or anywhere in the bed.
+/// admitted client then gets a lease grant decided over the persisted state and recorded in it (a
+/// `dev-admission-signers` build, whose `--config` names the signers file; without the feature the start has no
+/// admission inputs and the HELLO is refused). No share byte (the 33-byte encoding or its 32-byte y) is in any file
+/// under the state or runtime directory, or anywhere in the bed.
 #[test]
 fn k_shares_over_the_supervisor_socket_unseal_and_grant() {
     let own = proc_ids::current().unwrap().euid;
@@ -2149,26 +2236,41 @@ fn k_shares_over_the_supervisor_socket_unseal_and_grant() {
     );
     let authority = b.svc().authority.get().expect("unsealed");
     assert_eq!(authority.store().unwrap().lease_count().unwrap(), 0);
-    let (served, (ack, r)) = sealed_kms_session(&b, || {
-        let mut tls = connect_to(&b.kms_socket(), &b.pki);
-        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
-        let ack = hello_ack(&mut tls);
-        send(
-            &mut tls,
-            1,
-            &acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
-        );
-        let r = response(recv(&mut tls).1);
-        close(&mut tls);
-        (ack, r)
-    });
-    assert_eq!(served, Served::Session(Ended::Closed { requests: 1 }));
-    assert_eq!(ack.authority_id, f.authority.to_vec());
-    assert_eq!(r.status, u32::from(KeyStatus::Ok.code()));
-    let g = r.lease_grant().expect("a LeaseGrant");
-    assert_eq!(*g.key_ref().unwrap().key_id(), f.key_id);
-    // SEAM-22 INV-KMS-05: the grant is a committed lease record in the persisted store
-    assert_eq!(authority.store().unwrap().lease_count().unwrap(), 1);
+    // a build without `dev-admission-signers` started with no admission inputs (`sealed_bed`): the unsealed member
+    // refuses the HELLO (fail closed, SEAM-22 INV-KMS-39) and records nothing; the grant half runs in the feature build
+    #[cfg(not(feature = "dev-admission-signers"))]
+    {
+        let (served, first) = sealed_kms_session(&b, || {
+            let mut tls = connect_to(&b.kms_socket(), &b.pki);
+            send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
+            recv(&mut tls).1
+        });
+        assert_denied_admission("unsealed, no admission inputs", &served, &first);
+        assert_eq!(authority.store().unwrap().lease_count().unwrap(), 0);
+    }
+    #[cfg(feature = "dev-admission-signers")]
+    {
+        let (served, (ack, r)) = sealed_kms_session(&b, || {
+            let mut tls = connect_to(&b.kms_socket(), &b.pki);
+            send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
+            let ack = hello_ack(&mut tls);
+            send(
+                &mut tls,
+                1,
+                &acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
+            );
+            let r = response(recv(&mut tls).1);
+            close(&mut tls);
+            (ack, r)
+        });
+        assert_eq!(served, Served::Session(Ended::Closed { requests: 1 }));
+        assert_eq!(ack.authority_id, f.authority.to_vec());
+        assert_eq!(r.status, u32::from(KeyStatus::Ok.code()));
+        let g = r.lease_grant().expect("a LeaseGrant");
+        assert_eq!(*g.key_ref().unwrap().key_id(), f.key_id);
+        // SEAM-22 INV-KMS-05: the grant is a committed lease record in the persisted store
+        assert_eq!(authority.store().unwrap().lease_count().unwrap(), 1);
+    }
     // SEAM-22 INV-KMS-13: no share is ever written: scan every file of the state, the runtime directory and the bed
     let mut files = Vec::new();
     files_under(&b.state_dir, &mut files);

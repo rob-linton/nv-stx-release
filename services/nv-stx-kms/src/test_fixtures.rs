@@ -656,7 +656,14 @@ impl AdmissionFixture {
         }
     }
 
-    /// The signers file naming this member.
+    /// This member's ID and public key, as a signers file or the signed trust bundle would name it.
+    pub(crate) fn member_key(&self) -> ([u8; 16], [u8; 65]) {
+        (self.signer.member_id(), self.public)
+    }
+
+    /// The signers file naming this member. Only in builds with the package feature `dev-admission-signers`, the
+    /// only builds whose `nv-stx-identity` edge has `bed-files` (SEAM-13 §3.15a, INV-ID-56).
+    #[cfg(feature = "dev-admission-signers")]
     pub(crate) fn signers_file(&self) -> Vec<u8> {
         use nv_stx_identity::decision::signers::{AdmissionSigners, encode_admission_signers};
         let s = AdmissionSigners::new(

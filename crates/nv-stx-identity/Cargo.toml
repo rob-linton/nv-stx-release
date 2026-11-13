@@ -13,9 +13,8 @@ endpoint = []
 # attestation providers (providers/attest-tpm, providers/attest-bf3), each behind its own `verify` feature.
 # SEAM-13 §3.15a (0.22; 0.23 adds storage): the bed's unsigned admission-signers decoder (`decision::signers`,
 # INV-ID-56) and the one-key `keystore::Pkcs8KeyStore`. Enabled only by nv-stx-lb's and nv-stx-storage's
-# `bed-file-identity` (development builds), by the colocated development KMS (nv-stx-kms, which serves development
-# nodes only, SEAM-22 INV-KMS-27: its kms.local HELLO check) and by tests, so a production build contains no
-# unsigned-trust-root decoder. Never in `default`.
+# `bed-file-identity` and nv-stx-kms's `dev-admission-signers` (development builds; the KMS's kms.local HELLO check),
+# and by tests, so a production build contains no unsigned-trust-root decoder. Never in `default`.
 bed-files = []
 # SEAM-13 §3.15a (0.23): `cert::bed_pki`, the bed's scratch PKI (an in-memory CA issuing P-256 leaves, rcgen). Test
 # tooling only: enabled only from `[dev-dependencies]` (nv-stx-storage's acceptor tests), never by a normal

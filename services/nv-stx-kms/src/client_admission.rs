@@ -22,21 +22,31 @@
 //!
 //! **Member keys** come from the admission-signers file `values.admission.signers` (`--admission-signers`): the
 //! SEAM-13 §3.15a `signers.cbor` format storage and the lb read as `identity.files.admission_signers`, decoded by its one
-//! loader ([`decode_admission_signers`]). That file is an unsigned development trust root, accepted only for a `dev-*`
-//! trust domain (INV-ID-56); its trust domain and cluster must be this KMS's own, or the start is refused. The file
-//! holds public keys only; the configuration still carries no secret ([`crate::config`]).
+//! loader (`nv_stx_identity::decision::signers::decode_admission_signers`). That file is an unsigned development trust
+//! root, accepted only for a `dev-*` trust domain (INV-ID-56); its trust domain and cluster must be this KMS's own, or
+//! the start is refused. The file holds public keys only; the configuration still carries no secret
+//! ([`crate::config`]).
+//!
+//! **Only in a development KMS bed build.** SEAM-13 §3.15a and INV-ID-56: no production build contains the unsigned
+//! decoder. The file loader is compiled only with this package's non-default feature [`SIGNERS_FEATURE`]
+//! (`dev-admission-signers`, which enables `nv-stx-identity/bed-files`), which only the bed kit build enables
+//! (`tools/bench/s120/build-x86-kit.sh`); `default` and `generic` never do. A build without it refuses a start that
+//! names all three inputs (exit 78, the message names the missing feature). Everything after the load ([`verify`],
+//! [`Admission::Ready`]) holds plain member keys and compiles in every build; a product KMS will fill them from the
+//! signed §3.4 trust bundle instead (owed).
 //!
 //! **Fail closed.** The three inputs are given together or not at all (otherwise the start is refused, exit 78). With
 //! none, the start goes on, one error line says why, and every `HELLO` is refused `DENIED_ADMISSION`: no session is
 //! ever admitted on an unverified decision. Every refusal is the same `SESSION_ERROR` `DENIED_ADMISSION` with no
 //! detail; only the local log names the reason (never the decision's bytes).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use nv_stx_identity::decision::signers::{
-    AdmissionSigners, SIGNERS_FILE_CAP, decode_admission_signers,
+#[cfg(feature = "dev-admission-signers")]
+use nv_stx_identity::decision::signers::{SIGNERS_FILE_CAP, decode_admission_signers};
+use nv_stx_identity::decision::{
+    DecisionError, DecisionKind, MemberKey, VerifyContext, verify_decision,
 };
-use nv_stx_identity::decision::{DecisionError, DecisionKind, VerifyContext, verify_decision};
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_kms_proto::registry::KmsClientRole;
 use nv_stx_types::generation::AdmissionGeneration;
@@ -44,10 +54,17 @@ use nv_stx_types::id::{AdmissionId, ClusterId, NodeId};
 use nv_stx_types::topology::ServiceRole;
 
 use crate::admin::{AdminArgs, hex16};
+#[cfg(feature = "dev-admission-signers")]
 use crate::serve::read_input;
 
 /// The audience a `kms.local` client's decision must list (SEAM-13 §3.10 key 13).
 pub(crate) const KMS_AUDIENCE: &str = "kms";
+/// The package feature that compiles the admission-signers file loader (module docs); named by the refusal of a build
+/// without it.
+#[cfg_attr(feature = "dev-admission-signers", allow(dead_code))]
+pub(crate) const SIGNERS_FEATURE: &str = "dev-admission-signers";
+/// One admission-signer member key: its member ID and uncompressed SEC 1 P-256 public point.
+pub(crate) type MemberKeyBytes = ([u8; 16], [u8; 65]);
 /// A trust domain is 1..=255 bytes of printable ASCII (as `values.admin.trust_domain`).
 const TRUST_DOMAIN_MAX: usize = 255;
 
@@ -67,7 +84,8 @@ pub(crate) struct AdmissionArgs {
 pub(crate) struct AdmissionInputs {
     trust_domain: String,
     cluster_id: [u8; 16],
-    signers: AdmissionSigners,
+    /// The admission-signer member keys, owned (never the bed-only file type, so every build compiles [`verify`]).
+    members: Vec<MemberKeyBytes>,
     require_production: bool,
 }
 
@@ -80,9 +98,27 @@ pub(crate) enum Admission {
     NotConfigured,
 }
 
+#[cfg(test)]
+impl Admission {
+    /// Test only: `Ready` from member keys the test already holds (its fixture signer's), never from a signers file, so
+    /// the session tests run in every build. The inputs follow the loader's rule for `require_production`.
+    pub(crate) fn ready_from_keys(
+        trust_domain: &str,
+        cluster_id: [u8; 16],
+        members: Vec<MemberKeyBytes>,
+    ) -> Admission {
+        Admission::Ready(AdmissionInputs {
+            trust_domain: trust_domain.to_owned(),
+            cluster_id,
+            members,
+            require_production: !is_dev_trust_domain(trust_domain),
+        })
+    }
+}
+
 /// Loads the admission inputs (module docs). None configured gives [`Admission::NotConfigured`] and one error line;
-/// a partial, malformed or inconsistent set is `Err` (exit 78). `admin`'s trust domain and cluster, where given, must
-/// be the same KMS's.
+/// a partial, malformed or inconsistent set is `Err` (exit 78), and so is a complete set in a build without
+/// [`SIGNERS_FEATURE`]. `admin`'s trust domain and cluster, where given, must be the same KMS's.
 pub(crate) fn load(a: &AdmissionArgs, admin: &AdminArgs) -> Result<Admission, String> {
     let (signers, trust_domain, cluster_id) = match (&a.signers, &a.trust_domain, &a.cluster_id) {
         (None, None, None) => {
@@ -124,8 +160,34 @@ pub(crate) fn load(a: &AdmissionArgs, admin: &AdminArgs) -> Result<Admission, St
     {
         return Err("`admission.cluster_id` differs from `admin.cluster_id`".to_owned());
     }
+    let members = read_signers_file(signers, trust_domain, &cluster)?;
+    tracing::info!(
+        trust_domain = trust_domain.as_str(),
+        members = members.len(),
+        audience = KMS_AUDIENCE,
+        clock = "wall-clock stand-in",
+        revocation = "no feed (owed)",
+        "kms.local admission check configured"
+    );
+    Ok(Admission::Ready(AdmissionInputs {
+        trust_domain: trust_domain.clone(),
+        cluster_id: *cluster.as_bytes(),
+        members,
+        // SEAM-13 INV-ID-17: a development decision only in a dev-* domain, as storage checks its own
+        require_production: !is_dev_trust_domain(trust_domain),
+    }))
+}
+
+/// Reads and decodes the SEAM-13 §3.15a signers file (a development KMS bed build only, module docs): its trust domain
+/// and cluster must be this KMS's own.
+#[cfg(feature = "dev-admission-signers")]
+fn read_signers_file(
+    path: &Path,
+    trust_domain: &str,
+    cluster: &ClusterId,
+) -> Result<Vec<MemberKeyBytes>, String> {
     let cap = u64::try_from(SIGNERS_FILE_CAP).unwrap_or(u64::MAX);
-    let bytes = read_input(signers, cap, false)?;
+    let bytes = read_input(path, cap, false)?;
     // SEAM-13 INV-ID-56: the unsigned signers file is a development trust root (dev-* only, checked by its decoder)
     let file = decode_admission_signers(&bytes).map_err(|e| format!("`admission.signers`: {e}"))?;
     if file.trust_domain() != trust_domain || file.cluster_id() != cluster.as_bytes() {
@@ -135,22 +197,30 @@ pub(crate) fn load(a: &AdmissionArgs, admin: &AdminArgs) -> Result<Admission, St
                 .to_owned(),
         );
     }
-    let members = file.member_keys().len();
-    tracing::info!(
-        trust_domain = trust_domain.as_str(),
-        members,
-        audience = KMS_AUDIENCE,
-        clock = "wall-clock stand-in",
-        revocation = "no feed (owed)",
-        "kms.local admission check configured"
-    );
-    Ok(Admission::Ready(AdmissionInputs {
-        trust_domain: trust_domain.clone(),
-        cluster_id: *cluster.as_bytes(),
-        signers: file,
-        // SEAM-13 INV-ID-17: a development decision only in a dev-* domain, as storage checks its own
-        require_production: !is_dev_trust_domain(trust_domain),
-    }))
+    file.member_keys()
+        .iter()
+        .map(|k| {
+            let key = <[u8; 65]>::try_from(k.public_key)
+                .map_err(|_| "`admission.signers`: a member key is not 65 bytes".to_owned())?;
+            Ok((k.member_id, key))
+        })
+        .collect()
+}
+
+/// A build without [`SIGNERS_FEATURE`] contains no signers-file decoder (SEAM-13 §3.15a, INV-ID-56: no production
+/// build contains the unsigned decoder), so a start that names the file is refused (exit 78), never started without
+/// the check it asked for.
+#[cfg(not(feature = "dev-admission-signers"))]
+fn read_signers_file(
+    _path: &Path,
+    _trust_domain: &str,
+    _cluster: &ClusterId,
+) -> Result<Vec<MemberKeyBytes>, String> {
+    // SEAM-13 INV-ID-56: the unsigned development trust root is compiled only into a development KMS bed build
+    Err(format!(
+        "`admission.signers` needs an nv-stx-kms built with the feature `{SIGNERS_FEATURE}` (development KMS bed \
+         builds only, SEAM-13 §3.15a INV-ID-56); this build contains no admission-signers file decoder"
+    ))
 }
 
 /// What a `HELLO` is checked against: the session's own facts, never values the client chose beyond the HELLO fields.
@@ -212,7 +282,14 @@ pub(crate) fn verify(admission: &Admission, p: &Presented<'_>) -> Result<Verifie
     let Admission::Ready(inputs) = admission else {
         return Err(Refused::NotConfigured);
     };
-    let keys = inputs.signers.member_keys();
+    let keys: Vec<MemberKey<'_>> = inputs
+        .members
+        .iter()
+        .map(|(member_id, public_key)| MemberKey {
+            member_id: *member_id,
+            public_key,
+        })
+        .collect();
     // no revocation feed reaches the session path yet (module docs): nothing is revoked here
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {

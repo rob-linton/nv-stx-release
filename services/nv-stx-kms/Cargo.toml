@@ -12,16 +12,20 @@ default = ["provider-cp-022"]
 # SEAM-01 0.14 §3.22 (D35): the named feature set of a `generic-host` build (only the development KMS on generic until
 # D35.2; CP-022 carries no NVIDIA code)
 generic = ["provider-cp-022"]
+# SEAM-13 §3.15a, INV-ID-56: the unsigned admission-signers file loader of the kms.local HELLO check
+# (`src/client_admission.rs`), through nv-stx-identity's `bed-files` decoder (`decision::signers`, `dev-*` trust
+# domains only). Development KMS bed builds only (the kit's `dist ... nv-stx-kms nv-stx-kms dev-admission-signers`,
+# tools/bench/s120/build-x86-kit.sh); never in `default` or `generic`, so no production build contains the unsigned
+# decoder. Without it, a start naming the signers file is refused (exit 78) and with no admission inputs every HELLO is.
+dev-admission-signers = ["nv-stx-identity/bed-files"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-kms-core = { workspace = true }
 nv-stx-kms-proto = { workspace = true }
-# `bed-files`: the SEAM-13 §3.15a admission-signers decoder (`decision::signers`), the member keys every kms.local
-# HELLO's service decision is verified against (`src/client_admission.rs`). The decoder accepts only a `dev-*` trust
-# domain (INV-ID-56), and this binary is the colocated development KMS, which serves development nodes only
-# (SEAM-22 INV-KMS-27); a product KMS reads the signed §3.4 trust bundle instead (owed)
-nv-stx-identity = { workspace = true, features = ["bed-files"] }
+# the SEAM-13 §3.10 rule 2 decision codec every kms.local HELLO's service decision is verified with
+# (`src/client_admission.rs`); default features only: the bed-only signers decoder is feature `dev-admission-signers`
+nv-stx-identity = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-admission = { workspace = true }
 nv-stx-telemetry = { workspace = true }
@@ -65,6 +69,17 @@ nv-stx-identity = { workspace = true, features = ["verifier"] }
 # payload from nv-stx-auth, the COSE_Sign1 from nv-stx-dcbor); the product binary only verifies, through kms-core
 nv-stx-auth = { workspace = true }
 nv-stx-dcbor = { workspace = true }
+
+# The integration tests that start the real `serve` binary with the SEAM-13 §3.15a signers file (`--admission-*`), so
+# an admitted HELLO needs the file loader: they run in the build train's bed build step
+# (`cargo test -p nv-stx-kms --features dev-admission-signers`, tools/xtask/src/ci.rs BED_BUILD_TEST_ARGS).
+[[test]]
+name = "client_e2e"
+required-features = ["dev-admission-signers"]
+
+[[test]]
+name = "kms_admin_scc"
+required-features = ["dev-admission-signers"]
 
 [lints]
 workspace = true
