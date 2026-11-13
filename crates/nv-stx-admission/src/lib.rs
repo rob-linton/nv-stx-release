@@ -12,6 +12,7 @@ pub mod ceiling;
 pub mod dims;
 pub mod escrow;
 pub mod limits;
+pub mod scope;
 
 pub use ceiling::{Ceiling, ChainScope, Constraint, effective_ceiling, remaining_admissible};
 pub use dims::{DimensionCode, DimensionRegistry, DimensionRow};
