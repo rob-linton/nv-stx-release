@@ -34,7 +34,7 @@
 //! Every move is one durable batch ([`super::transition`]): a console restart resumes from the store.
 
 use nv_stx_console_proto::action_groups::ActionGroup;
-use nv_stx_console_proto::envelope::{BodyDescriptor, ChannelResponse, HttpMethod, RequestHeader};
+use nv_stx_console_proto::envelope::{ChannelResponse, HttpMethod, RequestHeader};
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
@@ -48,8 +48,8 @@ use super::super::channel::HttpOp;
 use super::super::enroll::now_ms;
 use super::super::jobs::target_refusal_groups;
 use super::{
-    Call, CardLink, Move, RolloutState, Snapshot, WaitReason, call, card_code, code_name, failed,
-    key, snapshot, transition,
+    Call, CardLink, Move, RolloutState, Snapshot, WaitReason, body, call, card_code, code_name,
+    failed, key, outcome_unknown, snapshot, transition,
 };
 
 /// The plugin-installation job actions (SEAM-23 §3.18.1 `JobAction`, snake case).
@@ -71,10 +71,6 @@ pub(crate) fn is_action(action: &str) -> bool {
 /// Whether a job of `action` delivers (stages) its artifact before the card's installation call.
 pub(crate) fn stages(action: &str) -> bool {
     matches!(action, INSTALL | UPDATE)
-}
-
-fn outcome_unknown() -> Option<String> {
-    Some(code_name(err::ERR_OUTCOME_UNKNOWN))
 }
 
 /// The card's installation call of job `s.job` for `node`: the frozen request, never rebuilt from the card's state.
@@ -341,14 +337,6 @@ async fn send(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) {
                 failed(code_name(code)),
             );
         }
-    }
-}
-
-/// The card's answer body as JSON bytes.
-fn body(r: &ChannelResponse) -> &[u8] {
-    match &r.body {
-        BodyDescriptor::Inline(b) => b,
-        BodyDescriptor::Empty => &[],
     }
 }
 

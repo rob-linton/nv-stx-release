@@ -33,10 +33,17 @@
 //!   `set_state` job delivers nothing and goes `desired` → `installing` directly. `active` comes only from the card's
 //!   own operation record; an accepted call is never activation (PDE §4 L91).
 //!
+//! - **Service upgrade** (S1.10 slice 2, WP-D0-10 task 8; SEAM-23 §3.19): a `service_upgrade` job stages a
+//!   `native-dependency` artifact exactly as above (group `packages`), then goes on `staged` → `installing` → `active`,
+//!   `failed` or `waiting` through the card's `S/service-upgrades` routes (group `core_upgrade`; [`service_upgrade`]).
+//!   Its `active` is the card's own `installed` record: the release is installed, never activated, and nothing
+//!   restarts.
+//!
 //! Owed (later slices): retry with a new `attempt`, pause, resume, cancel, several cards per job, the `con.*` audit
 //! records of each move (the console's SEAM-18 C1 path).
 
 pub(crate) mod install;
+pub(crate) mod service_upgrade;
 pub(crate) mod upgrade;
 
 use std::fs::File;
@@ -139,10 +146,10 @@ impl RolloutState {
     }
 }
 
-/// Whether a job of `action` goes on past `staged` to `installing` and `active`: `core_upgrade` and the
-/// plugin-installation actions.
+/// Whether a job of `action` goes on past `staged` to `installing` and `active`: `core_upgrade`, the
+/// plugin-installation actions and `service_upgrade`.
 pub(crate) fn activates(action: &str) -> bool {
-    action == upgrade::ACTION || install::is_action(action)
+    action == upgrade::ACTION || install::is_action(action) || action == service_upgrade::ACTION
 }
 
 /// SEAM-23 §3.18.2 `WaitReason`.
@@ -253,10 +260,12 @@ const PLUGIN_EDGES: [(RolloutState, RolloutState); 6] = {
 };
 
 /// Whether a rollout of a job of `action` may move `from` → `to`: [`is_edge`], plus [`CORE_EDGES`] for `core_upgrade`
-/// and [`PLUGIN_EDGES`] for the plugin-installation actions.
+/// and `service_upgrade` (the same plan-start-read shape after staging, without the restart) and [`PLUGIN_EDGES`] for
+/// the plugin-installation actions.
 pub(crate) fn is_edge_for(action: &str, from: RolloutState, to: RolloutState) -> bool {
     is_edge(from, to)
-        || (action == upgrade::ACTION && CORE_EDGES.contains(&(from, to)))
+        || ((action == upgrade::ACTION || action == service_upgrade::ACTION)
+            && CORE_EDGES.contains(&(from, to)))
         || (install::is_action(action) && PLUGIN_EDGES.contains(&(from, to)))
 }
 
@@ -310,8 +319,8 @@ pub(crate) async fn run(console: Arc<Console>) {
     }
 }
 
-/// One pass: every rollout of a `stage`, `core_upgrade`, `install`, `update` or `set_state` job that is not terminal,
-/// one card after another.
+/// One pass: every rollout of a `stage`, `core_upgrade`, `install`, `update`, `set_state` or `service_upgrade` job that
+/// is not terminal, one card after another.
 pub(crate) async fn step(c: &Arc<Console>, link: &dyn CardLink) {
     let work = c
         .store
@@ -411,6 +420,19 @@ pub(crate) fn hex(b: &[u8]) -> String {
 pub(crate) fn code_name(c: ErrorCode) -> String {
     c.name()
         .map_or_else(|| format!("{:#x}", c.get()), str::to_owned)
+}
+
+/// `ERR_OUTCOME_UNKNOWN`'s name, as a rollout records it (SEAM-20 INV-ERR-13).
+fn outcome_unknown() -> Option<String> {
+    Some(code_name(err::ERR_OUTCOME_UNKNOWN))
+}
+
+/// The card's answer body's bytes (none for an empty body).
+fn body(r: &ChannelResponse) -> &[u8] {
+    match &r.body {
+        BodyDescriptor::Inline(b) => b,
+        BodyDescriptor::Empty => &[],
+    }
 }
 
 /// The `operation_key` of `step` for `node` in job `dj` at `attempt`: the same on every pass, so a replay is answered
@@ -602,6 +624,12 @@ async fn drive(c: &Arc<Console>, link: &dyn CardLink, dj: &str, node: &str) {
             return upgrade::drive(c, link, &s, node, state).await;
         }
     }
+    if s.job.action == service_upgrade::ACTION {
+        // after the card staged the native dependency, the job's work is the card's service upgrade (S1.10)
+        if s.rollout.staged_unix_ms.is_some() || state == RolloutState::Staged {
+            return service_upgrade::drive(c, link, &s, node, state).await;
+        }
+    }
     if install::is_action(&s.job.action) {
         // after the card staged the release (set_state delivers nothing), the job's work is the card's installation
         // call (WP-D1-02 task 5)
@@ -649,14 +677,16 @@ async fn drive(c: &Arc<Console>, link: &dyn CardLink, dj: &str, node: &str) {
         }
         _ => {}
     }
-    // a core (or a release to install) the card staged in this pass goes on to its upgrade (installation) in the same
-    // pass
+    // a core (a release to install, a native dependency) the card staged in this pass goes on to its upgrade
+    // (installation, service upgrade) in the same pass
     if activates(&s.job.action)
         && let Some(after) = snapshot(c, dj, node)
         && after.rollout.state == RolloutState::Staged.name()
     {
         if s.job.action == upgrade::ACTION {
             upgrade::drive(c, link, &after, node, RolloutState::Staged).await;
+        } else if s.job.action == service_upgrade::ACTION {
+            service_upgrade::drive(c, link, &after, node, RolloutState::Staged).await;
         } else {
             install::drive(c, link, &after, node, RolloutState::Staged).await;
         }
