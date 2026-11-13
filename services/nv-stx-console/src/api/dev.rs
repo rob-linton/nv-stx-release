@@ -107,7 +107,7 @@ use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::{DevSessionId, NodeId};
+use nv_stx_types::id::{BucketId, DevSessionId, NamespaceId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
@@ -129,9 +129,9 @@ use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CardWorkspace,
     CardWorkspaceOutcome, CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevFault, DevRun,
     DevSession, DevSessionState, Enrollment, FaultAction, FaultCleanup, FaultLifetime,
-    FaultProbability, FaultState, FaultTarget, FaultTrigger, HeartbeatSource, OsAction,
-    OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, TxnError, WorkspaceReset,
-    WorkspaceResetKind,
+    FaultProbability, FaultSelector, FaultState, FaultTarget, FaultTrigger, HeartbeatSource,
+    OsAction, OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, TxnError,
+    WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The session collection.
@@ -2098,7 +2098,7 @@ pub(crate) fn fault_path(target: &str) -> Option<FaultPath<'_>> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FaultRequest {
+pub(crate) struct FaultRequest {
     failpoint: String,
     target: FaultTarget,
     action: FaultAction,
@@ -2106,7 +2106,13 @@ struct FaultRequest {
     lifetime: FaultLifetime,
     #[serde(default)]
     cleanup: FaultCleanup,
+    /// S2.13 PR-3: required when `target.service` is [`STORAGE_SERVICE`], refused otherwise.
+    #[serde(default)]
+    selector: Option<FaultSelector>,
 }
+
+/// The service whose failpoints (SEAM-05 §3.29 `io.w6.*`, `io.w7.*`) fire only on a selected write (S2.13 PR-3).
+const STORAGE_SERVICE: &str = "nv-stx-storage";
 
 #[derive(Debug, Serialize)]
 struct FaultView {
@@ -2118,6 +2124,7 @@ struct FaultView {
     trigger: FaultTrigger,
     lifetime: FaultLifetime,
     cleanup: FaultCleanup,
+    selector: Option<FaultSelector>,
     state: FaultState,
     armed_id: Option<u64>,
     expires_at: Option<Rfc3339Millis>,
@@ -2138,6 +2145,7 @@ fn fault_view(x: &DevFault) -> FaultView {
         trigger: x.trigger.clone(),
         lifetime: x.lifetime,
         cleanup: x.cleanup,
+        selector: x.selector.clone(),
         state: x.state,
         armed_id: x.armed_id,
         expires_at: x.expires_unix_ms.and_then(Rfc3339Millis::from_unix_millis),
@@ -2152,7 +2160,7 @@ fn fault_view(x: &DevFault) -> FaultView {
 /// The card's `dev.faults.arm` body for request `r` at `seq`, or `None` when a member is out of its form or bounds:
 /// the bounds are the wire type's own (`DevFaultArm::validate`, the card's check), never a second copy here. Whether
 /// the failpoint, action and service are registered in the card's build is the card's decision at arming.
-fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
+pub(crate) fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
     let action = match &r.action {
         FaultAction::Delay { ms } => wire::FaultAction::Delay { ms: *ms },
         FaultAction::Error { code } => wire::FaultAction::Error { code: code.clone() },
@@ -2194,9 +2202,15 @@ fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
             FaultCleanup::Auto => wire::FaultCleanup::Auto,
             FaultCleanup::OnSessionStop => wire::FaultCleanup::OnSessionStop,
         },
-        // S2.13 PR-3: D/faults does not take a storage selector yet, so a storage point is refused at the card
-        // (ERR_MALFORMED_MESSAGE) until it does
-        selector: None,
+        // S2.13 PR-3: the selector travels unchanged; the card checks it against the point's process again
+        selector: match &r.selector {
+            Some(s) => Some(wire::FaultSelector {
+                namespace_id: NamespaceId::parse_text(&s.namespace_id).ok()?,
+                bucket_id: BucketId::parse_text(&s.bucket_id).ok()?,
+                key_prefix: s.key_prefix.as_bytes().to_vec(),
+            }),
+            None => None,
+        },
         critical_keys: Vec::new(),
     };
     arm.validate().ok().map(|()| arm)
@@ -2290,6 +2304,12 @@ pub(crate) async fn create_fault(
     let Some(req) = parse::<FaultRequest>(body) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
+    // S2.13 PR-3 (nv-stx's SEAM-05 §3.29 condition 3): a storage point fires only on its selected bucket's writes, so
+    // it needs a selector and every other point refuses one; refused here, before any record or relay, with the
+    // code the card answers for the same body
+    if (req.target.service == STORAGE_SERVICE) != req.selector.is_some() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
     let Some(mut arm) = wire_arm(NonZeroU32::MIN, &req) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
@@ -2338,6 +2358,7 @@ pub(crate) async fn create_fault(
                 trigger: req.trigger,
                 lifetime: req.lifetime,
                 cleanup: req.cleanup,
+                selector: req.selector,
                 state: FaultState::Requested,
                 requested_by: by,
                 created_unix_ms: now,
