@@ -20,6 +20,13 @@ use core::fmt;
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
 use prost::Message as _;
 
+mod product;
+pub use product::{
+    Assembled, CAP_MGMT_HANDLER_PREFIX, DispatchAssembler, HandlerRole, HandlerSet,
+    MAX_FRAGMENT_BYTES, MAX_OPEN_DISPATCHES, PartRefusal, Refused, split_dispatch,
+    split_dispatch_result,
+};
+
 /// SCC protocol major this build speaks; a `Hello`/`HelloAck` with another major is refused (SEAM-17 §5).
 pub const SCC_PROTOCOL_MAJOR: u32 = 1;
 /// SCC protocol minor this build speaks; any minor of the same major is accepted.
@@ -41,11 +48,11 @@ pub const CAP_KMS_ADMIN_V1: &str = "kms-admin.v1";
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScMessage {
     /// The one message; `None` for an empty envelope or one whose only tag this version does not know.
-    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6")]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 5 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 7 and up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
     /// Agent → role.
@@ -60,6 +67,74 @@ pub enum ScBody {
     /// nv-stx-kms → agent.
     #[prost(message, tag = "4")]
     KmsAdminResult(KmsAdminResult),
+    /// Agent → role: one fragment of an encoded `DispatchRequest` (§3.2.1).
+    #[prost(message, tag = "5")]
+    ProductDispatch(ProductDispatch),
+    /// Role → agent: one fragment of an encoded `DispatchResponse` (§3.2.1).
+    #[prost(message, tag = "6")]
+    ProductDispatchResult(ProductDispatchResult),
+}
+
+/// One fragment of an encoded [`crate::dispatch::DispatchRequest`], agent → role (§3.2.1 rule 1). `Debug` prints the
+/// fragment's length only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct ProductDispatch {
+    /// The SEAM-02 `RequestId`: 16 raw bytes, not all zero, equal to `DispatchRequest.request_id`, the same in every part.
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: Vec<u8>,
+    /// The `ProviderRole` wire name ([`HandlerRole::wire`]).
+    #[prost(string, tag = "2")]
+    pub role: String,
+    /// The fragment's index, from 0, with no gap or repeat.
+    #[prost(uint32, tag = "3")]
+    pub part: u32,
+    /// Set on the final fragment.
+    #[prost(bool, tag = "4")]
+    pub last: bool,
+    /// The bytes of this fragment.
+    #[prost(bytes = "vec", tag = "5")]
+    pub fragment: Vec<u8>,
+}
+
+impl fmt::Debug for ProductDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProductDispatch")
+            .field("role", &self.role)
+            .field("part", &self.part)
+            .field("last", &self.last)
+            .field("fragment", &format_args!("<{} bytes>", self.fragment.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// One fragment of an encoded [`crate::dispatch::DispatchResponse`], role → agent (§3.2.1 rule 1). `Debug` prints the
+/// fragment's length only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct ProductDispatchResult {
+    /// The request's `RequestId`, as in its [`ProductDispatch`].
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: Vec<u8>,
+    /// The fragment's index, from 0, with no gap or repeat.
+    #[prost(uint32, tag = "2")]
+    pub part: u32,
+    /// Set on the final fragment.
+    #[prost(bool, tag = "3")]
+    pub last: bool,
+    /// The bytes of this fragment.
+    #[prost(bytes = "vec", tag = "4")]
+    pub fragment: Vec<u8>,
+}
+
+impl fmt::Debug for ProductDispatchResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProductDispatchResult")
+            .field("part", &self.part)
+            .field("last", &self.last)
+            .field("fragment", &format_args!("<{} bytes>", self.fragment.len()))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Session start, agent → role.
@@ -293,6 +368,7 @@ pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
 pub struct CheckedHelloAck {
     role: Role,
     kms_admin_v1: bool,
+    handlers: HandlerSet,
 }
 
 impl CheckedHelloAck {
@@ -362,7 +438,16 @@ pub fn check_hello_ack(
     Ok(CheckedHelloAck {
         role,
         kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
+        handlers: HandlerSet::offered(&ack.capabilities),
     })
+}
+
+/// Whether the agent may send `ProductDispatch` for `handler` to the role behind `ack` (SEAM-17 §3.2.1): only to the
+/// role service that links that handler (CP-018/CP-019 in storage, CP-021 in lb) and only when it offered
+/// `mgmt-handler.v1:<role>`. Like [`may_relay_kms_admin`] it takes only a [`CheckedHelloAck`].
+#[must_use]
+pub fn may_product_dispatch(ack: &CheckedHelloAck, handler: HandlerRole) -> bool {
+    ack.role == handler.service() && ack.handlers.contains(handler)
 }
 
 /// Whether the agent may relay `KmsAdmin` to the role behind `ack`: only a KMS role that offered exactly

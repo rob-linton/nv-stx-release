@@ -1,0 +1,66 @@
+// SEAM-17 §3.2.1: the bodies of contract family `nv-stx.mgmt-handler.v1`, DispatchRequest and DispatchResponse. The same
+// encoding travels in nvpv/1 DISPATCH / DISPATCH_RESULT (provider processes) and, in ordered fragments, in the SCC
+// pair ProductDispatch / ProductDispatchResult (handlers linked into a role service; service-control.proto).
+//
+// First slice (KMS 2e (ii-a1), field numbers confirmed by the SEAM-17 owners, 13 November 2026). Field numbers follow
+// §3.2.1's struct order and are fixed. A field this slice does not fill is left undeclared, with a comment naming it:
+// it is defined by the slice that first fills it, at that number, and the number is never given to anything else.
+// None of them is `reserved` (that would mean retired).
+//
+// Field rules (a violation is refused as a protocol violation of that one dispatch):
+// - `request_id` is the SEAM-02 RequestId (kind 0x0016): exactly 16 raw bytes, not all zero.
+// - `operation` is an OperationName of the handler's ProviderRole (§3.2 spelling: lowercase dot-separated segments,
+//   underscores, no hyphen), at most 128 bytes; an operation the handler does not serve is refused.
+// - `target_chain` lists the parsed path scopes outermost first; `ScopeRef.kind` 0 (unspecified) is refused and `id` is
+//   16 raw bytes, not all zero.
+// - `if_match` is set only when the request carried If-Match (proto3 `optional`: absent and 0 differ).
+// - `body` is the request's JSON bytes, at most the route's request bound (default 1 MiB).
+// - `deadline_unix_ms` is not 0.
+// - `DispatchResponse.status` is 100..=599. `audit_ref` (6) binds a route's committed 2xx (INV-MGT-12): the route's final
+//   response carries it. A handler answering an inner hop of a route (CP-019's Metadata answer to the agent forwarding
+//   for CP-023) may omit it; on that hop the agent does not apply the 2xx-needs-audit_ref check, and its size, part and
+//   deadline bounds still apply.
+//
+// The Rust mirror is `nv_stx_mgmt_api::dispatch`, hand-written from this file and held to it by the golden fixtures in
+// `schemas/rpc/fixtures/mgmt-dispatch/v1/` (laid by `tools/fixture-ref/mgmt_dispatch.py`).
+syntax = "proto3";
+
+package nvstx.mgmt.dispatch.v1;
+
+// One dispatched management request, host -> handler.
+message DispatchRequest {
+  bytes request_id = 1;
+  string operation = 2;
+  // 3 = authority (AuthorityScope), 4 = principal (PrincipalContext): defined by the slice that first fills them;
+  // numbers fixed, never reused.
+  repeated ScopeRef target_chain = 5;
+  // 6 = path_params, 7 = query: defined by the slice that first fills them; numbers fixed, never reused.
+  optional uint64 if_match = 8;
+  // 9 = idempotency (IdempotencyBinding, §3.6): defined by the slice that first fills it; number fixed, never reused.
+  bytes body = 10;
+  uint64 deadline_unix_ms = 11;
+  // 12 = trace (TraceContext), 13 = development_epoch: defined by the slice that first fills them; numbers fixed,
+  // never reused.
+}
+
+// One parsed path scope.
+message ScopeRef {
+  ScopeKind kind = 1;
+  bytes id = 2;
+}
+
+// The kind of a ScopeRef.
+enum ScopeKind {
+  SCOPE_KIND_UNSPECIFIED = 0;
+  SCOPE_KIND_TENANT = 1;
+  SCOPE_KIND_NAMESPACE = 2;
+}
+
+// The handler's answer, handler -> host.
+message DispatchResponse {
+  uint32 status = 1;
+  bytes body = 2;
+  optional uint64 etag_revision = 3;
+  // 4 = location, 5 = operation_id, 6 = audit_ref, 7 = warnings: defined by the slice that first fills them; numbers
+  // fixed, never reused.
+}
