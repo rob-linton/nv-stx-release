@@ -47,8 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
-    chunk_count,
+    ChunkIds, GateFacts, MAX_PART_LEAVES, PublishGate, PublishOutcome, PublishRequest,
+    RetentionJudgement, chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -485,6 +485,14 @@ fn permit_refusal(e: ExecError) -> PutRefused {
     refusal(check, status, code(error), false)
 }
 
+/// q79 C7: whether a part of `declared_len` bytes, cut at `limits`' record size, has its leaf pages under one Interior
+/// root ([`MAX_PART_LEAVES`]).
+pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> bool {
+    let records =
+        usize::try_from(declared_len.div_ceil(limits.record_size.max(1))).unwrap_or(usize::MAX);
+    chunk_count(records) <= MAX_PART_LEAVES
+}
+
 /// The answer to a `WorkerPut` abandonment.
 fn abandoned(reason: AbandonReason) -> PutRefused {
     match reason {
@@ -834,12 +842,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             metadata,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
-        // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
-        // here before any byte rather than at its commit
-        let one_page = limits
-            .record_size
-            .saturating_mul(u64::from(limits.max_inline_records));
-        if part.is_some() && declared_len > one_page {
+        // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
+        // its leaf pages under an Interior root (two syncs: no hold takes a part over one record, `defer_for_bench`).
+        // One whose leaves would not fit one Interior root (`MAX_PART_LEAVES`, far above S3's 5 GiB part) is refused
+        // here, before any byte, rather than by its commit's guard after every record is written
+        if part.is_some() && !part_leaves_admitted(declared_len, limits) {
             return Err(engine(code(err::ERR_UNSUPPORTED)));
         }
         let minted = |e: DomainError| engine(NvStxError::from(e));
@@ -1926,6 +1933,33 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 }
             }
         }
+        // q79 C7: a part of more than one page's records is staged as leaf pages of its own manifest, each under its own
+        // kernel-minted commit identity
+        let mut leaves = Vec::new();
+        if self.part.is_some() {
+            for _ in 0..chunk_count(records) {
+                match ids::mint::<Storage, CommitKind>(&mut self.entropy) {
+                    Ok(c) => leaves.push(c),
+                    Err(_) => {
+                        let r = internal(PutCheck::Engine);
+                        return PutAnswer::Refused(self.abandon(r));
+                    }
+                }
+            }
+        }
+        // and the `gc.handoff` event its first leaf transaction commits (kind 7: CP-017 retires the leaves once no part
+        // row names them)
+        let part_staged_event = if leaves.is_empty() {
+            None
+        } else {
+            match ids::mint::<Storage, OutboxEventKind>(&mut self.entropy) {
+                Ok(e) => Some(e),
+                Err(_) => {
+                    let r = internal(PutCheck::Engine);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+            }
+        };
         // WP-D0-11 (e): the IDs of the publication's T1 audit record and of the outbox event carrying it (SEAM-02 0x00A3,
         // 0x0022: the storage kernel's), drawn before anything is published
         // WP-D0-13 task 6: and of the `gc.handoff` events an overwrite, and a chunked PUT's first chunk, commit with
@@ -1975,7 +2009,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
-                staged_event_id: None,
+                staged_event_id: part_staged_event,
                 answered: false,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
@@ -1993,6 +2027,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 ec: None,
             };
             let req = PartCommitRequest {
+                leaves: &leaves,
                 staged: &staged,
                 upload_id: part.upload_id,
                 part_number: part.part_number,

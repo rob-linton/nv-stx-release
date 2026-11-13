@@ -15,8 +15,10 @@
 //! attempts, or that was refused for good, in `dead-letter` with its code as the recorded `outcome`, and adds the
 //! durable [`Jobs::cancel`]. Residuals (SEAM-16 §3.18): no idempotency key (slice 5), binding, dependencies, outputs,
 //! authorised replay or user-facing cancel route yet.
-//! [`Jobs::unfinished`] (slice 2) pages the queue index so a restarted coordinator resumes the jobs it left. The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`) until SEAM-16 §6.1's
-//! `EXT_LEASE_FENCED` is registered.
+//! [`Jobs::unfinished`] (slice 2) pages the queue index so a restarted coordinator resumes the jobs it left. The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`): the
+//! coordinator decides on the metadata record, so its refusal is SEAM-03's code, for good (owner nv-stx's ruling on
+//! #2109, 12 November 2026). SEAM-16 §6.1's `EXT_LEASE_FENCED` is the plugin-facing code, mapped where a refusal leaves
+//! storage for a worker or an extension publication (the committed feed's job port, the derived output's job check).
 use nv_stx_errors::backoff::EXT_JOB;
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_kernel::ids::{self, Storage};
@@ -51,6 +53,9 @@ pub(crate) struct JobInput {
     /// (Slice 5) SEAM-16 §3.18.3 `IdempotencyKey` ([`idempotency_key`]): an enqueue with a key some job already holds
     /// resolves to that job.
     pub(crate) idempotency: [u8; 32],
+    /// (Slice 4, CT-EXT-34) The PluginBinding `(id, generation >= 1)` the job delivers for; `None` on a feed that has no
+    /// PluginBinding record (the dev-gate and dev-worker feeds today).
+    pub(crate) binding: Option<([u8; 16], u64)>,
 }
 
 /// (Slice 5) SEAM-16 §3.18.3 `IdempotencyKey`, as the seam encodes it:
@@ -88,6 +93,10 @@ pub(crate) struct Lease {
     pub(crate) job: JobId,
     pub(crate) fence: u64,
     pub(crate) attempt: u32,
+    /// (Slice 4) The binding generation the job ran under when this lease was granted (0 without a binding): the host
+    /// serves the lease only from a worker of that generation, and every step under it is refused once the job is
+    /// rebound ([`Jobs::rebind`]).
+    pub(crate) binding_generation: u64,
 }
 
 /// How an attempt ends ([`Jobs::finish`]); each code is a registered SEAM-20 code name.
@@ -195,6 +204,8 @@ impl Jobs {
             exhausted: false,
             replays: 0,
             output_generation: Vec::new(),
+            binding_id: input.binding.map(|(b, _)| b.to_vec()).unwrap_or_default(),
+            binding_generation: input.binding.map_or(0, |(_, g)| g),
         };
         let idem = JobIdempotencyKey {
             key: input.idempotency,
@@ -289,6 +300,7 @@ impl Jobs {
             job,
             fence: j.fence,
             attempt: j.attempts,
+            binding_generation: j.binding_generation,
         })
     }
 
@@ -417,6 +429,46 @@ impl Jobs {
                 _ => return Err(fenced(job, "the job already ended")),
             }
             b.state = u32::from(JobState::Cancelled.code());
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// (Slice 4, CT-EXT-34) The binding `binding` moved to `generation` while the job was unfinished: the job now runs
+    /// under that generation, queued and claimable at once by a fresh worker of it. A lease the old generation's
+    /// worker holds is fenced (the fence moves), so its heartbeat, checkpoint and late `finish` are refused from this
+    /// record, whatever the worker saw (owner constraint §1a). Refused (`MD_LEASE_FENCED`, nothing written) for a job
+    /// of another binding or with no binding, a generation not later than the job's, or a job that already ended.
+    pub(crate) async fn rebind<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        job: JobId,
+        binding: &[u8; 16],
+        generation: u64,
+    ) -> Result<(), NvStxError> {
+        self.step(md, scope, bucket, job, |b, now| {
+            if b.binding_id.as_slice() != binding.as_slice() || generation <= b.binding_generation {
+                return Err(fenced(
+                    job,
+                    "the job is not on this binding at an earlier generation",
+                ));
+            }
+            match b.job_state() {
+                Some(JobState::Queued) => {}
+                Some(JobState::Leased | JobState::Running | JobState::Retryable) => {
+                    b.fence = b
+                        .fence
+                        .checked_add(1)
+                        .ok_or_else(|| internal("job fence exhausted"))?;
+                }
+                _ => return Err(fenced(job, "the job already ended")),
+            }
+            b.binding_generation = generation;
+            b.state = u32::from(JobState::Queued.code());
+            b.next_due_ms = now;
             Ok(())
         })
         .await
@@ -635,6 +687,13 @@ fn held(b: &Job, holder: &[u8; 16], lease: &Lease, now: u64) -> Result<(), NvStx
     if !matches!(state, Some(JobState::Leased | JobState::Running)) {
         return Err(fenced(lease.job, "the job is no longer leased"));
     }
+    // slice 4 (CT-EXT-34): a lease granted under another binding generation is never served
+    if b.binding_generation != lease.binding_generation {
+        return Err(fenced(
+            lease.job,
+            "the job was rebound to another binding generation",
+        ));
+    }
     Ok(())
 }
 
@@ -670,8 +729,8 @@ fn log(job: JobId, state: JobState, fence: u64, attempt: u32) {
     );
 }
 
-/// A refused lease (SEAM-16 §6.1 `EXT_LEASE_FENCED`'s kind, `fenced`, under `MD_LEASE_FENCED` until it is
-/// registered).
+/// A refused lease: SEAM-03's `MD_LEASE_FENCED` (kind `fenced`), the coordinator's own code; the plugin-facing
+/// `EXT_LEASE_FENCED` is mapped at the boundary (module docs).
 fn fenced(job: JobId, why: &'static str) -> NvStxError {
     tracing::warn!(job = %job.to_text(), why, "ext.job: refused");
     NvStxError::builder(md::MD_LEASE_FENCED).build()

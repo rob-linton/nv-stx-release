@@ -306,6 +306,7 @@ fn store() -> MemPolicyStore {
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     );
     put(

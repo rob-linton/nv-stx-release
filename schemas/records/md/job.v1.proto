@@ -37,6 +37,11 @@ message Job {
   uint32 replays = 18;            // (slice 5) dead-letter replays so far
   bytes output_generation = 19;   // (WP-D2-05 slice 1) the derived output's InternalGenerationId, 16 B, written in its
                                   // publication's transaction; empty until then. A job carrying one never publishes again
+  bytes binding_id = 20;          // (WP-D2-04 S3.4 slice 4, CT-EXT-34) the PluginBinding the job delivers for, 16 B, or
+                                  // empty on a feed that has no PluginBinding record
+  uint64 binding_generation = 21; // and the binding generation it runs under, >= 1; 0 exactly when binding_id is empty.
+                                  // A rebind to a later generation fences the old lease; a claim or step under another
+                                  // generation is refused (a worker never serves two binding generations)
 }
 
 // 0x031F, family 0x83. The entry's key orders due jobs by `(state, due_ns)`; the body repeats the job's fence when

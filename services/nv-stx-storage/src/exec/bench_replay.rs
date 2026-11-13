@@ -1320,6 +1320,8 @@ fn replay_one(
                             .map_err(|_| own(integrity()))?,
                         root_page,
                         logical_length: m.logical_length,
+                        // a replayed Complete: the replay ends before the reclaimer starts (`serve::hosted`)
+                        pending: None,
                     })
                 }
             };

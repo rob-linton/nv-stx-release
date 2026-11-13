@@ -499,6 +499,7 @@ fn s625f_condition_3_a_job_under_the_grant_equals_one_under_a_live_context() {
         90_000_000
     }
     let input = JobInput {
+        binding: None,
         hook: "object.committed",
         partition: P,
         order: 1,
@@ -576,6 +577,7 @@ fn bucket_row(mem: &Mem) {
         state: BucketState::Active as i32,
         context: ctx_bytes,
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     put_row(mem, &BucketRecordKey { bucket: bucket() }, &b);
 }
