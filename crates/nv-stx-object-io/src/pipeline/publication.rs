@@ -258,6 +258,15 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     fn lineage(&self) -> Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact> {
         None
     }
+
+    /// (S3.5 key-on item 7; SEAM-05 G2, SEAM-14 INV-AUZ-28) The policy guards the output's lineage decision was made
+    /// on, with their SEAM-14 §3.12 digest: when `Some`, every attempt declares SEAM-03 `Guard::PolicyGuards` for them
+    /// after the job and grant rows are admitted and before the first write, so a guard that moved since the decision
+    /// refuses the publication with nothing written. `None` (the default) declares none. Built once by the caller; no
+    /// I/O (SEAM-05 INV-IO-05).
+    fn policy_guards(&self) -> Option<(nv_stx_types::PolicyGuardSet, [u8; 16])> {
+        None
+    }
 }
 
 /// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
@@ -1843,6 +1852,15 @@ async fn attempt<T: GuardedTxn + Send>(
                 req.put.generation,
             )
             .map_err(gate_refused)?;
+        // SEAM-14 INV-AUZ-28: (S3.5 key-on item 7) the lineage decision's guard set is re-checked inside this
+        // transaction, before the first write; a refusal ends the publication with nothing written
+        if let Some((set, expected_digest)) = job.policy_guards() {
+            txn.guard(Guard::PolicyGuards {
+                set,
+                expected_digest,
+            })
+            .await?;
+        }
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
     }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;

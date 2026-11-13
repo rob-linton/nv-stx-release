@@ -93,6 +93,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{OwnerReadFacts, OwnerSource};
 use nv_stx_types::Cbe as _;
+use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
 
 /// How long one derived publication may take, from its fresh read to its commit.
 const PUBLISH_DEADLINE: Duration = Duration::from_secs(10);
@@ -153,9 +154,18 @@ pub(crate) struct StorageJob {
     /// (S3.5 slice 3b-ii) The output's lineage record, built by [`lineage_of`] only while `[dev_gate] lineage` is on;
     /// `None` publishes an ordinary version.
     lineage: Option<DerivedArtifact>,
+    /// (S3.5 key-on item 7) The owner-read guards the lineage decision was made on ([`owner_guards`]), re-checked in
+    /// the publication transaction; `None` with the key off.
+    guards: Option<(PolicyGuardSet, [u8; 16])>,
 }
 
 impl StorageJob {
+    /// (S3.5 key-on item 7) With the owner-read guards the publication re-checks.
+    fn with_guards(mut self, guards: Option<(PolicyGuardSet, [u8; 16])>) -> Self {
+        self.guards = guards;
+        self
+    }
+
     fn new(
         job: JobId,
         fence: u64,
@@ -174,6 +184,7 @@ impl StorageJob {
             now_ms,
             seen: Mutex::new(None),
             lineage,
+            guards: None,
         }
     }
 
@@ -236,6 +247,12 @@ impl PublishJob for StorageJob {
     // `[dev_gate] lineage` key built the record ([`lineage_of`]); the publication writes it in its own transaction
     fn lineage(&self) -> Option<DerivedArtifact> {
         self.lineage.clone()
+    }
+
+    // SEAM-14 INV-AUZ-28: (S3.5 key-on item 7) the owner read's guards, so a revoke between that read and the commit
+    // refuses the publication in its own transaction; `None` with the key off (nothing declared, as before)
+    fn policy_guards(&self) -> Option<(PolicyGuardSet, [u8; 16])> {
+        self.guards.clone()
     }
 }
 
@@ -465,6 +482,51 @@ pub(crate) fn owner_may_read(
     Ok(hop)
 }
 
+/// (S3.5 key-on item 7; XO ruling of 14 November 2026) The guard set the owner-read decision was made on, for the
+/// publication transaction to re-check (SEAM-03 `Guard::PolicyGuards`), with its SEAM-14 §3.12 digest: the pairs of
+/// every source's snapshot ([`owner_may_read`] allowed on exactly these) of the kinds that have a stored record CP-019's
+/// commit re-reads locked: `NsPolicy` (stripe 0), each source's `BucketPolicy` and the owner's `PrincipalMirror`. The
+/// `TenantMirror` pair is not carried: it has no stored record (a bed stand-in, SEAM-03 OD-MD-29 item (3)), so nothing
+/// in the store can move it between the read and the commit. No `Folder` or `Credential` pair exists here
+/// ([`owner_may_read`] refuses a bucket that ever held a folder; the owner read binds no credential).
+///
+/// # Errors
+/// `EXT_LINEAGE_DENIED` for a source with no snapshot (never reached after [`owner_may_read`]); `ERR_INTERNAL` for two
+/// snapshots naming one key at two generations (they come from one snapshot) or a set the type refuses.
+pub(crate) fn owner_guards(
+    facts: &OwnerReadFacts,
+) -> Result<(PolicyGuardSet, [u8; 16]), PublishFailure> {
+    let mut pairs: Vec<(PolicyGuardKey, core::num::NonZeroU64)> = Vec::new();
+    for source in &facts.sources {
+        let Some(snapshot) = source.snapshot.as_ref() else {
+            return Err(refused(ext::EXT_LINEAGE_DENIED));
+        };
+        for (k, g) in snapshot.guards.pairs() {
+            if !matches!(
+                k,
+                PolicyGuardKey::NsPolicy { .. }
+                    | PolicyGuardKey::BucketPolicy { .. }
+                    | PolicyGuardKey::PrincipalMirror { .. }
+            ) {
+                continue;
+            }
+            match pairs.iter().find(|(seen, _)| seen == k) {
+                Some((_, seen)) if *seen == g => {}
+                Some(_) => {
+                    tracing::error!(
+                        "exec: the owner read's snapshots name one guard at two generations; refused"
+                    );
+                    return Err(refused(err::ERR_INTERNAL));
+                }
+                None => pairs.push((k.clone(), g)),
+            }
+        }
+    }
+    let set = PolicyGuardSet::new(pairs).map_err(|_| refused(err::ERR_INTERNAL))?;
+    let digest = nv_stx_auth::capability::guard_digest(&set);
+    Ok((set, digest))
+}
+
 /// (S3.5 slice 3b-ii; SEAM-16 §3.17) The lineage record of an output published in `output_ns`, or `None` when `on` is
 /// `None` (`[dev_gate] lineage` off: nothing is minted or checked). `owned` are the buckets this publication read as
 /// `output_ns`'s own; `source_ns` is the source context's namespace; `owner` is CP-019's read of the sources for the
@@ -583,7 +645,17 @@ pub(crate) struct DerivedSink {
     /// (S3.5 slice 4) The authorization providers this host admitted (the linked CP-018 for its configured release),
     /// which the owner-read check resolves a namespace's selection through; `None` admits none.
     pub(crate) authz: Option<AuthzProviders>,
+    /// (S3.5 key-on item 7) Test seam: awaited after the owner read and its decision, before the publication
+    /// transaction begins (the revoke-between e2e); `None` in every other build and test.
+    #[cfg(test)]
+    pub(crate) between: Option<BetweenHook>,
 }
+
+/// The [`DerivedSink::between`] test seam.
+#[cfg(test)]
+pub(crate) type BetweenHook = Arc<
+    dyn Fn() -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 impl core::fmt::Debug for DerivedSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -717,9 +789,12 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
         Some(JobSeen::Denied(_)) => Err(refused(ext::EXT_CAPABILITY_DENIED)),
         None => {
             let code = e.code();
-            // an undecided or retryable outcome is retried: the job row carries the output if the commit happened
+            // an undecided or retryable outcome is retried: the job row carries the output if the commit happened. (S3.5
+            // key-on item 7) A policy guard that moved since the owner read (`AUZ_POLICY_CHANGED`, retry `refresh`)
+            // refused the commit with nothing written: the redelivery reads the owner's rights again and decides anew
             let retry = matches!(e.retry(), nv_stx_errors::RetryClass::Backoff)
-                || code == nv_stx_errors::io::IO_COMMIT_AMBIGUOUS;
+                || code == nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+                || code == nv_stx_errors::auz::AUZ_POLICY_CHANGED;
             Err(if retry {
                 PublishFailure::Retry(code)
             } else {
@@ -824,6 +899,13 @@ impl DerivedSink {
             self.ext.release_digest,
             &mut entropy,
         )?;
+        // S3.5 key-on item 7 (XO ruling of 14 November 2026): with a lineage record (the key on), the guard set the owner
+        // read was decided on goes into the publication transaction, so a revoke between that read and the commit
+        // refuses it; with the key off, none (the publication is exactly the one before)
+        let guards = match (&lineage, owner_facts.as_ref()) {
+            (Some(_), Some(facts)) => Some(owner_guards(facts)?),
+            _ => None,
+        };
         // nothing above wrote anything: the pool is first touched here
         let Some(data) = self.data.get() else {
             return Err(PublishFailure::Retry(err::ERR_DEPENDENCY_UNAVAILABLE));
@@ -882,7 +964,8 @@ impl DerivedSink {
             self.ext.release_digest,
             self.now_ms,
             lineage,
-        );
+        )
+        .with_guards(guards);
         let ids4 = (
             ids::mint::<Storage, AuditEventKind>(&mut entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut entropy),
@@ -960,6 +1043,11 @@ impl DerivedSink {
             self.index.as_deref(),
             nv_stx_kernel::resources::metering::Metering::Disabled,
         );
+        // the test seam between the owner read and the publication transaction (the revoke-between e2e)
+        #[cfg(test)]
+        if let Some(hook) = &self.between {
+            hook().await;
+        }
         match publisher.publish(&req).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {
                 generation: *generation.as_bytes(),

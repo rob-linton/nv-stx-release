@@ -1,0 +1,105 @@
+//! (S3.5 key-on item 7; XO ruling of 14 November 2026; SEAM-03 §3.8 `Guard::PolicyGuards`, co-owner nv-stx5's
+//! conditions) The publication commit's re-check of a decision's policy guards: a revocation of the derived writer's
+//! owner read rights between that read and the publication commit aborts the commit, with nothing written.
+//!
+//! [`check_policy_guards`] runs over any [`PolicySnapshot`]: in the product, CP-019's `TikvTxn` wraps itself so every
+//! read is a locking point read of its own transaction (`authority::LockedGuardReads`), and the unit tests run it over
+//! an in-memory snapshot. The reads and the comparison are the lb's own ([`read_guard_set`], `compare_guards`), with
+//! the product's [`NoStandIns`]: a commit decides on stored records only.
+//!
+//! - Kinds: `NsPolicy` (stripe), `BucketPolicy` and `PrincipalMirror` only. A set holding any other kind (`Folder`,
+//!   `Credential`, `TenantMirror` and the system and administrative kinds) is refused whole with
+//!   `ERR_FEATURE_DISABLED`, before any read; no entry is skipped.
+//! - A moved generation (or, as for the lb, a stored NsPolicy stripe that disagrees with stripe 0, `MD_VALUE_MALFORMED`)
+//!   refuses: `AUZ_POLICY_CHANGED`, the code `ResolveRead`'s context check answers for a moved guard (OD-MD-32).
+//! - A caller-named key with no record in the transaction's namespace (a bucket or principal of another namespace,
+//!   deleted or invented: the scoped read sees none, INV-MD-02) is `MD_SCOPE_VIOLATION`.
+//! - `expected_digest`: SEAM-03 §3.8 types it (`[u8; 16]`) without defining it, so it is taken as SEAM-14 §3.12's
+//!   `guard_digest` (the first 16 bytes of SHA-256 over the set's DM-CBE bytes, `nv_stx_auth::capability`), recomputed
+//!   here over the pairs as read, never the caller's copy; a mismatch is `ERR_INTERNAL` (the caller bound a digest of
+//!   another set).
+//!
+//! Every refusal is an error of the guard, before the commit: effect none, never `MD_AMBIGUOUS_COMMIT`.
+
+use core::num::NonZeroU64;
+
+use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_metadata::authority::MdError;
+use nv_stx_types::{NamespaceScope, PolicyGuardKey, PolicyGuardSet};
+
+use super::exec_reads::read_guard_set;
+use super::{GuardsRead, NoStandIns, PolicySnapshot};
+
+/// The kind a commit does not re-check, as a log label; `None` for the three it does.
+fn unsupported_kind(k: &PolicyGuardKey) -> Option<&'static str> {
+    match k {
+        PolicyGuardKey::NsPolicy { .. }
+        | PolicyGuardKey::BucketPolicy { .. }
+        | PolicyGuardKey::PrincipalMirror { .. } => None,
+        PolicyGuardKey::Folder { .. } => Some("folder"),
+        PolicyGuardKey::Credential { .. } => Some("credential"),
+        _ => Some("mirror-or-administrative"),
+    }
+}
+
+/// Whether every pair of `set` is current in `snap` under `scope` (the module doc's rules), with `expected_digest` the
+/// digest of the pairs as read.
+///
+/// # Errors
+/// `ERR_FEATURE_DISABLED` for a kind the commit does not re-check; `AUZ_POLICY_CHANGED` for a moved pair;
+/// `MD_SCOPE_VIOLATION` for a caller-named key with no record in the namespace; `ERR_INTERNAL` for an empty set or a
+/// digest mismatch; `MD_VALUE_MALFORMED` for malformed or structurally absent state; the store's failure class.
+pub(crate) async fn check_policy_guards<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    set: &PolicyGuardSet,
+    expected_digest: [u8; 16],
+) -> Result<(), MdError> {
+    if set.is_empty() {
+        tracing::error!("cp-019: a PolicyGuards guard holds no pair; refused, nothing committed");
+        return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+    }
+    // SEAM-03 INV-MD-16: fail closed on the whole set, never committing on the pairs that could be read
+    if let Some(kind) = set.pairs().find_map(|(k, _)| unsupported_kind(k)) {
+        tracing::warn!(
+            kind,
+            code = "ERR_FEATURE_DISABLED",
+            "cp-019: a PolicyGuards guard names a kind the commit does not re-check; refused, nothing committed"
+        );
+        return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
+    }
+    let mut as_read: Vec<(PolicyGuardKey, NonZeroU64)> = Vec::with_capacity(set.len());
+    match read_guard_set(snap, &NoStandIns, scope, set, Some(&mut as_read)).await? {
+        GuardsRead::Current => {}
+        // SEAM-14 INV-AUZ-28: a decision whose guard moved before the commit never publishes
+        GuardsRead::Moved => {
+            tracing::warn!(
+                code = "AUZ_POLICY_CHANGED",
+                "cp-019: a publication's policy guard moved since its decision; refused, nothing committed"
+            );
+            return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
+        }
+        // SEAM-03 INV-MD-02: a key naming no record of this namespace is outside the transaction's scope
+        GuardsRead::Unknown => {
+            tracing::warn!(
+                code = "MD_SCOPE_VIOLATION",
+                "cp-019: a publication's policy guard names no record of its namespace; refused, nothing committed"
+            );
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+    }
+    let read =
+        PolicyGuardSet::new(as_read).map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+    if read.len() != set.len() || nv_stx_auth::capability::guard_digest(&read) != expected_digest {
+        tracing::error!(
+            code = "ERR_INTERNAL",
+            "cp-019: a PolicyGuards digest is not the digest of its pairs as read; refused, nothing committed"
+        );
+        return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "policy_guards_tests.rs"]
+mod tests;

@@ -26,8 +26,18 @@
 //!   `ADM_RESERVATION_FENCED`. `RecordLive` (§3.15, S4.2 task 4) finds the record's grouped RecordDirectory `0x22`
 //!   entry through its RecordOwner `0x2B` row, reads the entry locked and admits only a `Protected` entry at the
 //!   expected live generation (`record_live`); anything else is `MD_CONFLICT`.
-//!   PolicyGuards, BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are
-//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
+//!   `PolicyGuards` (S3.5 key-on item 7) accepts a set of `NsPolicy` (stripe), `BucketPolicy` and `PrincipalMirror`
+//!   keys only: each key is built under the transaction's own namespace and its PolicyStripe `0x05` record is read
+//!   locked in this transaction (`get_for_update`, so a concurrent bump conflicts), through the one guard read and
+//!   comparison the lb's re-checks use (`lb_adapter::exec_reads::read_guard_set`, `lb_adapter::compare_guards`), with no
+//!   stand-ins. A moved generation is `AUZ_POLICY_CHANGED` (the lb's `ResolveRead` code, OD-MD-32); a caller-named key
+//!   with no record in this namespace (a bucket or principal of another namespace, deleted or invented) is
+//!   `MD_SCOPE_VIOLATION`; `expected_digest` must equal the SEAM-14 §3.12 digest (`nv_stx_auth::capability::
+//!   guard_digest`) of the pairs as read, else `ERR_INTERNAL`. A set holding any other kind (`Folder`, `Credential`,
+//!   the tenant, system and administrative mirrors) is refused whole with `ERR_FEATURE_DISABLED`. Every refusal comes
+//!   before the commit, with nothing written.
+//!   BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are refused with
+//!   `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -2700,6 +2710,39 @@ fn not_found() -> MdError {
     NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build()
 }
 
+/// (S3.5 key-on item 7) The reads of `Guard::PolicyGuards`: the shared guard read ([`crate::lb_adapter::exec_reads`]'s
+/// `read_guard_set`) over this open transaction, every read a locking point read (`get_for_update`), so each guard
+/// record it reads enters the write set (SEAM-03 §3.8; INV-MD-16). Only PolicyStripe `0x05` keys of the transaction's
+/// own namespace (`header` = its namespace header and that family): the NsPolicy stripes, the bucket stripes and the
+/// principal mirror rows. Any other key, and any range read, is `MD_SCOPE_VIOLATION` before the store is asked.
+struct LockedGuardReads<'t, 'a> {
+    txn: &'t mut TikvTxn<'a>,
+    header: Vec<u8>,
+}
+
+impl PolicySnapshot for LockedGuardReads<'_, '_> {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-02: a point read of this namespace's PolicyStripe family only, through the purpose's gate
+        if key.len() <= self.header.len() || !key.starts_with(&self.header) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        self.txn
+            .gate
+            .get::<nv_stx_metadata::records::publication::PolicyStripe>(&key)?;
+        self.txn.read_raw(key, true).await
+    }
+
+    async fn scan(
+        &mut self,
+        _start: Vec<u8>,
+        _end: Vec<u8>,
+        _limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        // SEAM-03 INV-MD-02: the guard reads are point reads; no range is ever read under this guard
+        Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build())
+    }
+}
+
 impl TikvTxn<'_> {
     async fn read<R: Record>(
         &mut self,
@@ -2720,12 +2763,18 @@ impl TikvTxn<'_> {
         key: Vec<u8>,
         lock: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
+        let got = self.read_raw(key.clone(), lock).await?;
+        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
+            .transpose()
+    }
+
+    /// The stored bytes at `key` (`None`: absent), read locked (`get_for_update`, its key then in the write set) when
+    /// `lock`, else at the start timestamp. A key this transaction already holds is answered from the value its locking
+    /// read returned.
+    async fn read_raw(&mut self, key: Vec<u8>, lock: bool) -> Result<Option<Vec<u8>>, MdError> {
         if lock && let Some(held) = self.locked.get(&key) {
             // D37: held since an earlier locking read or `lock_ahead`, so the stored value is the one read then
-            return held
-                .as_ref()
-                .map(|bytes| decode::<R>(&self.scope, &key, bytes))
-                .transpose();
+            return Ok(held.clone());
         }
         let t = Instant::now();
         let got = if lock {
@@ -2751,10 +2800,9 @@ impl TikvTxn<'_> {
         .map_err(|e| map_client_error(&e, None))?;
         self.phases.note(lock, t);
         if lock {
-            self.locked.insert(key.clone(), got.clone());
+            self.locked.insert(key, got.clone());
         }
-        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
-            .transpose()
+        Ok(got)
     }
 
     /// The keys one `lock_ahead` request locks, in its order: each of `keys` this transaction does not hold yet, then
@@ -3398,6 +3446,36 @@ impl GuardedTxn for TikvTxn<'_> {
                     )
                     .await?;
                 record_live(entry.as_ref().map(|e| &e.record), live_generation)
+            }
+            Guard::PolicyGuards {
+                set,
+                expected_digest,
+            } => {
+                // SEAM-03 INV-MD-02: (S3.5 key-on item 7) every guard key is built under this transaction's own
+                // namespace, never from the set (whose keys carry none)
+                let (Some(tenant), Some(namespace)) =
+                    (self.scope.tenant_id(), self.scope.namespace_id())
+                else {
+                    return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+                };
+                let ns = nv_stx_types::NamespaceScope { tenant, namespace };
+                let mut header = nv_stx_metadata::key::ScopeHeader::namespace(
+                    tenant.as_bytes(),
+                    namespace.as_bytes(),
+                )
+                .map_err(MdError::from)?
+                .as_bytes()
+                .to_vec();
+                header.push(nv_stx_metadata::authority::FAMILY_POLICY_STRIPE);
+                // SEAM-14 INV-AUZ-28: the decision's guard records are read locked in this transaction, so a revoke
+                // committed before a read refuses and one racing it conflicts
+                crate::lb_adapter::policy_guards::check_policy_guards(
+                    &mut LockedGuardReads { txn: self, header },
+                    &ns,
+                    &set,
+                    expected_digest,
+                )
+                .await
             }
             _ => Err(unsupported()),
         }

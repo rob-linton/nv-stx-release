@@ -1097,3 +1097,87 @@ fn s35_tripwire_lineage_is_decided_for_the_bindings_owner_only() {
         Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
     );
 }
+
+// ---- S3.5 key-on item 7: the owner read's guards into the publication transaction ---------------------------------
+
+/// The guard digest of SEAM-14 §3.12 from its text (first 16 bytes of SHA-256 over the DM-CBE bytes), via aws-lc-rs.
+fn oracle_digest(set: &PolicyGuardSet) -> [u8; 16] {
+    use nv_stx_types::Cbe as _;
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &set.to_cbe_vec());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d.as_ref()[..16]);
+    out
+}
+
+/// The set the commit re-checks is the owner read's own: NsPolicy stripe 0, the owner's PrincipalMirror and each
+/// source's BucketPolicy, at the generations the decision was made on, one pair per key across sources; the
+/// TenantMirror stand-in is not carried; the digest is SEAM-14's over that set.
+#[test]
+fn s35_owner_guards_are_the_owner_reads_stored_guards_with_their_digest() {
+    let g = |n| NonZeroU64::new(n).unwrap();
+    let other = BucketId::from_bytes([0x5B; 16]).unwrap();
+    let src = [
+        (bucket(), SOURCE_KEY, SOURCE_GENERATION),
+        (other, SOURCE_KEY, SOURCE_GENERATION),
+        (bucket(), b"b.jpg".as_slice(), SOURCE_GENERATION),
+    ];
+    let (set, digest) = owner_guards(&allowing(&src)).unwrap();
+    let expected = PolicyGuardSet::new(vec![
+        (PolicyGuardKey::NsPolicy { stripe: 0 }, g(5)),
+        (PolicyGuardKey::PrincipalMirror { principal: owner() }, g(9)),
+        (PolicyGuardKey::BucketPolicy { bucket: bucket() }, g(1)),
+        (PolicyGuardKey::BucketPolicy { bucket: other }, g(1)),
+    ])
+    .unwrap();
+    assert_eq!(set, expected);
+    assert!(
+        !set.pairs()
+            .any(|(k, _)| matches!(k, PolicyGuardKey::TenantMirror)),
+        "the tenant stand-in is not carried"
+    );
+    assert_eq!(digest, oracle_digest(&expected));
+}
+
+/// Fail closed: a source with no snapshot refuses `EXT_LINEAGE_DENIED`; two snapshots naming one key at two
+/// generations (never one snapshot's answer) refuse `ERR_INTERNAL`.
+#[test]
+fn s35_owner_guards_refuse_a_missing_snapshot_and_a_split_generation() {
+    let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
+    let mut facts = allowing(&src);
+    facts.sources[0].snapshot = None;
+    assert_eq!(
+        owner_guards(&facts).map(|_| ()),
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
+    let two = [
+        (bucket(), SOURCE_KEY, SOURCE_GENERATION),
+        (bucket(), b"b.jpg".as_slice(), SOURCE_GENERATION),
+    ];
+    let mut facts = allowing(&two);
+    let mut moved = owner_snapshot(bucket(), owner());
+    moved.guards = PolicyGuardSet::new(vec![(
+        PolicyGuardKey::BucketPolicy { bucket: bucket() },
+        NonZeroU64::new(2).unwrap(),
+    )])
+    .unwrap();
+    facts.sources[1].snapshot = Some(moved);
+    assert_eq!(
+        owner_guards(&facts).map(|_| ()),
+        Err(PublishFailure::Refused(err::ERR_INTERNAL))
+    );
+}
+
+/// The key-off tripwire (lineage off: nothing changes): a `StorageJob` declares no policy guards unless the writer gave
+/// it the owner read's set, which it does only with a lineage record (`publish`); with them, it declares exactly those.
+#[test]
+fn s35_tripwire_storage_jobs_policy_guards_are_none_unless_given() {
+    assert!(storage_job().policy_guards().is_none(), "key off: no guard");
+    let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
+    let guards = owner_guards(&allowing(&src)).unwrap();
+    assert_eq!(
+        storage_job()
+            .with_guards(Some(guards.clone()))
+            .policy_guards(),
+        Some(guards)
+    );
+}

@@ -14,6 +14,13 @@
 //! - DENY: the owner may not read the source `secret/1`: `publish` is refused `EXT_LINEAGE_DENIED`, and a raw scan of
 //!   the namespace's key range shows every row unchanged, no ObjectHead at the output key, no version under it and no
 //!   `0x17` DerivedArtifact row (and no new file in the pool).
+//! - REVOKE BETWEEN (S3.5 key-on item 7, XO ruling of 14 November 2026): the owner may read `photos/1.jpg` when its read
+//!   is decided, and a test hook (`DerivedSink::between`, `cfg(test)`) commits, between that read and the publication
+//!   transaction, (a) a bucket policy change of `photos` (its record and all 16 stripes) and (b) a revoke of the owner's
+//!   membership (its stored PrincipalMirror row, generation + 1, inactive). Each publish is refused
+//!   `Retry(AUZ_POLICY_CHANGED)` by CP-019's locked `Guard::PolicyGuards` re-read, and the raw scan holds exactly the
+//!   revoke's rows and nothing of the output. The redelivery then reads the owner's rights anew and is refused
+//!   `EXT_LINEAGE_DENIED`; the membership is restored at a later generation before ALLOW.
 //! - ALLOW: the owner may read `photos/1.jpg`: `publish` succeeds, and the raw scan holds the output's head, its version
 //!   with field 24 `lineage_ref`, and the `0x17` row it names, recording the source version and the binding.
 //!
@@ -61,7 +68,7 @@ use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
 use nv_stx_cp_019_tikv_metadata::test_doubles::{put_raw_rows, scan_raw_rows};
 use nv_stx_encoded_store::pool::{Attachment, PoolLifecycle as _, PoolRegistration};
-use nv_stx_errors::ext;
+use nv_stx_errors::{auz, ext};
 use nv_stx_extension_api::publication::{
     DerivedOutput, DerivedOutputProposal, JobFence, PublicationSink as _, PublishFailure,
     PublishedVersion,
@@ -71,7 +78,8 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, DerivedArtifactKey, DestinationGrantKey, JobKey, NamespaceFenceKey,
-    NamespaceKey as _, ObjectHeadKey, ObjectVersionKey, Record,
+    NamespaceKey as _, ObjectHeadKey, ObjectVersionKey, PolicyStripeKey, PrincipalMirrorKey,
+    Record, StripeScope,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::derived_artifact::{DerivedArtifact, SourceDependency};
@@ -81,6 +89,8 @@ use nv_stx_metadata::records::destination_grant::{
 use nv_stx_metadata::records::job::{JOB_KIND_HOOK_DELIVERY, Job, JobState};
 use nv_stx_metadata::records::namespace_fence::NamespaceFence;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
+use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion, lineage_field_present};
 use nv_stx_metadata::value::decode_value;
 use nv_stx_object_io::pipeline::engine::EngineLimits;
@@ -113,7 +123,7 @@ use super::{Allocation, DEFAULT_STRIPE, DataPath, DataSink, PoolData, placement}
 use crate::drives::DriveSet;
 use crate::exec::audit_sealer::AuditSealer;
 use crate::exec::bed_authority::ExecReads;
-use crate::exec::derived::{DerivedSink, ExtensionRef, LineageBinding, bed_now_ms};
+use crate::exec::derived::{BetweenHook, DerivedSink, ExtensionRef, LineageBinding, bed_now_ms};
 use crate::exec::reclaim::Reclaimer;
 use crate::meta_host::search_cp018_tests as fx;
 use crate::meta_serve::SharedAuthority;
@@ -285,13 +295,13 @@ fn proposal(source: &[u8]) -> DerivedOutputProposal {
     }
 }
 
-/// The store: the CP-018 search fixture's rows, `photos` unversioned (a derived output publishes only there), its
-/// NamespaceFence at the stand-in epoch, the output DestinationGrant and the leased Job, all as encoded rows.
-fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// `photos`' policy generation as seeded (the CP-018 search fixture's, on its BucketRecord and every bucket stripe).
+const BUCKET_POLICY: u64 = 9;
+
+/// `photos`' BucketRecord `0x03` (unversioned: a derived output publishes only there) at bucket policy `generation`,
+/// as an encoded `(key, value)` row under the namespace's logical key.
+fn photos_record(generation: u64) -> (Vec<u8>, Vec<u8>) {
     let s = scope();
-    let mut m = fx::store();
-    m.set_placement(place);
-    let mut put = |key: Vec<u8>, value: Vec<u8>| m.insert(key, value);
     let k = BucketRecordKey { bucket: photos() }.encode_in(&s).unwrap();
     let rec = BucketRecord {
         bucket_id: photos().as_bytes().to_vec(),
@@ -301,13 +311,73 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         versioning: Versioning::Unversioned as i32,
         encryption_profile: vec![0x0E; 16],
         pipeline_generation: 2,
-        bucket_policy_generation: 9,
+        bucket_policy_generation: generation,
         state: BucketState::Active as i32,
         context: photos_context().to_cbe_vec(),
         provider_attachment: Vec::new(),
         folders_ever: false,
     };
-    put(k.clone(), encode_owned(&s, &k, &rec).unwrap());
+    let v = encode_owned(&s, &k, &rec).unwrap();
+    (k, v)
+}
+
+/// A bucket policy change of `photos` to `generation`, as a policy writer commits it (SEAM-03 §3.8: the record's
+/// `bucket_policy_generation` and all S = 16 bucket stripes, in one transaction), as logical `(key, value)` rows.
+fn photos_policy_bump(generation: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let s = scope();
+    let mut rows = vec![photos_record(generation)];
+    for stripe in 0..16 {
+        let k = PolicyStripeKey {
+            scope: StripeScope::Bucket(photos()),
+            stripe,
+        }
+        .encode_in(&s)
+        .unwrap();
+        let v = encode_owned(
+            &s,
+            &k,
+            &PolicyStripe {
+                policy_generation: generation,
+            },
+        )
+        .unwrap();
+        rows.push((k, v));
+    }
+    rows
+}
+
+/// The binding owner's (`READER`'s) stored PrincipalMirror row at `generation`, `active` or not, as a logical row.
+fn owner_mirror(generation: u64, active: bool) -> (Vec<u8>, Vec<u8>) {
+    let s = scope();
+    let k = PrincipalMirrorKey {
+        principal: reader(),
+    }
+    .encode_in(&s)
+    .unwrap();
+    let row = PrincipalMirror::new(
+        &reader(),
+        generation,
+        PrincipalKind::LocalUser,
+        PrincipalHome::Tenant(s.tenant),
+        active,
+    );
+    let v = encode_owned(&s, &k, &row).unwrap();
+    (k, v)
+}
+
+/// The store: the CP-018 search fixture's rows, `photos` unversioned (a derived output publishes only there), its
+/// NamespaceFence at the stand-in epoch, the output DestinationGrant and the leased Job, all as encoded rows.
+fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let s = scope();
+    let mut m = fx::store();
+    m.set_placement(place);
+    let mut put = |key: Vec<u8>, value: Vec<u8>| m.insert(key, value);
+    let (k, v) = photos_record(BUCKET_POLICY);
+    put(k, v);
+    // S3.5 key-on item 7: the owner's stored OD-MD-24 (a) mirror row (the product's shape, which the bed seed and
+    // CreateTenantPrincipal write), at the bed stand-in's generation; the commit re-checks stored records only
+    let (k, v) = owner_mirror(4, true);
+    put(k, v);
     let k = NamespaceFenceKey.encode_in(&s).unwrap();
     put(
         k.clone(),
@@ -566,6 +636,118 @@ fn version_prefix(key: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// A `between` hook that commits `rows` (logical keys, placed by the store's own placement) raw into TiKV once, as the
+/// guard's writer would; a failed write is recorded in `failed` (harness: NO DATA), never a panic in the runtime.
+fn commit_between(
+    meta: &SharedAuthority,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    failed: Arc<Mutex<Option<String>>>,
+    ran: Arc<AtomicUsize>,
+) -> BetweenHook {
+    let meta = meta.clone();
+    Arc::new(move || {
+        let (meta, rows, failed, ran) = (meta.clone(), rows.clone(), failed.clone(), ran.clone());
+        Box::pin(async move {
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Err(e) = put_raw_rows(meta.authority(), rows).await {
+                *failed.lock().unwrap() = Some(format!("{:?}", e.code()));
+            }
+        })
+    })
+}
+
+/// One revoke-between case: `publish` of the `ALLOWED_SOURCE` output with a sink whose hook commits `rows` between the
+/// owner read and the publication transaction. The oracle is the raw scan: the store after equals the store before with
+/// exactly the hook's rows applied (no output head, version or `0x17` row), and the pool is unchanged.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the half's handles, each used once"
+)]
+async fn revoke_between(
+    meta: &SharedAuthority,
+    sink_with: &impl Fn(Option<BetweenHook>) -> DerivedSink,
+    source: &nv_stx_types::context::RequestContext,
+    pool_root: &Path,
+    case: &str,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    s: &NamespaceScope,
+) -> Result<String, Failure> {
+    let placed: Vec<(Vec<u8>, Vec<u8>)> = rows
+        .into_iter()
+        .map(|(k, v)| (meta.authority().placement().store_key(k), v))
+        .collect();
+    let failed = Arc::new(Mutex::new(None));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let sink = sink_with(Some(commit_between(
+        meta,
+        placed.clone(),
+        failed.clone(),
+        ran.clone(),
+    )));
+    let (before, files_before) = (scan_ns(meta).await?, files(pool_root));
+    let got = sink
+        .publish_derived(source, &proposal(ALLOWED_SOURCE))
+        .await;
+    if let Some(e) = failed.lock().unwrap().take() {
+        return Err(Failure::NoData(format!("{case}: the hook's write: {e}")));
+    }
+    let (after, files_after) = (scan_ns(meta).await?, files(pool_root));
+    let mut expect = before.clone();
+    for (k, v) in &placed {
+        match expect.iter_mut().find(|(ek, _)| ek == k) {
+            Some(row) => row.1 = v.clone(),
+            None => expect.push((k.clone(), v.clone())),
+        }
+    }
+    expect.sort_by(|a, b| a.0.cmp(&b.0));
+    let out = out_key(ALLOWED_SOURCE);
+    let head = meta.authority().placement().store_key(
+        ObjectHeadKey {
+            bucket: photos(),
+            key: ObjectKey::from_wire_bytes(&out).unwrap(),
+        }
+        .encode_in(s)
+        .unwrap(),
+    );
+    let vp = version_prefix(&out);
+    let heads = after.iter().filter(|(k, _)| *k == head).count();
+    let versions = after.iter().filter(|(k, _)| k.starts_with(&vp)).count();
+    let lineage = after
+        .iter()
+        .filter(|(k, _)| family_of(k) == Some(<DerivedArtifact as Record>::FAMILY))
+        .count();
+    let hook_ran = ran.load(std::sync::atomic::Ordering::SeqCst);
+    let line = format!(
+        "S35-E2E REVOKE-BETWEEN ({case}): hook ran {hook_ran}; publish -> {got:?}; store read (raw scan): rows before \
+         {} after {}, after == before + the revoke's {} rows only: {}; ObjectHead at {:?}: {heads}; versions under it: \
+         {versions}; 0x17 DerivedArtifact rows: {lineage}; pool files before {} after {}",
+        before.len(),
+        after.len(),
+        placed.len(),
+        after == expect,
+        String::from_utf8_lossy(&out),
+        files_before.len(),
+        files_after.len(),
+    );
+    check(hook_ran == 1, || {
+        format!("{case}: the hook ran {hook_ran} times")
+    })?;
+    check(
+        got == Err(PublishFailure::Retry(auz::AUZ_POLICY_CHANGED)),
+        || format!("{case}: publish answered {got:?}, not Retry(AUZ_POLICY_CHANGED)"),
+    )?;
+    check(after == expect, || {
+        format!("{case}: the refused publish wrote more than the revoke")
+    })?;
+    check(heads == 0 && versions == 0 && lineage == 0, || {
+        format!("{case}: an output head, version or 0x17 row exists")
+    })?;
+    check(files_before == files_after, || {
+        format!("{case}: the refused publish wrote to the pool")
+    })?;
+    Ok(line)
+}
+
 /// The two halves over one connected store and one built sink.
 async fn halves(
     t: &real_tikv::RealTikv,
@@ -665,24 +847,29 @@ async fn halves(
 
     // the sink, as `ExecHost::derived_sink` builds it, with the lineage key on and READER owning the binding
     let lineage = LineageBinding::dev_gate(ext().release_digest, 1, reader());
-    let sink = DerivedSink {
+    let reads = Arc::new(ExecReads::new(meta.clone(), bed));
+    let sealer = Arc::new(AuditSealer::new(
+        [0x1E; 16],
+        None,
+        None,
+        crate::stamp::StampClock::Bed,
+    ));
+    let reclaim = Arc::new(Reclaimer::new(
+        Duration::from_secs(60),
+        crate::stamp::StampClock::Bed,
+    ));
+    // S3.5 key-on item 7: the same sink, with `between` awaited after the owner read and before the publication
+    // transaction (the only difference between the halves' sinks)
+    let sink_with = |between: Option<BetweenHook>| DerivedSink {
         meta: meta.clone(),
-        reads: Arc::new(ExecReads::new(meta.clone(), bed)),
-        data,
+        reads: reads.clone(),
+        data: data.clone(),
         service: service(),
         keys: nv_stx_kms_client::KeyProviderHandle::Absent,
         limits: EngineLimits::DEFAULT,
-        sealer: Arc::new(AuditSealer::new(
-            [0x1E; 16],
-            None,
-            None,
-            crate::stamp::StampClock::Bed,
-        )),
+        sealer: sealer.clone(),
         index: None,
-        reclaim: Arc::new(Reclaimer::new(
-            Duration::from_secs(60),
-            crate::stamp::StampClock::Bed,
-        )),
+        reclaim: reclaim.clone(),
         grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
         now_ms: bed_now_ms,
         stamp: crate::stamp::StampClock::Bed,
@@ -690,7 +877,9 @@ async fn halves(
         bench: None,
         lineage: Some(lineage),
         authz: Some(crate::meta_serve::cp018_providers(fx::release())),
+        between,
     };
+    let sink = sink_with(None);
     let source = source_ctx();
     let pool_root = mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT);
     let mut report = Vec::new();
@@ -747,6 +936,52 @@ async fn halves(
     check(files0 == files1, || {
         "DENY: the refused publish wrote to the pool".into()
     })?;
+
+    // REVOKE BETWEEN (S3.5 key-on item 7, XO ruling of 14 November 2026): the owner may read `photos/1.jpg` when its
+    // read is decided, and the hook then commits a change of one owner-read guard (as its writer would) before the
+    // publication transaction begins. The commit re-reads that guard locked and refuses: nothing is written
+    for (case, rows) in [
+        (
+            "BucketPolicy photos 9 -> 10",
+            photos_policy_bump(BUCKET_POLICY + 1),
+        ),
+        (
+            "PrincipalMirror owner 4 -> 5, membership revoked",
+            vec![owner_mirror(5, false)],
+        ),
+    ] {
+        let line = revoke_between(&meta, &sink_with, &source, &pool_root, case, rows, &s).await?;
+        println!("{line}");
+        report.push(line);
+    }
+    // the redelivery after the revoke decides anew: the owner is no longer an active member, so no lineage is written
+    let (rows3, files3) = (scan_ns(&meta).await?, files(&pool_root));
+    let redelivered = sink
+        .publish_derived(&source, &proposal(ALLOWED_SOURCE))
+        .await;
+    let (rows4, files4) = (scan_ns(&meta).await?, files(&pool_root));
+    let line = format!(
+        "S35-E2E REDELIVERY after the revoke: publish -> {redelivered:?}; rows unchanged {}; pool files unchanged {}",
+        rows3 == rows4,
+        files3 == files4
+    );
+    println!("{line}");
+    report.push(line);
+    check(
+        redelivered == Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED)),
+        || format!("REDELIVERY: publish answered {redelivered:?}, not Refused(EXT_LINEAGE_DENIED)"),
+    )?;
+    check(rows3 == rows4 && files3 == files4, || {
+        "REDELIVERY: the refused publish changed the store or the pool".into()
+    })?;
+    // the membership is restored (a later generation, active); nothing changes between the ALLOW half's read and commit
+    let (k, v) = owner_mirror(6, true);
+    put_raw_rows(
+        meta.authority(),
+        vec![(meta.authority().placement().store_key(k), v)],
+    )
+    .await
+    .map_err(|e| Failure::NoData(format!("restore the mirror: {:?}", e.code())))?;
 
     // ALLOW: the owner may read `photos/1.jpg`
     let allowed = sink

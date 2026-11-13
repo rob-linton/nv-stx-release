@@ -1162,6 +1162,8 @@ impl<S: ExecSource> ExecHost<S> {
             bench: self.bench.clone(),
             lineage,
             authz,
+            #[cfg(test)]
+            between: None,
         })
     }
 

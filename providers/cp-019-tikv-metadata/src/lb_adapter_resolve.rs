@@ -54,9 +54,9 @@ use nv_stx_types::{
 };
 
 use super::{
-    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, MIXED_VALUE_MAX, PolicySnapshot,
-    PolicyStateStore, Prefetch, ServiceAssignments, error, guard_first_keys, guard_second_keys,
-    malformed, not_assigned, read_guard, read_record, read_records,
+    EndpointDirectory, GuardStandIns, GuardsRead, HolderDirectory, LbAdapter, MIXED_VALUE_MAX,
+    PolicySnapshot, PolicyStateStore, Prefetch, ServiceAssignments, compare_guards, error,
+    guard_first_keys, guard_second_keys, malformed, not_assigned, read_record, read_records,
 };
 
 /// D37: primes `snap` with what [`LbAdapter::build_plan`] reads before the manifest, in two batch rounds: round 1 the
@@ -161,7 +161,6 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
 }
 use crate::token_seal::TokenRootRing;
 use nv_stx_auth::s3cred::Clock;
-use nv_stx_metadata::lb_adapter::GuardRead;
 
 /// Whether a read failure is a refusal of the stored state (malformed, or owned by another key or scope) rather than
 /// the store's own failure class, which passes through unchanged (a retryable outage is never a lineage verdict).
@@ -1132,31 +1131,13 @@ where
         // MAX_POLICY_GUARDS (1,024)
         let pairs: Vec<(PolicyGuardKey, NonZeroU64)> =
             ctx.guards.pairs().map(|(k, g)| (k.clone(), g)).collect();
-        for (k, g) in &pairs {
-            let (k, g) = (k, *g);
-            match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
-                // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
-                // state, never a policy change; ReadPolicyState refuses the same store (0.25)
-                Ok(GuardRead::Present(now_g))
-                    if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now_g != stripe0 =>
-                {
-                    return Err(malformed());
-                }
-                Ok(GuardRead::Present(now_g)) if now_g == g => {}
-                Ok(GuardRead::Present(_)) => return Err(policy_changed()),
-                // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision
-                Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
-                    return Err(policy_changed());
-                }
-                // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
-                // ReadPolicyState answers it (M9)
-                Ok(GuardRead::Absent) => return Err(malformed()),
-                // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
-                Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Err(policy_changed()),
-                Err(e) => return Err(e),
-            }
+        // S3.5 key-on item 7: the one shared comparison (CP-019's publication PolicyGuards guard calls it too)
+        match compare_guards(snap, scope, &pairs, &self.ports.guards, stripe0, None).await? {
+            GuardsRead::Current => Ok(()),
+            // SEAM-03 INV-MD-34 OD-MD-32: a moved pair, a deleted bound folder and a caller-named guard with no record
+            // all changed under the decision
+            GuardsRead::Moved | GuardsRead::Unknown => Err(policy_changed()),
         }
-        Ok(())
     }
 }
 

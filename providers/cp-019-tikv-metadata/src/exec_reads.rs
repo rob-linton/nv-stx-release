@@ -16,8 +16,8 @@
 //!   thing that stops a token issued before the delete).
 
 use super::{
-    GuardStandIns, MIXED_VALUE_MAX, PolicySnapshot, PolicyStateStore, Prefetch, guard_first_keys,
-    guard_second_keys, malformed, read_guard, read_record, stripe_generation,
+    GuardStandIns, GuardsRead, MIXED_VALUE_MAX, PolicySnapshot, PolicyStateStore, Prefetch,
+    compare_guards, guard_first_keys, guard_second_keys, malformed, read_record, stripe_generation,
 };
 use core::num::NonZeroU64;
 use std::collections::HashMap;
@@ -25,7 +25,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nv_stx_errors::md;
-use nv_stx_metadata::lb_adapter::GuardRead;
 use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
 
 use super::resolve::prime_object_read;
@@ -448,6 +447,24 @@ pub(crate) async fn guards_current_in<P: PolicySnapshot, G: GuardStandIns>(
     scope: &NamespaceScope,
     guards: &PolicyGuardSet,
 ) -> Result<bool, MdError> {
+    // a moved pair and a caller-named guard with no record are one answer here (SEAM-03 INV-MD-34 OD-MD-32)
+    Ok(read_guard_set(raw, stand_ins, scope, guards, None).await? == GuardsRead::Current)
+}
+
+/// (S3.5 key-on item 7) How `guards` reads in `raw`, in the same two batch rounds `ResolveRead` primes (each guard's
+/// first keys, then its second), with NsPolicy stripe 0 read first and the pairs compared by the one shared
+/// [`compare_guards`]. Shared by storage's exec re-read ([`guards_current_in`]) and CP-019's publication
+/// `Guard::PolicyGuards` (`policy_guards`). `as_read` as [`compare_guards`]'.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for an absent NsPolicy stripe 0 and as [`compare_guards`]; the store's failure class.
+pub(crate) async fn read_guard_set<P: PolicySnapshot, G: GuardStandIns>(
+    raw: &mut P,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    guards: &PolicyGuardSet,
+    as_read: Option<&mut Vec<(PolicyGuardKey, NonZeroU64)>>,
+) -> Result<GuardsRead, MdError> {
     // owned pairs, so the future holds no borrowing iterator across a read (bounded by MAX_POLICY_GUARDS)
     let pairs: Vec<(PolicyGuardKey, NonZeroU64)> =
         guards.pairs().map(|(k, g)| (k.clone(), g)).collect();
@@ -465,28 +482,7 @@ pub(crate) async fn guards_current_in<P: PolicySnapshot, G: GuardStandIns>(
     let stripe0 = stripe_generation(&mut snap, scope, ns0)
         .await?
         .ok_or_else(malformed)?;
-    for (k, g) in &pairs {
-        match read_guard(&mut snap, scope, k, stand_ins, stripe0).await {
-            // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed state
-            Ok(GuardRead::Present(now))
-                if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now != stripe0 =>
-            {
-                return Err(malformed());
-            }
-            Ok(GuardRead::Present(now)) if now == *g => {}
-            Ok(GuardRead::Present(_)) => return Ok(false),
-            // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision: not current
-            Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
-                return Ok(false);
-            }
-            // a structural key with no record is malformed state, as ReadPolicyState answers it
-            Ok(GuardRead::Absent) => return Err(malformed()),
-            // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
-            Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
+    compare_guards(&mut snap, scope, &pairs, stand_ins, stripe0, as_read).await
 }
 
 impl core::fmt::Debug for HeldSnapshot {
