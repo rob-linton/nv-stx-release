@@ -1965,3 +1965,8 @@ mod identity_admin;
 #[cfg(test)]
 #[path = "bucket_admin_encryption_tests.rs"]
 mod encryption;
+
+// The folder-security unit half reuses it too (S4.7, WP-D3-07)
+#[cfg(test)]
+#[path = "folder_admin_tests.rs"]
+mod folder_admin;

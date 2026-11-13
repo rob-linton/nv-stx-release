@@ -268,8 +268,8 @@ impl std::fmt::Debug for Signer {
     }
 }
 
-/// Exactly 32 lowercase hex digits.
-fn hex16(key: &str, s: &str) -> Result<[u8; 16], String> {
+/// Exactly 32 lowercase hex digits (also [`crate::client_admission`]'s cluster ID).
+pub(crate) fn hex16(key: &str, s: &str) -> Result<[u8; 16], String> {
     let mut out = [0u8; 16];
     hex_into(s, &mut out).ok_or_else(|| format!("`{key}` must be 32 lowercase hex digits"))?;
     Ok(out)
