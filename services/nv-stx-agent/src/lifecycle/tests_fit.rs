@@ -208,6 +208,48 @@ fn ct_dep_26_an_unfit_preset_stops_the_start_with_78_and_dep_preset_unfit() {
     let _ = std::fs::remove_dir_all(node);
 }
 
+/// The fit step on a preset the core ships, selected by `node.toml` `resources.preset` and read from the shipped
+/// share directory itself (`packaging/core/share`, presets and BOMs as packed).
+fn shipped_fit(name: &str, revision: u32, node: &Path) -> Result<FitOutcome, StartupError> {
+    let selected = PresetRef {
+        name: name.into(),
+        revision: NonZeroU32::new(revision).unwrap(),
+    };
+    let resolved = resolve(&repo().join("packaging/core/share"), &selected)
+        .unwrap_or_else(|e| panic!("exit 78: {e}"));
+    fit(
+        &resolved.preset,
+        &PlatformProber::uninjected_for_test(node),
+        &hosted(),
+    )
+}
+
+/// ALLOW: the shipped `dev-combined-bf3-b3220@2`, selected as an operator would, resolves through its r3 BOM and
+/// fits fsp01's captured facts (8 online CPUs, the r3 RAM).
+#[test]
+fn ct_dep_26_the_shipped_8_core_preset_passes_on_fsp01_facts() {
+    let node = node_root("shipped-fits", Some(&captured_online()));
+    let got = shipped_fit("dev-combined-bf3-b3220", 2, &node);
+    assert!(matches!(got, Ok(FitOutcome::Fits(_))), "{got:?}");
+    let _ = std::fs::remove_dir_all(node);
+}
+
+/// DENY: the same shipped preset on a node with CPUs 0-5 online stops the start with 78 and `DEP_PRESET_UNFIT`,
+/// naming rule 3 and nv-stx-lb's offline CPUs.
+#[test]
+fn ct_dep_26_the_shipped_8_core_preset_stops_the_start_on_six_cpus() {
+    let node = node_root("shipped-six", Some("0-5"));
+    let e = shipped_fit("dev-combined-bf3-b3220", 2, &node).unwrap_err();
+    assert!(matches!(e, StartupError::Unfit(_)), "{e:?}");
+    assert_eq!(e.exit_code(), EX_CONFIG, "{e}");
+    assert_eq!(e.code(), Some(nv_stx_errors::dep::DEP_PRESET_UNFIT), "{e}");
+    let text = e.to_string();
+    for n in ["rule 3 (cpu)", "nv-stx-lb.service allowed_cpus 6-7"] {
+        assert!(text.contains(n), "{n:?} not in: {text}");
+    }
+    let _ = std::fs::remove_dir_all(node);
+}
+
 /// DENY: a budgeted preset whose node facts are unknowable is exit 78 naming each missing fact (never a default).
 #[test]
 fn ct_dep_26_a_budgeted_preset_without_node_facts_is_78() {
