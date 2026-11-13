@@ -499,6 +499,7 @@ fn page(f: &Fx<'_>, body: &[u8]) -> SearchPage {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(c) => panic!("refused {c:?}"),
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
+        BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
     }
 }
 
@@ -507,6 +508,7 @@ fn refused(f: &Fx<'_>, body: &[u8]) -> (Vec<u8>, nv_stx_errors::ErrorCode) {
         (b, BrokerAnswer::Refused(c)) => (b, c),
         (_, BrokerAnswer::Page(p)) => panic!("answered {} hits", p.hits.len()),
         (_, BrokerAnswer::Indexes(l)) => panic!("answered {} indexes", l.indexes.len()),
+        (_, BrokerAnswer::Counts(c)) => panic!("answered {} versions", c.versions),
     }
 }
 
@@ -1770,3 +1772,8 @@ fn fixture_parts() -> FixtureParts {
 #[cfg(test)]
 #[path = "lb_adapter_indexes_tests.rs"]
 mod indexes;
+
+// S4.2 C1: the version counts, over this module's store and fixture
+#[cfg(test)]
+#[path = "lb_adapter_counts_tests.rs"]
+mod counts;

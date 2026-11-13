@@ -368,6 +368,9 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::GET_IDENTITY_MAPPING => "nvstx:GetIdentityMapping",
         op::DELETE_IDENTITY_MAPPING => "nvstx:DeleteIdentityMapping",
         op::LIST_IDENTITY_MAPPINGS => "nvstx:ListIdentityMappings",
+        op::PUT_FOLDER_SECURITY => "nvstx:PutFolderSecurity",
+        op::GET_FOLDER_SECURITY => "nvstx:GetFolderSecurity",
+        op::DELETE_FOLDER_SECURITY => "nvstx:DeleteFolderSecurity",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -3211,6 +3214,112 @@ fn ct_auz_68_identity_mapping_refuses_what_is_not_its_own_namespace_operation() 
                 &format!("an {other} acceptance for a {own} context"),
             );
             // and the reverse: this operation's acceptance never issues the other's token
+            let other_ctx = create_ctx(NS, other_op, AccessClass::Admin, false);
+            refuse(
+                issue_principal(&other_ctx, &as_action(&other_ctx, own), &authority(NS), b""),
+                &format!("a {own} acceptance for an {other} context"),
+            );
+        }
+        // the paired PRESERVE on the same fixture
+        assert!(issue_principal(&ctx, &as_action(&ctx, own), &authority(NS), b"").is_ok());
+    }
+}
+
+/// S4.7 (WP-D3-07): the three folder-security operations. PRESERVE: each kernel code is SEAM-07's (69-71,
+/// `S3OperationId` through the dev-dependency), and the token issued from a kernel-minted namespace context (no bucket,
+/// no object, no name) equals the independent reference (`token-kcap-folder-*`, target tag 5).
+#[test]
+fn ct_auz_68_folder_security_tokens_equal_the_independent_reference() {
+    for (operation, s3, name) in [
+        (
+            op::PUT_FOLDER_SECURITY,
+            S3OperationId::PutFolderSecurity,
+            "put",
+        ),
+        (
+            op::GET_FOLDER_SECURITY,
+            S3OperationId::GetFolderSecurity,
+            "get",
+        ),
+        (
+            op::DELETE_FOLDER_SECURITY,
+            S3OperationId::DeleteFolderSecurity,
+            "delete",
+        ),
+    ] {
+        assert_eq!(operation.0, s3.code(), "{name}");
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, false);
+        let acc = accepted_for(&ctx, &ns_guards());
+        let t = issue_principal(&ctx, &acc, &authority(NS), b"").unwrap();
+        assert_eq!(
+            t.token(),
+            vector(&format!("token-kcap-folder-{name}")),
+            "{name}"
+        );
+    }
+}
+
+/// S4.7, DENY against the PRESERVE above (same fixtures): a request carrying a name, a context naming a bucket, `Write`
+/// access, another namespace's authority, and an acceptance for any other namespace action (another folder-security
+/// operation, an identity-mapping one, CreateTenantPrincipal, CreateBucket), in both directions. Nothing is minted.
+#[test]
+fn ct_auz_68_folder_security_refuses_what_is_not_its_own_namespace_operation() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let ops = [
+        (op::PUT_FOLDER_SECURITY, "nvstx:PutFolderSecurity"),
+        (op::GET_FOLDER_SECURITY, "nvstx:GetFolderSecurity"),
+        (op::DELETE_FOLDER_SECURITY, "nvstx:DeleteFolderSecurity"),
+        (op::PUT_IDENTITY_MAPPING, "nvstx:PutIdentityMapping"),
+        (op::CREATE_PRINCIPAL, "nvstx:CreateTenantPrincipal"),
+        (op::CREATE_BUCKET, "s3:CreateBucket"),
+    ];
+    for (operation, own) in ops.iter().take(3).copied() {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, false);
+        let acc = accepted_for(&ctx, &ns_guards());
+        refuse(
+            issue_principal(&ctx, &acc, &authority(NS), b"a-name"),
+            "a request carrying a name",
+        );
+        let bucketed = create_ctx(NS, operation, AccessClass::Admin, true);
+        refuse(
+            issue_principal(
+                &bucketed,
+                &accepted_for(&bucketed, &ns_guards()),
+                &authority(NS),
+                b"",
+            ),
+            "a context naming a bucket",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, false);
+        refuse(
+            issue_principal(
+                &write,
+                &accepted_for(&write, &ns_guards()),
+                &authority(NS),
+                b"",
+            ),
+            "Write access",
+        );
+        refuse(
+            issue_principal(&ctx, &acc, &authority(OTHER_NS), b""),
+            "another namespace's authority",
+        );
+        let as_action = |c: &RequestContext, action: &str| {
+            AcceptedDecision::for_test(
+                ns_guards(),
+                c.principal().principal,
+                ns(NS),
+                target_digest(&ns(NS), &AuthzTarget::Namespace),
+                action.parse().unwrap(),
+            )
+        };
+        for (other_op, other) in ops.iter().copied().filter(|(o, _)| *o != operation) {
+            refuse(
+                issue_principal(&ctx, &as_action(&ctx, other), &authority(NS), b""),
+                &format!("an {other} acceptance for a {own} context"),
+            );
             let other_ctx = create_ctx(NS, other_op, AccessClass::Admin, false);
             refuse(
                 issue_principal(&other_ctx, &as_action(&other_ctx, own), &authority(NS), b""),

@@ -2759,6 +2759,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             }),
             // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
             complete: None,
+            // q79: a held single record is the whole object (multi-record carriers come with slice 2)
+            earlier: Vec::new(),
         };
         meta.encode().ok()
     }

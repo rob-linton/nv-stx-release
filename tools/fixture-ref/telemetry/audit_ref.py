@@ -536,6 +536,10 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+        s = m.get("freshness_sequence")
+        need(s is None or s >= 1, "details.freshness_sequence")
+        h = m.get("timestamp_sha256")
+        need(h is None or (len(h) == 64 and all(c in "0123456789abcdef" for c in h)), "details.timestamp_sha256")
     elif name == "mgt_trust_reprovisioned":
         common_ok(m.get("common"))
         f, t = m.get("from_generation"), m.get("to_generation", 0)
@@ -1412,6 +1416,11 @@ def goldens():
         "common": common("system.trust.update", origin=1), "from_generation": 5, "to_generation": 6,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release"}}
     g["kind-mgt-trust-updated"] = ev
+    # F3 of #2150: the same replacement whose freshness changed through a trust-root-signed timestamp: the new
+    # freshness sequence and the SHA-256 of the verified envelope's exact bytes as lowercase hex, never the envelope
+    ev = _copy(ev)
+    ev["details"]["mgt_trust_updated"].update(freshness_sequence=2, timestamp_sha256="fedcba9876543210" * 4)
+    g["kind-mgt-trust-updated-timestamped"] = ev
     # S4.22 S1: a node.admin session applies the node's first export-sink configuration (generation 0 to 1; two sinks,
     # one carrying audit), in the 0x80B0 batch: the node's observability_config as the target, no resource ID; details
     # the SHA-256 of the exact document as lowercase hex and the counts, never a sink's name or endpoint
@@ -1809,6 +1818,13 @@ def refusals(g):
 
     mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
            lambda e: e.update(schema_version=2))
+    # F3 of #2150: a trust update naming its timestamp by anything but 64 lowercase hex, or freshness sequence 0
+    mutate("refuse-trust-updated-timestamp-sha256-upper", "kind-mgt-trust-updated-timestamped",
+           "Invalid(details.timestamp_sha256)",
+           lambda e: e["details"]["mgt_trust_updated"].update(timestamp_sha256="FEDCBA9876543210" * 4))
+    mutate("refuse-trust-updated-freshness-sequence-zero", "kind-mgt-trust-updated-timestamped",
+           "Invalid(details.freshness_sequence)",
+           lambda e: e["details"]["mgt_trust_updated"].update(freshness_sequence=0))
     # S0.7 WP-M0-07 task 7: an account event naming a role no node.admin can grant
     mutate("refuse-account-role-set-4", "kind-mgt-account-created", "Invalid(details.role_set)",
            lambda e: e["details"]["mgt_account_created"].update(role_set=4))

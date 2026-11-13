@@ -400,6 +400,20 @@ def identity_done(entries=(), truncated=False, commit=bytes([0x7C] * 16)):
     return b"".join(ld(1, e) for e in entries) + u(2, truncated) + b(3, commit)
 
 
+FS_OP = {op: struct.pack(">H", code) for op, code in ((1, 69), (2, 70), (3, 71))}  # S4.7 WP-D3-07: Put/Get/Delete
+FS_SD = bytes([1, 0, 4, 0x80]) + bytes(16)  # the shortest self-relative header (revision 1, SE_SELF_RELATIVE), 20 B
+
+
+def folder_target(op=1, bucket=b"own", prefix=b"a/b", descriptor=FS_SD):
+    # FolderSecurityTarget { op 1, bucket 2, prefix 3, descriptor 4 }
+    return target(13, u(1, op) + b(2, bucket) + b(3, prefix) + b(4, descriptor))
+
+
+def folder_done(descriptor=b"", dg=1, gg=1, commit=bytes([0x7C] * 16)):
+    # FolderSecurityDone { descriptor 1, descriptor_generation 2, guard_generation 3, commit_id 4 }
+    return b(1, descriptor) + u(2, dg) + u(3, gg) + b(4, commit)
+
+
 def cancel(reason, transport_reason=None, fence=0, detail=""):
     return u(1, reason) + opt_u(2, transport_reason) + u(3, fence) + b(4, detail.encode())
 
@@ -589,6 +603,31 @@ def cases():
          completed(10, identity_done([identity_entry(sid=bytes([2]) + SID_544[1:])])), "Inconsistent"),
         ("completed-identity-as-principal", "completed-principal",
          completed(10, identity_done([identity_entry()])), "BodyMismatch"),
+        # S4.7 WP-D3-07 (pilot): Put/Get/DeleteFolderSecurity, TargetIdentity field 13, the Dispatch op the 2-byte
+        # S3OperationId 69-71, answered by Outcome field 11 FolderSecurityDone
+        ("dispatch-folder-put", "envelope",
+         envelope(18, dispatch(tgt=folder_target(), op=FS_OP[1], ctx=P_CTX, cap=P_CAP)), "ok"),
+        ("dispatch-folder-get", "envelope",
+         envelope(18, dispatch(tgt=folder_target(2, descriptor=b""), op=FS_OP[2], ctx=P_CTX, cap=P_CAP)), "ok"),
+        ("dispatch-folder-delete", "envelope",
+         envelope(18, dispatch(tgt=folder_target(3, prefix=b"a", descriptor=b""), op=FS_OP[3], ctx=P_CTX,
+                               cap=P_CAP)), "ok"),
+        ("dispatch-folder-put-as-get-op", "envelope",
+         envelope(18, dispatch(tgt=folder_target(), op=FS_OP[2], ctx=P_CTX, cap=P_CAP)), "Inconsistent"),
+        ("dispatch-folder-put-no-descriptor", "envelope",
+         envelope(18, dispatch(tgt=folder_target(descriptor=b""), op=FS_OP[1], ctx=P_CTX, cap=P_CAP)), "Length"),
+        ("dispatch-folder-get-with-descriptor", "envelope",
+         envelope(18, dispatch(tgt=folder_target(2), op=FS_OP[2], ctx=P_CTX, cap=P_CAP)), "Unexpected"),
+        ("dispatch-folder-prefix-empty", "envelope",
+         envelope(18, dispatch(tgt=folder_target(2, prefix=b"", descriptor=b""), op=FS_OP[2], ctx=P_CTX, cap=P_CAP)),
+         "Length"),
+        ("dispatch-folder-op-0", "envelope",
+         envelope(18, dispatch(tgt=folder_target(0), op=FS_OP[1], ctx=P_CTX, cap=P_CAP)), "BadCode"),
+        ("completed-folder-get", "completed-folder",
+         completed(11, folder_done(descriptor=FS_SD, dg=2, gg=3, commit=b"")), "ok"),
+        ("completed-folder-delete", "completed-folder", completed(11, folder_done(dg=0, gg=0)), "ok"),
+        ("completed-folder-guard-0", "completed-folder", completed(11, folder_done(gg=0)), "Inconsistent"),
+        ("completed-folder-as-identity", "completed-identity", completed(11, folder_done()), "BodyMismatch"),
         # S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): BucketTarget
         # (TargetIdentity field 9) field 8 `object_lock_enabled`, a CREATE-only flag (feature bit 23); `document` on a
         # CREATE stays refused (the withdrawn [1] overload); the Dispatch's op is the 2-byte S3OperationId

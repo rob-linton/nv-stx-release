@@ -422,9 +422,10 @@ fn plain_record(mount: &Path) -> StorageDiscovery {
 pub(crate) enum Pass<P> {
     /// Discovery failed: the pass is run again after [`POOL_RETRY_INTERVAL`].
     DiscoveryFailed,
-    /// At least one configured pool was refused: SEAM-04 §3.4 `failed`, not retried before a restart.
+    /// At least one configured pool was refused, or (C0) a pool registered to this node is not configured: SEAM-04
+    /// §3.4 `failed`, not retried before a restart.
     NotOpen,
-    /// Every configured pool is open.
+    /// Every configured pool is open, and every pool registered to this node is configured.
     Opened(Vec<P>),
 }
 
@@ -511,6 +512,24 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
             return Pass::DiscoveryFailed;
         }
     };
+    // C0 (q79 note 2 review M1; lane nv-stx's flip blocker): every pool registered to this node must be a configured
+    // mount. One that is not would never open, yet the pass would read all-open: the replay would not scan it, and the
+    // reclaimer would sweep the other pools' row-less records of its answered, unpublished carriers (an acked loss).
+    // Such a row keeps the role not open (fail closed), as a refused configured pool does
+    let mut unconfigured = false;
+    for r in rows
+        .iter()
+        .filter(|r| r.node_id == inp.own_node && !inp.mounts.contains(&r.mount))
+    {
+        inp.refused(
+            &r.mount,
+            "registered-pool-not-configured",
+            None,
+            Some(r),
+            None,
+        );
+        unconfigured = true;
+    }
     let mut opened = Vec::with_capacity(inp.mounts.len());
     for mount in &inp.mounts {
         let row = match row_for(mount, &rows, inp.own_node) {
@@ -553,7 +572,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
             ),
         }
     }
-    if opened.len() == inp.mounts.len() {
+    if opened.len() == inp.mounts.len() && !unconfigured {
         Pass::Opened(opened)
     } else {
         Pass::NotOpen
