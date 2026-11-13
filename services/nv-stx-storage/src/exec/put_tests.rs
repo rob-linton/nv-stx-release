@@ -6466,6 +6466,7 @@ mod bed_rerun {
                             metadata: None,
                             gated: None,
                             gate: None,
+                            release: None,
                             versioning: None,
                             retention_time: None,
                         },

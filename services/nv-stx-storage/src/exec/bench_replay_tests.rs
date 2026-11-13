@@ -2394,6 +2394,7 @@ fn own_decision(s: &OwnSigner, issued_at_ms: u64, not_after_ms: u64) -> Vec<u8> 
             },
             config_generation: 1,
             development_epoch: 1,
+            instance_id: None,
         }),
     };
     let rng = SystemRandom::new();

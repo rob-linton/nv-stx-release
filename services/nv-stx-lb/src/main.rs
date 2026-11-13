@@ -427,13 +427,19 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     );
     // S1.23 P11: the endpoint directory from the signed catalog, under the bundle just verified, for the one alias the
     // endpoint certificate serves; before the session and the lb.s3 bind, and never a refusal of the start
+    // S5.6-3a: the same svc-plane CAs as `anchors`, DER, for a tcp:// target's TLS check
+    let svc_anchors = bundle.plane_anchor_certs(nv_stx_identity::trust::Plane::Svc);
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start, (&bundle, resolver.alias()))
         .map_err(|e| config_refused(&e))?;
     #[cfg(not(feature = "provider-cp-021"))]
     let _ = bundle;
     // S5.6: a product start dials every storage target (`storage_targets`; absent, the one registry socket)
-    let targets = session::Inputs::product_targets(cfg, &anchors, storage_uid);
+    let targets: Vec<session::Inputs> =
+        session::Inputs::product_targets(cfg, &anchors, storage_uid)
+            .into_iter()
+            .map(|i| i.with_svc_anchors(&svc_anchors))
+            .collect();
     let listener = listener_inputs(serve::Inputs::endpoint(
         cfg,
         id.admission_ref.service.node,
