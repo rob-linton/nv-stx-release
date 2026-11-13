@@ -749,7 +749,23 @@ impl MetadataHandler for ProductHandler {
 /// Binds storage's supervisor socket and serves the metadata dispatch for the life of the process (the one start line
 /// in `serve.rs`). A launch without `NVSTX_INSTANCE_TOKEN` (no agent manages this process, as on a bench bed) or a
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
-pub(crate) fn spawn(handler: ProductHandler) {
+pub(crate) fn start(
+    authority: &crate::meta_serve::SharedAuthority,
+    catalog: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
+    own: &Arc<crate::acceptor::OwnAdmission>,
+    local: nv_stx_kernel::authority::LocalService,
+) {
+    spawn(ProductHandler::new(
+        authority.clone(),
+        catalog.clone(),
+        Arc::clone(own),
+        local,
+        tokio::runtime::Handle::current(),
+    ));
+}
+
+/// [`start`]'s body over an already built handler.
+fn spawn(handler: ProductHandler) {
     let launch = match SccLaunch::from_process() {
         Ok(l) => l,
         Err(e) => {
