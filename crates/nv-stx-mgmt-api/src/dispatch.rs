@@ -176,6 +176,10 @@ pub struct IdempotencyBinding {
     /// SEAM-20 `binding_digest`: exactly 32 bytes, not all zero.
     #[prost(bytes = "vec", tag = "2")]
     pub binding_digest: Vec<u8>,
+    /// SEAM-18 `idempotency_digest`, SHA-256(principal_id ‖ Idempotency-Key): empty, or exactly 32 bytes. Filled by
+    /// the agent only; copied into the audit event verbatim, never a deduplication key or an authority input.
+    #[prost(bytes = "vec", tag = "3")]
+    pub actor_key_digest: Vec<u8>,
 }
 
 impl AuthorityScope {
@@ -276,6 +280,18 @@ impl IdempotencyBinding {
         let fp = <[u8; 8]>::try_from(self.key_fingerprint.as_slice()).ok()?;
         (self.binding_digest.len() == 32 && self.binding_digest.iter().any(|b| *b != 0))
             .then_some(fp)
+    }
+
+    /// `actor_key_digest` is absent or exactly 32 bytes.
+    #[must_use]
+    pub fn actor_key_digest_ok(&self) -> bool {
+        matches!(self.actor_key_digest.len(), 0 | 32)
+    }
+
+    /// The 32-byte `actor_key_digest` when present and well formed.
+    #[must_use]
+    pub fn actor_key_digest(&self) -> Option<[u8; 32]> {
+        <[u8; 32]>::try_from(self.actor_key_digest.as_slice()).ok()
     }
 }
 
@@ -432,7 +448,7 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     }
     if r.idempotency
         .as_ref()
-        .is_some_and(|i| i.fingerprint().is_none())
+        .is_some_and(|i| i.fingerprint().is_none() || !i.actor_key_digest_ok())
     {
         return Err(DispatchRefusal::Idempotency);
     }

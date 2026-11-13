@@ -127,6 +127,7 @@ fn binding() -> IdempotencyBinding {
     IdempotencyBinding {
         key_fingerprint: (0xE1u8..=0xE8).collect(),
         binding_digest: (0x01u8..=0x20).collect(),
+        actor_key_digest: vec![],
     }
 }
 
@@ -150,6 +151,15 @@ fn expected_request(name: &str) -> DispatchRequest {
             authority: Some(cluster()),
             principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
             idempotency: Some(binding()),
+            ..update()
+        },
+        "req-idem-actor-key-digest" => DispatchRequest {
+            authority: Some(cluster()),
+            principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
+            idempotency: Some(IdempotencyBinding {
+                actor_key_digest: (0x31u8..=0x50).collect(),
+                ..binding()
+            }),
             ..update()
         },
         "req-caller-inner-hop" => DispatchRequest {
@@ -186,9 +196,11 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         | "req-principal-generation-0"
         | "req-principal-home-15"
         | "req-principal-id-zero" => DispatchRefusal::Principal,
-        "req-idem-fingerprint-7" | "req-idem-digest-31" | "req-idem-digest-zero" => {
-            DispatchRefusal::Idempotency
-        }
+        "req-idem-fingerprint-7"
+        | "req-idem-digest-31"
+        | "req-idem-digest-zero"
+        | "req-idem-actor-key-digest-31"
+        | "req-idem-actor-key-digest-33" => DispatchRefusal::Idempotency,
         "req-op-not-utf8" | "req-truncated" => DispatchRefusal::Malformed,
         other => panic!("no expected refusal for {other}"),
     }
@@ -249,8 +261,8 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 8);
-    assert_eq!(count("request", false), 31);
+    assert_eq!(count("request", true), 9);
+    assert_eq!(count("request", false), 33);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {

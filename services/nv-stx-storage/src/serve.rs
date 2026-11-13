@@ -750,7 +750,9 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                crate::scc_metadata::start(&authority, &start.catalog, &own, service); // KMS 2e (ii-a1)
+                // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
+                // whose boot its T1 events name (ii-a2)
+                let scc_own = Arc::clone(&own);
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -799,6 +801,13 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 let e = e.with_bench(bench);
+                crate::scc_metadata::start(
+                    &authority,
+                    &start.catalog,
+                    &scc_own,
+                    service,
+                    e.s1_boot(),
+                );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
                 tracing::info!(

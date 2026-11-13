@@ -96,6 +96,7 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
         idempotency: Some(dispatch::IdempotencyBinding {
             key_fingerprint: FP.to_vec(),
             binding_digest: vec![0xd1; 32],
+            actor_key_digest: vec![0xa7; 32],
         }),
     }
 }
@@ -490,4 +491,22 @@ fn deny_a_dispatch_without_the_agents_caller_fields_forwards_nothing() {
         assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE", "{why}");
         assert!(f.seen.borrow().is_empty(), "{why}");
     }
+}
+
+/// nv-stx5's rider (g) at CP-023: CP-019's concurrent loser (two first requests under one key, the second losing the
+/// idempotency record's insert) answers `MD_CONFLICT`; CP-023 passes it through unchanged, so the client gets the
+/// registry's retryable answer (`overloaded`, retry class `backoff`): never a 2xx, never `ERR_IDEMPOTENCY_KEY_REUSED`.
+#[test]
+fn kms2e_ii_a2_a_concurrent_losers_md_conflict_reaches_the_client_retryable() {
+    let lost = dispatch::problem_response(nv_stx_errors::md::MD_CONFLICT, &RID).unwrap();
+    let f = Fwd::failing(1, Forwarded::Answered(lost.clone()));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r, lost);
+    assert!(!(200..300).contains(&r.status), "{}", r.status);
+    assert_eq!(detail_code(&r), "MD_CONFLICT");
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["retry"]["class"], "backoff");
+    assert_eq!(p["code"], "overloaded");
+    // the forward happened once; nothing was retried behind the client's back
+    assert_eq!(f.seen.borrow().len(), 1);
 }

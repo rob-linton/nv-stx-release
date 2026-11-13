@@ -189,6 +189,7 @@ fn deny_any_scope_but_the_self_marked_grant_scope() {
     seed_v1(&mem, A);
     let before = mem.snapshot();
     let begins = mem.begins();
+    let reads = mem.reads();
     // a principal's bucket-admin scope of the same namespace
     let admin = scope(A, OWNER, Some(OP_CREATE_BUCKET));
     assert_eq!(
@@ -224,9 +225,14 @@ fn deny_any_scope_but_the_self_marked_grant_scope() {
     for s in [&other, &no_actor] {
         assert_eq!(code(upd(&mem, s, 1, selected())), md::MD_SCOPE_VIOLATION);
     }
-    // refused before any transaction began, and nothing written
+    // refused before any transaction began and before any read (the 0x0B record's above all: nv-stx5's rider (f)),
+    // and nothing written
     assert_eq!(mem.begins(), begins);
+    assert_eq!(mem.reads(), reads);
     assert_eq!(mem.snapshot(), before);
+    // non-vacuity: the allowed scope's update does read (its 0x0B record, then the profile versions)
+    upd(&mem, &grant_scope(A), 1, selected()).unwrap();
+    assert!(mem.reads() >= reads + 2);
 }
 
 #[test]
@@ -436,4 +442,87 @@ fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing(
     ))
     .unwrap();
     assert_eq!((u.version, u.audit.commit_order), (2, 2));
+}
+
+/// nv-stx5's rider (e): the record's key is SEAM-20's fingerprint of the Idempotency-Key
+/// (`nv_stx_errors::idempotency::key_fingerprint` over the SHA-256 of `key_fingerprint_input`), as lowercase hex, and
+/// the stored binding digest alone decides: the same fingerprint with another digest is ERR_IDEMPOTENCY_KEY_REUSED
+/// (409) and never a replay; the same fingerprint and digest replays.
+#[test]
+fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reuse() {
+    use nv_stx_errors::idempotency::{key_fingerprint, key_fingerprint_input};
+    let input = key_fingerprint_input(b"ik-test-key-0001-abcdef").unwrap();
+    let sha: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &input)
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let fp = key_fingerprint(&sha);
+    let mem = Mem::default();
+    let s = grant_scope(A);
+    let first = ProfileIdempotency {
+        key_fingerprint: fp,
+        ..idem(0, 0xD1)
+    };
+    let u = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &first,
+        audit_of,
+    ))
+    .unwrap();
+    let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(nv_stx_metadata::records::idempotency::idem_key_of(&fp), hex);
+    let rec = mem
+        .get::<IdempotencyRecord>(
+            &s,
+            &IdempotencyRecordKey {
+                actor_id: [0x5A; 16],
+                idem_key: hex,
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(rec.key_fingerprint, fp.to_vec());
+    let before = mem.snapshot();
+    // DENY: the same fingerprint, another digest, even at the If-Match the first answer would replay
+    let changed = ProfileIdempotency {
+        binding_digest: [0xD2; 32],
+        ..first.clone()
+    };
+    for if_match in [0, 1] {
+        let r = block_on(update_namespace_profile(
+            &mem,
+            &s,
+            if_match,
+            selected(),
+            &changed,
+            audit_of,
+        ));
+        assert_eq!(
+            code(r),
+            err::ERR_IDEMPOTENCY_KEY_REUSED,
+            "If-Match {if_match}"
+        );
+        assert_eq!(mem.snapshot(), before);
+    }
+    // PRESERVE: the same fingerprint and digest replays the stored outcome
+    let r = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &first,
+        audit_of,
+    ))
+    .unwrap();
+    assert_eq!(
+        r,
+        ProfileUpdated {
+            replayed: true,
+            ..u
+        }
+    );
+    assert_eq!(mem.snapshot(), before);
 }

@@ -648,6 +648,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// SEAM-18 S1 slice: the node spool's writer, handed each refused exec request after its answer (`None` only
     /// when its thread could not start; an unavailable spool still has a writer, which counts).
     s1: Option<Arc<nv_stx_kernel::resources::audit::writer::S1Audit>>,
+    /// The S1 spool's boot, this process's audit `boot_epoch` (`None`: the spool did not open; `audit_s1::start`).
+    s1_boot: Option<u32>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
     /// the `object.committed` feed, whose deliveries are `ext.hook` root lines (WP-D1-07 task 6).
     spans: Arc<super::spans::ExecSpans>,
@@ -849,6 +851,12 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// This process's audit `boot_epoch`: the S1 spool's boot, `None` when the spool did not open (KMS 2e (ii-a2): the
+    /// SCC profile update's T1 event names it and refuses without one).
+    pub(crate) fn s1_boot(&self) -> Option<u32> {
+        self.s1_boot
+    }
+
     /// Option (A): the flag the start's crash replay sets when it finished, for the META host's object reads.
     pub(crate) fn replay_gate(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.replayed)
@@ -879,7 +887,7 @@ impl<S: ExecSource> ExecHost<S> {
             })
             .collect();
         // the S1 node spool on this node's first pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
-        let s1 = super::audit_s1::start(
+        let (s1, s1_boot) = super::audit_s1::start(
             rows.first().map(|(mount, _)| mount.as_path()),
             Path::new(super::audit_s1::PRODUCERS_DIR),
             *service.issuer.node.as_bytes(),
@@ -922,6 +930,7 @@ impl<S: ExecSource> ExecHost<S> {
             failpoints: Arc::new(knobs.failpoints),
             sealer,
             s1,
+            s1_boot,
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
