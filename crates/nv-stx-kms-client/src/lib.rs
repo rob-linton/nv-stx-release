@@ -12,6 +12,9 @@
 //! WP-M0-20 task 4c slice 1: [`KeyProviderHandle::Present`] over [`provider::KmsProvider`], a configured `kms.local`
 //! authority with one lazily opened session per namespace scope, whose [`DataKmsStatus`] says whether the last connect
 //! and `HELLO` succeeded. It serves no key-using request yet: [`KeyProviderHandle::admit`] refuses every one.
+//!
+//! SEAM-15 OD-KEY-07 (b), slice 1: [`secret::DekArena`], the client's locked, non-dumpable arena from the shared
+//! `nv-stx-secret-mem` crate, built fail closed and not yet used by the session.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -19,6 +22,7 @@ use std::sync::Arc;
 pub mod filter;
 pub mod lease;
 pub mod provider;
+pub mod secret;
 pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).

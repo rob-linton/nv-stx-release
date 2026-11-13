@@ -150,6 +150,10 @@ struct FirstParty {
     /// pin it (SEAM-01 0.17, INV-WS-57; nv-stx #80 review R3). Since 0.29 an entry may split normal and dev use.
     #[serde(default)]
     confined: BTreeMap<String, Confined>,
+    /// `"<crate>/<feature>"` → the only first-party packages that may enable it (SEAM-15 OD-KEY-07 (b):
+    /// `nv-stx-secret-mem/inherited-fd`, nv-stx-kms-core only).
+    #[serde(rename = "granted-features", default)]
+    granted_features: BTreeMap<String, Vec<String>>,
 }
 
 /// One `[first-party] confined` entry (SEAM-01 INV-WS-57).
@@ -248,6 +252,10 @@ impl Policy {
     /// Crates only the listed first-party packages may name, by crate.
     pub fn confined(&self) -> &BTreeMap<String, Confined> {
         &self.first_party.confined
+    }
+    /// Features only the listed first-party packages may enable, by `"<crate>/<feature>"`.
+    pub fn granted_features(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.first_party.granted_features
     }
     /// Native-library declarations (name → table).
     pub fn native(&self) -> &BTreeMap<String, toml::Value> {
@@ -647,6 +655,105 @@ pub fn check_banned_features(
                         "INV-WS-53: {path} enables `{krate}` feature `{feat}`; see dependency-policy.toml [first-party] banned-features"
                     ));
                 }
+            }
+        }
+    }
+}
+
+/// The features `start` turns on within its own `[features]` table, `start` included (plain names only; `dep:` and
+/// `crate/feature` entries reach other packages).
+fn own_feature_closure(features: Option<&toml::Value>, start: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![start.to_owned()];
+    while let Some(name) = todo.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let next = features
+            .and_then(|t| t.get(&name))
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+            .filter(|s| !s.contains('/') && !s.starts_with("dep:"));
+        todo.extend(next.map(str::to_owned));
+    }
+    seen
+}
+
+/// SEAM-15 OD-KEY-07 (b), `dependency-policy.toml` `[first-party.granted-features]`: a granted feature
+/// (`nv-stx-secret-mem/inherited-fd`) is enabled only by its listed packages. Refused, for every other manifest:
+/// (a) a dependency entry of the crate (any table, renamed or not) whose `features` name it; (b) a `[features]` forward
+/// `"crate/feat"` or `"crate?/feat"`; (c) a workspace-root `[workspace.dependencies]` entry naming it, for any grant
+/// (it would enable the feature for every member that inherits the entry); (d) in the owner itself, any other feature
+/// (`default` included) whose closure reaches it, and a grant of a feature the owner does not declare.
+pub fn check_granted_features(
+    manifests: &[Owned],
+    grants: &BTreeMap<String, Vec<String>>,
+    f: &mut Findings,
+) {
+    for (key, grantees) in grants {
+        let Some((krate, feat)) = key.split_once('/') else {
+            f.err(format!(
+                "INV-WS-57: dependency-policy.toml granted-features key {key} is not <crate>/<feature>"
+            ));
+            continue;
+        };
+        for m in manifests {
+            let Ok(v) = toml::from_str::<toml::Value>(&m.text) else {
+                continue;
+            };
+            let features = v.get("features");
+            if m.pkg.as_deref() == Some(krate) {
+                // SEAM-15 OD-KEY-07 (b): (d) the owner never turns its granted feature on by itself
+                if features.and_then(|t| t.get(feat)).is_none() {
+                    f.err(format!(
+                        "INV-WS-57: granted-features names {key}, which {krate} does not declare"
+                    ));
+                }
+                for name in features
+                    .and_then(|t| t.as_table())
+                    .into_iter()
+                    .flat_map(|t| t.keys())
+                    .filter(|n| n.as_str() != feat)
+                {
+                    if own_feature_closure(features, name).contains(feat) {
+                        f.err(format!(
+                            "INV-WS-57: {} feature `{name}` enables its granted feature `{feat}`; only {grantees:?} \
+                             may enable it",
+                            m.path
+                        ));
+                    }
+                }
+                continue;
+            }
+            let granted = m
+                .pkg
+                .as_ref()
+                .is_some_and(|p| grantees.iter().any(|g| g == p));
+            if granted {
+                continue;
+            }
+            // SEAM-15 OD-KEY-07 (b): (a) and (c), a dependency entry, the root's workspace pin included
+            let in_entry = dep_tables(&v).iter().any(|t| {
+                t.as_table()
+                    .is_some_and(|t| t.iter().any(|(k, d)| enables(k, d, krate, feat)))
+            });
+            // (b) a feature forward to the crate's feature
+            let forward = features
+                .and_then(|t| t.as_table())
+                .into_iter()
+                .flat_map(|t| t.values())
+                .filter_map(|x| x.as_array())
+                .flatten()
+                .filter_map(|x| x.as_str())
+                .any(|s| s == format!("{krate}/{feat}") || s == format!("{krate}?/{feat}"));
+            if in_entry || forward {
+                f.err(format!(
+                    "INV-WS-57: {} enables `{key}`; dependency-policy.toml [first-party.granted-features] grants it \
+                     only to {grantees:?}",
+                    m.path
+                ));
             }
         }
     }
@@ -1232,6 +1339,7 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
         }
     }
     check_confined(&owned_manifests, &owned_sources, policy.confined(), &mut f);
+    check_granted_features(&owned_manifests, policy.granted_features(), &mut f);
     let edges: Vec<(String, String, DepKind)> = ws
         .pkgs
         .values()
@@ -2758,6 +2866,192 @@ mod tests {
             "harness: the driver's SDK is not in the dev graph"
         );
         assert!(!nv_stx_build::graph::test_tier_findings(&dev).is_empty());
+    }
+
+    /// SEAM-15 OD-KEY-07 (b), `[first-party.granted-features]` on fixtures. DENY: nv-stx-kms-client and nv-stx-storage
+    /// enabling `nv-stx-secret-mem/inherited-fd` in a dependency entry (normal, dev, renamed, target-specific) or a
+    /// `[features]` forward (plain or `?`); the workspace root enabling it in `[workspace.dependencies]`; the owner's
+    /// `default` (directly or through another feature) turning it on; a grant of an undeclared feature; a malformed key.
+    /// ALLOW: nv-stx-kms-core (the grantee) enabling it in its normal and dev entries; kms-client depending on the crate
+    /// without it or with `test-hooks`; the owner declaring it with no default.
+    #[test]
+    fn secret_mem_inherited_fd_granted_to_kms_core_only() {
+        let grants: BTreeMap<String, Vec<String>> = [(
+            "nv-stx-secret-mem/inherited-fd".to_owned(),
+            vec!["nv-stx-kms-core".to_owned()],
+        )]
+        .into();
+        let owned = |pkg: Option<&str>, text: &str| Owned {
+            pkg: pkg.map(str::to_owned),
+            path: pkg.map_or("Cargo.toml".to_owned(), |p| {
+                format!("crates/{p}/Cargo.toml")
+            }),
+            text: text.to_owned(),
+        };
+        let owner_ok = "[package]\nname = \"nv-stx-secret-mem\"\n[features]\ninherited-fd = []\ntest-hooks = []\n";
+        let check = |ms: &[Owned]| {
+            let mut f = Findings::default();
+            check_granted_features(ms, &grants, &mut f);
+            f
+        };
+        for (pkg, text) in [
+            (
+                Some("nv-stx-kms-client"),
+                "[dependencies]\nnv-stx-secret-mem = { workspace = true, features = [\"inherited-fd\"] }\n",
+            ),
+            (
+                Some("nv-stx-kms-client"),
+                "[dev-dependencies]\nnv-stx-secret-mem = { workspace = true, features = [\"test-hooks\", \"inherited-fd\"] }\n",
+            ),
+            (
+                Some("nv-stx-storage"),
+                "[dependencies]\nsm = { package = \"nv-stx-secret-mem\", workspace = true, features = [\"inherited-fd\"] }\n",
+            ),
+            (
+                Some("nv-stx-storage"),
+                "[target.'cfg(unix)'.dependencies]\nnv-stx-secret-mem = { workspace = true, features = [\"inherited-fd\"] }\n",
+            ),
+            (
+                Some("nv-stx-storage"),
+                "[dependencies]\nnv-stx-secret-mem = { workspace = true, optional = true }\n[features]\nkeys = [\"nv-stx-secret-mem/inherited-fd\"]\n",
+            ),
+            (
+                Some("nv-stx-lb"),
+                "[dependencies]\nnv-stx-secret-mem = { workspace = true, optional = true }\n[features]\nkeys = [\"nv-stx-secret-mem?/inherited-fd\"]\n",
+            ),
+            (
+                None,
+                "[workspace.dependencies]\nnv-stx-secret-mem = { path = \"crates/nv-stx-secret-mem\", features = [\"inherited-fd\"] }\n",
+            ),
+        ] {
+            let f = check(&[owned(Some("nv-stx-secret-mem"), owner_ok), owned(pkg, text)]);
+            assert!(
+                f.has("enables `nv-stx-secret-mem/inherited-fd`") && f.has("[\"nv-stx-kms-core\"]"),
+                "DENY {pkg:?} {text:?}: {f:?}"
+            );
+        }
+        for bad_owner in [
+            "[features]\ndefault = [\"inherited-fd\"]\ninherited-fd = []\n",
+            "[features]\ndefault = [\"all\"]\nall = [\"inherited-fd\"]\ninherited-fd = []\n",
+        ] {
+            let f = check(&[owned(Some("nv-stx-secret-mem"), bad_owner)]);
+            assert!(
+                f.has("enables its granted feature `inherited-fd`"),
+                "DENY owner {bad_owner:?}: {f:?}"
+            );
+        }
+        let f = check(&[owned(
+            Some("nv-stx-secret-mem"),
+            "[features]\ntest-hooks = []\n",
+        )]);
+        assert!(f.has("does not declare"), "{f:?}");
+        let mut f = Findings::default();
+        check_granted_features(&[], &[("inherited-fd".to_owned(), vec![])].into(), &mut f);
+        assert!(f.has("is not <crate>/<feature>"), "{f:?}");
+
+        // ALLOW: the grantee, and the other users without the feature
+        let f = check(&[
+            owned(Some("nv-stx-secret-mem"), owner_ok),
+            owned(
+                Some("nv-stx-kms-core"),
+                "[dependencies]\nnv-stx-secret-mem = { workspace = true, features = [\"inherited-fd\"] }\n\
+                 [dev-dependencies]\nnv-stx-secret-mem = { workspace = true, features = [\"inherited-fd\", \"test-hooks\"] }\n",
+            ),
+            owned(
+                Some("nv-stx-kms-client"),
+                "[dependencies]\nnv-stx-secret-mem = { workspace = true }\n\
+                 [dev-dependencies]\nnv-stx-secret-mem = { workspace = true, features = [\"test-hooks\"] }\n",
+            ),
+            owned(
+                None,
+                "[workspace.dependencies]\nnv-stx-secret-mem = { path = \"crates/nv-stx-secret-mem\", version = \"=0.1.0\" }\n",
+            ),
+        ]);
+        assert!(f.ok(), "ALLOW: {f:?}");
+    }
+
+    /// SEAM-15 OD-KEY-07 (b) on the committed tree. ALLOW: the committed policy grants `nv-stx-secret-mem/inherited-fd`
+    /// to nv-stx-kms-core alone and every committed manifest passes the grant check. With real Cargo resolution
+    /// (normal edges, as dist and check-deps resolve shipped graphs): nv-stx-kms-client, nv-stx-lb and nv-stx-storage
+    /// resolve nv-stx-secret-mem with neither `inherited-fd` nor `test-hooks`; nv-stx-kms resolves `inherited-fd` and
+    /// not `test-hooks`, so no shipped graph has a test-hook finding. Not vacuous: nv-stx-kms-core's `normal,dev` graph
+    /// (its tests and its example kms-feasibility) does resolve `test-hooks`, and the shipped-graph predicate flags
+    /// exactly that graph. A `cargo tree` failure is a harness refusal (NO DATA), not a result.
+    #[test]
+    fn secret_mem_features_resolve_only_where_granted() {
+        let root = crate::root();
+        let policy = Policy::load(&root).unwrap();
+        assert_eq!(
+            policy
+                .granted_features()
+                .get("nv-stx-secret-mem/inherited-fd")
+                .map(Vec::as_slice),
+            Some(&["nv-stx-kms-core".to_owned()][..])
+        );
+        let (ws, _) = tt_real();
+        let mut ms: Vec<Owned> = ws
+            .pkgs
+            .values()
+            .map(|p| Owned {
+                pkg: Some(p.name.clone()),
+                path: rel(&root, &p.dir.join("Cargo.toml")),
+                text: read(&p.dir.join("Cargo.toml")).unwrap(),
+            })
+            .collect();
+        ms.push(Owned {
+            pkg: None,
+            path: "Cargo.toml".into(),
+            text: read(&root.join("Cargo.toml")).unwrap(),
+        });
+        let mut f = Findings::default();
+        check_granted_features(&ms, policy.granted_features(), &mut f);
+        assert!(f.ok(), "{f:?}");
+
+        let resolve = |pkg: &str, edges: &str| -> Vec<String> {
+            let out = run_capture(Command::new("cargo").current_dir(&root).args(
+                nv_stx_build::pipeline::tree_args(
+                    pkg,
+                    "x86_64-unknown-linux-gnu",
+                    edges,
+                    false,
+                    &[],
+                ),
+            ))
+            .expect("cargo tree runs (harness)");
+            let g = nv_stx_build::graph::parse_tree(&out);
+            let sm: Vec<&nv_stx_build::graph::Node> =
+                g.iter().filter(|n| n.name == "nv-stx-secret-mem").collect();
+            assert_eq!(
+                sm.len(),
+                1,
+                "harness: {pkg} {edges} holds nv-stx-secret-mem once"
+            );
+            if edges == "normal" {
+                assert!(
+                    nv_stx_build::graph::test_tier_findings(&g)
+                        .iter()
+                        .all(|e| !e.contains("test-hooks")),
+                    "{pkg}"
+                );
+            } else {
+                assert!(
+                    nv_stx_build::graph::test_tier_findings(&g)
+                        .iter()
+                        .any(|e| e.contains("nv-stx-secret-mem/test-hooks")),
+                    "{pkg} {edges}: the predicate must flag the test graph"
+                );
+            }
+            sm[0].features.clone()
+        };
+        for pkg in ["nv-stx-kms-client", "nv-stx-lb", "nv-stx-storage"] {
+            assert!(resolve(pkg, "normal").is_empty(), "{pkg}");
+        }
+        assert_eq!(
+            resolve("nv-stx-kms", "normal"),
+            vec!["inherited-fd".to_owned()]
+        );
+        let dev = resolve("nv-stx-kms-core", "normal,dev");
+        assert!(dev.iter().any(|x| x == "test-hooks"), "{dev:?}");
     }
 
     #[test]

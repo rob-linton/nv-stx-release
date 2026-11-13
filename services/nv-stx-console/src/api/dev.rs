@@ -70,6 +70,9 @@
 //!
 //! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
 //!   in one batch.
+//! - `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` ([`reset_workspace`], WP-D1-04 task 5): the creator asks for
+//!   a new disposable workspace; the session's workspace generation goes up by one and nothing else changes (pins,
+//!   binding, floors, registry). The card side is `pending` until `dev.workspace.reset|reseed` is carried.
 //! - Planned rows ([`planned`]; nv-stx3's rulings of 10 November 2026, INV-MGT-34, and (a) on #1798): every operation
 //!   `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` ([`planned_rows`] reads the list from
 //!   the document; the `debug-sessions` family is retired, not planned) answers `ERR_FEATURE_PLANNED` (501
@@ -78,12 +81,12 @@
 //!   stays the concealed 404.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): `reset`/`reseed` reach no card yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
-//! 9 November 2026), and run submits and cancels (the same kind, audit codes 71 and 72; nv-stx3's ruling, 10 November
-//! 2026).
+//! 9 November 2026), run submits and cancels (the same kind, audit codes 71 and 72; nv-stx3's ruling, 10 November
+//! 2026), and workspace resets and reseeds (the same kind, audit codes 89 and 90, ops 10 and 11; 12 November 2026).
 
 use std::sync::{Arc, LazyLock};
 
@@ -110,6 +113,7 @@ use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap, DevArtifact,
     DevBuild, DevBundle, DevRun, DevSession, DevSessionState, Enrollment, HeartbeatSource,
     OsAction, OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, TxnError,
+    WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The session collection.
@@ -179,11 +183,24 @@ struct SessionView {
     cards: Vec<String>,
     development_epochs: Vec<EpochPin>,
     workspace: String,
+    /// 1, then one more per `D/reset` or `D/reseed`; a generation, so a decimal string (SEAM-17 §3.4).
+    workspace_generation: String,
+    /// The last `D/reset` or `D/reseed`, `null` before the first.
+    workspace_reset: Option<WorkspaceResetView>,
     permitted_operations: Vec<String>,
     external_test_endpoints: Vec<String>,
     state: DevSessionState,
     created_at: Option<Rfc3339Millis>,
     expires_at: Option<Rfc3339Millis>,
+}
+
+/// The last workspace replacement asked for. `card_state` is `pending` until the cards apply it: the console does not
+/// carry `dev.workspace.reset|reseed` yet, so it never reports the card's workspace as replaced.
+#[derive(Debug, Serialize)]
+struct WorkspaceResetView {
+    kind: WorkspaceResetKind,
+    requested_at: Option<Rfc3339Millis>,
+    card_state: &'static str,
 }
 
 /// One card's pinned epoch. `development_epoch` is a generation, so it travels as its canonical decimal string (SEAM-17
@@ -208,6 +225,12 @@ fn view(x: &DevSession) -> SessionView {
             })
             .collect(),
         workspace: x.workspace.clone(),
+        workspace_generation: x.workspace_generation().to_string(),
+        workspace_reset: x.workspace_reset.map(|r| WorkspaceResetView {
+            kind: r.kind,
+            requested_at: Rfc3339Millis::from_unix_millis(r.at_unix_ms),
+            card_state: CARD_STATE_PENDING,
+        }),
         permitted_operations: x.permitted_operations.clone(),
         external_test_endpoints: x.external_test_endpoints.clone(),
         state: x.state,
@@ -272,6 +295,8 @@ const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
 const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
 const OP_RUN: (u32, u32) = (audit::ACTION_DEV_RUNS_CREATE, 8);
 const OP_RUN_CANCEL: (u32, u32) = (audit::ACTION_DEV_RUNS_CANCEL, 9);
+const OP_WORKSPACE_RESET: (u32, u32) = (audit::ACTION_DEV_SESSIONS_RESET, 10);
+const OP_WORKSPACE_RESEED: (u32, u32) = (audit::ACTION_DEV_SESSIONS_RESEED, 11);
 
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
@@ -385,6 +410,7 @@ pub(crate) async fn create(
         created_by: session.principal_id.to_text(),
         created_unix_ms: now,
         expires_unix_ms: expires,
+        workspace_reset: None,
     };
     let who = audit::admin(session);
     let c = Arc::clone(console);
@@ -609,6 +635,93 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                 "console: development session stopped"
             );
             json(200, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// The `D/reset` and `D/reseed` suffixes.
+pub(crate) const RESET_SUFFIX: &str = "/reset";
+pub(crate) const RESEED_SUFFIX: &str = "/reseed";
+/// A workspace reset's card side before the card frame exists.
+const CARD_STATE_PENDING: &str = "pending";
+
+/// The request of `D/reset` and `D/reseed`: no body, or an object with no members.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoFields {}
+
+/// `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` (WP-D1-04 task 5; PDE §2 L37): the session's creator asks for a
+/// new disposable workspace (`reseed` also reseeds its synthetic fixtures). A `created` or `active` session gets the
+/// next workspace generation and the request's kind, with its `con.dev_session.operation` record (audit code 89 or
+/// 90, op 10 or 11) in the same batch. Nothing else changes: the epoch pins, the cards, the card's binding and its
+/// credential and revocation floors and the registry record are untouched (SEAM-23 §3.20.1 "Workspace reset").
+///
+/// The card applies a reset with `dev.workspace.reset|reseed`, which the console does not carry yet, so the answer's
+/// `workspace_reset.card_state` is `pending` and nothing claims the card's workspace was replaced. Each request is a
+/// new generation (no `Idempotency-Key` yet, as for every `D/…` write). Another principal's session, an unknown,
+/// expired, stopping, stopped or invalidated one is the concealed 404 with nothing written.
+pub(crate) async fn reset_workspace(
+    ds: &str,
+    kind: WorkspaceResetKind,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    if !body.is_empty() && parse::<NoFields>(body).is_none() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let op = match kind {
+        WorkspaceResetKind::Reset => OP_WORKSPACE_RESET,
+        WorkspaceResetKind::Reseed => OP_WORKSPACE_RESEED,
+    };
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let who = audit::admin(session);
+    let done = super::audit::blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e
+                .session(&ds)
+                .filter(|x| live(x, now) && x.created_by == by)
+                .filter(|x| matches!(x.state, DevSessionState::Created | DevSessionState::Active))
+            else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            let generation = x
+                .workspace_generation()
+                .checked_add(1)
+                .ok_or(err::ERR_LIMIT_EXCEEDED)?;
+            let next = DevSession {
+                workspace_reset: Some(WorkspaceReset {
+                    generation,
+                    kind,
+                    at_unix_ms: now,
+                }),
+                ..x.clone()
+            };
+            let record = op_record(e, &c, now, who, &ds, op, None, None)?;
+            Ok((vec![Rec::Session(next.clone()), record], next))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(x)) => {
+            tracing::info!(
+                f.dev_session_id = %x.id,
+                f.workspace_generation = x.workspace_generation(),
+                f.kind = ?kind,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development session workspace replacement recorded, card side pending"
+            );
+            json(200, &view(&x))
         }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
