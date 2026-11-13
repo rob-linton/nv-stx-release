@@ -549,7 +549,8 @@ async fn route<S: AsyncRead + Unpin>(
         && super::kms_relay::is_route(&head)
         && let Some(relay) = &host.kms_relay
     {
-        return super::kms_relay::route(s, head, peer, relay).await;
+        // SEAM-13 INV-ID-17: a dev-* trust bundle admits only while the node is in development
+        return super::kms_relay::route(s, head, peer, in_development(host), relay).await;
     }
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
@@ -969,7 +970,26 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
             reasons: Vec::new(),
         };
     }
+    // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
+    if let Some(reason) = host
+        .kms_relay
+        .as_ref()
+        .and_then(|r| r.closed_reason(in_development(host)))
+    {
+        body.data.reasons.push(reason.to_owned());
+    }
+    // WP-D3-17 L1, the same rule: a card holding no device decision says why (attestation never stops the agent)
+    if let Some(reason) = host.attester.as_ref().and_then(|a| a.closed_reason()) {
+        body.data.reasons.push(reason.to_owned());
+    }
     Some(body)
+}
+
+/// Whether the node is in development now (the development state machine's mode; production without one).
+fn in_development(host: &ClaimHost) -> bool {
+    host.devmode
+        .as_deref()
+        .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development)
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.

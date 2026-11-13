@@ -704,6 +704,13 @@ async fn commit_part_with<Md: MetadataAuthority>(
             uploaded_ns,
         };
         txn.put_if_revision(&part_key, &part, base)?;
+        // q79 C8a (review M1; nv-stx's ruling, condition 1): the replaced row's manifest is unreferenced staging once no
+        // part row names it; its durable handoff commits with the replacement (two-sync and by-order alike), never after
+        if let Some(p) = &previous
+            && p.record.staged_manifest_id != staged.manifest_id.as_bytes()
+        {
+            replaced_handoff(txn, req, bucket, &p.record.staged_manifest_id).await?;
+        }
         // q79 C7 (nv-stx's ruling, condition (ii)): the staged leaves are exactly pages 1..=n of this manifest, each
         // the page its root entry's digest names, and no page n + 1
         if !leaves.is_empty() {
@@ -729,6 +736,63 @@ async fn commit_part_with<Md: MetadataAuthority>(
         },
         fate,
     ))
+}
+
+/// q79 C8a: emits the `PartReplaced` handoff (kind 8) for the stored part row `req` replaces, whose manifest is
+/// `replaced`, inside the replacing transaction. The handoff carries the SHA-256 of that manifest's root (page 0, read
+/// here) for the consumer's walk, under the request's `handoff_event_id` (unused otherwise by a part, which commits no
+/// version). An invalid manifest ID or a missing root page is `ERR_INTERNAL`.
+async fn replaced_handoff<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PartCommitRequest<'_>,
+    bucket: BucketId,
+    replaced: &[u8],
+) -> Result<(), NvStxError> {
+    let staged = req.staged;
+    let bad = || refuse(err::ERR_INTERNAL);
+    // a part commits no version, so its request's overwrite handoff ID is free for this one
+    let event_id = staged.handoff_event_id;
+    let manifest = ManifestId::from_bytes(<[u8; 16]>::try_from(replaced).map_err(|_| bad())?)
+        .map_err(|_| bad())?;
+    let root = txn
+        .get::<ManifestPageBody>(&ManifestPageKey {
+            bucket,
+            key: staged.put.key.clone(),
+            manifest,
+            page: 0,
+        })
+        .await?
+        .ok_or_else(|| {
+            tracing::error!(
+                request_id = %staged.ctx.request_id(),
+                origin = ORIGIN,
+                "io.multipart: a stored part names a manifest with no root page; the re-upload is refused"
+            );
+            bad()
+        })?;
+    let root_digest: [u8; 32] = sha256(root.record.as_bytes())
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad())?;
+    let h = Handoff::PartReplaced {
+        bucket,
+        key: staged.put.key.clone(),
+        generation: staged.put.generation,
+        upload: req.upload_id,
+        part_number: req.part_number,
+        manifest,
+        root_digest,
+    };
+    let ev = gc_handoff::draft(
+        staged.ctx,
+        event_id,
+        staged.commit_id,
+        staged.committed_at_ns,
+        &h,
+    )
+    .ok_or_else(bad)?;
+    txn.emit(ev).await?;
+    Ok(())
 }
 
 /// q79 C7: stages a part's leaf pages (pages 1..=n of its manifest, [`MAX_INLINE_RECORDS`] records each, in order),
@@ -1604,6 +1668,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 .unwrap_or_default(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
+            // S3.3: a Complete carries no release decision yet; the ungated row
+            release: None,
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -1807,6 +1873,10 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         .bucket()
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    // q79 C8d (nv-stx's ruling (b)): this transaction begins after the caller took the key's place and its order stamp
+    // `T_c`, so its snapshot sees every part re-upload committed before it, and one committed later has a commit order
+    // above `T_c`, whose reclaim waits on this node's window row. Never hoist this read before the place: the
+    // cross-node proof that no answered Complete's pinned part is retired depends on it.
     let mut txn = md
         .begin(&scope, TxnOptions::publication(ctx.deadline()))
         .await?;
@@ -2094,6 +2164,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // the null row
             version: super::versioning::PublicVersion::Null,
             prior_null: Vec::new(),
+            // S3.3: a Complete carries no release decision yet; the ungated row
+            release: None,
         };
         let set = version_rows(
             &facts,
