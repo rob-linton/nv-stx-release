@@ -900,6 +900,15 @@ impl CommittedFeed {
         if !bound && self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
             return Settled::Delivered;
         }
+        // S4.23 slice 1c (review M1 on #2282): a recorded job of a bucket with records runs only under its own binding
+        // (`binding_gate::bound_from` names it in any state); with none (two bindings of the release, or none left),
+        // it is held, never delivered under the port's own key and `{}` settings
+        if known.is_some() && plan != Plan::NoRecords && ev.binding.is_none() {
+            tracing::warn!(
+                "object.committed feed: a recorded job's bucket names no one binding to run it under; held"
+            );
+            return Settled::Retry;
+        }
         let Some(jobs) = self.jobs.as_ref() else {
             tracing::warn!("object.committed feed: no job coordinator; not delivered");
             return Settled::Retry;
