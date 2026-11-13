@@ -175,6 +175,10 @@ pub struct CommittedInput {
     /// invocation may not call `describe`.
     #[prost(bytes = "vec", tag = "6")]
     pub source_handle: Vec<u8>,
+    /// S3.4: this delivery's Job handle (a 17-byte `HandleRef` of kind 3, see [`HeartbeatArgs`]), or empty when the
+    /// delivery is not a job.
+    #[prost(bytes = "vec", tag = "7")]
+    pub job_handle: Vec<u8>,
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate; no body handle.
@@ -819,6 +823,31 @@ pub struct EmitMetricArgs {
     /// 1 counter, 2 gauge; must equal the declared kind.
     #[prost(uint32, tag = "3")]
     pub kind: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0009 heartbeat`'s args (S3.4; SEAM-16 §3.12.4, job context).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HeartbeatArgs {
+    /// The Job `HandleRef` the broker issued in this invocation's `CommittedInput.job_handle`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_handle: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0008 checkpoint`'s args (S3.4; SEAM-16 §3.12.4, job context).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CheckpointArgs {
+    /// The Job `HandleRef` the broker issued in this invocation's `CommittedInput.job_handle`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_handle: Vec<u8>,
+    /// The job's progress, at most 4 KiB; it replaces the job's last checkpoint.
+    #[prost(bytes = "vec", tag = "2")]
+    pub progress: Vec<u8>,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

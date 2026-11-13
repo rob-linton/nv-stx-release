@@ -44,13 +44,15 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
-//! - `console trust show` and `console trust set --file <policy.json> --if-match <generation>` (WP-D3-29 task 4,
-//!   [`trust`]): `GET` and `PUT /v1/system/trust`, the console's package trust policy.
+//! - `console trust show` and `console trust set --file <policy.json> --if-match <generation> [--timestamp
+//!   <envelope.dsse.json>]` (WP-D3-29 task 4, [`trust`]): `GET` and `PUT /v1/system/trust`, the console's package trust
+//!   policy; `--timestamp` sends the trust-root-signed timestamp a changed `freshness` block needs.
 //! - `console grants list` and `console grants show <eg_id>` (WP-D1-14; SEAM-23 §3.4.5):
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|stop` (WP-D1-04, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
+//! - `console dev sessions create|list|show|stop|reset|reseed` (WP-D1-04, [`dev_sessions`]): the PDK console's
+//!   `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -60,7 +62,8 @@
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]`, its
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade|service_upgrade] [--idempotency-key
+//!   <key>]` (`service_upgrade`: S1.10 slice 2, a cached native dependency through the card's S/service-upgrades), its
 //!   plugin-installation actions `--action install --instance <name>`, `--action update --instance <name>
 //!   --expected-generation <n>` and `--action set_state --installation <in_…> --desired enabled|disabled --if-match
 //!   <rev>` (WP-D1-14, S2.14), and `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23
@@ -409,6 +412,8 @@ pub(crate) fn parse_argv_with(
     // create|update` and of `console devices desired-state put`; one slot, because a second `"--file"` match arm
     // would never be reached
     let mut file_flag = None;
+    // F3 of #2150: `console trust set`'s trust timestamp envelope file
+    let mut timestamp_flag = None;
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
     let mut set_flags = Vec::new();
@@ -489,6 +494,7 @@ pub(crate) fn parse_argv_with(
             "--resume" => &mut resume,
             "--if-match" => &mut if_match,
             "--file" => &mut file_flag,
+            "--timestamp" => &mut timestamp_flag,
             "--role" => &mut role_flag,
             "--targets" => &mut targets,
             "--device" => &mut device_flag,
@@ -681,9 +687,12 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
-        ["console", "trust", rest @ ..] => {
-            ConsoleCommand::Trust(trust::parse(rest, file_flag.take(), if_match.take())?)
-        }
+        ["console", "trust", rest @ ..] => ConsoleCommand::Trust(trust::parse(
+            rest,
+            file_flag.take(),
+            if_match.take(),
+            timestamp_flag.take(),
+        )?),
         ["console", "grants", "list"] => ConsoleCommand::GrantsList,
         ["console", "grants", "show", id] => ConsoleCommand::GrantsShow(
             EnrollmentGrantId::parse_text(id)
@@ -735,13 +744,15 @@ pub(crate) fn parse_argv_with(
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
-                 stage|core_upgrade|install|update|set_state] [--instance <name>] [--expected-generation <n>] \
+                 stage|core_upgrade|service_upgrade|install|update|set_state] [--instance <name>] \
+                 [--expected-generation <n>] \
                  [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
                  --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`, `console profile show \
                  <dj_…>`, \
-                 `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
-                 create|list|show|stop`, `console dev os-actions report|list`, `console dev artifacts \
+                 `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
+                 <envelope.dsse.json>]`, `console dev sessions \
+                 create|list|show|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev builds request|list|show|cancel`, `console dev runs \
                  submit|list|show|cancel`, `login --username <name> [--password-file <path>]` and `logout`; \
@@ -821,6 +832,9 @@ pub(crate) fn parse_argv_with(
             "--role belongs to `console administrators create` only, --password-file to it and `login`"
                 .to_owned(),
         );
+    }
+    if timestamp_flag.is_some() {
+        return Err("--timestamp belongs to `console trust set` only".to_owned());
     }
     if file_flag.is_some() {
         return Err(

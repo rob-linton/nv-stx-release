@@ -9,9 +9,11 @@
 //!   `nvstx-mdadmin`; the bed has no such group, so the bed binds with this process's own effective gid (owed: the
 //!   product group with the product listener).
 //! - **Peer.** The role comes from the kernel's `SO_PEERCRED`, sealed at accept (SEAM-12 INV-NET-39), never from a
-//!   request byte. The bed admits a peer of this process's own uid as `ServiceRole::Agent` (SEAM-13 `owner_rule`):
-//!   bed processes share one account. Any other peer is closed before a byte is read. The product rule (the
-//!   `nvstx-agent` uid) is owed with the product listener.
+//!   request byte. A peer of this process's own uid is admitted as `ServiceRole::Agent` (SEAM-13 `owner_rule`): bed
+//!   processes share one account. Where the accounts are split (SEAM-19 §3.3, the card's q115 install: storage as
+//!   `nvstx-storage`, the agent as `nvstx-agent`), the `nvstx-agent` account's uid, read once at start from
+//!   `/etc/passwd` without NSS, is admitted too (`proc_ids::peer_uid_allowed`). Any other peer is closed before a byte
+//!   is read.
 //! - **Frames.** One request at a time per connection: the 8-byte `NVMB` header is checked against
 //!   [`broker::REQUEST_MAX`] before the body is read; each read and write is bounded by [`IO_TIMEOUT`], and each call by
 //!   [`CALL_BOUND`] (an overrun answers `ERR_DEADLINE_EXCEEDED`). A malformed frame closes the connection.
@@ -73,13 +75,38 @@ pub(crate) fn spec() -> ListenerSpec {
     }
 }
 
-/// The peer's role: this process's own uid is the agent (the bed's one account); anything else, or an unmapped view
-/// of uids, is no role.
-pub(crate) fn admit(peer_uid: u32, ids: ProcessIds) -> Option<ServiceRole> {
+/// The peer's role. The agent is this process's own uid (the bed's one account) or, where the accounts are split
+/// (SEAM-19 §3.3: storage runs as `nvstx-storage`, the agent as `nvstx-agent`), `agent_uid`, the `nvstx-agent`
+/// account's uid read at start ([`agent_account_uid`]). Anything else, or an unmapped view of uids, is no role.
+pub(crate) fn admit(peer_uid: u32, ids: ProcessIds, agent_uid: Option<u32>) -> Option<ServiceRole> {
     // SEAM-13 INV-ID-58: the kernel's uid against this process's, through the one owner rule
-    proc_ids::owner_rule(peer_uid, ids)
+    if proc_ids::owner_rule(peer_uid, ids).is_ok() {
+        return Some(ServiceRole::Agent);
+    }
+    // SEAM-13 INV-ID-58: the split-account rule, the allow list of exactly the agent account's uid (an unmapped view
+    // or an unmapped peer never matches it)
+    let uid = agent_uid?;
+    proc_ids::peer_uid_allowed(peer_uid, &[uid], ids)
         .ok()
         .map(|()| ServiceRole::Agent)
+}
+
+/// The `nvstx-agent` account's uid from `etc_passwd` (the text of `/etc/passwd`, no NSS), when it is not this
+/// process's own (`euid`): `None` on the bed's one account, when no such account exists, and, failing closed, when the
+/// file is malformed, names the account twice or shares its uid with another account, or gives uid 0.
+pub(crate) fn agent_account_uid(etc_passwd: &str, euid: u32) -> Option<u32> {
+    match proc_ids::account_uid(etc_passwd, nv_stx_config::core_layout::AGENT_ACCOUNT) {
+        Ok(uid) if uid != euid => Some(uid),
+        Ok(_) | Err(proc_ids::AccountRefusal::Absent) => None,
+        Err(why) => {
+            tracing::warn!(
+                listener = "storage.broker.local",
+                reason = %why,
+                "the nvstx-agent account cannot be read; only this process's own uid is admitted"
+            );
+            None
+        }
+    }
 }
 
 /// A bound broker socket and the accept thread serving it.
@@ -113,6 +140,20 @@ impl BrokerListener {
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         }
         let ids = proc_ids::current().map_err(|e| format!("process ids: {e:?}"))?;
+        // the split-account rule's one uid, read once: an unreadable /etc/passwd admits only this process's own uid
+        let agent_uid = std::fs::read_to_string("/etc/passwd")
+            .ok()
+            .and_then(|text| agent_account_uid(&text, ids.euid));
+        tracing::info!(
+            listener = "storage.broker.local",
+            split_agent_account = agent_uid.is_some(),
+            "broker peer rule: this process's uid{}",
+            if agent_uid.is_some() {
+                " and the nvstx-agent account"
+            } else {
+                ""
+            }
+        );
         // the bed's group: this process's own (no nvstx-mdadmin group on the bed)
         let gid = rustix::process::getegid().as_raw();
         let handle = bind_unix(
@@ -133,7 +174,7 @@ impl BrokerListener {
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("storage-broker-accept".into())
-            .spawn(move || accept_loop(&handle, &*serve, ids, &flag))
+            .spawn(move || accept_loop(&handle, &*serve, ids, agent_uid, &flag))
             .map_err(|e| format!("broker accept thread: {e}"))?;
         tracing::info!(listener = "storage.broker.local", "broker socket bound");
         Ok(Self {
@@ -169,6 +210,7 @@ fn accept_loop(
     handle: &UnixListenerHandle,
     serve: &dyn BrokerServe,
     ids: ProcessIds,
+    agent_uid: Option<u32>,
     stop: &AtomicBool,
 ) {
     use rustix::event::{PollFd, PollFlags, Timespec};
@@ -205,7 +247,7 @@ fn accept_loop(
                 }
             };
             // SEAM-12 INV-NET-39: the role is the kernel's SO_PEERCRED of this connection, never a request byte
-            let Some(role) = admit(peer.uid(), ids) else {
+            let Some(role) = admit(peer.uid(), ids, agent_uid) else {
                 tracing::warn!(
                     listener = "storage.broker.local",
                     "a peer that is not the agent was closed"

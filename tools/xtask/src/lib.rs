@@ -215,9 +215,11 @@ pub fn run(args: &[String]) -> Result<bool> {
             None => secrets::run_gate(&root, "origin/main"),
         },
         Some("codegen") => codegen::run(&root, has("--check")),
-        Some("consumers") => match args.get(1) {
-            Some(s) => consumers::run(&root, s),
-            None => bail!("consumers needs a SYMBOL"),
+        Some("consumers") => match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("--since"), Some(rev)) => consumers::run_since(&root, rev),
+            (Some("--since"), None) => bail!("consumers --since needs a REV"),
+            (Some(s), _) => consumers::run(&root, s),
+            (None, _) => bail!("consumers needs a SYMBOL or --since REV"),
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {

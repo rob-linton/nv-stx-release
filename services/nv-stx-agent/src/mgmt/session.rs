@@ -51,6 +51,7 @@ use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
 use nv_stx_mgmt_api::node;
 use nv_stx_mgmt_api::operation::{Operation, OperationList, OperationRecord};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
+use nv_stx_mgmt_api::recovery::ResumeReadiness;
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, OperationId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -868,9 +869,38 @@ fn readiness(host: &ClaimHost) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
 }
 
-/// The readiness body, the one builder `GET /v1/readiness`, the support bundle's `readiness.json` and
-/// `POST /v1/recovery/resume` use; `None` when the wall clock has no RFC 3339 form.
+/// The node's installed plugin and provider count (SEAM-17 §3.11 "installed count", ADMIN §1.1 L26), the one source
+/// readiness and the node view share: the packages store's installations
+/// (`installations::installed_count`). Without a packages store nothing can be installed (every installation route
+/// needs one), so the count is 0. `None` when the store cannot count (SEAM-17 INV-MGT-04: never an invented number).
+fn installed_count(host: &ClaimHost) -> Option<u32> {
+    host.packages
+        .as_ref()
+        .map_or(Some(0), |p| p.installed_count())
+}
+
+/// The readiness body, the one builder `GET /v1/readiness` and the support bundle's `readiness.json` use; `None` when
+/// the wall clock has no RFC 3339 form or the installed count cannot be read.
 pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
+    readiness_with(host, installed_count(host)?)
+}
+
+/// The readiness `POST /v1/recovery/resume` answers with. Its audit record and reconcile request are already done when
+/// it is built, so an unreadable installed count never turns the resume into a refusal: the count is JSON `null`, never
+/// 0 (SEAM-17 owner ruling, 13 November 2026; INV-MGT-04: never an invented number), and the same response's
+/// `providers` section is `unavailable` with the reason. `None` only when the wall clock has no RFC 3339 form.
+pub(crate) fn resume_readiness_body(host: &ClaimHost) -> Option<ResumeReadiness> {
+    let installed = installed_count(host);
+    if installed.is_none() {
+        tracing::warn!(
+            "recovery resume: the installed count cannot be read; readiness reports null"
+        );
+    }
+    readiness_with(host, installed)
+}
+
+/// The readiness body with `installed` as its count, `u32` for `GET /v1/readiness` or `Option<u32>` for the resume.
+fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readiness<C>> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
@@ -880,12 +910,10 @@ pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
         listeners.push("agent.recovery.local".to_owned());
     }
     let as_of = host.wall(host.now_ms()).ok()?;
-    Some(discovery::Readiness::empty_host(
-        host.node.to_text(),
-        as_of,
-        listeners,
-        development,
-    ))
+    Some(
+        discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
+            .with_count(installed),
+    )
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.
@@ -899,12 +927,15 @@ fn node_view(
         Ok(own) => own,
         Err(a) => return a,
     };
-    json_200(&node_body(own, host))
+    match node_body(own, host) {
+        Some(body) => json_200(&body),
+        None => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
 }
 
 /// The node view of `own` (this node's ID text), the one builder `GET /v1/system/nodes/{node_id}` and the support
-/// bundle's `node.json` use.
-fn node_body(own: String, host: &ClaimHost) -> node::NodeView {
+/// bundle's `node.json` use; `None` when the installed count cannot be read.
+fn node_body(own: String, host: &ClaimHost) -> Option<node::NodeView> {
     let core = node::CoreBuild {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         source_revision: crate::build_info::SOURCE_REVISION.to_owned(),
@@ -926,7 +957,11 @@ fn node_body(own: String, host: &ClaimHost) -> node::NodeView {
             doca: f.doca.clone(),
         }
     });
-    node::NodeView::empty_host(own, core, platform, development_summary(host))
+    let installed = installed_count(host)?;
+    Some(
+        node::NodeView::empty_host(own, core, platform, development_summary(host))
+            .with_installed_count(installed),
+    )
 }
 
 /// `GET /v1/system/nodes/{node_id}/inventory` (SEAM-17 §3.12; SEAM-11 §3.5, view v1; owner rulings G2-R1..R3): the
@@ -989,8 +1024,11 @@ fn support_bundle(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer 
     );
     // SEAM-18 INV-TEL-09: (§3.21) only the S1 system bodies below; no audit record, configuration or namespace data
     // SEAM-18 INV-TEL-07: no S5 value: none of the four bodies carries a secret
+    let Some(node) = node_body(own.clone(), host) else {
+        return internal();
+    };
     let (Ok(node), Ok(readiness), Ok(inventory)) = (
-        serde_json::to_vec(&node_body(own.clone(), host)),
+        serde_json::to_vec(&node),
         serde_json::to_vec(&readiness),
         inventory.as_ref().map(serde_json::to_vec).transpose(),
     ) else {

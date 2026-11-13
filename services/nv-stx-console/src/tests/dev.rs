@@ -697,6 +697,7 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
                         created_by: "pr_".to_owned() + &"c".repeat(26),
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
+                        workspace_reset: None,
                     }),
                 ],
                 (),
@@ -828,6 +829,243 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
         let b = e.builds.iter().find(|b| b.session == mine).unwrap();
         assert_eq!(b.state, BuildState::Cancelled);
         assert!(b.finished_unix_ms.is_some());
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// WP-D1-04 task 5, `D/reset` and `D/reseed` through the real router (PDE §2 L37; SEAM-23 §3.20.1 "Workspace reset").
+/// - DENY: no credential or a node token is 401; another principal's session, an unknown one and a stopped one are the
+///   concealed 404; a body with a member is 400; each writes nothing.
+/// - ALLOW: the creator's active session gets workspace generation 2 (reset), then 3 (reseed), the card side
+///   `pending`, one `con.dev_session.operation` record each (89/op 10, 90/op 11). Its epoch pins, cards and state,
+///   every registered device record (binding, credential and revocation floors, delegation) and the other session are
+///   byte-for-byte what they were, and survive a reopen.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
+    let d = scratch("dev-reset");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x43; 16]).unwrap().to_text();
+    let theirs = "ds_".to_owned() + &"e".repeat(26);
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&card, &["dev"])),
+                    Rec::Session(crate::store::DevSession {
+                        id: theirs.clone(),
+                        cards: vec![card.clone()],
+                        development_epochs: vec![(card.clone(), 7)],
+                        workspace: "ws-other".to_owned(),
+                        permitted_operations: vec!["builds".to_owned()],
+                        external_test_endpoints: Vec::new(),
+                        state: DevSessionState::Active,
+                        created_by: "pr_".to_owned() + &"c".repeat(26),
+                        created_unix_ms: 1,
+                        expires_unix_ms: u64::MAX,
+                        workspace_reset: None,
+                    }),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mine, devices) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let node = node_token();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [card],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds"],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        assert_eq!(
+            (
+                val(&body)["workspace_generation"].clone(),
+                val(&body)["workspace_reset"].clone()
+            ),
+            (serde_json::json!("1"), serde_json::Value::Null),
+            "{body}"
+        );
+        let mine = val(&body)["session_id"].as_str().unwrap().to_owned();
+        // the session as D/start leaves it: active, its card's epoch pinned (start itself needs a live channel)
+        let started: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&mine).unwrap().clone();
+            Ok((
+                vec![Rec::Session(crate::store::DevSession {
+                    state: DevSessionState::Active,
+                    development_epochs: vec![(card.clone(), 7)],
+                    ..x
+                })],
+                (),
+            ))
+        });
+        assert!(started.is_ok());
+        let snapshot = || {
+            held.store()
+                .read(|e| {
+                    (
+                        e.devices.clone(),
+                        e.session(&mine).cloned().unwrap(),
+                        e.session(&theirs).cloned().unwrap(),
+                    )
+                })
+                .unwrap()
+        };
+        let (devices, before_mine, before_theirs) = snapshot();
+        let reset = |ds: &str, verb: &str| format!("/dev/v1/sessions/{ds}/{verb}");
+        let empty = serde_json::json!({});
+
+        // DENY: nothing written by any of these
+        let before = journal();
+        for verb in ["reset", "reseed"] {
+            for a in [None, Some(node.as_str())] {
+                let (st, body) = ask(post(&reset(&mine, verb), a, &empty)).await.unwrap();
+                assert_eq!(
+                    (st, code(&body).as_str()),
+                    (401, "AUZ_TOKEN_INVALID"),
+                    "{body}"
+                );
+            }
+            let unknown = "ds_".to_owned() + &"d".repeat(26);
+            for ds in [&theirs, &unknown] {
+                let (st, body) = ask(post(&reset(ds, verb), Some(&admin), &empty))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (st, val(&body)["code"].clone()),
+                    (404, serde_json::json!("not_found")),
+                    "{verb} {ds}: {body}"
+                );
+            }
+            let (st, body) = ask(post(
+                &reset(&mine, verb),
+                Some(&admin),
+                &serde_json::json!({"fixtures": "all"}),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(st, 400, "{verb}: a member is refused: {body}");
+        }
+        assert_eq!(journal(), before, "a refused reset writes nothing");
+        assert_eq!(
+            snapshot(),
+            (devices.clone(), before_mine.clone(), before_theirs.clone())
+        );
+
+        // ALLOW: reset, then reseed: the generation goes up by one each, the card side pending
+        for (verb, generation) in [("reset", "2"), ("reseed", "3")] {
+            let (st, body) = ask(post(&reset(&mine, verb), Some(&admin), &empty))
+                .await
+                .unwrap();
+            assert_eq!(st, 200, "{verb}: {body}");
+            let v = val(&body);
+            assert_eq!(v["workspace_generation"], generation, "{body}");
+            assert_eq!(v["workspace_reset"]["kind"], verb, "{body}");
+            assert_eq!(v["workspace_reset"]["card_state"], "pending", "{body}");
+            assert!(v["workspace_reset"]["requested_at"].is_string(), "{body}");
+            assert_eq!(v["state"], "active", "{body}");
+            assert_eq!(
+                v["development_epochs"],
+                serde_json::json!([{"node_id": card, "development_epoch": "7"}]),
+                "the pins are kept: {body}"
+            );
+            assert_eq!(v["workspace"], "ws-lab-1", "{body}");
+        }
+        let (after_devices, after_mine, after_theirs) = snapshot();
+        assert_eq!(
+            after_devices, devices,
+            "binding, floors and registry untouched"
+        );
+        assert_eq!(after_theirs, before_theirs, "another's session untouched");
+        assert_eq!(
+            crate::store::DevSession {
+                workspace_reset: None,
+                ..after_mine.clone()
+            },
+            before_mine,
+            "only the workspace generation changed"
+        );
+        assert_eq!(after_mine.workspace_generation(), 3);
+
+        // DENY: a stopped session is not reset, and nothing is written
+        let (st, _) = ask(post(
+            &format!("/dev/v1/sessions/{mine}/stop"),
+            Some(&admin),
+            &empty,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let before = journal();
+        let (st, body) = ask(post(&reset(&mine, "reset"), Some(&admin), &empty))
+            .await
+            .unwrap();
+        assert_eq!(
+            (st, val(&body)["code"].clone()),
+            (404, serde_json::json!("not_found")),
+            "{body}"
+        );
+        assert_eq!(journal(), before);
+        server.abort();
+        (mine, devices)
+    });
+    // the generation, the pins and the device records survive a reopen; one C1 record per accepted request
+    let s = ConsoleStore::open(&d).unwrap();
+    s.read(|e| {
+        let x = e.session(&mine).unwrap();
+        assert_eq!(x.workspace_generation(), 3);
+        assert_eq!(
+            x.workspace_reset.map(|r| r.kind),
+            Some(crate::store::WorkspaceResetKind::Reseed)
+        );
+        assert_eq!(x.development_epochs, vec![(card.clone(), 7)]);
+        assert_eq!(e.devices, devices);
+        use nv_stx_telemetry::audit::proto::audit_details::Details;
+        let sid = nv_stx_types::id::DevSessionId::parse_text(&mine)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let ops: Vec<(u32, u32)> = crate::store::tests::c1_view(e)
+            .into_iter()
+            .filter(|v| v.kind == "con.dev_session.operation")
+            .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                    Some((v.action, d.op))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ops, vec![(89, 10), (90, 11), (63, 1)], "{ops:?}");
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&d);
@@ -1184,6 +1422,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
                         created_by: "pr_".to_owned() + &"f".repeat(26),
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
+                        workspace_reset: None,
                     }),
                     Rec::Run(their_run.clone()),
                 ],
