@@ -914,6 +914,40 @@ impl XfsStore {
         req: ReadRequest,
         buf: &mut [u8],
     ) -> Result<(DurabilityReceipt, usize), PfError> {
+        self.read_receipt_tlv(scope, req, buf, None)
+            .map(|(r, n, _)| (r, n))
+    }
+
+    /// q79 C5 (OBJECT_META v6 crash replay): [`Self::read_with_receipt_blocking`] of a chain's link record, also
+    /// returning the verified header's `CHUNK_LINK` TLV value (`None` when the record carries none). The replay decodes
+    /// and checks it (`nv_stx_format::object_meta::ChunkLink`); nothing here interprets it.
+    ///
+    /// # Errors
+    /// As [`Self::read_with_receipt_blocking`].
+    #[cfg(feature = "object-meta")]
+    pub fn read_link_blocking(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+    ) -> Result<(DurabilityReceipt, usize, Option<Vec<u8>>), PfError> {
+        self.read_receipt_tlv(
+            scope,
+            req,
+            buf,
+            Some(nv_stx_format::object_meta::TLV_CHUNK_LINK),
+        )
+    }
+
+    /// The body of [`Self::read_with_receipt_blocking`], with the value of the verified header's TLV of type `tlv`.
+    #[cfg(feature = "object-meta")]
+    fn read_receipt_tlv(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+        tlv: Option<u16>,
+    ) -> Result<(DurabilityReceipt, usize, Option<Vec<u8>>), PfError> {
         // the writer epoch is the segment header's (checked against the scope's owner when the segment is opened)
         let writer_epoch = self.open_for_read(scope, &req)?.header().writer_epoch;
         let (record_id, security_domain, locator) =
@@ -951,7 +985,8 @@ impl XfsStore {
             provider_digest: self.cfg.provider_digest,
             scope_capability: scope.capability,
         };
-        Ok((receipt, rec.payload.len()))
+        let value = tlv.and_then(|t| h.tlvs.iter().find(|x| x.typ == t).map(|x| x.value.clone()));
+        Ok((receipt, rec.payload.len(), value))
     }
 
     /// The segment reader for `req`, after the checks every read makes before it opens a segment.
@@ -1024,8 +1059,18 @@ fn header_for(
     r: &nv_stx_encoded_store::store::RecordWrite<'_>,
 ) -> Result<RecordHeaderV1, PfError> {
     let rep: Representation = r.representation;
+    // SEAM-04 INV-PF-25: q79 C10, a chained body's record carries REQ_CHAINED, derived from its own TLVs (the
+    // codec refuses any disagreement), so a reader that does not know it refuses the record rather than misread it
+    #[cfg(feature = "object-meta")]
+    let required_features = if nv_stx_format::object_meta::chained_tlvs(r.tlvs) {
+        nv_stx_format::record::REQ_CHAINED
+    } else {
+        0
+    };
+    #[cfg(not(feature = "object-meta"))]
+    let required_features = 0;
     Ok(RecordHeaderV1 {
-        required_features: 0,
+        required_features,
         optional_features: 0,
         kind: r.kind,
         representation_version: rep.representation_version,

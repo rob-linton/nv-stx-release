@@ -23,8 +23,9 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::records::multipart::{
-    MULTIPART_PART_SCHEMA_ID, MULTIPART_UPLOAD_SCHEMA_ID, MultipartPart, MultipartUpload,
-    UploadCompletion, UploadHold, UploadState,
+    HELD_ATTEMPT_REPLACED, HELD_ATTEMPT_STAGED_PAGES, HeldAttempt, MULTIPART_PART_SCHEMA_ID,
+    MULTIPART_UPLOAD_SCHEMA_ID, MultipartPart, MultipartUpload, UploadCompletion, UploadHold,
+    UploadState,
 };
 use nv_stx_metadata::records::publication::{
     Checksum, ChecksumScope, MetadataEntry, decode_body, encode_body,
@@ -63,6 +64,179 @@ fn upload() -> MultipartUpload {
         completed_ts: 0,
         completions: Vec::new(),
         holds: Vec::new(),
+        held_attempts: Vec::new(),
+    }
+}
+
+fn staged_attempt(part_number: u32, m: u8) -> HeldAttempt {
+    HeldAttempt {
+        kind: HELD_ATTEMPT_STAGED_PAGES,
+        part_number,
+        manifest_id: vec![m; 16],
+        generation: vec![m ^ 0x0F; 16],
+        staging_lease: vec![m ^ 0x30; 16],
+        leaves: 3,
+        root_sha256: Vec::new(),
+    }
+}
+
+fn replaced_attempt(part_number: u32, m: u8) -> HeldAttempt {
+    HeldAttempt {
+        kind: HELD_ATTEMPT_REPLACED,
+        part_number,
+        manifest_id: vec![m; 16],
+        generation: vec![m ^ 0x0F; 16],
+        staging_lease: Vec::new(),
+        leaves: 0,
+        root_sha256: vec![m; 32],
+    }
+}
+
+/// q79 C8c (nv-stx's ruling, rider 1): a held upload's attempts round-trip, kinds 7 and 8, up to 64; the largest legal
+/// row (1 KiB content type, 2 KiB of user metadata, 16 completions, 16 holds, 64 held attempts, 509-leaf kind 7s) fits
+/// the value limit with room. DENY: a 65th attempt, an attempt listed twice (kind, part number, manifest), a kind
+/// other than 7 or 8, a part number of 0 or 10,001, a kind 7 with 0 or 510 leaves, no lease or a root digest, a kind
+/// 8 with a 31-byte digest, a lease or leaves, or a zero manifest or generation is `MD_VALUE_MALFORMED`.
+#[test]
+fn c8c_held_attempts_round_trip_within_their_bounds_and_the_largest_row_fits() {
+    let mut held = upload();
+    held.state = UploadState::Aborted as i32;
+    held.holds = vec![UploadHold {
+        commit_id: vec![0xC3; 16],
+        order_ts: 5,
+    }];
+    held.held_attempts = vec![
+        staged_attempt(1, 0x41),
+        replaced_attempt(1, 0x42),
+        staged_attempt(2, 0x41),
+    ];
+    assert_eq!(
+        decode_body::<MultipartUpload>(&encode_body(&held).unwrap()).unwrap(),
+        held
+    );
+    // the largest legal row
+    let mut big = upload();
+    big.state = UploadState::Completed as i32;
+    big.completed_ts = 9;
+    big.content_type = vec![b'a'; 1024];
+    big.user_metadata = (0..16u8)
+        .map(|i| MetadataEntry {
+            name: format!("k{i:02}").into_bytes(),
+            value: vec![b'v'; 120],
+        })
+        .collect();
+    big.completions = (0..16u8).map(|i| completion(0x20 + i)).collect();
+    big.holds = (0..16u8)
+        .map(|i| UploadHold {
+            commit_id: vec![0x60 + i; 16],
+            order_ts: u64::MAX,
+        })
+        .collect();
+    big.held_attempts = (0..64u32)
+        .map(|i| HeldAttempt {
+            leaves: 509,
+            ..staged_attempt(10_000 - i, 0x80 + u8::try_from(i).unwrap())
+        })
+        .collect();
+    let bytes = encode_body(&big).unwrap();
+    assert!(
+        bytes.len() < nv_stx_metadata::value::MAX_VALUE_LEN / 2,
+        "the largest legal upload row is {} bytes",
+        bytes.len()
+    );
+    assert_eq!(decode_body::<MultipartUpload>(&bytes).unwrap(), big);
+    let with = |a: Vec<HeldAttempt>| MultipartUpload {
+        held_attempts: a,
+        ..held.clone()
+    };
+    let bad: Vec<(&str, MultipartUpload)> = vec![
+        (
+            "65 attempts",
+            with((0..65u32).map(|i| staged_attempt(i + 1, 0x41)).collect()),
+        ),
+        (
+            "listed twice",
+            with(vec![staged_attempt(1, 0x41), staged_attempt(1, 0x41)]),
+        ),
+        (
+            "kind 6",
+            with(vec![HeldAttempt {
+                kind: 6,
+                ..staged_attempt(1, 0x41)
+            }]),
+        ),
+        ("part 0", with(vec![staged_attempt(0, 0x41)])),
+        ("part 10,001", with(vec![staged_attempt(10_001, 0x41)])),
+        (
+            "0 leaves",
+            with(vec![HeldAttempt {
+                leaves: 0,
+                ..staged_attempt(1, 0x41)
+            }]),
+        ),
+        (
+            "510 leaves",
+            with(vec![HeldAttempt {
+                leaves: 510,
+                ..staged_attempt(1, 0x41)
+            }]),
+        ),
+        (
+            "kind 7 no lease",
+            with(vec![HeldAttempt {
+                staging_lease: Vec::new(),
+                ..staged_attempt(1, 0x41)
+            }]),
+        ),
+        (
+            "kind 7 digest",
+            with(vec![HeldAttempt {
+                root_sha256: vec![1; 32],
+                ..staged_attempt(1, 0x41)
+            }]),
+        ),
+        (
+            "kind 8 short digest",
+            with(vec![HeldAttempt {
+                root_sha256: vec![1; 31],
+                ..replaced_attempt(1, 0x42)
+            }]),
+        ),
+        (
+            "kind 8 lease",
+            with(vec![HeldAttempt {
+                staging_lease: vec![1; 16],
+                ..replaced_attempt(1, 0x42)
+            }]),
+        ),
+        (
+            "kind 8 leaves",
+            with(vec![HeldAttempt {
+                leaves: 1,
+                ..replaced_attempt(1, 0x42)
+            }]),
+        ),
+        (
+            "zero manifest",
+            with(vec![HeldAttempt {
+                manifest_id: vec![0; 16],
+                ..staged_attempt(1, 0x41)
+            }]),
+        ),
+        (
+            "zero generation",
+            with(vec![HeldAttempt {
+                generation: vec![0; 16],
+                ..replaced_attempt(1, 0x42)
+            }]),
+        ),
+    ];
+    for (what, u) in bad {
+        assert_eq!(
+            code(decode_body::<MultipartUpload>(&u.encode_to_vec()).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "{what}"
+        );
     }
 }
 
