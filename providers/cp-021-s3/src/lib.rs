@@ -31,6 +31,8 @@ pub mod delete;
 pub mod http;
 // S4.7 (WP-D3-07 task 2): the namespace identity-mapping extension operations
 pub mod identity;
+// S4.7 (WP-D3-07): the folder-security extension operations
+pub mod folder;
 pub mod ingest;
 pub mod list;
 pub mod list_v1;

@@ -1970,3 +1970,8 @@ mod encryption;
 #[cfg(test)]
 #[path = "namespace_profile_tests.rs"]
 mod namespace_profile;
+
+// The folder-security unit half reuses it too (S4.7, WP-D3-07)
+#[cfg(test)]
+#[path = "folder_admin_tests.rs"]
+mod folder_admin;
