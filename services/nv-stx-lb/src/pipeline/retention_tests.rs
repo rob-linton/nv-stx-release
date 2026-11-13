@@ -413,3 +413,26 @@ fn the_bypass_bit_is_asked_only_for_an_allowed_bypass() {
         CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)
     );
 }
+
+/// S3.5 slice 3b-i (SEAM-16 INV-EXT-27; the 3a review MED): GetObjectRetention reads a derived version, so its sources
+/// are decided first. ALLOW: with sources the owner may read, GOVERNANCE is set and read back, both dispatched. DENY:
+/// with one source the owner may not read, the read is 403 `EXT_LINEAGE_DENIED` naming no source and never dispatched;
+/// the PUT, which reads nothing of the version, is still served.
+#[test]
+fn s35_a_derived_versions_retention_read_is_guarded() {
+    let reqs = || vec![put(&doc("GOVERNANCE", FUTURE), false), get()];
+    let (a, seen) = run("lin3-ret", lineage_world(readable_sources()), reqs());
+    served(&a[0], "ALLOW the PUT");
+    served(&a[1], "ALLOW the read");
+    assert_eq!(seen.len(), 2, "both dispatched");
+    let (a, seen) = run("lin3-ret-deny", lineage_world(revoked_sources()), reqs());
+    served(&a[0], "PRESERVE the PUT");
+    refused(
+        &a[1],
+        403,
+        nv_stx_errors::ext::EXT_LINEAGE_DENIED,
+        "a derived version's GetObjectRetention",
+    );
+    assert_lineage_denied_quietly(&a[1], "a derived version's GetObjectRetention");
+    assert_eq!(seen.len(), 1, "only the PUT was dispatched");
+}

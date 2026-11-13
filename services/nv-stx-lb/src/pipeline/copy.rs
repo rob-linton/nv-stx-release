@@ -52,6 +52,7 @@ use zeroize::Zeroizing;
 use super::authn::GrantFacts;
 use super::authz::{self, Decided};
 use super::exec::{DispatchParts, ExecClient, GetOut, INLINE_WINDOW, PutMetadata};
+use super::lineage::Caller;
 use super::relay::{
     Relay, VALIDATED_FRAMING_LENGTH, domain, envelope_scope, evidence, exec_err, issue_object, pins,
 };
@@ -433,12 +434,15 @@ impl<C: MonotonicClock> Pipeline<C> {
             close: false,
             before_accepted: None,
             resolved: None,
+            // S3.5 slice 3b-i: the copy's caller, whose rights a derived source's sources are decided on
+            caller: Some(Caller::new(c.endpoint, c.grant, c.restriction, &c.now)),
         };
         // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists
         let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
-        // S3.5 slice 3a: a derived source is refused before any read, the zero-length source (no read at all) included
-        super::relay::refuse_lineage(&plan)?;
+        // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): a derived source is guarded before any read, the zero-length source (no
+        // read at all) included; CopyObject and UploadPartCopy both take this path
+        self.guard_lineage(&r, &plan).await?;
         Ok(plan)
     }
 

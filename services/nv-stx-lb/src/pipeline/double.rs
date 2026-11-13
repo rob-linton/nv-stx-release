@@ -157,6 +157,9 @@ pub(crate) struct Double {
     pub(crate) plan_lineage: bool,
     /// (S3.5 slice 3a) With `serves_plan`: the version holds zero bytes.
     pub(crate) plan_empty: bool,
+    /// (S3.5 slice 3b-i) With `plan_lineage`: the sources a lineage-aware plan carries (LbReadPlan field 18), as CP-019
+    /// fills them once the version's lineage holds; empty, the golden lineage plan's none.
+    pub(crate) plan_sources: Vec<nv_stx_metadata::lb_adapter::LineageSource>,
     /// (S3.5 slice 3a) With `serves_plan`: every `ResolveRead`'s `lineage_aware`, in order.
     pub(crate) lineage_aware: Mutex<Vec<bool>>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
@@ -365,23 +368,24 @@ pub(crate) const PLAN_TAGS: [(&str, &str); 2] = [("env", "prod"), ("note", "a<b"
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
-/// S3.5 slice 3a: with `lineage`, the version carries SEAM-03's golden `lb-read-plan-lineage` link (field 17); with
-/// `empty`, it holds zero bytes.
+/// S3.5 slice 3a: with `lineage`, the version carries SEAM-03's golden `lb-read-plan-lineage` link (field 17) and
+/// (slice 3b-i) the sources it names (field 18); with `empty`, it holds zero bytes.
 fn resolved_plan(
     body: &[u8],
     metadata: Option<bool>,
     holderless: bool,
-    lineage: bool,
+    lineage: Option<&[nv_stx_metadata::lb_adapter::LineageSource]>,
     empty: bool,
 ) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
-    let golden = if lineage {
+    let golden = if lineage.is_some() {
         "lb-read-plan-lineage"
     } else {
         "lb-read-plan"
     };
     let mut plan =
         wire::decode_lb_read_plan(&md_golden(golden), 4).expect("harness: the golden plan");
+    plan.lineage_sources = lineage.unwrap_or_default().to_vec();
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
     if empty {
         plan.logical_length = 0;
@@ -537,6 +541,7 @@ impl Double {
             serves_marker: false,
             plan_lineage: false,
             plan_empty: false,
+            plan_sources: Vec::new(),
             lineage_aware: Mutex::new(Vec::new()),
             plan_metadata: None,
             plan_holderless: false,
@@ -585,6 +590,17 @@ impl Double {
         self.serves_plan = true;
         self.plan_lineage = true;
         self.plan_empty = empty;
+        self
+    }
+
+    /// (S3.5 slice 3b-i) [`Double::serving_lineage_plan`] (5 bytes), the plan carrying `sources` (field 18).
+    pub(crate) fn serving_lineage_sources(
+        mut self,
+        sources: Vec<nv_stx_metadata::lb_adapter::LineageSource>,
+    ) -> Self {
+        self.serves_plan = true;
+        self.plan_lineage = true;
+        self.plan_sources = sources;
         self
     }
 
@@ -729,7 +745,7 @@ impl Double {
                         body,
                         self.plan_metadata,
                         self.plan_holderless,
-                        self.plan_lineage,
+                        self.plan_lineage.then_some(&self.plan_sources[..]),
                         self.plan_empty,
                     ),
                 }

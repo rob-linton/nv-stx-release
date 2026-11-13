@@ -294,12 +294,22 @@ message LbReadPlan {
   repeated UserMetadataEntry user_metadata = 15; // 0.22: as stored, in the stored order; names plus values <= 2,048 bytes (R3)
   repeated Tag tags = 16;                      // S4.6 (pilot): the ObjectTags 0x15 set as stored; empty: none; else 1..=10, keys ascending; none for a delete marker
   bytes lineage_ref = 17;                      // S3.5 slice 3a: ObjectVersion field 24, the DerivedArtifactId of a derived output; empty, or 16 bytes non-zero (strict); none for a delete marker
+  repeated LineageSource lineage_sources = 18; // S3.5 slice 3b-i: the lineage row's sources, each existing and Released in this plan's snapshot; <= 64; never without lineage_ref (lineage_ref without sources is an older CP-019's plan, which nv-stx-lb refuses)
 }
 
 // S4.6 (pilot): one S3 tag; key 1..=128 and value 0..=256 Unicode characters of UTF-8.
 message Tag {
   bytes key = 1;
   bytes value = 2;
+}
+
+// S3.5 slice 3b-i: one source of a derived version, an exact version of an object in the plan's own namespace (SEAM-16
+// INV-EXT-28: the lineage row names no namespace).
+message LineageSource {
+  bytes bucket_id = 1;   // BucketId, 16 bytes non-zero
+  bytes key = 2;         // the exact ObjectKey, 1..=1,024 bytes of UTF-8
+  string version_id = 3; // the source's public version ID (SEAM-02 external form, never the internal generation); empty: the key's current version
+  bytes bucket_name = 4; // the bucket's name in the plan's snapshot (SEAM-07 §3.9.1, 3..=63 bytes), which ReadPolicyState names it by
 }
 
 // --- LookupLimits (C2 method 6; SEAM-21 slice 1, bucket limits) ------------------------------------------------------

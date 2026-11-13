@@ -26,10 +26,10 @@ use nv_stx_metadata::lb_adapter::wire::{
 };
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LIST_BUCKETS_MAX, LayoutTag,
-    LbReadPlan, LbVerifiedContext, LimitsAnswer, ListBuckets, ListBucketsAnswer, ListedBucket,
-    LookupCredential, LookupLimits, MembershipFact, NamespaceAuthorityView, PageSummary,
-    PolicyStateAnswer, QuotaScopeRef, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead,
-    SigningKey, UserMetadataEntry,
+    LbReadPlan, LbVerifiedContext, LimitsAnswer, LineageSource, ListBuckets, ListBucketsAnswer,
+    ListedBucket, LookupCredential, LookupLimits, MembershipFact, NamespaceAuthorityView,
+    PageSummary, PolicyStateAnswer, QuotaScopeRef, ReadAudit, ReadPlanToken, ReadPolicyState,
+    ResolveRead, SigningKey, UserMetadataEntry,
 };
 use nv_stx_metadata::lb_adapter::{
     CallerSidMapping, FolderAnswer, FolderChain, FolderDescriptor, FolderRead, SidRowState,
@@ -451,12 +451,35 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
         tags: vec![],
         // S3.5 slice 3a: an ordinary version; `lb-read-plan-lineage` sets it
         lineage_ref: None,
+        // S3.5 slice 3b-i: none; `lb-read-plan-lineage-sources` sets them
+        lineage_sources: vec![],
     }
 }
 
 /// S3.5 slice 3a: the reference's `LINEAGE` link (16 bytes of 0x51).
 fn lineage() -> DerivedArtifactId {
     DerivedArtifactId::from_bytes([0x51; 16]).unwrap()
+}
+
+/// S3.5 slice 3b-i: the reference's `LINEAGE_SOURCES`, built here from SEAM-02's types: `photos`/`src/a.jpg` (bucket
+/// 0x56) at its current version, and `raw-photos`/`raw/b.tif` (bucket 0x57) at the named version of generation 0x58.
+fn lineage_sources() -> Vec<LineageSource> {
+    vec![
+        LineageSource {
+            bucket: BucketId::from_bytes(b16(0x56)).unwrap(),
+            bucket_name: b"photos".to_vec(),
+            key: b"src/a.jpg".to_vec(),
+            version_id: None,
+        },
+        LineageSource {
+            bucket: BucketId::from_bytes(b16(0x57)).unwrap(),
+            bucket_name: b"raw-photos".to_vec(),
+            key: b"raw/b.tif".to_vec(),
+            version_id: Some(PublicVersionId::Versioned(VersionToken::of(
+                InternalGenerationId::from_bytes(b16(0x58)).unwrap(),
+            ))),
+        },
+    ]
 }
 
 /// The golden two-bucket answer, built here independently of the reference: `logs-2026` (bucket 0x42, owner 0x5A) and
@@ -712,7 +735,11 @@ fn run(c: &Case) -> Result<(), String> {
             let window: u16 = c.ctx.parse().unwrap();
             let v = decode_lb_read_plan(&c.bytes, window).map_err(e)?;
             let mut want = lb_read_plan(c.name == "lb-read-plan-delete-marker");
-            want.lineage_ref = (c.name == "lb-read-plan-lineage").then(lineage);
+            let sourced = c.name == "lb-read-plan-lineage-sources";
+            want.lineage_ref = (c.name == "lb-read-plan-lineage" || sourced).then(lineage);
+            if sourced {
+                want.lineage_sources = lineage_sources();
+            }
             assert_eq!(v, want, "{}", c.name);
             assert_eq!(
                 encode_lb_read_plan(&v, window).unwrap(),
@@ -788,7 +815,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // rules of shape (B), pa-folder*, pa-caller*)
     // S3.5 slice 3a adds two ok cases (resolve-read-lineage-aware, lb-read-plan-lineage) and four rejects
     // (pl-lineage-ref-15, -17, -zero, pl-delete-marker-with-lineage)
-    assert_eq!((ok.len(), bad.len()), (37, 179), "case set changed");
+    // S3.5 slice 3b-i adds one ok case (lb-read-plan-lineage-sources) and twelve rejects (pl-sources-*, pl-65-sources,
+    // pl-delete-marker-with-sources, pl-source-*)
+    assert_eq!((ok.len(), bad.len()), (38, 191), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1023,6 +1052,88 @@ fn s35_lineage_ref_leaves_the_ordinary_plan_unchanged_and_decodes_strictly() {
         let e = decode_lb_read_plan(&by(name), 4).unwrap_err();
         assert_eq!(e.why, why, "{name}");
     }
+}
+
+/// S3.5 slice 3b-i, the plan's field 18 against the independent reference, never against the writer.
+/// - PRESERVE: the ordinary `lb-read-plan` bytes decode with no source and re-encode to themselves; the sourced case is
+///   exactly the lineage case's bytes followed by field 18 (tag `92 01`), so field 18 moved no earlier byte. A plan with
+///   `lineage_ref` and no sources (an older CP-019's) still decodes: the lb refuses it as it reads it.
+/// - The named source's version ID is the SEAM-02 public text the reference wrote by hand (`1` + 26 base32 digits),
+///   decoding to `Versioned` of exactly its generation, never the generation's own `gn_` form.
+/// - DENY (strict decode): each malformed source, 65 sources, and sources without the link (an object's or a delete
+///   marker's) is refused with its own reason.
+#[test]
+fn s35_lineage_sources_leave_the_ordinary_plan_unchanged_and_decode_strictly() {
+    let all = cases();
+    let by = |n: &str| all.iter().find(|c| c.name == n).unwrap().bytes.clone();
+    let plain = by("lb-read-plan");
+    let p = decode_lb_read_plan(&plain, 4).unwrap();
+    assert!(p.lineage_sources.is_empty());
+    assert_eq!(encode_lb_read_plan(&p, 4).unwrap(), plain);
+    let linked = by("lb-read-plan-lineage");
+    let older = decode_lb_read_plan(&linked, 4).unwrap();
+    assert_eq!(
+        (older.lineage_ref, older.lineage_sources.len()),
+        (Some(lineage()), 0),
+        "a link without sources decodes"
+    );
+    let sourced = by("lb-read-plan-lineage-sources");
+    assert_eq!(sourced[..linked.len()], linked[..], "field 18 is appended");
+    assert_eq!(sourced[linked.len()..][..2], [0x92, 0x01], "field 18's tag");
+    let v = decode_lb_read_plan(&sourced, 4).unwrap();
+    assert_eq!(v.lineage_sources, lineage_sources());
+    assert_eq!(
+        v.lineage_sources[1].version_id.unwrap().to_string().len(),
+        27,
+        "the public text"
+    );
+    for (name, why) in [
+        (
+            "pl-sources-without-lineage",
+            "lineage sources without lineage_ref",
+        ),
+        (
+            "pl-delete-marker-with-sources",
+            "lineage sources without lineage_ref",
+        ),
+        ("pl-65-sources", "more than 64 lineage sources"),
+        (
+            "pl-source-bucket-15",
+            "a lineage source's bucket_id is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-source-bucket-zero",
+            "a lineage source's bucket_id is not a 16-byte non-zero id",
+        ),
+        ("pl-source-key-empty", "a lineage source's key"),
+        ("pl-source-key-1025", "a lineage source's key"),
+        ("pl-source-key-not-utf8", "a lineage source's key"),
+        ("pl-source-name-absent", "a lineage source's bucket name"),
+        ("pl-source-name-upper", "a lineage source's bucket name"),
+        ("pl-source-version-upper", "a lineage source's version_id"),
+        (
+            "pl-source-version-generation",
+            "a lineage source's version_id",
+        ),
+    ] {
+        let e = decode_lb_read_plan(&by(name), 4).unwrap_err();
+        assert_eq!(e.why, why, "{name}");
+    }
+    // writers refuse what readers refuse: a source without the link, and a 65th source
+    let mut w = lb_read_plan(false);
+    w.lineage_sources = lineage_sources();
+    assert!(encode_lb_read_plan(&w, 4).is_err());
+    w.lineage_ref = Some(lineage());
+    assert!(encode_lb_read_plan(&w, 4).is_ok());
+    w.lineage_sources = (0..65)
+        .map(|i| LineageSource {
+            key: format!("k{i:02}").into_bytes(),
+            ..lineage_sources()[0].clone()
+        })
+        .collect();
+    assert!(encode_lb_read_plan(&w, 4).is_err());
+    w.lineage_sources.pop();
+    assert!(encode_lb_read_plan(&w, 4).is_ok(), "64 sources encode");
 }
 
 #[test]

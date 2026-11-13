@@ -21,16 +21,17 @@ use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, ext, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey,
-    ObjectVersionKey, PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope,
+    BucketRecordKey, DerivedArtifactKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey,
+    ObjectTagsKey, ObjectVersionKey, PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope,
     VersionReleaseRowKey,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, PageSummary, ReadPlanToken,
-    TagEntry, UserMetadataEntry, release_state_from_code,
+    CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, LineageSource, PageSummary,
+    ReadPlanToken, TagEntry, UserMetadataEntry, bucket_name_ok, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
+use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -39,9 +40,11 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
 };
+use nv_stx_types::id::DerivedArtifactId;
 use nv_stx_types::id::{BucketId, EndpointId, InternalGenerationId, ManifestId, NodeId, RecordId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::token::{TokenHeader, TokenKind};
 use nv_stx_types::version::{PublicVersionId, VersionToken};
 use nv_stx_types::{
@@ -159,6 +162,205 @@ use crate::token_seal::TokenRootRing;
 use nv_stx_auth::s3cred::Clock;
 use nv_stx_metadata::lb_adapter::GuardRead;
 
+/// Whether a read failure is a refusal of the stored state (malformed, or owned by another key or scope) rather than
+/// the store's own failure class, which passes through unchanged (a retryable outage is never a lineage verdict).
+fn stored_state_refused(e: &MdError) -> bool {
+    e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH
+}
+
+/// S3.5 slice 3b-i (SEAM-16 INV-EXT-27, INV-EXT-28): the sources of the derived version `generation` of
+/// (`bucket`, `key`), whose ObjectVersion field 24 names `artifact`, read in the plan's own snapshot `snap` under the
+/// request's `scope` only. The version is readable only through sources that pass every check here:
+/// - its DerivedArtifact `0x17` row is present and names `artifact` (a row stored under another artifact is refused);
+/// - every source the row names exists as an object version (never a delete marker) at its exact generation;
+/// - every source's release row (`0x81`) is well formed and `Released`;
+/// - every source's bucket exists in this namespace, so its name is known;
+/// - no source is itself derived: a source with its own lineage would need its own sources checked, which this slice
+///   does not do, so it fails closed.
+///
+/// The sources come only from the row, whose buckets are of the row's own namespace (its value header is checked
+/// against `scope` on every read), never from the request. Each carries its bucket's name and, when it is not its key's
+/// current version, its public version ID (SEAM-02 external form). Every check failure answers `Ok` with no source: the
+/// lb refuses every read of a plan with `lineage_ref` and no source, while a DELETE of the version (no read) keeps its
+/// plan. Each is logged with the generation and the reason only, never a bucket, key or name.
+///
+/// # Errors
+/// The store's failure class, unchanged.
+async fn lineage_sources<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+    artifact: DerivedArtifactId,
+) -> Result<Vec<LineageSource>, MdError> {
+    let refused = |reason: &'static str| {
+        // SEAM-18 INV-TEL-10: the generation and the reason only
+        tracing::warn!(
+            err.code = "EXT_LINEAGE_DENIED",
+            generation = ?generation,
+            reason,
+            "md.lb_adapter: a derived version's lineage is not readable; planned with no source"
+        );
+        Ok(Vec::new())
+    };
+    let row_key = DerivedArtifactKey {
+        bucket,
+        key: key.clone(),
+        generation,
+        artifact,
+    }
+    .encode_in(scope)?;
+    let row = match read_record::<DerivedArtifact, _>(snap, row_key).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return refused("no lineage row"),
+        Err(e) if stored_state_refused(&e) => return refused("lineage row unreadable"),
+        Err(e) => return Err(e),
+    };
+    // SEAM-03 INV-MD-38: the row names the artifact the version names
+    if row.artifact() != Some(artifact) {
+        return refused("lineage row names another artifact");
+    }
+    // the row's own check held its sources to shape; they are parsed again, never trusted as bytes
+    let mut parsed = Vec::with_capacity(row.sources.len());
+    for s in &row.sources {
+        let ids = (
+            <[u8; 16]>::try_from(s.bucket_id.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&s.key).ok(),
+            <[u8; 16]>::try_from(s.generation.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok()),
+        );
+        let (Some(b), Some(k), Some(g)) = ids else {
+            return refused("a lineage source out of shape");
+        };
+        parsed.push((b, k, g));
+    }
+    // D37: every source's rows in one batch round (a bucket's record once), then read from that snapshot's cache
+    let mut keys = Vec::with_capacity(parsed.len().saturating_mul(4));
+    for (b, k, g) in &parsed {
+        let (b, g) = (*b, *g);
+        keys.push(
+            ObjectVersionKey {
+                bucket: b,
+                key: k.clone(),
+                generation: g,
+            }
+            .encode_in(scope)?,
+        );
+        keys.push(
+            VersionReleaseRowKey {
+                bucket: b,
+                key: k.clone(),
+                generation: g,
+            }
+            .encode_in(scope)?,
+        );
+        keys.push(
+            ObjectHeadKey {
+                bucket: b,
+                key: k.clone(),
+            }
+            .encode_in(scope)?,
+        );
+        let record = BucketRecordKey { bucket: b }.encode_in(scope)?;
+        if !keys.contains(&record) {
+            keys.push(record);
+        }
+    }
+    snap.prime(keys, MIXED_VALUE_MAX).await?;
+    let mut sources = Vec::with_capacity(parsed.len());
+    for (b, k, g) in parsed {
+        let version_key = ObjectVersionKey {
+            bucket: b,
+            key: k.clone(),
+            generation: g,
+        }
+        .encode_in(scope)?;
+        let version = match read_record::<ObjectVersion, _>(snap, version_key).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return refused("a lineage source does not exist"),
+            Err(e) if stored_state_refused(&e) => return refused("a lineage source unreadable"),
+            Err(e) => return Err(e),
+        };
+        if EntryKind::try_from(version.kind) != Ok(EntryKind::Object) {
+            return refused("a lineage source is not an object version");
+        }
+        if !version.lineage_ref.is_empty() {
+            return refused("a lineage source is itself derived");
+        }
+        let release_key = VersionReleaseRowKey {
+            bucket: b,
+            key: k.clone(),
+            generation: g,
+        }
+        .encode_in(scope)?;
+        let release = match read_record::<VersionReleaseRow, _>(snap, release_key).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return refused("a lineage source has no release row"),
+            Err(e) if stored_state_refused(&e) => {
+                return refused("a lineage source's release row unreadable");
+            }
+            Err(e) => return Err(e),
+        };
+        // SEAM-05 INV-IO-49: a source that is not Released releases nothing, so neither does what was derived from it
+        if release.receipt_refs().is_err() || release.state().ok() != Some(ReleaseState::Released) {
+            return refused("a lineage source is not Released");
+        }
+        let record = match read_record::<BucketRecord, _>(
+            snap,
+            BucketRecordKey { bucket: b }.encode_in(scope)?,
+        )
+        .await
+        {
+            Ok(Some(r)) if bucket_name_ok(&r.name) => r,
+            Ok(_) => return refused("a lineage source's bucket is not readable"),
+            Err(e) if stored_state_refused(&e) => {
+                return refused("a lineage source's bucket is not readable");
+            }
+            Err(e) => return Err(e),
+        };
+        let head = match read_record::<ObjectHead, _>(
+            snap,
+            ObjectHeadKey {
+                bucket: b,
+                key: k.clone(),
+            }
+            .encode_in(scope)?,
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(e) if stored_state_refused(&e) => {
+                return refused("a lineage source's head unreadable");
+            }
+            Err(e) => return Err(e),
+        };
+        // the current version is read as s3:GetObject, any other as s3:GetObjectVersion of its public ID
+        let current = head.is_some_and(|h| h.current.as_slice() == g.as_bytes());
+        let version_id = if current {
+            None
+        } else {
+            match PublicVersionKind::try_from(version.public_version) {
+                Ok(PublicVersionKind::Versioned) => {
+                    Some(PublicVersionId::Versioned(VersionToken::of(g)))
+                }
+                Ok(PublicVersionKind::Null) => Some(PublicVersionId::Null),
+                _ => return refused("a lineage source's public version unreadable"),
+            }
+        };
+        sources.push(LineageSource {
+            bucket: b,
+            bucket_name: record.name,
+            key: k.as_bytes().to_vec(),
+            version_id,
+        });
+    }
+    Ok(sources)
+}
+
 /// `ttl_ms` of every skeleton plan (§3.16 skeleton item (f), D-open-3): validity relative to the response.
 pub const PLAN_TTL_MS: u32 = 30_000;
 /// The §3.23 token lifetime: a sealed plan never outlives it (4a's `/check-security` low).
@@ -252,6 +454,9 @@ where
     /// - `EXT_LINEAGE_DENIED` (S3.5 slice 3a): a version carrying lineage (ObjectVersion field 24) asked for by a
     ///   request that is not `lineage_aware`. The request names no purpose, so a lineage-unaware caller's DELETE is
     ///   refused too: an lb that sends the field guards GET, HEAD and COPY itself and gets the plan for its DELETE.
+    ///   (S3.5 slice 3b-i) An aware caller's plan of such a version carries the sources [`lineage_sources`] vouched for
+    ///   in this snapshot, or none when the lineage fails those checks: the lb then refuses every read of it (a plan
+    ///   with `lineage_ref` and no sources) while its DELETE, which needs no source, still has the plan.
     /// - the store's failure class; `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for malformed or foreign stored state.
     /// - `ERR_INTERNAL`: a token that cannot be sealed, an answer that cannot be encoded, or a holder directory that
     ///   answers one `InstanceId` at two generations (the generation is only the instance's fence).
@@ -281,6 +486,21 @@ where
         let mut snap = Prefetch::new(&mut raw);
         let built = match prime_resolve(&mut snap, &scope, &req, &key).await {
             Ok(()) => self.build_plan(&mut snap, &scope, &req, &key, now).await,
+            Err(e) => Err(e),
+        };
+        // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): a derived version's sources, vouched in this same snapshot
+        let built = match built {
+            Ok(mut p) => match p.lineage_ref {
+                Some(artifact) => {
+                    lineage_sources(&mut snap, &scope, req.bucket, &key, p.generation, artifact)
+                        .await
+                        .map(|sources| {
+                            p.lineage_sources = sources;
+                            p
+                        })
+                }
+                None => Ok(p),
+            },
             Err(e) => Err(e),
         };
         let plan = match built {
@@ -446,6 +666,8 @@ where
                 user_metadata,
                 tags,
                 lineage_ref,
+                // S3.5 slice 3b-i: filled by `lineage_sources` in this snapshot, after the plan is built
+                lineage_sources: Vec::new(),
             }
         };
         match EntryKind::try_from(version.kind) {

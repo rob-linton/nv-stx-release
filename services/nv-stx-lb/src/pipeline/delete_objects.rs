@@ -175,7 +175,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // the bucket gate: the first entry alone. Its decision refused (or no EXEC client) answers the whole request;
         // any other outcome accepted a decision, so every later refusal is that key's own `<Error>` entry
-        match self.entry(&b, bucket, first, entry_budget).await {
+        // boxed as the later entries are (S3.5 slice 3b-i's relay caller took it past clippy::large_futures' 16 KiB)
+        match Box::pin(self.entry(&b, bucket, first, entry_budget)).await {
             Ok(()) => errors.push(None),
             Err(Failed::Decision(e)) => return Err((e, Stage::Authz)),
             Err(Failed::NotReady) => {
@@ -342,6 +343,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             close: false,
             before_accepted: None,
             resolved: None,
+            // a DELETE reads nothing, so no derived version's sources are decided (S3.5 slice 3b-i)
+            caller: None,
         };
         // E4b: the entry's session (its key's holder on a multi-target pool), picked after its decision
         let (exec, plan) = self

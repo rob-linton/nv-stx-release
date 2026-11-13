@@ -439,6 +439,7 @@ fn ct_md_65_layout_tag_page_summary_and_plan_shapes() {
         user_metadata: vec![],
         tags: vec![],
         lineage_ref: None,
+        lineage_sources: vec![],
     };
     assert!(lp.check_shape(2).is_ok());
     assert!(lp.check_shape(1).is_err(), "more pages than the window");
