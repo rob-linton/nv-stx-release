@@ -83,9 +83,9 @@ where
     H: HolderDirectory + Send + Sync + 'static,
 {
     /// S4.2 c: one broker call on the process runtime from the connection's own thread (never a runtime worker),
-    /// bounded by [`crate::broker::CALL_BOUND`].
+    /// bounded by [`crate::broker::CALL_BOUND`] (a version count by [`crate::broker::COUNT_CALL_BOUND`]).
     fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
-        let bound = crate::broker::CALL_BOUND;
+        let bound = crate::broker::bound_for(body);
         // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
         // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
         #[cfg(feature = "bed-config-source")]

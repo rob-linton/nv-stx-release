@@ -174,6 +174,10 @@ fn ptr_ranges<B: AsRef<[u8]>>(parts: &[B]) -> Vec<(usize, usize)> {
 #[path = "put_zero_copy_tests.rs"]
 mod zero_copy_tests;
 
+#[cfg(feature = "object-meta")]
+#[path = "put_defer_last_tests.rs"]
+mod defer_last_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
@@ -1329,6 +1333,7 @@ async fn preserve_complete_then_get_round_trip() {
         commit_part(
             &md,
             &PartCommitRequest {
+                leaves: &[],
                 staged: &staged,
                 upload_id: upload_id(),
                 part_number: u16::from(n) + 1,

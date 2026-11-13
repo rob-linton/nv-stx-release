@@ -920,6 +920,63 @@ fn ct_net_48_seqpacket_binds_0660_accepts_and_keeps_packet_boundaries() {
     assert!(s.send(b"gone").is_err());
 }
 
+/// ALLOW: the agent's dial (`connect_unix_seqpacket`) of the kms role's `svc.supervisor` reaches the bound listener as
+/// a `SOCK_SEQPACKET` peer whose sealed credential is this process's, and packets keep their boundaries both ways;
+/// a silent peer ends a receive at the timeout instead of blocking for ever. DENY: a zero timeout, a path with no
+/// listener and a stream listener at the path are refused with `SocketIo`. Oracles: `SO_TYPE` on the dialled
+/// descriptor, the accepted credential, and the elapsed time on the monotonic clock.
+#[test]
+fn ct_net_48_seqpacket_dial_reaches_the_role_with_packets_and_a_timeout() {
+    use rustix::net::{SocketType, sockopt::socket_type};
+    unprivileged();
+    let row = crate::registry::listener_by_name("svc.supervisor").expect("row 0x0005");
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let h = bind_unix_seqpacket(row, &SUP, &rt, Some(gid), KMS).expect("bind");
+    let timeout = std::time::Duration::from_millis(200);
+    let c = connect_unix_seqpacket(h.path(), timeout).expect("dial");
+    assert_eq!(socket_type(&c).expect("SO_TYPE"), SocketType::SEQPACKET);
+    let (s, cred) = h.accept().expect("accept");
+    assert_eq!(cred.uid(), euid());
+    c.send(b"hello").expect("send");
+    c.send(b"world!!").expect("send");
+    let mut buf = [0u8; 64];
+    let n = s.recv(&mut buf).expect("recv 1");
+    assert_eq!(buf.get(..n), Some(&b"hello"[..]));
+    let n = s.recv(&mut buf).expect("recv 2");
+    assert_eq!(buf.get(..n), Some(&b"world!!"[..]));
+    s.send(b"ack").expect("send back");
+    let n = c.recv(&mut buf).expect("recv back");
+    assert_eq!(buf.get(..n), Some(&b"ack"[..]));
+    // nothing more is sent: the receive ends at the timeout
+    let started = std::time::Instant::now();
+    let e = c.recv(&mut buf).expect_err("a silent peer times out");
+    assert!(
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{e:?}"
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+
+    // DENY
+    assert!(matches!(
+        connect_unix_seqpacket(h.path(), std::time::Duration::ZERO).unwrap_err(),
+        NetError::SocketIo { .. }
+    ));
+    assert!(matches!(
+        connect_unix_seqpacket(&rt.join("supervisor/kms/absent.sock"), timeout).unwrap_err(),
+        NetError::SocketIo { op: "connect", .. }
+    ));
+    let stream = rt.join("supervisor/kms/stream.sock");
+    let _l = std::os::unix::net::UnixListener::bind(&stream).expect("HARNESS: stream listener");
+    assert!(matches!(
+        connect_unix_seqpacket(&stream, timeout).unwrap_err(),
+        NetError::SocketIo { op: "connect", .. }
+    ));
+}
+
 /// DENY: a process whose role is no role service (every `ServiceRole` but lb, storage and kms) binding the per-role
 /// row is refused with the distinct `SocketRoleUnknown` before anything is created; the stream half never binds a
 /// `<role>` path literally. PRESERVE: kms binds the same row in the same directory.

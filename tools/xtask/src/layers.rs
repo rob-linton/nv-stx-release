@@ -8322,9 +8322,10 @@ mod tests {
     }
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; #576's follow-up): `nv-stx-identity/bed-test-pki` (`BedCa::new`, the
-    /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to the `[dev-dependencies]` of nv-stx-storage and (since #584,
-    /// P5-3c-2's bed session tests) nv-stx-lb, and its constructor, which is `new`, not `for_test`, stays in
-    /// nv-stx-identity and the two grantees' test code.
+    /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to the `[dev-dependencies]` of nv-stx-storage, (since #584,
+    /// P5-3c-2's bed session tests) nv-stx-lb and (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
+    /// nv-stx-agent, and its constructor, which is `new`, not `for_test`, stays in nv-stx-identity and the grantees'
+    /// test code.
     #[test]
     fn ct_ws_23_bed_test_pki_is_sealed_to_storage() {
         const SEALED: &str = "nv-stx-identity/bed-test-pki";
@@ -8332,7 +8333,11 @@ mod tests {
         let l = layers();
         assert_eq!(
             l.dev_only_grants().get(SEALED),
-            Some(&vec!["nv-stx-storage".to_owned(), "nv-stx-lb".to_owned()])
+            Some(&vec![
+                "nv-stx-storage".to_owned(),
+                "nv-stx-lb".to_owned(),
+                "nv-stx-agent".to_owned()
+            ])
         );
         let identity = || {
             let mut p = test_pkg("nv-stx-identity", json!({}), &["nv-stx-types"]);
@@ -8365,12 +8370,25 @@ mod tests {
             "nv-stx-identity",
             "nv-stx-identity/bed-files,bed-test-pki",
         );
-        let f = check_dev_only_features(&ws(vec![identity(), storage, lb]), &l);
+        // and nv-stx-agent's dev edge, as its manifest declares it
+        let mut agent = with_dev(
+            "nv-stx-agent",
+            "nv-stx-identity",
+            "nv-stx-identity/bed-files,bed-test-pki",
+        );
+        // the agent's own sealed feature, which layers.toml's [mint.dev-only] names
+        agent.features.insert("bed-probe-root".into(), vec![]);
+        let f = check_dev_only_features(&ws(vec![identity(), storage, lb, agent]), &l);
         assert!(f.ok(), "{f:?}");
         // DENY: storage's and nv-stx-lb's normal edges, nv-stx-object-io's dev edge (not a grantee), and a
         // [features] entry naming it
         let mut lb_normal = test_pkg("nv-stx-lb", json!({}), &[]);
         lb_normal.deps = test_pkg("nv-stx-lb", json!({}), &[SEALED]).deps;
+        let mut agent_normal = test_pkg("nv-stx-agent", json!({}), &[]);
+        agent_normal.deps = test_pkg("nv-stx-agent", json!({}), &[SEALED]).deps;
+        agent_normal
+            .features
+            .insert("bed-probe-root".into(), vec![]);
         let mut normal = test_pkg("nv-stx-storage", json!({}), &[]);
         normal.deps = test_pkg(
             "nv-stx-storage",
@@ -8385,6 +8403,7 @@ mod tests {
         for (name, p) in [
             ("storage normal edge", normal),
             ("lb normal edge", lb_normal),
+            ("agent normal edge", agent_normal),
             (
                 "object-io dev edge",
                 with_dev("nv-stx-object-io", "nv-stx-identity", SEALED),
@@ -8405,7 +8424,8 @@ mod tests {
             ("nv-stx-storage", "tests/support/bed.rs", CA.to_owned()),
             ("nv-stx-storage", "tests/storage_acceptor.rs", CA.to_owned()),
             ("nv-stx-lb", "tests/support/bed.rs", CA.to_owned()),
-            ("nv-stx-lb", "src/session.rs", lb_cfg_test),
+            ("nv-stx-lb", "src/session.rs", lb_cfg_test.clone()),
+            ("nv-stx-agent", "src/mgmt/kms_relay.rs", lb_cfg_test),
             (
                 "nv-stx-storage",
                 "src/main.rs",
@@ -8433,6 +8453,7 @@ mod tests {
             ),
             ("nv-stx-storage", "src/serve.rs", after_item),
             ("nv-stx-lb", "src/session.rs", CA.to_owned()),
+            ("nv-stx-agent", "src/mgmt/kms_relay.rs", CA.to_owned()),
             ("nv-stx-object-io", "tests/support/bed.rs", CA.to_owned()),
         ] {
             let v = check(pkg, rel, &src);
