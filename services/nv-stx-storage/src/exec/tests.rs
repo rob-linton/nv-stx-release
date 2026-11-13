@@ -627,6 +627,19 @@ impl Fx {
         op_class: u32,
         at: Instant,
     ) -> Result<px::CreditGrant, Refused> {
+        self.reserve_allocated(n, attempt, op_class, at, None)
+    }
+
+    /// [`Fx::reserve_class`] on a worker whose open pools answer `allocated` for the namespace (S6.29-AIS-L1 option C;
+    /// `None`: no data path open).
+    fn reserve_allocated(
+        &mut self,
+        n: u8,
+        attempt: u32,
+        op_class: u32,
+        at: Instant,
+        allocated: Option<bool>,
+    ) -> Result<px::CreditGrant, Refused> {
         let env = wrap(
             n,
             attempt,
@@ -642,7 +655,7 @@ impl Fx {
             panic!("a valid ReserveCredits");
         };
         // D37 item 4: a reservation reads no authority; only the Dispatch does
-        self.s.reserve_credits(&env, r, at)
+        self.s.reserve_credits(&env, r, at, |_| allocated)
     }
 
     fn reserve(&mut self, n: u8, attempt: u32, at: Instant) -> u64 {
@@ -1804,6 +1817,62 @@ fn credits_are_bounded_per_worker_and_released_at_teardown() {
     let session = s2.s.session.unwrap();
     assert!(credits.release(session, g2));
     assert!(!credits.release(session, g2));
+}
+
+/// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026, condition 5), DENY: a Write reservation on a
+/// worker none of whose open pools holds the namespace is declined `DECLINED_INELIGIBLE` with `RPC_DECLINED_INELIGIBLE`,
+/// with no grant taken and nothing held (the worker-wide table stays empty, and its one slot still serves the next
+/// reservation). Row 1 still comes first: a namespace outside the peer's is concealed, never declined ineligible.
+#[test]
+fn deny_a_write_reservation_without_an_allocation_is_declined_ineligible() {
+    let credits = Arc::new(WorkerCredits::new(1, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let e = fx
+        .reserve_allocated(A, 1, 2, fx.t0, Some(false))
+        .unwrap_err();
+    assert_eq!(
+        (e.check, e.status, e.error.code()),
+        (
+            AdmitCheck::Credit,
+            RpcStatus::DeclinedIneligible,
+            rpc::RPC_DECLINED_INELIGIBLE
+        )
+    );
+    assert_eq!(
+        credits.live(fx.t0),
+        0,
+        "a declined reservation holds nothing"
+    );
+    // the bound of one is still free: the same worker grants the next reservation it can serve
+    assert!(fx.reserve_allocated(A, 2, 2, fx.at(1), Some(true)).is_ok());
+    assert_eq!(credits.live(fx.at(1)), 1);
+    // row 1 first: another namespace than the peer's is concealed, whatever the allocations say
+    let mut other = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    let e = other
+        .reserve_allocated(A, 1, 2, other.t0, Some(false))
+        .unwrap_err();
+    assert_eq!(
+        (e.check, e.status),
+        (AdmitCheck::Namespace, RpcStatus::NamespaceMismatch)
+    );
+}
+
+/// S6.29-AIS-L1 option C, ALLOW: a Write reservation on a worker whose open pool holds the namespace gets its
+/// `CreditGrant` as before; a Read reservation is never declined for a missing write allocation, and with no data path
+/// open (`None`, unknown) a Write reservation is granted too (its `Dispatch` keeps its own answer).
+#[test]
+fn allow_a_write_reservation_with_an_allocation_is_granted() {
+    let mut fx = Fx::std();
+    let g = fx.reserve_allocated(A, 1, 2, fx.t0, Some(true)).unwrap();
+    assert_eq!((g.credits, g.ttl_ms), (1, 2_000));
+    assert!(fx.reserve_allocated(A, 2, 1, fx.t0, Some(false)).is_ok());
+    assert!(fx.reserve_allocated(A, 3, 2, fx.t0, None).is_ok());
 }
 
 /// A reservation follows row 1 too: a namespace outside the peer's, or a body naming another namespace than the
@@ -3935,6 +4004,10 @@ mod principal_tests;
 #[path = "identity_mapping_tests.rs"]
 mod identity_mapping_tests;
 
+// S4.7 (WP-D3-07): admission of a FolderSecurity Dispatch and the operations after it
+#[path = "folder_security_tests.rs"]
+mod folder_security_tests;
+
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
     DedupeTerms {
@@ -5008,6 +5081,7 @@ mod put_admit_gate {
             scratch: dir.clone(),
             release_digest: DIGEST,
             slot: None,
+            committed: false,
         })
         .unwrap();
         assert_eq!(
@@ -5064,6 +5138,7 @@ mod put_admit_gate {
             scratch: scratch.clone(),
             release_digest,
             slot: None,
+            committed: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -5158,6 +5233,7 @@ mod put_admit_gate {
             scratch: scratch.clone(),
             release_digest: digest,
             slot: None,
+            committed: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {

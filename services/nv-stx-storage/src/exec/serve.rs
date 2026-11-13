@@ -400,6 +400,11 @@ impl DataPath {
         read_scopes(&self.pools, ctx, capability)
     }
 
+    /// S6.29-AIS-L1 option C: [`allocated`] over this node's pools.
+    fn allocated(&self, scope: &NamespaceScope) -> bool {
+        allocated(&self.pools, scope)
+    }
+
     /// S6.27: [`write_scopes`] over this node's pools.
     fn write_scopes(
         &self,
@@ -442,6 +447,21 @@ fn read_scopes(
         .filter_map(|p| store_scope(&p.allocations, ctx, capability, StoreOps::READ))
         .collect();
     ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
+}
+
+/// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): whether any pool of `pools` holds an
+/// allocation of `scope`'s (tenant, namespace), from the in-memory allocation tables only (no metadata read, nothing
+/// reserved, checked or logged). A `Write` reservation it answers `false` is declined `DECLINED_INELIGIBLE`; an
+/// allocation the capacity gate refuses still counts, and its PUT keeps its `Dispatch`-time answer.
+fn allocated(pools: &[PoolData], scope: &NamespaceScope) -> bool {
+    pools.iter().any(|p| {
+        allocation_of(
+            &p.allocations,
+            *scope.tenant.as_bytes(),
+            *scope.namespace.as_bytes(),
+        )
+        .is_some()
+    })
 }
 
 /// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
@@ -604,6 +624,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stripe: StripeMode,
     /// S6.27: the per-drive writer path and striping (`drive_writers`); on by default.
     drive_writers: bool,
+    /// S5.13 spans v2 follow-up (`[metadata] bed_span_spool_mib`): the size at which the span file rotates.
+    #[cfg(feature = "bed-config-source")]
+    span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
@@ -888,6 +911,8 @@ impl<S: ExecSource> ExecHost<S> {
             pools,
             stripe: DEFAULT_STRIPE,
             drive_writers: false,
+            #[cfg(feature = "bed-config-source")]
+            span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
             put_zero_copy: false,
             data: Arc::new(OnceLock::new()),
@@ -1340,6 +1365,9 @@ impl<S: ExecSource> ExecHost<S> {
             let read = replay_read_scope(a, cap)?;
             let scan_started = std::time::Instant::now();
             let scan = scan_replay(store, &read, &scope, quarantine)?;
+            // the bytes of every answered PUT this replay does not publish are kept (review H2 on 78bda90b7), and C0b: a
+            // quarantined region holds every row-less record of the namespace
+            hold_scan_regions(&self.reclaim, &scope, &scan);
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
             // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
@@ -1357,15 +1385,6 @@ impl<S: ExecSource> ExecHost<S> {
             let damaged = scan.damaged.len();
             let quarantined = scan.quarantined.len();
             let tail_unverified = scan.tail_unverified.len();
-            // the bytes of every answered PUT this replay does not publish are kept: the reclaimer never unlinks a
-            // segment holding a damaged, quarantined or unverified region (review H2 on 78bda90b7)
-            self.reclaim.hold(
-                scan.damaged
-                    .iter()
-                    .chain(&scan.quarantined)
-                    .map(|r| r.segment_id)
-                    .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
-            );
             // the scan's quarantines, audited by the namespace's replay: a stop refused on consecutive attempts names
             // its code, a region reached by resync after a damaged record is PF_CHECKSUM_MISMATCH's
             let scan_quarantined: Vec<super::bench_replay::QuarantineAudit> = scan
@@ -1400,6 +1419,16 @@ impl<S: ExecSource> ExecHost<S> {
                         damaged,
                         quarantined,
                         tail_unverified,
+                        scan_ms,
+                        "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+                    );
+                } else {
+                    // E5b-3 (XO, 12 Nov 2026): the start-up scan's time is logged on every start, a clean one with
+                    // nothing to replay included, so its bound can be read beside the floor's skipped/scanned
+                    tracing::info!(
+                        namespace = %scope.namespace,
+                        found = 0,
+                        segments = scanned.len(),
                         scan_ms,
                         "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
                     );
@@ -1480,6 +1509,7 @@ impl<S: ExecSource> ExecHost<S> {
                 damaged,
                 quarantined,
                 tail_unverified,
+                segments = scanned.len(),
                 scan_ms,
                 replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
@@ -1583,6 +1613,19 @@ impl<S: ExecSource> ExecHost<S> {
         not(feature = "bed-config-source"),
         allow(dead_code, reason = "the knob is the bed's")
     )]
+    /// S5.13 spans v2 follow-up (the bed's `[metadata] bed_span_spool_mib`): the span file rotates at `cap` bytes.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_span_cap(mut self, cap: u64) -> Self {
+        if cap != super::spans::SPAN_FILE_CAP {
+            tracing::warn!(
+                cap,
+                "exec: the span spool size is set (bed measurement setting)"
+            );
+        }
+        self.span_cap = cap;
+        self
+    }
+
     pub(crate) fn with_stripe(mut self, stripe: StripeMode) -> Self {
         if stripe != StripeMode::Batch {
             tracing::warn!(stripe = ?stripe, "exec: the drive write variant is set (bed A/B knob)");
@@ -1851,7 +1894,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
     fn attach_spans(&self, mount: &Path) {
         // the spool is the bed's: a product build writes no span (SEAM-18's product sink is deferred)
         #[cfg(feature = "bed-config-source")]
-        self.spans.attach(mount);
+        self.spans.attach(mount, self.span_cap);
         #[cfg(not(feature = "bed-config-source"))]
         let _ = mount;
     }
@@ -2103,6 +2146,36 @@ fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
 fn segment_hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the start's scan of one allocation of `scope` makes the reclaimer keep:
+/// - every segment holding a damaged, quarantined or unverified region, since the answered PUTs there are not
+///   published by this replay (review H2 on 78bda90b7);
+/// - C0b (XO ruling, 13 November 2026): when the scan quarantined a region, every row-less record of `scope`
+///   ([`Reclaimer::hold_orphans`]). A quarantined region may be a carrier this build cannot read (a newer build's
+///   OBJECT_META after a rollback, `PF_FORMAT_UNSUPPORTED`) whose earlier records sit on other segments and pools with
+///   no row.
+pub(super) fn hold_scan_regions(
+    reclaim: &Reclaimer,
+    scope: &NamespaceScope,
+    scan: &nv_stx_cp_014_xfs_store::store::ObjectMetaScan,
+) {
+    reclaim.hold(
+        scan.damaged
+            .iter()
+            .chain(&scan.quarantined)
+            .map(|r| r.segment_id)
+            .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
+    );
+    if !scan.quarantined.is_empty() {
+        reclaim.hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+        tracing::warn!(
+            namespace = %scope.namespace,
+            quarantined = scan.quarantined.len(),
+            "BENCH REPLAY: the scan quarantined a region of this namespace; its row-less records are kept (no \
+             orphan is reclaimed in it until a start reads every region)"
+        );
+    }
 }
 
 /// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the
@@ -2831,19 +2904,22 @@ impl<S: ExecSource> SessionExec<S> {
         let t = super::spans::Timer::start();
         let whole = self.host.whole_digest(&scope.namespace);
         let ctx = Arc::clone(&a.ctx);
+        // S5.13 v2: in a bed build with spans attached, the resolve's `block_on` is split like the view's
+        let mut split = super::spans::ViewSplit::start_resolve(self.host.spans.attached());
         let got = match held {
-            Some(h) => {
-                rt.block_on(
-                    data.engine
-                        .get_held(ctx, &req, store_scope, a.execution, whole, h),
-                )
-            }
-            None => rt.block_on(
+            Some(h) => split.block_on(
+                &rt,
+                data.engine
+                    .get_held(ctx, &req, store_scope, a.execution, whole, h),
+            ),
+            None => split.block_on(
+                &rt,
                 data.engine
                     .get_with(ctx, &req, store_scope, a.execution, whole),
             ),
         };
         t.end("cp019.resolve", got.is_ok());
+        split.end(got.is_ok());
         let mut get = match got {
             Ok(g) => g,
             // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops
@@ -3281,7 +3357,8 @@ impl<S: ExecSource> SessionExec<S> {
             Ok(
                 BucketAdminTarget::Create { .. }
                 | BucketAdminTarget::CreatePrincipal
-                | BucketAdminTarget::IdentityAdmin,
+                | BucketAdminTarget::IdentityAdmin
+                | BucketAdminTarget::FolderSecurity,
             ) => None,
             Err(r) => return r.to_response(),
         };
@@ -3313,7 +3390,9 @@ impl<S: ExecSource> SessionExec<S> {
             BucketAdminTarget::Create { name } => name,
             // a Bucket target never verifies as a principal create or an identity-mapping operation (`target_of` never
             // names one, and step 5 compares)
-            BucketAdminTarget::CreatePrincipal | BucketAdminTarget::IdentityAdmin => {
+            BucketAdminTarget::CreatePrincipal
+            | BucketAdminTarget::IdentityAdmin
+            | BucketAdminTarget::FolderSecurity => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
             }
             // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
@@ -3560,6 +3639,58 @@ impl<S: ExecSource> SessionExec<S> {
                 let status = engine_status(&e);
                 // SEAM-18 INV-TEL-10: the code only, never the subject or the SID
                 tracing::info!(status = status.name(), code = %e.code(), "exec: identity-mapping operation refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.7 (WP-D3-07): the unary Put/Get/DeleteFolderSecurity. Admission ([`super::bucket::admit_folder_security`])
+    /// verifies the kind 13 token (target `FolderSecurity`, the target's operation) and re-mints the context, as for an
+    /// identity-mapping operation; the `FolderSecurityAdmin` metadata scope comes from that context alone
+    /// (`MetadataScope::for_folder_security_admin`); then [`super::folder_security::serve`] mints a write's `CommitId`
+    /// and a put's `DescriptorId` and runs CP-019's `folder_admin` call.
+    fn folder_security(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::FolderSecurityTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_folder_security(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: folder-security Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let md_scope = match MetadataScope::for_folder_security_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let host = &self.host;
+        let store = super::folder_security::Cp019Store {
+            authority: host.meta.authority(),
+            rt: &host.rt,
+        };
+        match super::folder_security::serve(&md_scope, t, &store) {
+            Ok(completed) => ok_with(proto::response_envelope::Body::Completed(completed)),
+            Err(e) => {
+                let status = engine_status(&e);
+                // SEAM-18 INV-TEL-10: the code only, never the bucket name, the prefix or the descriptor
+                tracing::info!(status = status.name(), code = %e.code(), "exec: folder-security operation refused");
                 failure(status, &e)
             }
         }
@@ -5871,7 +6002,13 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         }
         // D37 item 4: no CP-019 view (one TSO and one TiKV read per operation, used only as a liveness check); the
         // reservation's tenancy check is row 1, and the Dispatch's own view runs row 0 before any work
-        match self.session.reserve_credits(env, r, Instant::now()) {
+        // S6.29-AIS-L1 option C: a Write reservation is declined when no open pool holds the namespace (no data path
+        // open yet: unknown, never declined on that)
+        let data = self.host.data.get();
+        match self
+            .session
+            .reserve_credits(env, r, Instant::now(), |s| data.map(|d| d.allocated(s)))
+        {
             Ok(g) => ok_with(proto::response_envelope::Body::CreditGrant(g)),
             Err(refused) => refused.to_response(),
         }
@@ -5961,6 +6098,10 @@ impl<S: ExecSource> SessionExec<S> {
         if let Some(px::target_identity::Kind::IdentityMapping(t)) = target {
             return self.identity_mapping(env, d, t, scope, received_at);
         }
+        // S4.7 (WP-D3-07): nor does a folder-security operation (the namespace's folder records)
+        if let Some(px::target_identity::Kind::FolderSecurity(t)) = target {
+            return self.folder_security(env, d, t, scope, received_at);
+        }
         // S4.6 writer locks: a kind 15 token has its own admission (verify_writer_lock), never the object rows
         if let Some(px::target_identity::Kind::WriterLock(t)) = target {
             return self.writer_lock(env, d, t, scope, received_at);
@@ -5978,7 +6119,8 @@ impl<S: ExecSource> SessionExec<S> {
                 px::target_identity::Kind::Bucket(_)
                 | px::target_identity::Kind::Principal(_)
                 | px::target_identity::Kind::WriterLock(_)
-                | px::target_identity::Kind::IdentityMapping(_),
+                | px::target_identity::Kind::IdentityMapping(_)
+                | px::target_identity::Kind::FolderSecurity(_),
             )
             | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);

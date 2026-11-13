@@ -273,6 +273,10 @@ pub enum ScopePurpose {
     /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
     /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
     IdentityAdmin = 15,
+    /// (S4.7, WP-D3-07) CP-019's folder-security administration: the FolderSecurity `0x40` and SecurityDescriptor
+    /// `0x41` reads and writes, the (b2) guard bump of the nearest explicit ancestor's `0x40` record or of
+    /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
+    FolderSecurityAdmin = 16,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -331,6 +335,22 @@ pub const IDENTITY_ADMIN_OPS: [OperationCode; 4] = [
     OP_GET_IDENTITY_MAPPING,
     OP_DELETE_IDENTITY_MAPPING,
     OP_LIST_IDENTITY_MAPPINGS,
+];
+/// (S4.7, WP-D3-07, pilot allocation; 65-68 are the identity-mapping operations) SEAM-07 §3.9 `PutFolderSecurity`
+/// (69; `PUT /{bucket}?x-nv-stx-folder-security=<prefix>`): an nv-stx extension of the S3 surface, served by nv-stx-lb
+/// to the namespace owner only, the operation a `FolderSecurityAdmin` scope carries for a folder-security create or
+/// replace. Equal to the kernel's `op::PUT_FOLDER_SECURITY`; the SEAM-07 §3.9 row is owed in the daily docs PR.
+pub const OP_PUT_FOLDER_SECURITY: OperationCode = OperationCode(69);
+/// (S4.7) `GetFolderSecurity` (70; `GET /{bucket}?x-nv-stx-folder-security=<prefix>`): likewise, one exact prefix's
+/// record and descriptor.
+pub const OP_GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
+/// (S4.7) `DeleteFolderSecurity` (71; `DELETE /{bucket}?x-nv-stx-folder-security=<prefix>`): likewise, for its delete.
+pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
+/// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
+pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
+    OP_PUT_FOLDER_SECURITY,
+    OP_GET_FOLDER_SECURITY,
+    OP_DELETE_FOLDER_SECURITY,
 ];
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
@@ -502,6 +522,28 @@ impl MetadataScope {
         ))
     }
 
+    /// (S4.7, WP-D3-07) The `FolderSecurityAdmin` scope of a folder-security operation: every field from the
+    /// kernel-minted `ctx`, as [`MetadataScope::for_identity_admin`] takes them. The kernel mints such a context only
+    /// after the namespace decision allowed the caller to administer the namespace (lb, owner-only; interim: owner;
+    /// `namespace.security-admin` replaces it when namespace role bindings land). The bucket and the exact prefix are
+    /// the request's, resolved by CP-019 inside this scope's namespace only.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is one of [`FOLDER_SECURITY_OPS`].
+    pub fn for_folder_security_admin(ctx: &RequestContext) -> Result<Self, MdError> {
+        let op = ctx.operation();
+        // SEAM-03 INV-MD-02: a FolderSecurityAdmin scope exists only for the three folder-security operations of a
+        // kernel-minted context; any other operation's context never opens one
+        if !FOLDER_SECURITY_OPS.contains(&op) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::build(
+            Self::parts_of(ctx),
+            ScopePurpose::FolderSecurityAdmin,
+            Some(op),
+        ))
+    }
+
     /// (WP-D0-13 task 6, basic CP-017) The `GcPlanning` scope of the reclamation that follows a committed overwrite or
     /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
@@ -607,6 +649,7 @@ impl MetadataScope {
             None => ScopePurpose::ObjectIo,
             Some(OP_CREATE_PRINCIPAL) => ScopePurpose::PrincipalAdmin,
             Some(op) if IDENTITY_ADMIN_OPS.contains(&op) => ScopePurpose::IdentityAdmin,
+            Some(op) if FOLDER_SECURITY_OPS.contains(&op) => ScopePurpose::FolderSecurityAdmin,
             Some(_) => ScopePurpose::BucketAdmin,
         };
         Self::build(
@@ -1176,6 +1219,7 @@ read_set_key!(
     ManifestPageKey,
     RecordDirectoryKey,
     RecordOwnerKey,
+    RecordPinKey,
 );
 
 impl ReadSetKey for VersionReleaseRowKey {
@@ -1310,6 +1354,48 @@ impl Record for RecordOwner {
             }
             .encode_in(ns)?,
         ))
+    }
+}
+
+/// RecordPin family tag (§3.4.4 `0x23`).
+pub const FAMILY_RECORD_PIN: u8 = 0x23;
+
+/// RecordPin `0x23` key (§3.4.4, §3.15; S4.2 task 4): `0x23 ‖ record_id ‖ pin_kind ‖ holder`, plain (not grouped), so a
+/// sweep holding only the record ID finds every pin of the record under one prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordPinKey {
+    pub record: RecordId,
+    pub kind: crate::records::record_directory::PinKind,
+    /// The holder's 16-byte ID, of the kind `kind` names (never all zero).
+    pub holder: [u8; 16],
+}
+
+impl ReadSetKey for RecordPinKey {
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.record.as_bytes())?;
+        k.u8(self.kind as u8);
+        k.id(&self.holder)?;
+        Ok(())
+    }
+}
+
+impl Record for crate::records::record_directory::RecordPin {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    const SCHEMA_ID: u16 = crate::records::record_directory::RECORD_PIN_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION;
+    type Key = RecordPinKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
     }
 }
 
@@ -2138,6 +2224,8 @@ impl crate::records::bucket_limits::BucketLimitsDocument {
 pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
 /// The UsageCounterShard family tag (§3.4.4 `0x61`; SEAM-21 §3.7.2).
 pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
+/// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
+pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
 
 /// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
 /// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
@@ -2395,6 +2483,113 @@ impl Record for crate::records::identity_mapping::SidLookup {
             crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION,
         )?;
         Ok(bodies::decode_body(body)?)
+    }
+}
+
+/// The FolderSecurity family tag (§3.4.4, §3.6.10; SEAM-14 §3.14; S4.7, WP-D3-07).
+pub const FAMILY_FOLDER_SECURITY: u8 = 0x40;
+/// The SecurityDescriptor family tag (§3.4.4, §3.6.10; SEAM-14 §3.14; S4.7, WP-D3-07).
+pub const FAMILY_SECURITY_DESCRIPTOR: u8 = 0x41;
+
+/// FolderSecurity `0x40` key (§3.4.4): `(bucket_id, exact_prefix:esc)`. `a`, `a/` and `a/b` are three keys (MVP §13
+/// L985). `Debug` shows the prefix's length only (a prefix is tenant data).
+#[derive(Clone, PartialEq, Eq)]
+pub struct FolderSecurityKey {
+    pub bucket: BucketId,
+    pub prefix: Vec<u8>,
+}
+
+impl core::fmt::Debug for FolderSecurityKey {
+    // SEAM-18 INV-TEL-10: a folder prefix is tenant data; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderSecurityKey")
+            .field("bucket", &self.bucket)
+            .field("prefix_len", &self.prefix.len())
+            .finish()
+    }
+}
+
+impl ReadSetKey for FolderSecurityKey {
+    const FAMILY: u8 = FAMILY_FOLDER_SECURITY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: an empty or over-long exact prefix never forms a key (the bucket root is BucketPolicy's)
+        if !crate::records::folder_security::is_exact_prefix(&self.prefix) {
+            return Err(MdCodecError::KeyMalformed("folder prefix is not 1..=1024 bytes").into());
+        }
+        k.id(self.bucket.as_bytes())?.esc(&self.prefix);
+        Ok(())
+    }
+}
+
+read_set_key!(FolderSecurityKey);
+
+/// SecurityDescriptor `0x41` key (§3.4.4): `(descriptor_id)`, a SEAM-02 `DescriptorId` (0x00D7) storage minted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecurityDescriptorKey {
+    pub descriptor: nv_stx_types::id::DescriptorId,
+}
+
+impl ReadSetKey for SecurityDescriptorKey {
+    const FAMILY: u8 = FAMILY_SECURITY_DESCRIPTOR;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.descriptor.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(SecurityDescriptorKey);
+
+impl Record for crate::records::folder_security::FolderSecurity {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_FOLDER_SECURITY;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION;
+    type Key = FolderSecurityKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
+impl Record for crate::records::folder_security::SecurityDescriptorBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SECURITY_DESCRIPTOR;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION;
+    type Key = SecurityDescriptorKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<SecurityDescriptorKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the descriptor it is stored under; a row naming another is refused
+        let id: [u8; 16] = self.descriptor_id.as_slice().try_into().map_err(|_| {
+            MdCodecError::ValueMalformed("descriptor descriptor_id is not 16 bytes")
+        })?;
+        let descriptor = nv_stx_types::id::DescriptorId::from_bytes(id).map_err(|_| {
+            MdCodecError::ValueMalformed("descriptor descriptor_id is not a DescriptorId")
+        })?;
+        Ok(Some(SecurityDescriptorKey { descriptor }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        match self.self_key()? {
+            Some(k) => Ok(Some(k.encode_in(ns)?)),
+            None => Ok(None),
+        }
     }
 }
 

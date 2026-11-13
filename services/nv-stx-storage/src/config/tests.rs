@@ -950,6 +950,41 @@ fn s627_the_bed_build_takes_bed_stripe_record_or_batch() {
     assert!(e.to_string().contains(BED_STRIPE_KEY), "{e}");
 }
 
+/// S5.13 spans v2 follow-up, DENY half: a build without `bed-config-source` refuses `[metadata] bed_span_spool_mib`
+/// as an unknown key (exit 78), so a product config can never size the span spool.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s513_bed_span_spool_mib_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-span-spool");
+    v["metadata"]["bed_span_spool_mib"] = json!(8);
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S5.13 spans v2 follow-up, bed build: `bed_span_spool_mib = 8` makes the span file rotate at 8 MiB; absent is the
+/// compiled 2 MiB; 0 and 33 are refused, never clamped.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s513_the_bed_build_sizes_the_span_spool_in_mib() {
+    let mut v = values("span-spool");
+    v["metadata"]["bed_span_spool_mib"] = json!(8);
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").bed_span_file_cap,
+        8 << 20
+    );
+    assert_eq!(
+        parse_t(&file(values("span-spool-absent"), ROLE))
+            .expect("valid")
+            .bed_span_file_cap,
+        crate::exec::spans::SPAN_FILE_CAP
+    );
+    for bad in [0, 33] {
+        let mut v = values("span-spool-bad");
+        v["metadata"]["bed_span_spool_mib"] = json!(bad);
+        let e = parse_t(&file(v, ROLE)).expect_err("out of range");
+        assert!(e.to_string().contains(BED_SPAN_SPOOL_KEY), "{e}");
+    }
+}
+
 /// PILOT per-namespace GET digest switch, outside a bed build: `[namespace_profiles]` is an unknown key (exit 78), so a
 /// product config can never turn the digest off.
 #[cfg(not(feature = "bed-config-source"))]
@@ -1123,14 +1158,30 @@ fn s627_drive_writers_is_on_by_default() {
     }
 }
 
-/// S6.27 (the PUT copy-cut): `put_zero_copy` is OFF when absent, so a start without it runs today's copying PUT path.
-/// ALLOW: `true` and `false` both load as given. DENY: a wrongly typed value refuses the start (exit 78), never read as
-/// either.
+/// S6.27 (the PUT copy-cut; XO GO of 13 November 2026 after two x86 A/Bs, and the XO ruling on #2086 the same day):
+/// `put_zero_copy` is ON when absent in an x86_64 build, so a start without it takes the copy-cut PUT path, and OFF
+/// when absent in an aarch64 (BF3) build until an aarch64 A/B is measured. ALLOW: `true` and `false` both load as given
+/// on every arch (an explicit `false` keeps the copying path). DENY: a wrongly typed value refuses the start (exit 78),
+/// never read as either.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627_put_zero_copy_is_off_by_default() {
+fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     let d = parse_t(&file(values("pzc-default"), ROLE)).expect("the default config starts");
-    assert!(!d.put_zero_copy, "put_zero_copy must default off");
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        d.put_zero_copy,
+        "put_zero_copy must default on in an x86_64 build"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        !d.put_zero_copy,
+        "put_zero_copy must default off in an aarch64 build until it is measured there"
+    );
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    assert!(
+        !d.put_zero_copy,
+        "put_zero_copy must default off on an unmeasured arch"
+    );
     for on in [true, false] {
         let mut v = values("pzc-set");
         v[PUT_ZERO_COPY_KEY] = json!(on);

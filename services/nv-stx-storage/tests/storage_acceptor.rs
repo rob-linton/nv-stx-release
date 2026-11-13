@@ -473,8 +473,8 @@ fn a_second_hello_is_refused() {
 
 #[test]
 fn a_session_beyond_the_cap_is_closed_at_once() {
-    // storage's `acceptor::MAX_SESSIONS` (D9-4c: 40, for the lb's exec pool of 32)
-    const CAP: usize = 40;
+    // storage's `acceptor::MAX_SESSIONS` (D9-4c: 40, for the lb's exec pool of 32; q114: 56 on a generic host)
+    const CAP: usize = if cfg!(feature = "generic") { 56 } else { 40 };
     with_storage("nine", |rpc, _, _| {
         // CAP connections that never send HELLO hold every session slot (each until its 5 s deadline)
         let held: Vec<_> = (0..CAP).map(|_| support::lb::Conn::open(rpc)).collect();
