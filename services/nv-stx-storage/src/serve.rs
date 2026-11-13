@@ -783,6 +783,8 @@ pub(crate) async fn product_prestart(
                 if let Some(ack) = &bench {
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
+                    // q79 slice 3: multi-record one-sync, off unless the product key turns it on
+                    ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -893,6 +895,7 @@ async fn start_and_serve(
         ack.set_group_publication(cfg.object_meta_group_publication);
         // E5b tail run: the bed's publication hold file, absent unless the bed sets it
         ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
+        ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;

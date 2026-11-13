@@ -562,13 +562,7 @@ where
         // the whole object with no candidates and confidence 0 (a hint, never authority; the LB uses the head fields and
         // selects any eligible worker). The root page is verified above; storage's GET reads the full manifest under
         // its own snapshot (SEAM-05 §3.21), and the token seals the real page count
-        if root.page_count > 1 {
-            // SEAM-04 INV-PF-33: the root's shape agrees with the page count: a multi-page manifest has an Interior
-            // root (page_level ≥ 1, which the page decoder ties to the Interior form); a Leaf or Part root naming more
-            // pages is malformed state (the converse, an Interior root of a one-page manifest, is refused below)
-            if !matches!(p.entries, Entries::Interior(_)) {
-                return Err(malformed());
-            }
+        let hint_only = || -> Result<_, MdError> {
             let summary = PageSummary {
                 page: 0,
                 logical_start: 0,
@@ -576,7 +570,16 @@ where
                 candidates: Vec::new(),
                 layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
             };
-            return Ok((vec![summary], 0, root.page_count));
+            Ok((vec![summary], 0, root.page_count))
+        };
+        if root.page_count > 1 {
+            // SEAM-04 INV-PF-33: the root's shape agrees with the page count: a multi-page manifest has an Interior
+            // root (page_level ≥ 1, which the page decoder ties to the Interior form); a Leaf or Part root naming more
+            // pages is malformed state (the converse, an Interior root of a one-page manifest, is refused below)
+            if !matches!(p.entries, Entries::Interior(_)) {
+                return Err(malformed());
+            }
+            return hint_only();
         }
         let entries = match (&p.entries, p.assembly) {
             (Entries::Leaf(entries), false) => entries.clone(),
@@ -605,6 +608,7 @@ where
                 )
                 .await?;
                 let mut leaves = Vec::new();
+                let mut paged = false;
                 for (index, page) in pages.into_iter().enumerate() {
                     let bytes = page.ok_or_else(malformed)?;
                     // SEAM-04 INV-PF-33: a part root is reached only through its assembly entry, and is checked against
@@ -614,9 +618,18 @@ where
                             .map_err(|_| malformed())?;
                     match part_page.entries {
                         Entries::Leaf(es) => leaves.extend(es),
-                        // a part of more than one page is outside the skeleton subset, as is the object's own
+                        // q79 C7 (nv-stx's SEAM-05 ruling Q1, one level only): a part over 16 records has an Interior
+                        // root over leaf pages of its own manifest; its holders are not read here (a hint, never
+                        // authority), and storage's GET descends it under its own snapshot
+                        Entries::Interior(_) if part_page.page_level == 1 => paged = true,
+                        // any other part root form is outside the skeleton subset
                         _ => return Err(disabled()),
                     }
+                }
+                // SEAM-03 INV-MD-33 OD-MD-29: an assembly with a paged part is served as a multi-page manifest is,
+                // page-0 hints only (one summary, no candidates, confidence 0)
+                if paged {
+                    return hint_only();
                 }
                 leaves
             }

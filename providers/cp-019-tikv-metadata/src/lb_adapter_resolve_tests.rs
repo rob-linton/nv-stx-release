@@ -1657,6 +1657,47 @@ fn preserve_an_assembled_object_resolves_through_its_parts() {
     }
 }
 
+/// q79 C7 (review H1; nv-stx's SEAM-05 ruling Q1, one level only): an assembled object whose part 1 is a part over 16
+/// records (an Interior root at level 1 over leaf pages of its own manifest) resolves as a multi-page manifest does:
+/// its head fields, one page-0 summary with no candidates and confidence 0 (HEAD, DELETE and a versioned GET reach
+/// storage, which descends the part). DENY: a part root above level 1 stays `ERR_FEATURE_DISABLED`, never a deeper read.
+#[test]
+fn c7_an_assembled_object_with_a_paged_part_resolves_with_page_0_hints_only() {
+    let fx = fixture();
+    let p2 = part_page(&a(), [0x42; 16], RECORD_2, 1_500);
+    let paged = |level: u8| {
+        encode_manifest_page(
+            &ManifestPageV1 {
+                manifest_id: [0x41; 16],
+                page_level: level,
+                ..interior_root(&a(), 2_500)
+            },
+            AuthTagPolicy::Absent,
+        )
+        .unwrap()
+    };
+    let p1 = paged(1);
+    let (o, parts) = assembled(&[p1.clone(), p2.clone()], &[Some(p1), Some(p2.clone())]);
+    let plan = ask(&adapter(&fx, store_with_parts(o, parts)), &lb(), &req()).unwrap();
+    assert_eq!(plan.logical_length, 4_000);
+    assert_eq!(plan.pages.len(), 1);
+    let pg = &plan.pages[0];
+    assert_eq!((pg.page, pg.logical_start, pg.logical_len), (0, 0, 4_000));
+    assert!(
+        pg.candidates.is_empty(),
+        "no placement hints for a paged part"
+    );
+    assert_eq!(plan.confidence, 0);
+
+    let deep = paged(2);
+    let (o, parts) = assembled(&[deep.clone(), p2.clone()], &[Some(deep), Some(p2)]);
+    assert_eq!(
+        ask(&adapter(&fx, store_with_parts(o, parts)), &lb(), &req()),
+        Err(err::ERR_FEATURE_DISABLED),
+        "a part root above level 1"
+    );
+}
+
 /// D37: an assembled object's read plan takes 5 store round trips: the context, head, version and release row in two
 /// batch rounds, then the root page, the part pages and the directory rows (one batch each). Its 10 records were 10
 /// serial reads before #962 and 8 after; a 448-part object's pages add only their batches (4 at `PAGE_VALUE_MAX`). A

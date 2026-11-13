@@ -3110,3 +3110,206 @@ fn s625f_g_double_feed_delivery_moves_only_its_own_cursor_forward() {
         "nothing written by the refusals"
     );
 }
+
+// ---- S4.2 task 4 slice 3: the §3.15 reuse-pin transaction (`record_pins::pin_record`) through the double ----
+
+use crate::record_pins::{PinRequest, pin_record};
+use crate::records::record_directory::{PinKind, RecordOwner, RecordPin};
+
+const PINNED: u8 = 0x61;
+
+fn pin_req(holder: u8, live_generation: u64, expires_ns: Option<i64>) -> PinRequest {
+    PinRequest {
+        record: RecordId::from_bytes([PINNED; 16]).unwrap(),
+        kind: PinKind::Version,
+        holder: [holder; 16],
+        live_generation,
+        created_ns: 10,
+        expires_ns,
+    }
+}
+
+/// Commits `entry` as record `PINNED`'s directory entry and, with `owner`, its RecordOwner `0x2B` row.
+fn seed_pinnable(mem: &Mem, s: &MetadataScope, entry: &RecordDirectoryEntry, owner: bool) {
+    block_on(async {
+        let mut t = mem
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.put(&dir_key(PINNED), entry).unwrap();
+        if owner {
+            t.put(
+                &RecordOwnerKey {
+                    record: RecordId::from_bytes([PINNED; 16]).unwrap(),
+                },
+                &RecordOwner {
+                    record_id: vec![PINNED; 16],
+                    bucket_id: vec![0x4B; 16],
+                    key: b"layout/object".to_vec(),
+                    generation: vec![0x47; 16],
+                    staging_lease: vec![0x4C; 16],
+                },
+            )
+            .unwrap();
+        }
+        t.commit(None).await.unwrap();
+    });
+}
+
+/// One committed transaction: `pin_record(req)` then commit.
+fn pin_once(mem: &Mem, s: &MetadataScope, req: &PinRequest) -> Result<(), MdError> {
+    block_on(async {
+        let mut t = mem.begin(s, TxnOptions::publication(s.deadline())).await?;
+        pin_record(&mut t, req).await?;
+        t.commit(None).await.map(|_| ())
+    })
+}
+
+fn read_back<R: Record>(mem: &Mem, s: &MetadataScope, k: &R::Key) -> Option<R> {
+    block_on(async {
+        let mut t = mem
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.get::<R>(k).await.unwrap().map(|v| v.record)
+    })
+}
+
+fn pin_key(holder: u8) -> RecordPinKey {
+    RecordPinKey {
+        record: RecordId::from_bytes([PINNED; 16]).unwrap(),
+        kind: PinKind::Version,
+        holder: [holder; 16],
+    }
+}
+
+/// ALLOW: a pin at the entry's live generation writes the entry (`pin_count_hint + 1`) and the RecordPin row; the same
+/// holder's second pin renews its row without counting twice; another holder counts.
+#[test]
+fn pin_record_writes_the_entry_and_the_pin_row() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    seed_pinnable(&mem, &s, &directory_entry(PINNED), true);
+    pin_once(&mem, &s, &pin_req(0x47, 1, Some(20))).unwrap();
+    let entry = read_back::<RecordDirectoryEntry>(&mem, &s, &dir_key(PINNED)).unwrap();
+    assert_eq!(entry.pin_count_hint, 1);
+    assert_eq!(entry.live_generation, 1, "a pin never moves the generation");
+    assert_eq!(
+        read_back::<RecordPin>(&mem, &s, &pin_key(0x47)).unwrap(),
+        RecordPin {
+            live_generation_at_pin: 1,
+            created_ns: 10,
+            expires_ns: Some(20),
+        }
+    );
+    // the same holder again: renewed, not counted twice
+    pin_once(&mem, &s, &pin_req(0x47, 1, Some(30))).unwrap();
+    let entry = read_back::<RecordDirectoryEntry>(&mem, &s, &dir_key(PINNED)).unwrap();
+    assert_eq!(entry.pin_count_hint, 1);
+    assert_eq!(
+        read_back::<RecordPin>(&mem, &s, &pin_key(0x47))
+            .unwrap()
+            .expires_ns,
+        Some(30)
+    );
+    // a second holder
+    pin_once(&mem, &s, &pin_req(0x48, 1, None)).unwrap();
+    let entry = read_back::<RecordDirectoryEntry>(&mem, &s, &dir_key(PINNED)).unwrap();
+    assert_eq!(entry.pin_count_hint, 2);
+}
+
+/// DENY: another live generation, a record that is not `Protected`, a record with no owner row and an invalid pin
+/// body are refused, and nothing is written.
+#[test]
+fn pin_record_refuses_a_record_it_cannot_pin() {
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    // another live generation (the record was retired or flipped since the writer read it)
+    let mem = Mem::default();
+    seed_pinnable(&mem, &s, &directory_entry(PINNED), true);
+    let before = mem.rows.lock().unwrap().clone();
+    for g in [0, 2] {
+        assert_eq!(
+            code(&pin_once(&mem, &s, &pin_req(0x47, g, None)).unwrap_err()),
+            md::MD_CONFLICT,
+            "generation {g}"
+        );
+    }
+    // an invalid body (expiry not after creation) at the right generation
+    assert_eq!(
+        code(&pin_once(&mem, &s, &pin_req(0x47, 1, Some(10))).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(*mem.rows.lock().unwrap(), before, "nothing written");
+    // UnderProtected and Retiring (XO ruling: Protected only)
+    for state in [ProtectionState::UnderProtected, ProtectionState::Retiring] {
+        let mem = Mem::default();
+        let e = RecordDirectoryEntry {
+            protection_state: state as i32,
+            // a Retiring entry carries the GcSnapshot timestamp it was found unreachable at (§3.15)
+            retiring_since_ts: (state == ProtectionState::Retiring).then_some(5),
+            ..directory_entry(PINNED)
+        };
+        seed_pinnable(&mem, &s, &e, true);
+        assert_eq!(
+            code(&pin_once(&mem, &s, &pin_req(0x47, 1, None)).unwrap_err()),
+            md::MD_CONFLICT,
+            "{state:?}"
+        );
+        assert!(read_back::<RecordPin>(&mem, &s, &pin_key(0x47)).is_none());
+    }
+    // no RecordOwner row: no such record in this namespace
+    let mem = Mem::default();
+    seed_pinnable(&mem, &s, &directory_entry(PINNED), false);
+    assert_eq!(
+        code(&pin_once(&mem, &s, &pin_req(0x47, 1, None)).unwrap_err()),
+        md::MD_CONFLICT
+    );
+}
+
+/// SEAM-03 INV-MD-43: a pin and a retire that overlap write the same entry, so the second to commit conflicts, in
+/// either order.
+#[test]
+fn pin_record_and_a_retire_on_the_same_entry_never_both_commit() {
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    for pin_first in [true, false] {
+        let mem = Mem::default();
+        seed_pinnable(&mem, &s, &directory_entry(PINNED), true);
+        block_on(async {
+            let mut pin = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let mut retire = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            pin_record(&mut pin, &pin_req(0x47, 1, None)).await.unwrap();
+            let e = retire
+                .get_for_update::<RecordDirectoryEntry>(&dir_key(PINNED))
+                .await
+                .unwrap()
+                .unwrap()
+                .record;
+            retire
+                .put(
+                    &dir_key(PINNED),
+                    &RecordDirectoryEntry {
+                        protection_state: ProtectionState::Retiring as i32,
+                        live_generation: 2,
+                        retiring_since_ts: Some(5),
+                        ..e
+                    },
+                )
+                .unwrap();
+            let (first, second) = if pin_first {
+                (pin.commit(None).await, retire.commit(None).await)
+            } else {
+                (retire.commit(None).await, pin.commit(None).await)
+            };
+            assert!(first.is_ok(), "pin_first {pin_first}");
+            assert_eq!(code(&second.unwrap_err()), md::MD_CONFLICT);
+        });
+        let pinned = read_back::<RecordPin>(&mem, &s, &pin_key(0x47)).is_some();
+        assert_eq!(pinned, pin_first, "the pin row exists only if the pin won");
+    }
+}

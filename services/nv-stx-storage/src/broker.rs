@@ -50,6 +50,22 @@ use crate::config::STORAGE_BROKER_SOCKET;
 pub(crate) const MAX_CONNECTIONS: usize = 8;
 /// The longest one broker call may run.
 pub(crate) const CALL_BOUND: Duration = Duration::from_secs(1);
+/// The longest one version count may run (S4.2 C2): a count scans a whole bucket. It is longer than the broker's own
+/// deadline for the count (CP-019's 6 s), so the count ends there and releases its snapshot lease before this bound
+/// cancels it, and shorter than the agent's 9 s wait (under its 10 s request deadline), so the agent always sees this
+/// host's answer, a deadline refusal included.
+pub(crate) const COUNT_CALL_BOUND: Duration = Duration::from_secs(8);
+
+/// The bound of the call `body` asks for: [`COUNT_CALL_BOUND`] for a version count, [`CALL_BOUND`] for anything else
+/// (a body that does not decode is refused within the short bound).
+pub(crate) fn bound_for(body: &[u8]) -> Duration {
+    match nv_stx_metadata::broker::decode_request(body) {
+        Ok(r) if matches!(r.op, nv_stx_metadata::broker::BrokerOp::CountVersions(_)) => {
+            COUNT_CALL_BOUND
+        }
+        _ => CALL_BOUND,
+    }
+}
 /// The longest one read or write on a connection may block (an idle connection is closed after it).
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
