@@ -6096,16 +6096,29 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         let _warm = (self.host.warm.as_ref())
             .filter(|_| matches!(kind, TargetKind::Put | TargetKind::Part))
             .map(super::warm::WarmWorker::arm);
+        // S2.10 b1: a write's span ID is drawn before it runs, so a publication it leaves to a publisher thread (one-sync)
+        // records its line under it; other kinds draw only when kept, as before
+        let early = (attached
+            && matches!(
+                kind,
+                TargetKind::Put | TargetKind::Part | TargetKind::Complete
+            ))
+        .then(super::spans::span_id)
+        .flatten();
+        super::spans::set_publish_parent(
+            early.map(|id| super::spans::PublishSpan::new(&self.host.spans, env, id)),
+        );
         super::spans::open();
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
+        super::spans::set_publish_parent(None);
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
         // D36 / SEAM-18 §3.14: nothing is formatted for a span that is not recorded
         let Some(start_ns) = start_ns.filter(|_| super::spans::keep(env, &answer)) else {
             return answer;
         };
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let span = super::spans::span_id();
+        let span = early.or_else(super::spans::span_id);
         self.host.spans.record(&super::spans::dispatch_lines(
             env, op, start_ns, took, span, &answer, &children,
         ));
