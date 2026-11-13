@@ -1079,18 +1079,32 @@ mod tests {
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"
         );
-        // the first ProductDispatch row's path is gone with it, and its feature is planned, not implemented
+        // the first ProductDispatch row's path is gone with it, and the row never makes its feature implemented: API-B14
+        // with only its ProductDispatch row is planned; its served row (the KMS relay, #2233) makes it
+        // implemented-unqualified
         assert!(
             doc["paths"]
                 .get("/v1/namespaces/{namespace_id}/security-profile")
                 .is_none()
         );
-        let b14 = features(&HostFacts::complete())
-            .unwrap()
-            .into_iter()
-            .find(|f| f.feature_id == "API-B14")
-            .expect("API-B14 has a registry row, so it is reported");
-        assert_eq!(b14.state, FeatureState::Planned);
+        let b14 = |routes: &[crate::route::RouteSpec]| {
+            features_of(COVERAGE_MANIFEST, routes, &HostFacts::complete())
+                .unwrap()
+                .into_iter()
+                .find(|f| f.feature_id == "API-B14")
+                .expect("API-B14 has a registry row, so it is reported")
+                .state
+        };
+        let without_served_b14: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| {
+                r.feature != "API-B14" || matches!(r.class, RouteClass::ProductDispatch { .. })
+            })
+            .copied()
+            .collect();
+        assert!(without_served_b14.iter().any(|r| r.feature == "API-B14"));
+        assert_eq!(b14(&without_served_b14), FeatureState::Planned);
+        assert_eq!(b14(ROUTES), FeatureState::ImplementedUnqualified);
         assert_eq!(doc["openapi"], "3.1.0");
     }
 
