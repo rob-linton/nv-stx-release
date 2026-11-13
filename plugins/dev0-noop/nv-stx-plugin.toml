@@ -1,0 +1,18 @@
+# Author manifest (SEAM-16 §3.4.1) of `dev0-noop` (DEV-0-REAL-FOUNDATION.md WP-D0-02 step 5: the unsigned valid
+# development plugin, manifest v1, empty schema, publisher `dev-local`); `nv-stx-plugin pack` derives manifest.json.
+[package]
+name      = "nv-stx-dev0-noop"
+version   = "0.1.0"
+publisher = "dev-local"        # unsigned development package (SEAM-19 §3.14): production refuses it (WP-D0-12 step 8)
+class     = "bucket-plugin"
+sdk-abi   = "1"                # nvwk/1
+entry     = "bin/nv-stx-dev0-noop"
+
+# One optional observer that only acknowledges: it never vetoes an acknowledged PUT (SEAM-16 INV-EXT-24), and a
+# bucket binding of it adds no gate to the PUT path.
+[hooks]
+"object.committed" = { bundle = "observe", required = false }
+
+# It calls no host method, so it requests no capability (SEAM-16 §3.14).
+[capabilities]
+request = []

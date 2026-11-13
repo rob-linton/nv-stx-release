@@ -373,25 +373,30 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
     assert_ne!(a, b, "two draws are distinct");
 }
 
-/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; 192 slots of it (D9-4c: 32 streams, each
-/// reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB; 4 read runtime
-/// workers; 16 store reads in flight.
+/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; on the card 192 slots of it (D9-4c: 32
+/// streams, each reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB;
+/// on a generic host (q114) 288 slots for 48 streams, 1152 MiB; 4 read runtime workers; 16 store reads in flight.
 #[test]
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
     assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
     assert_eq!(GET_READAHEAD, 4);
     assert_eq!(GET_READ.readahead, GET_READAHEAD);
-    assert_eq!(GET_POOL.slots, 192);
-    assert_eq!(GET_POOL_BYTES, 768 << 20);
-    assert_eq!(GET_READ.max_streams, 32);
+    let (slots, bytes, streams) = if cfg!(feature = "generic") {
+        (288, 1152 << 20, 48)
+    } else {
+        (192, 768 << 20, 32)
+    };
+    assert_eq!(GET_POOL.slots, slots);
+    assert_eq!(GET_POOL_BYTES, bytes);
+    assert_eq!(GET_READ.max_streams, streams);
     assert_eq!(READ_WORKERS.get(), 4);
     assert_eq!(GET_READ.read_workers, 16);
 }
 
 /// Rule (SEAM-18 §3.12.1, the SEAM-18 owner's ruling of 8 November 2026): the GET read path's
-/// exported stages declare their most work at once, the workers plus the 32 streams whose one-window
-/// GETs read in place: read 16 + 32 = 48.
+/// exported stages declare their most work at once, the workers plus the streams whose one-window
+/// GETs read in place: on the card read 16 + 32 = 48; on a generic host (q114) 16 + 48 = 64.
 #[test]
 fn the_get_read_stages_declare_workers_plus_streams() {
     use nv_stx_object_io::pipeline::read::ReadMeters;
@@ -407,7 +412,11 @@ fn the_get_read_stages_declare_workers_plus_streams() {
         .iter()
         .map(|s| s.concurrency.get())
         .collect();
-    assert_eq!(declared, vec![48, 2 + 32, 1 + 32, 1 + 32]);
+    let streams = if cfg!(feature = "generic") { 48 } else { 32 };
+    assert_eq!(
+        declared,
+        vec![16 + streams, 2 + streams, 1 + streams, 1 + streams]
+    );
 }
 
 // ---- logging --------------------------------------------------------------------------------------------------
@@ -1347,4 +1356,176 @@ fn no_write_path_reaches_an_opened_pool() {
             );
         }
     }
+}
+
+/// q114 (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature)
+/// streams 48 concurrent GETs from a 288-slot (1152 MiB) pool and accepts 56 sessions, for the lb's 48 exec sessions and
+/// its 4 META-only ones; the BlueField card stays at 32 streams, 192 slots (768 MiB) and 40 sessions until a card A/B.
+/// Both profiles are pinned in every build, and this build to its own.
+#[test]
+fn the_generic_host_profile_streams_48_gets_and_the_card_32() {
+    assert_eq!((get_streams(true), get_streams(false)), (48, 32));
+    let generic = cfg!(feature = "generic");
+    assert_eq!(GET_STREAMS, if generic { 48 } else { 32 });
+    assert_eq!(GET_READ.max_streams, GET_STREAMS);
+    assert_eq!(GET_POOL.slots, if generic { 288 } else { 192 });
+    assert_eq!(GET_POOL_BYTES, if generic { 1152 << 20 } else { 768 << 20 });
+    assert_eq!(crate::acceptor::MAX_SESSIONS, if generic { 56 } else { 40 });
+}
+
+// ---- C0 (q79 note 2 review M1): no reclaimer while a configured pool is not open --------------------------------
+
+/// C0: counts the exec server's `hosted` calls: the only caller of `spawn_reclaimer` (`exec/serve.rs`), which it runs
+/// after the start's crash replay has finished.
+#[cfg(feature = "data-path")]
+struct CountingSink(Arc<AtomicUsize>);
+
+#[cfg(feature = "data-path")]
+impl crate::exec::serve::DataSink for CountingSink {
+    fn hosted(
+        &self,
+        _: Arc<dyn std::any::Any + Send + Sync>,
+        _: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// C0 DENY (q79 design note 2, review M1; lane nv-stx's flip blocker on #2186). The feared loss: a node whose
+/// carrier pool stays unopened past `RECLAIM_DELAY` while its reclaimer sweeps the other pools would take a v5
+/// carrier's earlier records there as row-less orphans. It cannot happen. With one of two configured pools refused, the
+/// open pass is `NotOpen` (all or none), so the exec server is never handed the store: its `hosted` (the reclaimer's
+/// only spawn site, after the replay) runs zero times, past the product `RECLAIM_DELAY` on the paused clock, and the
+/// refused pool is not retried in this process. The pool comes back only through a restart, whose start replays every
+/// pool before its reclaimer starts.
+#[cfg(feature = "data-path")]
+#[tokio::test(start_paused = true)]
+async fn c0_a_configured_pool_held_back_past_the_reclaim_delay_never_starts_the_reclaimer() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Refuse)]);
+    let (disc, _) = Disc::new(0, pcie(&[A, B]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A, B]),
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+            ],
+            OWN,
+            Handle::current(),
+        ),
+        host: GetHost::new(NoMeta, Handle::current())
+            .with_drive_writers(true)
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    };
+    let past = crate::exec::reclaim::RECLAIM_DELAY + Duration::from_secs(60);
+    let r = run_until(&mut o, 2, past).await;
+    assert!(r.elapsed >= past, "harness: the run outlived the delay");
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert_eq!(
+        hosted.load(Ordering::SeqCst),
+        0,
+        "the exec server, and so its reclaimer, never started"
+    );
+    assert_eq!(
+        (calls.of(A), calls.of(B)),
+        (1, 1),
+        "the refused pool is not retried in-process"
+    );
+}
+
+/// C0 ALLOW: with both configured pools open the exec server is handed the store once, so the reclaimer (spawned there
+/// after the replay) does start on a healthy node.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_with_every_configured_pool_open_the_exec_server_and_its_reclaimer_start() {
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = get_opening(
+        &[(A, Act::Open), (B, Act::Open)],
+        &[A, B],
+        GetHost::new(NoMeta, Handle::current())
+            .with_drive_writers(true)
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    );
+    let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    assert_eq!(hosted.load(Ordering::SeqCst), 1);
+}
+
+/// C0 DENY (review H1 on the first C0 head): a pool registered to this node (its row) whose mount is missing from the
+/// configured mounts (`node.toml` `pools` drifted from the bed file or catalog) would never open while the pass read
+/// all-open, so the replay would skip it and the reclaimer would sweep the other pools' row-less records of its
+/// carriers. It keeps the role not open and the exec server unstarted, past `RECLAIM_DELAY`; the configured pool's
+/// `open` still ran (the pass logs every refusal), the unconfigured one is never opened.
+#[cfg(feature = "data-path")]
+#[tokio::test(start_paused = true)]
+async fn c0_a_registered_pool_missing_from_the_configured_mounts_never_starts_the_reclaimer() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A, B]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[B]),
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+            ],
+            OWN,
+            Handle::current(),
+        ),
+        host: GetHost::new(NoMeta, Handle::current())
+            .with_drive_writers(true)
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    };
+    let past = crate::exec::reclaim::RECLAIM_DELAY + Duration::from_secs(60);
+    let r = run_until(&mut o, 1, past).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert_eq!(
+        hosted.load(Ordering::SeqCst),
+        0,
+        "no exec server, no reclaimer"
+    );
+    assert_eq!((calls.of(A), calls.of(B)), (0, 1));
+}
+
+/// C0 ALLOW: another node's row whose mount this node does not configure (a multi-node bed file or catalog lists every
+/// node's pools) is not this node's pool: with its own pool configured and open the role is ready and the exec server
+/// (and its reclaimer) start.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_another_nodes_unconfigured_row_still_lets_this_node_start() {
+    let (lc, _, _) = Lc::new(&[(A, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut other = row(C, 3, AttachmentClass::DpuPcie);
+    other.node_id = [9; 16];
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A]),
+            vec![row(A, 1, AttachmentClass::DpuPcie), other],
+            OWN,
+            Handle::current(),
+        ),
+        host: GetHost::new(NoMeta, Handle::current())
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    };
+    let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    assert_eq!(hosted.load(Ordering::SeqCst), 1);
 }

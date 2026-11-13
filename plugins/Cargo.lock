@@ -78,6 +78,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-dev0-noop"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-plugin-sdk",
+ "nv-stx-plugin-sdk-macros",
+]
+
+[[package]]
+name = "nv-stx-m0-sample-validator"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-plugin-sdk",
+ "nv-stx-plugin-sdk-macros",
+]
+
+[[package]]
 name = "nv-stx-pdk-probe"
 version = "0.1.0"
 dependencies = [

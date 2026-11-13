@@ -284,6 +284,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         page: Some(pb::SearchPage::default()),
         refused: err::ERR_INTERNAL.get(),
         indexes: None,
+        counts: None,
     };
     assert!(decode_answer(&both.encode_to_vec()).is_err());
     // a page and an index list together, and an index list beside a refusal
@@ -291,20 +292,76 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
         page: Some(pb::SearchPage::default()),
         refused: 0,
         indexes: Some(pb::IndexList::default()),
+        counts: None,
     };
     assert!(decode_answer(&page_and_list.encode_to_vec()).is_err());
     let list_and_refusal = pb::BrokerAnswer {
         page: None,
         refused: err::ERR_INTERNAL.get(),
         indexes: Some(pb::IndexList::default()),
+        counts: None,
     };
     assert!(decode_answer(&list_and_refusal.encode_to_vec()).is_err());
     let odd = pb::BrokerAnswer {
         page: None,
         refused: 0x8000_0001,
         indexes: None,
+        counts: None,
     };
     assert!(decode_answer(&odd.encode_to_vec()).is_err());
+    // S4.2 C1: counts beside a page or a refusal, and counts read at timestamp 0
+    let counts = || pb::VersionCounts {
+        bucket_id: vec![7; 16],
+        snapshot_ts: 9,
+        versions: 3,
+        delete_markers: 1,
+    };
+    let page_and_counts = pb::BrokerAnswer {
+        page: Some(pb::SearchPage::default()),
+        refused: 0,
+        indexes: None,
+        counts: Some(counts()),
+    };
+    assert!(decode_answer(&page_and_counts.encode_to_vec()).is_err());
+    let counts_and_refusal = pb::BrokerAnswer {
+        page: None,
+        refused: err::ERR_INTERNAL.get(),
+        indexes: None,
+        counts: Some(counts()),
+    };
+    assert!(decode_answer(&counts_and_refusal.encode_to_vec()).is_err());
+    let at_zero = pb::BrokerAnswer {
+        page: None,
+        refused: 0,
+        indexes: None,
+        counts: Some(pb::VersionCounts {
+            snapshot_ts: 0,
+            ..counts()
+        }),
+    };
+    assert!(decode_answer(&at_zero.encode_to_vec()).is_err());
+    let zero_bucket = pb::BrokerAnswer {
+        page: None,
+        refused: 0,
+        indexes: None,
+        counts: Some(pb::VersionCounts {
+            bucket_id: vec![0; 16],
+            ..counts()
+        }),
+    };
+    assert!(decode_answer(&zero_bucket.encode_to_vec()).is_err());
+    let good = pb::BrokerAnswer {
+        page: None,
+        refused: 0,
+        indexes: None,
+        counts: Some(counts()),
+    };
+    match decode_answer(&good.encode_to_vec()).unwrap() {
+        BrokerAnswer::Counts(c) => {
+            assert_eq!((c.snapshot_ts, c.versions, c.delete_markers), (9, 3, 1));
+        }
+        _ => panic!("counts decoded as another answer"),
+    }
     // a hit with an empty key or an over-long ETag
     let mut w = pb::BrokerAnswer::decode(encode_answer(&page).unwrap().as_slice()).unwrap();
     w.page.as_mut().unwrap().hits[0].etag = vec![b'e'; ETAG_MAX + 1];
