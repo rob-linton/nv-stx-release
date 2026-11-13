@@ -954,7 +954,8 @@ pub(crate) fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
     }
 }
 
-/// Steps 5-8: `node.toml`, the preset's BOM, the probe snapshot and the preflight. Returns `node.toml`'s
+/// Steps 5-8: `node.toml`, the preset and its BOM, the probe snapshot, the preflight and the preset fit check
+/// (SEAM-19 §3.8, §3.12). Returns `node.toml`'s
 /// `[management] bind` and `cluster_bind` addresses and the admitted platform facts.
 pub(crate) fn preflight(
     a: &ServeArgs,
@@ -967,7 +968,7 @@ pub(crate) fn preflight(
         .unwrap_or_else(|| PathBuf::from(preset::PRODUCTION_SHARE_DIR));
     #[cfg(not(feature = "bed-probe-root"))]
     let share = PathBuf::from(preset::PRODUCTION_SHARE_DIR);
-    let bom =
+    let resolved =
         preset::resolve(&share, &loaded.config.resources.preset).map_err(StartupError::Preset)?;
     #[cfg(feature = "bed-probe-root")]
     let prober = match &a.probe_root {
@@ -980,7 +981,9 @@ pub(crate) fn preflight(
     let prober = probe::PlatformProber::production();
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
     // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
-    let (_node, platform) = facts::admit(&bom, &snapshot)?;
+    let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
+    preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
     // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
     // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
     // SEAM-11 INV-TOP-43: nothing is probed at request time

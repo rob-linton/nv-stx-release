@@ -5655,15 +5655,17 @@ fn import_dir_stages_the_pin_then_the_profile_and_installs_nothing() {
     assert_eq!(run.accepted, 6);
     for (i, art) in [(0, &a), (3, &p)] {
         let hex = &art.digest["sha256:".len()..];
+        let whole = &digest_text(&art.bytes)["sha256:".len()..];
+        // S4.26 F1: the keys bind the artifact digest, the whole stream's SHA-256 and its size, as sent on the wire
+        let tail = format!("{}_{}_{}", &hex[..32], &whole[..32], art.bytes.len());
         assert_eq!(
             header(&run.heads[i], "idempotency-key"),
-            Some(format!("ik_nvstxctl_r_{}", &hex[..32]).as_str())
+            Some(format!("ik_nvstxctl_r_{tail}").as_str())
         );
         assert_eq!(
             header(&run.heads[i + 2], "idempotency-key"),
-            Some(format!("ik_nvstxctl_c_{}", &hex[..32]).as_str())
+            Some(format!("ik_nvstxctl_c_{tail}").as_str())
         );
-        let whole = &digest_text(&art.bytes)["sha256:".len()..];
         assert_eq!(
             header(&run.heads[i + 1], "nv-stx-chunk-sha256"),
             Some(whole)
