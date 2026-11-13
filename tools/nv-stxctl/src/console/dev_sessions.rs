@@ -9,6 +9,9 @@
 //! - `console dev sessions show <ds>`: `GET /dev/v1/sessions/{ds}`.
 //! - `console dev sessions stop <ds>`: `POST /dev/v1/sessions/{ds}/stop` `{}`. Only the session's creator may stop it;
 //!   a repeat (or an already stopped session) answers the session unchanged.
+//! - `console dev sessions readiness <ds>`: `GET /dev/v1/sessions/{ds}/readiness`, each session card's five readiness
+//!   states (core installed, card registered, development enabled, development channel authenticated, data stack
+//!   ready), as the console sees them now.
 //! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
 //!   console records the session's next workspace generation; the card side stays `pending` until the card frame
 //!   exists. Each call is a new generation; a created or active session only.
@@ -40,6 +43,8 @@ const STOP_SUFFIX: &str = "/stop";
 /// The `D/reset` and `D/reseed` suffixes.
 const RESET_SUFFIX: &str = "/reset";
 const RESEED_SUFFIX: &str = "/reseed";
+/// The `D/readiness` suffix.
+const READINESS_SUFFIX: &str = "/readiness";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
 const MAX_CARDS: usize = 16;
 const MAX_OPERATIONS: usize = 64;
@@ -57,8 +62,8 @@ pub(crate) const FLAGS: [&str; 5] = [
 ];
 
 const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
-                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `stop <ds>`, `reset <ds>` and \
-                     `reseed <ds>`";
+                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `readiness <ds>`, `stop <ds>`, \
+                     `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +80,8 @@ pub(crate) enum DevSessionsCommand {
     Reset(String),
     /// `reseed <ds>`.
     Reseed(String),
+    /// `readiness <ds>`.
+    Readiness(String),
 }
 
 /// A checked `create` request.
@@ -200,6 +207,7 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["stop", ds] => DevSessionsCommand::Stop(session_id(ds)?),
         ["reset", ds] => DevSessionsCommand::Reset(session_id(ds)?),
         ["reseed", ds] => DevSessionsCommand::Reseed(session_id(ds)?),
+        ["readiness", ds] => DevSessionsCommand::Readiness(session_id(ds)?),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -216,6 +224,11 @@ pub(crate) fn run(
     let (path, body, lost) = match d {
         DevSessionsCommand::List => (DEV_SESSIONS_PATH.to_owned(), None, None),
         DevSessionsCommand::Show(ds) => (format!("{DEV_SESSIONS_PATH}/{ds}"), None, None),
+        DevSessionsCommand::Readiness(ds) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{READINESS_SUFFIX}"),
+            None,
+            None,
+        ),
         DevSessionsCommand::Create(x) => {
             let mut v = serde_json::json!({
                 "cards": x.cards,

@@ -179,6 +179,24 @@ fn main() -> ExitCode {
         Err(e) => return usage(&e),
     };
     let t_direct = t.direct.is_some();
+    // the staging preflight: a timed PUT that cannot hold its staged bodies is refused by name before any request
+    // (fail closed when MemAvailable cannot be read), never killed mid-run with no record
+    let staged = driver::staged_bytes(c.mode, t_direct, c.concurrency, c.size);
+    if staged > 0 {
+        let avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| driver::mem_available(&m));
+        let why = match avail {
+            Some(a) => driver::stage_refusal(staged, a),
+            None => Some(
+                "harness: no MemAvailable in /proc/meminfo for the PUT staging preflight".into(),
+            ),
+        };
+        if let Some(why) = why {
+            eprintln!("s3-load: NO DATA: {why}");
+            return ExitCode::from(3);
+        }
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
