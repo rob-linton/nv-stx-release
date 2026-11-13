@@ -38,7 +38,8 @@
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. Steps 1-3 and 6 are shared.
+//! `install.rs`; `install_unit` (S1.4 (a)) checks the epoch the same way and then writes the unit's preset drop-in
+//! (`preset_dropin.rs`). Steps 1-3 and 6 are shared.
 //!
 //! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
 //! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
@@ -886,10 +887,20 @@ fn unit_dir(h: &Host) -> Result<OwnedFd, Refusal> {
     dir.ok_or_else(|| Refusal::refused("the unit directory path is empty"))
 }
 
-/// Writes `<unit>.d/50-nv-stx.conf` beside the units: every component of the unit directory ([`unit_dir`]) and the
-/// `.d/` directory must be root-owned and not group- or other-writable; the file is root 0644, written through a
-/// temporary name and renamed.
+/// Writes `<unit>.d/50-nv-stx.conf` beside the units ([`write_dropin_named`]).
 fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
+    write_dropin_named(h, unit, DROPIN, text)
+}
+
+/// Writes `<unit>.d/<file>` beside the units: every component of the unit directory ([`unit_dir`]) and the `.d/`
+/// directory must be root-owned and not group- or other-writable; the file is root 0644, written through a temporary
+/// name, `fsync`ed, renamed, and the directory `fsync`ed. `unit` and `file` are compiled names, never request text.
+pub(crate) fn write_dropin_named(
+    h: &Host,
+    unit: &str,
+    file: &str,
+    text: &str,
+) -> Result<(), Refusal> {
     let trusted = |fd: &OwnedFd, what: &str| trusted_dir(h, fd, what);
     let units = unit_dir(h)?;
     let d = format!("{unit}.d");
@@ -899,7 +910,7 @@ fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
     }
     let dir = fsview::open_dir(&units, &d).map_err(|e| errno(&d, e))?;
     trusted(&dir, &d)?;
-    queue::write_atomic(&dir, DROPIN, text.as_bytes(), 0o644, None)
+    queue::write_atomic(&dir, file, text.as_bytes(), 0o644, None)
 }
 
 /// Reads the current `<unit>.d/50-nv-stx.conf`, or `None` when there is none yet.
@@ -919,7 +930,7 @@ fn read_dropin(h: &Host, unit: &str) -> Result<Option<Vec<u8>>, Refusal> {
     Ok(Some(bytes))
 }
 
-fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
+pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
     match s? {
         ChildStatus::Exited(0) => Ok(()),
         other => Err(Refusal::transient(format!(
@@ -1022,6 +1033,8 @@ fn act(
         } => epoch_current(req, journal).and_then(|()| {
             install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
         }),
+        HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
+            .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
     }
 }
 

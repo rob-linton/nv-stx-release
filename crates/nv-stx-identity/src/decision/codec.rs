@@ -68,6 +68,9 @@ const K_SOFTWARE: u64 = 35;
 const K_SCOPE: u64 = 36;
 const K_CONFIG_GENERATION: u64 = 37;
 const K_DEVELOPMENT_EPOCH: u64 = 38;
+/// S5.6-3a slice 1c (nv-stx7's terms, XO ruling of 13 November 2026): the SEAM-11 `InstanceId` of the admitted
+/// (node_id, role) assignment, kind 2 only.
+const K_INSTANCE_ID: u64 = 39;
 
 const COMMON_REQUIRED: [u64; 20] = [
     K_VERSION,
@@ -103,6 +106,8 @@ const SERVICE_REQUIRED: [u64; 9] = [
     K_CONFIG_GENERATION,
     K_DEVELOPMENT_EPOCH,
 ];
+/// Optional on a service decision: older bed fixtures omit key 39.
+const SERVICE_OPTIONAL: [u64; 1] = [K_INSTANCE_ID];
 
 /// `mode` (key 20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +260,10 @@ pub struct ServiceTerms {
     pub config_generation: u64,
     /// Key 38: must equal the node floor; production decisions require `mode` production.
     pub development_epoch: u64,
+    /// Key 39 (optional): the SEAM-11 `InstanceId` of the admitted (node_id, role) assignment, set by the verifier
+    /// only from the authoritative Instance record, never from the requester. Never all zero. A TCP `storage.rpc` peer
+    /// is admitted only with it (nv-stx-lb's session check).
+    pub instance_id: Option<[u8; 16]>,
 }
 
 /// A device (kind 1) or service (kind 2) admission decision.
@@ -262,7 +271,7 @@ pub struct ServiceTerms {
 pub struct AdmissionDecision {
     /// Keys 1-23.
     pub common: DecisionCommon,
-    /// Keys 30-38, present exactly for a service decision.
+    /// Keys 30-39, present exactly for a service decision.
     pub service: Option<ServiceTerms>,
 }
 
@@ -472,6 +481,12 @@ fn check_rules(d: &AdmissionDecision) -> Result<(), DecisionError> {
     {
         return Err(DecisionError::Malformed("cert_serial over 20 bytes"));
     }
+    // SEAM-02 INV-DM-24: an InstanceId is never all zero, so key 39 names an instance or is absent
+    if let Some(s) = &d.service
+        && s.instance_id == Some([0u8; 16])
+    {
+        return Err(DecisionError::Malformed("instance_id all zero"));
+    }
     Ok(())
 }
 
@@ -569,6 +584,9 @@ pub fn encode_payload(d: &AdmissionDecision) -> Result<DValue, DecisionError> {
             (uint(K_CONFIG_GENERATION), uint(s.config_generation)),
             (uint(K_DEVELOPMENT_EPOCH), uint(s.development_epoch)),
         ]);
+        if let Some(i) = &s.instance_id {
+            m.push((uint(K_INSTANCE_ID), bytes(i)));
+        }
     }
     Ok(DValue::Map(m))
 }
@@ -788,6 +806,10 @@ pub fn decode_payload(payload: &DValue) -> Result<AdmissionDecision, DecisionErr
     if kind != 1 && kind != 2 {
         return Err(DecisionError::UnsupportedKind);
     }
+    // key 39 binds a service instance; a device decision admits no service, so carrying it is malformed
+    if kind == 1 && f.get(K_INSTANCE_ID).is_some() {
+        return Err(DecisionError::Malformed("instance_id on a device decision"));
+    }
     // SEAM-13 INV-ID-37: every key must be one v1 defines for this kind; nothing unknown is skipped.
     for (k, _) in entries {
         let DValue::Uint(k) = k else {
@@ -795,7 +817,7 @@ pub fn decode_payload(payload: &DValue) -> Result<AdmissionDecision, DecisionErr
         };
         let known = COMMON_REQUIRED.contains(k)
             || COMMON_OPTIONAL.contains(k)
-            || (kind == 2 && SERVICE_REQUIRED.contains(k));
+            || (kind == 2 && (SERVICE_REQUIRED.contains(k) || SERVICE_OPTIONAL.contains(k)));
         if !known {
             return Err(DecisionError::UnknownKey);
         }
@@ -877,6 +899,13 @@ pub fn decode_payload(payload: &DValue) -> Result<AdmissionDecision, DecisionErr
             scope: as_scope(f.req(K_SCOPE)?)?,
             config_generation: f.uint(K_CONFIG_GENERATION)?,
             development_epoch: f.uint(K_DEVELOPMENT_EPOCH)?,
+            // exactly 16 bytes (a 15- or 17-byte value is malformed); all zero is refused by check_rules below
+            instance_id: match f.get(K_INSTANCE_ID) {
+                None => None,
+                Some(v) => Some(
+                    as_b16(v).map_err(|_| DecisionError::Malformed("instance_id not bstr 16"))?,
+                ),
+            },
         })
     } else {
         None
