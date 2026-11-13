@@ -5,7 +5,7 @@
 //! verification); its answer goes back as the RESPONSE.
 //!
 //! - **Routes.** The package upload routes, the core-upgrade plan, start and view (`crate::mgmt::upgrades`, group
-//!   `core_upgrade`), `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) and `GET /v1/system/trust`
+//!   `core_upgrade`), the service-upgrade plan, start and view (group `core_upgrade`), `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) and `GET /v1/system/trust`
 //!   (`system.trust.get`, group `observe`; nv-stx3's SEAM-17/23 ruling C1-C4) are delegable (SEAM-17 registry); a
 //!   row the registry marks delegable with no dispatcher here is `ERR_UNSUPPORTED`, never served some other way.
 //!   `PUT /v1/system/trust` is never delegable, so check 6 refuses it before this module.
@@ -35,6 +35,12 @@
 //!   (origin `console_channel`, initiator the binding ID): only an artifact its own delegate uploaded, checked before
 //!   the artifact is looked up; any other is the concealed 404. A refusal carries its code only, so the
 //!   `EXT_PACKAGE_REFERENCED` problem's `installations` param does not cross the channel.
+//! - **Service upgrades** (S1.10, SEAM-17 §3.12): `POST /v1/system/service-upgrades`, `POST …/{upgrade_id}/start`
+//!   and `GET …/{upgrade_id}` (group `core_upgrade`; the list and `/cancel` are not delegable) are served by
+//!   `package::service_upgrades::serve`, the local routes' own handler, as the delegate (origin `console_channel`,
+//!   audited as the console channel). The delegate reads and starts only an upgrade its own binding planned: another
+//!   principal's (a node administrator's or another binding's) or an unknown one is the same concealed 404 (SEAM-17
+//!   INV-MGT-09).
 //! - **Operations** (S2.2 task 5b): `GET /v1/operations/{operation_id}` (group `observe`) answers the local route's
 //!   body for the delegate only, never as a node administrator: a binding reads only the operations its own console
 //!   delegate initiated; any other is the concealed 404.
@@ -61,8 +67,9 @@ use super::delegation::{HttpCall, refusal};
 use crate::mgmt::installations;
 use crate::mgmt::local::{Headers, Refusal};
 use crate::mgmt::operations::OPERATIONS_PATH;
-use crate::mgmt::package::{self, PackageHost, staged_remove};
+use crate::mgmt::package::{self, PackageHost, service_upgrades, staged_remove};
 use crate::mgmt::session::{Answer, Head};
+use crate::mgmt::upgrade_audit::{Origin as UpgradeOrigin, UpgradeActor};
 
 /// The domain separator of [`delegate_principal`].
 const DELEGATE_DOMAIN: &[u8] = b"nv-stx/con/console-delegate/v1\0";
@@ -91,6 +98,8 @@ pub(crate) async fn http(
     }
     let uploads = call.path == UPLOADS_PATH || call.path.starts_with(&format!("{UPLOADS_PATH}/"));
     let upgrades = crate::mgmt::upgrades::is_route(call.method, &call.path);
+    // S1.10: the native-dependency service-upgrade plan, start and view (group core_upgrade)
+    let service_upgrades = service_upgrades::is_route(call.method, &call.path);
     let config = call.method == "GET" && call.path == CONFIG_PATH;
     // S2.2 task 5b: the installation create and update (group installations) and one operation's view (observe)
     let installs = installations::is_route(call.method, &call.path)
@@ -108,6 +117,7 @@ pub(crate) async fn http(
     let staged = staged_remove::is_route(call.method, &call.path);
     if !uploads
         && !upgrades
+        && !service_upgrades
         && !config
         && !installs
         && !staged
@@ -219,6 +229,23 @@ pub(crate) async fn http(
             &request_id,
         )
         .await;
+        return response(request_id, answer);
+    }
+    // S1.10: the native-dependency service-upgrade plan, start and view as the console delegate, through the local
+    // routes' own serve (group core_upgrade only, checked again here, fail closed). Never admin: the delegate sees and
+    // starts only an upgrade its own binding planned; another principal's is the absent one's concealed 404
+    if service_upgrades {
+        if call.group != ActionGroup::CoreUpgrade {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        let by = UpgradeActor {
+            principal: owner,
+            origin: UpgradeOrigin::Channel,
+            request: request_id,
+        };
+        let (head, body) = channel_head(call);
+        let mut reader: &[u8] = &body;
+        let answer = service_upgrades::serve(&mut reader, head, &by, false, p).await;
         return response(request_id, answer);
     }
     // the kind's group: the reserve's body, else the owner's session (a foreign or absent one is left to the route,
