@@ -49,11 +49,14 @@ pub enum ExtError {
     RpcVersionUnsupported,
     /// `EXT_WORKER_UNAUTHENTICATED` (SEAM-16 0.3)
     WorkerUnauthenticated,
+    /// `EXT_LEASE_FENCED` (S3.4): the job's lease expired or its fence advanced, so the coordinator's durable record
+    /// refused this attempt's heartbeat or checkpoint (SEAM-16 §3.18; registered in `ext.v1.toml`, ordinal 18).
+    LeaseFenced,
 }
 
 impl ExtError {
     /// Every variant, in declaration order.
-    pub const ALL: [ExtError; 21] = [
+    pub const ALL: [ExtError; 22] = [
         ExtError::FeatureNotInstalled,
         ExtError::ProviderMissing,
         ExtError::ProviderUnavailable,
@@ -75,6 +78,7 @@ impl ExtError {
         ExtError::WorkerResourceExceeded,
         ExtError::RpcVersionUnsupported,
         ExtError::WorkerUnauthenticated,
+        ExtError::LeaseFenced,
     ];
 
     /// The §6.1 code name.
@@ -101,6 +105,7 @@ impl ExtError {
             ExtError::WorkerResourceExceeded => "EXT_WORKER_RESOURCE_EXCEEDED",
             ExtError::RpcVersionUnsupported => "EXT_RPC_VERSION_UNSUPPORTED",
             ExtError::WorkerUnauthenticated => "EXT_WORKER_UNAUTHENTICATED",
+            ExtError::LeaseFenced => "EXT_LEASE_FENCED",
         }
     }
 

@@ -43,7 +43,7 @@ pub(crate) const SEND_BUFFER_LIMIT: usize = 16 * 1024;
 /// 1 MiB window goes to the socket in one write instead of 64 (one per 16 KiB record). It is raised only for the GET's
 /// answer and set back to [`SEND_BUFFER_LIMIT`] when the answer returns, whatever its outcome; bytes reach it only from
 /// a streaming GET body, and each streaming body holds one exec session, so the lb holds at most
-/// `exec_sessions` (≤ `MAX_EXEC_SESSIONS`, 32) × 1 MiB in these buffers, whatever the connection count.
+/// `exec_sessions` (≤ `MAX_EXEC_SESSIONS`: 32 on the card, 48 on a generic host) × 1 MiB in these buffers, whatever the connection count.
 #[cfg_attr(
     not(feature = "provider-cp-021"),
     allow(

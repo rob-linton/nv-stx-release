@@ -10,6 +10,11 @@
 //! to the fsp01 r3 BOM (the DMI part-number form), and `empty-core@1`, still bound to r2 (a revision is immutable,
 //! SEAM-19 §5). Every other
 //! selection, and every host the selected preset's BOM does not admit, is refused.
+//!
+//! The preset is read whole (`nv_stx_config::preset::ResourcePreset`, §3.8), and [`fit`] is the §3.12 "preset fit
+//! check" after the BOM preflight: a budgeted preset is checked against the node's MemTotal and online CPUs, and an
+//! unfit one stops the start with exit 78 and `DEP_PRESET_UNFIT` before READY. The shipped `empty-core` presets carry
+//! no budget: their fit is not evaluated (logged, never a pass) and nothing more is read.
 
 use std::fmt;
 use std::fs::File;
@@ -18,7 +23,10 @@ use std::path::Path;
 
 use nv_stx_config::bom::{BomExpectation, BoundBomError, load_bound};
 use nv_stx_config::bootstrap::PresetRef;
-use nv_stx_config::preset::{PresetBinding, PresetFileError};
+use nv_stx_config::preset::{FitOutcome, Observed, PresetFileError, ResourcePreset, check_fit};
+
+use super::StartupError;
+use super::probe::{MissingFacts, PlatformProber};
 
 /// The production directory holding `presets/` and `bom/` (SEAM-19 §3.9, 0.29).
 pub(crate) const PRODUCTION_SHARE_DIR: &str = "/usr/lib/nv-stx/core/share";
@@ -119,11 +127,20 @@ fn read_bounded(path: &Path, max: u64) -> Result<String, ReadFailure> {
     String::from_utf8(bytes).map_err(|_| ReadFailure::NotUtf8)
 }
 
-/// Resolves `preset` to the BOM it binds, under `share` (production: [`PRODUCTION_SHARE_DIR`]).
+/// The selected preset, read whole, and the BOM it binds.
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    /// The `nv-stx.resource-preset.v1` record.
+    pub(crate) preset: ResourcePreset,
+    /// The BOM its `bom` digest selects.
+    pub(crate) bom: BomExpectation,
+}
+
+/// Resolves `preset` to its record and the BOM it binds, under `share` (production: [`PRODUCTION_SHARE_DIR`]).
 ///
 /// # Errors
 /// [`PresetError`] for every gap; the service exits 78 naming it.
-pub(crate) fn resolve(share: &Path, preset: &PresetRef) -> Result<BomExpectation, PresetError> {
+pub(crate) fn resolve(share: &Path, preset: &PresetRef) -> Result<Resolved, PresetError> {
     let id = preset.to_string();
     // PresetRef admits only `[a-z0-9-]` names and a decimal revision, so the file name cannot leave `presets/`
     let text = read_bounded(
@@ -137,7 +154,7 @@ pub(crate) fn resolve(share: &Path, preset: &PresetRef) -> Result<BomExpectation
             why: other.describe(),
         },
     })?;
-    let binding = PresetBinding::from_json(&text).map_err(|e: PresetFileError| {
+    let record = ResourcePreset::from_json(&text).map_err(|e: PresetFileError| {
         PresetError::PresetInvalid {
             preset: id.clone(),
             why: e.to_string(),
@@ -145,15 +162,15 @@ pub(crate) fn resolve(share: &Path, preset: &PresetRef) -> Result<BomExpectation
     })?;
     // the BOM is the one bound to the SELECTED preset (SEAM-19 §3.27); a file naming another preset (its `id`
     // differing from the selection and the file-name stem) is refused
-    if binding.id != id {
+    if record.id != id {
         return Err(PresetError::PresetInvalid {
             preset: id,
             // `{:?}`: the value comes from the file and may hold control characters (/check-security L2)
-            why: format!("its `id` is {:?}", binding.id),
+            why: format!("its `id` is {:?}", record.id),
         });
     }
-    // `binding.bom` is 64 lowercase hex (checked by PresetBinding), so the file name cannot leave `bom/`
-    let digest = binding.bom;
+    // `record.bom` is 64 lowercase hex (checked by ResourcePreset), so the file name cannot leave `bom/`
+    let digest = record.bom.clone();
     let bom_text = read_bounded(
         &share.join("bom").join(format!("{digest}.json")),
         MAX_BOM_BYTES,
@@ -169,9 +186,66 @@ pub(crate) fn resolve(share: &Path, preset: &PresetRef) -> Result<BomExpectation
             why: other.describe(),
         },
     })?;
-    load_bound(&bom_text, &digest).map_err(|error| PresetError::BomInvalid {
+    let bom = load_bound(&bom_text, &digest).map_err(|error| PresetError::BomInvalid {
         preset: id,
         digest,
         error,
+    })?;
+    Ok(Resolved {
+        preset: record,
+        bom,
     })
+}
+
+/// The fact names [`fit`] reports when a node fact it needs has no value.
+pub(crate) const FACT_MEM_TOTAL: &str = "/proc/meminfo MemTotal";
+/// See [`FACT_MEM_TOTAL`].
+pub(crate) const FACT_ONLINE_CPUS: &str = "/sys/devices/system/cpu/online";
+
+/// The §3.12 preset fit check (SEAM-19 §3.8), run after the BOM preflight and before READY. A budgeted preset reads
+/// MemTotal and the online CPUs from `prober` (a missing one is [`StartupError::Facts`], exit 78, never a default);
+/// an unbudgeted one reads nothing and is logged as not evaluated. `hosted` is `node.toml`'s `[providers] hosted`.
+///
+/// # Errors
+/// [`StartupError::Facts`] (78) when a budgeted preset's node facts are unknowable; [`StartupError::Unfit`] (78,
+/// `DEP_PRESET_UNFIT`) naming every broken rule.
+pub(crate) fn fit(
+    preset: &ResourcePreset,
+    prober: &PlatformProber,
+    hosted: &[String],
+) -> Result<FitOutcome, StartupError> {
+    let observed = if preset.is_budgeted() {
+        match (prober.mem_total_bytes(), prober.online_cpus()) {
+            (Ok(ram_bytes), Ok(online_cpus)) => Some(Observed {
+                ram_bytes,
+                online_cpus,
+            }),
+            (ram, cpus) => {
+                let facts = [(FACT_MEM_TOTAL, ram.err()), (FACT_ONLINE_CPUS, cpus.err())]
+                    .into_iter()
+                    .filter_map(|(name, e)| e.map(|e| (name, e)))
+                    .collect();
+                return Err(StartupError::Facts(MissingFacts { facts }));
+            }
+        }
+    } else {
+        None
+    };
+    // SEAM-19 INV-DEP-27: a preset whose summed budgets do not fit the node never starts a role
+    let outcome = check_fit(preset, observed.as_ref(), hosted).map_err(StartupError::Unfit)?;
+    match &outcome {
+        FitOutcome::Unbudgeted => tracing::info!(
+            f.preset = %preset.id,
+            "agent: the preset carries no budget; fit not evaluated (not a pass)"
+        ),
+        FitOutcome::Fits(s) => tracing::info!(
+            f.preset = %preset.id,
+            f.memory_need_bytes = s.memory_need_bytes,
+            f.memory_have_bytes = s.memory_have_bytes,
+            f.cpu_quota_milli = s.cpu_quota_milli,
+            f.cpu_capacity_milli = s.cpu_capacity_milli,
+            "agent: the preset fits the node"
+        ),
+    }
+    Ok(outcome)
 }
