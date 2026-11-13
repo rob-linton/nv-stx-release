@@ -524,7 +524,7 @@ impl DevMode {
         not(test),
         allow(
             dead_code,
-            reason = "WP-D3-17: the agent's verifier client (RequestServiceAdmission relay) is the next slice"
+            reason = "WP-D3-17 L2: RequestServiceAdmission per hosted role presents this identity; L1's device attestation uses MK (crate::attest)"
         )
     )]
     pub(crate) fn agent_identity(&self) -> Result<Arc<AgentIdentity>, RootRefusal> {
