@@ -161,6 +161,9 @@ pub(crate) mod bucket_limits;
 // identity_admin)
 #[cfg(feature = "data-path")]
 pub(crate) mod identity_mapping;
+// S4.7 (WP-D3-07): the folder-security operations after admission (SEAM-08 tag 13, CP-019's folder_admin)
+#[cfg(feature = "data-path")]
+pub(crate) mod folder_security;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
 pub(crate) mod spans;

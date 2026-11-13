@@ -8,10 +8,14 @@
 //! WP-D3-15 slice 1: [`session::KmsSession`], a blocking `nvkms/1` client of the colocated KMS on `kms.local`
 //! (`kms-mtls-v1`, `HELLO`, `AcquireLease`), and [`lease::Lease`], a grant's identifiers with a `local_deadline` on
 //! the monotonic clock that nothing moves later. No key material, cache, renewal scheduler or storage wiring yet.
+//!
+//! SEAM-15 OD-KEY-07 (b), slice 1: [`secret::DekArena`], the client's locked, non-dumpable arena from the shared
+//! `nv-stx-secret-mem` crate, built fail closed and not yet used by the session.
 #![forbid(unsafe_code)]
 
 pub mod filter;
 pub mod lease;
+pub mod secret;
 pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
