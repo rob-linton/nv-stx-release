@@ -2700,17 +2700,19 @@ impl MetadataAuthority for TikvAuthority {
 }
 
 /// SEAM-05 OD-IO-05 (G2): the commits a policy writer's drain waits for when a commit's outcome is undetermined, until
-/// a reconcile settles each (`commit_settled`): every publication's own CommitId, one per marker, and a self-marked
-/// scope's CommitId when there is no marker.
-pub(crate) fn drain_held(markers: &[MarkerPut], self_marked: Option<&CommitId>) -> Vec<[u8; 16]> {
-    let first = markers
-        .first()
-        .map(|m| m.key().commit())
-        .or(self_marked.copied());
-    first
-        .into_iter()
-        .map(|c| *c.as_bytes())
-        .chain(markers.iter().skip(1).map(|m| *m.key().commit().as_bytes()))
+/// a reconcile settles each (`commit_settled`): every publication's own CommitId, one per marker, and nothing else.
+///
+/// A self-marked scope's commit with no marker (the NamespaceProfileAdmin `0xC0` append, the ClusterBootstrap latch)
+/// is never held (nv-stx5's SEAM-03 ruling (a), 13 November 2026): G2 stops an old-generation publication committing
+/// after a policy change, and such a commit is not one; its own create-only or version compare-and-set serialises it,
+/// and with no marker row nothing would ever settle it, so every later drain would wait to `MD_DEADLINE`. A
+/// self-marked scope must therefore never be a publication that reads a policy generation; if one ever is, it needs
+/// (b) instead: settle itself by a fresh read of its key and `commit_settled`, never this exclusion.
+// SEAM-03 INV-MD-60: only a marker-reconciled commit is held for the drain; an unmarked one would never be settled
+pub(crate) fn drain_held(markers: &[MarkerPut], _self_marked: Option<&CommitId>) -> Vec<[u8; 16]> {
+    markers
+        .iter()
+        .map(|m| *m.key().commit().as_bytes())
         .collect()
 }
 

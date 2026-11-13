@@ -493,11 +493,11 @@ fn drain_after_undetermined(held: &[[u8; 16]]) -> Result<(), MdError> {
     rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(300)))
 }
 
-/// KMS 2e (ii-a2), pilot review M1 of #2231 (written red before the fix, XO 13 November 2026). A self-marked commit
-/// with no marker (the NamespaceProfileAdmin 0xC0 append; the ClusterBootstrap latch) writes no publication marker,
-/// so no reconcile ever settles it: the one `commit_settled` caller is object-io's publication reconcile, which reads
-/// markers. DENY: an undetermined self-marked commit must not hold a later policy change's drain to `MD_DEADLINE` for
-/// the life of the process. PRESERVE: a publication's undetermined commit still holds it (G2, OD-IO-05).
+/// KMS 2e (ii-a2), pilot review M1 of #2231: red before the fix (MD_DEADLINE, XO 13 November 2026), green under
+/// nv-stx5's SEAM-03 ruling (a). A self-marked commit with no marker (the NamespaceProfileAdmin 0xC0 append; the
+/// ClusterBootstrap latch) writes no publication marker, so no reconcile ever settles it: the one `commit_settled`
+/// caller is object-io's publication reconcile, which reads markers. DENY: an undetermined self-marked commit does not
+/// hold a later policy change's drain. PRESERVE: a publication's undetermined commit still holds it (G2, OD-IO-05).
 #[test]
 fn kms2e_an_undetermined_self_marked_commit_does_not_hold_a_later_drain() {
     use nv_stx_metadata::authority::MarkerPut;
