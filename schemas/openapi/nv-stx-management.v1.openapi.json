@@ -651,6 +651,36 @@
         "required": ["principal_id", "login", "audience", "roles", "session"],
         "type": "object"
       },
+      "NamespaceSecurityProfileUpdate": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "properties": {
+          "encryption_default": {
+            "additionalProperties": false,
+            "properties": { "kind": { "enum": ["none", "selected"], "type": "string" } },
+            "required": ["kind"],
+            "type": "object"
+          }
+        },
+        "required": ["encryption_default"],
+        "type": "object"
+      },
+      "NamespaceSecurityProfileView": {
+        "additionalProperties": false,
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "properties": {
+          "encryption_default": {
+            "additionalProperties": false,
+            "properties": { "kind": { "enum": ["none", "selected"], "type": "string" } },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": ["namespace_id", "encryption_default", "revision"],
+        "type": "object"
+      },
       "NodeConfigExport": {
         "additionalProperties": false,
         "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present and null in v1 (no document applied; the typed document arrives with apply). Never carries a secret value: certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
@@ -3111,6 +3141,72 @@
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/security-profile": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "namespaces.security_profile.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/NamespaceSecurityProfileUpdate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NamespaceSecurityProfileView" } }
+            },
+            "description": "The namespace's security profile as recorded, with its new revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "x-nv-stx-action": "mgmt:namespaces.security_profile.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 4096,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/openapi.json": {
       "get": {
