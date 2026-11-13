@@ -1151,12 +1151,9 @@ async fn stage_chunks<Md: MetadataAuthority>(
         let event_id = req
             .staged_event_id
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let first = req
-            .chunks
-            .first()
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        gc_handoff::draft(req.ctx, event_id, first.commit_id, req.committed_at_ns, &h)
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        // a handoff that does not encode is a wiring fault, refused before any transaction
+        h.encode().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        (h, event_id)
     };
     let mut staged = Some(staged);
     let mut entries = Vec::with_capacity(chunks.len());
@@ -1172,7 +1169,10 @@ async fn stage_chunks<Md: MetadataAuthority>(
             Ok(false) => {}
             Ok(true) => {
                 let _ = txn.rollback().await;
-                if index == 0 {
+                // q79 C4 (C3 review M1): an answered PUT's handoff rides the first chunk this call stages, so chunks a late
+                // resume stages after its withdrawal was consumed retire too (a second kind-6 flip is a no-op); an
+                // unanswered PUT is never resumed, and its staged chunk 0 already carries kind 4
+                if index == 0 && !req.answered {
                     staged = None;
                 }
                 skipped.extend(c.manifest.directory.into_iter().map(|(k, _)| k));
@@ -1202,9 +1202,19 @@ async fn stage_chunks<Md: MetadataAuthority>(
                 wrote = txn.put_if_revision(k, v, None);
             }
         }
-        if let (Ok(()), Some(ev)) = (&wrote, staged.take()) {
-            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06)
-            wrote = txn.emit(ev).await.map(|_| ());
+        if let (Ok(()), Some((h, event_id))) = (&wrote, staged.take()) {
+            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06); the event names the chunk transaction that
+            // carries it
+            wrote = match gc_handoff::draft(
+                req.ctx,
+                event_id,
+                c.ids.commit_id,
+                req.committed_at_ns,
+                &h,
+            ) {
+                Some(ev) => txn.emit(ev).await.map(|_| ()),
+                None => Err(refuse(err::ERR_INTERNAL)),
+            };
         }
         if let Err(e) = wrote {
             let _ = txn.rollback().await;

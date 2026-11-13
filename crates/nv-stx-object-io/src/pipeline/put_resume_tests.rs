@@ -486,6 +486,32 @@ mod answered {
         }
     }
 
+    /// q79 C4 (C3 review M1, the XO's order of 13 November 2026): a late resume after the withdrawal and its handoffs
+    /// were consumed (chunk 0 already retired) skips chunk 0, stages chunk 1 fresh and re-emits the kind-6 handoff in
+    /// that transaction; the version is refused (chunk 0's rows are Retiring), and CP-017 then retires chunk 1 too:
+    /// nothing the late resume staged is left behind.
+    #[test]
+    fn q79_c4_a_late_resume_after_a_consumed_withdrawal_retires_its_fresh_chunks() {
+        let c = case();
+        let md = staged(&c);
+        withdraw(&md, &c, Writer::WithdrawOnly, &chunks_of(&c));
+        assert_eq!(consume(&md, &c).retired_rows, 16);
+        assert!(block_on(publish(&md, &answered_req(&c))).is_err());
+        assert!(!version(&md, &c), "no version over retired rows");
+        assert_eq!(
+            kind6(&md, &c),
+            3,
+            "the fresh chunk's transaction re-emits kind 6"
+        );
+        let late = consume(&md, &c);
+        assert!(!late.stopped);
+        assert_eq!(late.retired_rows, 4, "chunk 1's four fresh rows");
+        assert!((16..20).all(|i| {
+            read::<RecordDirectoryEntry>(&md, &c.ctx, &dir_key(&c, i))
+                .is_some_and(|r| r.record.protection_state == ProtectionState::Retiring as i32)
+        }));
+    }
+
     /// DENY (condition 3): an answered PUT that published retires nothing from its kind-6 handoff, even past an
     /// `Abandoned` marker check: the marker reads Committed and a version exists, both read in the flip transaction.
     #[test]
