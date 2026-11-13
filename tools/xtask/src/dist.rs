@@ -1462,6 +1462,67 @@ mod tests {
         assert!(audit(false, false, &[]).is_empty());
     }
 
+    /// S2.13 PR-3 (the storage/SEAM-05 owner's condition 2, 13 November 2026): dist refuses `dev-failpoints` from the
+    /// RESOLVED graph of the artifact it builds (`pipeline::tree_args`, the same `cargo tree` the pipeline's graph gate
+    /// audits), per package, not from manifest text: nv-stx-mgmt-api's `dev-failpoints` is refused wherever it came
+    /// from, so another crate's edge that unifies it into a release graph is caught though the root sets nothing.
+    /// DENY: a graph where only nv-stx-mgmt-api resolves it (the unification case), and the real graph of storage's
+    /// `dev-failpoints` build, which resolves it on both packages. ALLOW: the real `default` and `generic` graphs, which
+    /// hold nv-stx-mgmt-api (not vacuous) without it.
+    #[test]
+    fn s213_dist_refuses_mgmt_api_dev_failpoints_in_the_resolved_graph() {
+        const STORAGE: &str = "nv-stx-storage";
+        const MGMT: &str = "nv-stx-mgmt-api";
+        let refused = |nodes: &[Node]| {
+            let mut f = Findings::default();
+            audit_graph(STORAGE, "card", nodes, &layers(), &mut f);
+            let mut r = Findings::default();
+            audit_release_failpoints("release", nodes, &mut r);
+            (f, r)
+        };
+        // DENY, unification: storage's root sets only its release features; another crate's edge turned on mgmt-api's
+        let (f, r) = refused(&[n(STORAGE, &["default"]), n(MGMT, &["dev-failpoints"])]);
+        assert!(f.has(&format!("{MGMT}/dev-failpoints")), "{f:?}");
+        assert!(r.has(&format!("{MGMT}/dev-failpoints")), "{r:?}");
+        let real = |no_default: bool, feats: &[&str]| {
+            let feats: Vec<String> = feats.iter().map(|s| (*s).to_owned()).collect();
+            let mut c = Command::new("cargo");
+            c.current_dir(crate::root())
+                .args(nv_stx_build::pipeline::tree_args(
+                    STORAGE, X86_64, "normal", no_default, &feats,
+                ))
+                .arg("--offline");
+            parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+        };
+        // DENY, real: the dev build resolves mgmt-api's feature through storage's edge, and both audits refuse it
+        let g = real(false, &["dev-failpoints"]);
+        let mgmt = g
+            .iter()
+            .find(|x| x.name == MGMT)
+            .expect("harness: mgmt-api");
+        assert!(mgmt.features.iter().any(|x| x == "dev-failpoints"), "{g:?}");
+        let (f, r) = refused(&g);
+        for x in [&f, &r] {
+            assert!(x.has(&format!("{MGMT}/dev-failpoints")), "{x:?}");
+            assert!(x.has(&format!("{STORAGE}/dev-failpoints")), "{x:?}");
+        }
+        // ALLOW: the release sets dist builds (bluefield `default`, generic-host `generic`) resolve mgmt-api without it
+        for (no_default, feats) in [(false, &[][..]), (true, &["generic"][..])] {
+            let g = real(no_default, feats);
+            let mgmt = g
+                .iter()
+                .find(|x| x.name == MGMT)
+                .expect("harness: mgmt-api");
+            assert!(
+                !mgmt.features.iter().any(|x| x == "dev-failpoints"),
+                "{feats:?}: {g:?}"
+            );
+            let (f, r) = refused(&g);
+            assert!(!f.has("dev-failpoints"), "{feats:?}: {f:?}");
+            assert!(r.ok(), "{feats:?}: {r:?}");
+        }
+    }
+
     /// The real resolved graphs agree with the audit (an oracle independent of the audit's own inputs): storage's
     /// `generic` feature set resolves no NVIDIA crate, and its default set and lb's do resolve CP-015.
     #[test]

@@ -693,6 +693,23 @@ impl Flat {
                     );
                     f.s(&format!("{p}key_id"), &x.key_id);
                 }
+                Some(Details::MgtDevFault(x)) => {
+                    let p = f.m("details.mgt_dev_fault");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}action"), u64::from(x.action));
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.s(&format!("{p}failpoint"), &x.failpoint);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.u(&format!("{p}key_prefix_len"), u64::from(x.key_prefix_len));
+                    f.u(&format!("{p}expires_ms"), x.expires_ms);
+                    f.u(&format!("{p}max_hits"), x.max_hits);
+                    f.b(&format!("{p}request_id"), &x.request_id);
+                    f.u(&format!("{p}removed"), u64::from(x.removed));
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

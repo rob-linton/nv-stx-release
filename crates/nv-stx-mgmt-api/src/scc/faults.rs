@@ -22,6 +22,23 @@ use super::{Hello, ScBody, SccRefusal, SccTransport, all_zero, check_hello_ack, 
 
 /// The capability a storage role offers in `HelloAck.capabilities` when it accepts `FaultArm` and `FaultDisarm`: only
 /// a `dev-failpoints` build offers it.
+///
+/// The build split, checked by these doctests (the SEAM-17/18/19 owner's ruling of 13 November 2026, item 2): every
+/// build exports the answer side,
+/// ```
+/// use nv_stx_mgmt_api::scc::{CAP_DEV_FAULTS_V1, FaultResult, FaultState, may_relay_dev_faults};
+/// ```
+/// and a default-features build exports none of the request side (each block must fail to compile):
+#[cfg_attr(
+    not(feature = "dev-failpoints"),
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::FaultArm;\n```",
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::FaultDisarm;\n```",
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::FaultSelector;\n```",
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::FaultRequest;\n```",
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::FaultRelayError;\n```",
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::relay_fault;\n```",
+    doc = "```compile_fail\nuse nv_stx_mgmt_api::scc::check_fault_arm;\n```"
+)]
 pub const CAP_DEV_FAULTS_V1: &str = "dev.faults.v1";
 
 /// Whether the agent may send `FaultArm`/`FaultDisarm` to the role behind `ack`: only the storage role, and only when

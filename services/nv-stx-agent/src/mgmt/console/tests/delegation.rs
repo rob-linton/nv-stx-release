@@ -1790,8 +1790,10 @@ mod storage_faults {
         self, CAP_DEV_FAULTS_V1, FaultRelayError, FaultRequest, FaultResult, FaultState, HelloAck,
         Role, ScBody, SccTransport,
     };
-    use nv_stx_telemetry::audit::kinds::CON_DEV_SESSION_FAULT;
+    use nv_stx_telemetry::audit::kinds::{DEV_MODE_DISABLE, MGT_DEV_FAULT};
     use nv_stx_telemetry::audit::proto::audit_details::Details;
+    use nv_stx_telemetry::audit::proto::mode_stamp::Mode;
+    use nv_stx_telemetry::audit::proto::{AuditEvent, MgtDevFault};
     use nv_stx_types::id::{BucketId, NamespaceId};
 
     use super::*;
@@ -1824,6 +1826,10 @@ mod storage_faults {
         caps: Mutex<Vec<String>>,
         next: Mutex<Option<(FaultState, u64)>>,
         sent: Mutex<Vec<ScBody>>,
+        /// The count the next disarm-all answers (then 0: storage holds nothing more).
+        holds: Mutex<u32>,
+        /// Unreachable: every relay fails with `Unavailable` and nothing is sent.
+        down: Mutex<bool>,
     }
 
     impl Storage {
@@ -1836,6 +1842,8 @@ mod storage_faults {
                 }),
                 next: Mutex::new(None),
                 sent: Mutex::new(Vec::new()),
+                holds: Mutex::new(0),
+                down: Mutex::new(false),
             })
         }
         fn sent(&self) -> Vec<ScBody> {
@@ -1867,9 +1875,17 @@ mod storage_faults {
             request: FaultRequest,
             audit: &mut dyn FnMut() -> bool,
         ) -> Result<FaultResult, FaultRelayError> {
-            let (id, default) = match &request {
-                FaultRequest::Arm(a) => (a.id.clone(), FaultState::Armed),
-                FaultRequest::Disarm(d) => (d.id.clone(), FaultState::Disarmed),
+            if *self.down.lock().unwrap() {
+                return Err(FaultRelayError::Unavailable);
+            }
+            let (id, default, all) = match &request {
+                FaultRequest::Arm(a) => (a.id.clone(), FaultState::Armed, false),
+                FaultRequest::Disarm(d) => (d.id.clone(), FaultState::Disarmed, d.all),
+            };
+            let cleared = if all {
+                std::mem::take(&mut *self.holds.lock().unwrap())
+            } else {
+                0
             };
             let (state, hits) = self.next.lock().unwrap().take().unwrap_or((default, 0));
             let ack = HelloAck {
@@ -1886,6 +1902,7 @@ mod storage_faults {
                 id,
                 state: state as i32,
                 hits,
+                cleared,
                 ..FaultResult::default()
             };
             let mut t = Script {
@@ -1934,23 +1951,62 @@ mod storage_faults {
         card
     }
 
-    /// The card's `con.dev_session.fault` J1 records, decoded.
-    fn relay_records(card: &FaultsCard) -> Vec<nv_stx_telemetry::audit::proto::ConDevSessionFault> {
+    /// The card's J1 audit events in journal order, decoded.
+    fn audit_events(card: &FaultsCard) -> Vec<AuditEvent> {
         card.dev
             .frames()
             .iter()
             .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
-            .filter_map(|f| {
-                let d = nv_stx_telemetry::audit::decode(&f.payload).unwrap();
-                let ev = d.event();
-                (ev.kind_code == CON_DEV_SESSION_FAULT).then(|| {
-                    match ev.details.as_ref().and_then(|x| x.details.clone()) {
-                        Some(Details::ConDevSessionFault(c)) => c,
-                        other => panic!("{other:?}"),
-                    }
-                })
+            .map(|f| {
+                nv_stx_telemetry::audit::decode(&f.payload)
+                    .unwrap()
+                    .event()
+                    .clone()
             })
             .collect()
+    }
+
+    fn dev_fault(ev: &AuditEvent) -> Option<MgtDevFault> {
+        (ev.kind_code == MGT_DEV_FAULT).then(|| {
+            match ev.details.as_ref().and_then(|x| x.details.clone()) {
+                Some(Details::MgtDevFault(c)) => c,
+                other => panic!("{other:?}"),
+            }
+        })
+    }
+
+    /// The card's `mgt.dev.fault` J1 records of an arm or disarm, decoded.
+    fn relay_records(card: &FaultsCard) -> Vec<MgtDevFault> {
+        audit_events(card)
+            .iter()
+            .filter_map(dev_fault)
+            .filter(|m| m.action != 3)
+            .collect()
+    }
+
+    /// The card's `mgt.dev.fault` disarm-all records: (journal position among the audit events, the record, its
+    /// development epoch stamp).
+    fn disarm_all_records(card: &FaultsCard) -> Vec<(usize, MgtDevFault, Option<u64>)> {
+        audit_events(card)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ev)| {
+                let m = dev_fault(ev).filter(|m| m.action == 3)?;
+                let epoch = match ev.mode.as_ref().and_then(|s| s.mode.clone()) {
+                    Some(Mode::Development(d)) => Some(d.epoch),
+                    _ => None,
+                };
+                Some((i, m, epoch))
+            })
+            .collect()
+    }
+
+    /// The position of the card's first `dev.mode.disable` audit event (the Disabling transition's commit).
+    fn disable_position(card: &FaultsCard) -> usize {
+        audit_events(card)
+            .iter()
+            .position(|ev| ev.kind_code == DEV_MODE_DISABLE)
+            .expect("no disable record")
     }
 
     /// Condition 1 DENY: a storage build without dev-failpoints (its HelloAck offers no `dev.faults.v1`) gets nothing:
@@ -1987,9 +2043,12 @@ mod storage_faults {
     }
 
     /// Condition 1 DENY: a card out of Development refuses at the agent (`CON_MODE_EPOCH_STALE`) and sends no arm;
-    /// nv-stx condition 2/5: the disable itself sent storage a disarm of every entry.
+    /// nv-stx condition 2/5 and the SEAM-17/18/19 owner's item 1: the disable sent storage a disarm of every entry
+    /// BEFORE its transition was committed, while still in Development, and recorded the count storage removed in ONE
+    /// `mgt.dev.fault` disarm-all record (stamped with the Development epoch, ahead of the `dev.mode.disable` record);
+    /// the later transitions' disarm-alls removed nothing and recorded nothing.
     #[test]
-    fn s213_deny_out_of_development_and_a_disable_disarms_storage() {
+    fn s213_disable_disarms_storage_before_the_commit_then_refuses_arms() {
         let storage = Storage::new(true);
         let card = card_with("s213-mode", &storage);
         let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
@@ -1999,6 +2058,8 @@ mod storage_faults {
                 .http_status,
             200
         );
+        let epoch = card.dev.dev.state().epoch.get();
+        *storage.holds.lock().unwrap() = 1;
         card.dev
             .dev
             .disable(crate::devmode::tests::ROOT, "done")
@@ -2008,6 +2069,16 @@ mod storage_faults {
             all.iter().any(|d| d.all && d.id.is_empty()),
             "no disarm-all at the disable: {all:?}"
         );
+        let recs = disarm_all_records(&card);
+        assert_eq!(recs.len(), 1, "one record per disarm-all that removed arms");
+        let (pos, rec, stamp) = &recs[0];
+        assert_eq!((rec.removed, rec.seq, rec.key_prefix_len), (1, 0, 0));
+        assert!(rec.session_id.is_empty() && rec.request_id.is_empty());
+        assert_eq!(*stamp, Some(epoch), "sent while still in Development");
+        assert!(
+            *pos < disable_position(&card),
+            "the disarm-all was not before the disable's commit"
+        );
         let before = storage.arms().len();
         let resp = card.run(&mut a, &arm_req(2, &storage_fault(node(LAST), 2)), at);
         assert_ne!(resp.http_status, 200);
@@ -2016,6 +2087,58 @@ mod storage_faults {
             before,
             "an arm left a card out of development"
         );
+    }
+
+    /// The owner's item 1 DENY: an unreachable storage never blocks the disable (best effort): the node reaches
+    /// `production_ineligible` and no disarm-all record is written (storage answered nothing).
+    #[test]
+    fn s213_deny_an_unreachable_storage_never_blocks_the_disable() {
+        let storage = Storage::new(true);
+        let card = card_with("s213-down", &storage);
+        *storage.down.lock().unwrap() = true;
+        let after = card
+            .dev
+            .dev
+            .disable(crate::devmode::tests::ROOT, "done")
+            .unwrap();
+        assert_eq!(
+            after.mode,
+            nv_stx_config::devmode::NodeMode::ProductionIneligible
+        );
+        assert!(storage.sent().is_empty());
+        assert!(disarm_all_records(&card).is_empty());
+    }
+
+    /// The owner's item 1: one record per disarm-all whose count is above 0, none for a no-op. The agent's start
+    /// (attach) removed 2 arms an earlier process left: one record of 2. The disable's disarm-all then removes nothing:
+    /// it is sent, and no record is added.
+    #[test]
+    fn s213_disarm_all_audits_a_count_above_zero_and_never_a_no_op() {
+        let storage = Storage::new(true);
+        let card = FaultsCard::new("s213-count");
+        *storage.holds.lock().unwrap() = 2;
+        card.dev
+            .dev
+            .attach_storage_faults(Arc::clone(&storage) as Arc<dyn StorageFaults>);
+        let recs = disarm_all_records(&card);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            (
+                recs[0].1.removed,
+                recs[0].1.common.as_ref().unwrap().operation_name.as_str()
+            ),
+            (2, "dev.faults.disarm_all.agent_start")
+        );
+        let sent_before = storage.disarms().len();
+        card.dev
+            .dev
+            .disable(crate::devmode::tests::ROOT, "done")
+            .unwrap();
+        assert!(
+            storage.disarms().len() > sent_before,
+            "the disable sent no disarm-all"
+        );
+        assert_eq!(disarm_all_records(&card).len(), 1, "a no-op was recorded");
     }
 
     /// DENY at the agent, nothing sent: a storage point the card does not register, a storage fault without its
@@ -2111,12 +2234,16 @@ mod storage_faults {
         assert_eq!(recs.len(), 1, "one audit record before the send");
         let r = &recs[0];
         assert_eq!(
-            (r.op, r.seq, r.failpoint.as_str(), r.key_prefix_len),
+            (r.action, r.seq, r.failpoint.as_str(), r.key_prefix_len),
             (1, 1, "io.w6.before_commit", 3)
         );
         assert_eq!(
             (r.namespace_id.clone(), r.bucket_id.clone()),
             (vec![0x4E; 16], vec![0x14; 16])
+        );
+        assert_eq!(
+            (r.expires_ms, r.max_hits, r.request_id.clone(), r.removed),
+            (sent.expires_ms, 10, vec![7; 16], 0)
         );
         // the disarm: storage held 3 hits
         *storage.next.lock().unwrap() = Some((FaultState::Disarmed, 3));

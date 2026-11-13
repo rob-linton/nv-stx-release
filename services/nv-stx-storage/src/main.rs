@@ -575,8 +575,37 @@ mod bed_config_source_feature_is_bed_only {
         for (k, v) in &f {
             if k != FP {
                 assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+                // the storage/SEAM-05 owner's conditions of 13 November 2026 (S2.13 PR-3): no other feature reaches
+                // nv-stx-mgmt-api's dev-failpoints, nor any crate's `<dep>/dev-failpoints` (`dep?/` included)
+                assert!(
+                    !members(v).iter().any(|m| m.ends_with("/dev-failpoints")),
+                    "{k} = {v}"
+                );
             }
         }
+        // and the dependency itself does not turn it on: storage's `nv-stx-mgmt-api` entry (inline or as its own
+        // table) names no `dev-failpoints` in a `features = [...]` list
+        let mut dep_lines = 0;
+        let mut in_dep_table = false;
+        for line in MANIFEST.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_dep_table = line.ends_with("dependencies.nv-stx-mgmt-api]");
+                assert!(!in_dep_table || !line.contains("dev-failpoints"), "{line}");
+                dep_lines += usize::from(in_dep_table);
+                continue;
+            }
+            let inline =
+                line.starts_with("nv-stx-mgmt-api ") || line.starts_with("nv-stx-mgmt-api=");
+            dep_lines += usize::from(inline);
+            if inline || in_dep_table {
+                assert!(!line.contains("dev-failpoints"), "{line}");
+            }
+        }
+        // PRESERVE pair: the scan sees the dependency (it is not vacuous), and the closure sees a real member
+        assert!(
+            dep_lines >= 1,
+            "harness: no nv-stx-mgmt-api dependency entry seen"
+        );
         assert!(closure(&f, "default").contains("provider-cp-019"));
     }
 }

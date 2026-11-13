@@ -326,6 +326,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_JOURNAL_REBUILT, &MGT_MEMBER),
+        (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -429,6 +430,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::MgtRecoveryResumed(_) => kinds::MGT_RECOVERY_RESUMED,
         Details::MgtRecoveryJournalRebuilt(_) => kinds::MGT_RECOVERY_JOURNAL_REBUILT,
+        Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -946,6 +948,49 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `mgt.dev.fault`'s fields after the common block: an arm or disarm names one storage fault (an arm also its lifetime
+/// and hit bound, a disarm neither), a disarm-all only the count storage removed.
+fn mgt_dev_fault_ok(m: &proto::MgtDevFault) -> Result<(), AuditCodecError> {
+    match m.action {
+        1 | 2 => {
+            ensure(id16(&m.session_id), "details.session_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(failpoint_name(&m.failpoint), "details.failpoint")?;
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(
+                (1..=1024).contains(&m.key_prefix_len),
+                "details.key_prefix_len",
+            )?;
+            ensure(id16(&m.request_id), "details.request_id")?;
+            ensure(m.removed == 0, "details.removed")?;
+            if m.action == 1 {
+                ensure(
+                    (1..=3_600_000).contains(&m.expires_ms),
+                    "details.expires_ms",
+                )?;
+                ensure((1..=1_000_000).contains(&m.max_hits), "details.max_hits")
+            } else {
+                ensure(m.expires_ms == 0, "details.expires_ms")?;
+                ensure(m.max_hits == 0, "details.max_hits")
+            }
+        }
+        3 => {
+            ensure(m.session_id.is_empty(), "details.session_id")?;
+            ensure(m.seq == 0, "details.seq")?;
+            ensure(m.failpoint.is_empty(), "details.failpoint")?;
+            ensure(m.namespace_id.is_empty(), "details.namespace_id")?;
+            ensure(m.bucket_id.is_empty(), "details.bucket_id")?;
+            ensure(m.key_prefix_len == 0, "details.key_prefix_len")?;
+            ensure(m.expires_ms == 0, "details.expires_ms")?;
+            ensure(m.max_hits == 0, "details.max_hits")?;
+            ensure(m.request_id.is_empty(), "details.request_id")?;
+            ensure(m.removed >= 1, "details.removed")
+        }
+        _ => Err(AuditCodecError::Invalid("details.action")),
+    }
+}
+
 /// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
 /// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
 fn upgrade_ok(
@@ -1064,6 +1109,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // SEAM-18 INV-TEL-07: the key's digest in its key_id text form only, never key bytes; the counts are any
             // value (an I/O error may have left nothing to cut)
             ensure(key_id_text(&m.key_id), "details.key_id")
+        }
+        Details::MgtDevFault(m) => {
+            common_ok(m.common.as_ref())?;
+            mgt_dev_fault_ok(m)
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
@@ -1279,13 +1328,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure((1..=2).contains(&c.op), "details.op")?;
             ensure(c.seq >= 1, "details.seq")?;
             ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
-            ensure(id16(&c.node_id), "details.node_id")?;
-            // S2.13 PR-3: a storage fault's selector, all three members or none
-            let none = c.namespace_id.is_empty() && c.bucket_id.is_empty() && c.key_prefix_len == 0;
-            let all = id16(&c.namespace_id)
-                && id16(&c.bucket_id)
-                && (1..=1024).contains(&c.key_prefix_len);
-            ensure(none || all, "details.selector")
+            ensure(id16(&c.node_id), "details.node_id")
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;

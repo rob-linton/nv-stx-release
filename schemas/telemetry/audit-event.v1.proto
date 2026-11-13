@@ -298,6 +298,7 @@ message AuditDetails {
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     MgtRecoveryResumed mgt_recovery_resumed = 458767;                 // 0x0007000F, SEAM-17
     MgtRecoveryJournalRebuilt mgt_recovery_journal_rebuilt = 458768;  // 0x00070010, SEAM-17
+    MgtDevFault mgt_dev_fault = 458769;                               // 0x00070011, SEAM-17 (S2.13 PR-3)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -417,6 +418,27 @@ message MgtRecoveryJournalRebuilt {
   uint64 unacknowledged_frames = 3;             // the whole frames that tail held (none was ever acknowledged)
   string key_id = 4;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
                                                 // recovery public key
+}
+
+// mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
+// failpoint to nv-stx-storage over the supervisor channel. An arm or disarm is recorded before the send (no record, no
+// send); a disarm-all after storage answers, only when it removed at least one arm. Never the key prefix's bytes, a
+// principal or a payload. Arm and disarm: session_id, seq, failpoint, namespace_id, bucket_id, key_prefix_len and
+// request_id set, removed 0; arm also expires_ms and max_hits. Disarm-all: only common and removed (>= 1). Origin:
+// CONSOLE_CHANNEL for an arm or disarm, LOCAL_SOCKET for a disarm-all (the disable, or the agent's own start).
+message MgtDevFault {
+  MgtCommon common = 1;                         // required
+  uint32 action = 2;                            // 1 arm, 2 disarm, 3 disarm_all
+  bytes session_id = 3;                         // 16 B (ds), or empty (disarm_all)
+  uint64 seq = 4;                               // >= 1, the fault's seq in the session, or 0 (disarm_all)
+  string failpoint = 5;                         // 1-128 B, <domain>.<step>.<point>, or empty (disarm_all)
+  bytes namespace_id = 6;                       // 16 B, the selector's namespace, or empty (disarm_all)
+  bytes bucket_id = 7;                          // 16 B, the selector's bucket, or empty (disarm_all)
+  uint32 key_prefix_len = 8;                    // 1-1024, the selector key prefix's LENGTH, or 0 (disarm_all)
+  uint64 expires_ms = 9;                        // arm: 1-3600000, else 0
+  uint64 max_hits = 10;                         // arm: 1-1000000, else 0
+  bytes request_id = 11;                        // 16 B, the nvcc/1 request, or empty (disarm_all)
+  uint32 removed = 12;                          // disarm_all: the arms storage removed (>= 1), else 0
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
@@ -676,19 +698,13 @@ message ConEnrollmentExpired {
 }
 
 // con.dev_session.fault: a D/faults arm or disarm the PDK console relays to the card (S2.13), recorded before the card
-// is asked; and (S2.13 PR-3, on the card's J1 stream) the card's relay of a storage failpoint's arm or disarm to
-// nv-stx-storage, recorded before the supervisor-channel send. Never the action's arguments, a key prefix's bytes or a
-// payload. Fields 6-8 name a storage fault's selector: all three set (namespace and bucket 16 B each, the prefix's
-// length 1-1024) or none.
+// is asked. Never the action's arguments or a payload.
 message ConDevSessionFault {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 arm, 2 disarm
   uint64 seq = 3;                               // >= 1, the fault's seq in the session
   string failpoint = 4;                         // 1-128 B, <domain>.<step>.<point>
   bytes node_id = 5;                            // 16 B, the target card
-  bytes namespace_id = 6;                       // 16 B or empty: a storage fault's selector namespace
-  bytes bucket_id = 7;                          // 16 B or empty: a storage fault's selector bucket
-  uint32 key_prefix_len = 8;                    // 1-1024 or 0: the selector key prefix's LENGTH, never its bytes
 }
 
 // --- SEAM-06 members ---

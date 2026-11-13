@@ -295,7 +295,13 @@ fn arm_checked(
         // the ruling's condition 1, under the read lock: the mode was checked above, the bound just passed; the relay
         // checks this session's capability and writes the audit record before the send
         let request = storage_arm(key, &armed, req_id, now);
-        let audit = relay_audit(key, &armed.fault, 1, dev.development_epoch);
+        let audit = relay_audit(
+            key,
+            &armed.fault,
+            Some(&request),
+            req_id,
+            dev.development_epoch,
+        );
         let answer = relay_to_storage(dm, relay.as_ref(), FaultRequest::Arm(request), &audit);
         match answer {
             Ok(r) if r.state == FaultState::Armed as i32 => {}
@@ -392,7 +398,7 @@ fn disarm_checked(
                 all: false,
                 request_id: req_id.to_vec(),
             };
-            let audit = relay_audit(key, &f, 2, dev.development_epoch);
+            let audit = relay_audit(key, &f, None, req_id, dev.development_epoch);
             // a refusal or no answer changes nothing here either: the caller may retry
             let r = relay_to_storage(dm, relay.as_ref(), FaultRequest::Disarm(request), &audit)?;
             let (here, _) = dm.faults().disarm(&key, now);
@@ -466,14 +472,19 @@ fn storage_arm(key: ArmKey, a: &Armed, req_id: [u8; 16], now: Instant) -> FaultA
     }
 }
 
-/// The card's audit record of relaying `op` (1 arm, 2 disarm) of the storage fault `f` under `key`.
+/// The card's `mgt.dev.fault` record of relaying the storage fault `f` under `key` for the nvcc/1 request `req_id`: an
+/// arm when `arm` is the `FaultArm` sent (its lifetime and bound recorded), else a disarm.
 #[cfg(feature = "dev-failpoints")]
 fn relay_audit(
     key: ArmKey,
     f: &DevFaultArm,
-    op: u32,
+    arm: Option<&FaultArm>,
+    req_id: [u8; 16],
     development_epoch: std::num::NonZeroU64,
 ) -> StorageFaultRelay {
+    use crate::mgmt::console_audit::{
+        ACTION_DEV_FAULTS_CREATE, ACTION_DEV_FAULTS_REMOVE, DEV_FAULT_ARM, DEV_FAULT_DISARM,
+    };
     let (namespace_id, bucket_id, key_prefix_len) =
         f.selector.as_ref().map_or(([0; 16], [0; 16], 0), |s| {
             (
@@ -483,14 +494,32 @@ fn relay_audit(
             )
         });
     StorageFaultRelay {
+        action: if arm.is_some() {
+            DEV_FAULT_ARM
+        } else {
+            DEV_FAULT_DISARM
+        },
         dev_session: key.dev_session,
-        op,
         seq: key.seq,
         failpoint: f.failpoint.clone(),
         namespace_id,
         bucket_id,
         key_prefix_len,
-        development_epoch,
+        expires_ms: arm.map_or(0, |a| a.expires_ms),
+        max_hits: arm.map_or(0, |a| a.max_hits),
+        request_id: req_id,
+        removed: 0,
+        development_epoch: Some(development_epoch),
+        operation: if arm.is_some() {
+            "dev.sessions.faults.create"
+        } else {
+            "dev.sessions.faults.remove"
+        },
+        event_action: if arm.is_some() {
+            ACTION_DEV_FAULTS_CREATE
+        } else {
+            ACTION_DEV_FAULTS_REMOVE
+        },
     }
 }
 

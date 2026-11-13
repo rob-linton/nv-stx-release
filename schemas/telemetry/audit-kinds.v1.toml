@@ -649,6 +649,22 @@ details_schema = "audit-event.v1.proto#MgtRecoveryJournalRebuilt"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 Journal rebuild row (from the last valid snapshot and readable frames; never resets identity or floors)"
 
+# S2.13 PR-3 (the SEAM-17/18/19 owner's ruling of 13 November 2026; nv-stx's SEAM-05 §3.29 condition 4): the card's
+# relay of a storage failpoint to nv-stx-storage over the supervisor channel, on its J1 node stream, A1 (never sampled).
+# An arm (action 1) or disarm (2) is written through the audit-only door BEFORE the send, and no record means no send;
+# a disarm-all (3: development disable, agent start) after storage answers, one record only when it removed at least one
+# arm. Actor the agent, target the development session (a disarm-all: the node). Details: the session and seq, the
+# point, the selector's namespace and bucket and its key prefix LENGTH, an arm's expiry and hit bound, the nvcc/1 request
+# id, a disarm-all's removed count. Never the prefix's bytes, a principal or a payload.
+[[kind]]
+code           = 0x00070011
+name           = "mgt.dev.fault"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtDevFault"
+owner_seam     = "SEAM-17"
+arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.18.6"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
@@ -1116,14 +1132,11 @@ arch_source    = "DIST §3 L87 (consumption under bounded retries/expiry); SEAM-
 # console relays to the card, one record per request in the batch that records it, before the card is asked: audit
 # code 91 `dev.sessions.faults.create` (op 1 arm) or 92 `dev.sessions.faults.remove` (op 2 disarm). Details the
 # session, the operation, the fault's seq in the session, the failpoint name and the target card; never the fault's
-# action arguments or any payload. S2.13 PR-3 (the SEAM-17/19 owner's ruling of 13 November 2026, condition 1; nv-stx's
-# SEAM-05 §3.29 condition 4): the card writes the same kind on its J1 node stream for each storage failpoint arm or
-# disarm it relays to nv-stx-storage, before the supervisor-channel send (no record, no send), with the selector's
-# namespace, bucket and key prefix LENGTH.
+# action arguments or any payload.
 [[kind]]
 code           = 0x000B0022
 name           = "con.dev_session.fault"
-stream         = ["node", "console"]
+stream         = "console"
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDevSessionFault"
 owner_seam     = "SEAM-23"
