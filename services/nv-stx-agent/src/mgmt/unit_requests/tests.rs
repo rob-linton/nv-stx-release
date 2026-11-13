@@ -274,6 +274,121 @@ fn only_admitted_releases_are_planned() {
     assert!(plan_for(&b, &[]).is_empty());
 }
 
+/// The drop-in of `service`, from the values of the shipped `dev-combined-bf3-b3220@2` preset's cp-023 budget.
+fn dropins_for(services: &[&str]) -> PresetDropins {
+    let d = PresetDropIn {
+        preset: "dev-combined-bf3-b3220@2".into(),
+        allowed_cpus: None,
+        cpu_weight: 10,
+        cpu_quota_milli: None,
+        memory_high_bytes: 469_762_048,
+        memory_max_bytes: 536_870_912,
+        memlock_bytes: 0,
+        tasks_max: 128,
+        nofile_max: 4096,
+        io_weight: 50,
+    };
+    Arc::new(
+        services
+            .iter()
+            .map(|s| ((*s).to_owned(), d.clone()))
+            .collect(),
+    )
+}
+
+/// S1.4 (a) ALLOW: with the admitted preset budgeting both provider services, the Start of authn-reference is
+/// preceded by the helper's `install_unit` of `nv-stx-provider@authn-reference.service` carrying the budget, under the
+/// same `journal_seq` and epoch; cp-023's Stop sends no drop-in. The fake helper sees exactly
+/// `[stop cp-023 socket, install_unit authn-reference service, start authn-reference socket]`.
+#[test]
+fn s14a_a_budgeted_start_sends_its_preset_drop_in_first() {
+    let b = bed("dropin", true);
+    let card = dev_card(&b.0.join("card"), false);
+    let j: &Mutex<dyn crate::bootstrap_store::Journal> = &*card.journal;
+    let (seq, epoch) = inputs(j, Some(&card.dev));
+    let last = seq.unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (seen, h) = fake_helper(&b, false, Arc::clone(&stop));
+    let plan = plan_for(&b, &["authn-reference"]);
+    let dropins = dropins_for(&[
+        "nv-stx-provider@authn-reference.service",
+        "nv-stx-provider@cp-023.service",
+    ]);
+    let p = producer(&b).with_dropins(Arc::clone(&dropins));
+    let answers = run(&p, &plan, seq, epoch);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(answers, [Answered::Executed, Answered::Executed]);
+    let g = seen.lock().unwrap();
+    let got: Vec<(&str, String, Option<&str>)> = g
+        .requests
+        .iter()
+        .map(|r| {
+            assert_eq!(
+                (r.journal_seq, r.expected_development_epoch.get()),
+                (last, 1)
+            );
+            match &r.action {
+                HelperAction::UnitControl { unit, op, .. } => {
+                    ("unit_control", unit.as_str().to_owned(), Some(op.as_str()))
+                }
+                HelperAction::InstallUnit { unit, dropin } => {
+                    assert_eq!(Some(dropin), dropins.get(unit.as_str()));
+                    ("install_unit", unit.as_str().to_owned(), None)
+                }
+                other => panic!("not a unit request: {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "unit_control",
+                "nv-stx-provider@cp-023.socket".to_owned(),
+                Some("stop")
+            ),
+            (
+                "install_unit",
+                "nv-stx-provider@authn-reference.service".to_owned(),
+                None
+            ),
+            (
+                "unit_control",
+                "nv-stx-provider@authn-reference.socket".to_owned(),
+                Some("start")
+            ),
+        ]
+    );
+}
+
+/// S1.4 (a) DENY: when the helper refuses the drop-in, the Start is never sent: the request's answer is the refusal,
+/// and the helper saw only the `install_unit`. PRESERVE: a producer without drop-ins (an unbudgeted preset) sends the
+/// Start alone.
+#[test]
+fn s14a_a_refused_drop_in_starts_nothing() {
+    let row = INTERIM_PROVIDER_UNITS
+        .iter()
+        .find(|r| r.instance == "authn-reference")
+        .unwrap();
+    let release: ArtifactDigest = format!("sha256:{D}").parse().unwrap();
+    let one = DevelopmentEpoch::new(1).unwrap();
+    let b = bed("dropin-deny", true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (seen, h) = fake_helper(&b, true, Arc::clone(&stop));
+    let p = producer(&b).with_dropins(dropins_for(&["nv-stx-provider@authn-reference.service"]));
+    let a = p.request(row, UnitOp::Start, release, 7, one);
+    // PRESERVE on the same helper (which refuses only its first request): no drop-ins, the Start alone
+    let a2 = producer(&b).request(row, UnitOp::Start, release, 7, one);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert!(matches!(a, Answered::Refused(..)), "{a:?}");
+    assert_eq!(a2, Answered::Executed);
+    let g = seen.lock().unwrap();
+    let verbs: Vec<&str> = g.requests.iter().map(|r| r.action.verb()).collect();
+    assert_eq!(verbs, ["install_unit", "unit_control"]);
+}
+
 /// A refusal (the helper records a transient one like any other) is sent once more under a new `request_id`.
 #[test]
 fn a_refused_request_is_retried_once_under_a_new_id() {

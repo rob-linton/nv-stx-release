@@ -1,20 +1,34 @@
-//! KMS slice 2e (ii-a1): the forwarded NamespaceSecurityProfile update, `update_namespace_profile`, over the in-memory
-//! double (nv-stx5's SEAM-03 ruling, condition 6). ALLOW: the `If-Match + 1` append, read back. DENY, each with nothing
-//! written: a stale `If-Match`, a second append against the same version, a scope that is not the grant's (or not
-//! self-marked), a body the record refuses, and another namespace's rows.
+//! KMS slice 2e (ii-a1, ii-a2): the forwarded NamespaceSecurityProfile update, `update_namespace_profile`, over the
+//! in-memory double (nv-stx5's SEAM-03 ruling, condition 6). ALLOW: the `If-Match + 1` append, read back. DENY, each
+//! with nothing written: a stale `If-Match`, a second append against the same version, a scope that is not the grant's
+//! (or not self-marked), a body the record refuses, and another namespace's rows.
+//!
+//! (ii-a2; XO ruling of 13 November 2026, SEAM-17 §3.6 "Storage", nv-stx3's T1 ruling) ALLOW: one update commits
+//! exactly one `0xC0` version, one T1 `audit.required` outbox row and one Idempotency `0x0B` record, in one
+//! transaction; a replay under the same key and digest answers the stored outcome and writes nothing. DENY, nothing
+//! written: the same key with another digest (`ERR_IDEMPOTENCY_KEY_REUSED`), a stale `If-Match` (no audit row, no
+//! record), a refused audit event, and a scope whose actor is not the request's.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
 
+use std::sync::atomic::AtomicU64;
+
 use super::*;
-use crate::namespace_profile::update_namespace_profile;
-use nv_stx_metadata::authority::NamespaceSecurityProfileKey;
+use crate::namespace_profile::{ProfileIdempotency, ProfileUpdated, update_namespace_profile};
+use nv_stx_metadata::authority::{
+    IdempotencyRecordKey, NamespaceSecurityProfileKey, OutboxEventDraft, OutboxEventKey,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::idempotency::IdempotencyRecord;
 use nv_stx_metadata::records::namespace_security_profile::{
     ENCRYPTION_KIND_SELECTED, EncryptionDefaultBody, KeyAuthorityRefBody, NamespaceSecurityProfile,
     ProfileRefBody, ProviderRefBody,
 };
+use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_types::id::{OutboxEventId, PrincipalId};
 
 fn selected() -> EncryptionDefaultBody {
     let pr = |id: &str| {
@@ -43,22 +57,75 @@ fn selected() -> EncryptionDefaultBody {
     }
 }
 
-/// The grant scope of namespace `ns`, as `MetadataScope::for_namespace_profile` builds it.
+/// The dispatch's principal (field 4).
+fn actor() -> PrincipalId {
+    PrincipalId::from_bytes([0x5A; 16]).unwrap()
+}
+
+/// The grant scope of namespace `ns`, as `MetadataScope::for_namespace_profile` builds it for [`actor`].
 fn grant_scope(ns: u8) -> MetadataScope {
-    MetadataScope::for_test_namespace_profile(
+    MetadataScope::for_test_namespace_profile_as(
         TenantId::from_bytes([1; 16]).unwrap(),
         NamespaceId::from_bytes([ns; 16]).unwrap(),
         commit(0x77),
         Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(),
     )
+}
+
+/// The binding of key fingerprint `fp` with digest byte `d`.
+fn idem(fp: u64, d: u8) -> ProfileIdempotency {
+    ProfileIdempotency {
+        actor: actor(),
+        key_fingerprint: fp.to_be_bytes(),
+        binding_digest: [d; 32],
+        operation: "metadata.namespace_security_profile.update".into(),
+        committed_unix_ms: 1_800_000_000_000,
+    }
+}
+
+/// The caller's audit event: an `audit.required` draft in partition 0 whose data names the version change.
+fn audit_of(from: u64, to: u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+    Ok((
+        OutboxEventDraft {
+            event_id: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+            class: EventClass::AuditRequired,
+            partition: 0,
+            time_ns: 1,
+            commit_id: Some(commit(0x77)),
+            policy_generation: 1,
+            trace_id: None,
+            data: format!("audit {from}->{to}").into_bytes(),
+        },
+        [0xAE; 16],
+    ))
+}
+
+/// A fresh key fingerprint per call, so the (ii-a1) tests below never replay one another.
+static NEXT_FP: AtomicU64 = AtomicU64::new(1);
+
+/// One update under a fresh key: the version written.
+fn upd(
+    mem: &Mem,
+    s: &MetadataScope,
+    if_match: u64,
+    body: EncryptionDefaultBody,
+) -> Result<u64, MdError> {
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    block_on(update_namespace_profile(
+        mem,
+        s,
+        if_match,
+        body,
+        &idem(fp, 0xD1),
+        audit_of,
+    ))
+    .map(|u| u.version)
 }
 
 fn seed_v1(mem: &Mem, ns: u8) {
     let s = grant_scope(ns);
-    assert_eq!(
-        block_on(update_namespace_profile(mem, &s, 0, selected())).unwrap(),
-        1
-    );
+    assert_eq!(upd(mem, &s, 0, selected()).unwrap(), 1);
 }
 
 fn stored(mem: &Mem, ns: u8, v: u64) -> Option<NamespaceSecurityProfile> {
@@ -69,16 +136,21 @@ fn stored(mem: &Mem, ns: u8, v: u64) -> Option<NamespaceSecurityProfile> {
     .map(|r| r.record)
 }
 
+/// The stored rows of `family` (by the key's own family byte).
+fn rows_of(mem: &Mem, family: u8) -> usize {
+    mem.snapshot()
+        .keys()
+        .filter(|k| nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| h.family == family))
+        .count()
+}
+
 #[test]
 fn allow_the_next_version_is_appended_and_reads_back() {
     let mem = Mem::default();
     // a namespace with no profile row (created before slice 2e) reads as version 0
     seed_v1(&mem, A);
     let s = grant_scope(A);
-    assert_eq!(
-        block_on(update_namespace_profile(&mem, &s, 1, selected())).unwrap(),
-        2
-    );
+    assert_eq!(upd(&mem, &s, 1, selected()).unwrap(), 2);
     let v2 = stored(&mem, A, 2).expect("version 2 stored");
     assert_eq!(v2.profile_version, 2);
     let (_, sd) = v2.encryption_default().unwrap();
@@ -95,25 +167,17 @@ fn deny_a_stale_if_match_writes_nothing() {
     let s = grant_scope(A);
     for stale in [0, 2, 9] {
         assert_eq!(
-            code(block_on(update_namespace_profile(
-                &mem,
-                &s,
-                stale,
-                selected()
-            ))),
+            code(upd(&mem, &s, stale, selected())),
             err::ERR_REVISION_CONFLICT,
             "If-Match {stale}"
         );
     }
     assert_eq!(mem.snapshot(), before);
     // a second append against the version the first one already moved past is stale too: never an overwrite of v2
-    assert_eq!(
-        block_on(update_namespace_profile(&mem, &s, 1, selected())).unwrap(),
-        2
-    );
+    assert_eq!(upd(&mem, &s, 1, selected()).unwrap(), 2);
     let after = mem.snapshot();
     assert_eq!(
-        code(block_on(update_namespace_profile(&mem, &s, 1, selected()))),
+        code(upd(&mem, &s, 1, selected())),
         err::ERR_REVISION_CONFLICT
     );
     assert_eq!(mem.snapshot(), after);
@@ -125,15 +189,11 @@ fn deny_any_scope_but_the_self_marked_grant_scope() {
     seed_v1(&mem, A);
     let before = mem.snapshot();
     let begins = mem.begins();
+    let reads = mem.reads();
     // a principal's bucket-admin scope of the same namespace
     let admin = scope(A, OWNER, Some(OP_CREATE_BUCKET));
     assert_eq!(
-        code(block_on(update_namespace_profile(
-            &mem,
-            &admin,
-            1,
-            selected()
-        ))),
+        code(upd(&mem, &admin, 1, selected())),
         md::MD_SCOPE_VIOLATION
     );
     // the right purpose without the grant's reconcile identity
@@ -145,17 +205,34 @@ fn deny_any_scope_but_the_self_marked_grant_scope() {
         Deadline::after(Instant::now(), Duration::from_secs(5)),
     );
     assert_eq!(
-        code(block_on(update_namespace_profile(
-            &mem,
-            &unmarked,
-            1,
-            selected()
-        ))),
+        code(upd(&mem, &unmarked, 1, selected())),
         md::MD_SCOPE_VIOLATION
     );
-    // refused before any transaction began, and nothing written
+    // (ii-a2) the grant scope of another actor, and one that names no actor
+    let other = MetadataScope::for_test_namespace_profile_as(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        commit(0x77),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        PrincipalId::from_bytes([0x5B; 16]).unwrap(),
+    );
+    let no_actor = MetadataScope::for_test_namespace_profile(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        commit(0x77),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    );
+    for s in [&other, &no_actor] {
+        assert_eq!(code(upd(&mem, s, 1, selected())), md::MD_SCOPE_VIOLATION);
+    }
+    // refused before any transaction began and before any read (the 0x0B record's above all: nv-stx5's rider (f)),
+    // and nothing written
     assert_eq!(mem.begins(), begins);
+    assert_eq!(mem.reads(), reads);
     assert_eq!(mem.snapshot(), before);
+    // non-vacuity: the allowed scope's update does read (its 0x0B record, then the profile versions)
+    upd(&mem, &grant_scope(A), 1, selected()).unwrap();
+    assert!(mem.reads() >= reads + 2);
 }
 
 #[test]
@@ -176,7 +253,7 @@ fn deny_a_body_the_record_refuses() {
         ("kind 9", bad_kind),
     ] {
         assert_eq!(
-            code(block_on(update_namespace_profile(&mem, &s, 1, body))),
+            code(upd(&mem, &s, 1, body)),
             md::MD_VALUE_MALFORMED,
             "{why}"
         );
@@ -191,16 +268,261 @@ fn another_namespace_is_neither_read_nor_written() {
     // B has no profile: A's version 1 is not B's, so If-Match 1 is stale for B
     let b = grant_scope(B);
     assert_eq!(
-        code(block_on(update_namespace_profile(&mem, &b, 1, selected()))),
+        code(upd(&mem, &b, 1, selected())),
         err::ERR_REVISION_CONFLICT
     );
     // B's own first version is written under B's keys only; A's rows are unchanged
     let a_rows = stored(&mem, A, 1);
-    assert_eq!(
-        block_on(update_namespace_profile(&mem, &b, 0, selected())).unwrap(),
-        1
-    );
+    assert_eq!(upd(&mem, &b, 0, selected()).unwrap(), 1);
     assert_eq!(stored(&mem, A, 1), a_rows);
     assert!(stored(&mem, A, 2).is_none());
     assert!(stored(&mem, B, 1).is_some());
+}
+
+/// The XO's required test (ii-a2): one update commits exactly one 0xC0 version, one T1 `audit.required` outbox row
+/// (partition 0, order 1, the caller's event bytes, the scope's CommitId) and one Idempotency 0x0B record naming that
+/// row's position, the outcome and the binding; the answer names the same position. A replay under the same key and
+/// digest answers the stored outcome and writes nothing, so there is still exactly one of each.
+#[test]
+fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
+    let mem = Mem::default();
+    let s = grant_scope(A);
+    let id = idem(0xA1B2_C3D4_0102_0304, 0xD1);
+    let u = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &id,
+        audit_of,
+    ))
+    .unwrap();
+    assert_eq!(
+        u,
+        ProfileUpdated {
+            version: 1,
+            audit: nv_stx_metadata::authority::OutboxPosition {
+                partition: 0,
+                commit_order: 1
+            },
+            audit_event_id: [0xAE; 16],
+            replayed: false,
+        }
+    );
+    // exactly one of each: the version, the audit event (and its partition head), the idempotency record
+    assert_eq!(rows_of(&mem, 0xC0), 1);
+    assert_eq!(rows_of(&mem, 0x70), 1);
+    assert_eq!(rows_of(&mem, 0x71), 1);
+    assert_eq!(rows_of(&mem, 0x0B), 1);
+    assert_eq!(mem.snapshot().len(), 4);
+    let ev = mem
+        .get::<OutboxEvent>(
+            &s,
+            &OutboxEventKey {
+                partition: 0,
+                commit_order: 1,
+                event: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(
+        ev.r#type,
+        nv_stx_metadata::records::outbox::event_type(EventClass::AuditRequired)
+    );
+    assert_eq!(ev.r#type, "nvstx.audit.required.v1");
+    assert_eq!(ev.data, b"audit 0->1".to_vec());
+    assert_eq!(ev.commit_id, vec![0x77; 16]);
+    let rec = mem
+        .get::<IdempotencyRecord>(
+            &s,
+            &IdempotencyRecordKey {
+                actor_id: [0x5A; 16],
+                idem_key: "a1b2c3d401020304".into(),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(rec.binding_digest, vec![0xD1; 32]);
+    assert_eq!(rec.status, 200);
+    assert_eq!(rec.etag_revision, Some(1));
+    assert_eq!(rec.commit_id, vec![0x77; 16]);
+    assert_eq!(rec.audit_event_id, vec![0xAE; 16]);
+    assert_eq!((rec.audit_partition, rec.audit_commit_order), (0, 1));
+
+    // REPLAY: the same key and digest (even with a now-stale If-Match) answers the stored outcome, writes nothing
+    let before = mem.snapshot();
+    let r = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &id,
+        |_, _| -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+            panic!("a replay builds no audit event")
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        r,
+        ProfileUpdated {
+            replayed: true,
+            ..u
+        }
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(rows_of(&mem, 0x70), 1);
+}
+
+/// DENY (SEAM-20 INV-ERR-24): the same key with another binding digest is ERR_IDEMPOTENCY_KEY_REUSED and nothing is
+/// executed; a stale If-Match commits no audit row and no record; a refused audit event commits nothing at all.
+#[test]
+fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing() {
+    let mem = Mem::default();
+    let s = grant_scope(A);
+    block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &idem(7, 0xD1),
+        audit_of,
+    ))
+    .unwrap();
+    let before = mem.snapshot();
+    // the same key, a changed request
+    assert_eq!(
+        code(block_on(update_namespace_profile(
+            &mem,
+            &s,
+            1,
+            selected(),
+            &idem(7, 0xD2),
+            audit_of
+        ))),
+        err::ERR_IDEMPOTENCY_KEY_REUSED
+    );
+    assert_eq!(mem.snapshot(), before);
+    // a fresh key at a stale If-Match: no version, no audit row, no record
+    assert_eq!(
+        code(block_on(update_namespace_profile(
+            &mem,
+            &s,
+            0,
+            selected(),
+            &idem(8, 0xD1),
+            audit_of
+        ))),
+        err::ERR_REVISION_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+    // the audit event refused: the version is not committed either
+    assert_eq!(
+        code(block_on(update_namespace_profile(
+            &mem,
+            &s,
+            1,
+            selected(),
+            &idem(9, 0xD1),
+            |_, _| Err(NvStxError::builder(err::ERR_INTERNAL).build())
+        ))),
+        err::ERR_INTERNAL
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(rows_of(&mem, 0x0B), 1);
+    assert_eq!(rows_of(&mem, 0x70), 1);
+    // PRESERVE: the next request under its own key still commits v2 with the next audit order
+    let u = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        1,
+        selected(),
+        &idem(10, 0xD1),
+        audit_of,
+    ))
+    .unwrap();
+    assert_eq!((u.version, u.audit.commit_order), (2, 2));
+}
+
+/// nv-stx5's rider (e): the record's key is SEAM-20's fingerprint of the Idempotency-Key
+/// (`nv_stx_errors::idempotency::key_fingerprint` over the SHA-256 of `key_fingerprint_input`), as lowercase hex, and
+/// the stored binding digest alone decides: the same fingerprint with another digest is ERR_IDEMPOTENCY_KEY_REUSED
+/// (409) and never a replay; the same fingerprint and digest replays.
+#[test]
+fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reuse() {
+    use nv_stx_errors::idempotency::{key_fingerprint, key_fingerprint_input};
+    let input = key_fingerprint_input(b"ik-test-key-0001-abcdef").unwrap();
+    let sha: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &input)
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let fp = key_fingerprint(&sha);
+    let mem = Mem::default();
+    let s = grant_scope(A);
+    let first = ProfileIdempotency {
+        key_fingerprint: fp,
+        ..idem(0, 0xD1)
+    };
+    let u = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &first,
+        audit_of,
+    ))
+    .unwrap();
+    let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(nv_stx_metadata::records::idempotency::idem_key_of(&fp), hex);
+    let rec = mem
+        .get::<IdempotencyRecord>(
+            &s,
+            &IdempotencyRecordKey {
+                actor_id: [0x5A; 16],
+                idem_key: hex,
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(rec.key_fingerprint, fp.to_vec());
+    let before = mem.snapshot();
+    // DENY: the same fingerprint, another digest, even at the If-Match the first answer would replay
+    let changed = ProfileIdempotency {
+        binding_digest: [0xD2; 32],
+        ..first.clone()
+    };
+    for if_match in [0, 1] {
+        let r = block_on(update_namespace_profile(
+            &mem,
+            &s,
+            if_match,
+            selected(),
+            &changed,
+            audit_of,
+        ));
+        assert_eq!(
+            code(r),
+            err::ERR_IDEMPOTENCY_KEY_REUSED,
+            "If-Match {if_match}"
+        );
+        assert_eq!(mem.snapshot(), before);
+    }
+    // PRESERVE: the same fingerprint and digest replays the stored outcome
+    let r = block_on(update_namespace_profile(
+        &mem,
+        &s,
+        0,
+        selected(),
+        &first,
+        audit_of,
+    ))
+    .unwrap();
+    assert_eq!(
+        r,
+        ProfileUpdated {
+            replayed: true,
+            ..u
+        }
+    );
+    assert_eq!(mem.snapshot(), before);
 }
