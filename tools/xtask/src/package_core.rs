@@ -31,13 +31,20 @@ pub const SHARE_DIR: &str = "/usr/lib/nv-stx/core/share";
 /// new revision and the old one keeps shipping: `empty-core@1` binds the fsp01 r2 record
 /// (`evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw`, VPD part-number form), `empty-core@2` the r3 record
 /// (`evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw`, the DMI form the agent probes; XO ruling (a), 7 November 2026).
-const SHIPPED_PRESETS: [(&str, &str); 2] = [
+/// `dev-combined-bf3-b3220@2` is the budgeted `dev-combined` preset for fsp01's 8 online CPUs, also bound to r3
+/// (SEAM-19 §3.8, status `proposed`; WP-M0-20 task 0, XO ruling (i), 12 November 2026). It is opt-in through
+/// `node.toml` `resources.preset`, and the default stays `empty-core@2`.
+const SHIPPED_PRESETS: [(&str, &str); 3] = [
     (
         "empty-core@1",
         "040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0",
     ),
     (
         "empty-core@2",
+        "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
+    ),
+    (
+        "dev-combined-bf3-b3220@2",
         "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
     ),
 ];
@@ -265,12 +272,14 @@ pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
         bail!("{PRESET_PATH}: every line must be `disable <pattern>` (SEAM-19 INV-DEP-01)");
     }
     // the presets and the BOM each binds, read by the agent's preflight (SEAM-19 §3.27, §3.9
-    // `<share>/presets/<id>.json`, `<share>/bom/<bom_digest>.json`)
+    // `<share>/presets/<id>.json`, `<share>/bom/<bom_digest>.json`); a BOM two presets bind ships once
+    let mut boms = std::collections::BTreeSet::new();
     for (id, bom) in SHIPPED_PRESETS {
-        for rel in [
-            format!("share/presets/{id}.json"),
-            format!("share/bom/{bom}.json"),
-        ] {
+        let mut rels = vec![format!("share/presets/{id}.json")];
+        if boms.insert(bom) {
+            rels.push(format!("share/bom/{bom}.json"));
+        }
+        for rel in rels {
             e.push(Entry::File {
                 path: format!("{SHARE_DIR}/{}", rel.trim_start_matches("share/")),
                 mode: FILE_MODE,
@@ -758,6 +767,7 @@ pub(crate) mod tests {
             "/usr/lib/nv-stx/core/share/bom/040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0.json",
             "/usr/lib/nv-stx/core/share/presets/empty-core@2.json",
             "/usr/lib/nv-stx/core/share/bom/c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a.json",
+            "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@2.json",
             "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/trust/policy.json",
@@ -772,6 +782,13 @@ pub(crate) mod tests {
         ] {
             assert!(paths.contains(&want), "{want} missing from {paths:?}");
         }
+        // every path once: the r3 BOM, which two presets bind, is not packed twice
+        let unique: std::collections::BTreeSet<&str> = paths.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            paths.len(),
+            "a path is packed twice: {paths:?}"
+        );
         assert!(
             !paths
                 .iter()
