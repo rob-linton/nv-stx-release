@@ -2,7 +2,9 @@
 //! absent, emptied or deleted store (`KMS_STATE_CORRUPT`, nothing created), fewer than k shares and a foreign AuSK key
 //! (deny), and opens a genesis-created store with k shares (allow); the uid allow-list refuses before any byte is read
 //! (deny); an admitted `kms_client_config` client gets a `LeaseGrant` decided over the store and recorded in it
-//! (allow); a revoked version is `KEY_REVOKED` while the active one in the same session is granted, and a revocation
+//! (allow); HELLO admits only a SEAM-13 service decision signed by the signers file's member, for the `kms` audience,
+//! this KMS's domain and cluster, the HELLO's node and role, and bound to the session's client leaf, and a KMS without
+//! signers refuses every HELLO (deny, paired with the valid decision granted); a revoked version is `KEY_REVOKED` while the active one in the same session is granted, and a revocation
 //! committed while serving refuses the next request (deny from state, paired); entry indices continue across a
 //! restart. A `--config` start is sealed: `READY=1` with a `STATUS=` that says sealed, `HELLO`/`AcquireLease` refused
 //! with `KEY_UNAVAILABLE`; k-1, duplicate, malformed, foreign-x and corrupted shares leave it sealed (the corrupted set
@@ -59,11 +61,18 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use zeroize::Zeroizing;
 
+use nv_stx_identity::decision::codec::spki_sha256;
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_types::topology::ServiceRole;
+
+use crate::admin::AdminArgs;
+use crate::client_admission::{self, AdmissionArgs};
 use crate::serve::{self, Served, Service, manifest_path, store_dir};
 use crate::session::{Authority, Ended, wall_clock_ms};
 // the scratch directories, the store genesis and PEM writing, shared with tests/client_e2e.rs
 use crate::test_fixtures::{
-    DEV, Fixture, Genesis, Scratch, base64, genesis, pem, random16, test_now, write_file,
+    AdmissionFixture, DEV, Fixture, Genesis, Scratch, base64, genesis, pem, random16, test_now,
+    write_file,
 };
 
 // ---- the run-scoped PKI
@@ -126,6 +135,8 @@ struct Pki {
     key_file: PathBuf,
     client_ca: PathBuf,
     client: Arc<ClientConfig>,
+    /// SHA-256 of the client leaf's SPKI, read from the issued certificate: the key a valid decision binds.
+    client_spki_sha256: [u8; 32],
 }
 
 fn pki(dir: &Path, node: &NodeId) -> Pki {
@@ -173,12 +184,16 @@ fn pki(dir: &Path, node: &NodeId) -> Pki {
     let mut server_roots = RootCertStore::empty();
     server_roots.add(server.chain[1].clone()).unwrap();
     let client_key = rustls::pki_types::PrivateKeyDer::Pkcs8(store.pkcs8("client").into());
+    let client_spki_sha256 = leaf_spki_sha256(client.chain[0].as_ref()).unwrap();
+    // HARNESS: the certificate carries the key the store generated
+    assert_eq!(client_spki_sha256, spki_sha256(&client_spki));
     let client = kms_client_config(Arc::new(server_roots), client.chain, client_key).unwrap();
     Pki {
         cert_chain,
         key_file,
         client_ca,
         client: Arc::new(client),
+        client_spki_sha256,
     }
 }
 
@@ -200,6 +215,11 @@ struct Bed {
     socket: PathBuf,
     listener: nv_stx_net::bind::UnixListenerHandle,
     client_uids: Vec<u32>,
+    /// The fixture admission-signer member, and the admission inputs the service is started with.
+    adm: AdmissionFixture,
+    admission_args: AdmissionArgs,
+    /// A valid storage decision for the genesis node, bound to the client leaf: the HELLO every admitted session sends.
+    admission: Vec<u8>,
     /// `None` only while a test restarts the service.
     svc: Option<Arc<Service>>,
 }
@@ -219,26 +239,62 @@ impl Bed {
             &self.fixture,
             &self.pki,
             self.client_uids.clone(),
+            &self.admission_args,
         ));
     }
 }
 
-fn service(state_dir: &Path, f: &Fixture, pki: &Pki, client_uids: Vec<u32>) -> Arc<Service> {
+/// The trust domain of every bed's KMS and fixture admission signer.
+const TRUST_DOMAIN: &str = "dev-kmstest";
+
+/// The admission inputs naming `adm`'s signers file, written under `dir` (the KMS's own domain and cluster are
+/// `adm`'s).
+fn admission_args(dir: &Path, adm: &AdmissionFixture) -> AdmissionArgs {
+    let signers = dir.join("signers.cbor");
+    write_file(&signers, &adm.signers_file(), 0o644);
+    AdmissionArgs {
+        signers: Some(signers),
+        trust_domain: Some(adm.trust_domain.clone()),
+        cluster_id: Some(hex(&adm.cluster_id)),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn service(
+    state_dir: &Path,
+    f: &Fixture,
+    pki: &Pki,
+    client_uids: Vec<u32>,
+    admission: &AdmissionArgs,
+) -> Arc<Service> {
     // the pre-unseal checks first, as `serve`'s start runs them (the opened store then holds the file lock)
     let k = serve::check_sealed(state_dir, &f.ausk_public).unwrap().k;
     let authority =
         serve::open_authority(state_dir, &f.ausk_public, &f.all_shares(), Separation::Dpu).unwrap();
     let tls = serve::load_tls(&pki.cert_chain, &pki.key_file, &pki.client_ca).unwrap();
-    Arc::new(Service::unsealed(
-        Arc::new(tls),
-        authority,
-        k,
-        client_uids,
-        proc_ids::current().unwrap(),
-    ))
+    // the admission inputs through serve's own loader, as `start` loads them
+    let admission = client_admission::load(admission, &AdminArgs::default()).unwrap();
+    Arc::new(Service {
+        admission,
+        ..Service::unsealed(
+            Arc::new(tls),
+            authority,
+            k,
+            client_uids,
+            proc_ids::current().unwrap(),
+        )
+    })
 }
 
 fn bed(tag: &str, g: Genesis, client_uids: Vec<u32>) -> Bed {
+    bed_admitting(tag, g, client_uids, true)
+}
+
+/// A bed whose service has admission inputs (`signers`), or none (every HELLO refused).
+fn bed_admitting(tag: &str, g: Genesis, client_uids: Vec<u32>, signers: bool) -> Bed {
     let scratch = Scratch::new(tag);
     let state_dir = scratch.0.join("state-dir");
     fs::DirBuilder::new()
@@ -263,7 +319,20 @@ fn bed(tag: &str, g: Genesis, client_uids: Vec<u32>) -> Bed {
     assert_eq!((d.mode() & 0o7777, d.gid()), (0o750, gid));
     let s = fs::symlink_metadata(&socket).unwrap();
     assert_eq!((s.mode() & 0o7777, s.gid()), (0o660, gid));
-    let svc = service(&state_dir, &fixture, &pki, client_uids.clone());
+    let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
+    let admission_args = if signers {
+        admission_args(&scratch.0, &adm)
+    } else {
+        AdmissionArgs::default()
+    };
+    let admission = adm.service(fixture.node, ServiceRole::Storage, pki.client_spki_sha256);
+    let svc = service(
+        &state_dir,
+        &fixture,
+        &pki,
+        client_uids.clone(),
+        &admission_args,
+    );
     Bed {
         _scratch: scratch,
         state_dir,
@@ -272,6 +341,9 @@ fn bed(tag: &str, g: Genesis, client_uids: Vec<u32>) -> Bed {
         socket,
         listener,
         client_uids,
+        adm,
+        admission_args,
+        admission,
         svc: Some(svc),
     }
 }
@@ -330,7 +402,13 @@ fn recv(tls: &mut Tls) -> (FrameHeader, Message) {
     (h, m)
 }
 
-fn hello_from(f: &Fixture, node: [u8; 16], node_mode: u32, last_revocation_seq: u64) -> Message {
+fn hello_from(
+    f: &Fixture,
+    node: [u8; 16],
+    node_mode: u32,
+    last_revocation_seq: u64,
+    admission_result: &[u8],
+) -> Message {
     Message::Hello(wire::Hello {
         version: Some(ProtocolVersion::CURRENT),
         required_features: 0,
@@ -340,7 +418,7 @@ fn hello_from(f: &Fixture, node: [u8; 16], node_mode: u32, last_revocation_seq: 
         node_id: node.to_vec(),
         instance_id: f.instance.to_vec(),
         instance_generation: 1,
-        admission_result: b"development-admission".to_vec(),
+        admission_result: admission_result.to_vec(),
         transport_profile: Some(wire::ProfileRef {
             id: "hybrid-kms".to_owned(),
             version: 1,
@@ -358,8 +436,9 @@ fn hello_from(f: &Fixture, node: [u8; 16], node_mode: u32, last_revocation_seq: 
     })
 }
 
-fn hello(f: &Fixture, node_mode: u32) -> Message {
-    hello_from(f, f.node, node_mode, 0)
+/// The genesis node's HELLO presenting `admission_result` (a bed's valid decision: [`Bed::admission`]).
+fn hello(f: &Fixture, admission_result: &[u8], node_mode: u32) -> Message {
+    hello_from(f, f.node, node_mode, 0, admission_result)
 }
 
 fn acquire(f: &Fixture, selector: KeySelector, mode: ReleaseMode) -> Message {
@@ -695,7 +774,7 @@ fn admitted_peer_gets_a_lease_grant_recorded_in_the_store() {
     assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 0);
     let (served, (ack, grant_frame, lwk)) = one_session(&b, || {
         let mut tls = connect(&b);
-        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
         let ack = hello_ack(&mut tls);
         send(
             &mut tls,
@@ -774,7 +853,7 @@ fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
     let f = &b.fixture;
     let (served, (ack, revoked, active)) = one_session(&b, || {
         let mut tls = connect(&b);
-        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
         let ack = hello_ack(&mut tls);
         send(
             &mut tls,
@@ -818,7 +897,7 @@ fn revocation_committed_while_serving_refuses_the_next_request() {
     let f = &b.fixture;
     let (served, (before, after, current)) = one_session(&b, || {
         let mut tls = connect(&b);
-        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
         let _ = hello_ack(&mut tls);
         send(
             &mut tls,
@@ -865,19 +944,24 @@ fn revocation_committed_while_serving_refuses_the_next_request() {
     assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 1);
 }
 
-/// DENY: a node the store does not assign to the namespace is refused at HELLO (`DENIED_ADMISSION`); the assigned
-/// node of the same bed is admitted (the allow test above).
+/// DENY: a node the store does not assign to the namespace is refused at HELLO (`DENIED_ADMISSION`), though it
+/// presents a valid decision for that node (so the refusal is the assignment's); the assigned node of the same bed is
+/// admitted (the allow test above).
 #[test]
 fn unassigned_node_is_refused_at_hello() {
     let own = proc_ids::current().unwrap().euid;
     let b = bed("unassigned", DEV, vec![own]);
     let f = &b.fixture;
+    let node = random16();
+    let decision = b
+        .adm
+        .service(node, ServiceRole::Storage, b.pki.client_spki_sha256);
     let (served, got) = one_session(&b, || {
         let mut tls = connect(&b);
         send(
             &mut tls,
             0,
-            &hello_from(f, random16(), NODE_MODE_DEVELOPMENT, 0),
+            &hello_from(f, node, NODE_MODE_DEVELOPMENT, 0, &decision),
         );
         recv(&mut tls).1
     });
@@ -886,6 +970,275 @@ fn unassigned_node_is_refused_at_hello() {
         Served::Session(Ended::SessionError(Some(KeyStatus::DeniedAdmission)))
     );
     assert!(matches!(got, Message::SessionError(_)));
+}
+
+/// One session: `HELLO` with `admission_result`, then (if acknowledged) one `AcquireLease`; the frames received.
+fn admission_session(
+    b: &Bed,
+    admission_result: &[u8],
+) -> (Served, Message, Option<wire::Response>) {
+    let f = &b.fixture;
+    let (served, (first, grant)) = one_session(b, || {
+        let mut tls = connect(b);
+        send(
+            &mut tls,
+            0,
+            &hello(f, admission_result, NODE_MODE_DEVELOPMENT),
+        );
+        let first = recv(&mut tls).1;
+        let grant = matches!(first, Message::HelloAck(_)).then(|| {
+            send(
+                &mut tls,
+                1,
+                &acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
+            );
+            let r = response(recv(&mut tls).1);
+            close(&mut tls);
+            r
+        });
+        (first, grant)
+    });
+    (served, first, grant)
+}
+
+/// The refusal every unverifiable admission gets: `SESSION_ERROR` `DENIED_ADMISSION` at HELLO, with no detail.
+#[track_caller]
+fn assert_denied_admission(case: &str, served: &Served, first: &Message) {
+    assert_eq!(
+        *served,
+        Served::Session(Ended::SessionError(Some(KeyStatus::DeniedAdmission))),
+        "{case}"
+    );
+    match first {
+        Message::SessionError(e) => {
+            assert_eq!(
+                e.status,
+                u32::from(KeyStatus::DeniedAdmission.code()),
+                "{case}"
+            );
+            assert!(e.detail.is_empty(), "{case}: no reason leaks to the client");
+        }
+        other => panic!("{case}: expected SESSION_ERROR, got {other:?}"),
+    }
+}
+
+/// SEAM-22 INV-KMS-39, SEAM-13 §3.10 rule 2 and INV-ID-08 (keys/authn). DENY: each of these `admission_result`s is
+/// refused at HELLO with `DENIED_ADMISSION` (no detail) before any request, and nothing reaches the store: garbage
+/// bytes (an empty result never leaves the codec, which bounds the field); a decision signed by a member the signers file does not name; one bound to another key
+/// than this session's client leaf; one of a foreign cluster; one of a foreign trust domain; one listing only the
+/// `peers` audience; an expired one; a device (kind 1) decision; an lb decision on a storage HELLO; another node's
+/// decision. ALLOW: a valid storage decision (audience `kms`, this KMS's domain and cluster, bound to the client
+/// leaf) is acknowledged and a lease is granted, recorded in the store, whose recipient carries the decision's own
+/// admission ID (no stand-in).
+#[test]
+fn hello_admits_only_a_verified_service_decision_bound_to_the_session_leaf() {
+    use nv_stx_identity::decision::AdmissionDecision;
+    let own = proc_ids::current().unwrap().euid;
+    let b = bed("admission", DEV, vec![own]);
+    let node = b.fixture.node;
+    let spki = b.pki.client_spki_sha256;
+    let adm = &b.adm;
+    let with = |edit: &dyn Fn(&mut AdmissionDecision)| {
+        let mut d = adm.decision(node, ServiceRole::Storage, spki);
+        edit(&mut d);
+        adm.sign(&d)
+    };
+    let now = u64::try_from(wall_clock_ms().unwrap()).unwrap();
+    // a member of the same domain and cluster that the KMS's signers file does not name
+    let stranger = AdmissionFixture::new(TRUST_DOMAIN, adm.cluster_id);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("garbage bytes", b"development-admission".to_vec()),
+        (
+            "signed by a key not in the signers file",
+            stranger.service(node, ServiceRole::Storage, spki),
+        ),
+        (
+            "bound to another key",
+            adm.service(node, ServiceRole::Storage, [0x5a; 32]),
+        ),
+        (
+            "foreign cluster",
+            with(&|d| d.common.cluster_id = random16()),
+        ),
+        (
+            "foreign trust domain",
+            with(&|d| d.common.trust_domain = "dev-other".to_owned()),
+        ),
+        (
+            "audience peers only",
+            with(&|d| d.common.audience = vec!["peers".to_owned()]),
+        ),
+        (
+            "expired",
+            with(&|d| {
+                d.common.issued_at_ms = now - 7_200_000;
+                d.common.not_after_ms = now - 3_600_000;
+            }),
+        ),
+        ("device decision (kind 1)", with(&|d| d.service = None)),
+        (
+            "lb decision on a storage HELLO",
+            adm.service(node, ServiceRole::Lb, spki),
+        ),
+        (
+            "another node's decision",
+            adm.service(random16(), ServiceRole::Storage, spki),
+        ),
+    ];
+    for (case, decision) in &cases {
+        let (served, first, grant) = admission_session(&b, decision);
+        assert_denied_admission(case, &served, &first);
+        assert!(grant.is_none(), "{case}");
+    }
+    // nothing of the refused sessions reached the store
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 0);
+    assert_eq!(*b.authority().applied.lock().unwrap(), 8);
+
+    // ALLOW
+    let d = adm.decision(node, ServiceRole::Storage, spki);
+    let (served, first, grant) = admission_session(&b, &adm.sign(&d));
+    assert_eq!(served, Served::Session(Ended::Closed { requests: 1 }));
+    assert!(matches!(first, Message::HelloAck(_)), "{first:?}");
+    let r = grant.unwrap();
+    assert_eq!(r.status, u32::from(KeyStatus::Ok.code()));
+    let g = r.lease_grant().expect("a LeaseGrant");
+    let recipient = g.recipient.as_ref().unwrap();
+    assert_eq!(
+        recipient.admission_id,
+        d.common.admission_id.to_vec(),
+        "the session's admission ID is the verified decision's"
+    );
+    assert_eq!(recipient.client_spki_sha256, spki.to_vec());
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 1);
+}
+
+/// Fail closed (SEAM-22 INV-KMS-39). DENY: a KMS started with no admission inputs refuses every HELLO, a valid
+/// decision's included, with `DENIED_ADMISSION`, and records nothing. ALLOW: the same decision on a KMS with the
+/// signers file is admitted and granted (the paired test above, and here on a bed that has it).
+#[test]
+fn a_kms_without_admission_signers_refuses_every_hello() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = bed_admitting("no-signers", DEV, vec![own], false);
+    assert!(matches!(
+        b.svc().admission,
+        client_admission::Admission::NotConfigured
+    ));
+    let (served, first, grant) = admission_session(&b, &b.admission);
+    assert_denied_admission("no signers configured", &served, &first);
+    assert!(grant.is_none());
+    assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 0);
+    // PRESERVE: a KMS with the signers file admits the same kind of decision
+    let ok = bed("with-signers", DEV, vec![own]);
+    let (served, first, grant) = admission_session(&ok, &ok.admission);
+    assert_eq!(served, Served::Session(Ended::Closed { requests: 1 }));
+    assert!(matches!(first, Message::HelloAck(_)));
+    assert_eq!(grant.unwrap().status, u32::from(KeyStatus::Ok.code()));
+}
+
+/// The admission inputs at start (DENY and ALLOW of the loader): all three load; none is `NotConfigured` (the start
+/// goes on, every HELLO refused); a partial set, a signers file of another domain or cluster, a garbled signers file,
+/// a non-hex cluster, and a `KmsAdmin` trust domain or cluster that names another KMS are refused (exit 78 at start).
+/// The flag and config forms refuse a partial set before anything starts.
+#[test]
+fn admission_inputs_load_complete_and_consistent_or_refuse_the_start() {
+    let s = Scratch::new("adm-load");
+    let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
+    let good = admission_args(&s.0, &adm);
+    let none = AdminArgs::default();
+    assert!(matches!(
+        client_admission::load(&good, &none).unwrap(),
+        client_admission::Admission::Ready(_)
+    ));
+    assert!(matches!(
+        client_admission::load(&AdmissionArgs::default(), &none).unwrap(),
+        client_admission::Admission::NotConfigured
+    ));
+    let with = |edit: &dyn Fn(&mut AdmissionArgs)| {
+        let mut a = good.clone();
+        edit(&mut a);
+        client_admission::load(&a, &none)
+    };
+    assert!(with(&|a| a.signers = None).is_err());
+    assert!(with(&|a| a.trust_domain = None).is_err());
+    assert!(with(&|a| a.cluster_id = None).is_err());
+    assert!(with(&|a| a.trust_domain = Some("dev-other".to_owned())).is_err());
+    assert!(with(&|a| a.cluster_id = Some(hex(&random16()))).is_err());
+    assert!(with(&|a| a.cluster_id = Some("not-hex".to_owned())).is_err());
+    let garbled = s.0.join("garbled.cbor");
+    write_file(&garbled, b"not a signers file", 0o644);
+    assert!(with(&|a| a.signers = Some(garbled.clone())).is_err());
+    let admin_other = AdminArgs {
+        trust_domain: Some("dev-other".to_owned()),
+        ..AdminArgs::default()
+    };
+    assert!(client_admission::load(&good, &admin_other).is_err());
+    let admin_cluster = AdminArgs {
+        cluster_id: Some(hex(&random16())),
+        ..AdminArgs::default()
+    };
+    assert!(client_admission::load(&good, &admin_cluster).is_err());
+    // PRESERVE: the KmsAdmin inputs naming the same KMS
+    let admin_same = AdminArgs {
+        trust_domain: good.trust_domain.clone(),
+        cluster_id: good.cluster_id.clone(),
+        ..AdminArgs::default()
+    };
+    assert!(client_admission::load(&good, &admin_same).is_ok());
+
+    // the flag form: all three or none
+    let base = [
+        "--state-dir",
+        "/s",
+        "--ausk-public",
+        "/a",
+        "--separation",
+        "dpu",
+        "--cert-chain",
+        "/c",
+        "--key-file",
+        "/k",
+        "--client-ca",
+        "/ca",
+        "--client-uid",
+        "1001",
+        "--share-fd",
+        "3",
+    ];
+    let args = |extra: &[&str]| -> Vec<String> {
+        base.iter().chain(extra).map(|s| (*s).to_owned()).collect()
+    };
+    let cluster = hex(&adm.cluster_id);
+    let a = serve::parse_args(&args(&[
+        "--admission-signers",
+        "/etc/nv-stx/kms/signers.cbor",
+        "--admission-trust-domain",
+        TRUST_DOMAIN,
+        "--admission-cluster-id",
+        &cluster,
+    ]))
+    .unwrap();
+    assert_eq!(
+        a.admission.signers,
+        Some(PathBuf::from("/etc/nv-stx/kms/signers.cbor"))
+    );
+    assert_eq!(a.admission.trust_domain.as_deref(), Some(TRUST_DOMAIN));
+    assert_eq!(a.admission.cluster_id.as_deref(), Some(cluster.as_str()));
+    assert_eq!(
+        serve::parse_args(&args(&[])).unwrap().admission,
+        AdmissionArgs::default()
+    );
+    for bad in [
+        &["--admission-signers", "/s.cbor"][..],
+        &["--admission-trust-domain", TRUST_DOMAIN][..],
+        &[
+            "--admission-signers",
+            "/s.cbor",
+            "--admission-cluster-id",
+            &cluster,
+        ][..],
+    ] {
+        assert!(serve::parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
 }
 
 /// Entry indices continue across a restart (the store refuses a stale entry): a grant at entry 9, a restart that
@@ -898,7 +1251,7 @@ fn entries_continue_across_a_restart() {
         let f = &b.fixture;
         let (_, r) = one_session(b, || {
             let mut tls = connect(b);
-            send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+            send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
             let _ = hello_ack(&mut tls);
             send(
                 &mut tls,
@@ -927,7 +1280,7 @@ fn production_hello_is_a_session_error() {
     let f = &b.fixture;
     let (served, got) = one_session(&b, || {
         let mut tls = connect(&b);
-        send(&mut tls, 0, &hello(f, NODE_MODE_PRODUCTION));
+        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_PRODUCTION));
         recv(&mut tls).1
     });
     assert_eq!(
@@ -965,7 +1318,7 @@ fn poisoned_lease_lock_refuses_hello() {
     assert!(poisoned.is_err() && applied.is_poisoned());
     let (served, got) = one_session(&b, || {
         let mut tls = connect(&b);
-        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
         recv(&mut tls).1
     });
     assert_eq!(
@@ -1217,6 +1570,8 @@ struct SealedBed {
     started: serve::Started,
     fixture: Fixture,
     pki: Pki,
+    /// A valid storage decision for the genesis node, bound to the client leaf.
+    admission: Vec<u8>,
     state_dir: PathBuf,
     run: PathBuf,
     gid: u32,
@@ -1253,14 +1608,19 @@ fn sealed_bed(tag: &str, g: Genesis, agent_uid: u32) -> SealedBed {
     write_file(&ausk, &fixture.ausk_public, 0o644);
     let ids = proc_ids::current().unwrap();
     let cfg = scratch.0.join("current.json");
-    write_file(
-        &cfg,
-        &effective_config(kms_values(
-            &state_dir, &ausk, &pki, &run, ids.euid, agent_uid,
-        )),
-        0o600,
-    );
+    // `values.admission`: the fixture signer's file, this KMS's domain and cluster (the config path of the inputs)
+    let adm = AdmissionFixture::new(TRUST_DOMAIN, random16());
+    let a = admission_args(&scratch.0, &adm);
+    let mut values = kms_values(&state_dir, &ausk, &pki, &run, ids.euid, agent_uid);
+    values["admission"] = serde_json::json!({
+        "signers": a.signers.as_ref().unwrap().display().to_string(),
+        "trust_domain": a.trust_domain,
+        "cluster_id": a.cluster_id,
+    });
+    write_file(&cfg, &effective_config(values), 0o600);
     let args = crate::config::load(&cfg).unwrap();
+    assert_eq!(args.admission, a, "the config carries the admission inputs");
+    let admission = adm.service(fixture.node, ServiceRole::Storage, pki.client_spki_sha256);
     assert!(
         args.share_fds.is_empty(),
         "a --config start never has shares"
@@ -1284,6 +1644,7 @@ fn sealed_bed(tag: &str, g: Genesis, agent_uid: u32) -> SealedBed {
         started,
         fixture,
         pki,
+        admission,
         state_dir,
         run,
         gid,
@@ -1376,7 +1737,7 @@ fn progress_is(p: &UnsealProgress, received: u32, state: SealState, refusal: Uns
 fn assert_key_operations_refused(b: &SealedBed) {
     let f = &b.fixture;
     let first_frames = [
-        (0u64, hello(f, NODE_MODE_DEVELOPMENT)),
+        (0u64, hello(f, &b.admission, NODE_MODE_DEVELOPMENT)),
         (
             1u64,
             acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
@@ -1790,7 +2151,7 @@ fn k_shares_over_the_supervisor_socket_unseal_and_grant() {
     assert_eq!(authority.store().unwrap().lease_count().unwrap(), 0);
     let (served, (ack, r)) = sealed_kms_session(&b, || {
         let mut tls = connect_to(&b.kms_socket(), &b.pki);
-        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        send(&mut tls, 0, &hello(f, &b.admission, NODE_MODE_DEVELOPMENT));
         let ack = hello_ack(&mut tls);
         send(
             &mut tls,
@@ -1859,6 +2220,7 @@ fn config_parsing_refuses_unknown_keys_secrets_and_mixed_forms() {
             &NodeId::from_bytes(random16()).unwrap(),
         )
         .client,
+        client_spki_sha256: [0; 32],
     };
     let base = kms_values(
         &p("/var/lib/nv-stx/kms"),
@@ -1969,6 +2331,43 @@ fn config_parsing_refuses_unknown_keys_secrets_and_mixed_forms() {
     );
     assert_eq!(admin.svc_key_dir, Some(p("/var/lib/nv-stx/keys/kms/svc")));
     assert!(with(&|v| v["admin"] = serde_json::json!({"svc_key_dir": "keys"})).is_err());
+    // `values.admission`: absent is none; all three keys are carried; a partial section, an unknown key and a relative
+    // signers path are refused
+    assert_eq!(with(&|_| {}).unwrap().admission, AdmissionArgs::default());
+    let full = serde_json::json!({
+        "signers": "/etc/nv-stx/kms/signers.cbor",
+        "trust_domain": "dev-xyz",
+        "cluster_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    });
+    assert_eq!(
+        with(&|v| v["admission"] = full.clone()).unwrap().admission,
+        AdmissionArgs {
+            signers: Some(p("/etc/nv-stx/kms/signers.cbor")),
+            trust_domain: Some("dev-xyz".to_owned()),
+            cluster_id: Some("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b".to_owned()),
+        }
+    );
+    for key in ["signers", "trust_domain", "cluster_id"] {
+        let mut partial = full.clone();
+        partial.as_object_mut().unwrap().remove(key);
+        assert!(
+            with(&|v| v["admission"] = partial.clone()).is_err(),
+            "{key}"
+        );
+    }
+    let e = with(&|v| {
+        v["admission"] = full.clone();
+        v["admission"]["extra"] = "x".into();
+    })
+    .unwrap_err();
+    assert!(e.contains("DEP_CONFIG_UNKNOWN_KEY"), "{e}");
+    assert!(
+        with(&|v| {
+            v["admission"] = full.clone();
+            v["admission"]["signers"] = "signers.cbor".into();
+        })
+        .is_err()
+    );
     assert!(crate::config::parse(&effective_config_for("lb", base.clone())).is_err());
     assert!(crate::config::secret_looking(
         "0123456789abcdef0123456789abcdef01234567"

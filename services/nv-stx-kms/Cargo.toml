@@ -17,7 +17,11 @@ generic = ["provider-cp-022"]
 nv-stx-runtime = { workspace = true }
 nv-stx-kms-core = { workspace = true }
 nv-stx-kms-proto = { workspace = true }
-nv-stx-identity = { workspace = true }
+# `bed-files`: the SEAM-13 §3.15a admission-signers decoder (`decision::signers`), the member keys every kms.local
+# HELLO's service decision is verified against (`src/client_admission.rs`). The decoder accepts only a `dev-*` trust
+# domain (INV-ID-56), and this binary is the colocated development KMS, which serves development nodes only
+# (SEAM-22 INV-KMS-27); a product KMS reads the signed §3.4 trust bundle instead (owed)
+nv-stx-identity = { workspace = true, features = ["bed-files"] }
 nv-stx-net = { workspace = true }
 nv-stx-admission = { workspace = true }
 nv-stx-telemetry = { workspace = true }
