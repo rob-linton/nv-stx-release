@@ -35,20 +35,25 @@ pub mod method {
     pub const LIST_PARTS: u32 = 13;
 }
 
-/// `ResolveReadRequest` carriage bound.
-pub const MAX_RESOLVE_READ: usize = 4_096;
+/// `ResolveReadRequest` carriage bound: 40 KiB since S4.7, whose context may carry a GET's bound `Folder` guards (the
+/// guard set's own bound, `exec::MAX_POLICY_GUARD_BYTES`, 33,668 bytes, beside a 1,024-byte key); it was 4,096.
+pub const MAX_RESOLVE_READ: usize = 40 * 1_024;
 /// `LookupCredentialRequest` carriage bound.
 pub const MAX_LOOKUP_CREDENTIAL: usize = 512;
-/// `ReadPolicyStateRequest` carriage bound.
-pub const MAX_READ_POLICY_STATE: usize = 2_048;
+/// `ReadPolicyStateRequest` carriage bound: 126 KiB since S4.7 (field 6, one key's at most 128 candidate ancestors:
+/// at most 122,816 bytes of prefixes and their 384 bytes of field framing beside the rest of the request), inside the
+/// `exec::POLICY_STATE_BODY_MAX` frame with its envelope; it was 2,048.
+pub const MAX_READ_POLICY_STATE: usize = 126 * 1_024;
 /// `LbReadPlan` carriage bound: 32,768 since S4.6 (pilot), whose field 16 tag set (up to 15,460 wire bytes) takes the
 /// largest valid plan to 29,332 bytes (CT-MD-65's count); it was 16,384 for the 13,872-byte plan before. The SEAM-08
 /// §3.20 row is owed in the daily docs PR.
 pub const MAX_LB_READ_PLAN: usize = 32_768;
 /// `CredentialAnswer` carriage bound.
 pub const MAX_CREDENTIAL_ANSWER: usize = 16_384; // the largest valid answer is 9,683 bytes (64 + 64 IDs; SEAM-08 0.15)
-/// `PolicyStateAnswer` carriage bound (it carries SEAM-03 0.16's bucket-policy document, at most 20,480 bytes).
-pub const MAX_POLICY_STATE_ANSWER: usize = 32_768;
+/// `PolicyStateAnswer` carriage bound: 126 KiB since S4.7 (it carries SEAM-03 0.16's bucket-policy document, at most
+/// 20,480 bytes, and since S4.7 up to 128 folder answers with one 61,440-byte descriptor), inside the
+/// `exec::POLICY_STATE_BODY_MAX` frame with its envelope; it was 32,768.
+pub const MAX_POLICY_STATE_ANSWER: usize = 126 * 1_024;
 /// `ListObjectsRequest` carriage bound: the context (up to 32 guard pairs), three names of at most 1,024 bytes and a
 /// sealed token of at most 2,169 bytes.
 pub const MAX_LIST_OBJECTS: usize = 8_192;

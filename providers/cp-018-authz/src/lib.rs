@@ -14,3 +14,4 @@ pub mod bucket_policy;
 pub mod compose;
 pub mod inherit;
 pub mod sid_token;
+pub mod windows_get;

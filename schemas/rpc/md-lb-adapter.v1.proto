@@ -72,6 +72,35 @@ message ReadPolicyStateRequest {
   bytes credential = 3;           // CredentialRef, DM-CBE, from the verified SigningKeyGrant
   repeated bytes guard_keys = 4;  // PolicyGuardKey each, DM-CBE; <= 32, kinds 0x0001-0x0006
   optional bytes bucket = 5;      // bucket name, <= 63 bytes; absent: no bucket named
+  // S4.7 (SEAM-03 §3.16 [PROPOSED], agreed with the SEAM-03 owner, XO ruling of 13 November 2026): ONE object key's
+  // candidate explicit ancestors under `bucket` (required when non-empty): every strict prefix of the key ending in
+  // '/', each a FolderPrefix of 1..=1,024 bytes, strictly increasing in length, each a prefix of the next, at most 128
+  // (nv-stx-metadata FOLDER_PREFIXES_MAX). Any other list is refused as malformed. Point reads only: no scan, no
+  // enumeration. nv-stx-lb sends it on a GetObject's or HeadObject's read #2 only.
+  repeated bytes folder_prefixes = 6;
+}
+
+// S4.7: one requested folder prefix's FolderSecurity 0x40 row, positionally (answer i is request prefix i).
+message FolderAnswer {
+  uint32 state = 1;                 // 1 present, 2 absent; 0 and others refused
+  bytes descriptor_id = 2;          // DescriptorId (SEAM-02 0x00D7), 16 B non-zero exactly when present; empty when absent
+  uint64 descriptor_generation = 3; // >= 1 exactly when present; 0 when absent
+  uint64 guard_generation = 4;      // the Folder guard (kind 0x0003), >= 1 exactly when present; 0 when absent
+  FolderDescriptor descriptor = 5;  // present on the nearest present folder (the last present one) only
+}
+
+// S4.7: the nearest present folder's SecurityDescriptor 0x41 row.
+message FolderDescriptor {
+  uint64 generation = 1;            // equals the folder's descriptor_generation, else the answer is refused
+  bytes canonical = 2;              // SEAM-14 canonical self-relative bytes, 1..=61,440 (the 0x41 bound), at decode
+}
+
+// S4.7: the verified caller's IdentityMapping subject row (0x07, subject kind Principal) and its SID lookup row (0xFF).
+message CallerSidMapping {
+  bytes sid = 1;                    // MS-DTYP binary SID, <= 68 bytes
+  uint32 sid_row = 2;               // 1 Active, 2 Retired, 3 OtherSubject, 4 Absent; 0 and others refused
+  uint64 valid_from_ms = 3;         // >= 1
+  uint64 valid_until_ms = 4;        // 0 = no end, else > valid_from_ms
 }
 
 message GuardAnswer {
@@ -89,6 +118,13 @@ message PolicyStateAnswer {
   NamespaceAuthorityView namespace_authority = 6; // 0.25: REQUIRED in every answer; absent: the answer is refused
   optional uint32 bucket_versioning = 7; // S4.6 slice 2: the BucketRecord's Versioning, 1 Unversioned, 2 Enabled,
                                          // 3 Suspended; present exactly when bucket_context is; 0 and others refused
+  // S4.7: the answered bucket's BucketRecord.folders_ever (false without an answered bucket). Only when it is true are
+  // folders and identity rows read; otherwise fields 9 and 10 are empty even for a non-empty folder_prefixes.
+  bool bucket_has_folders = 8;
+  // S4.7: with bucket_has_folders, every requested folder prefix exactly once, in request order; else empty.
+  repeated FolderAnswer folders = 9;
+  // S4.7: read only when at least one folder is present; absent: no mapping (or no present folder). Groups are not held.
+  CallerSidMapping caller_mapping = 10;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope

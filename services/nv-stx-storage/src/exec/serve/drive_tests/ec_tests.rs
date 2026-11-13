@@ -715,6 +715,7 @@ fn seed_unversioned_bucket(md: &Mem) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let scope = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();

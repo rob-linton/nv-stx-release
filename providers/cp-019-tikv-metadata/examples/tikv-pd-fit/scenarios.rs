@@ -1276,6 +1276,7 @@ async fn s23_fenced_read_with_locks(
         state: state as i32,
         context: context.clone(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let bk = BucketRecordKey { bucket }.encode(&s).map_err(code)?;
     put_owned(raw, &owner, bk.clone(), &record(BucketState::Active)).await?;
@@ -5207,6 +5208,7 @@ async fn s10_bed_seed_lookup_credential(
         },
         guard_keys: vec![PolicyGuardKey::Credential { credential: cred }],
         bucket: None,
+        folder_prefixes: Vec::new(),
     };
     let req = encode_read_policy_state(&rps).map_err(|e| format!("request: {e:?}"))?;
     let got = adapter
@@ -5509,6 +5511,7 @@ async fn s12_bed_seed_bucket_policy_state(
             },
             guard_keys: keys,
             bucket: bucket_name,
+            folder_prefixes: Vec::new(),
         })
     };
     // PRESERVE: E's endpoint
@@ -6011,6 +6014,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             state: BucketState::Active as i32,
             context: ctx.to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     )
     .await?;
@@ -6111,6 +6115,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             },
             guard_keys: keys,
             bucket: bucket_name,
+            folder_prefixes: Vec::new(),
         })
     };
     let (adapter, peer) = (&adapter, &peer);
@@ -6340,6 +6345,7 @@ async fn s13_exec_reads(auth: &TikvAuthority, raw: &TransactionClient) -> Result
             state: state as i32,
             context: ctx(b)?.to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         })
     };
     let stripe0 = |s: &NamespaceScope| {
@@ -7719,6 +7725,7 @@ async fn s34_size_index_search(
             state: BucketState::Active as i32,
             context: ctx.to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     )
     .await?;

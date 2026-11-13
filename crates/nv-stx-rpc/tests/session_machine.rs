@@ -1215,6 +1215,104 @@ fn only_a_complete_dispatch_may_exceed_64_kib() {
     assert!(!body_within_bound(FrameType::Request, &huge));
 }
 
+/// S4.7's third exception (the folder half of SEAM-03 §3.16 `ReadPolicyState`). ALLOW: a META `ReadPolicyState`
+/// REQUEST and a `PolicyStateAnswer` RESPONSE of 100,000 body bytes (over 64 KiB), and each at the 128 KiB frame bound,
+/// are within bound, and the REQUEST opens its stream on a session that agreed 128 KiB. DENY: one byte over 128 KiB;
+/// another META method (`ListObjects`) or another response body of the same size; a `ReadPolicyState` body under the
+/// EXEC service; any other frame type.
+#[test]
+fn only_a_policy_state_request_or_answer_may_exceed_64_kib() {
+    use nv_stx_rpc::exec::{POLICY_STATE_BODY_MAX, body_within_bound};
+    use proto::{envelope, response_envelope};
+    let max = usize::try_from(POLICY_STATE_BODY_MAX).unwrap();
+    let req = |service: u32, method: u32, body: envelope::Body| {
+        proto::Envelope {
+            service,
+            method,
+            body: Some(body),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let resp = |body: response_envelope::Body| {
+        proto::ResponseEnvelope {
+            status: RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: Some(body),
+        }
+        .encode_to_vec()
+    };
+    let meta = nv_stx_rpc::exec::service::META;
+    let rps = |n: usize| req(meta, 8, envelope::Body::ReadPolicyState(vec![0x5A; n]));
+    let psa = |n: usize| resp(response_envelope::Body::PolicyStateAnswer(vec![0x5A; n]));
+    // the largest body lengths whose envelopes are exactly at the bound
+    let at = |f: &dyn Fn(usize) -> Vec<u8>| {
+        (max - 16..max)
+            .map(f)
+            .find(|e| e.len() == max)
+            .expect("an envelope of exactly 128 KiB")
+    };
+    for (what, e) in [
+        ("request 100,000", rps(100_000)),
+        ("answer 100,000", psa(100_000)),
+        ("request at the bound", at(&rps)),
+        ("answer at the bound", at(&psa)),
+    ] {
+        assert!(e.len() > 65_536, "{what}");
+        let t = if what.starts_with("request") {
+            FrameType::Request
+        } else {
+            FrameType::Response
+        };
+        assert!(body_within_bound(t, &e), "ALLOW {what}");
+        // DENY: the same bytes on any other frame type
+        for other in [FrameType::Event, FrameType::Cancel, FrameType::Ping] {
+            assert!(!body_within_bound(other, &e), "DENY {what} as {other:?}");
+        }
+    }
+    let over_req = at(&rps)
+        .into_iter()
+        .chain(core::iter::once(0))
+        .collect::<Vec<u8>>();
+    assert!(
+        !body_within_bound(FrameType::Request, &rps(max)),
+        "DENY a request over 128 KiB"
+    );
+    assert!(!body_within_bound(FrameType::Request, &over_req));
+    assert!(
+        !body_within_bound(FrameType::Response, &psa(max)),
+        "DENY an answer over 128 KiB"
+    );
+    // DENY: another META method, another answer, the EXEC service
+    assert!(!body_within_bound(
+        FrameType::Request,
+        &req(meta, 10, envelope::Body::ListObjects(vec![0; 100_000]))
+    ));
+    assert!(!body_within_bound(
+        FrameType::Response,
+        &resp(response_envelope::Body::ListObjectsAnswer(vec![0; 100_000]))
+    ));
+    assert!(!body_within_bound(
+        FrameType::Request,
+        &req(
+            nv_stx_rpc::exec::service::EXEC,
+            8,
+            envelope::Body::ReadPolicyState(vec![0; 100_000])
+        )
+    ));
+    // ALLOW on a session that agreed 128 KiB: the request opens its stream
+    let mut s = Session::new(Side::Acceptor, CFG, 0);
+    assert!(frame(&mut s, FrameType::Hello, 0, 0, b"", 1).is_empty());
+    let mut n = negotiated(8, 4, FeatureSet::EMPTY);
+    n.limits.max_frame_body = POLICY_STATE_BODY_MAX;
+    s.hello_verified(n, 2).unwrap();
+    assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+    s.finish_verified(2).unwrap();
+    assert!(frame(&mut s, FrameType::Request, 0, 1, &rps(100_000), 3).is_empty());
+    assert_eq!(s.open_streams(), vec![1]);
+}
+
 /// A GET window event of `len` bytes, encoded as storage sends it.
 fn window_event(len: usize) -> Vec<u8> {
     proto::exec::StreamEvent {
@@ -1302,20 +1400,29 @@ fn a_get_window_event_may_exceed_64_kib() {
     ));
     // the same window bytes as a REQUEST are not a window
     assert!(!body_within_bound(FrameType::Request, &window));
-    // a META request over 64 KiB ends the session (only a Complete Dispatch may exceed it)
-    let meta = proto::Envelope {
-        service: nv_stx_rpc::exec::service::META,
-        method: 8,
-        body: Some(proto::envelope::Body::ReadPolicyState(vec![7; 70_000])),
-        ..Default::default()
+    // a META request over 64 KiB ends the session (only a Complete Dispatch may exceed it, and since S4.7 a
+    // `ReadPolicyState` up to 128 KiB: `only_a_policy_state_request_or_answer_may_exceed_64_kib`): another META method,
+    // and a `ReadPolicyState` over its 128 KiB bound
+    let meta = |method: u32, body: proto::envelope::Body| {
+        proto::Envelope {
+            service: nv_stx_rpc::exec::service::META,
+            method,
+            body: Some(body),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    for m in [
+        meta(10, proto::envelope::Body::ListObjects(vec![7; 70_000])),
+        meta(8, proto::envelope::Body::ReadPolicyState(vec![7; 140_000])),
+    ] {
+        assert!(!body_within_bound(FrameType::Request, &m));
+        let mut s = ready(1 << 20);
+        assert!(closed_with(
+            &frame(&mut s, FrameType::Request, 0, 3, &m, 4),
+            RpcStatus::ProtocolViolation
+        ));
     }
-    .encode_to_vec();
-    assert!(!body_within_bound(FrameType::Request, &meta));
-    let mut s = ready(1 << 20);
-    assert!(closed_with(
-        &frame(&mut s, FrameType::Request, 0, 3, &meta, 4),
-        RpcStatus::ProtocolViolation
-    ));
     // over the hard cap
     let huge = window_event(usize::try_from(WINDOW_BODY_MAX).unwrap());
     assert!(!body_within_bound(FrameType::Event, &huge));

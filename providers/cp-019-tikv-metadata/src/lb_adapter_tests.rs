@@ -1303,6 +1303,7 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
         },
         guard_keys: vec![PolicyGuardKey::TenantMirror],
         bucket: None,
+        folder_prefixes: Vec::new(),
     })
     .unwrap();
     let direct = run(a.read_policy_state(&lb(), &rps)).unwrap();
@@ -2125,6 +2126,7 @@ mod policy_state {
                 state: BucketState::Active as i32,
                 context: ctx(b, 5).to_cbe_vec(),
                 provider_attachment: Vec::new(),
+                folders_ever: false,
             },
         );
         for stripe in 0..16 {
@@ -2303,6 +2305,7 @@ mod policy_state {
             },
             guard_keys: keys,
             bucket: bucket.map(<[u8]>::to_vec),
+            folder_prefixes: Vec::new(),
         }
     }
 
@@ -2442,6 +2445,467 @@ mod policy_state {
             (a.bucket, a.bucket_policy, a.bucket_owner),
             (None, None, None)
         );
+    }
+
+    // --- S4.7: the folder half of ReadPolicyState (SEAM-03 §3.16 fields 6, 8, 9, 10; BucketRecord tag 11) -----------
+
+    /// The SID S-1-5-21-1-2-3-`rid` in MS-DTYP binary form.
+    fn account_sid(rid: u32) -> Vec<u8> {
+        let mut s = vec![1, 4, 0, 0, 0, 0, 0, 5];
+        for sub in [21u32, 1, 2, rid] {
+            s.extend_from_slice(&sub.to_le_bytes());
+        }
+        s
+    }
+
+    /// `owner`'s bucket `b` with `folders_ever` set (as folder_admin's first create sets it); every other field kept.
+    fn open_gate(m: &mut Mem, owner: (u8, u8), b: u8) {
+        let s = ns(owner);
+        let key = BucketRecordKey { bucket: bucket(b) }.encode_in(&s).unwrap();
+        let mut r = decode_record::<BucketRecord>(&key, m.map.get(&key).unwrap())
+            .unwrap()
+            .record;
+        r.folders_ever = true;
+        m.put(s, key, &r);
+    }
+
+    /// A FolderSecurity `0x40` row of `owner`'s bucket `b` at `prefix`, and (when `canonical` is given) its descriptor.
+    fn plant_folder(
+        m: &mut Mem,
+        owner: (u8, u8),
+        b: u8,
+        prefix: &[u8],
+        (descriptor, generation, guard): (u8, u64, u64),
+        canonical: Option<&[u8]>,
+    ) {
+        use nv_stx_metadata::authority::{FolderSecurityKey, SecurityDescriptorKey};
+        use nv_stx_metadata::records::folder_security::{FolderSecurity, SecurityDescriptorBody};
+        let s = ns(owner);
+        m.put(
+            s,
+            FolderSecurityKey {
+                bucket: bucket(b),
+                prefix: prefix.to_vec(),
+            }
+            .encode_in(&s)
+            .unwrap(),
+            &FolderSecurity {
+                descriptor_id: vec![descriptor; 16],
+                descriptor_generation: generation,
+                guard_generation: guard,
+            },
+        );
+        if let Some(c) = canonical {
+            m.put(
+                s,
+                SecurityDescriptorKey {
+                    descriptor: nv_stx_types::id::DescriptorId::from_bytes([descriptor; 16])
+                        .unwrap(),
+                }
+                .encode_in(&s)
+                .unwrap(),
+                &SecurityDescriptorBody {
+                    descriptor_id: vec![descriptor; 16],
+                    generation,
+                    canonical: c.to_vec(),
+                },
+            );
+        }
+    }
+
+    /// Principal `who`'s IdentityMapping subject row (SID `sid`, valid 1000..=0) and the SID's lookup row naming
+    /// `named` in `state` (`None`: no SID row).
+    fn plant_mapping(
+        m: &mut Mem,
+        owner: (u8, u8),
+        who: u8,
+        sid: &[u8],
+        row: Option<(u8, nv_stx_metadata::records::identity_mapping::SidState)>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use nv_stx_metadata::authority::{IdentityMappingKey, SidLookupKey};
+        use nv_stx_metadata::records::identity_mapping::{IdentityMapping, SidLookup, SubjectKind};
+        let s = ns(owner);
+        let subject = IdentityMappingKey {
+            kind: SubjectKind::Principal,
+            subject: [who; 16],
+        }
+        .encode_in(&s)
+        .unwrap();
+        m.put(
+            s,
+            subject.clone(),
+            &IdentityMapping {
+                subject_kind: u32::from(SubjectKind::Principal.code()),
+                subject_id: vec![who; 16],
+                sid: sid.to_vec(),
+                valid_from_ms: 1_000,
+                valid_until_ms: 0,
+                admin: vec![0x5B; 16],
+                generation: 1,
+            },
+        );
+        let sid_key = SidLookupKey { sid: sid.to_vec() }.encode_in(&s).unwrap();
+        if let Some((named, state)) = row {
+            m.put(
+                s,
+                sid_key.clone(),
+                &SidLookup {
+                    subject_kind: u32::from(SubjectKind::Principal.code()),
+                    subject_id: vec![named; 16],
+                    mapping_generation: 1,
+                    state: state as u32,
+                },
+            );
+        }
+        (subject, sid_key)
+    }
+
+    fn chain(key: &[u8]) -> Vec<nv_stx_types::FolderPrefix> {
+        nv_stx_metadata::lb_adapter::folder_chain(key).unwrap()
+    }
+
+    fn with_prefixes(mut r: ReadPolicyState, key: &[u8]) -> ReadPolicyState {
+        r.folder_prefixes = chain(key);
+        r
+    }
+
+    fn reset_counts(m: &Mem) {
+        m.reads.lock().unwrap().clear();
+        m.trips.store(0, Ordering::SeqCst);
+    }
+
+    /// Hot path (XO: a zero-folder GET must not regress): with no prefix requested, and with prefixes on a bucket whose
+    /// `folders_ever` is false, the broker reads exactly the keys, in exactly the round trips, it read before S4.7. The
+    /// gate is the flag, not the presence of rows: a 0x40 row under a closed gate is never read.
+    #[test]
+    fn s47_hot_path_no_prefixes_and_a_closed_gate_read_exactly_todays_set() {
+        let mut m = seeded();
+        // a stray folder row the closed gate must never read (folder_admin always opens the gate first)
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"sd"));
+        let stand = Stand { tenant: true };
+        let base = req(0x45, 7, all_kinds(), Some(b"photos"));
+        reset_counts(&m);
+        let today = call(&adapter_both(), &m, &stand, &lb(), &base).unwrap();
+        let (today_reads, today_trips) = (
+            m.reads.lock().unwrap().clone(),
+            m.trips.load(Ordering::SeqCst),
+        );
+        assert_eq!(today_trips, 2, "D37's two rounds");
+        assert!(!today.bucket_has_folders && today.folders.is_empty());
+        assert_eq!(today.caller_mapping, None);
+        // the same request naming a deep key's chain, on a bucket that never had a folder
+        let named = with_prefixes(base.clone(), b"a/b/c/d/e.jpg");
+        assert_eq!(named.folder_prefixes.len(), 4);
+        reset_counts(&m);
+        let closed = call(&adapter_both(), &m, &stand, &lb(), &named).unwrap();
+        assert_eq!(
+            *m.reads.lock().unwrap(),
+            today_reads,
+            "the same keys, in order"
+        );
+        assert_eq!(
+            m.trips.load(Ordering::SeqCst),
+            today_trips,
+            "the same trips"
+        );
+        assert!(!closed.bucket_has_folders && closed.folders.is_empty());
+        assert_eq!(closed.caller_mapping, None);
+        assert_eq!(
+            (closed.guards, closed.bucket, closed.bucket_policy),
+            (today.guards, today.bucket, today.bucket_policy),
+            "every pre-S4.7 field answers as before"
+        );
+    }
+
+    /// ALLOW shapes: an open gate answers every prefix once, in request order; only the nearest Present one carries its
+    /// descriptor; the caller's mapping (from the verified credential's principal 0x50) rides along.
+    #[test]
+    fn s47_an_open_gate_answers_each_prefix_with_the_nearest_descriptor_and_the_callers_mapping() {
+        use nv_stx_metadata::lb_adapter::{FolderRead, SidRowState};
+        use nv_stx_metadata::records::identity_mapping::SidState;
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"outer"));
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/b/", (0x5B, 2, 6), Some(b"inner"));
+        let sid = account_sid(1001);
+        plant_mapping(&mut m, NS_A, 0x50, &sid, Some((0x50, SidState::Active)));
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/b/c/d.jpg");
+        reset_counts(&m);
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert!(a.bucket_has_folders);
+        assert_eq!(a.folders.len(), 3, "a/, a/b/, a/b/c/");
+        let present = |d: u8, g: u64, guard: u64| FolderRead::Present {
+            descriptor_id: nv_stx_types::id::DescriptorId::from_bytes([d; 16]).unwrap(),
+            descriptor_generation: NonZeroU64::new(g).unwrap(),
+            guard_generation: NonZeroU64::new(guard).unwrap(),
+        };
+        assert_eq!(a.folders[0].read, present(0x5A, 1, 3));
+        assert!(a.folders[0].descriptor.is_none(), "not the nearest");
+        assert_eq!(a.folders[1].read, present(0x5B, 2, 6));
+        let d = a.folders[1].descriptor.as_ref().unwrap();
+        assert_eq!(
+            (d.generation.get(), d.canonical.as_slice()),
+            (2, &b"inner"[..])
+        );
+        assert_eq!(a.folders[2].read, FolderRead::Absent);
+        assert!(a.folders[2].descriptor.is_none());
+        let c = a.caller_mapping.as_ref().unwrap();
+        assert_eq!(
+            (
+                c.sid.as_slice(),
+                c.sid_row,
+                c.valid_from_ms,
+                c.valid_until_ms
+            ),
+            (sid.as_slice(), SidRowState::Active, 1_000, 0)
+        );
+        // the outer descriptor is never read: only the nearest one applies
+        let outer = nv_stx_metadata::authority::SecurityDescriptorKey {
+            descriptor: nv_stx_types::id::DescriptorId::from_bytes([0x5A; 16]).unwrap(),
+        }
+        .encode_in(&ns(NS_A))
+        .unwrap();
+        assert_eq!(m.reads_of(&outer), 0);
+        assert_eq!(
+            m.snapshots.load(Ordering::SeqCst),
+            1,
+            "one snapshot, one timestamp"
+        );
+
+        // the SID row's state is answered as stored; cp-018 decides what it confers
+        for (row, want) in [
+            (Some((0x50, SidState::Retired)), SidRowState::Retired),
+            (Some((0x51, SidState::Active)), SidRowState::OtherSubject),
+            (None, SidRowState::Absent),
+        ] {
+            let mut m = seeded();
+            open_gate(&mut m, NS_A, PHOTOS);
+            plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"outer"));
+            plant_mapping(&mut m, NS_A, 0x50, &sid, row);
+            let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+            assert_eq!(a.caller_mapping.unwrap().sid_row, want);
+        }
+        // DENY input: a Present folder and no mapping for the caller answers no mapping (nv-stx-lb then denies)
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"outer"));
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert!(a.folders[0].descriptor.is_some());
+        assert_eq!(a.caller_mapping, None);
+    }
+
+    /// The flag is never cleared: a bucket whose folders were all deleted still reads (and answers) its prefixes, all
+    /// Absent, with no descriptor and no identity read.
+    #[test]
+    fn s47_an_open_gate_with_every_folder_gone_answers_all_absent_and_reads_no_identity() {
+        use nv_stx_metadata::lb_adapter::FolderRead;
+        use nv_stx_metadata::records::identity_mapping::SidState;
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        let (subject, _) = plant_mapping(
+            &mut m,
+            NS_A,
+            0x50,
+            &account_sid(1001),
+            Some((0x50, SidState::Active)),
+        );
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/b/c.jpg");
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert!(a.bucket_has_folders, "the gate stays open");
+        assert_eq!(
+            a.folders.iter().map(|f| f.read).collect::<Vec<_>>(),
+            vec![FolderRead::Absent, FolderRead::Absent]
+        );
+        assert_eq!(a.caller_mapping, None);
+        assert_eq!(
+            m.reads_of(&subject),
+            0,
+            "no folder applies, so no identity row is read"
+        );
+    }
+
+    /// Tenancy (SEAM-14 INV-AUZ-26): namespace B's same-name bucket, and B's folders and mappings under A's bucket ID,
+    /// are other keys; A's endpoint is answered the concealed no-bucket answer, or Absent folders and no mapping.
+    #[test]
+    fn s47_another_namespaces_bucket_folders_and_mappings_are_never_answered() {
+        use nv_stx_metadata::lb_adapter::FolderRead;
+        use nv_stx_metadata::records::identity_mapping::SidState;
+        let mut m = seeded();
+        // B's bucket "shared" (A holds none of that name), its gate open and a folder in it
+        seed_bucket(&mut m, NS_B, b"shared", 0x32, 3, None);
+        open_gate(&mut m, NS_B, 0x32);
+        plant_folder(&mut m, NS_B, 0x32, b"a/", (0x5C, 1, 2), Some(b"b-sd"));
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"shared")), b"a/x.jpg");
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!((a.bucket, a.bucket_has_folders), (None, false), "concealed");
+        assert!(a.folders.is_empty() && a.caller_mapping.is_none());
+        // B's own endpoint is answered its bucket and folder (PRESERVE: the rows are real)
+        let rb = with_prefixes(
+            req(
+                0x46,
+                1,
+                vec![PolicyGuardKey::NsPolicy { stripe: 3 }],
+                Some(b"shared"),
+            ),
+            b"a/x.jpg",
+        );
+        let b = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &rb).unwrap();
+        assert!(b.bucket_has_folders);
+        assert!(matches!(b.folders[0].read, FolderRead::Present { .. }));
+        // B's folder and mapping planted under A's bucket ID: A's gate open, its answer Absent and unmapped
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_B, PHOTOS, b"a/", (0x5C, 1, 2), Some(b"b-sd"));
+        plant_mapping(
+            &mut m,
+            NS_B,
+            0x50,
+            &account_sid(7),
+            Some((0x50, SidState::Active)),
+        );
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(a.folders[0].read, FolderRead::Absent);
+        assert_eq!(a.caller_mapping, None);
+    }
+
+    /// Fail closed: a Present folder whose descriptor row is missing or at another generation is malformed state,
+    /// never a stale or empty descriptor.
+    #[test]
+    fn s47_a_missing_or_stale_descriptor_is_malformed_state() {
+        let _l = callsite_lock();
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
+        let mut missing = seeded();
+        open_gate(&mut missing, NS_A, PHOTOS);
+        plant_folder(&mut missing, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), None);
+        assert_eq!(
+            call(
+                &adapter_both(),
+                &missing,
+                &Stand { tenant: true },
+                &lb(),
+                &r
+            ),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        let mut stale = seeded();
+        open_gate(&mut stale, NS_A, PHOTOS);
+        plant_folder(&mut stale, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"sd"));
+        // the folder names generation 2; the descriptor row stays at 1
+        plant_folder(&mut stale, NS_A, PHOTOS, b"a/", (0x5A, 2, 4), None);
+        assert_eq!(
+            call(&adapter_both(), &stale, &Stand { tenant: true }, &lb(), &r),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        // PRESERVE: the matching generation answers
+        let mut ok = seeded();
+        open_gate(&mut ok, NS_A, PHOTOS);
+        plant_folder(&mut ok, NS_A, PHOTOS, b"a/", (0x5A, 2, 4), Some(b"sd"));
+        assert!(call(&adapter_both(), &ok, &Stand { tenant: true }, &lb(), &r).is_ok());
+    }
+
+    /// Field 6 bytes appended to an encoded request (a repeated field may follow the others on the wire).
+    fn append_prefixes(mut bytes: Vec<u8>, prefixes: &[Vec<u8>]) -> Vec<u8> {
+        for p in prefixes {
+            bytes.push(0x32);
+            let mut n = p.len();
+            while n >= 0x80 {
+                bytes.push(u8::try_from(n & 0x7F).unwrap() | 0x80);
+                n >>= 7;
+            }
+            bytes.push(u8::try_from(n).unwrap());
+            bytes.extend_from_slice(p);
+        }
+        bytes
+    }
+
+    /// DENY: the broker refuses 129 prefixes, a list that is not one key's chain, and prefixes without a bucket as
+    /// malformed, before any read. PRESERVE: 128 chained prefixes are answered.
+    #[test]
+    fn s47_the_broker_refuses_an_over_long_or_unchained_prefix_list_before_any_read() {
+        let m = seeded();
+        let stand = Stand { tenant: true };
+        let base = |bucket: Option<&[u8]>| {
+            nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&req(
+                0x45,
+                7,
+                vec![PolicyGuardKey::NsPolicy { stripe: 3 }],
+                bucket,
+            ))
+            .unwrap()
+        };
+        let chained = |n: usize| -> Vec<Vec<u8>> { (1..=n).map(|i| b"a/".repeat(i)).collect() };
+        for (what, bytes) in [
+            (
+                "129 prefixes",
+                append_prefixes(base(Some(b"photos")), &chained(129)),
+            ),
+            (
+                "not increasing",
+                append_prefixes(base(Some(b"photos")), &[b"a/b/".to_vec(), b"a/".to_vec()]),
+            ),
+            (
+                "a duplicate",
+                append_prefixes(base(Some(b"photos")), &[b"a/".to_vec(), b"a/".to_vec()]),
+            ),
+            (
+                "not a prefix of the next",
+                append_prefixes(base(Some(b"photos")), &[b"a/".to_vec(), b"b/c/".to_vec()]),
+            ),
+            (
+                "an empty prefix",
+                append_prefixes(base(Some(b"photos")), &[Vec::new()]),
+            ),
+            ("no bucket", append_prefixes(base(None), &[b"a/".to_vec()])),
+        ] {
+            assert_eq!(
+                raw(&adapter_both(), &m, &stand, &lb(), &bytes).map_err(|e| e.code()),
+                Err(err::ERR_MALFORMED_MESSAGE),
+                "{what}"
+            );
+        }
+        assert_eq!(
+            m.snapshots.load(Ordering::SeqCst),
+            0,
+            "refused before any read"
+        );
+        // PRESERVE: the bound itself is answered
+        let bytes = append_prefixes(base(Some(b"photos")), &chained(128));
+        assert!(raw(&adapter_both(), &m, &stand, &lb(), &bytes).is_ok());
+    }
+
+    /// S4.7 measurement (XO: a zero-folder GET must not regress; no assertion on time): the broker's own time for one
+    /// GetObject read #2 (every guard kind, the owned bucket, the key `dir/sub/k`'s two candidate prefixes) on a bucket
+    /// that never had a folder, over the in-memory store; 5 repeats of 2,000 calls, each repeat's p50, p99 and mean on
+    /// stderr (`--nocapture`). The same test at the base, without the prefixes it cannot send, is the before.
+    #[test]
+    fn s47_timing_read_policy_state_on_a_bucket_with_no_folder() {
+        use std::io::Write as _;
+        const N: usize = 2_000;
+        let m = seeded();
+        let stand = Stand { tenant: true };
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"dir/sub/k");
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&r).unwrap();
+        let mut err = std::io::stderr().lock();
+        for rep in 0..5 {
+            let mut t = Vec::with_capacity(N);
+            for _ in 0..N {
+                let start = std::time::Instant::now();
+                let a = raw(&adapter_both(), &m, &stand, &lb(), &bytes);
+                t.push(start.elapsed());
+                assert!(a.is_ok());
+            }
+            m.reads.lock().unwrap().clear();
+            t.sort_unstable();
+            let mean = t.iter().sum::<std::time::Duration>() / u32::try_from(N).unwrap();
+            // a measurement printed for the person who ran it (`--nocapture`), not a log line
+            let _ = writeln!(
+                err,
+                "s47_timing rps rep {rep}: p50 {:?} p99 {:?} mean {mean:?} (n {N})",
+                t[N / 2],
+                t[N * 99 / 100],
+            );
+        }
     }
 
     /// (S1.14 task 3) The OD-MD-24 (a) mirror row of `who` naming principal `named`, stamped as owned by `owner` and
@@ -2793,6 +3257,7 @@ mod policy_state {
                 state: BucketState::Active as i32,
                 context: ctx(PHOTOS, 5).to_cbe_vec(),
                 provider_attachment: Vec::new(),
+                folders_ever: false,
             },
         );
         assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
@@ -3402,6 +3867,7 @@ mod policy_state {
                     state: state as i32,
                     context: ctx(id_b, 5).to_cbe_vec(),
                     provider_attachment: Vec::new(),
+                    folders_ever: false,
                 },
             );
         }
@@ -3461,6 +3927,46 @@ mod policy_state {
                 "a bucket with no record"
             );
             assert!(!check(NS_B, vec![ns0(4), photos(7)]), "A's guards under B");
+        }
+
+        /// S4.7 (SEAM-14 OD-AUZ-28): storage's step-6 re-read accepts a carried `Folder` (kind 0x0003) guard. PRESERVE:
+        /// current at the 0x40 row's guard_generation. DENY: a moved folder guard, a deleted folder and A's folder
+        /// under B are each "not current" (one answer, never an error), so storage refuses the read as stale.
+        #[test]
+        fn s47_a_carried_folder_guard_is_current_only_at_its_guard_generation() {
+            use crate::lb_adapter::exec_reads::guards_current_in;
+            use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+            let mut with = seeded();
+            plant_folder(&mut with, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"sd"));
+            let without = seeded();
+            let check = |m: &Mem, s: (u8, u8), g: u64| {
+                let set = PolicyGuardSet::new(vec![
+                    (
+                        PolicyGuardKey::NsPolicy { stripe: 0 },
+                        core::num::NonZeroU64::new(4).unwrap(),
+                    ),
+                    (
+                        PolicyGuardKey::Folder {
+                            bucket: bucket(PHOTOS),
+                            prefix: nv_stx_types::FolderPrefix::new(b"a/").unwrap(),
+                        },
+                        core::num::NonZeroU64::new(g).unwrap(),
+                    ),
+                ])
+                .unwrap();
+                let mut snap = run(m.snapshot()).unwrap();
+                run(guards_current_in(
+                    &mut snap,
+                    &&Stand { tenant: true },
+                    &ns(s),
+                    &set,
+                ))
+                .expect("a read, never an error")
+            };
+            assert!(check(&with, NS_A, 3), "current folder guard");
+            assert!(!check(&with, NS_A, 2), "a moved folder guard");
+            assert!(!check(&without, NS_A, 3), "a deleted folder");
+            assert!(!check(&with, NS_B, 3), "A's folder under B");
         }
 
         /// S6.22 slice A2 (nv-stx's conditions): a PUT's head order, read in the facts' own snapshot. ALLOW: no head

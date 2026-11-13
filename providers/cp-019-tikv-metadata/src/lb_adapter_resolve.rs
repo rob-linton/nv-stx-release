@@ -8,8 +8,8 @@
 //! 3. the selector: S4.6 slice 3a resolves every one. `Current` reads the head's current version, `Null` the head's
 //!    null version (on a never-versioned bucket that is the current version: the warp-mixed fix of 10 November 2026,
 //!    which #1705 first gated on an Unversioned BucketRecord), and `Id` the named version under this exact key;
-//! 4. the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED`, an administrative kind or an `NsPolicy` stripe ≥ 16
-//!    `ERR_MALFORMED_MESSAGE`;
+//! 4. the context guard kinds: an administrative kind or an `NsPolicy` stripe ≥ 16 is `ERR_MALFORMED_MESSAGE` (S4.7: a
+//!    `Folder` guard is re-read like the others);
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
 //! 6. one snapshot: the context check, the head, the version, the release row and, for an object, the one inline
 //!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders;
@@ -200,17 +200,17 @@ pub(super) fn sha256(b: &[u8]) -> [u8; 32] {
 /// `ListObjects`).
 ///
 /// # Errors
-/// `ERR_FEATURE_DISABLED` for a `Folder` guard; `ERR_MALFORMED_MESSAGE` for an `NsPolicy` stripe ≥ 16 or an
-/// administrative kind.
+/// `ERR_MALFORMED_MESSAGE` for an `NsPolicy` stripe ≥ 16 or an administrative kind. (S4.7) A `Folder` guard is a
+/// data-plane kind: its FolderSecurity `0x40` row is re-read like every other pair (`check_context`).
 pub(super) fn screen_guards(ctx: &LbVerifiedContext) -> Result<(), NvStxError> {
     for (k, _) in ctx.guards.pairs() {
         match k {
-            // SEAM-03 INV-MD-61 OD-MD-29: FolderSecurity 0x40 has no body yet; refused, never answered
-            PolicyGuardKey::Folder { .. } => return Err(disabled()),
             PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
                 return Err(error(err::ERR_MALFORMED_MESSAGE));
             }
-            PolicyGuardKey::NsPolicy { .. }
+            // SEAM-14 §3.12: (S4.7) a GET's or HEAD's bound explicit ancestors
+            PolicyGuardKey::Folder { .. }
+            | PolicyGuardKey::NsPolicy { .. }
             | PolicyGuardKey::BucketPolicy { .. }
             | PolicyGuardKey::Credential { .. }
             | PolicyGuardKey::PrincipalMirror { .. }
@@ -240,7 +240,7 @@ where
     ///   stripe ≥ 16 (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard (before any read); a
+    /// - `ERR_FEATURE_DISABLED`: a
     ///   manifest of more than one page, an assembly's parts included (OD-MD-29). A one-page assembly (multipart) root
     ///   resolves, its holders those of its parts' records, each part root verified through its entry (SEAM-04
     ///   `verify_part`); a part root that fails that check is `MD_VALUE_MALFORMED`.
@@ -821,6 +821,10 @@ where
                 }
                 Ok(GuardRead::Present(now_g)) if now_g == g => {}
                 Ok(GuardRead::Present(_)) => return Err(policy_changed()),
+                // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision
+                Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
+                    return Err(policy_changed());
+                }
                 // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
                 // ReadPolicyState answers it (M9)
                 Ok(GuardRead::Absent) => return Err(malformed()),

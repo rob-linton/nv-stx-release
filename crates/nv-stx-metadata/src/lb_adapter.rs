@@ -36,6 +36,13 @@ use crate::error::MdCodecError;
 /// The wire form v1 of `md-lb-adapter.v1.proto` (SEAM-03 0.14).
 pub mod wire;
 
+/// S4.7: the folder half of `ReadPolicyState` (fields 6, 8, 9 and 10).
+pub mod folders;
+pub use folders::{
+    CallerSidMapping, ChainTooLong, FOLDER_PREFIXES_MAX, FolderAnswer, FolderDescriptor,
+    FolderRead, SidRowState, folder_chain,
+};
+
 /// SEAM-07 §3.6.4 `AccessKeyId`: ASCII, at most 128 bytes, as received.
 pub const ACCESS_KEY_ID_MAX: usize = 128;
 /// SEAM-07 §3.6.4 `SigningRegion`: ASCII, at most 32 bytes.
@@ -1415,10 +1422,13 @@ pub struct ReadPolicyState {
     pub guard_keys: Vec<PolicyGuardKey>,
     /// The bucket name from the request, at most 63 bytes; its name rules are SEAM-02's `BucketName`.
     pub bucket: Option<Vec<u8>>,
+    /// (S4.7, wire field 6) One object key's candidate ancestors under `bucket` ([`folder_chain`]), at most
+    /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a GetObject's or HeadObject's read #2.
+    pub folder_prefixes: Vec<nv_stx_types::FolderPrefix>,
 }
 
 impl core::fmt::Debug for ReadPolicyState {
-    // SEAM-18 INV-TEL-10: a bucket name is customer data; only its length is rendered
+    // SEAM-18 INV-TEL-10: a bucket name and a folder prefix are customer data; only their lengths are rendered
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReadPolicyState")
             .field("endpoint", &self.endpoint)
@@ -1426,6 +1436,7 @@ impl core::fmt::Debug for ReadPolicyState {
             .field("credential", &self.credential)
             .field("guard_keys", &self.guard_keys)
             .field("bucket_len", &self.bucket.as_ref().map(Vec::len))
+            .field("folder_prefixes", &self.folder_prefixes)
             .finish()
     }
 }
@@ -1451,7 +1462,12 @@ impl ReadPolicyState {
         {
             return Err(ShapeReject::shape(OP, "bucket name above 63 bytes"));
         }
-        Ok(())
+        // SEAM-03 INV-MD-04: (S4.7) folder prefixes are read under the named bucket only, inside the endpoint's
+        // namespace; a list without a bucket would name no folder
+        if !self.folder_prefixes.is_empty() && self.bucket.is_none() {
+            return Err(ShapeReject::shape(OP, "folder prefixes without a bucket"));
+        }
+        folders::check_chain(&self.folder_prefixes)
     }
 }
 
@@ -1697,6 +1713,15 @@ pub struct PolicyStateAnswer {
     /// `Some` exactly when `bucket` is (S4.6 slice 2, wire field 7, nv-stx5's approval): the answered bucket's stored
     /// versioning state from the BucketRecord the read already holds, Unversioned, Enabled or Suspended only.
     pub bucket_versioning: Option<crate::records::policy_state::Versioning>,
+    /// (S4.7, wire field 8) The answered bucket's `BucketRecord.folders_ever`: false for no answered bucket. Only
+    /// when true does the answer read and carry folders and the caller's mapping.
+    pub bucket_has_folders: bool,
+    /// (S4.7, wire field 9) With `bucket_has_folders`, one answer per requested folder prefix, in request order; else
+    /// empty.
+    pub folders: Vec<FolderAnswer>,
+    /// (S4.7, wire field 10) The verified caller's IdentityMapping subject row, read only when a folder is `Present`;
+    /// `None`: no mapping (or no folder present).
+    pub caller_mapping: Option<CallerSidMapping>,
 }
 
 impl PolicyStateAnswer {
@@ -1744,7 +1769,15 @@ impl PolicyStateAnswer {
             ));
         }
         self.check_namespace_authority()?;
-        self.check_bucket_policy()
+        self.check_bucket_policy()?;
+        // SEAM-03 INV-MD-34: (S4.7) the folder gate, one answer per requested prefix, the nearest descriptor only
+        folders::check_folders(
+            self.bucket.is_some(),
+            self.bucket_has_folders,
+            &self.folders,
+            self.caller_mapping.as_ref(),
+            &request.folder_prefixes,
+        )
     }
 
     /// The 0.25 view rules (§3.16 "Namespace authority view"): the view passes its own shape check, and every answered

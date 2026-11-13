@@ -20,6 +20,7 @@ use super::*;
 use crate::admission::fixtures::{self, Bed, TTL_MS, write};
 use crate::config::IdentityFiles;
 use nv_stx_net::proc_ids::ProcessIds;
+use nv_stx_rpc::frame::DEFAULT_MAX_FRAME_BODY;
 
 #[path = "acceptor.rs"]
 pub(crate) mod acceptor;
@@ -816,15 +817,15 @@ fn the_trust_bundle_input_is_checked() {
 fn the_lb_offers_the_agreed_features() {
     // agreed with storage (#576): CORE_V1 required, and only it
     let o = local_hello(SessionKind::Exec).expect("offer");
-    // the §3.3 frame bound: an exec session offers the hard cap (a 10,000-part Complete), a META-only one 64 KiB
+    // the §3.3 frame bound: an exec session offers the hard cap (a 10,000-part Complete), a META-only one (S4.7) the
+    // policy-state exception's 128 KiB: above 64 KiB, below the hard cap
     assert_eq!(o.limits.max_frame_body, HARD_MAX_FRAME_BODY);
-    assert_eq!(
-        local_hello(SessionKind::Meta)
-            .expect("offer")
-            .limits
-            .max_frame_body,
-        DEFAULT_MAX_FRAME_BODY
-    );
+    let meta = local_hello(SessionKind::Meta)
+        .expect("offer")
+        .limits
+        .max_frame_body;
+    assert_eq!(meta, nv_stx_rpc::exec::POLICY_STATE_BODY_MAX);
+    assert!(DEFAULT_MAX_FRAME_BODY < meta && meta < HARD_MAX_FRAME_BODY);
     assert_eq!(o.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
     assert_eq!(
         o.offer.supported(),

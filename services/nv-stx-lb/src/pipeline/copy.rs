@@ -124,14 +124,24 @@ impl<C: MonotonicClock> Pipeline<C> {
             restriction: c.restriction,
             version_selected: false,
             bypass_requested: false,
+            // (S4.7) the Windows layer applies to GetObject and HeadObject only (XO ruling, 13 November 2026)
+            windows: None,
         };
         // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace
-        let decided =
-            match authz::read_policy_state(&self.meta, c.header, c.ev, bucket, Some(key)).await {
-                Ok(answer) => authz::decide(&parts, &answer),
-                Err(code) => Err(code),
-            }
-            .map_err(|code| (S3Error::code(code), Stage::Authz))?;
+        let decided = match authz::read_policy_state(
+            &self.meta,
+            c.header,
+            c.ev,
+            bucket,
+            Some(key),
+            &[],
+        )
+        .await
+        {
+            Ok(answer) => authz::decide(&parts, &answer),
+            Err(code) => Err(code),
+        }
+        .map_err(|code| (S3Error::code(code), Stage::Authz))?;
         let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
             .map_err(|r| {
                 let code = authz::authority_code(r);

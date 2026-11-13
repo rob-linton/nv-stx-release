@@ -31,13 +31,22 @@ pub const COMPLETE_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
 /// `StreamEvent` member 3, a `WindowPosted`, may reach the hard cap, so a GET window follows the plan's `window_size`
 /// instead of fitting 64 KiB. The stream's own check (`validate_event` against that `window_size`) bounds it further.
 pub const WINDOW_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
+/// The third exception (S4.7, the folder half of SEAM-03 §3.16 `ReadPolicyState`, XO ruling of 13 November 2026): a
+/// META `ReadPolicyState` `REQUEST` and its `PolicyStateAnswer` `RESPONSE` may reach 128 KiB, so one key's 128
+/// candidate ancestors (at most 122,816 bytes of prefixes, a 1,024-byte key's longest chain) and an answer carrying a
+/// 61,440-byte descriptor beside a 20,480-byte bucket policy fit one frame each. Only a session that agreed
+/// `max_frame_body` this large carries one (the lb's META offer, `crate::meta::MAX_READ_POLICY_STATE` and
+/// `crate::meta::MAX_POLICY_STATE_ANSWER` are the bodies' carriage bounds inside it).
+pub const POLICY_STATE_BODY_MAX: u32 = 128 * 1024;
 /// `StreamEvent.window_posted`'s key: field 3, length-delimited.
 const WINDOW_POSTED_KEY: u8 = 3 << 3 | 2;
 
 /// Whether a frame of type `t` may carry `body` under §3.3's bound ([`FRAME_BODY_MAX`], [`COMPLETE_BODY_MAX`] for a
-/// CompleteMultipartUpload `Dispatch`, or [`WINDOW_BODY_MAX`] for a `WindowPosted` `EVENT`). Only a `REQUEST` body over
-/// [`FRAME_BODY_MAX`] is decoded; one that does not decode is out of bound. An `EVENT` over it is read only as far as
-/// its first key and length, which must span the whole body. The session's agreed `max_frame_body` still applies on top.
+/// CompleteMultipartUpload `Dispatch`, [`WINDOW_BODY_MAX`] for a `WindowPosted` `EVENT`, or [`POLICY_STATE_BODY_MAX`]
+/// for a META `ReadPolicyState` `REQUEST` or its `PolicyStateAnswer` `RESPONSE`). Only a `REQUEST` or `RESPONSE` body
+/// over [`FRAME_BODY_MAX`] is decoded; one that does not decode is out of bound. An `EVENT` over it is read only as far
+/// as its first key and length, which must span the whole body. The session's agreed `max_frame_body` still applies on
+/// top.
 pub fn body_within_bound(t: FrameType, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
@@ -48,11 +57,31 @@ pub fn body_within_bound(t: FrameType, body: &[u8]) -> bool {
     match t {
         FrameType::Request => {
             len <= COMPLETE_BODY_MAX
-                && proto::Envelope::decode(body).is_ok_and(|e| is_complete_dispatch(&e))
+                && proto::Envelope::decode(body).is_ok_and(|e| {
+                    is_complete_dispatch(&e)
+                        || (len <= POLICY_STATE_BODY_MAX && is_policy_state_request(&e))
+                })
+        }
+        // SEAM-08 INV-RPC-28: (S4.7) only the policy-state answer of a META response may pass 64 KiB
+        FrameType::Response => {
+            len <= POLICY_STATE_BODY_MAX
+                && proto::ResponseEnvelope::decode(body).is_ok_and(|r| {
+                    matches!(
+                        r.body,
+                        Some(proto::response_envelope::Body::PolicyStateAnswer(_))
+                    )
+                })
         }
         FrameType::Event => len <= WINDOW_BODY_MAX && is_one_window_posted(body),
         _ => false,
     }
+}
+
+/// Whether `e` is a META `ReadPolicyState` request (S4.7's frame exception).
+fn is_policy_state_request(e: &proto::Envelope) -> bool {
+    e.service == service::META
+        && e.method == crate::meta::method::READ_POLICY_STATE
+        && matches!(e.body, Some(proto::envelope::Body::ReadPolicyState(_)))
 }
 
 /// Whether `body` is exactly one `StreamEvent.window_posted` member: its key, then a length varint whose value covers

@@ -254,8 +254,13 @@ async fn stage_plan<T: GuardedTxn>(
                 .bucket_policy_generation
                 .checked_add(1)
                 .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
+            // the read-modify-write keeps every other field of the record read for update
             let mut bumped = record.clone();
             bumped.bucket_policy_generation = next;
+            // SEAM-03 §3.16 (S4.7): the bucket's first folder create always takes this path (no folder exists, so no
+            // explicit ancestor), and it opens the ReadPolicyState folder gate for good: `folders_ever` is never
+            // cleared, so a delete (which also lands here) keeps it, and setting it on every bump only fails closed
+            bumped.folders_ever = true;
             txn.put_if_revision(
                 &BucketRecordKey { bucket: bucket_id },
                 &bumped,
