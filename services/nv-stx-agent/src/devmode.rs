@@ -752,7 +752,11 @@ impl DevMode {
             let epoch = (cell.mode == NodeMode::Development)
                 .then(|| std::num::NonZeroU64::new(cell.epoch.get()))
                 .flatten();
-            self.clear_storage_faults(epoch, "dev.faults.disarm_all.agent_start", ACTION_DISABLE);
+            self.clear_storage_faults(
+                epoch,
+                "dev.faults.disarm_all_at_start",
+                crate::mgmt::console_audit::ACTION_DEV_FAULTS_DISARM_ALL_AT_START,
+            );
         }
     }
 

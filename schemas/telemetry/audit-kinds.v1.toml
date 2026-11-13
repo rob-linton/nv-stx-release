@@ -655,9 +655,11 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # a disarm-all (3: development disable, agent start) after storage answers, one record only when it removed at least one
 # arm. Actor the agent, target the development session (a disarm-all: the node). Details: the session and seq, the
 # point, the selector's namespace and bucket and its key prefix LENGTH, an arm's expiry and hit bound, the nvcc/1 request
-# id, a disarm-all's removed count. Never the prefix's bytes, a principal or a payload.
+# id, a disarm-all's removed count. Never the prefix's bytes, a principal or a payload. Action: the console route's
+# audit code for an arm or disarm (91, 92), 6 `local.development.disable` for the disable's disarm-all, 94
+# `dev.faults.disarm_all_at_start` (non-route, origin LOCAL) for the agent start's. 0x00070011 is nv-stx8's.
 [[kind]]
-code           = 0x00070011
+code           = 0x00070012
 name           = "mgt.dev.fault"
 stream         = "node"
 requirement    = "A1"

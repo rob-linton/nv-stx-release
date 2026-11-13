@@ -476,6 +476,10 @@ pub(crate) const ACTION_DEV_FAULTS_CREATE: u32 = 91;
 /// See [`ACTION_DEV_FAULTS_CREATE`].
 #[cfg(feature = "dev-failpoints")]
 pub(crate) const ACTION_DEV_FAULTS_REMOVE: u32 = 92;
+/// SEAM-17 audit code 94, `dev.faults.disarm_all_at_start` (non-route, origin LOCAL, never accepted async): the agent's
+/// start disarms every storage failpoint an earlier process left (the SEAM-17 owner's ruling, 14 November 2026).
+#[cfg(feature = "dev-failpoints")]
+pub(crate) const ACTION_DEV_FAULTS_DISARM_ALL_AT_START: u32 = 94;
 
 /// `MgtDevFault.action`: an arm.
 #[cfg(feature = "dev-failpoints")]
@@ -512,8 +516,8 @@ pub(crate) struct StorageFaultRelay {
     /// `MgtCommon.operation_name`.
     pub(crate) operation: &'static str,
     /// The event's `action`: [`ACTION_DEV_FAULTS_CREATE`] or [`ACTION_DEV_FAULTS_REMOVE`] for an arm or disarm; for a
-    /// disarm-all the development route whose transition sent it (`local.development.disable` also at the agent's
-    /// start, which ends what an earlier process left armed).
+    /// disarm-all the development route whose transition sent it, or [`ACTION_DEV_FAULTS_DISARM_ALL_AT_START`] at the
+    /// agent's start (which ends what an earlier process left armed).
     pub(crate) event_action: u32,
 }
 

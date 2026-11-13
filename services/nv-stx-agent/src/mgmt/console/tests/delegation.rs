@@ -2075,6 +2075,11 @@ mod storage_faults {
         assert_eq!((rec.removed, rec.seq, rec.key_prefix_len), (1, 0, 0));
         assert!(rec.session_id.is_empty() && rec.request_id.is_empty());
         assert_eq!(*stamp, Some(epoch), "sent while still in Development");
+        assert_eq!(
+            audit_events(&card)[*pos].action,
+            6,
+            "local.development.disable"
+        );
         assert!(
             *pos < disable_position(&card),
             "the disarm-all was not before the disable's commit"
@@ -2127,8 +2132,10 @@ mod storage_faults {
                 recs[0].1.removed,
                 recs[0].1.common.as_ref().unwrap().operation_name.as_str()
             ),
-            (2, "dev.faults.disarm_all.agent_start")
+            (2, "dev.faults.disarm_all_at_start")
         );
+        // the start's own non-route audit code (94), never the disable route's 6
+        assert_eq!(audit_events(&card)[recs[0].0].action, 94);
         let sent_before = storage.disarms().len();
         card.dev
             .dev
