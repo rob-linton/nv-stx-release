@@ -18,13 +18,15 @@
 //! ```json
 //! {"verb": "install_release", "artifact": "sha256:<hex>"}
 //! {"verb": "activate_generation", "target": {"installation": "cp-023"}, "artifact": "sha256:<hex>", "generation": 0}
+//! {"verb": "activate_generation", "target": {"role": "kms"}, "artifact": "sha256:<hex>", "generation": 0}
 //! ```
 //!
 //! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
 //! instance list. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
 //! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
-//! hostable installation, a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
+//! hostable installation or the `kms` role (every other role is reserved: the SEAM-19 co-owners' Q2 lift of 13
+//! November 2026), a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
 use std::fmt;
@@ -34,6 +36,7 @@ use aws_lc_rs::constant_time::verify_slices_are_equal;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::topology::ServiceRole;
 use serde::Deserialize;
 
 use crate::instance_token::{InstanceToken, InstanceTokenError};
@@ -205,11 +208,36 @@ impl FromStr for HostedInstance {
 }
 
 /// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
-/// instance. `Role` is reserved and refused in v1, so it has no variant.
+/// instance, or (the co-owners' Q2 lift, 13 November 2026) a role, `{"role": "kms"}` on the wire. The parser builds a
+/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`); every other role is reserved and
+/// refused, and the helper checks the role again before it acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationTarget {
     /// `installations/<instance>/`.
     Installation(HostedInstance),
+    /// `roles/<role>/` (SEAM-19 §3.9), its name the SEAM-18 `svc` spelling.
+    Role(ServiceRole),
+}
+
+/// The wire name of a role target: the SEAM-18 `svc` spelling (`kms`).
+#[must_use]
+pub const fn role_target_name(role: ServiceRole) -> &'static str {
+    crate::readiness::role_name(role)
+}
+
+/// Reads a role target: a known role name that is activated (`kms`); a known role that is not is reserved.
+fn role_target(s: &str) -> Result<ServiceRole, RequestInvalid> {
+    let role = ServiceRole::ALL
+        .into_iter()
+        .find(|r| role_target_name(*r) == s)
+        .ok_or(RequestInvalid("target role is not a service role name"))?;
+    // the co-owners' Q2 lift: kms only, every other role reserved
+    if !crate::role_activation::activated(role) {
+        return Err(RequestInvalid(
+            "target role is reserved: only kms is activated",
+        ));
+    }
+    Ok(role)
 }
 
 /// The request's action.
@@ -314,17 +342,31 @@ enum RawAction {
         artifact: String,
     },
     ActivateGeneration {
-        target: RawTarget,
+        /// `{"installation": <instance>}` or `{"role": <role>}`: exactly one member, a string (a map of strings, so
+        /// a `null` member is refused rather than read as absent).
+        target: std::collections::BTreeMap<String, String>,
         artifact: String,
         generation: u64,
     },
 }
 
-/// `{"installation": <instance>}`; any other member (a reserved `role`) is refused.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawTarget {
-    installation: String,
+/// The target object: exactly one member, `installation` or `role`.
+fn activation_target(
+    t: &std::collections::BTreeMap<String, String>,
+) -> Result<ActivationTarget, RequestInvalid> {
+    let mut members = t.iter();
+    let (Some((k, v)), None) = (members.next(), members.next()) else {
+        return Err(RequestInvalid(
+            "target is not one member, installation or role",
+        ));
+    };
+    match k.as_str() {
+        "installation" => v.parse().map(ActivationTarget::Installation),
+        "role" => role_target(v).map(ActivationTarget::Role),
+        _ => Err(RequestInvalid(
+            "target is not one member, installation or role",
+        )),
+    }
 }
 
 fn text<T: FromStr>(s: &str, rule: &'static str) -> Result<T, RequestInvalid> {
@@ -388,7 +430,7 @@ impl HelperRequest {
                     return Err(RequestInvalid("generation is larger than 2^53 - 1"));
                 }
                 HelperAction::ActivateGeneration {
-                    target: ActivationTarget::Installation(target.installation.parse()?),
+                    target: activation_target(&target)?,
                     artifact: text(&artifact, "artifact is not an artifact digest")?,
                     generation,
                 }
@@ -444,15 +486,20 @@ impl HelperRequest {
                 action.insert("artifact".into(), Value::String(artifact.to_string()));
             }
             HelperAction::ActivateGeneration {
-                target: ActivationTarget::Installation(instance),
+                target: t,
                 artifact,
                 generation,
             } => {
                 let mut target = serde_json::Map::new();
-                target.insert(
-                    "installation".into(),
-                    Value::String(instance.as_str().into()),
-                );
+                match t {
+                    ActivationTarget::Installation(instance) => target.insert(
+                        "installation".into(),
+                        Value::String(instance.as_str().into()),
+                    ),
+                    ActivationTarget::Role(role) => {
+                        target.insert("role".into(), Value::String(role_target_name(*role).into()))
+                    }
+                };
                 action.insert("verb".into(), Value::String("activate_generation".into()));
                 action.insert("target".into(), Value::Object(target));
                 action.insert("artifact".into(), Value::String(artifact.to_string()));
@@ -1111,6 +1158,63 @@ mod tests {
         // PRESERVE: the unchanged fixtures still read
         assert!(parse(&with_action(install())).is_ok());
         assert!(parse(&with_action(activate())).is_ok());
+    }
+
+    /// The co-owners' Q2 lift (13 November 2026). ALLOW: `{"role": "kms"}` reads as `Role(Kms)` and round-trips
+    /// through `to_json` in the wire shape written out here. DENY: every other role name is reserved, an unknown name,
+    /// a `null` member, a role beside an installation and an extra member are refused.
+    #[test]
+    fn the_kms_role_target_reads_and_every_other_role_is_reserved() {
+        let mut a = activate();
+        a["target"] = json!({"role": "kms"});
+        let r = parse(&with_action(a.clone())).unwrap();
+        assert!(matches!(
+            r.action,
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Role(ServiceRole::Kms),
+                generation: 0,
+                ..
+            }
+        ));
+        let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+        assert_eq!(wire["action"], a);
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        for name in [
+            "agent",
+            "lb",
+            "storage",
+            "console",
+            "verifier",
+            "plugin-worker",
+            "metadata-tikv",
+            "metadata-pd",
+            "frontend",
+        ] {
+            let mut a = activate();
+            a["target"] = json!({ "role": name });
+            assert_eq!(
+                parse(&with_action(a)),
+                Err(RequestInvalid(
+                    "target role is reserved: only kms is activated"
+                )),
+                "{name}"
+            );
+        }
+        for t in [
+            json!({"role": "KMS"}),
+            json!({"role": "nv-stx-kms"}),
+            json!({"role": ""}),
+            json!({"role": null}),
+            json!({"role": 4}),
+            json!({"role": "kms", "installation": "cp-023"}),
+            json!({"installation": "cp-023", "role": null}),
+            json!({"role": "kms", "x": "y"}),
+            json!({"kms": "role"}),
+        ] {
+            let mut a = activate();
+            a["target"] = t.clone();
+            assert!(parse(&with_action(a)).is_err(), "{t} was accepted");
+        }
     }
 
     #[test]

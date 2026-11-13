@@ -15,7 +15,10 @@
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
 //!    so a role unit can always be stopped (the co-owners' Stop ruling, Q-c, 13 Nov 2026); every other op is refused.
-//!    `journal_seq` binds nothing for a role unit yet (no role record has a reader on main). Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
+//!    A start or restart's `journal_seq` must also name the role's current `active` `RoleActivation` record (its last
+//!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
+//!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
+//!    `activating` record never authorizes a start. Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
 //!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
@@ -55,7 +58,9 @@
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. Steps 1-3 and 6 are shared.
+//! `install.rs`. An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
+//! `RoleActivation` record, `activating` with the request's artifact ([`authorize_role_activation`]); its generation is
+//! the one written. Steps 1-3 and 6 are shared.
 //!
 //! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
 //! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
@@ -82,14 +87,18 @@ use nv_stx_config::helper::{
 use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
 use nv_stx_config::provider_run::{self, Fold};
+use nv_stx_config::role_activation::{self, ActivationState, RoleFold};
 use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, Frame, JOURNAL_HEADER};
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, ReadOnly, State};
 use nv_stx_journal::tombstone::RECORD_TYPE as TOMBSTONE;
+use nv_stx_package::manifest::{ArtifactKind, ExecutionClass};
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::topology::ServiceRole;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, unlinkat};
 use rustix::io::Errno;
+use std::collections::BTreeMap;
 
 use crate::accounts::{self, AgentIds};
 use crate::exec_start;
@@ -132,6 +141,12 @@ pub(crate) struct RoleUnit {
     pub(crate) entrypoint: &'static str,
     /// The launch environment file's name in [`LAUNCH_DIR`].
     pub(crate) env_file: &'static str,
+    /// The role, as `RoleActivation` records and an `ActivateGeneration` role target name it.
+    pub(crate) service_role: ServiceRole,
+    /// The artifact kind of the role's releases (`install::activate_role` refuses any other).
+    pub(crate) kind: ArtifactKind,
+    /// The execution class of the role's releases (likewise).
+    pub(crate) class: ExecutionClass,
 }
 
 /// The role units a `UnitControl` may name: `nv-stx-kms.service` only (KMS launch token, slice (a)). Adding a role is
@@ -141,11 +156,19 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[RoleUnit {
     role: "kms",
     entrypoint: "nv-stx-kms",
     env_file: "nv-stx-kms.service.env",
+    service_role: ServiceRole::Kms,
+    kind: ArtifactKind::KmsService,
+    class: ExecutionClass::KmsService,
 }];
 
 /// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
 pub(crate) fn role_unit(unit: &str) -> Option<&'static RoleUnit> {
     ROLE_UNITS.iter().find(|r| r.unit == unit)
+}
+
+/// The row of `role`, if it has one in [`ROLE_UNITS`].
+pub(crate) fn role_row(role: ServiceRole) -> Option<&'static RoleUnit> {
+    ROLE_UNITS.iter().find(|r| r.service_role == role)
 }
 
 /// The root-only (root 0700) directory of the role units' launch environment files, below `/run/nv-stx/helper`; on
@@ -201,6 +224,9 @@ pub(crate) trait JournalSource {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal>;
     /// The `0x8032` records, decoded.
     fn installations(&mut self) -> Result<Fold, Refusal>;
+    /// The `RoleActivation` records, folded per role and keyed by the role's code; a record that does not decode or a
+    /// generation that goes back refuses them all (fail closed).
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal>;
 }
 
 /// The real systemctl.
@@ -249,6 +275,10 @@ impl JournalSource for JournalReader<'_> {
 
     fn installations(&mut self) -> Result<Fold, Refusal> {
         self.journal()?.installations()
+    }
+
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        self.journal()?.role_activations()
     }
 }
 
@@ -315,6 +345,23 @@ impl HostJournal {
                 f.payload_version,
                 f.payload.as_slice(),
             )
+        }))
+        .map_err(|e| {
+            Refusal::refused(format!(
+                "{}: {e} (newer than this reader supports, or damage)",
+                self.dir_shown
+            ))
+        })
+    }
+
+    /// The `RoleActivation` records, folded per role (`nv_stx_config::role_activation::fold`); a frame that does not
+    /// decode, or a generation that goes back, refuses them all.
+    pub(crate) fn role_activations(&self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        role_activation::fold(self.frames.iter().map(|f| role_activation::Frame {
+            seq: f.seq,
+            record_type: f.record_type,
+            payload_version: f.payload_version,
+            payload: f.payload.as_slice(),
         }))
         .map_err(|e| {
             Refusal::refused(format!(
@@ -695,7 +742,7 @@ pub(crate) fn authorize(
     };
     // a role unit of the compiled set has its own rule (module doc, step 4)
     if let Some(role) = role_unit(unit.as_str()) {
-        return authorize_role(h, req, role, journal);
+        return authorize_role(h, agent, req, role, journal);
     }
     // SEAM-19 INV-DEP-34: only nv-stx-provider@<hostable instance>.socket, closed charset, and only the socket of a
     // compiled provider-unit row (or a role unit of the compiled set, above); no other unit
@@ -894,10 +941,11 @@ fn authorize_unrecorded(
 /// [`ROLE_UNITS`]; `Start` or `Restart` with an instance token, `expected_release` equal to the role's admitted release
 /// (`roles/<role>/active`, §3.9) and the persisted epoch; `Stop` with no token and nothing else: it reads no journal and
 /// checks neither the epoch nor `expected_release`, so a role unit can always be stopped (the co-owners' Stop
-/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. `journal_seq` binds nothing yet: no role
-/// record has a reader on main.
+/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. A start or restart's
+/// `journal_seq` must name the role's current `active` `RoleActivation` record ([`current_activation`]).
 pub(crate) fn authorize_role(
     h: &Host,
+    agent: &AgentIds,
     req: &HelperRequest,
     row: &'static RoleUnit,
     journal: &mut dyn JournalSource,
@@ -962,6 +1010,7 @@ pub(crate) fn authorize_role(
     }
     // a stale expected_development_epoch is refused (§3.6 helper rules)
     persisted_epoch(req, journal)?;
+    current_activation(h, agent, req, row, &release, journal)?;
     Ok(Plan::RoleLaunch {
         unit: row,
         restart,
@@ -982,6 +1031,100 @@ fn persisted_epoch(req: &HelperRequest, journal: &mut dyn JournalSource) -> Resu
         )));
     }
     Ok(())
+}
+
+/// The co-owners' Q-a and ruling 2 (C3): a role start's or restart's `journal_seq` must name the role's current
+/// `active` `RoleActivation` record (its last `active` record, read by the helper itself), whose artifact must be the
+/// admitted release `roles/<role>/active` names and whose generation must be `roles/<role>/generation`. An
+/// `activating` or `failed` record, a superseded `active` record and a link or generation the record does not match
+/// (a partial switch included) are refused: a start never passes on `activating`.
+fn current_activation(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    row: &RoleUnit,
+    release: &ArtifactDigest,
+    journal: &mut dyn JournalSource,
+) -> Result<(), Refusal> {
+    let seq = req.journal_seq;
+    let role = row.role;
+    let folds = journal.role_activations()?;
+    let Some(active) = folds
+        .get(&row.service_role.code())
+        .and_then(|f| f.last_active.as_ref())
+    else {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} names no active RoleActivation record: role {role} was never activated"
+        )));
+    };
+    if active.seq != seq {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} is not role {role}'s current active RoleActivation record (seq {})",
+            active.seq
+        )));
+    }
+    if active.record.artifact != *release {
+        return Err(Refusal::refused(format!(
+            "the active RoleActivation record at seq {seq} is not the release roles/{role}/active names"
+        )));
+    }
+    let owners = Owners {
+        root_uid: h.root_uid,
+        root_gid: h.root_gid,
+        agent_uid: agent.uid,
+    };
+    let on_disk = install::role_generation(&h.root, &owners, role)?;
+    let want = active.record.generation.get();
+    if on_disk != Some(want) {
+        return Err(Refusal::refused(format!(
+            "roles/{role}/generation is {}, not generation {want} of the active RoleActivation record at seq {seq}",
+            on_disk.map_or_else(|| "absent".to_owned(), |g| g.to_string())
+        )));
+    }
+    Ok(())
+}
+
+/// The authority of `ActivateGeneration` for a role (the co-owners' Q2 lift; ruling 2): an activated role with a
+/// compiled row, and at the request's `journal_seq` the role's latest `RoleActivation` record, `activating`, with the
+/// request's `artifact`. Returns the row and the record's generation, which `install::activate_role` writes.
+fn authorize_role_activation(
+    req: &HelperRequest,
+    role: ServiceRole,
+    artifact: &ArtifactDigest,
+    journal: &mut dyn JournalSource,
+) -> Result<(&'static RoleUnit, u64), Refusal> {
+    // the co-owners' Q2 lift: kms only (the parser already refused every other role; checked again here)
+    let row = role_row(role)
+        .filter(|_| role_activation::activated(role))
+        .ok_or_else(|| {
+            Refusal::refused(format!("role {role:?} is reserved: only kms is activated"))
+        })?;
+    let seq = req.journal_seq;
+    let folds = journal.role_activations()?;
+    let Some(last) = folds.get(&role.code()).map(|f| &f.last) else {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} names no RoleActivation record of role {}",
+            row.role
+        )));
+    };
+    if last.seq != seq {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} is not role {}'s latest RoleActivation record (seq {})",
+            row.role, last.seq
+        )));
+    }
+    if last.record.state != ActivationState::Activating {
+        return Err(Refusal::refused(format!(
+            "the RoleActivation record at journal_seq {seq} is {}, not activating",
+            last.record.state.name()
+        )));
+    }
+    if last.record.artifact != *artifact {
+        return Err(Refusal::refused(format!(
+            "artifact is not the release of the activating RoleActivation record at journal_seq {seq}"
+        )));
+    }
+    Ok((row, last.record.generation.get()))
 }
 
 /// `release` as 64 lowercase hex, the form the providers parse and the release directory's name.
@@ -1372,6 +1515,15 @@ fn act(
         } => epoch_current(req, journal).and_then(|()| {
             install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
         }),
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(role),
+            artifact,
+            generation,
+        } => epoch_current(req, journal)
+            .and_then(|()| authorize_role_activation(req, *role, artifact, journal))
+            .and_then(|(row, next)| {
+                install::activate_role(&h.root, &owners, row, artifact, *generation, next, ports)
+            }),
     }
 }
 

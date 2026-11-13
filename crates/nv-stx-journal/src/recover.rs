@@ -610,6 +610,38 @@ mod tests {
         );
     }
 
+    /// KMS launch token slice (b0), the SEAM-19 co-owners' ruling 2, condition C1: `RoleActivation` is non-critical,
+    /// code `0x0084` (bit 15 clear; codec `nv_stx_config::role_activation`). This scan does not list it in
+    /// `KNOWN_TYPES`, so it is exactly a reader without `RoleActivation` support, as every core before (b0) is: it keeps
+    /// the frame, the journal stays writable, and every frame around it is kept, so a rollback past (b0) still opens
+    /// the journal. The paired negative: the same frame carrying bit 15 (`0x8084`) makes the journal read-only, which
+    /// is why the record is not critical.
+    #[test]
+    fn a_reader_without_0x0084_keeps_a_role_activation_frame() {
+        assert!(
+            !KNOWN_TYPES.contains(&0x0084),
+            "this test stands for a reader without RoleActivation support"
+        );
+        let frames = vec![
+            f(1, JOURNAL_HEADER, NONE),
+            f(2, 0x8013, BOTH),
+            f(3, 0x0084, BOTH),
+            f(4, 0x8032, BOTH),
+        ];
+        let r = run(&[seg(&frames)]);
+        assert_eq!(
+            (r.state, r.frames, r.truncate),
+            (State::Writable, frames, None)
+        );
+        let critical = vec![f(1, JOURNAL_HEADER, NONE), f(2, 0x8084, BOTH)];
+        assert_eq!(
+            run(&[seg(&critical)]).state,
+            State::ReadOnly(ReadOnly::UnknownCritical {
+                record_type: 0x8084
+            })
+        );
+    }
+
     const NONE: u16 = 0;
     const START: u16 = FLAG_BATCH_START;
     const END: u16 = FLAG_BATCH_END;

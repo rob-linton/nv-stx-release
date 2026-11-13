@@ -82,6 +82,9 @@ fn bed() -> Bed {
         state.join("roles/kms/active"),
     )
     .unwrap();
+    // slice (b0): the generation the active RoleActivation record at ACTIVE_SEQ names (ruling 2, C3)
+    std::fs::write(state.join("roles/kms/generation"), b"1\n").unwrap();
+    mode(&state.join("roles/kms/generation"), 0o444);
     for (rel, m) in [
         ("run/nv-stx/helper", 0o755),
         ("run/nv-stx/helper/queue", 0o770),
@@ -143,7 +146,7 @@ fn request(
     token: Option<&str>,
 ) -> serde_json::Value {
     let mut v = serde_json::json!({"schema": "nv-stx.helper-request.v1", "request_id": id, "node_id": ND,
-        "journal_seq": 7, "expected_development_epoch": epoch,
+        "journal_seq": ACTIVE_SEQ, "expected_development_epoch": epoch,
         "action": {"verb": "unit_control", "unit": unit, "op": op, "expected_release": release}});
     if let Some(t) = token {
         v["action"]["instance_token"] = serde_json::json!(t);
@@ -170,7 +173,35 @@ fn result(b: &Bed, id: &str) -> serde_json::Value {
     serde_json::from_slice(&result_bytes(b, id).unwrap()).unwrap()
 }
 
-/// The persisted epoch, fixed; the role rule reads no installation record.
+/// The seq of the KMS role's `active` `RoleActivation` record in [`Epoch`]'s journal, the `journal_seq` every launch
+/// fixture carries (slice (b0), the co-owners' Q-a).
+const ACTIVE_SEQ: u64 = 7;
+
+/// A `RoleActivation` record of the KMS role, encoded by the one codec.
+fn activation(release: &str, generation: u64, state: ActivationState) -> Vec<u8> {
+    role_activation::encode(&role_activation::RoleActivation {
+        role: ServiceRole::Kms,
+        artifact: release.parse().unwrap(),
+        generation: std::num::NonZeroU64::new(generation).unwrap(),
+        state,
+    })
+    .unwrap()
+}
+
+/// A host journal's `RoleActivation` frames `(seq, payload)`, folded by the one fold.
+fn folded(frames: &[(u64, Vec<u8>)]) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+    role_activation::fold(frames.iter().map(|(seq, p)| role_activation::Frame {
+        seq: *seq,
+        record_type: role_activation::RECORD_TYPE,
+        payload_version: 1,
+        payload: p,
+    }))
+    .map_err(|e| Refusal::refused(e.to_string()))
+}
+
+/// The persisted epoch, fixed, and (slice (b0)) the KMS role activated at generation 1 by the record at
+/// [`ACTIVE_SEQ`], `activating` at 6 and `active` at 7, matching the bed's `roles/kms/{active,generation}`; the role
+/// rule reads no installation record.
 struct Epoch(u64);
 
 impl JournalSource for Epoch {
@@ -181,6 +212,15 @@ impl JournalSource for Epoch {
         Err(Refusal::refused(
             "harness: the role rule reads no 0x8032 record",
         ))
+    }
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        folded(&[
+            (6, activation(&release(), 1, ActivationState::Activating)),
+            (
+                ACTIVE_SEQ,
+                activation(&release(), 1, ActivationState::Active),
+            ),
+        ])
     }
 }
 
@@ -614,6 +654,12 @@ impl JournalSource for Unreadable {
             "harness: the host journal cannot be read",
         ))
     }
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        self.0 += 1;
+        Err(Refusal::transient(
+            "harness: the host journal cannot be read",
+        ))
+    }
 }
 
 /// A stop the helper executed: exactly `[stop nv-stx-kms.service, daemon-reload]`, an `executed` result, and neither
@@ -706,5 +752,261 @@ fn ct_dep_54_deny_role_stop_of_a_unit_outside_the_row() {
         let b = bed();
         put(&b, &request(OP1, unit, "stop", &release(), EPOCH, None));
         denied(&b, OP1, "is not a provider socket the helper may control");
+    }
+}
+
+// Slice (b0): a role start's journal_seq binds to the activation that set the current roles/kms/active and generation
+// (the co-owners' Q-a; ruling 2, C2 and C3).
+
+/// A host journal of `RoleActivation` frames `(seq, payload)` at the persisted epoch [`EPOCH`].
+struct Journal(Vec<(u64, Vec<u8>)>);
+
+impl JournalSource for Journal {
+    fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
+        Ok(DevelopmentEpoch::new(EPOCH).unwrap())
+    }
+    fn installations(&mut self) -> Result<Fold, Refusal> {
+        Err(Refusal::refused(
+            "harness: the role rule reads no 0x8032 record",
+        ))
+    }
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        folded(&self.0)
+    }
+}
+
+/// Another release digest, which no bed directory holds.
+const E: &str = "sha256:e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff00";
+
+fn launch_at(id: &str, op: &str, token: &str, seq: u64) -> serde_json::Value {
+    let mut v = launch(id, op, Some(token));
+    v["journal_seq"] = serde_json::json!(seq);
+    v
+}
+
+/// The start of `b`'s queued request over `journal` was refused naming `cause`, with no systemctl call and no token.
+fn denied_over(b: &Bed, id: &str, journal: Vec<(u64, Vec<u8>)>, cause: &str) {
+    let mut r = rec(b);
+    let e = drain_queue(&b.host, &mut r, &mut Journal(journal)).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    assert_eq!(result(b, id)["outcome"], "refused");
+    no_token_left(b);
+}
+
+/// DENY: a start or restart whose journal_seq is not the KMS role's current `active` record is refused with no
+/// systemctl call and no token: the `activating` record before it (a start never passes on `activating`), a seq with
+/// no record, a superseded `active` record, an `active` record of a release the link does not name, a generation
+/// file the record does not match or that is absent, and the partial switch C2 leaves fail-closed (the link at the
+/// new release, the generation not written).
+#[test]
+fn b0_deny_role_start_whose_journal_seq_is_not_the_current_activation_record() {
+    use ActivationState::{Activating, Active};
+    let tok = InstanceToken::generate().unwrap().env_value();
+    let d = release();
+    let base = || {
+        vec![
+            (6, activation(&d, 1, Activating)),
+            (ACTIVE_SEQ, activation(&d, 1, Active)),
+        ]
+    };
+    // the activating record, and a seq naming nothing
+    for (op, seq) in [("start", 6), ("restart", 6), ("start", 99), ("start", 1)] {
+        let b = bed();
+        put(&b, &launch_at(OP1, op, &tok, seq));
+        denied_over(
+            &b,
+            OP1,
+            base(),
+            &format!(
+                "journal_seq {seq} is not role kms's current active RoleActivation record (seq 7)"
+            ),
+        );
+    }
+    // superseded: a later activation of E is active, so seq 7 is no longer current; and that later record names a
+    // release the link (still at D) does not
+    let superseded = || {
+        let mut j = base();
+        j.push((8, activation(E, 2, Activating)));
+        j.push((9, activation(E, 2, Active)));
+        j
+    };
+    let b = bed();
+    put(&b, &launch_at(OP1, "start", &tok, ACTIVE_SEQ));
+    denied_over(
+        &b,
+        OP1,
+        superseded(),
+        "journal_seq 7 is not role kms's current active RoleActivation record (seq 9)",
+    );
+    let b = bed();
+    put(&b, &launch_at(OP1, "start", &tok, 9));
+    denied_over(
+        &b,
+        OP1,
+        superseded(),
+        "is not the release roles/kms/active names",
+    );
+    // the generation file disagrees with the record, or is absent
+    let b = bed();
+    let g = b.dir.join("var/lib/nv-stx/roles/kms/generation");
+    std::fs::remove_file(&g).unwrap();
+    std::fs::write(&g, b"2\n").unwrap();
+    mode(&g, 0o444);
+    put(&b, &launch_at(OP1, "start", &tok, ACTIVE_SEQ));
+    denied_over(
+        &b,
+        OP1,
+        base(),
+        "roles/kms/generation is 2, not generation 1",
+    );
+    let b = bed();
+    std::fs::remove_file(b.dir.join("var/lib/nv-stx/roles/kms/generation")).unwrap();
+    put(&b, &launch_at(OP1, "start", &tok, ACTIVE_SEQ));
+    denied_over(
+        &b,
+        OP1,
+        base(),
+        "roles/kms/generation is absent, not generation 1",
+    );
+    // C2's partial switch: E was active at generation 1, an activation of D at generation 2 switched the link to D
+    // and never wrote the generation (the bed: link at D, generation 1); neither record authorizes a start
+    let partial = vec![
+        (3, activation(E, 1, Activating)),
+        (4, activation(E, 1, Active)),
+        (6, activation(&d, 2, Activating)),
+    ];
+    for (seq, cause) in [
+        (
+            4,
+            "the active RoleActivation record at seq 4 is not the release roles/kms/active names",
+        ),
+        (
+            6,
+            "journal_seq 6 is not role kms's current active RoleActivation record (seq 4)",
+        ),
+    ] {
+        let b = bed();
+        put(&b, &launch_at(OP1, "start", &tok, seq));
+        denied_over(&b, OP1, partial.clone(), cause);
+    }
+    // a journal with no RoleActivation record: the role was never activated
+    let b = bed();
+    put(&b, &launch_at(OP1, "start", &tok, ACTIVE_SEQ));
+    denied_over(&b, OP1, Vec::new(), "role kms was never activated");
+}
+
+/// ALLOW: a start and a restart whose journal_seq names the KMS role's current `active` record, whose release and
+/// generation are the bed's link and generation file, launch; a failed activation after it (an `activating` and a
+/// `failed` record of another release at generation 2) changes nothing.
+#[test]
+fn b0_allow_role_start_whose_journal_seq_is_the_current_activation_record() {
+    use ActivationState::{Activating, Active, Failed};
+    let d = release();
+    let journal = || {
+        vec![
+            (2, activation(E, 1, Activating)),
+            (3, activation(E, 1, Failed)),
+            (6, activation(&d, 1, Activating)),
+            (ACTIVE_SEQ, activation(&d, 1, Active)),
+            (9, activation(E, 2, Activating)),
+            (10, activation(E, 2, Failed)),
+        ]
+    };
+    for (op, call) in [
+        ("start", Call::StartRole(kms())),
+        ("restart", Call::RestartRole(kms())),
+    ] {
+        let b = bed();
+        let tok = InstanceToken::generate().unwrap().env_value();
+        put(&b, &launch_at(OP1, op, &tok, ACTIVE_SEQ));
+        let mut r = rec(&b);
+        assert_eq!(
+            drain_queue(&b.host, &mut r, &mut Journal(journal())).unwrap(),
+            Done::Executed
+        );
+        assert_eq!(r.calls, [Call::DaemonReload, call]);
+        assert_eq!(result(&b, OP1)["outcome"], "executed");
+    }
+}
+
+/// One NVJ1 frame of a one-frame batch (the header frame excepted), through the shared encoder.
+fn nvj1(seq: u64, record_type: u16, payload: Vec<u8>) -> Vec<u8> {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let flags = if record_type == JOURNAL_HEADER {
+        0
+    } else {
+        FLAG_BATCH_START | FLAG_BATCH_END
+    };
+    Frame {
+        flags,
+        seq,
+        record_type,
+        payload_version: 1,
+        payload,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// ALLOW and DENY through the production reader ([`JournalReader`] over a real NVJ1 `log-` segment beneath the bed):
+/// the header, the `0x8050` epoch, then the KMS role's `RoleActivation` `activating` (seq 3) and `active` (seq 4)
+/// records. A start bound to seq 4 launches; the same start bound to seq 3 (the `activating` record) is refused.
+#[test]
+fn b0_role_start_binding_through_the_production_journal_reader() {
+    use nv_stx_config::devmode::NodeMode;
+    use nv_stx_config::devmode_record::DevelopmentModeRecord;
+    let d = release();
+    let mode = devmode_record::encode(&DevelopmentModeRecord {
+        mode: NodeMode::Development,
+        development_epoch: DevelopmentEpoch::new(EPOCH).unwrap(),
+        actor_uid: 0,
+        actor_tty: None,
+    })
+    .unwrap();
+    let segment = [
+        nvj1(1, JOURNAL_HEADER, header_payload(&[0x42; 16], 1)),
+        nvj1(2, devmode_record::RECORD_TYPE, mode),
+        nvj1(
+            3,
+            role_activation::RECORD_TYPE,
+            activation(&d, 1, ActivationState::Activating),
+        ),
+        nvj1(
+            4,
+            role_activation::RECORD_TYPE,
+            activation(&d, 1, ActivationState::Active),
+        ),
+    ]
+    .concat();
+    for (seq, allowed) in [(4, true), (3, false)] {
+        let b = bed();
+        let jd = b.dir.join("var/lib/nv-stx/agent/journal");
+        std::fs::create_dir_all(&jd).unwrap();
+        std::fs::write(jd.join("log-0000000000000001.nvj"), &segment).unwrap();
+        let tok = InstanceToken::generate().unwrap().env_value();
+        put(&b, &launch_at(OP1, "start", &tok, seq));
+        let mut r = rec(&b);
+        let out = drain_queue(&b.host, &mut r, &mut JournalReader::new(&b.host));
+        if allowed {
+            assert_eq!(out.unwrap(), Done::Executed);
+            assert_eq!(r.calls, [Call::DaemonReload, Call::StartRole(kms())]);
+        } else {
+            let e = out.unwrap_err();
+            assert!(
+                e.detail.contains(
+                    "journal_seq 3 is not role kms's current active RoleActivation record (seq 4)"
+                ),
+                "{}",
+                e.detail
+            );
+            assert!(r.calls.is_empty());
+            no_token_left(&b);
+        }
     }
 }

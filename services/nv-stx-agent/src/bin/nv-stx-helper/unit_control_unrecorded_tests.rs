@@ -236,6 +236,14 @@ impl JournalSource for Epoch {
     fn installations(&mut self) -> Result<Fold, Refusal> {
         Ok(Fold::default())
     }
+
+    /// A provider request never reads the role records.
+    fn role_activations(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<u16, nv_stx_config::role_activation::RoleFold>, Refusal>
+    {
+        panic!("harness: a provider request read the RoleActivation records");
+    }
 }
 
 fn rec(b: &Bed) -> Rec {
