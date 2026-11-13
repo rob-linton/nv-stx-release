@@ -910,27 +910,76 @@ impl nv_stx_object_io::pipeline::reclaim::RemoteWindows for RemoteReclaimWindows
         bucket: BucketId,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            let read = self.meta.authority().bed_node_windows(&ns).await;
-            remote_pending_of(read, self.own, bucket)
+            let (meta, ns) = (&self.meta, &ns);
+            let read = move || async move { meta.authority().bed_node_windows(ns).await };
+            settled_wait(
+                read,
+                self.own,
+                bucket,
+                RECLAIM_WINDOW_BOUND,
+                tokio::time::sleep,
+            )
+            .await
         })
     }
 }
 
-/// q79 C8d: the verdict of one window read: pending (wait) on a failed read (fail closed), else
-/// [`remote_rows_hold`] at the read's own snapshot.
-pub(crate) fn remote_pending_of(
-    read: Result<(u64, Vec<NodeWindow>), NvStxError>,
+/// q79 C8d (review HIGH-1): how long one upload-level retire waits for another node's row to settle past its arrival,
+/// above [`ROW_HEARTBEAT`] (a row that lists buckets is rewritten at least that often), so a peer that is up and
+/// publishing always settles within it; past it the retire waits for a later pass (pending).
+pub(crate) const RECLAIM_WINDOW_BOUND: Duration = Duration::from_secs(3);
+
+/// q79 C8d: failed window reads of CP-017's barrier (each is pending). Process-wide.
+static RECLAIM_WINDOW_READ_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// q79 C8d (review HIGH-1: the q90 barrier's own convergence, [`NodeWindows::hold_for`]): the first read's snapshot
+/// `T_R` is the retire's arrival (after the handoff was read, so above its commit); the rows are re-read every
+/// [`ROW_PERIOD`] and judged against that SAME `T_R` until no other node's row holds the bucket (`false`, pass), or
+/// until `bound` runs out or a read fails (`true`, pending: fail closed). A fresh `T_R` per read would never see a row
+/// settled past it, and a busy peer would hold the retire for as long as it writes.
+pub(crate) async fn settled_wait<R, F, S, W>(
+    mut read: R,
     own: Option<NodeId>,
     bucket: BucketId,
-) -> bool {
-    match read {
-        Ok((t_r, rows)) => remote_rows_hold(&rows, own, bucket, t_r),
-        Err(e) => {
+    bound: Duration,
+    mut sleep: S,
+) -> bool
+where
+    R: FnMut() -> F,
+    F: core::future::Future<Output = Result<(u64, Vec<NodeWindow>), NvStxError>>,
+    S: FnMut(Duration) -> W,
+    W: core::future::Future<Output = ()>,
+{
+    let failed = |e: &NvStxError| {
+        let n = RECLAIM_WINDOW_READ_FAILURES
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(100) {
             tracing::warn!(
+                failures = n,
                 code = %e.code(),
                 "q79 C8d: the window rows could not be read; an upload-level retire waits"
             );
-            true
+        }
+        true
+    };
+    let (t_r, mut rows) = match read().await {
+        Ok(first) => first,
+        Err(e) => return failed(&e),
+    };
+    let mut waited = Duration::ZERO;
+    loop {
+        if !remote_rows_hold(&rows, own, bucket, t_r) {
+            return false;
+        }
+        if waited.saturating_add(ROW_PERIOD) > bound {
+            return true;
+        }
+        sleep(ROW_PERIOD).await;
+        waited = waited.saturating_add(ROW_PERIOD);
+        match read().await {
+            Ok((_, r)) => rows = r,
+            Err(e) => return failed(&e),
         }
     }
 }
