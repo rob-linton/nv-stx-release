@@ -44,7 +44,7 @@ use nv_stx_auth::capability::{
     StagePass, VerifiedCapability,
 };
 use nv_stx_auth::error::AuthError;
-use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, io, md};
+use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, io, md, rpc};
 use nv_stx_kernel::authority::{self, AuthenticatedPeer, LiveAuthority, LocalService};
 use nv_stx_object_io::pipeline::engine::PutMetadata;
 use nv_stx_rpc::exec::TargetKind;
@@ -161,6 +161,9 @@ pub(crate) mod bucket_limits;
 // identity_admin)
 #[cfg(feature = "data-path")]
 pub(crate) mod identity_mapping;
+// S4.7 (WP-D3-07): the folder-security operations after admission (SEAM-08 tag 13, CP-019's folder_admin)
+#[cfg(feature = "data-path")]
+pub(crate) mod folder_security;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
 pub(crate) mod spans;
@@ -914,11 +917,19 @@ impl ExecSession {
     /// (XO ruling (a)): no metadata read and no row 0. A reservation is a local credit, never an authorization fact,
     /// and the `Dispatch` it pays for runs row 0 (authority available) before any work. With metadata down, the grant
     /// is refused at its `Dispatch` and expires unused after `GRANT_TTL`, inside the table's bound.
+    ///
+    /// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): `allocated` answers from the worker's
+    /// in-memory pool allocations whether any open pool holds an allocation of the scope's (tenant, namespace), or
+    /// `None` while no data path is open (unknown, so nothing is declined on it). A `Write` reservation it answers
+    /// `Some(false)` is declined `DECLINED_INELIGIBLE` with `RPC_DECLINED_INELIGIBLE` before any grant: the lb runs the
+    /// PUT once on another worker. The `Dispatch`'s own `WriteRefusal::NoAllocation` check stays (a reservation is a
+    /// preference, never the only gate).
     pub(crate) fn reserve_credits(
         &mut self,
         env: &proto::Envelope,
         r: &px::ReserveCredits,
         now: Instant,
+        allocated: impl FnOnce(&NamespaceScope) -> Option<bool>,
     ) -> Result<px::CreditGrant, Refused> {
         let (Some(ids), Some(wire)) = (env.ids.as_ref(), env.scope.as_ref()) else {
             return Err(structure());
@@ -937,6 +948,15 @@ impl ExecSession {
             )
         };
         let class = CreditClass::from_op_class(r.op_class).ok_or_else(ineligible)?;
+        // SEAM-08 INV-RPC-09: a Write reservation on a worker with no allocation of the namespace is declined before any grant
+        if class == CreditClass::Write && allocated(&scope) == Some(false) {
+            return Err(refused(
+                AdmitCheck::Credit,
+                RpcStatus::DeclinedIneligible,
+                rpc::RPC_DECLINED_INELIGIBLE,
+                false,
+            ));
+        }
         let request_id = id16(&ids.request_id).ok_or_else(structure)?;
         let session = self.session.ok_or_else(|| overload(AdmitCheck::Credit))?;
         let what = GrantFor {

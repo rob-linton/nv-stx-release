@@ -54,6 +54,9 @@ mod tag_write_tests;
 // S4.7: the namespace identity mappings, a child of this module so it reuses these helpers
 #[path = "identity_mapping_tests.rs"]
 mod identity_mapping_tests;
+// S4.7 (WP-D3-07): a bucket folder's security descriptor, likewise a child of this module
+#[path = "folder_security_tests.rs"]
+mod folder_security_tests;
 
 // S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
 #[path = "catalog_tests.rs"]
@@ -6383,6 +6386,97 @@ fn put_through_gated_storage(
     (a, seen, written, d)
 }
 
+/// S6.29-AIS-L1 option C on the wire (the SEAM-08 owner's ruling of 13 November 2026, conditions 1, 3 and 5). On a
+/// session that negotiated bit 12 (which would reserve inline with the `Dispatch` and its early windows), the own-node
+/// probe is an explicit `ReserveCredits` at `route_attempt` 1, and storage's `DECLINED_INELIGIBLE` with
+/// `RPC_DECLINED_INELIGIBLE` is `Probe::Ineligible`. The PUT placed as the single alternate sends its own explicit
+/// `ReserveCredits` at `route_attempt` 2, and a decline there ends it as a retryable overload (`ERR_RESERVE_EXHAUSTED`,
+/// 503) with nothing else sent: no `Dispatch`, so no body byte or early window, and no third attempt.
+#[test]
+fn ais_l1_the_probe_and_the_alternate_reserve_explicitly_and_a_second_decline_is_an_overload() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let seen: Arc<std::sync::Mutex<Vec<(u32, u32)>>> = Arc::default();
+    let (c, storage) = case("ais-l1-wire");
+    let mut sc = Script::meta(&storage, Vec::new());
+    sc.reserve_inline = true;
+    let log = Arc::clone(&seen);
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            let attempt = e.ids.as_ref().map_or(0, |i| i.route_attempt);
+            log.lock().unwrap().push((e.method, attempt));
+            let declined = matches!(&e.body, Some(proto::envelope::Body::ReserveCredits(_)));
+            let (status, code) = if declined {
+                (
+                    nv_stx_rpc::status::RpcStatus::DeclinedIneligible,
+                    nv_stx_errors::rpc::RPC_DECLINED_INELIGIBLE,
+                )
+            } else {
+                (nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED)
+            };
+            proto::ResponseEnvelope {
+                status: status.to_wire(),
+                error: Some(NvStxError::builder(code).build().to_status().into()),
+                required: None,
+                body: None,
+            }
+            .encode_to_vec()
+        },
+    ));
+    let ((probe, fail), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let exec = super::exec::ExecClient::new(client, peer);
+            let header = || crate::meta::MetaHeader {
+                request_id: mint(),
+                scope: crate::meta::tests::scope([0x22; 16]),
+                deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+                trace: [0xAA; 32],
+                config_generation: std::num::NonZeroU64::new(7).expect("generation"),
+            };
+            let probe = exec.probe_put(&header()).await;
+            let h = header();
+            exec.place_next(&h.request_id, super::exec::place::RouteTry::ALTERNATE);
+            let fail = {
+                let parts = super::exec::DispatchParts {
+                    op: Vec::new(),
+                    context: Vec::new(),
+                    capability: zeroize::Zeroizing::new(Vec::new()),
+                    capability_id: [0x5C; 16],
+                    evidence: px::OriginalRequestEvidence::default(),
+                    pins: px::PinnedGenerations::default(),
+                    policy_guards: Vec::new(),
+                    digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
+                };
+                let begun = exec
+                    .begin_put(
+                        &h,
+                        parts,
+                        b"bkt".to_vec(),
+                        b"k".to_vec(),
+                        5,
+                        [0x11; 16],
+                        super::exec::PutMetadata::default(),
+                    )
+                    .await;
+                begun.err()
+            };
+            (probe, fail)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    assert_eq!(probe, super::exec::place::Probe::Ineligible);
+    let fail = fail.expect("the alternate ends at its reservation");
+    assert_eq!(fail.code, err::ERR_RESERVE_EXHAUSTED, "{fail:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (nv_stx_rpc::exec::method::RESERVE_CREDITS, 1),
+            (nv_stx_rpc::exec::method::RESERVE_CREDITS, 2),
+        ],
+        "an explicit reservation per try, at its route_attempt, and no Dispatch"
+    );
+}
+
 /// A PutObject with `Expect: 100-continue` and a 5-byte body (never read: every answer here comes before `Accepted`).
 fn expect_put(key: &str) -> Vec<u8> {
     signed(
@@ -7598,7 +7692,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("x-nv-stx-lock-reason", "owner host lost"),
     ];
     const LIMITS: Headers = &[("content-length", "64"), ("if-match", "\"lim-0\"")];
-    let cases: [Case; 49] = [
+    let cases: [Case; 52] = [
         // S4.6 Object Lock slice 2: a configuration document is required on the write; the read has no body
         (
             O::PutObjectLockConfiguration,
@@ -7643,6 +7737,28 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             "GET",
             "/",
             "x-nv-stx-identity-mappings&max-keys=10",
+            &[],
+        ),
+        // S4.7 (WP-D3-07): a folder's security descriptor (bucket path; the prefix's `/` percent-encoded)
+        (
+            O::PutFolderSecurity,
+            "PUT",
+            "/own",
+            "x-nv-stx-folder-security=a%2F",
+            POLICY,
+        ),
+        (
+            O::GetFolderSecurity,
+            "GET",
+            "/own",
+            "x-nv-stx-folder-security=a%2F",
+            &[],
+        ),
+        (
+            O::DeleteFolderSecurity,
+            "DELETE",
+            "/own",
+            "x-nv-stx-folder-security=a",
             &[],
         ),
         (
@@ -7805,6 +7921,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             ) {
                 // S4.7: dispatched as an IdentityMapping target, never normalized: CP-021's identity-mapping checks
                 nv_stx_cp_021_s3::identity::identity_mapping_args(p).map(|_| ())
+            } else if matches!(
+                p.op(),
+                O::PutFolderSecurity | O::GetFolderSecurity | O::DeleteFolderSecurity
+            ) {
+                // S4.7 (WP-D3-07): dispatched as a FolderSecurity target, never normalized: CP-021's checks
+                nv_stx_cp_021_s3::folder::folder_security_args(p).map(|_| ())
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())
@@ -8278,7 +8400,9 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
             S3OperationId::PutObjectRetention,
             S3OperationId::PutBucketLimits,
             // S4.6 Object Lock slice 2: its configuration document is read by the body validator too
-            S3OperationId::PutObjectLockConfiguration
+            S3OperationId::PutObjectLockConfiguration,
+            // S4.7 (WP-D3-07): a folder's security descriptor likewise
+            S3OperationId::PutFolderSecurity
         ]
     );
 }

@@ -92,7 +92,8 @@ const SESSION_DEGRADED_AFTER: std::time::Duration = std::time::Duration::from_se
 /// The storage sessions that carry META only, beside an exec pool of more than one session (`config::META_SESSIONS`).
 #[cfg(feature = "provider-cp-021")]
 use config::META_SESSIONS;
-// SEAM-08 INV-RPC-16: storage holds at most 40 sessions (nv-stx-storage `acceptor::MAX_SESSIONS`); one lb's full pool
+// SEAM-08 INV-RPC-16: storage holds at most 40 sessions on a card, 56 on a generic host (nv-stx-storage
+// `acceptor::MAX_SESSIONS`); one lb's full pool
 // (`lbs_per_storage` 1) and these leave one free for a re-established session whose lost one has not yet released its
 // slot
 #[cfg(feature = "provider-cp-021")]
@@ -146,6 +147,8 @@ fn main() -> std::process::ExitCode {
     // the exit's count line, on every exit path `run` returns from after READY (an orderly stop among them); a start
     // refused before READY answered nothing and writes none
     status_count::log_final();
+    #[cfg(feature = "provider-cp-021")]
+    pipeline::exec::place::log_final();
     // the spool writers linger between batches; their statics are never dropped, so the last lines (the exit's own
     // reason among them) are flushed here, bounded
     #[cfg(feature = "bed-file-identity")]
@@ -598,6 +601,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 tracing::info!(?sent, "READY=1");
                 // serving: the response status counts are written every SUMMARY_EVERY from here on
                 status_count::spawn_summary();
+                // S6.29-AIS-L1 option C: and the PUT placement counts, on the same period
+                #[cfg(feature = "provider-cp-021")]
+                pipeline::exec::place::spawn_summary();
             }
             Err(e) => {
                 tracing::error!(error = %e, "READY=1 cannot be sent");
@@ -640,6 +646,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let Some(pool) = pipeline::exec::ExecPool::with_targets(members) else {
                 return EXIT_SOFTWARE;
             };
+            // S6.29-AIS-L1 option C: a PutObject prefers the lb's own node only when the config turns it on (default
+            // off); either way a node that declines a namespace is cached and passed over
+            let pool = pool.with_put_local_preference(cfg.put_local_preference);
             tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session

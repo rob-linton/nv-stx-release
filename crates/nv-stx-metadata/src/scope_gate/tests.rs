@@ -54,6 +54,11 @@ const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x86, Put),
 ];
 
+/// MeteringReconcile (S4.2 task 8a; SEAM-03 §3.3, CT-MD-61): UsageCounterShard 0x61 and UsageReconciliation 0x63, get
+/// and range read only. No write, and no ObjectVersion 0x11 or ObjectVersionOrder 0x19 read by key or range.
+const METERING_RECONCILE_ALLOWS: &[(u8, FamilyOp)] =
+    &[(0x61, Get), (0x61, Scan), (0x63, Get), (0x63, Scan)];
+
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
     DomainClass::Administrative,
@@ -63,8 +68,9 @@ const DOMAINS: [DomainClass; 5] = [
 ];
 const OPS: [FamilyOp; 4] = [Get, Scan, Put, Delete];
 
-/// Every purpose that existed before S6.25 (F): none of them is restricted by the gate.
-const UNRESTRICTED: [ScopePurpose; 11] = [
+/// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a): none of them
+/// is restricted by the gate.
+const UNRESTRICTED: [ScopePurpose; 10] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -73,7 +79,6 @@ const UNRESTRICTED: [ScopePurpose; 11] = [
     ScopePurpose::Export,
     ScopePurpose::Restore,
     ScopePurpose::GcPlanning,
-    ScopePurpose::MeteringReconcile,
     ScopePurpose::BucketAdmin,
     ScopePurpose::PrincipalAdmin,
 ];
@@ -131,6 +136,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 for (purpose, allows) in [
                     (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
                 ] {
                     let want = domain == DomainClass::Namespace && allows.contains(&(family, op));
                     assert_eq!(
@@ -152,7 +158,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        OUTBOX_SCAN_ALLOWS.len() + FEED_DELIVERY_ALLOWS.len()
+        OUTBOX_SCAN_ALLOWS.len() + FEED_DELIVERY_ALLOWS.len() + METERING_RECONCILE_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -628,4 +634,59 @@ fn s625f_k_the_typed_scan_is_gated_by_its_records_family() {
     let io = ScopeGate::new(&scope(ScopePurpose::ObjectIo, 2)).unwrap();
     io.scan_of::<ObjectHead>().unwrap();
     io.scan_of::<PluginBinding>().unwrap();
+}
+
+/// S4.2 task 8a (SEAM-03 §3.3, CT-MD-61), at the gate's typed entries.
+/// DENY: a MeteringReconcile scope gets `MD_SCOPE_VIOLATION` for an ObjectHead 0x10 read, for range reads of
+/// ObjectVersion 0x11, ObjectVersionOrder 0x19 and BucketRecord 0x03, for a put or delete of its own UsageCounterShard,
+/// for another namespace's UsageCounterShard key, for the unchecked operations, for a commit marker, and for `resolve`
+/// and read snapshots.
+/// ALLOW: the same scope gets and range-reads UsageCounterShard 0x61 of its own namespace and range-reads
+/// UsageReconciliation 0x63.
+#[test]
+fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
+    use crate::authority::UsageCounterShardKey;
+    use crate::records::quota::UsageCounterShard;
+    let s = scope(ScopePurpose::MeteringReconcile, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let shard = UsageCounterShardKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        dimension: 1,
+        shard: 0,
+    };
+    let own = shard.encode(&s).unwrap();
+    // ALLOW
+    g.get::<UsageCounterShard>(&own).unwrap();
+    g.scan_of::<UsageCounterShard>().unwrap();
+    g.scan(0x61).unwrap();
+    g.scan(0x63).unwrap();
+    // DENY: object metadata by key and by range
+    let head = ObjectHeadKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(g.get::<ObjectHead>(&head), "ObjectHead get");
+    scope_violation(g.scan_of::<ObjectVersion>(), "0x11 scan");
+    for family in [0x03, 0x10, 0x11, 0x19] {
+        scope_violation(g.scan(family), "range read");
+    }
+    // DENY: no write, not even of its own usage families
+    scope_violation(
+        g.put::<UsageCounterShard>(&own, &UsageCounterShard::default(), None),
+        "0x61 put",
+    );
+    scope_violation(g.delete::<UsageCounterShard>(&own), "0x61 delete");
+    // DENY: another namespace's shard key, though the family is admitted
+    let foreign = shard
+        .encode(&scope(ScopePurpose::MeteringReconcile, 3))
+        .unwrap();
+    scope_violation(
+        g.get::<UsageCounterShard>(&foreign),
+        "another namespace's 0x61",
+    );
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }

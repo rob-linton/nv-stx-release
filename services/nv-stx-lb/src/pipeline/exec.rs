@@ -45,6 +45,10 @@ use crate::session::streams::{
     Client, EventBody, EventError, EventSent, Inbound, OpenError, Stream,
 };
 use crate::session::{ExecPeer, Hop};
+use place::{EligibleCache, IneligibleCache, Probe, PutReason, RouteTry};
+
+// S6.29-AIS-L1 option C: holder-local PUT placement (the predicate, the ineligible cache and the counts)
+pub(crate) mod place;
 
 /// The most payload bytes one inline PUT window carries: the 64 KiB §3.3 frame bound less the `StreamEvent` framing
 /// (pilot rule agreed with storage).
@@ -321,6 +325,16 @@ pub(crate) struct ExecFail {
 
 fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
     ExecFail { code, rule }
+}
+
+/// S6.29-AIS-L1 option C: a placed PUT's reservation declined `DECLINED_INELIGIBLE` after its probe chose the worker
+/// (the single alternate's, or the own node's whose pools changed since its probe): a retryable overload, never a
+/// further worker (SEAM-08 INV-RPC-08).
+fn placed_declined() -> ExecFail {
+    fail(
+        err::ERR_RESERVE_EXHAUSTED,
+        "storage declined the placed PUT's reservation as ineligible; no further alternate",
+    )
 }
 
 fn internal(rule: &'static str) -> ExecFail {
@@ -620,6 +634,9 @@ pub(crate) struct ExecClient {
     peer: ExecPeer,
     /// Storage serves one exec request per session at a time (pilot loop): one operation at a time here.
     one: ExecSlot,
+    /// S6.29-AIS-L1 option C: the routes of the PutObjects [`ExecPool::pick_put`] placed on this session, by request ID,
+    /// at most [`PLACED_MAX`].
+    placed: std::sync::Mutex<VecDeque<([u8; 16], RouteTry)>>,
 }
 
 impl core::fmt::Debug for ExecClient {
@@ -639,6 +656,23 @@ pub(crate) struct ExecPool<T = ExecClient> {
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// E4b: how many storage targets (nodes) the members are spread over; 1 on a single-node bed.
     targets: usize,
+    /// S6.29-AIS-L1 option C: whether a PutObject prefers the lb's own node (`put_local_preference`, off by default).
+    put_local: bool,
+    /// S6.29-AIS-L1 option C: the (namespace, node) pairs a PUT reservation was declined on, shared by the clones and
+    /// dropped when a session is re-established ([`ExecPool::replace`]).
+    ineligible: std::sync::Arc<IneligibleCache>,
+    /// S6.29-AIS-L1 option C: the (namespace, node) pairs a PUT probe reservation was granted on (their PUTs are not
+    /// probed), shared and dropped like `ineligible`.
+    eligible: std::sync::Arc<EligibleCache>,
+}
+
+/// S6.29-AIS-L1 option C: a PutObject's session and why it was chosen. `probe`: the picked session's node when its
+/// (namespace, node) pair is in neither cache, so its reservation is probed first (the key a decline or a grant is
+/// cached under); `None`: routed as before, no probe.
+pub(crate) struct Placed<'a, T> {
+    pub(crate) picked: Picked<'a, T>,
+    pub(crate) reason: PutReason,
+    pub(crate) probe: Option<[u8; 16]>,
 }
 
 /// One place in the pool: its current session, the relays in flight on that place, and whether its session is lost
@@ -668,6 +702,9 @@ impl<T> Clone for ExecPool<T> {
             members: std::sync::Arc::clone(&self.members),
             next: std::sync::Arc::clone(&self.next),
             targets: self.targets,
+            put_local: self.put_local,
+            ineligible: std::sync::Arc::clone(&self.ineligible),
+            eligible: std::sync::Arc::clone(&self.eligible),
         }
     }
 }
@@ -729,7 +766,16 @@ impl<T> ExecPool<T> {
                 .collect(),
             next: std::sync::Arc::default(),
             targets,
+            put_local: false,
+            ineligible: std::sync::Arc::default(),
+            eligible: std::sync::Arc::default(),
         })
+    }
+
+    /// S6.29-AIS-L1 option C: the pool with the PutObject local preference `on` or off (`put_local_preference`).
+    pub(crate) fn with_put_local_preference(mut self, on: bool) -> Self {
+        self.put_local = on;
+        self
     }
 
     /// E4b: how many storage targets the pool spans (1 on a single-node bed, where nothing routes by holder).
@@ -750,6 +796,11 @@ impl<T> ExecPool<T> {
         member
             .lost
             .store(false, std::sync::atomic::Ordering::Release);
+        // S6.29-AIS-L1 option C: no topology or placement generation reaches the lb yet, so a re-established session
+        // (its worker's pools may have changed) drops every cached pair, ineligible (the SEAM-08 owner's condition 3) and
+        // eligible alike
+        self.ineligible.clear();
+        self.eligible.clear();
         true
     }
 
@@ -820,6 +871,182 @@ impl<T> ExecPool<T> {
         (self.targets > 1).then(|| self.pick_target(0).unwrap_or_else(|| self.pick()))
     }
 
+    /// S6.29-AIS-L1 option C: the session a single-shot PutObject of `namespace` runs on, and why. `own(c)` is
+    /// `Some(node)` when session `c`'s storage worker is on the lb's own node; `node(c)` is session `c`'s storage node
+    /// (`None`: unknown, never cached or probed). With one target, [`ExecPool::pick`] as before.
+    ///
+    /// Preference off (the default): the least-loaded live session whose (namespace, node) pair is not cached
+    /// ineligible at `now` (any session when every one is), its reservation probed first when its pair is in neither
+    /// cache ([`Placed::probe`]).
+    ///
+    /// Preference on (SEAM-11 §3.21 "Rack-local PUT preference", at node grain): the least-loaded own-node session,
+    /// probed first unless its pair is cached eligible, unless the pool has no live one, the node is cached ineligible
+    /// for the namespace at `now`, or it is saturated (every live own-node session has a relay in flight while another
+    /// node has an idle session): then the least-loaded session of another node (any session when there is none), not
+    /// probed.
+    ///
+    /// Selection reads the lb's own in-flight counts and storage's own earlier answers only; nothing here authorizes or
+    /// makes a worker eligible (SEAM-11 INV-TOP-26).
+    pub(crate) fn place_put(
+        &self,
+        namespace: [u8; 16],
+        own: impl Fn(&T) -> Option<[u8; 16]>,
+        node: impl Fn(&T) -> Option<[u8; 16]>,
+        now: Instant,
+    ) -> Placed<'_, T> {
+        use std::sync::atomic::Ordering;
+        let any = |reason| Placed {
+            picked: self.pick(),
+            reason,
+            probe: None,
+        };
+        if self.targets <= 1 {
+            return any(PutReason::SingleTarget);
+        }
+        if !self.put_local {
+            // eligibility without locality: pass over the nodes that declined the namespace, probe an unknown pair
+            let Some(picked) = self.pick_among(|m| {
+                node(&m.current()).is_none_or(|n| !self.ineligible.hit(namespace, n, now))
+            }) else {
+                return any(PutReason::OffAllIneligible);
+            };
+            let probe = node(&picked).filter(|n| !self.eligible.hit(namespace, *n, now));
+            return Placed {
+                picked,
+                reason: if probe.is_some() {
+                    PutReason::OffProbed
+                } else {
+                    PutReason::Off
+                },
+                probe,
+            };
+        }
+        let (mut mine, mut own_all_busy, mut other_idle) = (None, true, false);
+        for m in self.members.iter() {
+            if m.lost.load(Ordering::Acquire) {
+                continue;
+            }
+            let busy = m.load.load(Ordering::Acquire) >= 1;
+            match own(&m.current()) {
+                Some(n) => {
+                    mine.get_or_insert(n);
+                    own_all_busy &= busy;
+                }
+                None => other_idle |= !busy,
+            }
+        }
+        let Some(n) = mine else {
+            return any(PutReason::RemoteNoLocal);
+        };
+        let remote = |reason| Placed {
+            picked: self
+                .pick_among(|m| own(&m.current()).is_none())
+                .unwrap_or_else(|| self.pick()),
+            reason,
+            probe: None,
+        };
+        if self.ineligible.hit(namespace, n, now) {
+            return remote(PutReason::RemoteCachedIneligible);
+        }
+        if own_all_busy && other_idle {
+            return remote(PutReason::RemoteSaturated);
+        }
+        match self.pick_among(|m| own(&m.current()).is_some()) {
+            Some(picked) => Placed {
+                picked,
+                reason: PutReason::Local,
+                // a pair cached eligible skips the probe's round trip (steady-state local PUTs)
+                probe: (!self.eligible.hit(namespace, n, now)).then_some(n),
+            },
+            None => any(PutReason::RemoteNoLocal),
+        }
+    }
+
+    /// S6.29-AIS-L1 option C: [`ExecPool::place_put`], with a pick whose (namespace, node) pair is in neither cache
+    /// probed (`probe`, an explicit reservation) before the PUT is minted for it. The session and the route its PUT runs
+    /// under:
+    /// - a granted probe caches the pair eligible for [`place::PAIR_TTL`] and the PUT runs on the probed session under
+    ///   [`RouteTry::LOCAL`] (preference on) or [`RouteTry::PROBED`] (off), redeeming the probe's grant;
+    /// - a probe declined ineligible caches the pair ineligible for [`place::PAIR_TTL`] (and drops it from the eligible
+    ///   cache), and exactly one alternate runs the PUT: the least-loaded session of another node not cached ineligible,
+    ///   under [`RouteTry::ALTERNATE`] (`route_attempt` 2, explicit, so a decline there is `begin_stream`'s retryable
+    ///   overload, never a further worker). `None` back when there is no such session: the caller's retryable overload;
+    /// - a pick not probed (cached eligible, or any other placement), or a probe answered otherwise: `None`, routed as
+    ///   before.
+    ///
+    /// Known limit: a pair cached eligible is trusted for [`place::PAIR_TTL`]; a node that loses the namespace's
+    /// allocation inside it declines the PUT's own reservation, which the client gets as main's behaviour before
+    /// option C: HTTP 501 `ERR_NOT_AVAILABLE`, retry class `after_change`, not a retryable 503 (S6.29 lp5 bench
+    /// run). That lasts until the pair lapses or a session is re-established. Each placement is counted in `counts`.
+    pub(crate) async fn place_put_probed(
+        &self,
+        namespace: [u8; 16],
+        own: impl Fn(&T) -> Option<[u8; 16]>,
+        node: impl Fn(&T) -> Option<[u8; 16]>,
+        now: Instant,
+        counts: &place::PlacementCounts,
+        probe: impl AsyncFnOnce(&T) -> Probe,
+    ) -> Option<(Picked<'_, T>, Option<RouteTry>)> {
+        let placed = self.place_put(namespace, &own, &node, now);
+        let Some(probed) = placed.probe else {
+            counts.note(placed.reason);
+            return Some((placed.picked, None));
+        };
+        let local = placed.reason == PutReason::Local;
+        match probe(&placed.picked).await {
+            Probe::Granted => {
+                // cached from `now`, before the probe went out: the entry lapses no later than PAIR_TTL after the grant
+                self.eligible.insert(namespace, probed, now);
+                counts.note(placed.reason);
+                let route = if local {
+                    RouteTry::LOCAL
+                } else {
+                    RouteTry::PROBED
+                };
+                Some((placed.picked, Some(route)))
+            }
+            Probe::Other => {
+                counts.note(placed.reason);
+                Some((placed.picked, None))
+            }
+            Probe::Ineligible => {
+                drop(placed.picked);
+                self.ineligible.insert(namespace, probed, Instant::now());
+                self.eligible.remove(namespace, probed);
+                counts.note(if local {
+                    PutReason::RemoteDeclined
+                } else {
+                    PutReason::OffDeclinedAlternate
+                });
+                // SEAM-08 INV-RPC-08: after a decline at most one alternate is tried, on another node not known to
+                // have declined the namespace
+                let alt = self.pick_among(|m| {
+                    node(&m.current())
+                        .is_some_and(|n| n != probed && !self.ineligible.hit(namespace, n, now))
+                });
+                if alt.is_none() {
+                    tracing::warn!(
+                        "lb: the PUT's node declined it as ineligible and no session of another node can take it; \
+                         answered as a retryable overload"
+                    );
+                }
+                alt.map(|a| (a, Some(RouteTry::ALTERNATE)))
+            }
+        }
+    }
+
+    /// S6.29-AIS-L1 option C: `node` declined a PUT reservation of `namespace` as ineligible at `now`.
+    #[cfg(test)]
+    pub(crate) fn note_ineligible(&self, namespace: [u8; 16], node: [u8; 16], now: Instant) {
+        self.ineligible.insert(namespace, node, now);
+    }
+
+    /// S6.29-AIS-L1 option C: `node` granted a PUT probe reservation of `namespace` at `now`.
+    #[cfg(test)]
+    pub(crate) fn note_eligible(&self, namespace: [u8; 16], node: [u8; 16], now: Instant) {
+        self.eligible.insert(namespace, node, now);
+    }
+
     /// The least-loaded eligible place (lost ones passed over while an eligible one is live), claimed; `None` when no
     /// place is eligible.
     fn pick_among(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
@@ -882,6 +1109,62 @@ impl ExecPool<ExecClient> {
     ) -> Option<Picked<'_, ExecClient>> {
         self.pick_for_holder(worker, |c, w| c.peer.storage.instance == *w)
     }
+
+    /// S6.29-AIS-L1 option C (module [`place`]): the session a single-shot PutObject of `namespace` runs on, by the
+    /// product rule (a session's node is its verified storage `node_id`, key 7 of storage's decision; it is the lb's own
+    /// node when that is the node of the lb's own admission) and [`ExecPool::place_put_probed`], a pick whose
+    /// (namespace, node) pair is in neither cache probed with an explicit `ReserveCredits` under the request's EXEC
+    /// header (`header`, built only for a probe; [`ExecClient::probe_put`]).
+    /// The route its `begin_put` takes is left on the session ([`ExecClient::place_next`]). A probe declined with no
+    /// other node to take the PUT is a retryable overload (`ERR_RESERVE_EXHAUSTED`, 503), never a client 4xx.
+    ///
+    /// # Errors
+    /// That overload.
+    pub(crate) async fn pick_put(
+        &self,
+        namespace: [u8; 16],
+        header: impl FnOnce() -> MetaHeader,
+    ) -> Result<Picked<'_, ExecClient>, ExecFail> {
+        // D37 item C: the placement is a child span of the PUT (bed_spans); its reason is the counts line's
+        let timer = crate::spans::Timer::start();
+        let mut request = None;
+        let placed = self
+            .place_put_probed(
+                namespace,
+                own_node,
+                session_node,
+                Instant::now(),
+                &place::COUNTS,
+                async |c: &ExecClient| {
+                    let h = header();
+                    request = Some(h.request_id);
+                    c.probe_put(&h).await
+                },
+            )
+            .await;
+        timer.end("exec.place", placed.is_some());
+        let (picked, route) = placed.ok_or_else(placed_declined)?;
+        if let (Some(route), Some(id)) = (route, request) {
+            picked.place_next(&id, route);
+        }
+        Ok(picked)
+    }
+}
+
+/// How many placed PUT routes one session holds for their `begin_put` (the oldest dropped past it: its PUT then runs
+/// as before, its probe's grant expiring unused inside the worker's bound).
+const PLACED_MAX: usize = 64;
+
+/// S6.29-AIS-L1 option C: `c`'s storage node when it is the lb's own (its admission's node), else `None`.
+fn own_node(c: &ExecClient) -> Option<[u8; 16]> {
+    let s = c.peer.storage.node_id;
+    (s == c.peer.own_admission.service.node).then(|| *s.as_bytes())
+}
+
+/// S6.29-AIS-L1 option C: `c`'s storage node (its verified HELLO `node_id`), the node half of the placement caches' key
+/// (always known for a live session; [`ExecPool::place_put`] also takes an unknown one).
+fn session_node(c: &ExecClient) -> Option<[u8; 16]> {
+    Some(*c.peer.storage.node_id.as_bytes())
 }
 
 impl ExecClient {
@@ -891,6 +1174,50 @@ impl ExecClient {
             session,
             peer,
             one: ExecSlot::default(),
+            placed: std::sync::Mutex::default(),
+        }
+    }
+
+    /// S6.29-AIS-L1 option C: the PutObject of request `id` on this session runs under `route` ([`ExecPool::pick_put`]
+    /// placed it here); its `begin_put` takes it ([`Self::take_placed`]).
+    pub(crate) fn place_next(&self, id: &nv_stx_types::id::RequestId, route: RouteTry) {
+        let mut q = self
+            .placed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.retain(|(r, _)| r != id.as_bytes());
+        if q.len() >= PLACED_MAX {
+            q.pop_front();
+        }
+        q.push_back((*id.as_bytes(), route));
+    }
+
+    /// S6.29-AIS-L1 option C: the route [`Self::place_next`] left for request `id`, once; `None`: routed as before.
+    fn take_placed(&self, id: &nv_stx_types::id::RequestId) -> Option<RouteTry> {
+        let mut q = self
+            .placed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let i = q.iter().position(|(r, _)| r == id.as_bytes())?;
+        q.remove(i).map(|(_, route)| route)
+    }
+
+    /// S6.29-AIS-L1 option C: the own-node probe of a PutObject under `h`: an explicit `ReserveCredits` (Write) at
+    /// `route_attempt` 1, under the session's one exec slot, before any capability is minted. A grant stays for the PUT,
+    /// whose explicit reservation at the same (request, attempt) storage answers with it again (SEAM-08 §3.9); a
+    /// `DECLINED_INELIGIBLE` with `RPC_DECLINED_INELIGIBLE` is [`Probe::Ineligible`].
+    pub(crate) async fn probe_put(&self, h: &MetaHeader) -> Probe {
+        let Ok(held) = self.slot(h, SlotWait::Head).await else {
+            return Probe::Other;
+        };
+        let mut op = Operation::put(h.scope.clone());
+        match self
+            .reserve_explicit(&held.header, &mut op, OP_CLASS_WRITE, 0, 1)
+            .await
+        {
+            Ok(_) => Probe::Granted,
+            Err(e) if e.code == nv_stx_errors::rpc::RPC_DECLINED_INELIGIBLE => Probe::Ineligible,
+            Err(_) => Probe::Other,
         }
     }
 
@@ -921,13 +1248,15 @@ impl ExecClient {
 
     /// The EXEC envelope of `body`, checked by the receiver's own structural rules before anything is sent. `stream`:
     /// the `Dispatch` of a body stream (a PUT or a GET), whose budget is the wire's largest instead of what is left of
-    /// the request's deadline.
-    fn envelope(
+    /// the request's deadline. `attempt`: its SEAM-08 `route_attempt` (1; 2 only for a placed PUT's single alternate
+    /// after a decline, S6.29-AIS-L1 option C).
+    fn envelope_at(
         &self,
         h: &MetaHeader,
         m: u32,
         body: proto::envelope::Body,
         stream: bool,
+        attempt: u32,
     ) -> Result<(Zeroizing<Vec<u8>>, Duration), ExecFail> {
         let negotiated = self.session.features();
         let now = Instant::now();
@@ -956,7 +1285,7 @@ impl ExecClient {
             required: Some(required.into()),
             ids: Some(proto::RequestIds {
                 request_id: h.request_id.as_bytes().to_vec(),
-                route_attempt: 1,
+                route_attempt: attempt,
                 // SEAM-08 INV-RPC-08: lb to storage is depth 1
                 delegation_depth: 1,
                 commit_id: Vec::new(),
@@ -992,26 +1321,42 @@ impl ExecClient {
         class: u32,
         est_bytes: u64,
     ) -> Result<px::credit_ref::Kind, ExecFail> {
-        if self
-            .session
-            .features()
-            .contains(Feature::EXEC_RESERVE_INLINE)
+        self.reserve_routed(h, op, class, est_bytes, RouteTry::FIRST)
+            .await
+    }
+
+    /// [`Self::reserve`] for an operation routed as `route`: a placed PUT's try (`route.explicit`, S6.29-AIS-L1 option C)
+    /// always sends `ReserveCredits`, so storage's reserve-time decline comes before the `Dispatch` and its early windows.
+    async fn reserve_routed(
+        &self,
+        h: &MetaHeader,
+        op: &mut Operation,
+        class: u32,
+        est_bytes: u64,
+        route: RouteTry,
+    ) -> Result<px::credit_ref::Kind, ExecFail> {
+        if !route.explicit
+            && self
+                .session
+                .features()
+                .contains(Feature::EXEC_RESERVE_INLINE)
         {
             op.reserve_inline().map_err(|_| internal("reserve order"))?;
             return Ok(px::credit_ref::Kind::ReserveInline(px::ReserveInline {}));
         }
-        self.reserve_explicit(h, op, class, est_bytes)
+        self.reserve_explicit(h, op, class, est_bytes, route.attempt)
             .await
             .map(px::credit_ref::Kind::GrantId)
     }
 
-    /// `ReserveCredits` for one operation of `class`: the grant ID.
+    /// `ReserveCredits` for one operation of `class` at `route_attempt` `attempt`: the grant ID.
     async fn reserve_explicit(
         &self,
         h: &MetaHeader,
         op: &mut Operation,
         class: u32,
         est_bytes: u64,
+        attempt: u32,
     ) -> Result<u64, ExecFail> {
         op.reserve().map_err(|_| internal("reserve order"))?;
         let body = proto::envelope::Body::ReserveCredits(px::ReserveCredits {
@@ -1020,7 +1365,8 @@ impl ExecClient {
             est_cpu_us: 0,
             namespace: h.scope.namespace.clone(),
         });
-        let (envelope, wait) = self.envelope(h, method::RESERVE_CREDITS, body, false)?;
+        let (envelope, wait) =
+            self.envelope_at(h, method::RESERVE_CREDITS, body, false, attempt)?;
         let first = tokio::time::timeout(wait, async {
             let mut s = self.session.open_unary(envelope, wait).await.map_err(|_| {
                 fail(
@@ -1089,6 +1435,21 @@ impl ExecClient {
         relay: bool,
         early: u32,
     ) -> Result<Stream, ExecFail> {
+        self.dispatch_routed(h, parts, target, credit, (relay, early), RouteTry::FIRST)
+            .await
+    }
+
+    /// [`Self::dispatch`] of an operation routed as `route` (its `route_attempt` and `SelectionReason`); `relay` and
+    /// `early` as there.
+    async fn dispatch_routed(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::target_identity::Kind,
+        credit: px::credit_ref::Kind,
+        (relay, early): (bool, u32),
+        route: RouteTry,
+    ) -> Result<Stream, ExecFail> {
         // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
         let read = matches!(target, px::target_identity::Kind::Read(_));
         // only a PUT or a part (its body and permit), a continued Complete (its CompleteParts, SEAM-08 §3.3) and a relay
@@ -1136,12 +1497,13 @@ impl ExecClient {
             // SEAM-08 INV-RPC-24: the chosen worker is the session's storage instance at its HELLO generation; the
             // pilot has one candidate (§3.11 selection over one session peer)
             route: Some(px::RouteDecisionRecord {
-                attempt: 1,
+                // SEAM-08 INV-RPC-08: attempt 2 only for the single alternate after a decline
+                attempt: route.attempt,
                 chosen: Some(proto::InstanceRef {
                     instance_id: storage.id.as_bytes().to_vec(),
                     generation: storage.generation.get(),
                 }),
-                reason: 1,
+                reason: route.reason,
                 band_floor_us: 0,
                 band_ceiling_us: 0,
                 candidates_considered: 1,
@@ -1150,11 +1512,12 @@ impl ExecClient {
             policy_guards: parts.policy_guards,
             early_windows: early,
         };
-        let (envelope, _) = self.envelope(
+        let (envelope, _) = self.envelope_at(
             h,
             method::DISPATCH,
             proto::envelope::Body::Dispatch(d),
             stream,
+            route.attempt,
         )?;
         self.session.open(envelope, close).await.map_err(open_fail)
     }
@@ -1178,7 +1541,8 @@ impl ExecClient {
     }
 
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
-    /// The returned [`PutStream`] takes the body.
+    /// The returned [`PutStream`] takes the body. A PutObject [`ExecPool::pick_put`] placed on this session runs under
+    /// the route it left ([`Self::place_next`], S6.29-AIS-L1 option C); any other under [`RouteTry::FIRST`].
     // each argument is one PutTarget field or one stream input; a builder would only rename them
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn begin_put(
@@ -1191,6 +1555,7 @@ impl ExecClient {
         generation: [u8; 16],
         metadata: PutMetadata,
     ) -> Result<PutStream, ExecFail> {
+        let route = self.take_placed(&h.request_id).unwrap_or(RouteTry::FIRST);
         let target = px::target_identity::Kind::Put(px::PutTarget {
             bucket,
             key,
@@ -1209,7 +1574,7 @@ impl ExecClient {
             Operation::put(h.scope.clone()),
             target,
             declared_len,
-            None,
+            (None, route),
         )
         .await
     }
@@ -1236,11 +1601,19 @@ impl ExecClient {
             generation: target.generation.clone(),
         };
         let kind = px::target_identity::Kind::Part(target);
-        self.begin_stream(h, parts, op, kind, declared_len, Some(of))
-            .await
+        self.begin_stream(
+            h,
+            parts,
+            op,
+            kind,
+            declared_len,
+            (Some(of), RouteTry::FIRST),
+        )
+        .await
     }
 
-    /// Reserve, dispatch, `Accepted`: the returned [`PutStream`] takes the body.
+    /// Reserve, dispatch, `Accepted`: the returned [`PutStream`] takes the body. `part`: an UploadPart's permit terms
+    /// (`None`: a PutObject); `route`: how the attempt was routed.
     async fn begin_stream(
         &self,
         h: &MetaHeader,
@@ -1248,7 +1621,7 @@ impl ExecClient {
         mut op: Operation,
         target: px::target_identity::Kind,
         declared_len: u64,
-        part: Option<PartPermit>,
+        (part, route): (Option<PartPermit>, RouteTry),
     ) -> Result<PutStream, ExecFail> {
         // D37 item C: each step of SEAM-08 §3.14's stream start is a child span (bed_spans)
         let timer = crate::spans::Timer::start();
@@ -1257,9 +1630,19 @@ impl ExecClient {
         let held = held?;
         let h = &held.header;
         let timer = crate::spans::Timer::start();
-        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, declared_len).await;
+        let grant = self
+            .reserve_routed(h, &mut op, OP_CLASS_WRITE, declared_len, route)
+            .await;
         timer.end("exec.reserve", grant.is_ok());
-        let grant = grant?;
+        let grant = match grant {
+            Ok(g) => g,
+            // S6.29-AIS-L1 option C: a placed PUT declined ineligible after its probe (the single alternate's decline):
+            // nothing else was sent, and it is a retryable overload, never a further worker or a client 4xx
+            Err(e) if route.explicit && e.code == nv_stx_errors::rpc::RPC_DECLINED_INELIGIBLE => {
+                return Err(placed_declined());
+            }
+            Err(e) => return Err(e),
+        };
         // D36 (c): a single-shot PutObject posts its first windows with the Dispatch when storage named a cap; they
         // hold the first k of the plan's credits, and Accepted grants from k
         let early = if part.is_none() {
@@ -1270,7 +1653,9 @@ impl ExecClient {
         op.early_windows(early)
             .map_err(|_| internal("early windows outside a single-shot PUT"))?;
         let timer = crate::spans::Timer::start();
-        let dispatched = self.dispatch(h, parts, target, grant, false, early).await;
+        let dispatched = self
+            .dispatch_routed(h, parts, target, grant, (false, early), route)
+            .await;
         timer.end("exec.dispatch", dispatched.is_ok());
         let stream = Owned(dispatched?, None, Some(held.slot.link()));
         let until = until(h.deadline);
@@ -1740,6 +2125,30 @@ impl ExecClient {
         {
             px::outcome::Kind::IdentityMapping(done) => Ok(done),
             _ => Err(internal("an identity-mapping Completed outside its shape")),
+        }
+    }
+
+    /// (S4.7, WP-D3-07) One folder-security operation: a unary `Dispatch` with the `FolderSecurity` target whose only
+    /// answer is `Completed` with `FolderSecurityDone` ([`Self::identity_mapping`]'s shape; never replayed).
+    pub(crate) async fn folder_security(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::FolderSecurityTarget,
+    ) -> Result<px::FolderSecurityDone, ExecFail> {
+        let op = Operation::folder_security(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::FolderSecurity(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::FolderSecurity(done) => Ok(done),
+            _ => Err(internal("a folder-security Completed outside its shape")),
         }
     }
 
@@ -2825,6 +3234,384 @@ fn random_vec(n: usize) -> Result<Vec<u8>, ExecFail> {
         *b |= 1;
     }
     Ok(v)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod place_tests {
+    use super::*;
+
+    const OWN: [u8; 16] = [0x0A; 16];
+    /// The node of every session not on the lb's own node.
+    const OTHER: [u8; 16] = [0x0B; 16];
+    const NS: [u8; 16] = [0x4E; 16];
+
+    /// A member: its id and, when its storage worker is on the lb's own node, that node.
+    type M = (u8, Option<[u8; 16]>);
+
+    fn own(m: &M) -> Option<[u8; 16]> {
+        m.1
+    }
+
+    /// A member's storage node: the own node, or [`OTHER`].
+    fn node(m: &M) -> Option<[u8; 16]> {
+        Some(m.1.unwrap_or(OTHER))
+    }
+
+    /// Two own-node sessions (ids 0, 1) on target 0 and two of another node (ids 2, 3) on target 1, with the locality
+    /// preference on (the default is off).
+    fn pool() -> ExecPool<M> {
+        off_pool().with_put_local_preference(true)
+    }
+
+    /// [`pool`] with the preference off (the default): node a is [`OWN`] (ids 0, 1), node b is [`OTHER`] (ids 2, 3).
+    fn off_pool() -> ExecPool<M> {
+        ExecPool::with_targets(vec![
+            (0, (0, Some(OWN))),
+            (0, (1, Some(OWN))),
+            (1, (2, None)),
+            (1, (3, None)),
+        ])
+        .expect("pool")
+    }
+
+    /// The default is off.
+    #[test]
+    fn the_locality_preference_is_off_by_default() {
+        assert!(!off_pool().put_local);
+        assert!(pool().put_local);
+    }
+
+    /// S6.29-AIS-L1 option C, ALLOW: a PutObject prefers the least-loaded own-node session while one is idle or
+    /// another node has none idle; DENY of the preference: one target, the preference off, or no live own-node session
+    /// keep today's pick, each with its reason (off: a pair in neither cache is probed first, `OffProbed`).
+    #[test]
+    fn a_put_prefers_the_own_node_and_says_why_when_it_does_not() {
+        let p = pool();
+        let now = Instant::now();
+        let a = p.place_put(NS, own, node, now);
+        assert_eq!(
+            (a.reason, a.probe),
+            (PutReason::Local, Some(OWN)),
+            "an unknown own-node pair is probed"
+        );
+        assert!(a.picked.1.is_some(), "an own-node session");
+        let b = p.place_put(NS, own, node, now);
+        assert_eq!(b.reason, PutReason::Local);
+        assert_ne!(a.picked.0, b.picked.0, "the least-loaded own-node session");
+        drop((a, b));
+        let off = off_pool();
+        let o = off.place_put(NS, own, node, now);
+        assert_eq!(
+            (o.reason, o.probe),
+            (PutReason::OffProbed, node(&o.picked)),
+            "off: the pick's own node is probed"
+        );
+        let one = ExecPool::new(vec![(0_u8, Some(OWN))]).expect("pool");
+        let s = one.place_put(NS, own, node, now);
+        assert_eq!((s.reason, s.probe), (PutReason::SingleTarget, None));
+        let none = ExecPool::with_targets(vec![(0, (0_u8, None)), (1, (1, None))])
+            .expect("pool")
+            .with_put_local_preference(true);
+        let n = none.place_put(NS, own, node, now);
+        assert_eq!((n.reason, n.probe), (PutReason::RemoteNoLocal, None));
+        // a lost own-node place is not a live one
+        let p = pool();
+        assert!(p.mark_lost(0) && p.mark_lost(1));
+        assert_eq!(
+            p.place_put(NS, own, node, now).reason,
+            PutReason::RemoteNoLocal
+        );
+    }
+
+    /// Saturation: every own-node session busy while another node has an idle one sends the PUT to that node; with no
+    /// idle session anywhere the own node keeps it.
+    #[test]
+    fn a_saturated_own_node_sends_the_put_to_an_idle_other_node() {
+        let p = pool();
+        let now = Instant::now();
+        let held = (p.pick_target(0).expect("0"), p.pick_target(0).expect("1"));
+        let s = p.place_put(NS, own, node, now);
+        assert_eq!(s.reason, PutReason::RemoteSaturated);
+        assert!(s.picked.1.is_none(), "another node's session");
+        let t = p.place_put(NS, own, node, now);
+        assert_eq!(
+            t.reason,
+            PutReason::RemoteSaturated,
+            "one other-node session still idle"
+        );
+        let u = p.place_put(NS, own, node, now);
+        assert_eq!(
+            u.reason,
+            PutReason::Local,
+            "nothing idle anywhere: the own node"
+        );
+        drop((held, s, t, u));
+    }
+
+    /// The SEAM-08 owner's condition 3: a cached decline skips the local try for the namespace (and only it) until it
+    /// lapses at 10 s or a session is re-established; the alternate is always another node's session.
+    #[test]
+    fn a_cached_decline_skips_the_local_try_until_it_lapses_or_a_session_returns() {
+        let p = pool();
+        let now = Instant::now();
+        p.note_ineligible(NS, OWN, now);
+        let c = p.place_put(NS, own, node, now);
+        assert_eq!(c.reason, PutReason::RemoteCachedIneligible);
+        assert!(c.picked.1.is_none());
+        drop(c);
+        assert_eq!(
+            p.place_put([0x4F; 16], own, node, now).reason,
+            PutReason::Local
+        );
+        let later = now + place::INELIGIBLE_TTL;
+        assert_eq!(p.place_put(NS, own, node, later).reason, PutReason::Local);
+        p.note_ineligible(NS, OWN, now);
+        assert!(p.replace(2, (2, None)));
+        assert_eq!(
+            p.place_put(NS, own, node, now).reason,
+            PutReason::Local,
+            "dropped on re-establishment"
+        );
+    }
+
+    /// One placed PUT: the session id and route chosen (`None`: the overload).
+    type Out = Option<(u8, Option<RouteTry>)>;
+
+    /// Runs [`ExecPool::place_put_probed`] on `p` at `now`, a probe of node `n` answered `answer(n)`. Returns the
+    /// outcome, the nodes probed in order and the counts.
+    fn run(
+        p: &ExecPool<M>,
+        now: Instant,
+        answer: impl Fn([u8; 16]) -> place::Probe,
+    ) -> (Out, Vec<[u8; 16]>, place::Snapshot) {
+        let counts = place::PlacementCounts::new();
+        let mut probes = Vec::new();
+        let out = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(
+                p.place_put_probed(NS, own, node, now, &counts, async |m: &M| {
+                    let n = node(m).expect("harness: a known node");
+                    probes.push(n);
+                    answer(n)
+                }),
+            )
+            .map(|(picked, route)| (picked.0, route));
+        (out, probes, counts.snapshot())
+    }
+
+    /// Runs [`ExecPool::place_put_probed`] on `p` with an own-node probe answering `probe`. Returns the session id and
+    /// route chosen (`None`: the overload), how many probes ran and the counts.
+    fn probed(p: &ExecPool<M>, probe: place::Probe) -> (Out, u32, place::Snapshot) {
+        let (out, probes, s) = run(p, Instant::now(), |_| probe);
+        assert!(
+            probes.iter().all(|n| *n == OWN),
+            "only an own-node session is probed"
+        );
+        (out, u32::try_from(probes.len()).expect("few"), s)
+    }
+
+    /// ALLOW: a granted probe keeps the PUT on its own node under the explicit LOCAL route (`route_attempt` 1,
+    /// `SameRackPut`), counted `local`; a probe answered otherwise keeps it there as before (no route).
+    #[test]
+    fn a_granted_probe_keeps_the_put_local_at_route_attempt_1() {
+        let (out, probes, s) = probed(&pool(), place::Probe::Granted);
+        let (id, route) = out.expect("placed");
+        assert!(id <= 1, "an own-node session");
+        assert_eq!(
+            route,
+            Some(RouteTry {
+                attempt: 1,
+                reason: place::REASON_SAME_RACK_PUT,
+                explicit: true,
+            })
+        );
+        assert_eq!((probes, s.local, s.remote_declined), (1, 1, 0));
+        let (out, _, _) = probed(&pool(), place::Probe::Other);
+        assert_eq!(out.expect("placed").1, None);
+    }
+
+    /// The SEAM-08 owner's conditions 3 and 5: a probe declined ineligible runs exactly one alternate, on another node's
+    /// session, at `route_attempt` 2 (`AlternateAfterDecline`, explicit, so a second decline is an overload in
+    /// `begin_stream`, never a further worker); the (namespace, node) pair is cached, so the next PUT of the namespace is
+    /// not probed again. With no other node there is no alternate: the overload.
+    #[test]
+    fn a_declined_probe_runs_exactly_one_alternate_at_route_attempt_2() {
+        let p = pool();
+        let (out, probes, s) = probed(&p, place::Probe::Ineligible);
+        let (id, route) = out.expect("the alternate");
+        assert!(id >= 2, "another node's session");
+        assert_eq!(
+            route,
+            Some(RouteTry {
+                attempt: 2,
+                reason: place::REASON_ALTERNATE_AFTER_DECLINE,
+                explicit: true,
+            })
+        );
+        assert_eq!((probes, s.remote_declined, s.local), (1, 1, 0));
+        // the cache hit skips the local try: no probe, another node, routed as before
+        let (out, probes, s) = probed(&p, place::Probe::Ineligible);
+        let (id, route) = out.expect("placed");
+        assert!(id >= 2 && route.is_none());
+        assert_eq!((probes, s.remote_cached_ineligible), (0, 1));
+        let lone = ExecPool::with_targets(vec![(0, (0_u8, Some(OWN))), (1, (1, Some(OWN)))])
+            .expect("pool");
+        let (out, probes, _) = probed(&lone, place::Probe::Ineligible);
+        assert!(out.is_none(), "no other node: the retryable overload");
+        assert_eq!(probes, 1);
+    }
+
+    /// The other placements are never probed: the preference off with the pick's pair cached eligible (`off`, routed as
+    /// before), and one target. (Off with a pair in neither cache is probed: the `off_` tests below.)
+    #[test]
+    fn no_other_placement_is_probed() {
+        let off = off_pool();
+        let now = Instant::now();
+        off.note_eligible(NS, OWN, now);
+        off.note_eligible(NS, OTHER, now);
+        let (out, probes, s) = run(&off, now, |_| place::Probe::Ineligible);
+        assert_eq!((out.expect("placed").1, probes.len(), s.off), (None, 0, 1));
+        let one = ExecPool::new(vec![(0_u8, Some(OWN))]).expect("pool");
+        let (_, probes, s) = probed(&one, place::Probe::Ineligible);
+        assert_eq!((probes, s.single_target), (0, 1));
+    }
+
+    /// S6.29-AIS-L1 option C, ALLOW (preference off, the namespace allocated on both nodes): the first PUT whose pick
+    /// lands on a (namespace, node) pair probes it once, granted, and runs there under the explicit probed route
+    /// (`route_attempt` 1, reason 1, explicit so the probe's grant is redeemed); every later PUT on that pair within
+    /// 10 s is not probed and is routed as before (`off`); once the pairs lapse at 10 s the next PUT probes again.
+    #[test]
+    fn off_a_granted_pair_is_probed_once_then_cached_for_ten_seconds() {
+        let p = off_pool();
+        let t0 = Instant::now();
+        let probed_route = Some(RouteTry {
+            attempt: 1,
+            reason: 1,
+            explicit: true,
+        });
+        let mut seen: Vec<[u8; 16]> = Vec::new();
+        let mut total = 0;
+        for i in 0..16_u64 {
+            let (out, probes, s) = run(&p, t0 + Duration::from_millis(i * 500), |_| {
+                place::Probe::Granted
+            });
+            let (id, route) = out.expect("placed");
+            let n = if id <= 1 { OWN } else { OTHER };
+            if seen.contains(&n) {
+                assert!(
+                    probes.is_empty(),
+                    "PUT {i}: a pair cached eligible is not probed"
+                );
+                assert_eq!((route, s.off), (None, 1), "PUT {i}");
+            } else {
+                assert_eq!(
+                    probes,
+                    vec![n],
+                    "PUT {i}: the pair's first PUT probes it once"
+                );
+                assert_eq!((route, s.off_probed), (probed_route, 1), "PUT {i}");
+                seen.push(n);
+            }
+            total += probes.len();
+        }
+        assert_eq!(seen.len(), 2, "both nodes took PUTs");
+        assert_eq!(total, 2, "one probe per pair in 10 s");
+        // the last pair was cached at 7.5 s at the latest: past 7.5 s + 10 s both have lapsed
+        let later = t0 + Duration::from_millis(7_500) + place::PAIR_TTL;
+        let (out, probes, s) = run(&p, later, |_| place::Probe::Granted);
+        assert_eq!(probes.len(), 1, "a lapsed pair is probed again");
+        assert_eq!((out.expect("placed").1, s.off_probed), (probed_route, 1));
+    }
+
+    /// S6.29-AIS-L1 option C, DENY (preference off, the namespace allocated only on node b, picks favouring node a:
+    /// both of b's sessions busy): the first PUT probes a, which declines it ineligible, and runs exactly once on b at
+    /// `route_attempt` 2 (`AlternateAfterDecline`, explicit, so a decline there is `begin_stream`'s retryable overload).
+    /// Within 10 s no PUT picks or probes a again: b's own pair is probed once (granted), then cached; no PUT is routed
+    /// to a.
+    #[test]
+    fn off_a_node_without_the_namespace_declines_once_and_is_passed_over_for_ten_seconds() {
+        let p = off_pool();
+        let t0 = Instant::now();
+        let answer = |n: [u8; 16]| {
+            if n == OTHER {
+                place::Probe::Granted
+            } else {
+                place::Probe::Ineligible
+            }
+        };
+        let busy_b = (p.pick_target(1).expect("2"), p.pick_target(1).expect("3"));
+        let (out, probes, s) = run(&p, t0, answer);
+        let (id, route) = out.expect("the alternate");
+        assert!(id >= 2, "the alternate is on node b");
+        assert_eq!(probes, vec![OWN], "a probed once");
+        assert_eq!(
+            route,
+            Some(RouteTry {
+                attempt: 2,
+                reason: place::REASON_ALTERNATE_AFTER_DECLINE,
+                explicit: true,
+            })
+        );
+        assert_eq!((s.off_declined_alternate, s.off_probed), (1, 0));
+        let mut probed_b = 0;
+        for i in 1..20_u64 {
+            let (out, probes, _) = run(&p, t0 + Duration::from_millis(i * 450), answer);
+            let (id, _) = out.expect("placed");
+            assert!(id >= 2, "PUT {i}: never node a's session");
+            assert!(!probes.contains(&OWN), "PUT {i}: node a never probed again");
+            probed_b += probes.len();
+        }
+        assert_eq!(probed_b, 1, "b's pair probed once, then cached eligible");
+        drop(busy_b);
+    }
+
+    /// DENY (preference off): a declined probe whose only other node is cached ineligible has no alternate (`None`: the
+    /// caller's retryable overload, never a further worker); the next PUT, every node now cached ineligible, goes to any
+    /// session unprobed and routed as before (`off_all_ineligible`; its decline is the retryable 503).
+    #[test]
+    fn off_a_decline_with_every_other_node_declined_has_no_alternate() {
+        let p = off_pool();
+        let t0 = Instant::now();
+        p.note_ineligible(NS, OTHER, t0);
+        let (out, probes, s) = run(&p, t0, |_| place::Probe::Ineligible);
+        assert!(out.is_none(), "no alternate: the retryable overload");
+        assert_eq!((probes, s.off_declined_alternate), (vec![OWN], 1));
+        let (out, probes, s) = run(&p, t0 + Duration::from_secs(1), |_| {
+            place::Probe::Ineligible
+        });
+        assert_eq!(out.expect("any session").1, None);
+        assert!(probes.is_empty());
+        assert_eq!(s.off_all_ineligible, 1);
+    }
+
+    /// The preference on: a granted own-node probe caches the pair eligible, so the next local PUTs within 10 s skip the
+    /// probe's round trip (counted `local`, routed as before); at 10 s the own node is probed again.
+    #[test]
+    fn on_an_eligible_own_node_is_not_probed_again_for_ten_seconds() {
+        let p = pool();
+        let t0 = Instant::now();
+        let (out, probes, s) = run(&p, t0, |_| place::Probe::Granted);
+        assert_eq!(
+            (out.expect("placed").1, probes, s.local),
+            (Some(RouteTry::LOCAL), vec![OWN], 1)
+        );
+        for i in 1..10_u64 {
+            let (out, probes, s) = run(&p, t0 + Duration::from_millis(i * 900), |_| {
+                place::Probe::Granted
+            });
+            let (id, route) = out.expect("placed");
+            assert!(id <= 1, "PUT {i}: an own-node session");
+            assert!(
+                probes.is_empty(),
+                "PUT {i}: the eligible pair skips the probe"
+            );
+            assert_eq!((route, s.local), (None, 1), "PUT {i}");
+        }
+        let (_, probes, _) = run(&p, t0 + place::PAIR_TTL, |_| place::Probe::Granted);
+        assert_eq!(probes, vec![OWN], "lapsed: probed again");
+    }
 }
 
 #[cfg(test)]
