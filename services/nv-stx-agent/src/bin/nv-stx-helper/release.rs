@@ -144,17 +144,7 @@ pub(crate) fn admitted_release(
     let target = target
         .to_str()
         .map_err(|_| "the active target is not UTF-8".to_owned())?;
-    let mut abs = r.root_path.to_path_buf();
-    abs.extend(r.state);
-    abs.push("releases");
-    let abs = format!("{}/", abs.display());
-    let name = target
-        .strip_prefix("../../releases/")
-        .or_else(|| target.strip_prefix(abs.as_str()))
-        .ok_or_else(|| format!("the active target {target:?} is not in releases/"))?;
-    if name.contains('/') || name == ".." || name == "." {
-        return Err(format!("the active target {target:?} leaves releases/"));
-    }
+    let name = target_name(r, target)?;
     let d = release_dir_digest(name)?;
     let release = dir_at(&dir_at(state, "releases", r.owner_uid)?, name, r.owner_uid)?;
     let bin = dir_at(&release, "bin", r.owner_uid)?;
@@ -167,6 +157,169 @@ pub(crate) fn admitted_release(
     .map_err(|e| format!("bin/{entrypoint}: {e}"))?;
     trusted(&exe, entrypoint, r.owner_uid, FileType::RegularFile)?;
     Ok(d)
+}
+
+/// The release directory name an `active` link's `target` text names, by the module's rule: exactly
+/// `../../releases/<name>` or the absolute form below the root, `<name>` one plain component.
+fn target_name<'t>(r: &ReleaseRoot<'_>, target: &'t str) -> Result<&'t str, String> {
+    let mut abs = r.root_path.to_path_buf();
+    abs.extend(r.state);
+    abs.push("releases");
+    let abs = format!("{}/", abs.display());
+    let name = target
+        .strip_prefix("../../releases/")
+        .or_else(|| target.strip_prefix(abs.as_str()))
+        .ok_or_else(|| format!("the active target {target:?} is not in releases/"))?;
+    if name.contains('/') || name == ".." || name == "." {
+        return Err(format!("the active target {target:?} leaves releases/"));
+    }
+    Ok(name)
+}
+
+/// [`dir_at`], with an absent directory `None` (any other failure stays an error).
+#[allow(
+    dead_code,
+    reason = "only activation_disk, which the helper does not call"
+)]
+fn dir_if_present(parent: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd>, String> {
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(format!(
+            "{name}: not an openable directory without a symlink ({e})"
+        )),
+        Ok(fd) => {
+            trusted(&fd, name, owner, FileType::Directory)?;
+            Ok(Some(fd))
+        }
+    }
+}
+
+/// The largest `generation` file the reader takes: the helper's bound (16 digits and a newline, with room).
+#[allow(
+    dead_code,
+    reason = "only activation_disk, which the helper does not call"
+)]
+const MAX_GENERATION_BYTES: u64 = 32;
+
+/// What `installations/<instance>/` holds now, read and never written (the agent's restart reconciliation of an
+/// installation left `activating`, SEAM-19 §3.17 "Crash recovery"): the release the `active` link names and the
+/// `generation` file's value. `None` is an absent entry (an absent `installations/<instance>/` gives both `None`, the
+/// state before any activation). The two are written by `ActivateGeneration` alone, link first, generation second.
+#[allow(
+    dead_code,
+    reason = "only activation_disk, which the helper does not call"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationDisk {
+    pub(crate) link: Option<ArtifactDigest>,
+    pub(crate) generation: Option<u64>,
+}
+
+/// Reads [`ActivationDisk`] for `instance` by the module's walk: every directory beneath its parent with `O_NOFOLLOW`,
+/// owned by the expected uid and not group- or other-writable; the link a symlink of that owner whose target follows
+/// the module's rule; the generation file a regular file of that owner, not group- or other-writable, holding one
+/// decimal generation and a newline, with no leading zero and at most `MAX_GENERATION` (the helper's rule). The release
+/// directory itself is not opened. Anything else is an error, never an absent entry.
+#[allow(
+    dead_code,
+    reason = "the agent's restart reconciliation reads it; the helper writes these entries and never reads them here"
+)]
+pub(crate) fn activation_disk(
+    r: &ReleaseRoot<'_>,
+    instance: &str,
+) -> Result<ActivationDisk, String> {
+    const NONE: ActivationDisk = ActivationDisk {
+        link: None,
+        generation: None,
+    };
+    trusted(
+        r.root,
+        "the root directory",
+        r.owner_uid,
+        FileType::Directory,
+    )?;
+    let mut state = None;
+    for c in r.state {
+        let parent = state.as_ref().unwrap_or(r.root);
+        state = Some(dir_at(parent, c, r.owner_uid)?);
+    }
+    let state = state.as_ref().unwrap_or(r.root);
+    let Some(installs) = dir_if_present(state, "installations", r.owner_uid)? else {
+        return Ok(NONE);
+    };
+    let Some(inst) = dir_if_present(&installs, instance, r.owner_uid)? else {
+        return Ok(NONE);
+    };
+    let link = match openat(
+        &inst,
+        "active",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(e) => return Err(format!("installations/{instance}/active: {e}")),
+        Ok(fd) => {
+            // a symlink's own mode is always 0777: its type and owner are checked, as `admitted_release` does
+            let st = fstat(&fd).map_err(|e| format!("active: fstat: {e}"))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Symlink || st.st_uid != r.owner_uid
+            {
+                return Err(format!(
+                    "installations/{instance}/active is not a symlink owned by uid {}",
+                    r.owner_uid
+                ));
+            }
+            let target = readlinkat(&inst, "active", Vec::new())
+                .map_err(|e| format!("installations/{instance}/active: readlink: {e}"))?;
+            let target = target
+                .to_str()
+                .map_err(|_| "the active target is not UTF-8".to_owned())?;
+            Some(release_dir_digest(target_name(r, target)?)?)
+        }
+    };
+    let generation = match openat(
+        &inst,
+        "generation",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(e) => return Err(format!("installations/{instance}/generation: {e}")),
+        Ok(fd) => {
+            trusted(
+                &fd,
+                "the generation file",
+                r.owner_uid,
+                FileType::RegularFile,
+            )?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(
+                    std::fs::File::from(fd),
+                    MAX_GENERATION_BYTES.saturating_add(1),
+                ),
+                &mut bytes,
+            )
+            .map_err(|e| format!("installations/{instance}/generation: {e}"))?;
+            let g = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|t| t.strip_suffix('\n'))
+                .filter(|t| {
+                    !t.is_empty() && !t.starts_with('0') && t.bytes().all(|c| c.is_ascii_digit())
+                })
+                .and_then(|t| t.parse::<u64>().ok())
+                .filter(|g| *g <= nv_stx_config::helper::MAX_GENERATION)
+                .ok_or_else(|| {
+                    format!("installations/{instance}/generation is not one decimal generation")
+                })?;
+            Some(g)
+        }
+    };
+    Ok(ActivationDisk { link, generation })
 }
 
 #[cfg(test)]
