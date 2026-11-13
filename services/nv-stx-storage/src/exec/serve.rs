@@ -1340,6 +1340,7 @@ impl<S: ExecSource> ExecHost<S> {
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
+        node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
         upto: Option<u64>,
         quarantine: &super::bench_replay::Quarantine,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
@@ -1462,6 +1463,9 @@ impl<S: ExecSource> ExecHost<S> {
                 rt: self.rt.clone(),
                 upto,
                 carriers: self.read_carriers(store, &read, &metas),
+                earlier: Box::new(move |earlier, carrier| {
+                    read_earlier(node, cap, earlier, carrier)
+                }),
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
@@ -1791,10 +1795,17 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             // S6.27 (SEAM-04 owner's Q2): every pool is scanned for carriers, each against its own
                             // allocations' replay floors (one per pool, never one for the set)
                             let mut scopes: Vec<NamespaceScope> = Vec::new();
+                            // q79 slice 4: a v5 carrier's earlier records may sit on any of the node's pools
+                            let node: Vec<_> = drives
+                                .each()
+                                .zip(&pools)
+                                .map(|((_, open), p)| (open.store(), &p.allocations[..]))
+                                .collect();
                             for ((_, open), p) in drives.each().zip(&pools) {
                                 for s in self.bench_replay(
                                     open.store(),
                                     &p.allocations,
+                                    &node,
                                     upto,
                                     quarantine,
                                 )? {
@@ -1864,6 +1875,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
+        // q79 C8d (nv-stx's ruling, condition 3): every bed start installs the cross-node barrier of CP-017's upload-level
+        // retires, whatever its holder count now (a node may join later); a product start runs no multi-node one-sync
+        #[cfg(feature = "bed-config-source")]
+        {
+            let own =
+                nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();
+            let meta = self.meta.clone();
+            let remote = Arc::new(super::node_window::RemoteReclaimWindows { meta, own });
+            let _ = self.reclaim.live().set_remote(remote);
+        }
         spawn_reclaimer(
             self.reclaim.clone(),
             self.meta.clone(),
@@ -2098,6 +2119,59 @@ pub(crate) const FLOOR_TICK: std::time::Duration = std::time::Duration::from_sec
 /// publication's settle budget); past it the pass lists nothing and the next one tries again.
 pub(crate) const FLOOR_SETTLE_BOUND: std::time::Duration =
     super::bench_ack::SETTLE_BUDGET.saturating_add(std::time::Duration::from_secs(5));
+
+/// q79 slice 4: `earlier`, the earlier records of the OBJECT_META v5 carrier `carrier`, each read whole from whichever of
+/// the node's pools (`node`) its locator names, under that pool's allocation's READ scope, its receipt rebuilt from the
+/// verified record ([`nv_stx_cp_014_xfs_store::store::XfsStore::read_with_receipt_blocking`]) and checked against its
+/// entry ([`super::bench_replay::check_earlier`]). The replay calls it only for a carrier whose publication is not
+/// settled (SEAM-05 condition of lane nv-stx on #2186).
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` when a record is on no pool of this node, cannot be read or does not match: the replay then
+/// holds the carrier.
+fn read_earlier(
+    node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
+    cap: [u8; 16],
+    earlier: &[nv_stx_format::object_meta::MetaEarlierRecord],
+    carrier: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+) -> Result<Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>, NvStxError> {
+    use nv_stx_encoded_store::store::ReadRequest;
+    super::bench_replay::check_earlier(earlier, |e| {
+        let unreadable = || NvStxError::builder(err::ERR_NOT_AVAILABLE).build();
+        // SEAM-04 INV-PF-09: the pool the locator names, under the allocation it names, of the carrier's namespace
+        let (st, a) = node
+            .iter()
+            .filter(|(st, _)| st.config().pool_id == e.locator.pool_id)
+            .find_map(|(st, allocs)| {
+                allocs
+                    .iter()
+                    .find(|a| {
+                        a.id == e.locator.allocation_id
+                            && a.tenant == *carrier.tenant.as_bytes()
+                            && a.namespace == *carrier.namespace.as_bytes()
+                    })
+                    .map(|a| (*st, a))
+            })
+            .ok_or_else(unreadable)?;
+        let read = replay_read_scope(a, cap)?;
+        let record_id =
+            nv_stx_types::id::RecordId::from_bytes(e.record_id).map_err(|_| unreadable())?;
+        let len = usize::try_from(e.locator.span_len).map_err(|_| unreadable())?;
+        let mut buf = vec![0u8; len];
+        let (r, n) = st.read_with_receipt_blocking(
+            &read,
+            ReadRequest {
+                record_id,
+                security_domain: carrier.security_domain,
+                locator: e.locator,
+                range: None,
+            },
+            &mut buf,
+        )?;
+        buf.truncate(n);
+        Ok((r, buf))
+    })
+}
 
 /// The READ scope of the crash replay's scan of allocation `a` (and of its replay floor), under capability `cap`.
 ///
@@ -3357,7 +3431,8 @@ impl<S: ExecSource> SessionExec<S> {
             Ok(
                 BucketAdminTarget::Create { .. }
                 | BucketAdminTarget::CreatePrincipal
-                | BucketAdminTarget::IdentityAdmin,
+                | BucketAdminTarget::IdentityAdmin
+                | BucketAdminTarget::FolderSecurity,
             ) => None,
             Err(r) => return r.to_response(),
         };
@@ -3389,7 +3464,9 @@ impl<S: ExecSource> SessionExec<S> {
             BucketAdminTarget::Create { name } => name,
             // a Bucket target never verifies as a principal create or an identity-mapping operation (`target_of` never
             // names one, and step 5 compares)
-            BucketAdminTarget::CreatePrincipal | BucketAdminTarget::IdentityAdmin => {
+            BucketAdminTarget::CreatePrincipal
+            | BucketAdminTarget::IdentityAdmin
+            | BucketAdminTarget::FolderSecurity => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
             }
             // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
@@ -3636,6 +3713,58 @@ impl<S: ExecSource> SessionExec<S> {
                 let status = engine_status(&e);
                 // SEAM-18 INV-TEL-10: the code only, never the subject or the SID
                 tracing::info!(status = status.name(), code = %e.code(), "exec: identity-mapping operation refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.7 (WP-D3-07): the unary Put/Get/DeleteFolderSecurity. Admission ([`super::bucket::admit_folder_security`])
+    /// verifies the kind 13 token (target `FolderSecurity`, the target's operation) and re-mints the context, as for an
+    /// identity-mapping operation; the `FolderSecurityAdmin` metadata scope comes from that context alone
+    /// (`MetadataScope::for_folder_security_admin`); then [`super::folder_security::serve`] mints a write's `CommitId`
+    /// and a put's `DescriptorId` and runs CP-019's `folder_admin` call.
+    fn folder_security(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::FolderSecurityTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_folder_security(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: folder-security Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let md_scope = match MetadataScope::for_folder_security_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let host = &self.host;
+        let store = super::folder_security::Cp019Store {
+            authority: host.meta.authority(),
+            rt: &host.rt,
+        };
+        match super::folder_security::serve(&md_scope, t, &store) {
+            Ok(completed) => ok_with(proto::response_envelope::Body::Completed(completed)),
+            Err(e) => {
+                let status = engine_status(&e);
+                // SEAM-18 INV-TEL-10: the code only, never the bucket name, the prefix or the descriptor
+                tracing::info!(status = status.name(), code = %e.code(), "exec: folder-security operation refused");
                 failure(status, &e)
             }
         }
@@ -5639,6 +5768,9 @@ impl<S: ExecSource> SessionExec<S> {
             audit_event_id,
             outbox_event_id,
         };
+        // q79 C8a (nv-stx's SEAM-05 ruling (iii)): held before the plan pins the parts, until the job is dropped: a part
+        // manifest the answered Complete names is not in metadata until its publication, so CP-017 waits meanwhile
+        let pending = Arc::new(self.host.reclaim.live().hold_complete(req.upload_id));
         let Some(decided) = serving(io, || complete_early(&ports, &req, ids)) else {
             return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
         };
@@ -5649,7 +5781,10 @@ impl<S: ExecSource> SessionExec<S> {
                 drop(slot);
                 two_sync()
             }
-            EarlyComplete::Acked(outcome, job) => {
+            EarlyComplete::Acked(outcome, mut job) => {
+                if let Some(c) = job.complete.as_mut() {
+                    c.pending = Some(pending);
+                }
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(
@@ -6043,6 +6178,10 @@ impl<S: ExecSource> SessionExec<S> {
         if let Some(px::target_identity::Kind::IdentityMapping(t)) = target {
             return self.identity_mapping(env, d, t, scope, received_at);
         }
+        // S4.7 (WP-D3-07): nor does a folder-security operation (the namespace's folder records)
+        if let Some(px::target_identity::Kind::FolderSecurity(t)) = target {
+            return self.folder_security(env, d, t, scope, received_at);
+        }
         // S4.6 writer locks: a kind 15 token has its own admission (verify_writer_lock), never the object rows
         if let Some(px::target_identity::Kind::WriterLock(t)) = target {
             return self.writer_lock(env, d, t, scope, received_at);
@@ -6060,7 +6199,8 @@ impl<S: ExecSource> SessionExec<S> {
                 px::target_identity::Kind::Bucket(_)
                 | px::target_identity::Kind::Principal(_)
                 | px::target_identity::Kind::WriterLock(_)
-                | px::target_identity::Kind::IdentityMapping(_),
+                | px::target_identity::Kind::IdentityMapping(_)
+                | px::target_identity::Kind::FolderSecurity(_),
             )
             | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);

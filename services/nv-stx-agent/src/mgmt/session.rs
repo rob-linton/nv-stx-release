@@ -54,6 +54,7 @@ use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_mgmt_api::recovery::ResumeReadiness;
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, OperationId, RealmId};
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::console;
@@ -267,18 +268,32 @@ pub(crate) enum Answer {
     Stream(super::events::EventStream),
 }
 
-/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
-/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
-/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged.
+/// [`respond_peer`] for a client that presented no certificate (the tests' connections).
+#[cfg(test)]
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
+    respond_peer(s, source, host, authority, None).await;
+}
+
+/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
+/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
+/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged. `peer` is the
+/// certificate chain the TLS client presented (leaf first; SEAM-13 §3.13.1 service callers): only a service caller's
+/// route reads it, and every other route ignores it.
+pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+    authority: Authority,
+    peer: Option<Vec<CertificateDer<'static>>>,
+) {
     let Ok(Some(stream)) = tokio::time::timeout(
         super::listener::HEAD_TIMEOUT,
-        respond_once(s, source, host, authority),
+        respond_once(s, source, host, authority, peer.as_deref()),
     )
     .await
     else {
@@ -296,6 +311,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
+    peer: Option<&[CertificateDer<'static>]>,
 ) -> Option<super::events::EventStream> {
     let src = source.clone();
     // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
@@ -310,7 +326,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
                 .then(|| super::authn::kind(&head.target))
                 .flatten();
             (
-                route(s, head, source, host, authority, &request).await,
+                route(s, head, source, host, authority, &request, peer).await,
                 challenge,
             )
         }
@@ -525,7 +541,17 @@ async fn route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
     request: &nv_stx_types::id::RequestId,
+    peer: Option<&[CertificateDer<'static>]>,
 ) -> Answer {
+    // SEAM-17 OD-MGT-08: the KMS relay hop (§3.21.3) is a service caller's route, served on a KMS card's agent.mgmt
+    // only and never with a session, so it is answered before any bearer is read
+    if authority == Authority::Node
+        && super::kms_relay::is_route(&head)
+        && let Some(relay) = &host.kms_relay
+    {
+        // SEAM-13 INV-ID-17: a dev-* trust bundle admits only while the node is in development
+        return super::kms_relay::route(s, head, peer, in_development(host), relay).await;
+    }
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
         return match small(s, head).await {
@@ -754,6 +780,28 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
+        // route is absent
+        "system.kms.admin_requests.create" => concealed(),
+        // S4.2 C2: a bucket's version counts through the CP-019 broker, admitted as the index list but for
+        // s3:ListBucketVersions (SEAM-03 §3.7 count_bucket_versions)
+        "namespaces.buckets.version_counts.get" => {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find_map(|(k, v)| (*k == name).then_some(*v))
+                    .unwrap_or_default()
+            };
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::version_counts::get(
+                param("namespace_id"),
+                param("bucket_id"),
+                query,
+                &session,
+                host,
+            )
+            .await
+        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -910,10 +958,34 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         listeners.push("agent.recovery.local".to_owned());
     }
     let as_of = host.wall(host.now_ms()).ok()?;
-    Some(
+    let mut body =
         discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
-            .with_count(installed),
-    )
+            .with_count(installed);
+    // WP-D1-04 task 3 (M3): `data` is the verdict the console channel's HELLO key 20.2 carries, from the agent's one
+    // data-stack sample (the role units up); not ready, or never sampled, keeps the empty host's answer
+    if host.data_stack.as_ref().and_then(|d| d.last()) == Some(true) {
+        body.data = discovery::DataReadiness {
+            ready: true,
+            state: "ready".to_owned(),
+            reasons: Vec::new(),
+        };
+    }
+    // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
+    if let Some(reason) = host
+        .kms_relay
+        .as_ref()
+        .and_then(|r| r.closed_reason(in_development(host)))
+    {
+        body.data.reasons.push(reason.to_owned());
+    }
+    Some(body)
+}
+
+/// Whether the node is in development now (the development state machine's mode; production without one).
+fn in_development(host: &ClaimHost) -> bool {
+    host.devmode
+        .as_deref()
+        .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development)
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.

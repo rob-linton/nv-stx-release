@@ -83,7 +83,7 @@ pub enum GroupFault {
 /// Whether `sid` is `S-1-5-21-a-b-c-r`: identifier authority 5 (NT), five sub-authorities, the first 21. Every
 /// well-known SID the access check knows (`S-1-1-0`, `S-1-3-*`, `S-1-5-11`) and every builtin alias (`S-1-5-32-*`)
 /// fails it.
-fn is_account_sid(sid: &Sid) -> bool {
+pub(crate) fn is_account_sid(sid: &Sid) -> bool {
     sid.authority() == [0, 0, 0, 0, 0, 5] && matches!(sid.sub_authorities(), [21, _, _, _, _])
 }
 

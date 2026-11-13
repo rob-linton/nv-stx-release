@@ -118,6 +118,10 @@ nv-stx-authn-reference = { workspace = true }
 nv-stx-build = { workspace = true }
 # Tests only: the console e2e and service_main tests claim the ports they hand a child through the shared flocked claim
 nv-stx-testkit = { workspace = true }
+# WP-M0-20 task 4c slice 2d: the KMS relay tests present CP-023's and other svc leaves to agent.mgmt over mutual TLS
+# (`mgmt/kms_relay/tests.rs`, #[cfg(test)]). `bed-test-pki` is SEAM-13 0.23's scratch CA, test tooling sealed to this
+# dev edge by layers.toml [mint.dev-only] (INV-WS-40); `xtask dist` refuses it in every artifact (INV-WS-15)
+nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
 
 [lints]
 workspace = true
