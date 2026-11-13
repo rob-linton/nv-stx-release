@@ -135,7 +135,7 @@ impl SccLaunch {
         }
         let mut digest = [0u8; ARTIFACT_DIGEST_LEN];
         digest.copy_from_slice(ctx.finish().as_ref());
-        Ok(Self { token, digest })
+        Ok(Self::new(token, digest))
     }
 
     fn hello_ack(&self) -> HelloAck {
@@ -462,6 +462,325 @@ pub(crate) fn accept_loop<H: MetadataHandler + 'static>(ep: &Arc<Endpoint>, hand
             ep.serving.fetch_sub(1, Ordering::AcqRel);
             tracing::error!(error = %e, "supervisor connection thread could not start");
         }
+    }
+}
+
+/// The longest a forwarded profile update may take, whatever deadline the dispatch carries.
+const MAX_UPDATE: Duration = Duration::from_secs(10);
+
+/// CP-019's answer to an admitted `metadata.namespace_security_profile.update` (nv-stx5's SEAM-03 ruling of 13
+/// November 2026): the request's `target_chain` names exactly `[tenant, namespace]`; `If-Match` is required; the body
+/// is the protobuf encoding of the `0xC0` record's `EncryptionDefaultBody`. The kernel mints the grant from this
+/// instance's admission as it verifies now and the namespace's live values (present, of that tenant, `Active`), with
+/// the dispatch's own deadline (at most [`MAX_UPDATE`]); the write runs under the grant's scope only
+/// (`nv_stx_cp_019_tikv_metadata::namespace_profile`). An unknown namespace or another tenant's is refused before any
+/// `0xC0` read, concealed (`ERR_CONCEALED_NOT_FOUND`).
+pub(crate) struct ProductHandler {
+    authority: crate::meta_serve::SharedAuthority,
+    stand_ins: nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
+    own: Arc<crate::acceptor::OwnAdmission>,
+    local: nv_stx_kernel::authority::LocalService,
+    rt: tokio::runtime::Handle,
+}
+
+/// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
+/// and the one namespace's values as CP-019 read them (`None`: unknown, another tenant's or not `Active`).
+struct ProfileLive {
+    local: nv_stx_kernel::authority::LocalService,
+    admission: Option<nv_stx_types::context::AdmissionRef>,
+    scope: nv_stx_types::NamespaceScope,
+    namespace: Option<nv_stx_kernel::authority::LiveNamespace>,
+}
+
+impl nv_stx_kernel::authority::LiveAuthority for ProfileLive {
+    fn admission(
+        &self,
+        service: &nv_stx_types::topology::ServiceInstanceRef,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        // SEAM-13 INV-ID-09: this request's own probe, never the instance's echoed admission
+        (*service == self.local.issuer)
+            .then_some(self.admission)
+            .flatten()
+    }
+    fn namespace(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+    ) -> Option<nv_stx_kernel::authority::LiveNamespace> {
+        (*scope == self.scope).then_some(self.namespace).flatten()
+    }
+    fn endpoint(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: nv_stx_types::id::EndpointId,
+    ) -> Option<nv_stx_types::generation::EndpointGeneration> {
+        None
+    }
+    fn bucket(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: nv_stx_types::id::BucketId,
+    ) -> Option<nv_stx_types::context::BucketContext> {
+        None
+    }
+}
+
+/// The `[tenant, namespace]` a request's `target_chain` names, or `None` for any other chain.
+fn chain_scope(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::NamespaceScope> {
+    use nv_stx_mgmt_api::dispatch::ScopeKind;
+    let [t, n] = chain else { return None };
+    let id = |s: &dispatch::ScopeRef| <[u8; 16]>::try_from(s.id.as_slice()).ok();
+    if t.kind != ScopeKind::Tenant as i32 || n.kind != ScopeKind::Namespace as i32 {
+        return None;
+    }
+    Some(nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes(id(t)?).ok()?,
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(id(n)?).ok()?,
+    })
+}
+
+/// The dispatch's deadline as a monotonic one, at most [`MAX_UPDATE`] away, read against the kernel clock.
+///
+/// # Errors
+/// `ERR_DEPENDENCY_UNAVAILABLE` when the kernel clock is unreadable or not synchronised (a deadline is never judged on
+/// an undisciplined clock); `ERR_DEADLINE_EXCEEDED` once the deadline has passed.
+fn deadline_of(
+    deadline_unix_ms: u64,
+    clock: std::io::Result<nv_stx_kernel_clock::KernelClockReading>,
+) -> Result<nv_stx_errors::Deadline, ErrorCode> {
+    let reading = clock
+        .ok()
+        .filter(nv_stx_kernel_clock::KernelClockReading::synchronised)
+        .ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    let now_ms = reading.realtime_ns.div_euclid(1_000_000);
+    let left = i128::from(deadline_unix_ms).saturating_sub(now_ms);
+    if left <= 0 {
+        return Err(err::ERR_DEADLINE_EXCEEDED);
+    }
+    let left = Duration::from_millis(u64::try_from(left).unwrap_or(u64::MAX)).min(MAX_UPDATE);
+    Ok(nv_stx_errors::Deadline::after(
+        std::time::Instant::now(),
+        left,
+    ))
+}
+
+impl ProductHandler {
+    pub(crate) fn new(
+        authority: crate::meta_serve::SharedAuthority,
+        stand_ins: nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
+        own: Arc<crate::acceptor::OwnAdmission>,
+        local: nv_stx_kernel::authority::LocalService,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            authority,
+            stand_ins,
+            own,
+            local,
+            rt,
+        }
+    }
+
+    /// The live view for `scope`, read now.
+    ///
+    /// # Errors
+    /// The registered code to answer: the revocation feed not installed or stale, or the namespace read failed
+    /// (`ERR_DEPENDENCY_UNAVAILABLE`, retryable).
+    fn live(&self, scope: nv_stx_types::NamespaceScope) -> Result<ProfileLive, ErrorCode> {
+        use crate::own_admission::NotAdmitted;
+        let admission = match self.own.admitted_now() {
+            Ok(a) => Some(a),
+            Err(NotAdmitted::FeedStale) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
+            Err(_) => None,
+        };
+        let facts = self
+            .rt
+            .block_on(nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_exec_facts(
+                &self.authority,
+                &self.stand_ins,
+                &scope,
+                None,
+            ))
+            .map_err(|e| {
+                tracing::warn!(code = %e.code(), "SCC profile update: the namespace view was not read");
+                err::ERR_DEPENDENCY_UNAVAILABLE
+            })?;
+        let namespace = facts
+            .namespace
+            .map(|v| nv_stx_kernel::authority::LiveNamespace {
+                profile: nv_stx_types::profile::NamespaceProfileRef {
+                    profile_id: v.profile_id,
+                    profile_version: v.profile_version,
+                    trust_class: v.trust_class,
+                },
+                policy_generation: v.policy_generation,
+                storage_format: nv_stx_types::context::StorageFormatVersion(
+                    v.storage_format_version.get(),
+                ),
+                namespace_epoch: v.namespace_epoch,
+            });
+        Ok(ProfileLive {
+            local: self.local,
+            admission,
+            scope,
+            namespace,
+        })
+    }
+
+    fn update(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
+        use nv_stx_metadata::records::namespace_security_profile::EncryptionDefaultBody;
+        let refuse = |code: ErrorCode| {
+            dispatch::problem_response(code, id).unwrap_or_else(|| {
+                tracing::error!(code = %code, "SCC profile update: a refusal rendered no problem document");
+                DispatchResponse {
+                    status: 500,
+                    body: Vec::new(),
+                    etag_revision: None,
+                }
+            })
+        };
+        let Some(scope) = chain_scope(&request.target_chain) else {
+            return refuse(err::ERR_MALFORMED_MESSAGE);
+        };
+        let Some(if_match) = request.if_match else {
+            return refuse(err::ERR_PRECONDITION_REQUIRED);
+        };
+        let Ok(body) = EncryptionDefaultBody::decode(request.body.as_slice()) else {
+            return refuse(err::ERR_MALFORMED_MESSAGE);
+        };
+        let deadline = match deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
+            Ok(d) => d,
+            Err(code) => return refuse(code),
+        };
+        let live = match self.live(scope) {
+            Ok(l) => l,
+            Err(code) => return refuse(code),
+        };
+        // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
+        let grant = match nv_stx_kernel::authority::mint_namespace_profile_grant(
+            &live,
+            &self.local,
+            scope,
+            deadline,
+        ) {
+            Ok(g) => g,
+            Err(nv_stx_types::DomainError::ScopeMismatch) => {
+                return refuse(err::ERR_CONCEALED_NOT_FOUND);
+            }
+            Err(e) => {
+                tracing::warn!(refusal = ?e, "SCC profile update: grant refused");
+                return refuse(err::ERR_DEPENDENCY_UNAVAILABLE);
+            }
+        };
+        let commit = match nv_stx_kernel::ids::mint::<
+            nv_stx_kernel::ids::Storage,
+            nv_stx_types::id::CommitKind,
+        >(&mut crate::exec::entropy::OsEntropy::new())
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = ?e, "SCC profile update: no CommitId drawn");
+                return refuse(err::ERR_INTERNAL);
+            }
+        };
+        let md_scope =
+            nv_stx_metadata::authority::MetadataScope::for_namespace_profile(grant, commit);
+        match self.rt.block_on(
+            nv_stx_cp_019_tikv_metadata::namespace_profile::update_namespace_profile(
+                self.authority.authority(),
+                &md_scope,
+                if_match,
+                body,
+            ),
+        ) {
+            Ok(v) => {
+                tracing::info!(
+                    profile_version = v,
+                    "SCC profile update: 0xC0 version appended"
+                );
+                DispatchResponse {
+                    status: 200,
+                    body: format!("{{\"profile_version\":\"{v}\"}}").into_bytes(),
+                    etag_revision: Some(v),
+                }
+            }
+            // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
+            Err(e) if e.code() == nv_stx_errors::md::MD_AMBIGUOUS_COMMIT => {
+                let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
+                    kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+                    id: commit.to_text(),
+                };
+                dispatch::problem_response_reconciled(e.code(), id, Some(reconcile))
+                    .unwrap_or_else(|| refuse(err::ERR_INTERNAL))
+            }
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "SCC profile update refused by CP-019");
+                dispatch::problem_response(e.code(), id)
+                    .unwrap_or_else(|| refuse(err::ERR_INTERNAL))
+            }
+        }
+    }
+}
+
+impl MetadataHandler for ProductHandler {
+    fn handle(&self, _origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
+        let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+            // decode_request checked it; never reached
+            return DispatchResponse {
+                status: 500,
+                body: Vec::new(),
+                etag_revision: None,
+            };
+        };
+        match request.operation.as_str() {
+            OP_PROFILE_UPDATE => self.update(&id, request),
+            // the allowlist names nothing else; a new entry needs its own arm here
+            _ => {
+                dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
+                    status: 501,
+                    body: Vec::new(),
+                    etag_revision: None,
+                })
+            }
+        }
+    }
+}
+
+/// Binds storage's supervisor socket and serves the metadata dispatch for the life of the process (the one start line
+/// in `serve.rs`). A launch without `NVSTX_INSTANCE_TOKEN` (no agent manages this process, as on a bench bed) or a
+/// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
+pub(crate) fn spawn(handler: ProductHandler) {
+    let launch = match SccLaunch::from_process() {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(reason = %e, "storage supervisor channel not served: no launch identity");
+            return;
+        }
+    };
+    let ids = (
+        proc_ids::read_account_uid(AGENT_ACCOUNT),
+        nv_stx_net::bind::read_group_gid(AGENT_ACCOUNT),
+    );
+    let (Ok(uid), Ok(gid)) = ids else {
+        tracing::warn!(
+            account = AGENT_ACCOUNT,
+            "storage supervisor channel not served: no agent account or group"
+        );
+        return;
+    };
+    let ep = match bind(Path::new(RUNTIME_DIR), uid, gid, launch) {
+        Ok(ep) => Arc::new(ep),
+        Err(e) => {
+            tracing::error!(reason = %e, "storage supervisor channel not served: the socket was refused");
+            return;
+        }
+    };
+    let handler = Arc::new(handler);
+    let spawned = std::thread::Builder::new()
+        .name("storage-scc-accept".to_owned())
+        .spawn(move || accept_loop(&ep, &handler));
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
 }
 

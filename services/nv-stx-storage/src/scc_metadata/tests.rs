@@ -19,6 +19,80 @@ use super::*;
 
 const RID: [u8; 16] = [0x41; 16];
 
+fn sref(kind: ScopeKind, b: u8) -> ScopeRef {
+    ScopeRef {
+        kind: kind as i32,
+        id: vec![b; 16],
+    }
+}
+
+/// The product handler's scope: exactly `[tenant, namespace]` (ALLOW); any other chain is refused (DENY).
+#[test]
+fn chain_scope_takes_exactly_tenant_then_namespace() {
+    let s = chain_scope(&[sref(ScopeKind::Tenant, 1), sref(ScopeKind::Namespace, 2)]).unwrap();
+    assert_eq!(s.tenant.as_bytes(), &[1; 16]);
+    assert_eq!(s.namespace.as_bytes(), &[2; 16]);
+    for bad in [
+        vec![],
+        vec![sref(ScopeKind::Tenant, 1)],
+        vec![sref(ScopeKind::Namespace, 2), sref(ScopeKind::Tenant, 1)],
+        vec![sref(ScopeKind::Tenant, 1), sref(ScopeKind::Tenant, 2)],
+        vec![
+            sref(ScopeKind::Tenant, 1),
+            sref(ScopeKind::Namespace, 2),
+            sref(ScopeKind::Namespace, 3),
+        ],
+        vec![sref(ScopeKind::Tenant, 1), sref(ScopeKind::Namespace, 0)],
+    ] {
+        assert!(chain_scope(&bad).is_none(), "{bad:?}");
+    }
+}
+
+fn clock(
+    realtime_ms: i128,
+    status: i32,
+) -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+    Ok(nv_stx_kernel_clock::KernelClockReading {
+        realtime_ns: realtime_ms * 1_000_000,
+        state: 0,
+        status,
+        max_error_us: 0,
+        est_error_us: 0,
+    })
+}
+
+/// The grant's deadline: the dispatch's own, at most `MAX_UPDATE` away, judged only on a synchronised kernel clock.
+#[test]
+fn deadline_is_the_dispatchs_bounded_and_needs_a_synchronised_clock() {
+    let now = 1_800_000_000_000i128;
+    // ALLOW: 2 s left, and a far deadline capped at MAX_UPDATE
+    assert!(deadline_of(1_800_000_002_000, clock(now, 0)).is_ok());
+    let far = deadline_of(1_900_000_000_000, clock(now, 0)).unwrap();
+    assert!(!far.expired(std::time::Instant::now() + MAX_UPDATE - Duration::from_millis(100)));
+    assert!(far.expired(std::time::Instant::now() + MAX_UPDATE + Duration::from_millis(100)));
+    // DENY: passed or exactly now; an unsynchronised or unreadable clock
+    assert_eq!(
+        deadline_of(1_799_999_999_000, clock(now, 0)).unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(
+        deadline_of(1_800_000_000_000, clock(now, 0)).unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(
+        deadline_of(
+            1_800_000_002_000,
+            clock(now, nv_stx_kernel_clock::STA_UNSYNC)
+        )
+        .unwrap_err(),
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    );
+    assert_eq!(
+        deadline_of(1_800_000_002_000, Err(std::io::Error::other("no adjtimex"))).unwrap_err(),
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    );
+}
+
 /// A request ID not used before in this test binary (a completed or refused ID stays closed on its session).
 fn fresh() -> [u8; 16] {
     static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x50);

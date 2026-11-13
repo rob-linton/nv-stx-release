@@ -230,6 +230,18 @@ pub fn problem_response(
     code: nv_stx_errors::ErrorCode,
     request_id: &[u8; REQUEST_ID_LEN],
 ) -> Option<DispatchResponse> {
+    problem_response_reconciled(code, request_id, None)
+}
+
+/// [`problem_response`] with the `reconcile` reference the handler chose: required for a code whose effect is
+/// `unknown` (INV-ERR-13; for example `MD_AMBIGUOUS_COMMIT` with its `Commit` identity). A `Commit` reference is
+/// operator-only: the route that answers a tenant caller removes it (`Problem::for_tenant_caller`).
+#[must_use]
+pub fn problem_response_reconciled(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
+) -> Option<DispatchResponse> {
     use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
     let entry = nv_stx_errors::registry::lookup(code)?;
     let rid = nv_stx_types::id::RequestId::from_bytes(*request_id).ok()?;
@@ -249,7 +261,7 @@ pub fn problem_response(
             after_ms: None,
         },
         effect: entry.effect(),
-        reconcile: None,
+        reconcile,
         operation_id: None,
         field_errors: Vec::new(),
         params: None,

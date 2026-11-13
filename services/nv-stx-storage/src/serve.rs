@@ -750,6 +750,14 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
+                // KMS 2e (ii-a1): the supervisor channel's metadata dispatch over the same authority (scc_metadata)
+                crate::scc_metadata::spawn(crate::scc_metadata::ProductHandler::new(
+                    authority.clone(),
+                    start.catalog.clone(),
+                    Arc::clone(&own),
+                    service,
+                    tokio::runtime::Handle::current(),
+                ));
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
