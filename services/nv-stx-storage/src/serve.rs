@@ -722,15 +722,9 @@ pub(crate) async fn product_prestart(
             #[cfg(feature = "data-path")]
             let keys = match &cfg.kms {
                 None => nv_stx_kms_client::KeyProviderHandle::Absent,
-                Some(k) => crate::kms::at_start(
-                    k,
-                    &start.identity,
-                    instance,
-                    crate::node_mode::at_start(),
-                    None,
-                )
-                .await
-                .map_err(product_refused)?,
+                Some(k) => crate::kms::at_start(k, &start.identity, instance, None)
+                    .await
+                    .map_err(product_refused)?,
             };
             let adapter = crate::product_meta::build(
                 cfg,
@@ -1038,7 +1032,8 @@ async fn start_and_serve(
     };
     // WP-M0-20 task 4c: with `[kms]` (and the exec server it serves), storage's key provider over the colocated
     // data-KMS, built before any pool or socket file is written and probed once for one namespace this node is assigned
-    // (else the first the bed source lists); an unreachable or refusing KMS never refuses the start (SEAM-15 §3.17)
+    // (else the first the bed source lists); its HELLO's node mode is storage's verified decision's, not the pilot
+    // constant above; an unreachable or refusing KMS never refuses the start (SEAM-15 §3.17)
     #[cfg(feature = "bed-config-source")]
     let bed_keys = match (&cfg.kms, &bed, bed_instance) {
         (Some(k), Some(b), Some(instance)) => {
@@ -1047,7 +1042,7 @@ async fn start_and_serve(
                 .ok()
                 .and_then(|n| source.assigned_namespaces(&n).into_iter().next())
                 .or_else(|| source.namespaces().into_iter().next());
-            crate::kms::at_start(k, &ident, instance, node, probe)
+            crate::kms::at_start(k, &ident, instance, probe)
                 .await
                 .map_err(StartError::Config)?
         }

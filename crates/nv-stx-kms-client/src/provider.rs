@@ -2,7 +2,8 @@
 //! §3.9; WP-M0-20 task 4c slice 1).
 //!
 //! It holds the `kms.local` configuration ([`LocalKmsConfig`]) and the service-wide `HELLO` inputs
-//! ([`ProviderHello`]: role, node, instance and generation, the SEAM-13 admission result, node mode), and opens one
+//! ([`ProviderHello`]: role, node, instance and generation, the SEAM-13 admission result, and the node mode, which
+//! storage's builder [`ProviderHello::storage`] takes from its own verified decision), and opens one
 //! [`KmsSession`] per namespace scope lazily (a session is bound to one scope, SEAM-15 §3.12.4), at most
 //! [`MAX_SESSIONS`] at a time. [`KmsProvider::status`] reports whether the last connect and `HELLO` succeeded, with the
 //! SEAM-15 §3.23 status values ([`DataKmsStatus`]).
@@ -19,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
+use nv_stx_identity::decision::DecisionMode;
 use nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN;
 /// The proto codes [`ProviderHello`] names, re-exported so a service that holds a provider links only this client
 /// (SEAM-01 §3.6: storage's artifact links `nv-stx-kms-client`).
@@ -57,6 +59,73 @@ pub struct ProviderHello {
     pub software_digest: [u8; 32],
     /// The purposes the sessions will use.
     pub purposes: Vec<KeyPurpose>,
+}
+
+/// Why [`ProviderHello::storage`] has no `HELLO` for a decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloRefused {
+    /// A development decision with `development_epoch` 0, which `HELLO` cannot carry (development needs a non-zero
+    /// epoch).
+    DevelopmentEpochZero,
+}
+
+impl ProviderHello {
+    /// Storage's `HELLO` inputs (the one builder storage's `[kms]` uses): role `Storage`, purpose `object-record`, and
+    /// the node mode and development epoch of storage's own verified SEAM-13 admission decision (`admission_result`),
+    /// never a constant: a development decision (only ever in a `dev-*` trust domain, SEAM-13 INV-ID-17) sends
+    /// `NODE_MODE_DEVELOPMENT` with its `development_epoch` (key 38); a production decision sends `NODE_MODE_PRODUCTION`
+    /// with epoch 0, which the colocated development KMS refuses (SEAM-22 INV-KMS-27).
+    ///
+    /// # Errors
+    /// [`HelloRefused::DevelopmentEpochZero`].
+    pub fn storage(
+        node_id: NodeId,
+        instance_id: InstanceId,
+        instance_generation: u64,
+        admission_result: Vec<u8>,
+        mode: DecisionMode,
+        development_epoch: u64,
+    ) -> Result<Self, HelloRefused> {
+        let (node_mode, development_epoch) = match mode {
+            DecisionMode::Production => (NODE_MODE_PRODUCTION, 0),
+            DecisionMode::Development if development_epoch == 0 => {
+                return Err(HelloRefused::DevelopmentEpochZero);
+            }
+            DecisionMode::Development => (NODE_MODE_DEVELOPMENT, development_epoch),
+        };
+        Ok(Self {
+            role: KmsClientRole::Storage,
+            node_id,
+            instance_id,
+            instance_generation,
+            admission_result,
+            node_mode,
+            development_epoch,
+            // audit only (SEAM-15 §3.12.4): storage has no release digest source yet
+            software_digest: [0u8; 32],
+            purposes: vec![KeyPurpose::ObjectRecord],
+        })
+    }
+
+    /// The `HELLO` of `scope`'s session.
+    #[must_use]
+    pub fn params(&self, scope: NamespaceScope) -> HelloParams {
+        HelloParams {
+            scope,
+            role: self.role,
+            node_id: self.node_id,
+            instance_id: self.instance_id,
+            instance_generation: self.instance_generation,
+            admission_result: self.admission_result.clone(),
+            node_mode: self.node_mode,
+            development_epoch: self.development_epoch,
+            software_digest: self.software_digest,
+            purposes: self.purposes.clone(),
+            last_revocation_seq: 0,
+            // SEAM-15 OD-KEY-04 (a): a service-wide provider has no lb ingress purpose
+            lb_ingress: Vec::new(),
+        }
+    }
 }
 
 /// The `Present` key provider: the configured `kms.local` authority and the sessions open to it.
@@ -148,7 +217,7 @@ impl KmsProvider {
         scope: &NamespaceScope,
     ) -> Result<&'a mut KmsSession, KeyError> {
         if !sessions.contains_key(scope) {
-            let opened = KmsSession::connect(&self.cfg, self.hello_for(*scope));
+            let opened = KmsSession::connect(&self.cfg, self.hello.params(*scope));
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             match opened {
                 Ok(s) => {
@@ -177,23 +246,52 @@ impl KmsProvider {
             .get_mut(scope)
             .ok_or(KeyError::AuthorityUnavailable)
     }
+}
 
-    fn hello_for(&self, scope: NamespaceScope) -> HelloParams {
-        let h = &self.hello;
-        HelloParams {
-            scope,
-            role: h.role,
-            node_id: h.node_id,
-            instance_id: h.instance_id,
-            instance_generation: h.instance_generation,
-            admission_result: h.admission_result.clone(),
-            node_mode: h.node_mode,
-            development_epoch: h.development_epoch,
-            software_digest: h.software_digest,
-            purposes: h.purposes.clone(),
-            last_revocation_seq: 0,
-            // SEAM-15 OD-KEY-04 (a): a storage-wide provider has no lb ingress purpose
-            lb_ingress: Vec::new(),
-        }
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn hello(mode: DecisionMode, epoch: u64) -> Result<ProviderHello, HelloRefused> {
+        ProviderHello::storage(
+            NodeId::from_bytes([0x22; 16]).unwrap(),
+            InstanceId::from_bytes([0x33; 16]).unwrap(),
+            1,
+            b"decision".to_vec(),
+            mode,
+            epoch,
+        )
+    }
+
+    /// Storage's HELLO takes its node mode from its verified decision: development with the decision's epoch,
+    /// production with epoch 0 (never the epoch the decision carries); a development decision with epoch 0 has no HELLO.
+    #[test]
+    fn storage_hello_takes_the_mode_and_epoch_of_its_decision() {
+        let dev = hello(DecisionMode::Development, 5).unwrap();
+        assert_eq!(
+            (dev.node_mode, dev.development_epoch),
+            (NODE_MODE_DEVELOPMENT, 5)
+        );
+        assert_eq!(dev.role, KmsClientRole::Storage);
+        assert_eq!(dev.purposes, vec![KeyPurpose::ObjectRecord]);
+        let prod = hello(DecisionMode::Production, 5).unwrap();
+        assert_eq!(
+            (prod.node_mode, prod.development_epoch),
+            (NODE_MODE_PRODUCTION, 0)
+        );
+        assert_eq!(
+            hello(DecisionMode::Development, 0).unwrap_err(),
+            HelloRefused::DevelopmentEpochZero
+        );
+        let p = dev.params(NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x44; 16]).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x55; 16]).unwrap(),
+        });
+        assert_eq!(
+            (p.node_mode, p.development_epoch),
+            (NODE_MODE_DEVELOPMENT, 5)
+        );
+        assert!(p.lb_ingress.is_empty());
     }
 }

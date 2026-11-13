@@ -295,6 +295,12 @@ pub(crate) struct Identity {
     device_admission: [u8; 16],
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
+    /// WP-M0-20 task 4c: storage's own verified decision's mode (key 20) and `development_epoch` (key 38), the node
+    /// mode its data-KMS `HELLO` sends.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    decision_mode: nv_stx_identity::decision::DecisionMode,
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    development_epoch: u64,
     /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
     /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
     feed: Option<Arc<BedFeed>>,
@@ -309,6 +315,10 @@ pub(crate) struct KmsClientIdentity {
     pub(crate) signer: nv_stx_identity::tls::mgmt::KeyStoreTlsKey,
     /// Storage's own signed admission result.
     pub(crate) admission_result: Vec<u8>,
+    /// That decision's mode (key 20), verified at load: the node mode the `HELLO` sends.
+    pub(crate) mode: nv_stx_identity::decision::DecisionMode,
+    /// That decision's `development_epoch` (key 38).
+    pub(crate) development_epoch: u64,
 }
 
 /// The running feed client and its rule 3 bound.
@@ -574,11 +584,14 @@ impl Identity {
                 "not a Storage decision",
             ));
         };
-        let (device_admission, service_key_spki_sha256) =
-            (svc.device_decision.0, svc.service_key_spki_sha256);
+        let (device_admission, service_key_spki_sha256, development_epoch) = (
+            svc.device_decision.0,
+            svc.service_key_spki_sha256,
+            svc.development_epoch,
+        );
         let c = &v.decision.common;
-        let (admission_id, admission_generation, node_id) =
-            (c.admission_id, c.generation, c.node_id);
+        let (admission_id, admission_generation, node_id, decision_mode) =
+            (c.admission_id, c.generation, c.node_id, c.mode);
         drop(keys);
         tracing::info!(
             generation = admission_generation,
@@ -602,6 +615,8 @@ impl Identity {
             node_id,
             device_admission,
             service_key_spki_sha256,
+            decision_mode,
+            development_epoch,
             feed: None,
         })
     }
@@ -705,6 +720,8 @@ impl Identity {
             node_id: *si.node_id().as_bytes(),
             device_admission: si.device_admission(),
             service_key_spki_sha256: si.service_key_spki_sha256(),
+            decision_mode: si.mode(),
+            development_epoch: si.development_epoch(),
             feed: None,
             chain,
         };
@@ -845,7 +862,8 @@ impl Identity {
 
     /// WP-M0-20 task 4c: what storage's data-KMS client presents (SEAM-15 §3.12): its own `svc` chain (DER, leaf
     /// first; the leaf it presents to peers), a TLS signer over its own role key store, and its own signed admission
-    /// result for the `HELLO`. The private key never leaves the store (SEAM-13 INV-ID-14).
+    /// result with that verified decision's mode and development epoch for the `HELLO`. The private key never leaves
+    /// the store (SEAM-13 INV-ID-14).
     ///
     /// # Errors
     /// The store's refusal to read the key's public half.
@@ -858,6 +876,8 @@ impl Identity {
             chain: self.chain.clone(),
             signer,
             admission_result: self.admission_result.clone(),
+            mode: self.decision_mode,
+            development_epoch: self.development_epoch,
         })
     }
 

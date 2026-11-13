@@ -1,20 +1,19 @@
-//! WP-M0-20 task 4c slice 1: storage's data-KMS key provider (`[kms]`, SEAM-15 §3.9, §3.12).
+//! WP-M0-20 task 4c: storage's data-KMS key provider (`[kms]`, SEAM-15 §3.9, §3.12).
 //!
 //! With `[kms]`, storage's key provider is `KeyProviderHandle::Present` over the colocated `kms.local` authority. Its
 //! client presents storage's own service identity (the `svc` leaf it presents to peers, signed through its role key
-//! store; SEAM-13 INV-ID-14) and its own admission result in `HELLO`, never a new secret. The start probes once
-//! (connect and `HELLO` for one namespace storage serves) and logs the outcome; an unreachable or refusing KMS never
-//! fails the start: [`KeyProviderHandle::status`] reports it and every key-using request fails closed. Without
-//! `[kms]` the provider is `Absent`, exactly as before.
+//! store; SEAM-13 INV-ID-14) and its own admission result in `HELLO`, never a new secret. The `HELLO`'s node mode is
+//! that verified decision's mode and development epoch (`ProviderHello::storage`), never the pilot constant: the
+//! decision is what the KMS verifies, and the colocated development KMS admits only development nodes (SEAM-22
+//! INV-KMS-27), so a bed storage with a development decision for the `kms` audience reaches `ready`, and a production
+//! decision is refused. The start probes once (connect and `HELLO` for one namespace storage serves) and logs the
+//! outcome; an unreachable or refusing KMS never fails the start: [`KeyProviderHandle::status`] reports it and every
+//! key-using request fails closed. Without `[kms]` the provider is `Absent`, exactly as before.
 
 use std::sync::Arc;
 
-use nv_stx_config::devmode::NodeMode;
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_kms_client::provider::{
-    KeyPurpose, KmsClientRole, KmsProvider, NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION,
-    ProviderHello,
-};
+use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
 use nv_stx_kms_client::session::{ClientKey, LocalKmsConfig};
 use nv_stx_types::id::NodeId;
 use nv_stx_types::scope::NamespaceScope;
@@ -22,32 +21,21 @@ use nv_stx_types::topology::InstanceRef;
 
 use crate::acceptor::{Identity, read_identity_file};
 use crate::config::KmsConfig;
-use crate::node_mode::NodeState;
 
 /// The size cap of the `kms.pinned_root` file (one PEM certificate).
 const MAX_ROOT_FILE: u64 = 64 * 1024;
-
-/// The `HELLO` node mode and development epoch of `node` (0 in production, the epoch in development); `None` for a mode
-/// in transition, which has no `nvkms/1` form.
-fn hello_mode(node: NodeState) -> Option<(u32, u64)> {
-    match node.mode {
-        NodeMode::Production => Some((NODE_MODE_PRODUCTION, 0)),
-        NodeMode::Development => Some((NODE_MODE_DEVELOPMENT, node.epoch.get())),
-        _ => None,
-    }
-}
 
 /// The provider `[kms]` describes, for this storage `instance` on its verified identity, probed on `probe` when storage
 /// serves a namespace at start (otherwise the first namespace used opens its session).
 ///
 /// # Errors
 /// A start refusal (exit 78): the pinned root is unreadable or not exactly one certificate, the service key cannot be
-/// read, the node mode has no `HELLO` form, or the verified identity names an all-zero node. Never the KMS's state.
+/// read, the verified decision is a development decision with epoch 0, or it names an all-zero node. Never the KMS's
+/// state.
 pub(crate) async fn at_start(
     cfg: &KmsConfig,
     ident: &Identity,
     instance: InstanceRef,
-    node: NodeState,
     probe: Option<NamespaceScope>,
 ) -> Result<KeyProviderHandle, String> {
     let root_pem = read_identity_file(&cfg.pinned_root, MAX_ROOT_FILE, false, "kms.pinned_root")
@@ -58,14 +46,18 @@ pub(crate) async fn at_start(
         return Err("kms.pinned_root: must hold exactly one certificate".into());
     };
     let client = ident.kms_client().map_err(|e| e.0)?;
-    let (node_mode, development_epoch) = hello_mode(node).ok_or_else(|| {
-        format!(
-            "kms: node mode {} has no nvkms/1 HELLO form",
-            node.mode.as_str()
-        )
-    })?;
     let node_id = NodeId::from_bytes(ident.node_id())
         .map_err(|_| "kms: the verified identity names an all-zero node".to_owned())?;
+    // SEAM-22 INV-KMS-27: the node mode is the verified decision's, so a production node is never sent as development
+    let hello = ProviderHello::storage(
+        node_id,
+        instance.id,
+        instance.generation.get(),
+        client.admission_result,
+        client.mode,
+        client.development_epoch,
+    )
+    .map_err(|e| format!("kms: storage's admission decision has no HELLO form ({e:?})"))?;
     let local = LocalKmsConfig {
         socket: cfg.socket.clone(),
         pinned_root,
@@ -76,23 +68,13 @@ pub(crate) async fn at_start(
         io_timeout: cfg.io_timeout,
         call_deadline_ms: cfg.call_deadline_ms,
     };
-    let hello = ProviderHello {
-        role: KmsClientRole::Storage,
-        node_id,
-        instance_id: instance.id,
-        instance_generation: instance.generation.get(),
-        admission_result: client.admission_result,
-        node_mode,
-        development_epoch,
-        // audit only (SEAM-15 §3.12.4): storage has no release digest source yet
-        software_digest: [0u8; 32],
-        purposes: vec![KeyPurpose::ObjectRecord],
-    };
+    let node_mode = hello.node_mode;
     let provider = Arc::new(KmsProvider::new(local, hello));
     let keys = KeyProviderHandle::Present(Arc::clone(&provider));
     let Some(scope) = probe else {
         tracing::info!(
             data_kms = keys.status().as_str(),
+            node_mode,
             socket = %cfg.socket.display(),
             "storage: data-KMS configured; no namespace served at start, so the first namespace used opens its session"
         );
@@ -104,6 +86,7 @@ pub(crate) async fn at_start(
     match outcome {
         Ok(Ok(())) => tracing::info!(
             data_kms = status.as_str(),
+            node_mode,
             socket = %cfg.socket.display(),
             namespace = ?scope,
             "storage: data-KMS probe: connected and admitted (HELLO)"
@@ -112,6 +95,7 @@ pub(crate) async fn at_start(
             data_kms = status.as_str(),
             reason = status.reason().unwrap_or("-"),
             error = ?e,
+            node_mode,
             socket = %cfg.socket.display(),
             namespace = ?scope,
             "storage: data-KMS probe failed; starting anyway, and every key-using request fails closed"
@@ -123,33 +107,4 @@ pub(crate) async fn at_start(
         ),
     }
     Ok(keys)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nv_stx_types::generation::DevelopmentEpoch;
-
-    #[test]
-    fn hello_mode_production_is_epoch_zero_and_development_carries_its_epoch() {
-        let at = |mode, epoch| NodeState {
-            mode,
-            epoch: DevelopmentEpoch::new(epoch).unwrap(),
-        };
-        assert_eq!(
-            hello_mode(crate::node_mode::at_start()),
-            Some((NODE_MODE_PRODUCTION, 0))
-        );
-        assert_eq!(
-            hello_mode(at(NodeMode::Development, 5)),
-            Some((NODE_MODE_DEVELOPMENT, 5))
-        );
-        for m in [
-            NodeMode::EnteringDevelopment,
-            NodeMode::Disabling,
-            NodeMode::ProductionIneligible,
-        ] {
-            assert_eq!(hello_mode(at(m, 5)), None, "{m:?}");
-        }
-    }
 }
