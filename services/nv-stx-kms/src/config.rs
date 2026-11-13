@@ -12,9 +12,14 @@
 //!   "admin": { "svc_ca": "/…"?, "trust_domain": "…"?, "cluster_id": "<32 hex>"?, "node_id": "<32 hex>"?,
 //!              "feed_file": "/…"?, "verifier_members": "/…"?, "verifier_api": "<ip>:<port>"?,
 //!              "verifier_node": "<32 hex>"?,
-//!              "svc_cert_chain": "/…"?, "svc_key_dir": "/…"? }?
+//!              "svc_cert_chain": "/…"?, "svc_key_dir": "/…"? }?,
+//!   "admission": { "signers": "/…", "trust_domain": "…", "cluster_id": "<32 hex>" }?
 //! }
 //! ```
+//!
+//! `admission` holds the `kms.local` client admission inputs ([`crate::client_admission`]): all three keys or the
+//! section absent (then every `HELLO` is refused, never the start). `signers` names the SEAM-13 §3.15a
+//! admission-signers file (public keys only).
 //!
 //! `admin` (WP-D3-14 task 6 slice 3b) holds the `KmsAdmin` signer-check inputs ([`crate::admin`]); any key absent
 //! refuses every `KmsAdmin`, never the start. The verifier members' keys are a file, never a value here.
@@ -34,6 +39,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::admin::AdminArgs;
+use crate::client_admission::AdmissionArgs;
 use crate::serve::{CLIENT_GROUP_DEFAULT, KMS_LOCAL_DEFAULT, ServeArgs, check_uids};
 use crate::supervisor::{AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT};
 
@@ -55,6 +61,17 @@ struct Values {
     supervisor: SupervisorValues,
     #[serde(default)]
     admin: Option<AdminValues>,
+    #[serde(default)]
+    admission: Option<AdmissionValues>,
+}
+
+/// `values.admission` ([`crate::client_admission`]): all three keys, or the section absent.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionValues {
+    signers: String,
+    trust_domain: String,
+    cluster_id: String,
 }
 
 /// `values.admin` (WP-D3-14 task 6 slice 3b; [`crate::admin`] "Signer-check inputs"): every key optional.
@@ -209,6 +226,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
         svc_cert_chain: path("values.admin.svc_cert_chain", a.svc_cert_chain)?,
         svc_key_dir: path("values.admin.svc_key_dir", a.svc_key_dir)?,
     };
+    let admission = match v.admission {
+        None => AdmissionArgs::default(),
+        Some(a) => AdmissionArgs {
+            signers: Some(abs_path("values.admission.signers", &a.signers)?),
+            trust_domain: Some(a.trust_domain),
+            cluster_id: Some(a.cluster_id),
+        },
+    };
     let args = ServeArgs {
         state_dir: abs_path("values.state_dir", &v.state_dir)?,
         ausk_public: abs_path("values.ausk_public", &v.ausk_public)?,
@@ -235,6 +260,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
             .agent_group
             .unwrap_or_else(|| AGENT_GROUP_DEFAULT.to_owned()),
         admin,
+        admission,
     };
     Ok(args)
 }

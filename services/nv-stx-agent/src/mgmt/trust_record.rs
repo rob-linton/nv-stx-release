@@ -101,13 +101,18 @@ pub(crate) fn update_event(
                 to_generation: to.generation,
                 policy_sha256: nv_stx_package::digest::hex(&nv_stx_package::sha256(json)),
                 policy_class: class_name(to.policy_class).into(),
+                // F3 of #2150: the sequence now in force; the timestamp's digest is the PUT's to set
+                freshness_sequence: Some(to.freshness.sequence),
+                timestamp_sha256: None,
             })),
         }),
         ..Default::default()
     }
 }
 
-/// The journal record (`0x0100`, schema version, the exact SEAM-18 bytes) of [`update_event`], under a fresh event ID.
+/// The journal record (`0x0100`, schema version, the exact SEAM-18 bytes) of [`update_event`], under a fresh event ID,
+/// with `timestamp_sha256` (the SHA-256 of the verified trust timestamp envelope, F3 of #2150; never the envelope) when
+/// the PUT sent one. The envelope's clock stamp stays `Unqualified`: the agent has no SEAM-06 trusted time.
 ///
 /// # Errors
 /// [`crate::mgmt::core_audit::CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
@@ -118,8 +123,10 @@ pub(crate) fn update_audit_record(
     from: u64,
     to: &TrustPolicy,
     json: &[u8],
+    timestamp_sha256: Option<&[u8; 32]>,
 ) -> Result<(u16, u16, Vec<u8>), crate::mgmt::core_audit::CoreAuditError> {
     use crate::mgmt::core_audit::CoreAuditError;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
     use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
     let id = nv_stx_types::id::AuditEventId::generate(&mut crate::mgmt::listener::OsEntropy(
         aws_lc_rs::rand::SystemRandom::new(),
@@ -134,6 +141,10 @@ pub(crate) fn update_audit_record(
         to,
         json,
     );
+    if let Some(Details::MgtTrustUpdated(m)) = ev.details.as_mut().and_then(|d| d.details.as_mut())
+    {
+        m.timestamp_sha256 = timestamp_sha256.map(nv_stx_package::digest::hex);
+    }
     crate::mgmt::claim_audit::stamp_request(&mut ev);
     let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
     let version = u16::try_from(SCHEMA_VERSION)

@@ -310,6 +310,8 @@ fn the_job_check_fences_a_lost_lease_and_replays_a_recorded_output() {
             .admit(row.as_ref(), Some(&g), generation(0x44))
             .unwrap_err();
         assert_eq!(job.seen(), Some(JobSeen::Fenced), "{row:?}");
+        // S3.4 slice 2: the fenced publication's refusal is the registered EXT_LEASE_FENCED (effect none)
+        assert_eq!(e.code(), ext::EXT_LEASE_FENCED, "{row:?}");
         assert_eq!(failure_of(&e, job.seen()), Err(PublishFailure::Fenced));
     }
     let mut done = job_row(JobState::Running, FENCE);
@@ -374,7 +376,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
     };
     let keys = KeyProviderHandle::Absent;
     assert_eq!(
-        admit_job(&service(), &source, &ext(), keys, fresh(1, suite), rid).unwrap_err(),
+        admit_job(&service(), &source, &ext(), &keys, fresh(1, suite), rid).unwrap_err(),
         PublishFailure::Refused(err::ERR_FEATURE_NOT_INSTALLED)
     );
     assert_eq!(
@@ -382,7 +384,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
             &service(),
             &source,
             &ext(),
-            keys,
+            &keys,
             fresh(2, EncryptionSummary::None),
             rid
         )
@@ -393,7 +395,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
         &service(),
         &source,
         &ext(),
-        keys,
+        &keys,
         fresh(1, EncryptionSummary::None),
         rid,
     )

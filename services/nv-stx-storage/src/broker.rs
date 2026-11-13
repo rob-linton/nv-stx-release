@@ -5,9 +5,10 @@
 //!
 //! - **Socket.** `<runtime_dir>/mdbroker/broker.sock`, mode 0660, in `mdbroker/` (0750, created only when absent),
 //!   never under `storage/` (SEAM-19 §3.9: `nvstx-mdadmin` grants the agent this socket only). Bound through
-//!   `nv_stx_net::bind::bind_unix` (SEAM-12 §3.4 order; a live socket is never stolen). The group is SEAM-19's
-//!   `nvstx-mdadmin`; the bed has no such group, so the bed binds with this process's own effective gid (owed: the
-//!   product group with the product listener).
+//!   `nv_stx_net::bind::bind_unix` (SEAM-12 §3.4 order; a live socket is never stolen). The group is `mdbroker/`'s
+//!   own: on a card SEAM-19's `nvstx-mdadmin` (the release's tmpfiles fragment makes the directory setgid, so the
+//!   socket is born with that group and storage needs no membership); the bed creates the directory itself, so the
+//!   bed's socket keeps this process's own group.
 //! - **Peer.** The role comes from the kernel's `SO_PEERCRED`, sealed at accept (SEAM-12 INV-NET-39), never from a
 //!   request byte. A peer of this process's own uid is admitted as `ServiceRole::Agent` (SEAM-13 `owner_rule`): bed
 //!   processes share one account. Where the accounts are split (SEAM-19 §3.3, the card's q115 install: storage as
@@ -23,7 +24,7 @@
 //! Nothing here logs a body, a key or a principal.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +50,22 @@ use crate::config::STORAGE_BROKER_SOCKET;
 pub(crate) const MAX_CONNECTIONS: usize = 8;
 /// The longest one broker call may run.
 pub(crate) const CALL_BOUND: Duration = Duration::from_secs(1);
+/// The longest one version count may run (S4.2 C2): a count scans a whole bucket. It is longer than the broker's own
+/// deadline for the count (CP-019's 6 s), so the count ends there and releases its snapshot lease before this bound
+/// cancels it, and shorter than the agent's 9 s wait (under its 10 s request deadline), so the agent always sees this
+/// host's answer, a deadline refusal included.
+pub(crate) const COUNT_CALL_BOUND: Duration = Duration::from_secs(8);
+
+/// The bound of the call `body` asks for: [`COUNT_CALL_BOUND`] for a version count, [`CALL_BOUND`] for anything else
+/// (a body that does not decode is refused within the short bound).
+pub(crate) fn bound_for(body: &[u8]) -> Duration {
+    match nv_stx_metadata::broker::decode_request(body) {
+        Ok(r) if matches!(r.op, nv_stx_metadata::broker::BrokerOp::CountVersions(_)) => {
+            COUNT_CALL_BOUND
+        }
+        _ => CALL_BOUND,
+    }
+}
 /// The longest one read or write on a connection may block (an idle connection is closed after it).
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -128,17 +145,23 @@ impl BrokerListener {
                 .parent()
                 .ok_or("broker socket path has no directory")?,
         );
-        match std::fs::symlink_metadata(&dir) {
-            Ok(m) if m.file_type().is_dir() => {}
+        // the socket takes its directory's group: the bed creates mdbroker/ itself (this process's own gid), and the
+        // card's tmpfiles fragment makes it setgid nvstx-mdadmin, so the bound socket already has that group and the
+        // bind's chown is a no-op that needs no membership
+        let gid = match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_dir() => m.gid(),
             Ok(_) => return Err(format!("{} is not a directory", dir.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::DirBuilder::new()
                     .mode(0o750)
                     .create(&dir)
                     .map_err(|e| format!("create {}: {e}", dir.display()))?;
+                std::fs::symlink_metadata(&dir)
+                    .map_err(|e| format!("{}: {e}", dir.display()))?
+                    .gid()
             }
             Err(e) => return Err(format!("{}: {e}", dir.display())),
-        }
+        };
         let ids = proc_ids::current().map_err(|e| format!("process ids: {e:?}"))?;
         // the split-account rule's one uid, read once: an unreadable /etc/passwd admits only this process's own uid
         let agent_uid = std::fs::read_to_string("/etc/passwd")
@@ -154,8 +177,6 @@ impl BrokerListener {
                 ""
             }
         );
-        // the bed's group: this process's own (no nvstx-mdadmin group on the bed)
-        let gid = rustix::process::getegid().as_raw();
         let handle = bind_unix(
             &spec(),
             &BindPlan::Unix {

@@ -3470,6 +3470,98 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
+            /// q79 slice 3 (SEAM-05 ruling (a) of lane nv-stx on #2169), with `object_meta_one_sync_multi_record` on:
+            /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META v5
+            /// that lists them in order (record ID, locator, and each one's own SHA-256: FIPS 180-2 / `hashlib`
+            /// literals of "a" and "b"), before the answer; it is published in the background.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q79_a_multi_record_put_is_answered_one_sync_with_its_last_record_carrying_v5() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                const SHA_A: &str =
+                    "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+                const SHA_B: &str =
+                    "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_multi_record(true);
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let one_byte = nv_stx_object_io::pipeline::engine::EngineLimits {
+                    record_size: 1,
+                    ..RECORD_PATH
+                };
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    one_byte,
+                    &store,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let written = store.written.lock().unwrap().clone();
+                let metas = store.metas.lock().unwrap().clone();
+                let payloads: Vec<Vec<u8>> = written.iter().map(|w| w.1.clone()).collect();
+                assert_eq!(payloads, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+                assert_eq!(metas.len(), 1);
+                assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(!m.carrier_is_object && m.records.is_empty(), "a v5 carrier");
+                let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
+                assert_eq!(
+                    ids,
+                    vec![*written[0].0.as_bytes(), *written[1].0.as_bytes()]
+                );
+                let digests: Vec<String> = m.earlier.iter().map(|e| hex(&e.sha256)).collect();
+                assert_eq!(digests, vec![SHA_A.to_owned(), SHA_B.to_owned()]);
+                assert_eq!((m.logical_length, &m.etag), (3, &answered.etag));
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same
+            /// three-record PUT holds nothing and takes the synchronous publication: no record carries a mark and
+            /// nothing is answered early.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q79_with_the_key_off_a_multi_record_put_takes_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                assert!(!ack.multi_record(), "off until the start turns it on");
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let one_byte = nv_stx_object_io::pipeline::engine::EngineLimits {
+                    record_size: 1,
+                    ..RECORD_PATH
+                };
+                serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    one_byte,
+                    &store,
+                )
+                .unwrap();
+                assert!(store.metas.lock().unwrap().is_empty(), "no mark");
+                assert_eq!(store.written.lock().unwrap().len(), 3);
+                assert!(held.seen().is_empty(), "nothing answered early");
+                assert_eq!(sync.count(), 1, "the synchronous publication");
+            }
+
             /// S6.20 E3, ALLOW (SEAM-18 INV-TEL-02): unarmed, a one-sync PUT's background publication writes exactly
             /// one T1 event, whose event ID and request ID are the ones its durable OBJECT_META (v2) carries; and the
             /// request ID is the admitted request's own.
@@ -4404,6 +4496,120 @@ mod bed_rerun {
                     ..write
                 };
                 (pool, st, read, offsets)
+            }
+
+            /// C0b, end to end (XO ruling, 13 November 2026: tested through the real consumer, both ways). A start whose
+            /// scan meets a carrier with an OBJECT_META version this build cannot read (the product's own value with
+            /// its version field set to 5, as a newer build's v5 after a rollback) refuses it `PF_FORMAT_UNSUPPORTED`
+            /// and quarantines it after `POISON_ATTEMPTS`, as the product start runs (`scan_replay` under
+            /// `replay_until_done`). The product's `hold_scan_regions` then keeps the namespace's row-less records: the
+            /// product reclaimer at a zero delay unlinks none of the records on the namespace's OTHER segments (three
+            /// records of other keys stand in for the carrier's earlier records; the reclaimer's metadata has no row
+            /// for any of them). ALLOW: the same start with the carrier unforged quarantines nothing, and the same
+            /// reclaimer reclaims those records.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn c0b_a_start_that_quarantines_a_v5_carrier_keeps_the_namespaces_row_less_records() {
+                use crate::exec::bench_ack::{POISON_ATTEMPTS, replay_until_done};
+                use crate::exec::reclaim::Reclaimer;
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let crash = tagged_crash(&[]);
+                let ctx = Arc::clone(&crash.job.ctx);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                // three stand-ins of other keys, each its own record (row-less: the reclaimer's metadata names none)
+                let stand_ins: Vec<(RecordId, Vec<u8>)> = (1..=3u8)
+                    .map(|k| {
+                        let mut n = m.clone();
+                        n.key = vec![b'e', b'0' + k];
+                        n.generation[15] ^= k;
+                        n.commit_id[15] ^= k;
+                        let mut id = *main_id.as_bytes();
+                        id[14] ^= k;
+                        (RecordId::from_bytes(id).unwrap(), n.encode().unwrap())
+                    })
+                    .collect();
+                let mut v5 = v.clone();
+                v5[8..10].copy_from_slice(&5u16.to_le_bytes());
+                assert!(
+                    ObjectMetaV1::decode(&v5).is_err(),
+                    "harness: this build cannot read it"
+                );
+                for forged in [true, false] {
+                    let carrier: &[u8] = if forged { &v5 } else { &v };
+                    let mut records: Vec<(RecordId, &[u8])> =
+                        stand_ins.iter().map(|(id, b)| (*id, &b[..])).collect();
+                    records.push((main_id, carrier));
+                    let tag = if forged { "c0b-v5" } else { "c0b-ok" };
+                    let (_pool, st, read, at) = real_carriers_on(&crash.store, &records, tag, 4);
+                    let carrier_segment = at[3].0;
+                    let elsewhere: Vec<RecordId> = stand_ins
+                        .iter()
+                        .zip(&at)
+                        .filter(|(_, a)| a.0 != carrier_segment)
+                        .map(|((id, _), _)| *id)
+                        .collect();
+                    assert!(
+                        !elsewhere.is_empty(),
+                        "harness: {tag}: a stand-in sits on another segment than the carrier"
+                    );
+                    let mut attempts = 0u32;
+                    let scan = replay_until_done(
+                        |q| {
+                            attempts += 1;
+                            crate::exec::serve::scan_replay(&st, &read, &crash.live.scope, q)
+                        },
+                        |_| std::time::Duration::from_micros(50),
+                    );
+                    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+                    crate::exec::serve::hold_scan_regions(&reclaim, &crash.live.scope, &scan);
+                    if forged {
+                        assert_eq!(
+                            attempts,
+                            POISON_ATTEMPTS + 1,
+                            "{tag}: quarantined after the refusals"
+                        );
+                        assert_eq!(
+                            scan.quarantined.len(),
+                            1,
+                            "{tag}: the v5 carrier is quarantined"
+                        );
+                    } else {
+                        assert_eq!((attempts, scan.quarantined.len()), (1, 0), "{tag}");
+                    }
+                    reclaim.note(&ctx, *read.capability.as_bytes());
+                    let md = crate::exec::audit_sealer::run_tests::Mem::default();
+                    let sweep = StoreScope {
+                        ops: StoreOps::RECLAIM,
+                        ..read.clone()
+                    };
+                    let mut unlinked = 0;
+                    for _ in 0..4 {
+                        unlinked += block_on(
+                            reclaim.run_once(&md, &st, |_, _| vec![(read.clone(), sweep.clone())]),
+                        )
+                        .unlinked_segments;
+                    }
+                    let on: Vec<RecordId> = block_on(st.scan_segments(&read))
+                        .unwrap()
+                        .iter()
+                        .flat_map(|g| g.records.iter().map(|r| r.record_id))
+                        .collect();
+                    if forged {
+                        assert_eq!(unlinked, 0, "{tag}: nothing unlinked");
+                        assert!(
+                            elsewhere.iter().all(|id| on.contains(id)),
+                            "{tag}: every row-less record on another segment survives the delay"
+                        );
+                    } else {
+                        assert!(unlinked > 0, "{tag}: the sweep runs");
+                        assert!(
+                            elsewhere.iter().all(|id| !on.contains(id)),
+                            "{tag}: with no quarantine those records are reclaimed"
+                        );
+                    }
+                }
             }
 
             /// One start attempt's result: the replay's counts, and from the scan the quarantined regions, the carriers
@@ -6024,6 +6230,264 @@ mod bed_rerun {
                         );
                     }
                 }
+            }
+
+            /// q79 C7 (XO ruling of 13 November 2026: paged two-sync parts reachable from S3). ALLOW: an UploadPart of 63
+            /// records (1,000 bytes in 16-byte records: four leaf pages of 16, 16, 16 and 15; paging is by record count,
+            /// and the fixture's oracle-signed stage token binds [0, 1024), so the 128 MiB shape is the C9 bed run's)
+            /// through the REAL `route_put_with` (exec admit, permit, the two-sync part commit through the REAL
+            /// `MdPublisher` over the in-memory store) on six real CP-014 pools is answered `PartStaged` only once its
+            /// part row is committed. The pools are then reopened from disk (a restart after
+            /// the ack: nothing in memory survives but the metadata store), the upload is completed over that part, and
+            /// the object's GET reads the part back byte for byte (oracle: the body itself). DENY (the leaf bound): a
+            /// part whose leaves would not fit one Interior root is refused at accept with `ERR_UNSUPPORTED` before any
+            /// byte; PRESERVE: one at the bound is accepted.
+            #[test]
+            fn c7_a_paged_two_sync_part_round_trips_through_complete_and_get_after_a_restart() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::multipart::{MultipartPart, UploadState};
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::multipart::{
+                    CompleteAudit, CompleteRequest, ListedPart, UploadRequest, complete_upload,
+                    create_upload,
+                };
+
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, read_back, route_wiring,
+                };
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 1000;
+                const WINDOW: usize = 256;
+                let body: Vec<u8> = (0..LEN).map(|i| ((i % 251) ^ (i >> 20)) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                {
+                    let k = bucket_key.encode_in(&ns(A)).unwrap();
+                    let v = encode_owned(&ns(A), &k, &record).unwrap();
+                    policy.insert(k, v);
+                }
+                bed_view::with_upload(&mut policy, UploadState::Initiated, 0);
+                // the metadata store: the bucket (unversioned, Active) and its initiated upload, as CreateBucket and
+                // CreateMultipartUpload write them
+                let mem = Mem::default();
+                let c = ctx();
+                {
+                    let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                rt.block_on(create_upload(
+                    &mem,
+                    &UploadRequest {
+                        ctx: &c,
+                        bucket,
+                        key: &key,
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                        generation: InternalGenerationId::from_bytes(raw(0x71)).unwrap(),
+                        commit_id: tid(0x72),
+                        now_ns: 1,
+                        placement_generation: 1,
+                        checksum_alg: 0,
+                        handoff_event_id: tid(0x74),
+                        versioning: None,
+                        retention_time: None,
+                    },
+                ))
+                .expect("harness: the upload is Initiated");
+                // the part through the exec PUT arm, two-sync (no bench start)
+                let bed = six_pools("c7-paged-part");
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(policy, &stand_ins);
+                let mut fx = Fx::from(spec());
+                let g = reserve_write(&mut fx, A, 1);
+                let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
+                let a = admitted(fx.admit(&env, fx.at(1)));
+                let (set, home, _, _) = route_wiring(&bed, &a.ctx, 1, false);
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                for (i, w) in body.chunks(WINDOW).enumerate() {
+                    s.inbox.push_back(ev(Event::WindowPosted(px::WindowPosted {
+                        seq: i as u32,
+                        logical_offset: (i * WINDOW) as u64,
+                        len: w.len() as u32,
+                        window: w.to_vec(),
+                        crc32c: nv_stx_format::crc32c::crc32c(w),
+                    })));
+                }
+                s.inbox.extend([
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: LEN as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = crate::exec::route_put::MdPublisher(
+                    &mem,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    nv_stx_kernel::resources::metering::Metering::Disabled,
+                );
+                let meters = PutMeters::default();
+                let (done, log) = captured_log(|| {
+                    route_put_with(
+                        PutArgs {
+                            session: &fx.s,
+                            admitted: a,
+                            lb: lb_peer(),
+                            lb_admission: lb_service().admission,
+                            reads: &reads,
+                            store: set,
+                            scope: home,
+                            reclaim: None,
+                            stripe: None,
+                            ec: None,
+                            publisher: &publisher,
+                            rt: rt.handle(),
+                            keys: &KeyProviderHandle::Absent,
+                            meters: &meters,
+                            live: None,
+                            limits: EngineLimits {
+                                record_size: 16,
+                                ..RECORD_PATH
+                            },
+                            quota_ceilings: &QuotaCeilingCache::default(),
+                            bench: None,
+                            stamp: crate::stamp::tests::ANY,
+                            early_windows: 0,
+                            pre_publish: None,
+                            put_inspect: None,
+                            part_ready: None,
+                            put_zero_copy: false,
+                        },
+                        &mut s,
+                        Seq(0xC1),
+                    )
+                });
+                let done = done
+                    .unwrap_or_else(|f| panic!("{:?} {}; log: {log}", f.status, f.error.code()));
+                let Some(px::outcome::Kind::PartStaged(staged)) =
+                    done.outcome.as_ref().and_then(|o| o.kind.as_ref())
+                else {
+                    panic!("not PartStaged: {done:?}");
+                };
+                assert_eq!(staged.part_number, 2);
+                let pages =
+                    mem.rows_of::<nv_stx_metadata::records::record_directory::ManifestPageBody>();
+                assert_eq!(pages.len(), 5, "four leaf pages and the Interior root");
+                // answered after its commit: the part row is there when the answer is
+                assert_eq!(
+                    mem.rows_of::<MultipartPart>().len(),
+                    1,
+                    "the part row committed"
+                );
+                // a restart after the ack: the pools as they are on disk
+                let bed = bed.reopen();
+                let generation = InternalGenerationId::from_bytes(raw(0x75)).unwrap();
+                let parts = [ListedPart {
+                    part_number: 2,
+                    etag: &staged.etag,
+                    checksum_alg: 0,
+                    checksum: &[],
+                }];
+                let out = rt
+                    .block_on(complete_upload(
+                        &mem,
+                        &CompleteRequest {
+                            ctx: &c,
+                            bucket,
+                            key: &key,
+                            upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                            generation,
+                            commit_id: tid(0x76),
+                            manifest_id: tid(0x77),
+                            parts: &parts,
+                            committed_at_ns: 2,
+                            placement_generation: 1,
+                            handoff_event_id: tid(0x78),
+                            committed_event_id: None,
+                            audit: CompleteAudit {
+                                audit_event_id: tid(0x79),
+                                outbox_event_id: tid(0x7A),
+                            },
+                            metadata: None,
+                            gated: None,
+                            gate: None,
+                            versioning: None,
+                            retention_time: None,
+                        },
+                    ))
+                    .expect("the Complete over the paged part commits");
+                assert_eq!(out.logical_length, LEN as u64);
+                let rows = Mem::default();
+                *rows.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                let (got, e) = rt.block_on(read_back(&bed, rows, KEY, LEN as u64, &[]));
+                assert!(e.is_none(), "{e:?}");
+                assert!(got == body, "{} bytes back, not the part's", got.len());
+                // DENY / PRESERVE: the leaf bound accept applies (16-byte records: one leaf per 256 bytes); the
+                // fixture's tokens bind [0, 1024), so it is asked directly
+                use crate::exec::put::part_leaves_admitted;
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let bound = (nv_stx_object_io::pipeline::publication::MAX_PART_LEAVES * 256) as u64;
+                assert!(part_leaves_admitted(bound, &limits), "at the bound");
+                assert!(!part_leaves_admitted(bound + 1, &limits), "past the bound");
+                assert!(
+                    part_leaves_admitted(5 << 30, &EngineLimits::DEFAULT),
+                    "S3's 5 GiB part at the product's record size"
+                );
             }
 
             /// E3b-2 HIGH fix: what a background publication was asked to publish, recorded on entry (before any hold):
@@ -8662,6 +9126,78 @@ mod bed_rerun {
                 }
             }
 
+            /// q79 slice 3 (SEAM-05 ruling (a) condition 4): a held LAST record whose carrier write fails its
+            /// `fdatasync` leaves the mark's durability unknown, so the PUT is never refused definitely for the write
+            /// itself: the route withdraws the commit through its marker, and a withdrawal that cannot settle answers
+            /// outcome-unknown with the PUT's `CommitId` (ERR_OUTCOME_UNKNOWN class, `IO_COMMIT_AMBIGUOUS`); one that
+            /// settles (`Withdrawn`) is a definite refusal. Either way nothing is answered early or published.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn q79_a_failed_carrier_sync_answers_outcome_unknown_until_withdrawn() {
+                for mark in [Mark::Absent, Mark::Withdrawn] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(true);
+                    let sync = Pub::new(Then::Ambiguous(mark));
+                    let store = MemStore::default();
+                    store
+                        .fail_marked
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let one_byte = nv_stx_object_io::pipeline::engine::EngineLimits {
+                        record_size: 1,
+                        ..RECORD_PATH
+                    };
+                    let f = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        one_byte,
+                        &store,
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        store.written.lock().unwrap().len(),
+                        2,
+                        "the earlier records"
+                    );
+                    assert!(
+                        store.metas.lock().unwrap().is_empty(),
+                        "no carrier became durable"
+                    );
+                    let reconciled: Vec<CommitId> =
+                        sync.reads.borrow().iter().map(|r| r.4).collect();
+                    assert_eq!(
+                        reconciled.len(),
+                        1,
+                        "{mark:?}: the commit is withdrawn once"
+                    );
+                    if matches!(mark, Mark::Absent) {
+                        assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                        assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                        assert_eq!(f.error.effect(), Effect::Unknown);
+                        assert_eq!(
+                            f.error.reconcile(),
+                            Some(&ReconcileRef::Commit {
+                                commit_id: u128::from_be_bytes(*reconciled[0].as_bytes()),
+                            })
+                        );
+                    } else {
+                        assert_eq!(f.status, RpcStatus::Internal, "settled: a definite refusal");
+                    }
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert!(
+                        held.seen().is_empty(),
+                        "{mark:?}: no background publication"
+                    );
+                    assert_eq!(sync.count(), 0);
+                }
+            }
+
             /// An eligible one-sync PUT over `store` whose step after the marked write fails (the caller arms the
             /// fault): its answer, and the `CommitId` its durable mark carries.
             #[cfg(feature = "bed-config-source")]
@@ -10791,7 +11327,7 @@ mod bed_rerun {
                 let mut fx = Fx::std();
                 let data = MemStore::default();
                 let mut put = open_part(&mut fx, &data);
-                assert!(put.defer_for_bench(), "the part's one record is held");
+                assert!(put.defer_for_bench(false), "the part's one record is held");
                 send(&fx, &mut put, b"abc");
                 assert!(put.early_eligible());
                 let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
@@ -10838,7 +11374,7 @@ mod bed_rerun {
                     let mut fx = Fx::std();
                     let data = MemStore::default();
                     let mut put = open_part(&mut fx, &data);
-                    assert!(put.defer_for_bench());
+                    assert!(put.defer_for_bench(false));
                     send(&fx, &mut put, b"abc");
                     let p = part_permit(2);
                     let early = bed_view::block(put.permit_early(
@@ -12449,7 +12985,7 @@ mod part_ready_gate {
         let store = MemStore::default();
         let mut put = open_part(&mut fx, &store);
         assert!(
-            put.defer_for_bench(),
+            put.defer_for_bench(false),
             "harness: the part's one record is held"
         );
         put.set_part_ready(gate.map(|gate| PrePublishGate {

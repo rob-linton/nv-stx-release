@@ -35,6 +35,33 @@ pub(crate) static COMPLETE_TWO_SYNC: AtomicU64 = AtomicU64::new(0);
 /// Completes answered after their carrier's fdatasync, before their publication. Process-wide.
 pub(crate) static COMPLETE_EARLY: AtomicU64 = AtomicU64::new(0);
 
+/// q120 (operator ruling, 13 November 2026: "Interim + make C8d urgent"; nv-stx's SEAM-05 GATE): one-sync Completes a
+/// bed with other than exactly one storage node sent to two-sync. Process-wide; the metric
+/// `nvstx_multipart_complete_multi_holder_total` once the telemetry seam registers it.
+pub(crate) static COMPLETE_MULTI_HOLDER: AtomicU64 = AtomicU64::new(0);
+
+/// q120 (the interim until q79 C8d, "cross-node pending-Complete visibility"): whether a Complete may take the one-sync
+/// path on a start whose source names `holders` storage nodes (`ExecSource::window_source`; `None` when it names none).
+/// A one-sync Complete's pinned ASSEMBLY lives only in its carrier until the background publication, and another node's
+/// CP-017 cannot see that pending Complete (q79 C8a review, HIGH): so only exactly ONE holder answers one-sync. Fail
+/// closed: none, an unknown count or more than one takes two-sync, which records the completion before its answer. The
+/// client never sees a refusal; only the mode falls back (counted in [`COMPLETE_MULTI_HOLDER`]).
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(dead_code, reason = "the one-sync Complete arm is bed-only")
+)]
+pub(crate) fn one_sync_single_holder(holders: Option<usize>) -> bool {
+    if holders == Some(1) {
+        return true;
+    }
+    COMPLETE_MULTI_HOLDER.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        holders = ?holders,
+        "q120: a Complete on other than exactly one storage node takes two-sync"
+    );
+    false
+}
+
 /// SEAM-21 INV-ADM-02 (#1743 over q87 MP2b): whether a Complete into `key`'s bucket may take the one-sync path. A
 /// limited bucket's Complete is charged in its own transaction (`multipart::complete_upload`, R7), which the one-sync
 /// publication never runs, and is answered only after that charge. So only a bucket read as unlimited (fresh in
@@ -190,6 +217,8 @@ pub(crate) fn complete_early(
         complete: Some(MetaComplete {
             upload_id: *req.upload_id.as_bytes(),
         }),
+        earlier: Vec::new(),
+        chain: None,
     };
     // a meta the codec refuses (a field past its bound) has written nothing: two-sync, as a PUT whose meta will not fit
     let Ok(meta) = meta.encode() else {
@@ -250,6 +279,8 @@ pub(crate) fn complete_early(
             upload_id: req.upload_id,
             root_page,
             logical_length,
+            // the caller attaches its hold (`SessionExec::complete_one_sync`)
+            pending: None,
         }),
     };
     EarlyComplete::Acked(

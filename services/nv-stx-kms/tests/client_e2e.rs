@@ -5,8 +5,11 @@
 //! The bed, per test: a fresh state directory written by the development genesis (`src/test_fixtures.rs`, the same
 //! fixture `serve`'s in-crate tests use, included here by `#[path]`: the unseal manifest and the SEAM-22 state store), a
 //! real development root (`nv_stx_identity::cert::dev_root::DevRoot`) issuing the KMS leaf (`role/kms` on the genesis
-//! node) and the storage client leaf, and the binary (`CARGO_BIN_EXE_nv-stx-kms`) started with `serve`'s own command
-//! line, its officer share on an inherited descriptor (`--share-fd 3`, opened by the shell that execs it; SEAM-22
+//! node) and the storage client leaf, a fixture SEAM-13 admission-signer member (`AdmissionFixture`: its §3.15a signers
+//! file names it, and it signs the storage client's kind-2 decision for the `kms` audience, bound to the client
+//! leaf's SPKI, in the development root's trust domain and the genesis node's cluster), and the binary
+//! (`CARGO_BIN_EXE_nv-stx-kms`) started with `serve`'s own command line (`--admission-*` naming that signers file),
+//! its officer share on an inherited descriptor (`--share-fd 3`, opened by the shell that execs it; SEAM-22
 //! INV-KMS-13), ready once it sends `READY=1` on a test-owned `NOTIFY_SOCKET`.
 //!
 //! Oracles: the genesis's IDs (what the store serve unseals holds), the IANA code points of the negotiated TLS values,
@@ -31,6 +34,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,13 +42,23 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use nv_stx_errors::err;
 use nv_stx_identity::cert::IssueTime;
-use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_svc_uri, pop_message};
+use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_cluster, dev_svc_uri, pop_message};
+use nv_stx_identity::decision::{
+    DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
+};
+use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_kms_client::filter::{ClientRoleFilter, FilterError};
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
-use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
+use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::KeySelector;
-use nv_stx_kms_proto::messages::{NODE_MODE_DEVELOPMENT, VERSION_STATE_ACTIVE};
+use nv_stx_kms_proto::messages::{
+    NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION, VERSION_STATE_ACTIVE,
+};
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode};
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::ServiceRole;
@@ -52,7 +66,9 @@ use nv_stx_types::id::{InstanceId, KeyId, NodeId};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, Error as TlsError};
 
-use test_fixtures::{DEV, Fixture, Genesis, Scratch, genesis, pem, random16, write_file};
+use test_fixtures::{
+    AdmissionFixture, DEV, Fixture, Genesis, Scratch, genesis, pem, random16, write_file,
+};
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
 const TLS13: u16 = 0x0304;
@@ -173,11 +189,22 @@ struct Bed {
     socket: PathBuf,
     client_chain: Vec<CertificateDer<'static>>,
     client_key: PrivateKeyDer<'static>,
+    /// The fixture admission signer serve's signers file names (whether or not serve was given it).
+    adm: AdmissionFixture,
+    /// SHA-256 of the client leaf's SPKI, read from the issued certificate.
+    client_spki_sha256: [u8; 32],
+    /// The storage client's valid decision: what every admitted HELLO presents.
+    admission: Vec<u8>,
     _serve: Serve,
 }
 
 /// A genesis'd state store (`g`), the development root's leaves, and `nv-stx-kms serve` unsealed, bound and ready.
 fn bed(tag: &str, g: Genesis) -> Bed {
+    bed_with(tag, g, true)
+}
+
+/// [`bed`], with serve given the admission inputs (`signers`) or none (every HELLO refused).
+fn bed_with(tag: &str, g: Genesis, signers: bool) -> Bed {
     let scratch = Scratch::new(tag);
     let dir = scratch.0.clone();
     let mkdir = |name: &str| {
@@ -227,6 +254,26 @@ fn bed(tag: &str, g: Genesis) -> Bed {
         .unwrap();
     // this process's uid and gid, as the kernel records them on a directory it created
     let own = fs::metadata(&dir).unwrap();
+    // the admission signer of the development root's domain and the genesis node's cluster, its signers file, and
+    // the storage client's decision bound to the client leaf (SEAM-13 §3.10, §3.15a)
+    let cluster = *dev_cluster(&node).unwrap().as_bytes();
+    let adm = AdmissionFixture::new(root.trust_domain(), cluster);
+    let signers_file = dir.join("signers.cbor");
+    write_file(&signers_file, &adm.signers_file(), 0o644);
+    let client_spki_sha256 = leaf_spki_sha256(client_leaf.cert_der.as_ref()).unwrap();
+    let admission = adm.service(fixture.node, ServiceRole::Storage, client_spki_sha256);
+    let cluster_hex: String = cluster.iter().map(|b| format!("{b:02x}")).collect();
+    let mut admission_args: Vec<std::ffi::OsString> = Vec::new();
+    if signers {
+        admission_args.extend([
+            "--admission-signers".into(),
+            signers_file.clone().into(),
+            "--admission-trust-domain".into(),
+            root.trust_domain().into(),
+            "--admission-cluster-id".into(),
+            cluster_hex.into(),
+        ]);
+    }
     // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor, never as an argument: the shell
     // opens the share file onto descriptor 3 and execs the binary in its place (as tests/backup_export_cli.rs does)
     let child = Command::new("/bin/sh")
@@ -251,6 +298,7 @@ fn bed(tag: &str, g: Genesis) -> Bed {
         .args(["--client-group", &group_name(own.gid())])
         .arg("--socket")
         .arg(&socket)
+        .args(&admission_args)
         .env("NOTIFY_SOCKET", &notify_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -294,6 +342,9 @@ fn bed(tag: &str, g: Genesis) -> Bed {
         socket,
         client_chain: vec![client_leaf.cert_der],
         client_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key)),
+        adm,
+        client_spki_sha256,
+        admission,
         _serve: serve,
     }
 }
@@ -311,7 +362,7 @@ impl Bed {
             expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
                 .unwrap(),
             chain: self.client_chain.clone(),
-            key: self.client_key.clone_key(),
+            key: self.client_key.clone_key().into(),
             io_timeout: Duration::from_secs(10),
             call_deadline_ms: 5_000,
         }
@@ -326,7 +377,7 @@ impl Bed {
             node_id: self.node(),
             instance_id: InstanceId::from_bytes(f.instance).unwrap(),
             instance_generation: 1,
-            admission_result: b"development-admission".to_vec(),
+            admission_result: self.admission.clone(),
             node_mode: NODE_MODE_DEVELOPMENT,
             development_epoch: 1,
             software_digest: [7u8; 32],
@@ -377,7 +428,8 @@ fn refused(r: Result<Lease, ClientError>) -> (KeyStatus, u32) {
 // ---------------------------------------------------------------------------------------------------------------
 // tests
 
-/// ALLOW: a storage client acquires an `object-record` lease from serve. The lease names the genesis's authority,
+/// ALLOW: a storage client presenting its signed SEAM-13 service decision (audience `kms`, bound to its leaf) acquires
+/// an `object-record` lease from serve. The lease names the genesis's authority,
 /// domain, key and its one active version, the requested ops and pool mode, the genesis store's term as the stamp term,
 /// the genesis member and the entry after genesis's (serve's first recorded lease), policy generation 1 and the
 /// store's revocation sequence 0; a TTL above the policy is clamped by serve to 900 s, and the deadline is the first
@@ -460,6 +512,68 @@ fn e2e_storage_client_acquires_a_lease_from_serve() {
         "serve's entry log spans sessions"
     );
     assert_ne!(third.lease_id(), second.lease_id());
+}
+
+/// The session `connect` refused, as serve's raw `SESSION_ERROR` status.
+fn session_closed(r: Result<KmsSession, ClientError>) -> u32 {
+    match r {
+        Err(ClientError::SessionClosed(status)) => status,
+        Err(other) => panic!("expected serve's SESSION_ERROR, got {other:?}"),
+        Ok(_) => panic!("serve admitted the session"),
+    }
+}
+
+/// SEAM-22 INV-KMS-39 against the real binary. DENY: serve refuses at HELLO, with `SESSION_ERROR`
+/// `DENIED_ADMISSION`, a storage client presenting arbitrary bytes, a decision signed by a member its signers file
+/// does not name, a decision bound to another key than the client's leaf, and an lb decision on a storage HELLO; a
+/// serve started without admission inputs refuses the valid decision too. ALLOW (PRESERVE): the valid decision on the
+/// same serve acquires a lease at the entry after genesis's, so the refused sessions recorded nothing.
+#[test]
+fn e2e_serve_refuses_an_unverified_admission_at_hello() {
+    let b = bed("e2e-deny-admission", DEV);
+    let node = b.fixture.node;
+    let spki = b.client_spki_sha256;
+    let stranger = AdmissionFixture::new(&b.adm.trust_domain, b.adm.cluster_id);
+    let denied = u32::from(KeyStatus::DeniedAdmission.code());
+    for (case, decision) in [
+        ("arbitrary bytes", b"development-admission".to_vec()),
+        (
+            "a signer not in the signers file",
+            stranger.service(node, ServiceRole::Storage, spki),
+        ),
+        (
+            "bound to another key",
+            b.adm.service(node, ServiceRole::Storage, [0x5a; 32]),
+        ),
+        (
+            "an lb decision on a storage HELLO",
+            b.adm.service(node, ServiceRole::Lb, spki),
+        ),
+    ] {
+        let mut hello = b.hello(KmsClientRole::Storage);
+        hello.admission_result = decision;
+        assert_eq!(
+            session_closed(KmsSession::connect(&b.client(), hello)),
+            denied,
+            "{case}"
+        );
+    }
+    // PRESERVE
+    let granted = b.acquire_once(KeySelector::CurrentForWrite).unwrap();
+    assert_eq!(
+        granted.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
+    // a serve without admission inputs refuses the valid decision (fail closed)
+    let closed = bed_with("e2e-deny-no-signers", DEV, false);
+    assert_eq!(
+        session_closed(KmsSession::connect(
+            &closed.client(),
+            closed.hello(KmsClientRole::Storage)
+        )),
+        denied
+    );
 }
 
 /// DENY, decided by serve: requests the client's role filter passes (storage, `object-record`, WRAP|UNWRAP) but serve's
@@ -570,6 +684,305 @@ fn e2e_lb_without_ingress_never_reaches_serve() {
     let granted = b.acquire_once(KeySelector::CurrentForWrite).unwrap();
     assert_eq!(
         granted.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// KeyProviderHandle::Present (WP-M0-20 task 4c): storage's real `[kms]` path. Every provider below is built the way
+// storage builds it: its decision passes storage's own load check (audience `peers`, bound to its leaf), the HELLO
+// comes from `ProviderHello::storage` with that verified decision's mode and development epoch, and the client key signs
+// in a role key store. Nothing here sets a node mode by hand.
+
+/// What storage reads from its decision at load: the bed load check (SEAM-13 §3.15a: audience `peers`, `adm`'s member
+/// key, bound to the client leaf, development decisions allowed) on `cose`, and the verified decision's mode and
+/// development epoch.
+fn storage_reads(adm: &AdmissionFixture, cose: &[u8], spki: [u8; 32]) -> (DecisionMode, u64) {
+    let (member_id, point) = adm.member_key();
+    let keys = [MemberKey {
+        member_id,
+        public_key: &point,
+    }];
+    let never = |_: &[u8; 16], _: u64| false;
+    let v = verify_decision(
+        cose,
+        &VerifyContext {
+            trust_domain: &adm.trust_domain,
+            cluster_id: adm.cluster_id,
+            audience: "peers",
+            expected_kind: DecisionKind::Service,
+            now_ms: now_s() * 1_000,
+            member_keys: &keys,
+            require_production: false,
+            is_revoked: &never,
+            presented_spki_sha256: Some(spki),
+        },
+    )
+    .expect("storage's own load check accepts its decision");
+    let terms = v.decision.service.expect("a service decision");
+    (v.decision.common.mode, terms.development_epoch)
+}
+
+/// Storage's decision as the bed mints it (`bed-admission-fixtures --audience-for storage=kms`) and the verifier does:
+/// a development decision in the bed's dev-* domain for `peers` and `kms`, bound to the client leaf. `edit` changes it
+/// for a DENY case before it is signed by `adm`.
+fn storage_decision(
+    b: &Bed,
+    adm: &AdmissionFixture,
+    edit: impl FnOnce(&mut nv_stx_identity::decision::AdmissionDecision),
+) -> Vec<u8> {
+    let mut d = adm.decision(b.fixture.node, ServiceRole::Storage, b.client_spki_sha256);
+    d.common.audience = vec!["peers".to_owned(), "kms".to_owned()];
+    edit(&mut d);
+    adm.sign(&d)
+}
+
+impl Bed {
+    /// Storage's HELLO inputs for `cose`, through storage's builder on what its load check verified.
+    fn storage_hello(&self, adm: &AdmissionFixture, cose: Vec<u8>) -> ProviderHello {
+        let (mode, epoch) = storage_reads(adm, &cose, self.client_spki_sha256);
+        let h = self.hello(KmsClientRole::Storage);
+        ProviderHello::storage(
+            h.node_id,
+            h.instance_id,
+            h.instance_generation,
+            cose,
+            mode,
+            epoch,
+        )
+        .unwrap()
+    }
+
+    /// Storage's provider on `socket` for `hello`: the client leaf with its key behind a role key store's signer (the
+    /// key never leaves the store).
+    fn provider(&self, socket: PathBuf, hello: ProviderHello) -> KeyProviderHandle {
+        let PrivateKeyDer::Pkcs8(pkcs8) = &self.client_key else {
+            panic!("harness: a PKCS#8 client key");
+        };
+        let store = Pkcs8KeyStore::from_pem(
+            "storage-service",
+            pem("PRIVATE KEY", pkcs8.secret_pkcs8_der()).as_bytes(),
+        )
+        .unwrap();
+        let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(store);
+        let mut cfg = self.client();
+        cfg.socket = socket;
+        cfg.key = ClientKey::Signer(Arc::new(
+            KeyStoreTlsKey::new(store, "storage-service").unwrap(),
+        ));
+        KeyProviderHandle::Present(Arc::new(KmsProvider::new(cfg, hello)))
+    }
+
+    /// Storage's provider for its bed decision (audience `peers` and `kms`, development).
+    fn storage_provider(&self) -> KeyProviderHandle {
+        let cose = storage_decision(self, &self.adm, |_| {});
+        self.provider(self.socket.clone(), self.storage_hello(&self.adm, cose))
+    }
+}
+
+fn present(h: &KeyProviderHandle) -> &KmsProvider {
+    match h {
+        KeyProviderHandle::Present(p) => p,
+        other => panic!("expected a Present handle, got {other:?}"),
+    }
+}
+
+/// ALLOW (keys: SEAM-15 §3.9 `Present`, SEAM-22 INV-KMS-39). Storage's real HELLO: its bed decision (development, dev-*
+/// domain, audience `peers` and `kms`) passes storage's own load check, and `ProviderHello::storage` derives
+/// `NODE_MODE_DEVELOPMENT` and the decision's epoch from it. The real `serve` admits it: `acquiring` before the probe,
+/// `ready` after it, and a lease on the probed scope's session is serve's first recorded lease (the entry after
+/// genesis's). A key-using (selected) request is still refused, `PurposeNotImplemented`, because no consumer exists
+/// yet; an unselected one proceeds with no key call.
+#[test]
+fn e2e_storage_key_provider_is_admitted_by_serve() {
+    let b = bed("e2e-provider-allow", DEV);
+    let scope = b.fixture.scope;
+    let hello = b.storage_hello(&b.adm, storage_decision(&b, &b.adm, |_| {}));
+    assert_eq!(
+        (hello.node_mode, hello.development_epoch),
+        (NODE_MODE_DEVELOPMENT, 1),
+        "the verified decision's mode and epoch"
+    );
+    let keys = b.provider(b.socket.clone(), hello);
+    assert_eq!(keys.status(), DataKmsStatus::Acquiring);
+    assert_eq!(present(&keys).probe(&scope), Ok(()));
+    assert_eq!(keys.status(), DataKmsStatus::Ready);
+    assert_eq!(keys.status().as_str(), "ready");
+    let lease = present(&keys)
+        .acquire(
+            &scope,
+            &mut b.request(KeySelector::CurrentForWrite, 600_000),
+            [1u8; 32],
+            &clock(),
+        )
+        .unwrap();
+    assert_eq!(*lease.key().domain(), b.fixture.domain);
+    assert_eq!(
+        lease.stamp().commit_index(),
+        b.applied + 1,
+        "serve's first recorded lease, on the probed session"
+    );
+    assert_eq!(keys.admit(true), Err(KeyError::PurposeNotImplemented));
+    assert_eq!(keys.admit(false), Ok(()));
+}
+
+/// The provider's fail-closed answers once its connect or HELLO failed with `why`.
+fn assert_fails_closed(b: &Bed, keys: &KeyProviderHandle, why: Unavailable, case: &str) {
+    let scope = b.fixture.scope;
+    assert_eq!(
+        present(keys).probe(&scope),
+        Err(KeyError::AuthorityUnavailable),
+        "{case}"
+    );
+    let status = keys.status();
+    assert_eq!(status, DataKmsStatus::Unavailable(why), "{case}");
+    assert_eq!(
+        (status.as_str(), status.reason()),
+        ("unavailable", Some(why.as_str())),
+        "{case}"
+    );
+    // a lease request fails closed with the KeyError, never a raw session error and never another path
+    match present(keys).acquire(
+        &scope,
+        &mut b.request(KeySelector::CurrentForWrite, 600_000),
+        [1u8; 32],
+        &clock(),
+    ) {
+        Err(ClientError::Key(KeyError::AuthorityUnavailable)) => {}
+        other => panic!("{case}: expected AuthorityUnavailable, got {other:?}"),
+    }
+    assert_eq!(
+        keys.admit(true),
+        Err(KeyError::AuthorityUnavailable),
+        "{case}"
+    );
+    assert_eq!(
+        keys.admit(false),
+        Ok(()),
+        "{case}: the raw path needs no key"
+    );
+}
+
+/// DENY (keys). Storage's real HELLO is not admitted, and every lease or key request fails closed with
+/// `AuthorityUnavailable`:
+/// - a decision listing only `peers` (storage's load check accepts it, serve refuses it for the `kms` audience:
+///   `not_admitted`), which proves the audience matters;
+/// - a decision bound to another key than storage's leaf (`not_admitted`);
+/// - a serve started without admission signers (`not_admitted`);
+/// - a socket nothing listens on (`unreachable`).
+///
+/// PRESERVE: storage's valid provider on the same serve then gets serve's first recorded lease, so the refused sessions
+/// recorded none.
+#[test]
+fn e2e_storage_key_provider_fails_closed_when_not_admitted_or_unreachable() {
+    let b = bed("e2e-provider-deny", DEV);
+    let peers_only = storage_decision(&b, &b.adm, |d| {
+        d.common.audience = vec!["peers".to_owned()];
+    });
+    assert_fails_closed(
+        &b,
+        &b.provider(b.socket.clone(), b.storage_hello(&b.adm, peers_only)),
+        Unavailable::NotAdmitted,
+        "a decision for the peers audience only",
+    );
+    // bound to another key: storage's load check would refuse it, so its HELLO inputs are built from a valid decision
+    // and only the bytes it presents are swapped
+    let mut other_spki = b.storage_hello(&b.adm, storage_decision(&b, &b.adm, |_| {}));
+    other_spki.admission_result = storage_decision(&b, &b.adm, |d| {
+        if let Some(s) = d.service.as_mut() {
+            s.service_key_spki_sha256 = [0x5a; 32];
+        }
+    });
+    assert_fails_closed(
+        &b,
+        &b.provider(b.socket.clone(), other_spki),
+        Unavailable::NotAdmitted,
+        "a decision for another SPKI",
+    );
+    let unsigned = bed_with("e2e-provider-deny-no-signers", DEV, false);
+    assert_fails_closed(
+        &unsigned,
+        &unsigned.storage_provider(),
+        Unavailable::NotAdmitted,
+        "a serve with no admission signers",
+    );
+    let cose = storage_decision(&b, &b.adm, |_| {});
+    assert_fails_closed(
+        &b,
+        &b.provider(
+            b.scratch.0.join("no-kms.sock"),
+            b.storage_hello(&b.adm, cose),
+        ),
+        Unavailable::Unreachable,
+        "an unreachable socket",
+    );
+    // PRESERVE
+    let keys = b.storage_provider();
+    let lease = present(&keys)
+        .acquire(
+            &b.fixture.scope,
+            &mut b.request(KeySelector::CurrentForWrite, 600_000),
+            [1u8; 32],
+            &clock(),
+        )
+        .unwrap();
+    assert_eq!(
+        lease.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
+    assert_eq!(keys.status(), DataKmsStatus::Ready);
+}
+
+/// DENY (SEAM-22 INV-KMS-27: the colocated development KMS never admits a production node). Storage with a
+/// production-mode decision (a `prod` trust domain, the only place one exists; it passes storage's load check against
+/// its signer) builds a HELLO with `NODE_MODE_PRODUCTION` and epoch 0 through `ProviderHello::storage`. Serve refuses
+/// it: the provider reports `not_admitted` and fails closed, and the raw session status of the same HELLO is
+/// `DEVELOPMENT_MODE_CONFLICT`, so the refusal is serve's node-mode check, before any admission check. PRESERVE:
+/// storage's development decision on the same serve is admitted (`ready`) with serve's first recorded lease.
+#[test]
+fn e2e_storage_with_a_production_decision_is_refused_by_the_dev_kms() {
+    let b = bed("e2e-provider-deny-prod", DEV);
+    let prod = AdmissionFixture::new("prod", b.adm.cluster_id);
+    let cose = storage_decision(&b, &prod, |d| {
+        d.common.mode = DecisionMode::Production;
+        if let Some(s) = d.service.as_mut() {
+            s.development_epoch = 0;
+        }
+    });
+    let hello = b.storage_hello(&prod, cose);
+    assert_eq!(
+        (hello.node_mode, hello.development_epoch),
+        (NODE_MODE_PRODUCTION, 0),
+        "a production decision sends a production HELLO"
+    );
+    let raw = KmsSession::connect(&b.client(), hello.params(b.fixture.scope));
+    assert_eq!(
+        session_closed(raw),
+        u32::from(KeyStatus::DevelopmentModeConflict.code()),
+        "serve refuses the production node by its mode"
+    );
+    assert_fails_closed(
+        &b,
+        &b.provider(b.socket.clone(), hello),
+        Unavailable::NotAdmitted,
+        "a production-mode decision",
+    );
+    // PRESERVE
+    let keys = b.storage_provider();
+    assert_eq!(present(&keys).probe(&b.fixture.scope), Ok(()));
+    assert_eq!(keys.status(), DataKmsStatus::Ready);
+    let lease = present(&keys)
+        .acquire(
+            &b.fixture.scope,
+            &mut b.request(KeySelector::CurrentForWrite, 600_000),
+            [1u8; 32],
+            &clock(),
+        )
+        .unwrap();
+    assert_eq!(
+        lease.stamp().commit_index(),
         b.applied + 1,
         "no lease was recorded"
     );

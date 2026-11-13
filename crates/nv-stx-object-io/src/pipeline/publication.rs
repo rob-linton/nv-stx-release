@@ -49,8 +49,8 @@ use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{GuardId, NvStxError, err, io, md};
 use nv_stx_format::manifest::{
-    AuthTagPolicy, Entries, LEAF_RECORD_KIND_DATA, LeafEntry, MAX_PAGE_ENTRIES, ManifestPageV1,
-    PartEntry, encode_manifest_page,
+    AuthTagPolicy, Entries, InteriorEntry, LEAF_RECORD_KIND_DATA, LeafEntry, MAX_PAGE_ENTRIES,
+    ManifestPageV1, PartEntry, encode_manifest_page,
 };
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
@@ -61,6 +61,7 @@ use nv_stx_metadata::authority::{
     RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnOptions,
     VersionReleaseRowKey, Versioned, commit_placed,
 };
+use nv_stx_metadata::lb_adapter::release_state_code;
 use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -73,11 +74,12 @@ use nv_stx_metadata::records::record_directory::{
     RecordRepresentation, ReprTag,
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
-use nv_stx_types::generation::NamespaceEpoch;
+use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
 use nv_stx_types::id::{
     AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
+use nv_stx_types::processing::{ReceiptRef, ReleaseState};
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
@@ -145,7 +147,8 @@ pub struct PublishRequest<'a> {
     pub outbox_event_id: OutboxEventId,
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event an unversioned overwrite (or a Suspended bucket's PUT
     /// replacing the previous null version) writes with its version (SEAM-02 0x0022), kernel-minted by the caller;
-    /// unused when nothing is superseded.
+    /// unused when nothing is superseded. A part commit, which commits no version, uses it for a re-upload's
+    /// `PartReplaced` handoff (q79 C8a).
     pub handoff_event_id: OutboxEventId,
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` event the first chunk-staging transaction of a chunked PUT writes,
     /// kernel-minted by the caller: required exactly when [`PublishRequest::chunks`] is not empty (`ERR_INTERNAL`
@@ -182,6 +185,44 @@ pub struct PublishRequest<'a> {
     /// every data record's entry names the stripe. `None` for every other publication; `Some` without the cargo
     /// feature `ec-provisional`, with chunks, inline or for a part is `ERR_INTERNAL` before any transaction.
     pub ec: Option<&'a super::ec::EcRows>,
+    /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
+    /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
+    pub release: Option<&'a ReleaseRecord>,
+}
+
+/// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
+/// (SEAM-03 ProcessingState `0x81`), taken from the kernel's release decision by the caller. object-io writes it as
+/// given, sorted; SEAM-03 R6 refuses the row, so nothing commits, unless the refs are unique, at most 32, under a
+/// non-zero generation, and all `Clean` when the state is `Released`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRecord {
+    /// The decision's release state.
+    pub state: ReleaseState,
+    /// The receipts the decision counted, in any order (the row stores them sorted by receipt ID).
+    pub receipts: Vec<ReceiptRef>,
+    /// The binding-set generation the decision was taken at.
+    pub binding_set_generation: BindingSetGeneration,
+}
+
+/// The version release row of a publication committed at `changed_at_ns` under `release` (E5).
+fn release_row(release: Option<&ReleaseRecord>, changed_at_ns: i64) -> VersionReleaseRow {
+    let Some(r) = release else {
+        // no gate: exactly the row every ungated publication has written since X5-b2
+        return VersionReleaseRow {
+            release_state: ReleaseStateCode::Released as i32,
+            changed_at_ns,
+            ..Default::default()
+        };
+    };
+    // SEAM-03 INV-MD-38: §3.6.7 R6 canonical form, one order, ascending by receipt ID bytes
+    let mut refs = r.receipts.clone();
+    refs.sort_unstable_by(|a, b| a.receipt.as_bytes().cmp(b.receipt.as_bytes()));
+    VersionReleaseRow {
+        release_state: i32::try_from(release_state_code(r.state)).unwrap_or(0),
+        required_receipts: refs.iter().map(ReceiptRef::to_bytes).collect(),
+        binding_set_generation: r.binding_set_generation.get(),
+        changed_at_ns,
+    }
 }
 
 /// (WP-D2-05 slice 1) The job a derived-output publication runs under (SEAM-16 §3.18.2: the job fence is checked in
@@ -584,6 +625,42 @@ fn directory_entry(
 /// and again by [`build`]. Returns the context's bucket. The multipart part commit runs the same checks over its
 /// staged candidate (`super::multipart::commit_part`).
 pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxError> {
+    precheck_with(req, None)
+}
+
+/// q79 C7: [`precheck`] for a multipart part of more than [`MAX_INLINE_RECORDS`] records, staged as `leaves` leaf pages
+/// of its own manifest under one Interior root (nv-stx's SEAM-05 ruling, 13 November 2026). It carries no chunk
+/// identities (`chunks` empty), and `leaves` is exactly its [`chunk_count`].
+///
+/// # Errors
+/// As [`precheck`]; `ERR_INTERNAL` when `leaves` is not the part's leaf count or the part carries chunk identities.
+pub(crate) fn precheck_part<'c>(
+    req: &PublishRequest<'c>,
+    leaves: usize,
+) -> Result<&'c BucketContext, NvStxError> {
+    precheck_with(req, Some(leaves))
+}
+
+/// q79 C7: the leaf pages one Interior root of a part holds (a SEAM-04 page's entry bound).
+pub const MAX_PART_LEAVES: usize = MAX_PAGE_ENTRIES;
+
+// q79 C7 (nv-stx's amended ruling Q1(b)): every legal part (at most S3's 5 GiB, the PUT bound) fits one Interior root of
+// leaf pages at the product's record size, so the leaf bound is an invariant, never a client-facing refusal
+const _: () = assert!(
+    super::engine::MAX_PUT_SIZE.div_ceil(super::engine::EngineLimits::DEFAULT.record_size)
+        <= (MAX_PART_LEAVES as u64) * (MAX_INLINE_RECORDS as u64)
+);
+
+/// q79 C7: whether a part of `leaves` leaf pages fits one Interior root (the invariant guard of nv-stx's amended ruling
+/// Q1(b): a part over it is a configuration fault, `ERR_INTERNAL`, never a client refusal).
+pub(crate) const fn part_leaves_fit(leaves: usize) -> bool {
+    leaves <= MAX_PART_LEAVES
+}
+
+fn precheck_with<'c>(
+    req: &PublishRequest<'c>,
+    part_leaves: Option<usize>,
+) -> Result<&'c BucketContext, NvStxError> {
     let bucket = req
         .ctx
         .bucket()
@@ -624,10 +701,16 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     // (PILOT, the XO's GO of 6 November 2026), one chunk sub-manifest per 16 records under one ASSEMBLY root of at most
     // 509 entries. A caller with no chunk identities (the multipart part commit) keeps the one-page bound
     let want = chunk_count(req.receipts.len());
-    if want > 0 && req.chunks.is_empty() {
+    if let Some(leaves) = part_leaves {
+        // q79 C7: a part over one page is leaf pages of its own manifest, never chunk sub-manifests; more leaves than
+        // one Interior root holds is a configuration fault (the const assert above), never a client's refusal
+        if !req.chunks.is_empty() || leaves != want || !part_leaves_fit(want) {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+    } else if want > 0 && req.chunks.is_empty() {
         return Err(refuse(err::ERR_UNSUPPORTED));
     }
-    if req.chunks.len() != want {
+    if part_leaves.is_none() && req.chunks.len() != want {
         return Err(refuse(err::ERR_INTERNAL));
     }
     if want > MAX_PAGE_ENTRIES {
@@ -773,6 +856,7 @@ fn build_over(
             .map(|h| h.record.null_version.clone())
             .unwrap_or_default(),
         upload: None,
+        release: req.release,
     };
     // W6 (SEAM-05 §3.14): the null version follows the provider's disposition for the bucket's versioning as this
     // transaction read it (`version_rows`: a `Null` version becomes the key's null version, a `Versioned` one keeps it)
@@ -855,6 +939,8 @@ pub(crate) struct VersionFacts<'a> {
     pub(crate) prior_null: Vec<u8>,
     /// q87 MP2 field 23: the upload a Complete publishes (its part records then belong to the upload), else `None`.
     pub(crate) upload: Option<UploadId>,
+    /// S3.3: the gated publication's release decision for the release row; `None` for no gate.
+    pub(crate) release: Option<&'a ReleaseRecord>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -919,9 +1005,89 @@ fn leaf_manifest(
     manifest_id: ManifestId,
     receipts: &[DurabilityReceipt],
 ) -> Result<StagedManifest, NvStxError> {
+    leaf_page(req, manifest_id, receipts, 0, 0)
+}
+
+/// q79 C7: leaf page `page_number` of a part manifest over `receipts`, starting at part offset `start` (pure): level 0,
+/// not the root, its entries at part offsets, covering `[start, start + their length)` of the part's `put.len`; with
+/// its records' RecordDirectory entries and owners. Its `root` is the page's own reference (its SHA-256 is the digest
+/// the Interior root's entry carries).
+///
+/// # Errors
+/// `ERR_INTERNAL`: an overflowing length, or a page that cannot be encoded.
+pub(crate) fn part_leaf(
+    req: &PublishRequest<'_>,
+    page_number: u32,
+    start: u64,
+    receipts: &[DurabilityReceipt],
+) -> Result<StagedManifest, NvStxError> {
+    if page_number == 0 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    leaf_page(req, req.manifest_id, receipts, page_number, start)
+}
+
+/// q79 C7: a part's Interior root (page 0, level 1) over its leaf pages' `entries` (pure). It writes no RecordDirectory
+/// entry: the records' entries were written with their leaves.
+///
+/// # Errors
+/// `ERR_INTERNAL`: a page that cannot be encoded.
+pub(crate) fn part_root(
+    req: &PublishRequest<'_>,
+    entries: Vec<InteriorEntry>,
+) -> Result<StagedManifest, NvStxError> {
     let scope = req.ctx.scope();
+    let len = req.put.len;
+    let pages = u32::try_from(entries.len())
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let page_bytes = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 1,
+            root: true,
+            assembly: false,
+            manifest_id: *req.manifest_id.as_bytes(),
+            page_number: 0,
+            logical_start: 0,
+            logical_end: len,
+            object_logical_length: len,
+            tenant_id: *scope.tenant.as_bytes(),
+            namespace_id: *scope.namespace.as_bytes(),
+            entries: Entries::Interior(entries),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let root = ManifestRootRef {
+        manifest_id: req.manifest_id.as_bytes().to_vec(),
+        page_count: pages,
+        root_digest: sha256(&page_bytes),
+        page_format_version: PAGE_FORMAT_VERSION,
+    };
+    let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(StagedManifest {
+        root,
+        page,
+        directory: Vec::new(),
+        owners: Vec::new(),
+    })
+}
+
+/// A level-0 page `page_number` of `manifest_id` over `receipts` from object offset `start`: the root leaf of a whole
+/// manifest (page 0, start 0, covering the receipts' total), or (q79 C7) a part's non-root leaf page.
+fn leaf_page(
+    req: &PublishRequest<'_>,
+    manifest_id: ManifestId,
+    receipts: &[DurabilityReceipt],
+    page_number: u32,
+    start: u64,
+) -> Result<StagedManifest, NvStxError> {
+    let scope = req.ctx.scope();
+    let root = page_number == 0;
     let mut entries = Vec::with_capacity(receipts.len());
-    let mut offset = 0u64;
+    let mut offset = start;
     for r in receipts {
         entries.push(LeafEntry {
             logical_offset: offset,
@@ -936,18 +1102,20 @@ fn leaf_manifest(
             .checked_add(r.logical_length)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     }
-    // the receipts' total: for a whole PUT `precheck` made it the PUT's length
-    let len = offset;
+    // the receipts' total: for a whole PUT `precheck` made it the PUT's length; a part's leaf covers its own range of
+    // the part's length
+    let end = offset;
+    let object_len = if root { end } else { req.put.len };
     let page_bytes = encode_manifest_page(
         &ManifestPageV1 {
             page_level: 0,
-            root: true,
+            root,
             assembly: false,
             manifest_id: *manifest_id.as_bytes(),
-            page_number: 0,
-            logical_start: 0,
-            logical_end: len,
-            object_logical_length: len,
+            page_number,
+            logical_start: start,
+            logical_end: end,
+            object_logical_length: object_len,
             tenant_id: *scope.tenant.as_bytes(),
             namespace_id: *scope.namespace.as_bytes(),
             entries: Entries::Leaf(entries),
@@ -1303,11 +1471,8 @@ pub(crate) fn version_rows(
             key: key.clone(),
             generation: f.generation,
         },
-        release: VersionReleaseRow {
-            release_state: ReleaseStateCode::Released as i32,
-            changed_at_ns: f.committed_at_ns,
-            ..Default::default()
-        },
+        // SEAM-05 INV-IO-26: E5, the release decision's state, receipts and binding-set generation; none, no gate
+        release: release_row(f.release, f.committed_at_ns),
         // SEAM-07 INV-S3-11: the PUT's tag set as its own row, under the version's tail; encode_body applies the
         // tag-set rule again, so a set GetObjectTagging would refuse is never written
         tags: (!f.metadata.tags.is_empty()).then(|| {

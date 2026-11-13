@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -705,6 +705,9 @@ pub mod audit_details {
         /// 0x000B0021 `con.enrollment.expired` (SEAM-23).
         #[prost(message, tag = "720929")]
         ConEnrollmentExpired(super::ConEnrollmentExpired),
+        /// 0x000B0022 `con.dev_session.fault` (SEAM-23; S2.13).
+        #[prost(message, tag = "720930")]
+        ConDevSessionFault(super::ConDevSessionFault),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -789,6 +792,13 @@ pub struct MgtTrustUpdated {
     /// `production`, `pre-release` or `fixture`.
     #[prost(string, tag = "5")]
     pub policy_class: String,
+    /// At least 1 when present: the new policy's `freshness.sequence` (F3 of #2150).
+    #[prost(uint64, optional, tag = "6")]
+    pub freshness_sequence: Option<u64>,
+    /// 64 lowercase hex when present: SHA-256 of the verified trust timestamp envelope's exact bytes (never the
+    /// envelope); absent when the PUT sent none.
+    #[prost(string, optional, tag = "7")]
+    pub timestamp_sha256: Option<String>,
 }
 
 /// `DepUpgradePlanned` (SEAM-19 §3.18.1, `POST /v1/system/upgrades`): identifiers and digests only.
@@ -1333,6 +1343,26 @@ pub struct ConEnrollmentExpired {
     /// The route that observed the transition: 1 approve, 2 deny, 3 redeem.
     #[prost(uint32, tag = "3")]
     pub observed_by: u32,
+}
+
+/// `ConDevSessionFault` (SEAM-17 §3.18.6; S2.13): a `D/faults` arm or disarm the PDK console relays to the card.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionFault {
+    /// 16 bytes, the `DevSessionId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: Vec<u8>,
+    /// 1 arm, 2 disarm.
+    #[prost(uint32, tag = "2")]
+    pub op: u32,
+    /// At least 1: the fault's seq in the session.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// 1-128 bytes, the failpoint name (`<domain>.<step>.<point>`).
+    #[prost(string, tag = "4")]
+    pub failpoint: String,
+    /// 16 bytes, the target card's `NodeId`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub node_id: Vec<u8>,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

@@ -46,7 +46,7 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
-pub use nv_stx_types::context::{OutboxScanGrant, OutboxScanPass};
+pub use nv_stx_types::context::{NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass};
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
@@ -151,6 +151,14 @@ pub mod op {
     pub const DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(67);
     /// (S4.7) `ListIdentityMappings` (68): likewise.
     pub const LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(68);
+    /// (S4.7, WP-D3-07, pilot allocation; SEAM-07 row owed in the docs PR) `PutFolderSecurity` (69): a kind 13
+    /// `BucketAdmin` token whose target is `FolderSecurity`. Each folder-security code equals nv-stx-metadata's
+    /// `OP_*_FOLDER_SECURITY`, the operation a `FolderSecurityAdmin` scope carries.
+    pub const PUT_FOLDER_SECURITY: OperationCode = OperationCode(69);
+    /// (S4.7) `GetFolderSecurity` (70): likewise.
+    pub const GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
+    /// (S4.7) `DeleteFolderSecurity` (71): likewise.
+    pub const DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1286,6 +1294,51 @@ pub fn mint_outbox_scan_grant(
     ))
 }
 
+/// The longest a [`NamespaceProfileGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 3):
+/// [`mint_namespace_profile_grant`] cuts a later deadline to this.
+#[cfg(feature = "namespace-profile-mint")]
+pub const NAMESPACE_PROFILE_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// KMS slice 2e (ii-a1) (SEAM-03 owner nv-stx5's ruling of 13 November 2026; kernel feature `namespace-profile-mint`,
+/// enabled only by nv-stx-storage's CP-019 build): the [`NamespaceProfileGrant`] one forwarded
+/// `metadata.namespace_security_profile.update` dispatch writes its namespace's next `0xC0` version under
+/// (`MetadataScope::for_namespace_profile`). Its caller, storage's supervisor endpoint, mints only after the peer is
+/// the agent, the dispatch's origin is the cp-023 provider under host method 0x0101, and the operation is on CP-019's
+/// allowlist. Every value comes from the live view; the caller names only the namespace, and the deadline is the
+/// dispatch's own (never later). The grant names no principal; its actor is this storage instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view, owned by another tenant or not `Active` (the view keys by
+///   tenant and namespace and answers only an active one).
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else (nv-stx5's ruling)
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_namespace_profile_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<NamespaceProfileGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: (nv-stx5's condition 3) the grant lives no longer than the dispatch, and never more than
+    // NAMESPACE_PROFILE_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(NamespaceProfileGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        local.issuer,
+        deadline,
+    ))
+}
+
 /// S6.25 (F) (SEAM-14 ruling item 2 and condition 1): re-check `grant` against the live view before ONE page. It passes
 /// only while the minting storage instance is still admitted at the same admission, the namespace is still present
 /// and `Active`, and its namespace epoch and policy generation still equal the grant's; the answer is the
@@ -1979,6 +2032,51 @@ mod tests {
         }
     }
 
+    /// S4.7 (WP-D3-07): the kernel's three folder-security codes are nv-stx-metadata's, 69-71 (literals as the
+    /// independent oracle). PRESERVE: a kernel-minted context of each opens a `FolderSecurityAdmin` scope carrying it.
+    /// DENY: an identity-mapping and a principal create's contexts never open one, and a folder-security context never
+    /// opens an `IdentityAdmin` or `PrincipalAdmin` scope.
+    #[test]
+    fn md_scope_for_folder_security_admin_takes_the_kernels_folder_codes() {
+        use nv_stx_metadata::authority::{
+            MetadataScope, OP_DELETE_FOLDER_SECURITY, OP_GET_FOLDER_SECURITY,
+            OP_PUT_FOLDER_SECURITY, ScopePurpose,
+        };
+        let pairs = [
+            (op::PUT_FOLDER_SECURITY, OP_PUT_FOLDER_SECURITY, 69),
+            (op::GET_FOLDER_SECURITY, OP_GET_FOLDER_SECURITY, 70),
+            (op::DELETE_FOLDER_SECURITY, OP_DELETE_FOLDER_SECURITY, 71),
+        ];
+        let a = authority(2, 7);
+        let with_op = |op: OperationCode| {
+            let mut p = parts(2);
+            p.operation = op;
+            p.access = AccessClass::Admin;
+            mint_request_context(&a, &local(), p).unwrap()
+        };
+        for (kernel, md, code) in pairs {
+            assert_eq!(kernel, md);
+            assert_eq!(kernel, OperationCode(code));
+            let s = MetadataScope::for_folder_security_admin(&with_op(kernel)).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::FolderSecurityAdmin);
+            assert_eq!(s.operation(), Some(kernel));
+            for e in [
+                MetadataScope::for_identity_admin(&with_op(kernel)).unwrap_err(),
+                MetadataScope::for_principal_admin(&with_op(kernel)).unwrap_err(),
+            ] {
+                assert_eq!(
+                    e.code(),
+                    nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                    "{kernel:?}"
+                );
+            }
+        }
+        for other in [op::PUT_IDENTITY_MAPPING, op::CREATE_PRINCIPAL] {
+            let e = MetadataScope::for_folder_security_admin(&with_op(other)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "{other:?}");
+        }
+    }
+
     /// SEAM-02 CT-DM-13, the re-validation half (D36 D9-0): `revalidate` over claims that crossed the wire.
     mod revalidate_claims {
         use super::*;
@@ -2567,6 +2665,95 @@ mod tests {
             );
             // PRESERVE on the same fixtures
             assert!(mint_outbox_scan_grant(&l, &local(), ns(2), deadline()).is_ok());
+        }
+
+        /// KMS 2e (ii-a1) ALLOW: an admitted storage instance mints a namespace-profile grant for an Active namespace of
+        /// the named tenant; the epoch is the live view's, the minter this instance, and no principal is named.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_an_admitted_storage_instance_mints_a_namespace_profile_grant() {
+            let l = storage_live();
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).unwrap();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(
+                g.namespace_epoch(),
+                l.namespaces.get(&ns(2)).unwrap().namespace_epoch
+            );
+            assert_eq!(g.minted_by(), local().issuer);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && !shown.contains("minted_by"));
+        }
+
+        /// KMS 2e (ii-a1) DENY (nv-stx5's conditions 1-3): a non-storage role, a storage instance not admitted now, a
+        /// stale admission, an unknown namespace, another tenant's namespace (the live view keys by both, so it answers
+        /// nothing; concealed as `ScopeMismatch`) and a spent deadline are each refused.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_a_namespace_profile_grant_is_refused_outside_its_conditions() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let refused = |live: &Live, local: &LocalService, scope, d| {
+                mint_namespace_profile_grant(live, local, scope, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&lb_admitted, &lb(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), ns(2), deadline()),
+                DomainError::StaleGeneration
+            );
+            assert_eq!(
+                refused(&l, &local(), ns(9), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([7; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                refused(&l, &local(), other_tenant, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), ns(2), spent),
+                DomainError::StaleGeneration
+            );
+            // PRESERVE on the same fixtures
+            assert!(mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).is_ok());
+        }
+
+        /// KMS 2e (ii-a1) DENY (nv-stx5's ask (b), the 10 s cap at the mint): a dispatch deadline a minute away mints a
+        /// grant that is spent once NAMESPACE_PROFILE_GRANT_MAX has passed, so its writes are refused from then on.
+        /// ALLOW: a deadline inside the cap is the grant's own, unchanged.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_a_namespace_profile_grant_never_outlives_the_cap() {
+            let l = storage_live();
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), far).unwrap();
+            let after = Instant::now();
+            assert!(g.deadline().expired(after + NAMESPACE_PROFILE_GRANT_MAX));
+            assert!(
+                !g.deadline()
+                    .expired(before + NAMESPACE_PROFILE_GRANT_MAX / 2)
+            );
+            assert!(!far.expired(after + NAMESPACE_PROFILE_GRANT_MAX));
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), near).unwrap();
+            assert_eq!(g.deadline(), near);
         }
 
         /// S6.25 (F) DENY (e): a grant is refused at revalidation once the namespace epoch or the policy generation

@@ -267,6 +267,13 @@ def opt_len(b, n):
     return len(b) in (0, n)
 
 
+def failpoint_name(s):
+    """SEAM-17 §3.18.6: 1-128 bytes, three dot-separated parts of 1-64 [a-z0-9_] each starting with a letter."""
+    parts = s.split(".")
+    return (1 <= len(s.encode()) <= 128 and len(parts) == 3
+            and all(re.fullmatch(r"[a-z][a-z0-9_]{0,63}", p) for p in parts))
+
+
 def need(ok, field):
     if not ok:
         raise Reject(f"Invalid({field})")
@@ -536,6 +543,10 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+        s = m.get("freshness_sequence")
+        need(s is None or s >= 1, "details.freshness_sequence")
+        h = m.get("timestamp_sha256")
+        need(h is None or (len(h) == 64 and all(c in "0123456789abcdef" for c in h)), "details.timestamp_sha256")
     elif name == "mgt_trust_reprovisioned":
         common_ok(m.get("common"))
         f, t = m.get("from_generation"), m.get("to_generation", 0)
@@ -762,6 +773,12 @@ def validate_member(name, m):
         s = m.get("seq")
         need(s is None or s >= 1, "details.seq")
         need(opt_len(m.get("digest", b""), 32), "details.digest")
+    elif name == "con_dev_session_fault":
+        need(id16(m.get("session_id", b"")), "details.session_id")
+        need(m.get("op", 0) in (1, 2), "details.op")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
+        need(id16(m.get("node_id", b"")), "details.node_id")
     elif name == "con_store_recovered":
         p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
         need(id16(p), "details.poisoned_boot_id")
@@ -995,6 +1012,8 @@ K_ENROLLMENT_DENIED, K_ENROLLMENT_REDEEMED = 0x000B0019, 0x000B001A
 K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
+K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
 DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 56, 57
 DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 58, 59
 REGISTERED_DEVICES_UPDATE, DEPLOYMENT_JOBS_CREATE, DEV_SESSIONS_CREATE = 60, 61, 62
@@ -1412,6 +1431,11 @@ def goldens():
         "common": common("system.trust.update", origin=1), "from_generation": 5, "to_generation": 6,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release"}}
     g["kind-mgt-trust-updated"] = ev
+    # F3 of #2150: the same replacement whose freshness changed through a trust-root-signed timestamp: the new
+    # freshness sequence and the SHA-256 of the verified envelope's exact bytes as lowercase hex, never the envelope
+    ev = _copy(ev)
+    ev["details"]["mgt_trust_updated"].update(freshness_sequence=2, timestamp_sha256="fedcba9876543210" * 4)
+    g["kind-mgt-trust-updated-timestamped"] = ev
     # S4.22 S1: a node.admin session applies the node's first export-sink configuration (generation 0 to 1; two sinks,
     # one carrying audit), in the 0x80B0 batch: the node's observability_config as the target, no resource ID; details
     # the SHA-256 of the exact document as lowercase hex and the counts, never a sink's name or endpoint
@@ -1700,6 +1724,16 @@ def goldens():
         ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(actor), action=action,
                   request_id=REQ, claim_class=3, target=dict(device), outcome=outcome, details=details)
         g[name] = ev
+    # S2.13: a D/faults arm and its disarm, each relayed to the card (nv-stx3's condition 4: ds, seq, failpoint)
+    for n, name, action, op in ((77, "kind-con-dev-session-fault-arm", DEV_SESSIONS_FAULTS_CREATE, 1),
+                                (78, "kind-con-dev-session-fault-disarm", DEV_SESSIONS_FAULTS_REMOVE, 2)):
+        ev = base(n, K_DEV_SESSION_FAULT)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=action,
+                  request_id=REQ, claim_class=3, target=dict(dev_session),
+                  details={"con_dev_session_fault": {"session_id": DEV_SESSION, "op": op, "seq": 3,
+                                                     "failpoint": "mgt.journal.after_persist_before_reply",
+                                                     "node_id": NODE}})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1809,6 +1843,13 @@ def refusals(g):
 
     mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
            lambda e: e.update(schema_version=2))
+    # F3 of #2150: a trust update naming its timestamp by anything but 64 lowercase hex, or freshness sequence 0
+    mutate("refuse-trust-updated-timestamp-sha256-upper", "kind-mgt-trust-updated-timestamped",
+           "Invalid(details.timestamp_sha256)",
+           lambda e: e["details"]["mgt_trust_updated"].update(timestamp_sha256="FEDCBA9876543210" * 4))
+    mutate("refuse-trust-updated-freshness-sequence-zero", "kind-mgt-trust-updated-timestamped",
+           "Invalid(details.freshness_sequence)",
+           lambda e: e["details"]["mgt_trust_updated"].update(freshness_sequence=0))
     # S0.7 WP-M0-07 task 7: an account event naming a role no node.admin can grant
     mutate("refuse-account-role-set-4", "kind-mgt-account-created", "Invalid(details.role_set)",
            lambda e: e["details"]["mgt_account_created"].update(role_set=4))
@@ -2020,7 +2061,16 @@ def refusals(g):
             ("expired-observer-zero", "kind-con-enrollment-expired", "con_enrollment_expired", "observed_by", 0),
             ("expired-observer-four", "kind-con-enrollment-expired", "con_enrollment_expired", "observed_by", 4),
             ("expired-node-short", "kind-con-enrollment-expired", "con_enrollment_expired", "node_id",
-             b"\x01" * 15)):
+             b"\x01" * 15),
+            ("fault-op-zero", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "op", 0),
+            ("fault-op-three", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "op", 3),
+            ("fault-seq-zero", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "seq", 0),
+            ("fault-failpoint-two-parts", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
+             "mgt.journal"),
+            ("fault-failpoint-long", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
+             "a" * 64 + "." + "b" * 62 + ".c"),
+            ("fault-node-zero", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "node_id",
+             bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))

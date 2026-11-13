@@ -3,11 +3,22 @@
 //! `--offline --locked`). Each hook has an ALLOW and a DENY: `put.admit` continues with `probe-id` and denies without
 //! it; `object.committed` acknowledges with `probe-id` and answers an author error (`EXT_HOOK_ERROR`) without it.
 //! Exit 0 is a SEAM-20 §3.26 literal. Local development, never isolation evidence.
+//!
+//! WP-D1-08 task 3 (S2.8): the probe packs (its author manifest `plugins/pdk-probe/nv-stx-plugin.toml` declares both
+//! hooks, `log.emit`, `metric.emit` and one counter), and its `object.committed` observer emits that counter and one
+//! bounded log line, which the host accepts; an undeclared metric name, or a host that grants neither capability, is
+//! refused without failing the observer.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
+use nv_stx_extension::sandbox::local_dev::{
+    self, CommittedInput, DeclaredMetric, HookId, MetricKind,
+};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_nv-stx-plugin");
 const PROBE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/pdk-probe");
@@ -153,4 +164,381 @@ fn the_pdk_probe_worker_carries_its_settings_schema() {
         lint(&descriptor(s)).is_err(),
         "a keyword outside the subset"
     );
+}
+
+/// The probe's one approved metric and log message, spelled here independently of `plugins/pdk-probe`.
+const COUNTER: &str = "objects_committed";
+const LOG_MESSAGE: &str = "pdk-probe observed a committed object";
+
+/// `nv-stx-plugin <args>`: its exit code, stdout as JSON (or `Null`) and stderr.
+fn tool(args: &[&str]) -> (i32, Value, String) {
+    let out = Command::new(BIN)
+        .args(args)
+        .env("CARGO_TARGET_DIR", shared_target())
+        .output()
+        .unwrap();
+    (
+        out.status.code().expect("exited with a code"),
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `pack --dir plugins/pdk-probe --check`: the extension object `pack` derives from the probe's author manifest.
+fn pack_check() -> Value {
+    assert!(
+        Path::new(PROBE).join("Cargo.toml").is_file(),
+        "harness: {PROBE}/Cargo.toml is missing (NO DATA)"
+    );
+    let (code, j, err) = tool(&["pack", "--dir", PROBE, "--check"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    j
+}
+
+/// WP-D1-08 task 3, pre-build half of "pdk-probe packs": `pack --check` derives the probe's extension with both
+/// hooks (the gate required, the observer optional), the two telemetry capabilities and exactly one declared counter,
+/// and the V10 projection and V12 text rules admit it. On main before S2.8 the probe had no `nv-stx-plugin.toml` and
+/// this exited 5 (`not_found`).
+#[test]
+fn the_pdk_probe_pack_check_declares_both_hooks_its_telemetry_and_one_counter() {
+    let j = pack_check();
+    let ext = &j["extension"];
+    let hooks: Vec<(&str, bool)> = ext["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["hook"].as_str().unwrap(),
+                h["required"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hooks,
+        [("object.committed", false), ("put.admit", true)],
+        "{ext}"
+    );
+    let caps: Vec<&str> = ext["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(caps, ["log.emit", "metric.emit"], "{ext}");
+    let metrics = ext["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 1, "{ext}");
+    assert_eq!(
+        (metrics[0]["name"].as_str(), metrics[0]["kind"].as_str()),
+        (Some(COUNTER), Some("counter"))
+    );
+    assert_eq!(
+        j["privileges"]["capabilities"],
+        serde_json::json!(["log.emit", "metric.emit"]),
+        "{j}"
+    );
+}
+
+/// One event the host emitted in this process.
+#[derive(Clone, Debug)]
+struct Captured {
+    target: String,
+    level: tracing::Level,
+    fields: BTreeMap<String, String>,
+}
+
+/// A minimal `tracing` subscriber that keeps every event: the broker's accepted plugin metrics (target
+/// `nvstx.plugin.metric`) and plugin logs (target `nvstx_plugin`) are its own record of what it accepted.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<Captured>>>);
+
+impl Capture {
+    fn events(&self, target: &str) -> Vec<Captured> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.target == target)
+            .cloned()
+            .collect()
+    }
+}
+
+struct Fields<'a>(&'a mut BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        self.0.insert(f.name().to_owned(), format!("{v:?}"));
+    }
+    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+        self.0.insert(f.name().to_owned(), v.to_owned());
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut fields = BTreeMap::new();
+        e.record(&mut Fields(&mut fields));
+        self.0.lock().unwrap().push(Captured {
+            target: e.metadata().target().to_owned(),
+            level: *e.metadata().level(),
+            fields,
+        });
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What one `object.committed` delivery to the dev-built probe gave: the observer's answer (`Ok` is its ack, else the
+/// EXT code) and the plugin-metric and plugin-log events the host emitted.
+struct Observed {
+    answer: Result<(), &'static str>,
+    metrics: Vec<Captured>,
+    logs: Vec<Captured>,
+}
+
+/// Delivers one committed object with `probe-id` to the probe worker `exe` under the local-development launch, the
+/// way `dev --invoke object.committed` does (`local_dev`): `grant` as the requested capabilities and `metrics` as the
+/// binding's approved set (`None`: none declared).
+fn observe(
+    exe: &Path,
+    tag: &str,
+    grant: &[String],
+    metrics: Option<Vec<DeclaredMetric>>,
+) -> Observed {
+    use std::os::unix::fs::DirBuilderExt;
+    let scratch = std::env::temp_dir().join(format!(
+        "nvstx-pdk-probe-observe-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .unwrap();
+    let cap = Capture::default();
+    let answer = tracing::subscriber::with_default(cap.clone(), || {
+        let mut w = local_dev::launch(exe, &scratch).unwrap();
+        w.grant_requested(grant);
+        if let Some(m) = metrics {
+            w.set_metrics(local_dev::dev_metrics(m).unwrap());
+        }
+        let input = CommittedInput {
+            bucket: "b1".to_owned(),
+            key: "k/1".to_owned(),
+            size: 4096,
+            content_type: "application/octet-stream".to_owned(),
+            user_metadata: BTreeMap::from([("probe-id".to_owned(), "p-1".to_owned())]),
+            source_handle: Vec::new(),
+            // S3.4 (#2109): not a job delivery
+            job_handle: Vec::new(),
+        };
+        let hook = HookId::from_name("object.committed").unwrap();
+        let answer = w.notify(hook, input, Duration::from_secs(2));
+        w.finish(Duration::from_secs(2)).unwrap();
+        answer.map_err(|e| e.code_name())
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    Observed {
+        answer,
+        metrics: cap.events("nvstx.plugin.metric"),
+        logs: cap.events("nvstx_plugin"),
+    }
+}
+
+/// WP-D1-08 task 3: the probe's `object.committed` observer emits its one approved counter and one bounded log line.
+/// - ALLOW: `dev --invoke object.committed` (which grants what the manifest requests and approves its `[[metrics]]`)
+///   acknowledges; the same delivery to the dev-built worker with that grant and set gives exactly one accepted
+///   counter event (`objects_committed`, +1) and one INFO log line with the fixed message and only the `size` field.
+/// - DENY: with an approved set that does not name `objects_committed`, the counter is refused (no metric event) and
+///   the observer still acknowledges; with no grant at all (a host that offers neither capability) nothing is emitted
+///   and the observer still acknowledges.
+///
+/// The oracle is the host's own events, read by a test subscriber, never the worker's answer.
+#[test]
+fn the_pdk_probe_observer_emits_one_approved_counter_and_one_bounded_log_line() {
+    let (code, j, err) = dev(&[
+        "--invoke",
+        "object.committed",
+        "--bucket",
+        "b1",
+        "--key",
+        "k/1",
+        "--size",
+        "4096",
+        "--meta",
+        "probe-id=p-1",
+    ]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["result"]["outcome"], "ack", "{j}");
+    let exe = probe_binary();
+    let ext = pack_check()["extension"].clone();
+    let grant: Vec<String> = ext["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_owned())
+        .collect();
+    let declared: Vec<DeclaredMetric> = ext["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| DeclaredMetric {
+            name: m["name"].as_str().unwrap().to_owned(),
+            kind: match m["kind"].as_str() {
+                Some("counter") => MetricKind::Counter,
+                _ => MetricKind::Gauge,
+            },
+        })
+        .collect();
+
+    // ALLOW: the manifest's grant and approved set
+    let o = observe(&exe, "allow", &grant, Some(declared));
+    assert_eq!(o.answer, Ok(()));
+    assert_eq!(o.metrics.len(), 1, "{:?}", o.metrics);
+    let f = |e: &Captured, k: &str| e.fields.get(k).cloned();
+    let m = &o.metrics[0];
+    assert_eq!(f(m, "name").as_deref(), Some(COUNTER));
+    assert_eq!(f(m, "kind").as_deref(), Some("counter"));
+    assert_eq!(f(m, "value").as_deref(), Some("1"));
+    assert_eq!(f(m, "refused").as_deref(), Some("0"));
+    assert_eq!(o.logs.len(), 1, "{:?}", o.logs);
+    let l = &o.logs[0];
+    assert_eq!(l.level, tracing::Level::INFO);
+    assert_eq!(f(l, "message").as_deref(), Some(LOG_MESSAGE));
+    assert_eq!(f(l, "hook").as_deref(), Some("object.committed"));
+    assert_eq!(f(l, "plugin_untrusted").as_deref(), Some("true"));
+    assert_eq!(
+        f(l, "plugin_fields").as_deref(),
+        Some(r#"{"size": "4096"}"#)
+    );
+
+    // DENY: an approved set without the probe's name; the counter is refused, the log line and the ack stay
+    let other = vec![DeclaredMetric {
+        name: "objects_seen".to_owned(),
+        kind: MetricKind::Counter,
+    }];
+    let o = observe(&exe, "undeclared", &grant, Some(other));
+    assert_eq!(
+        o.answer,
+        Ok(()),
+        "a refused counter never fails the observer"
+    );
+    assert!(
+        o.metrics.is_empty(),
+        "an undeclared name is never emitted: {:?}",
+        o.metrics
+    );
+    assert_eq!(o.logs.len(), 1, "{:?}", o.logs);
+
+    // DENY: no grant and no approved set; both calls are refused, nothing is emitted, the ack stays
+    let o = observe(&exe, "ungranted", &[], None);
+    assert_eq!(
+        o.answer,
+        Ok(()),
+        "a refused log or counter never fails the observer"
+    );
+    assert!(
+        o.metrics.is_empty() && o.logs.is_empty(),
+        "{:?} {:?}",
+        o.metrics,
+        o.logs
+    );
+}
+
+/// Copies `from` into `to`, leaving out `target/` and `.git`.
+#[cfg(target_arch = "aarch64")]
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &to.join(&name));
+        } else {
+            std::fs::copy(e.path(), to.join(&name)).unwrap();
+        }
+    }
+}
+
+/// WP-D1-08 task 3, build half of "pdk-probe packs": `pack` builds the probe, a member of the nested `plugins/`
+/// workspace, into an aarch64 `.nvx` that the development-mode self-verify admits (`pack` writes nothing it refuses),
+/// with the probe's own name and build record. As `cp007_new_dev_test_pack.rs` does, it packs a committed copy of
+/// `plugins/` with the SDK path made absolute, since `pack` needs a committed project (Q3) and the builder's tree has
+/// no `.git`. It builds a real aarch64 artifact, so it runs only on the aarch64 builder.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn the_pdk_probe_packs_an_aarch64_nvx_that_the_self_verify_admits() {
+    let git = |dir: &Path, args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@invalid"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let repo = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
+    let t = std::env::temp_dir().join(format!("nvstx-pdk-probe-pack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&t);
+    let ws = t.join("plugins");
+    copy_tree(&repo.join("plugins"), &ws);
+    let sdk_rel = "path = \"../../crates/";
+    let sdk_abs = format!("path = \"{}/crates/", repo.display());
+    for e in std::fs::read_dir(&ws).unwrap() {
+        let m = e.unwrap().path().join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&m) {
+            std::fs::write(&m, text.replace(sdk_rel, &sdk_abs)).unwrap();
+        }
+    }
+    assert!(
+        git(&ws, &["init", "-q"])
+            && git(&ws, &["add", "-A"])
+            && git(&ws, &["commit", "-q", "-m", "plugins"]),
+        "harness: could not commit the copy (NO DATA)"
+    );
+    let member = ws.join("pdk-probe");
+    let nvx = t.join("pdk-probe.nvx");
+    let (code, s, err) = tool(&[
+        "pack",
+        "--dir",
+        member.to_str().unwrap(),
+        "--target",
+        "aarch64-unknown-linux-gnu",
+        "--kernel-min",
+        "6.8",
+        "--memory-bytes",
+        "67108864",
+        "--cpu-milli",
+        "500",
+        "--allow-cargo-offline",
+        "-j",
+        "2",
+        "--out",
+        nvx.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}\n{s}");
+    assert_eq!(s["name"], "nv-stx-pdk-probe", "{s}");
+    assert!(
+        s["artifact_digest"].as_str().is_some_and(|d| !d.is_empty()),
+        "{s}"
+    );
+    assert!(nvx.is_file() && std::fs::metadata(&nvx).unwrap().len() > 0);
+    let r: nv_stx_testkit::build_record::BuildRecord =
+        serde_json::from_slice(&std::fs::read(s["build"]["record"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(r.binary.elf_machine, "AArch64");
+    assert!(!r.source.dirty);
+    std::fs::remove_dir_all(&t).ok();
 }
