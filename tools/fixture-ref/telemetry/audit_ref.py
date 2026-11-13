@@ -749,7 +749,7 @@ def validate_member(name, m):
              "details.changed_fields")
     elif name == "con_job_created":
         need(id16(m.get("job_id", b"")), "details.job_id")
-        need(m.get("job_kind", 0) in (1, 2, 3, 4, 5), "details.job_kind")
+        need(m.get("job_kind", 0) in (1, 2, 3, 4, 5, 6), "details.job_kind")
         need(m.get("device_count", 0) >= 1, "details.device_count")
     elif name == "con_dev_session_created":
         need(id16(m.get("session_id", b"")), "details.session_id")
@@ -1657,6 +1657,10 @@ def goldens():
               target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "deployment_job", "resource_id": DEPLOYMENT_JOB},
               details={"con_job_created": {"job_id": DEPLOYMENT_JOB, "job_kind": 1, "device_count": 1}})
     g["kind-con-job-created"] = ev
+    # job_kind 6 service_upgrade (S1.10 slice 2), the highest code: one golden at the top of the range
+    ev = _copy(ev)
+    ev["details"]["con_job_created"]["job_kind"] = 6
+    g["kind-con-job-created-service-upgrade"] = ev
     ev = base(69, K_DEV_SESSION_CREATED)
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEV_SESSIONS_CREATE,
               request_id=REQ, claim_class=3, target=dict(dev_session),
@@ -1989,6 +1993,7 @@ def refusals(g):
             ("device-fields-none", "kind-con-device-updated", "con_device_updated", "changed_fields", b""),
             ("device-fields-four", "kind-con-device-updated", "con_device_updated", "changed_fields", bytes([4])),
             ("job-kind-zero", "kind-con-job-created", "con_job_created", "job_kind", 0),
+            ("job-kind-seven", "kind-con-job-created", "con_job_created", "job_kind", 7),
             ("job-devices-zero", "kind-con-job-created", "con_job_created", "device_count", 0),
             ("dev-created-cards-none", "kind-con-dev-session-created", "con_dev_session_created", "node_ids", b""),
             ("dev-created-cards-ragged", "kind-con-dev-session-created", "con_dev_session_created", "node_ids",
