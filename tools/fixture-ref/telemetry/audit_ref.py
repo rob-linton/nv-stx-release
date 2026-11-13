@@ -902,8 +902,8 @@ K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: 
 K_RECOVERY_POLICY_SET, LOCAL_RECOVERY_POLICY_UPDATE = 0x0007000C, 38  # WP-D1-18 slice 1a: agent.mgmt.local
 K_RECOVERY_RESUMED, RECOVERY_RESUME = 0x0007000F, 83  # WP-D1-18 slice 3: agent.recovery.local
 K_RECOVERY_JOURNAL_REBUILT, RECOVERY_JOURNAL_REBUILD = 0x00070010, 88  # WP-D1-18 S2.18: agent.recovery.local
-# KMS 2e (ii-a2): PATCH /v1/namespaces/{namespace_id}/security-profile's T1 record, action 91 (SEAM-17 MGT audit_code)
-K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 91
+# KMS 2e (ii-a2): PATCH /v1/namespaces/{namespace_id}/security-profile's T1 record, action 93 (SEAM-17 MGT audit_code)
+K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1484,7 +1484,7 @@ def goldens():
     g["kind-mgt-recovery-journal-rebuilt"] = ev
     # KMS 2e (ii-a2): CP-019 commits a namespace's security profile v2 (explicit none) for PATCH
     # /v1/namespaces/{namespace_id}/security-profile, its T1 record the version transaction's own audit.required event in
-    # outbox partition 0; actor the dispatch's principal, target the namespace, action 91, origin http-cluster
+    # outbox partition 0; actor the dispatch's principal, target the namespace, action 93, origin http-cluster
     profile_ns = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
     ev = base(80, K_NS_PROFILE_UPDATED)
     ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
