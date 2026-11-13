@@ -664,6 +664,7 @@ impl ProductHandler {
                     status: 500,
                     body: Vec::new(),
                     etag_revision: None,
+                    audit_ref: Vec::new(),
                 }
             })
         };
@@ -722,6 +723,7 @@ impl ProductHandler {
                     status: 200,
                     body: format!("{{\"profile_version\":\"{v}\"}}").into_bytes(),
                     etag_revision: Some(v),
+                    audit_ref: Vec::new(),
                 }
             }
             // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
@@ -750,6 +752,7 @@ impl MetadataHandler for ProductHandler {
                 status: 500,
                 body: Vec::new(),
                 etag_revision: None,
+                audit_ref: Vec::new(),
             };
         };
         match request.operation.as_str() {
@@ -760,6 +763,7 @@ impl MetadataHandler for ProductHandler {
                     status: 501,
                     body: Vec::new(),
                     etag_revision: None,
+                    audit_ref: Vec::new(),
                 })
             }
         }

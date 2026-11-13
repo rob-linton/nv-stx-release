@@ -2372,6 +2372,7 @@ dependencies = [
  "nv-stx-mgmt-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "serde",

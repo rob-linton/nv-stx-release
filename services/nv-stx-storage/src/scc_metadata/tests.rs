@@ -134,6 +134,7 @@ impl MetadataHandler for Recorder {
             status: 200,
             body: b"{\"ok\":true}".to_vec(),
             etag_revision: Some(2),
+            audit_ref: Vec::new(),
         }
     }
 }
@@ -181,6 +182,7 @@ fn request(op: &str, rid: [u8; 16]) -> DispatchRequest {
         if_match: Some(1),
         body: b"{}".to_vec(),
         deadline_unix_ms: 1,
+        ..Default::default()
     }
 }
 

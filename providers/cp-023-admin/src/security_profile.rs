@@ -5,8 +5,9 @@
 //! 0x0101 `metadata.dispatch`), which forwards it to storage over the SCC without adding authority.
 //!
 //! Order (each refusal forwards nothing, so nothing is committed):
-//! 1. The target chain is exactly `[tenant, namespace]`; anything else is malformed.
-//! 2. The caller may update this namespace's profile ([`ProfileAuthorizer`]); a refusal is the authorizer's code.
+//! 1. The target chain is exactly `[tenant, namespace]`, and the dispatch carries what the agent fills (fields 3, 4 and
+//!    9): cluster authority, a principal of that cluster and the route's idempotency binding. Anything else is malformed.
+//! 2. The principal may update this namespace's profile ([`ProfileAuthorizer`]); a refusal is the authorizer's code.
 //! 3. `If-Match` is present (`ERR_PRECONDITION_REQUIRED`, 428).
 //! 4. The body is `{"encryption_default": {"kind": "none"}}`, nothing else: an unknown field, kind or shape is
 //!    `MGT_FIELD_INVALID`. `kind: "selected"` is `ERR_FEATURE_PLANNED` until (ii-b) persists the full creation-time
@@ -16,7 +17,8 @@
 //!    `EncryptionDefaultBody` encoding (checked by the codec CP-019 decodes with).
 //!
 //! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` with the ETag (the
-//! agent renders it quoted); any other answer (a stale `If-Match`, `ERR_REVISION_CONFLICT`; a concealed namespace; an
+//! agent renders it quoted) and CP-019's `audit_ref` unchanged; a 200 without this namespace's T1 audit reference
+//! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; any other answer (a stale `If-Match`, `ERR_REVISION_CONFLICT`; a concealed namespace; an
 //! ambiguous commit) is passed through. A forward that was never sent is
 //! `ERR_DEPENDENCY_UNAVAILABLE` (nothing committed, retry); one whose outcome is unknown is `ERR_OUTCOME_UNKNOWN`
 //! (effect unknown; the caller retries with the same `If-Match`, and a stale answer then shows the first one landed).
@@ -26,6 +28,7 @@ use nv_stx_metadata::records::namespace_security_profile::{
     ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
+use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
 use serde::Deserialize;
 
 /// The inner operation CP-019 serves for CP-023 (its only allowlist row for this origin).
@@ -40,16 +43,20 @@ pub struct ProfileTarget {
     pub namespace: [u8; 16],
 }
 
-/// Whether the caller may update `target`'s security profile (SEAM-14 key-admin action on the namespace). The
-/// principal and authority it judges come with the route's dispatch (plan piece 2); CP-023 asks this before anything
-/// else is read or sent.
+/// Whether `principal` may update `target`'s security profile (SEAM-14 key-admin action on the namespace). The
+/// principal is the dispatch's field 4, which the agent filled from the authenticated session (never the body); CP-023
+/// asks this before anything else is read or sent.
 pub trait ProfileAuthorizer {
     /// `Ok` to proceed; otherwise the code to answer (`AUZ_DENIED`, or a concealed not-found for a namespace the
     /// caller may not see).
     ///
     /// # Errors
     /// The refusal's code.
-    fn may_update(&self, target: &ProfileTarget) -> Result<(), ErrorCode>;
+    fn may_update(
+        &self,
+        principal: &PrincipalContext,
+        target: &ProfileTarget,
+    ) -> Result<(), ErrorCode>;
 }
 
 /// What became of one forward of the inner request.
@@ -118,6 +125,7 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
             status: 500,
             body: Vec::new(),
             etag_revision: None,
+            audit_ref: Vec::new(),
         }
     })
 }
@@ -158,6 +166,14 @@ fn answer(
         tracing::error!("cp-023: CP-019 answered 200 with no revision");
         return unknown(id, key_fingerprint);
     };
+    // SEAM-17 INV-MGT-12: the write's T1 audit row, in this namespace, committed with it; anything else is not a success
+    if let Err(why) = dispatch::check_route_audit(&r, &target.tenant, &target.namespace) {
+        tracing::error!(
+            ?why,
+            "cp-023: CP-019 answered 200 without this namespace's T1 audit reference"
+        );
+        return unknown(id, key_fingerprint);
+    }
     let body = serde_json::json!({
         "namespace_id": ns.to_string(),
         "encryption_default": {"kind": "none"},
@@ -167,16 +183,27 @@ fn answer(
         status: 200,
         body: body.to_string().into_bytes(),
         etag_revision: Some(revision),
+        audit_ref: r.audit_ref,
     }
 }
 
+/// The caller and the key fingerprint the agent filled in (fields 3, 4 and 9): cluster authority, a principal of that
+/// cluster, and the route's required idempotency binding. `None` when any is missing or malformed: a host defect, since
+/// the agent fills them for every dispatch of this cluster route.
+fn caller_of(request: &DispatchRequest) -> Option<(PrincipalContext, [u8; 8])> {
+    let authority = request.authority.as_ref()?.to_domain()?;
+    let principal = request.principal.as_ref()?.to_domain()?;
+    let fp = request.idempotency.as_ref()?.fingerprint()?;
+    (matches!(authority, AuthorityScope::Cluster(_)) && principal.authority == authority)
+        .then_some((principal, fp))
+}
+
 /// Handles one `PATCH /v1/namespaces/{namespace_id}/security-profile` (module docs). `request` is the route's
-/// dispatch as the agent sent it (its `request_id` already checked by `decode_request`); `key_fingerprint` is the
-/// 8-byte fingerprint of the route's required `Idempotency-Key` (from the dispatch's IdempotencyBinding once that field
-/// is filled; the agent computes it, CP-023 never sees the key), the reconcile reference of an unknown outcome.
+/// dispatch as the agent sent it (its fields already checked by `decode_request`). The principal judged is its field
+/// 4; the reconcile reference of an unknown outcome is field 9's key fingerprint (the agent computes it; CP-023 never
+/// sees the key).
 pub fn update(
     request: &DispatchRequest,
-    key_fingerprint: &[u8; 8],
     authz: &dyn ProfileAuthorizer,
     forward: &dyn MetadataForward,
 ) -> DispatchResponse {
@@ -186,13 +213,17 @@ pub fn update(
             status: 400,
             body: Vec::new(),
             etag_revision: None,
+            audit_ref: Vec::new(),
         };
     };
-    let Some(target) = target_of(&request.target_chain) else {
+    let (Some(target), Some((principal, fp))) =
+        (target_of(&request.target_chain), caller_of(request))
+    else {
         return refuse(nv_stx_errors::err::ERR_MALFORMED_MESSAGE, &id);
     };
+    let key_fingerprint = &fp;
     // SEAM-14 INV-AUZ-34: the key-admin decision comes first, before the request's other fields are judged
-    if let Err(code) = authz.may_update(&target) {
+    if let Err(code) = authz.may_update(&principal, &target) {
         tracing::info!(code = %code, "cp-023: security-profile update refused by authorization");
         return refuse(code, &id);
     }
@@ -203,6 +234,8 @@ pub fn update(
         Ok(d) => d,
         Err(code) => return refuse(code, &id),
     };
+    // fields 3, 4 and 9 stay unset: the agent copies 4 and 9 from this open dispatch onto the inner hop, and refuses a
+    // REQUEST that sets them (the provider adds no authority)
     let inner = DispatchRequest {
         request_id: request.request_id.clone(),
         operation: INNER_OPERATION.to_owned(),
@@ -210,6 +243,7 @@ pub fn update(
         if_match: Some(if_match),
         body: prost::Message::encode_to_vec(&default),
         deadline_unix_ms: request.deadline_unix_ms,
+        ..DispatchRequest::default()
     };
     match forward.forward(&inner) {
         Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint),

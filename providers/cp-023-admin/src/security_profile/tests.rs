@@ -15,6 +15,60 @@ use super::*;
 const RID: [u8; 16] = [0x41; 16];
 const TENANT: [u8; 16] = [0x61; 16];
 const NS: [u8; 16] = [0x81; 16];
+const CLUSTER: [u8; 16] = [0x0c; 16];
+const PRINCIPAL: [u8; 16] = [0x5a; 16];
+
+fn cluster() -> dispatch::AuthorityScope {
+    dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Cluster as i32,
+        id: CLUSTER.to_vec(),
+    }
+}
+
+/// The caller as the agent fills field 4: a tenant user of this cluster.
+fn principal() -> dispatch::PrincipalContext {
+    dispatch::PrincipalContext {
+        principal_id: PRINCIPAL.to_vec(),
+        kind: dispatch::PrincipalKind::LocalUser as i32,
+        home_tenant_id: TENANT.to_vec(),
+        credential_id: vec![0x6c; 16],
+        credential_generation: 3,
+        authority: Some(cluster()),
+    }
+}
+
+/// An encoded SEAM-18 `AuditRef` of tier `kind` in namespace `(tenant, ns)`, at outbox position (5, 9).
+fn audit_ref(
+    kind: nv_stx_telemetry::audit::proto::StreamKind,
+    tenant: [u8; 16],
+    ns: [u8; 16],
+) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, AuditStreamRef, OutboxPosition, ScopeKind as Tel, TelemetryScope,
+        audit_ref::Position,
+    };
+    prost::Message::encode_to_vec(&AuditRef {
+        stream: Some(AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: Tel::Namespace as i32,
+                node_id: Vec::new(),
+                tenant_id: tenant.to_vec(),
+                namespace_id: ns.to_vec(),
+            }),
+            stream_kind: kind as i32,
+            partition: vec![0, 5],
+        }),
+        event_id: vec![0xae; 16],
+        position: Some(Position::Outbox(OutboxPosition {
+            partition: 5,
+            commit_order: 9,
+        })),
+    })
+}
+
+fn t1() -> Vec<u8> {
+    audit_ref(nv_stx_telemetry::audit::proto::StreamKind::T1, TENANT, NS)
+}
 
 fn chain() -> Vec<ScopeRef> {
     vec![
@@ -37,6 +91,12 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
         if_match,
         body: body.as_bytes().to_vec(),
         deadline_unix_ms: 1_800_000_002_000,
+        authority: Some(cluster()),
+        principal: Some(principal()),
+        idempotency: Some(dispatch::IdempotencyBinding {
+            key_fingerprint: FP.to_vec(),
+            binding_digest: vec![0xd1; 32],
+        }),
     }
 }
 
@@ -49,15 +109,21 @@ fn update_k(
     authz: &dyn ProfileAuthorizer,
     fwd: &dyn MetadataForward,
 ) -> DispatchResponse {
-    update(req, &FP, authz, fwd)
+    update(req, authz, fwd)
 }
 
 const NONE: &str = r#"{"encryption_default":{"kind":"none"}}"#;
 
-/// Allows or refuses every target with one answer.
+/// Allows or refuses every target with one answer, and requires the principal the agent filled in.
 struct Authz(Result<(), ErrorCode>);
 impl ProfileAuthorizer for Authz {
-    fn may_update(&self, _: &ProfileTarget) -> Result<(), ErrorCode> {
+    fn may_update(&self, p: &PrincipalContext, t: &ProfileTarget) -> Result<(), ErrorCode> {
+        assert_eq!(
+            p,
+            &principal().to_domain().unwrap(),
+            "the dispatch's field 4 is the principal judged"
+        );
+        assert_eq!((t.tenant, t.namespace), (TENANT, NS));
         self.0
     }
 }
@@ -103,6 +169,7 @@ impl MetadataForward for Fwd {
             status: 200,
             body: format!("{{\"profile_version\":\"{h}\"}}").into_bytes(),
             etag_revision: Some(*h),
+            audit_ref: t1(),
         })
     }
 }
@@ -139,6 +206,8 @@ fn allow_a_key_admin_sets_explicit_none_and_gets_the_new_revision() {
             .to_string()
     );
     assert_eq!(v.as_object().unwrap().len(), 3);
+    // CP-019's audit reference, passed through unchanged (INV-MGT-12)
+    assert_eq!(r.audit_ref, t1());
     let seen = f.seen.borrow();
     let [inner] = seen.as_slice() else {
         panic!("{seen:?}")
@@ -148,6 +217,11 @@ fn allow_a_key_admin_sets_explicit_none_and_gets_the_new_revision() {
     assert_eq!(inner.target_chain, chain());
     assert_eq!(inner.if_match, Some(1));
     assert_eq!(inner.deadline_unix_ms, 1_800_000_002_000);
+    // the provider adds no authority: 3, 4 and 9 are the agent's to fill on the inner hop
+    assert_eq!(
+        (&inner.authority, &inner.principal, &inner.idempotency),
+        (&None, &None, &None)
+    );
     let d = decode_encryption_default(&inner.body).unwrap();
     assert_eq!(d.kind, ENCRYPTION_KIND_NONE);
 }
@@ -311,9 +385,109 @@ fn a_failed_forward_commits_nothing_and_an_unanswered_one_is_unknown() {
             status: 200,
             body: b"{}".to_vec(),
             etag_revision: None,
+            audit_ref: Vec::new(),
         }),
     );
     let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
     assert_ne!(r.status, 200);
     assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+}
+
+/// DENY (INV-MGT-12; nv-stx's and nv-stx3's rulings of 13 November 2026): a CP-019 200 is a success only with the T1
+/// audit reference of this namespace. No reference, a T2 or J1 one, another namespace's or tenant's, or bytes that are
+/// not an `AuditRef` each answer ERR_OUTCOME_UNKNOWN (it committed; the caller reconciles by the key fingerprint),
+/// never the 2xx. PRESERVE: this namespace's T1 reference is a 200 carrying it.
+#[test]
+fn deny_a_committed_200_without_this_namespaces_t1_audit_is_unknown() {
+    use nv_stx_telemetry::audit::proto::StreamKind;
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("missing", Vec::new()),
+        ("tier T2", audit_ref(StreamKind::T2, TENANT, NS)),
+        ("tier J1", audit_ref(StreamKind::J1, TENANT, NS)),
+        (
+            "another namespace",
+            audit_ref(StreamKind::T1, TENANT, [0x82; 16]),
+        ),
+        ("another tenant", audit_ref(StreamKind::T1, [0x62; 16], NS)),
+        ("not an AuditRef", vec![0xff; 12]),
+    ];
+    for (why, aref) in cases {
+        let f = Fwd::failing(
+            1,
+            Forwarded::Answered(DispatchResponse {
+                status: 200,
+                body: b"{}".to_vec(),
+                etag_revision: Some(2),
+                audit_ref: aref,
+            }),
+        );
+        let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+        assert_eq!(r.status, 500, "{why}");
+        assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN", "{why}");
+        let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304", "{why}");
+        assert!(
+            r.audit_ref.is_empty(),
+            "{why}: no reference rides on a non-success"
+        );
+    }
+    let f = Fwd::failing(
+        1,
+        Forwarded::Answered(DispatchResponse {
+            status: 200,
+            body: b"{}".to_vec(),
+            etag_revision: Some(2),
+            audit_ref: t1(),
+        }),
+    );
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.audit_ref, t1());
+}
+
+/// One change to a well-formed request.
+type Edit = Box<dyn Fn(&mut DispatchRequest)>;
+
+/// DENY: fields 3, 4 and 9 are the agent's; a dispatch without them, or with node authority, a principal of another
+/// cluster, or a malformed binding, is a host defect: refused as malformed before authorization, nothing forwarded.
+#[test]
+fn deny_a_dispatch_without_the_agents_caller_fields_forwards_nothing() {
+    let node = dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Node as i32,
+        id: CLUSTER.to_vec(),
+    };
+    let mut other = principal();
+    other.authority = Some(dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Cluster as i32,
+        id: vec![0x0d; 16],
+    });
+    let edits: [(&str, Edit); 6] = [
+        ("no authority", Box::new(|r| r.authority = None)),
+        (
+            "node authority",
+            Box::new(move |r| {
+                r.authority = Some(node.clone());
+                r.principal.as_mut().unwrap().authority = Some(node.clone());
+            }),
+        ),
+        ("no principal", Box::new(|r| r.principal = None)),
+        (
+            "principal of another cluster",
+            Box::new(move |r| r.principal = Some(other.clone())),
+        ),
+        ("no idempotency", Box::new(|r| r.idempotency = None)),
+        (
+            "7-byte fingerprint",
+            Box::new(|r| r.idempotency.as_mut().unwrap().key_fingerprint = FP[..7].to_vec()),
+        ),
+    ];
+    for (why, edit) in edits {
+        let mut req = request(NONE, Some(1));
+        edit(&mut req);
+        let f = Fwd::new(1);
+        // an allow-all authorizer that would panic on a wrong principal: never asked
+        let r = update_k(&req, &Authz(Ok(())), &f);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE", "{why}");
+        assert!(f.seen.borrow().is_empty(), "{why}");
+    }
 }
