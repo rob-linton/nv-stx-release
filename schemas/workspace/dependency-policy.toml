@@ -383,3 +383,12 @@ tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
 h2            = ["nv-stx-agent", "nv-stx-console"]
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart
+
+# Granted features (`"<crate>/<feature>" = [packages]`): only the listed first-party packages may enable the feature,
+# in any dependency table of their own manifest or as a `[features]` forward (`"crate/feat"`, `"crate?/feat"`). No
+# workspace-root `[workspace.dependencies]` entry may enable it (that would turn it on for every user), and no other
+# feature of the owning crate (`default` included) may chain to it. Enforced by `cargo xtask check-deps`.
+[first-party.granted-features]
+# SEAM-15 OD-KEY-07 (b), SEAM-22 INV-KMS-13: the officer-share read from an inherited descriptor, whose soundness rests
+# on the KMS's single-threaded start-up exec protocol (read_inherited_fd_into's precondition)
+"nv-stx-secret-mem/inherited-fd" = ["nv-stx-kms-core"]

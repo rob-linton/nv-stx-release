@@ -82,9 +82,9 @@ nv-stx-telemetry               = { path = "crates/nv-stx-telemetry", version = "
 nv-stx-config                  = { path = "crates/nv-stx-config", version = "=0.1.0" }
 nv-stx-billing                 = { path = "crates/nv-stx-billing", version = "=0.1.0" }
 nv-stx-dcbor                   = { path = "crates/nv-stx-dcbor", version = "=0.1.0" }
-# SEAM-15 OD-KEY-07 (b): the shared locked arena of nv-stx-kms-core and nv-stx-kms-client. Default features off, so
-# its `inherited-fd` (the KMS's share-descriptor read) is compiled only where nv-stx-kms-core asks for it
-nv-stx-secret-mem              = { path = "crates/nv-stx-secret-mem", version = "=0.1.0", default-features = false }
+# SEAM-15 OD-KEY-07 (b): the shared locked arena of nv-stx-kms-core and nv-stx-kms-client. No features here: its
+# `inherited-fd` (the KMS's share-descriptor read) is granted to nv-stx-kms-core alone (check-deps)
+nv-stx-secret-mem              = { path = "crates/nv-stx-secret-mem", version = "=0.1.0" }
 nv-stx-mgmt-api                = { path = "crates/nv-stx-mgmt-api", version = "=0.1.0" }
 nv-stx-metadata                = { path = "crates/nv-stx-metadata", version = "=0.1.0" }
 nv-stx-encoded-store           = { path = "crates/nv-stx-encoded-store", version = "=0.1.0" }

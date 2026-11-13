@@ -8,15 +8,14 @@ publish.workspace = true
 
 # A crate of its own (SEAM-15 OD-KEY-07 interim ruling (b), M0 freeze 6 November 2026): one reviewed arena for both
 # sides of nvkms/1, so its unsafe stays out of nv-stx-kms-core and nv-stx-kms-client, which are forbid(unsafe_code).
-# The workspace dependency sets default-features = false: only nv-stx-kms-core enables `inherited-fd`.
 
 [features]
-default = ["inherited-fd"]
+# No default features. This crate's own unit tests compile both gated items under cfg(test).
 # read_inherited_fd_into / FdReadError: an officer share from an inherited descriptor into a slot (SEAM-22
-# INV-KMS-13); nv-stx-kms-core only
+# INV-KMS-13). Only nv-stx-kms-core may enable it (check-deps, dependency-policy.toml [first-party.granted-features])
 inherited-fd = []
-# the dependents' memory tests' hooks (range, raw_slot, index, arena); enabled only from their [dev-dependencies]
-# (not a [mint.dev-only] seal, which would refuse the dist --example test tooling: see src/lib.rs)
+# the dependents' memory tests' hooks (range, raw_slot, index, arena); enabled only from their [dev-dependencies].
+# check-deps and `xtask dist` refuse it in every shipped binary graph (INV-WS-59; examples are test tooling)
 test-hooks = []
 
 [dependencies]

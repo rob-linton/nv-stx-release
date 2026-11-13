@@ -8,23 +8,26 @@
 //! The crate's only `unsafe` module is `arena` (`schemas/workspace/unsafe-allowlist.toml`, owner seam SEAM-15), so its
 //! dependents stay `#![forbid(unsafe_code)]`.
 //!
-//! Features:
-//! - `inherited-fd` (default): [`read_inherited_fd_into`] and [`FdReadError`], the read of an officer share from an
-//!   inherited descriptor straight into a slot (SEAM-22 INV-KMS-13). The workspace dependency turns default features
-//!   off and only `nv-stx-kms-core` enables it, so `nv-stx-kms-client`, `nv-stx-lb` and `nv-stx-storage` never compile
-//!   it; its exec protocol is the KMS's (see the function's SAFETY argument).
+//! Features (none is on by default; this crate's own unit tests compile both gated parts under `cfg(test)`):
+//! - `inherited-fd`: `read_inherited_fd_into` and [`FdReadError`], the read of an officer share from an inherited
+//!   descriptor straight into a slot (SEAM-22 INV-KMS-13). Only `nv-stx-kms-core` may enable it (`check-deps`,
+//!   `dependency-policy.toml` `[first-party.granted-features]`), so `nv-stx-kms-client`, `nv-stx-lb` and
+//!   `nv-stx-storage` never compile it; its exec protocol is the KMS's (see the function's precondition).
 //! - `test-hooks`: address range, raw slot bytes, slot index and slot-to-arena handles for the dependents' memory
 //!   tests (they were `#[cfg(test)] pub(crate)` while the arena lived in `nv-stx-kms-core`). Enabled only from the
-//!   `[dev-dependencies]` of `nv-stx-kms-core` and `nv-stx-kms-client`, the two packages
-//!   `dependency-policy.toml` `[first-party.confined]` lets name this crate, so no service build compiles it. It is not
-//!   a `layers.toml` `[mint.dev-only]` seal: `xtask dist --example` audits an example's `normal,dev` graph, so a seal
-//!   would refuse the off-card test tooling (`kms-feasibility`, `kms-client-canary`) that CT-KMS-30 runs.
+//!   `[dev-dependencies]` of `nv-stx-kms-core` and `nv-stx-kms-client`. `check-deps` and `xtask dist` refuse it in
+//!   every shipped binary graph (`nv_stx_build::graph::test_tier_findings`, INV-WS-59). Examples are exempt: they are
+//!   off-card test tooling (`kms-feasibility`, `kms-client-canary`, built with `xtask dist --example`, recorded
+//!   `artifact_kind = "example"`, which every packager refuses; SEAM-01 INV-WS-50).
 #![deny(unsafe_code)]
 
 // SEAM-01 INV-WS-05: the only module of this crate where `unsafe` is allowed (schemas/workspace/unsafe-allowlist.toml).
 #[allow(unsafe_code)]
 mod arena;
 
+#[cfg(any(test, feature = "inherited-fd"))]
+pub use arena::FdReadError;
+#[cfg(any(test, feature = "inherited-fd"))]
+#[doc(hidden)]
+pub use arena::read_inherited_fd_into;
 pub use arena::{ArenaError, SecretArena, SecretSlot};
-#[cfg(feature = "inherited-fd")]
-pub use arena::{FdReadError, read_inherited_fd_into};

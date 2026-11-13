@@ -68,6 +68,21 @@ pub fn check_elf(f: &ElfFacts, target: &str, findings: &mut Findings) {
     }
 }
 
+/// SEAM-01 INV-WS-59 on one dist build's resolved graph: no test-tier crate (the AWS SDK of the DEV-0 S3 test driver),
+/// no feature only it enables, and no first-party test hook (`nv-stx-secret-mem/test-hooks`, SEAM-15 OD-KEY-07 (b)) in a
+/// binary's graph. `example` builds are exempt: `--example` builds a cargo example target (test tooling such as
+/// `kms-feasibility`), whose graph is `normal,dev` and so legitimately holds dev-only features; its build record says
+/// `artifact_kind = "example"`, which `package-core` and `package-console` refuse, so it is never shipped (INV-WS-50).
+pub fn shipped_graph_findings(package: &str, example: bool, nodes: &[Node]) -> Vec<String> {
+    if example {
+        return Vec::new();
+    }
+    nv_stx_build::graph::test_tier_findings(nodes)
+        .into_iter()
+        .map(|e| format!("INV-WS-59: the artifact graph of {package}: {e}"))
+        .collect()
+}
+
 /// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
     // since SEAM-01 0.49 every `[mint.dev-only]` key is refused too, so a new seal needs no second hand-kept list
@@ -802,14 +817,9 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
                 &self.layers,
                 &mut audit,
             );
-            // SEAM-01 INV-WS-59: no test-tier crate (the AWS SDK of the DEV-0 S3 test driver) and no feature only it
-            // enables is in an artifact's graph; an example is test tooling and may hold them (INV-WS-50)
-            for e in nv_stx_build::graph::test_tier_findings(nodes) {
-                audit.err(format!(
-                    "INV-WS-59: the artifact graph of {}: {e}",
-                    o.package
-                ));
-            }
+        }
+        for e in shipped_graph_findings(&o.package, o.example.is_some(), nodes) {
+            audit.err(e);
         }
         if self.class == "card" {
             audit_profile(
@@ -1738,6 +1748,40 @@ mod tests {
         assert!(f.has("nv-stx-verifier/dev-host-verifier"), "{f:?}");
         assert!(verifier(&["default", "provider-attest-bf3"]).ok());
         assert!(verifier(&["generic", "provider-attest-tpm"]).ok());
+    }
+
+    /// SEAM-15 OD-KEY-07 (b), INV-WS-59: dist's binary gate. DENY: a binary build (nv-stx-kms, nv-stx-storage) whose
+    /// resolved graph enables `nv-stx-secret-mem/test-hooks` is refused. ALLOW: the same graph built as an example
+    /// (`--example kms-feasibility`, test tooling recorded `artifact_kind = "example"`, never packaged) passes, and a
+    /// binary graph with the KMS's `inherited-fd` alone or no feature passes.
+    #[test]
+    fn secret_mem_test_hooks_refused_in_binaries_not_examples() {
+        let hooked = [
+            n("nv-stx-kms-core", &[]),
+            n("nv-stx-secret-mem", &["inherited-fd", "test-hooks"]),
+        ];
+        for pkg in ["nv-stx-kms", "nv-stx-storage"] {
+            let f = shipped_graph_findings(pkg, false, &hooked);
+            assert_eq!(f.len(), 1, "DENY {pkg}: {f:?}");
+            assert!(
+                f[0].starts_with(&format!("INV-WS-59: the artifact graph of {pkg}:"))
+                    && f[0].contains("nv-stx-secret-mem/test-hooks"),
+                "{f:?}"
+            );
+        }
+        assert!(shipped_graph_findings("nv-stx-kms-core", true, &hooked).is_empty());
+        assert!(
+            shipped_graph_findings(
+                "nv-stx-kms",
+                false,
+                &[n("nv-stx-secret-mem", &["inherited-fd"])]
+            )
+            .is_empty()
+        );
+        assert!(
+            shipped_graph_findings("nv-stx-storage", false, &[n("nv-stx-secret-mem", &[])])
+                .is_empty()
+        );
     }
 
     /// CT-WS-06 (SEAM-01 0.49, D36 D9-1 plan §10b): `audit_graph` refuses every `[mint.dev-only]` key resolved in an
