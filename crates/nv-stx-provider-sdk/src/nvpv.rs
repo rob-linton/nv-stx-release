@@ -362,12 +362,29 @@ struct Link {
     accepted: Vec<u32>,
     next_stream: u64,
     next_request: u64,
+    /// The `DISPATCH` being answered now, if any: a request made while it is open is nested in it.
+    open: Option<OpenDispatch>,
+}
+
+/// The open `DISPATCH` a nested request belongs to (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 2).
+struct OpenDispatch {
+    correlation: Vec<u8>,
+    trace: Vec<u8>,
+    until: std::time::Instant,
+}
+
+/// Why a nested request ended the session: the serve loop ends with it once the handler returns.
+enum Ended {
+    End(ServeEnd),
+    Protocol(String),
+    Io(io::ErrorKind),
 }
 
 #[derive(Default)]
 struct Shared {
     link: std::sync::Mutex<Option<Link>>,
     pending: std::sync::Mutex<std::collections::BTreeMap<u64, std::sync::mpsc::Sender<Reply>>>,
+    ended: std::sync::Mutex<Option<Ended>>,
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -413,6 +430,11 @@ impl Requester {
             if !l.accepted.contains(&u32::from(family)) {
                 return Err(RequestError::UnknownFamily);
             }
+            // a request made while a DISPATCH is being answered belongs to it, and the serve loop is not reading: this
+            // call reads its own RESPONSE (SEAM-16 §3.19.5 "Host method `metadata.dispatch`")
+            if l.open.is_some() {
+                return self.nested(l, family, method, body, within);
+            }
             let request_id = l.next_request;
             let header = Dispatch {
                 family: u32::from(family),
@@ -451,6 +473,167 @@ impl Requester {
         }
     }
 
+    /// One request nested in the open `DISPATCH` (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rules 2-3): it
+    /// carries that `DISPATCH`'s correlation and trace and a deadline no longer than its remaining budget, and this
+    /// call reads the frames up to its `RESPONSE` itself, holding the link, so a second nested request waits for the
+    /// first one's answer. A frame that ends the session (`SHUTDOWN`, `SESSION_ERROR`, end of file, a broken or
+    /// unexpected frame) is recorded for the serve loop, which ends the session when the handler returns.
+    fn nested(
+        &self,
+        l: &mut Link,
+        family: u16,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> Result<Reply, RequestError> {
+        let Some(open) = l.open.as_ref() else {
+            return Err(RequestError::NoSession);
+        };
+        // the session already ended under an earlier nested request: nothing more is written to it
+        if lock(&self.shared.ended).is_some() {
+            return Err(RequestError::SessionEnded);
+        }
+        let remaining = open
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        let within = within.min(remaining).max(Duration::from_millis(1));
+        let request_id = l.next_request;
+        let header = Dispatch {
+            family: u32::from(family),
+            method: u32::from(method),
+            request_id,
+            deadline_ms: u32::try_from(within.as_millis()).unwrap_or(u32::MAX).max(1),
+            // the open DISPATCH's own correlation and trace: the host binds the request to it by them (rule 2)
+            correlation: open.correlation.clone(),
+            trace: open.trace.clone(),
+            body_total: body.len() as u64,
+            body: body.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if header.len() > l.max_body as usize {
+            return Err(RequestError::TooLarge);
+        }
+        let stream_id = l.next_stream;
+        l.next_stream = l.next_stream.saturating_add(2);
+        l.next_request = l.next_request.saturating_add(1);
+        write_frame(&mut l.stream, FrameType::Request, 0, stream_id, &header)
+            .map_err(|e| RequestError::Io(e.kind()))?;
+        let until = std::time::Instant::now() + within;
+        let r = self.await_response(l, stream_id, until);
+        // the serve loop reads without a timeout; the socket option is shared by every clone of the descriptor
+        let _ = l.stream.set_read_timeout(None);
+        r
+    }
+
+    /// Reads frames on the link until the `RESPONSE` on `stream_id` (see [`Requester::nested`]).
+    fn await_response(
+        &self,
+        l: &mut Link,
+        stream_id: u64,
+        until: std::time::Instant,
+    ) -> Result<Reply, RequestError> {
+        loop {
+            // wait for a frame's first byte without consuming it, so a timeout leaves the stream whole
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(RequestError::Timeout);
+            }
+            if l.stream.set_read_timeout(Some(left)).is_err() {
+                return Err(self.end(Ended::Io(io::ErrorKind::Other)));
+            }
+            let mut first = [0u8; 1];
+            match rustix::net::recv(&l.stream, &mut first[..], rustix::net::RecvFlags::PEEK) {
+                Ok((0, _)) => return Err(self.end(Ended::End(ServeEnd::HostClosed))),
+                Ok(_) => {}
+                Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::INTR => {
+                    continue;
+                }
+                Err(e) => return Err(self.end(Ended::Io(io::Error::from(e).kind()))),
+            }
+            // a frame has started: it is read whole, or the session is over
+            let (hdr, frame_body) = match read_frame(&mut l.stream, l.max_body) {
+                Ok(x) => x,
+                Err(ReadError::Eof) => return Err(self.end(Ended::End(ServeEnd::HostClosed))),
+                Err(ReadError::Io(e)) => return Err(self.end(Ended::Io(e.kind()))),
+                Err(ReadError::Frame(f)) => {
+                    return Err(self.end_protocol(l, &format!("bad frame: {f:?}")));
+                }
+            };
+            match hdr.frame_type {
+                FrameType::Response
+                    if hdr.stream_id != 0 && hdr.stream_id % 2 == 0 && hdr.flags == 0 =>
+                {
+                    let Some(r) = DispatchResult::decode(frame_body.as_slice())
+                        .ok()
+                        .filter(|r| {
+                            r.body_total == r.body.len() as u64
+                                && !proto::has_critical(&r.extensions)
+                        })
+                    else {
+                        return Err(self.end_protocol(l, "RESPONSE body invalid"));
+                    };
+                    let reply = Reply {
+                        status: bounded(&r.status),
+                        body: r.body,
+                    };
+                    if hdr.stream_id == stream_id {
+                        return Ok(reply);
+                    }
+                    // an earlier request's answer, which its waiter may still take; one for a stream never opened is
+                    // a violation
+                    if hdr.stream_id >= l.next_stream {
+                        return Err(
+                            self.end_protocol(l, "RESPONSE on a stream this provider never opened")
+                        );
+                    }
+                    if let Some(tx) = lock(&self.shared.pending).remove(&hdr.stream_id) {
+                        let _ = tx.send(reply);
+                    }
+                }
+                FrameType::Shutdown => return Err(self.end(Ended::End(ServeEnd::Shutdown))),
+                FrameType::SessionError => {
+                    let e = SessionError::decode(frame_body.as_slice()).unwrap_or_default();
+                    return Err(self.end(Ended::End(ServeEnd::HostError(bounded(&e.status)))));
+                }
+                other => {
+                    return Err(self
+                        .end_protocol(l, &format!("{other:?} while a host method call is open")));
+                }
+            }
+        }
+    }
+
+    /// Records why the session ends; the request gets [`RequestError::SessionEnded`].
+    fn end(&self, why: Ended) -> RequestError {
+        lock(&self.shared.ended).get_or_insert(why);
+        RequestError::SessionEnded
+    }
+
+    /// [`Requester::end`] for a host protocol violation, told to the host first.
+    fn end_protocol(&self, l: &mut Link, why: &str) -> RequestError {
+        let body = SessionError {
+            status: "protocol_violation".into(),
+            detail: why.chars().take(256).collect(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        let _ = write_frame(&mut l.stream, FrameType::SessionError, 0, 0, &body);
+        self.end(Ended::Protocol(why.to_owned()))
+    }
+
+    /// Opens (`Some`) or closes (`None`) the `DISPATCH` that nested requests belong to.
+    fn set_open(&self, open: Option<OpenDispatch>) {
+        if let Some(l) = lock(&self.shared.link).as_mut() {
+            l.open = open;
+        }
+    }
+
+    /// Why a nested request ended the session, if one did.
+    fn take_ended(&self) -> Option<Ended> {
+        lock(&self.shared.ended).take()
+    }
+
     fn attach(&self, stream: UnixStream, n: &Negotiated) {
         *lock(&self.shared.link) = Some(Link {
             stream,
@@ -458,7 +641,9 @@ impl Requester {
             accepted: n.accepted.clone(),
             next_stream: 2,
             next_request: 1,
+            open: None,
         });
+        *lock(&self.shared.ended) = None;
     }
 
     /// Ends the session's half: every waiting request gets [`RequestError::SessionEnded`].
@@ -556,9 +741,29 @@ fn session_loop(
                 return Ok(ServeEnd::HostError(bounded(&e.status)));
             }
             FrameType::Dispatch if hdr.stream_id % 2 == 1 && hdr.flags == 0 => {
+                // while the handler runs, a request it makes is nested in this DISPATCH and reads its own RESPONSE
+                // (SEAM-16 §3.19.5 "Host method `metadata.dispatch`"); the DISPATCH's own checks are answer_dispatch's
+                let open = Dispatch::decode(body.as_slice())
+                    .ok()
+                    .map(|d| OpenDispatch {
+                        until: std::time::Instant::now()
+                            + Duration::from_millis(u64::from(d.deadline_ms.max(1))),
+                        correlation: d.correlation,
+                        trace: d.trace,
+                    });
+                requester.set_open(open);
                 let mut dispatch = |f: u16, m: u16, b: &[u8]| session.dispatch(f, m, b);
-                let result = answer_dispatch(&body, &n.accepted, n.max_body, &mut dispatch)
-                    .map_err(|why| requester.protocol(why))?;
+                let result = answer_dispatch(&body, &n.accepted, n.max_body, &mut dispatch);
+                requester.set_open(None);
+                // a nested request that met the session's end ends it here, with no DISPATCH_RESULT
+                if let Some(why) = requester.take_ended() {
+                    return match why {
+                        Ended::End(end) => Ok(end),
+                        Ended::Protocol(why) => Err(ServeError::Protocol(why)),
+                        Ended::Io(kind) => Err(ServeError::Io(kind.into())),
+                    };
+                }
+                let result = result.map_err(|why| requester.protocol(why))?;
                 requester
                     .write(FrameType::DispatchResult, hdr.stream_id, &result)
                     .map_err(ServeError::Io)?;
@@ -615,7 +820,8 @@ mod tests {
     use std::time::Duration;
 
     use nv_stx_extension_api::provider_channel::host::{
-        FamilyRef, HostSession, Incoming, ProviderExpectation, Timeouts,
+        DispatchIds, FamilyRef, HostMethods, HostSession, Incoming, NestedAnswer,
+        ProviderExpectation, ReconcileRef, Timeouts,
     };
 
     use super::*;
@@ -825,6 +1031,146 @@ mod tests {
         assert_eq!(
             requester.request(0, 1, b"x", Duration::from_millis(10)),
             Err(RequestError::NoSession)
+        );
+    }
+
+    /// A session whose `DISPATCH` handler calls a host method through the requester, as CP-023's security-profile
+    /// handler calls `metadata.dispatch`.
+    struct Nesting {
+        requester: Requester,
+        replies: Vec<Result<Reply, RequestError>>,
+    }
+
+    impl Session for Nesting {
+        fn dispatch(&mut self, _family: u16, _method: u16, body: &[u8]) -> HandlerResult {
+            for _ in 0..2 {
+                let r = self
+                    .requester
+                    .request(0, 0x0101, body, Duration::from_secs(600));
+                self.replies.push(r);
+            }
+            Ok(b"outer-done".to_vec())
+        }
+        fn config_apply(&mut self, _family: u16, _generation: u64, _body: &[u8]) {}
+    }
+
+    /// CT-EXT-101 (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rules 2-3), both ends real: a handler's request
+    /// made while its `DISPATCH` is open reads its own `RESPONSE` (the serve loop is busy in the handler), carries the
+    /// open `DISPATCH`'s correlation and trace, and a deadline no longer than the `DISPATCH`'s; two in sequence are both
+    /// answered, and the `DISPATCH_RESULT` follows. A `SHUTDOWN` the host sends while a request is outstanding ends the
+    /// session without a `DISPATCH_RESULT`.
+    #[test]
+    fn ct_ext_101_a_request_nested_in_a_dispatch_carries_its_correlation_and_is_answered() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let requester = Requester::new();
+        let host = thread::spawn(move || {
+            let expect = ProviderExpectation {
+                admitted_digest: DIGEST,
+                families: vec![FamilyRef {
+                    id: FAMILY.into(),
+                    major: 1,
+                }],
+                peer_uid: None,
+            };
+            let mut s = HostSession::handshake(b, &expect, Timeouts::default()).unwrap();
+            let sent =
+                DispatchIds::new(ReconcileRef::Operation { operation_id: 42 }, [6; 32]).unwrap();
+            let mut served = Vec::new();
+            let reply = s
+                .dispatch_serving(
+                    0,
+                    1,
+                    b"inner",
+                    Duration::from_secs(5),
+                    &sent,
+                    HostMethods {
+                        methods: &[(0, 0x0101)],
+                        serve: &mut |rq| {
+                            served.push((rq.body.to_vec(), rq.deadline, rq.ids));
+                            NestedAnswer::Respond(Ok(b"forwarded".to_vec()))
+                        },
+                    },
+                )
+                .unwrap();
+            let _ = s.shutdown(Duration::from_secs(5));
+            (reply, served, sent)
+        });
+        let mut session = Nesting {
+            requester: requester.clone(),
+            replies: Vec::new(),
+        };
+        let end = serve_session(&mut a, &hello(), None, &mut session, &requester);
+        assert!(matches!(end, Ok(ServeEnd::Shutdown)), "{end:?}");
+        let (reply, served, sent) = host.join().unwrap();
+        assert_eq!(reply.body, b"outer-done");
+        assert_eq!(served.len(), 2);
+        for (body, deadline, ids) in &served {
+            assert_eq!(body, b"inner");
+            assert!(*deadline <= Duration::from_secs(5), "{deadline:?}");
+            assert_eq!(*ids, sent);
+        }
+        assert_eq!(
+            session.replies,
+            vec![
+                Ok(Reply {
+                    status: String::new(),
+                    body: b"forwarded".to_vec()
+                });
+                2
+            ]
+        );
+    }
+
+    /// A host that ends the session while a nested request is outstanding: the request gets `SessionEnded` and the
+    /// serve loop ends with the host's end, writing no `DISPATCH_RESULT`.
+    #[test]
+    fn ct_ext_101_a_session_end_during_a_nested_request_ends_the_serve_loop() {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let requester = Requester::new();
+        let host = thread::spawn(move || {
+            let expect = ProviderExpectation {
+                admitted_digest: DIGEST,
+                families: vec![FamilyRef {
+                    id: FAMILY.into(),
+                    major: 1,
+                }],
+                peer_uid: None,
+            };
+            let s = HostSession::handshake(b.try_clone().unwrap(), &expect, Timeouts::default())
+                .unwrap();
+            // a raw DISPATCH, then wait for the nested REQUEST and answer it with SHUTDOWN
+            let d = Dispatch {
+                family: 0,
+                method: 1,
+                request_id: 1,
+                deadline_ms: 5000,
+                correlation: vec![1; 16],
+                trace: vec![0; 32],
+                body_total: 1,
+                body: b"x".to_vec(),
+                extensions: Default::default(),
+            }
+            .encode_to_vec();
+            write_frame(&mut b, FrameType::Dispatch, 0, 1, &d).unwrap();
+            let (h, _) = read_frame(&mut b, frame::DEFAULT_MAX_BODY).unwrap();
+            assert_eq!(h.frame_type, FrameType::Request);
+            s.shutdown(Duration::from_secs(5)).is_ok()
+        });
+        let mut session = Nesting {
+            requester: requester.clone(),
+            replies: Vec::new(),
+        };
+        let end = serve_session(&mut a, &hello(), None, &mut session, &requester);
+        assert!(matches!(end, Ok(ServeEnd::Shutdown)), "{end:?}");
+        // the provider process closes its end when serving ends; the host's SHUTDOWN grace waits for that end of file
+        drop(a);
+        assert!(
+            host.join().unwrap(),
+            "the provider closed after SHUTDOWN, writing no DISPATCH_RESULT"
+        );
+        assert_eq!(
+            session.replies.first(),
+            Some(&Err(RequestError::SessionEnded))
         );
     }
 
