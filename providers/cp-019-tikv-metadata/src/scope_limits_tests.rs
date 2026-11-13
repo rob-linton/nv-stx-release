@@ -172,8 +172,19 @@ fn owned() -> Mem {
 /// A fresh key fingerprint per call, so no two writes below replay one another unless a test means them to.
 static NEXT_FP: AtomicU64 = AtomicU64::new(1);
 
+/// The target's limits as the actor reads them (it must be the tenant's Active root at [`GEN`]).
 fn read(mem: &Mem, ns: Option<u8>) -> ScopeLimits {
-    block_on(read_scope_limits(mem, &limits_scope(ns, 0x70))).unwrap()
+    block_on(read_scope_limits(mem, &limits_scope(ns, 0x70), GEN)).unwrap()
+}
+/// The stored document's generation, read past the owner check (0: none), for a store whose caller is refused.
+fn stored_generation(mem: &Mem, ns: Option<u8>) -> u64 {
+    let s = limits_scope(ns, 0x70);
+    let key = match ns {
+        Some(n) => LimitsConfigKey::namespace(namespace(n)),
+        None => LimitsConfigKey::tenant(tenant()),
+    };
+    mem.get::<LimitsConfigDocument>(&s, &key)
+        .map_or(0, |v| v.record.configured_generation)
 }
 fn put_in(
     mem: &Mem,
@@ -308,7 +319,7 @@ fn deny_a_caller_who_is_not_the_tenants_active_root_writes_nothing() {
         owner_rows(&mem, actor(), t_state, actor(), p_state, generation);
         assert_eq!(code(put(&mem, Some(2), 0, &bytes(5))), auz::AUZ_DENIED);
         assert_eq!(audit_and_records(&mem), (0, 0), "no T1 row, no record");
-        assert_eq!(read(&mem, Some(2)).generation, 0, "no document");
+        assert_eq!(stored_generation(&mem, Some(2)), 0, "no document");
     }
     let empty = Mem::default();
     assert_eq!(code(put(&empty, Some(2), 0, &bytes(5))), auz::AUZ_DENIED);
@@ -345,15 +356,59 @@ fn deny_a_namespace_ceiling_above_its_tenants_writes_no_t1_row() {
 
 #[test]
 fn deny_a_tenant_target_as_planned_before_any_transaction() {
-    let mem = Mem::default();
+    let mem = owned();
+    let stored = mem.snapshot();
     assert_eq!(
         code(put(&mem, None, 0, &bytes(5))),
         err::ERR_FEATURE_PLANNED
     );
     assert_eq!(mem.begins(), 0, "no transaction began");
-    assert!(mem.snapshot().is_empty(), "nothing written");
-    // PRESERVE: the tenant's GET answers
+    assert_eq!(mem.snapshot(), stored, "nothing written");
+    // PRESERVE: the tenant's GET answers its root
     assert_eq!(read(&mem, None).generation, 0);
+}
+
+/// XO ruling (14 November 2026, fail closed) and SEAM-14 INV-AUZ-62: the reads serve the tenant's Active root only.
+/// DENY: another principal of the tenant, Active at its own session's generation, reads neither target
+/// (`AUZ_DENIED`); a suspended root and a moved generation read neither; a generation of 0 is refused before any
+/// transaction. ALLOW on the same store: the Active root reads both, with the stored generation.
+#[test]
+fn deny_a_read_by_anyone_but_the_tenants_active_root() {
+    let other = PrincipalId::from_bytes([0x5B; 16]).unwrap();
+    let mem = Mem::default();
+    owner_rows(&mem, actor(), TENANT_ACTIVE, other, PRINCIPAL_ACTIVE, GEN);
+    for ns in [None, Some(2)] {
+        let s = scope_as(ns, 0x70, other);
+        assert_eq!(
+            code(block_on(read_scope_limits(&mem, &s, GEN))),
+            auz::AUZ_DENIED,
+            "{ns:?}"
+        );
+    }
+    for (p_state, generation) in [(PRINCIPAL_SUSPENDED, GEN), (PRINCIPAL_ACTIVE, GEN + 1)] {
+        let mem = Mem::default();
+        owner_rows(&mem, actor(), TENANT_ACTIVE, actor(), p_state, generation);
+        for ns in [None, Some(2)] {
+            let s = limits_scope(ns, 0x70);
+            assert_eq!(
+                code(block_on(read_scope_limits(&mem, &s, GEN))),
+                auz::AUZ_DENIED
+            );
+        }
+    }
+    let mem = owned();
+    let begins = mem.begins();
+    let s = limits_scope(Some(2), 0x70);
+    assert_eq!(
+        code(block_on(read_scope_limits(&mem, &s, 0))),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    assert_eq!(mem.begins(), begins);
+    // ALLOW: the root reads both targets
+    seed_tenant(&mem, 1000);
+    put(&mem, Some(2), 0, &bytes(10)).unwrap();
+    assert_eq!(read(&mem, None).generation, 1);
+    assert_eq!(read(&mem, Some(2)).generation, 1);
 }
 
 /// The PATCH revision race: two writers both read generation 1 and send `If-Match: "lim-1"`; the first commits
@@ -441,7 +496,7 @@ fn deny_an_unsupported_dimension_a_malformed_change_or_another_scope() {
         );
     }
     assert_eq!(
-        code(block_on(read_scope_limits(&mem, &other))),
+        code(block_on(read_scope_limits(&mem, &other, GEN))),
         md::MD_SCOPE_VIOLATION
     );
     assert_eq!(mem.begins(), begins, "no transaction began");

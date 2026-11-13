@@ -2329,16 +2329,24 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 /// the same owner check): the scopes that read their own tenant's TenantRecord `0x01` and their own actor's Principal
 /// `0x04`.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
-    matches!(
-        scope.purpose,
-        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::LimitsAdmin
-    ) && scope.domain == DomainClass::Namespace
-        && scope.tenant.as_ref() == Some(tenant)
-        && scope.namespace.is_some()
+    let shape = match scope.purpose {
+        ScopePurpose::NamespaceProfileAdmin => {
+            scope.domain == DomainClass::Namespace && scope.namespace.is_some()
+        }
+        // (WP-D3-19 task 2, XO ruling of 14 November 2026) either target: a namespace's scope, or the tenant's own
+        // administrative one (the reads run the owner check too)
+        ScopePurpose::LimitsAdmin => match scope.domain {
+            DomainClass::Namespace => scope.namespace.is_some(),
+            DomainClass::Administrative => scope.namespace.is_none(),
+            _ => false,
+        },
+        _ => false,
+    };
+    shape && scope.tenant.as_ref() == Some(tenant)
 }
 
 /// TenantRecord `0x01` key: the tenant's administrative scope, family `0x01`, empty tuple, `01 20 01 ‖ tenant ‖ 01`.
-/// Only a `NamespaceProfileAdmin` scope, or a namespace target's `LimitsAdmin` scope, of that same tenant builds it:
+/// Only a `NamespaceProfileAdmin` or a `LimitsAdmin` scope of that same tenant builds it:
 /// the tenant comes from the verified scope, never from a request (nv-stx5's ruling B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TenantRecordKey {

@@ -50,8 +50,9 @@
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
-//! A namespace target also reaches what the namespace profile update does: its own actor's `0x0B` rows, outbox
-//! partition 0 as `emit` writes it, and the owner check's two exact administrative point gets. No scan, delete, plain
+//! Either target makes the owner check's two exact administrative point gets (XO ruling of 14 November 2026: the
+//! reads are owner-only too). A namespace target also reaches what the namespace profile update does: its own actor's
+//! `0x0B` rows and outbox partition 0 as `emit` writes it. No scan, delete, plain
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
 //! records the CommitId).
 //!
@@ -149,7 +150,7 @@ pub fn family_admitted(
             // SEAM-03 INV-MD-02: (WP-D3-19 task 2) its tenant's LimitsConfig documents by point get and compare-and-set
             // put only; `ScopeGate` narrows the keys to the target's and its tenant's, and a put to the target's. A
             // namespace target's owner check reads 0x01 and 0x04 by point get, each pinned to one exact key by
-            // `ScopeGate` (a tenant target pins none, so it reaches neither)
+            // `ScopeGate` (the scope's tenant's 0x01 and its actor's 0x04, for either target)
             DomainClass::Administrative => matches!(
                 (family, op),
                 (FAMILY_LIMITS_CONFIG, Get | Put) | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
@@ -330,12 +331,12 @@ impl ScopeGate {
             _ => None,
         };
         let mut profile_admin = Vec::new();
-        // (WP-D3-19 task 2) a namespace target's limits write runs the same owner check; a tenant target pins nothing
-        let owner_checked = match scope.purpose() {
-            ScopePurpose::NamespaceProfileAdmin => true,
-            ScopePurpose::LimitsAdmin => scope.limits_namespace().is_some(),
-            _ => false,
-        };
+        // (WP-D3-19 task 2) every limits read and write runs the same owner check, for either target (XO ruling of 14
+        // November 2026)
+        let owner_checked = matches!(
+            scope.purpose(),
+            ScopePurpose::NamespaceProfileAdmin | ScopePurpose::LimitsAdmin
+        );
         if let (true, Some(tenant)) = (owner_checked, scope.tenant_id()) {
             profile_admin.push((
                 FAMILY_TENANT_RECORD,
@@ -363,8 +364,7 @@ impl ScopeGate {
     }
 
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`, whether `key` of administrative `family` is exactly one of the
-    /// owner check's keys (`None` for any other family: not an administrative read of this purpose). A `LimitsAdmin`
-    /// tenant target pinned none, so every such key is refused.
+    /// owner check's keys (`None` for any other family: not an administrative read of this purpose).
     fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
         (matches!(
             self.purpose,

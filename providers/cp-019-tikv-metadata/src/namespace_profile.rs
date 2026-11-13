@@ -182,6 +182,20 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
 ) -> Result<(), MdError> {
+    owner_check_as(txn, scope, idem.actor, idem.principal_state_generation).await
+}
+
+/// [`owner_check`] of `actor` at the session's `principal_state_generation`, for a caller with no idempotency binding
+/// (WP-D3-19 task 2: the `/limits` reads, XO ruling of 14 November 2026).
+///
+/// # Errors
+/// As [`owner_check`].
+pub(crate) async fn owner_check_as<T: BucketAdminTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    actor_id: PrincipalId,
+    principal_state_generation: u64,
+) -> Result<(), MdError> {
     // SEAM-03 INV-MD-02: the tenant comes from the verified scope, never the request (nv-stx5's ruling B)
     let tenant = scope
         .tenant_id()
@@ -196,25 +210,26 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
     let p = txn
         .get_for_update::<PrincipalRecord>(&PrincipalKey {
             home: Some(tenant),
-            principal: idem.actor,
+            principal: actor_id,
         })
         .await
         .map_err(fault)?;
-    let actor = idem.actor.as_bytes().as_slice();
+    let actor = actor_id.as_bytes().as_slice();
     // SEAM-14 INV-AUZ-62 OD-AUZ-30: owner-only with no provider: the Active tenant's root, Active at the generation its
     // session was verified at, homed in that tenant; nothing else grants
     let owner = matches!((&t, &p), (Some(t), Some(p))
         if t.record.state == TENANT_ACTIVE
             && t.record.root_principal.as_slice() == actor
             && p.record.state == PRINCIPAL_ACTIVE
-            && p.record.state_generation == idem.principal_state_generation
+            && p.record.state_generation == principal_state_generation
             && p.record.principal_id.as_slice() == actor
             && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
     if owner {
         Ok(())
     } else {
         tracing::info!(
-            "namespace profile update refused: the caller is not this tenant's active root"
+            purpose = ?scope.purpose(),
+            "owner check refused: the caller is not this tenant's active root"
         );
         Err(denied())
     }

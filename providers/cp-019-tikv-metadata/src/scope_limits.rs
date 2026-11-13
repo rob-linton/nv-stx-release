@@ -7,7 +7,9 @@
 //!   (`MetadataScope::for_limits_admin`). The store's gate admits under it only the grant target's document and, for
 //!   a namespace target, its tenant's (written: the target's only, by compare-and-set), and for a namespace target the
 //!   actor's Idempotency `0x0B` rows and outbox partition 0 (`nv_stx_metadata::scope_gate`).
-//! - **Reads.** [`read_scope_limits`] answers either target's document (generation 0: none).
+//! - **Reads.** [`read_scope_limits`] answers either target's document (generation 0: none), to the tenant's Active
+//!   root only: the same owner check runs first in the read's transaction (XO ruling of 14 November 2026, fail closed;
+//!   a `limits.get` role for other principals is SEAM-14's to rule when they exist).
 //! - **Who may set (SEAM-21 §3.5, SEAM-14 §3.11.1 rule 3, OD-AUZ-30).** With no authorization provider the only
 //!   tenant administrator is the tenant's root, and no super-administrator session reaches a cluster route yet, so
 //!   the writer decides the role itself and never takes it from the request: the security-profile route's owner check
@@ -45,7 +47,7 @@ use nv_stx_metadata::records::publication::Body as _;
 
 use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
 use crate::bucket_limits::{configured_of_entries, entries_of, patch_error};
-use crate::namespace_profile::{ProfileAudit, ProfileIdempotency, owner_check};
+use crate::namespace_profile::{ProfileAudit, ProfileIdempotency, owner_check, owner_check_as};
 
 /// A tenant's or namespace's limits as stored: the configured document's generation (0: no document, ETag
 /// `"lim-0"`) and its configured terms (an absent dimension takes its SEAM-21 registry default).
@@ -132,28 +134,44 @@ fn scope_refusal(r: ScopePatchRefusal) -> MdError {
     }
 }
 
-/// Reads the grant target's configured limits document in one transaction that writes nothing.
+/// Reads the grant target's configured limits document in one transaction that writes nothing, for the scope's actor
+/// only if it is the tenant's Active root at `principal_state_generation` (the owner check the write runs; XO ruling of
+/// 14 November 2026: the reads fail closed to the root until SEAM-14 rules a `limits.get` role).
 ///
 /// # Errors
-/// - `MD_SCOPE_VIOLATION`: not a self-marked `LimitsAdmin` scope, before anything is read.
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `LimitsAdmin` scope with an actor, before anything is read.
+/// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0, before anything is read.
+/// - `AUZ_DENIED`: the owner check failed.
 /// - `ADM_DIMENSION_UNKNOWN` / `MD_VALUE_MALFORMED`: a stored document this binary cannot read.
 /// - the store's failure class.
 pub async fn read_scope_limits<A>(
     authority: &A,
     scope: &MetadataScope,
+    principal_state_generation: u64,
 ) -> Result<ScopeLimits, MdError>
 where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
     check_scope(scope)?;
+    let actor = *scope
+        .profile_actor()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    // SEAM-14 INV-AUZ-62: the owner check needs the generation the session was verified at; 0 names none
+    if principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
     let key = target_key(scope)?;
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let out = match txn.get::<LimitsConfigDocument>(&key).await {
-        Ok(v) => limits_of(v.as_ref().map(|v| &v.record)),
+    // SEAM-14 INV-AUZ-62 OD-AUZ-30: owner-only with no provider, for a read as for the write (XO ruling, fail closed)
+    let out = match owner_check_as(&mut txn, scope, actor, principal_state_generation).await {
         Err(e) => Err(e),
+        Ok(()) => match txn.get::<LimitsConfigDocument>(&key).await {
+            Ok(v) => limits_of(v.as_ref().map(|v| &v.record)),
+            Err(e) => Err(e),
+        },
     };
     // a read commits nothing
     let _ = txn.rollback().await;

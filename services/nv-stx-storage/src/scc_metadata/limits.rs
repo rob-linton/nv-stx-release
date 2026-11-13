@@ -187,7 +187,8 @@ impl ProductHandler {
         let Some((tenant, namespace)) = target else {
             return problem(err::ERR_MALFORMED_MESSAGE, id);
         };
-        // field 4: the actor the scope names (a read writes no 0x0B row, but the scope is the write's)
+        // field 4: the actor the scope names, and field 14: the generation CP-019's owner check requires (the reads
+        // serve the tenant's Active root only, XO ruling of 14 November 2026)
         let Some(actor) = request
             .principal
             .as_ref()
@@ -196,6 +197,9 @@ impl ProductHandler {
         else {
             return problem(err::ERR_MALFORMED_MESSAGE, id);
         };
+        if request.principal_state_generation == 0 {
+            return problem(err::ERR_MALFORMED_MESSAGE, id);
+        }
         let (grant, _) = match self.limits_grant(tenant, namespace, request.deadline_unix_ms) {
             Ok(g) => g,
             Err(code) => return problem(code, id),
@@ -206,9 +210,11 @@ impl ProductHandler {
         };
         let md_scope =
             nv_stx_metadata::authority::MetadataScope::for_limits_admin(grant, commit, actor);
-        let read = self
-            .rt
-            .block_on(read_scope_limits(self.authority.authority(), &md_scope));
+        let read = self.rt.block_on(read_scope_limits(
+            self.authority.authority(),
+            &md_scope,
+            request.principal_state_generation,
+        ));
         let limits = match read {
             Ok(l) => l,
             Err(e) => {
