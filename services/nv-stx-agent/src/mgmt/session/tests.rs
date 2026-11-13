@@ -889,6 +889,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .filter_map(|op| op["operationId"].as_str())
         .collect();
     let mut recovery: Vec<(String, String)> = Vec::new();
+    let mut kms_card_only: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Recovery { .. }) {
@@ -944,6 +945,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             r.operation.0,
             "{method} {path}"
         );
+        // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
+        // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
+        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH) {
+            kms_card_only.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. }) {
             reserved.push((method.to_owned(), path.to_owned()));
         } else {
@@ -980,6 +987,22 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
+    // 1 KMS-card-only row (WP-M0-20 task 4c slice 2d): absent on this host, the concealed 404 for a verified caller, a
+    // status its document lists
+    assert_eq!(kms_card_only.len(), 1, "{kms_card_only:?}");
+    for (method, path) in &kms_card_only {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        let (status, _, body) = ask(&h, req.as_bytes());
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert!(
+            json(&body).get("detail_code").is_none(),
+            "concealed: {body}"
+        );
+        let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
+        assert!(documented.get("404").is_some(), "{method} {path}");
+    }
     for (method, path) in &recovery {
         let req = format!(
             "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
