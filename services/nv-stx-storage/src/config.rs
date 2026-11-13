@@ -618,6 +618,11 @@ struct DevWorkerValues {
     /// used. Absent: the local-development launch.
     #[serde(default)]
     slot_uid: Option<u32>,
+    /// S3.4: `true` also delivers every PutObject's `object.committed` event to this worker, each as a job whose
+    /// lease the worker heartbeats and checkpoints (the committed feed on the dev-worker host). Absent or `false`: the
+    /// worker serves `put.admit` only, as before.
+    #[serde(default)]
+    committed: bool,
 }
 
 /// The key path of the supervised worker's table.
@@ -636,6 +641,8 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) release_digest: [u8; 32],
     /// The worker slot of the systemd unit route; `None` is the local-development launch.
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
+    /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
+    pub(crate) committed: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -675,6 +682,7 @@ fn dev_worker(
         scratch,
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
+        committed: v.committed,
     }))
 }
 
