@@ -5694,6 +5694,9 @@ impl<S: ExecSource> SessionExec<S> {
             audit_event_id,
             outbox_event_id,
         };
+        // q79 C8a (nv-stx's SEAM-05 ruling (iii)): held before the plan pins the parts, until the job is dropped: a part
+        // manifest the answered Complete names is not in metadata until its publication, so CP-017 waits meanwhile
+        let pending = Arc::new(self.host.reclaim.live().hold_complete(req.upload_id));
         let Some(decided) = serving(io, || complete_early(&ports, &req, ids)) else {
             return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
         };
@@ -5704,7 +5707,10 @@ impl<S: ExecSource> SessionExec<S> {
                 drop(slot);
                 two_sync()
             }
-            EarlyComplete::Acked(outcome, job) => {
+            EarlyComplete::Acked(outcome, mut job) => {
+                if let Some(c) = job.complete.as_mut() {
+                    c.pending = Some(pending);
+                }
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(

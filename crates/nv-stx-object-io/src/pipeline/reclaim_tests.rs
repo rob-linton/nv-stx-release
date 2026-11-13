@@ -2420,6 +2420,97 @@ fn c8a_a_replaced_parts_manifest_retires_whole_and_the_new_one_stays() {
     }
 }
 
+/// q79 C8a (review M1 HIGH; nv-stx's SEAM-05 ruling of 13 November 2026): an answered one-sync Complete pins part 1's
+/// manifest M1 in its carrier before its answer, and publishes that pinned ASSEMBLY later without re-reading the part
+/// rows; a re-upload of part 1 (M2) in between hands M1 to kind 8. M1 must survive on either side of the publication:
+/// - PENDING: kind 8 runs while this process still holds the answered Complete unpublished: it waits (the cursor stops;
+///   `LiveLeases::completes_pending`), and once the Complete publishes it reads M1 as Named;
+/// - PUBLISHED: kind 8 runs only after the publication: the completion's ASSEMBLY names M1, so it is Named;
+/// - ALLOW: a Complete planned after the re-upload pins M2: M1 retires.
+///
+/// The published object then reads M1's records: its ASSEMBLY names M1 and every one of them stays `Protected`.
+#[test]
+fn c8a_an_answered_completes_part_survives_its_re_upload_before_and_after_publication() {
+    use crate::pipeline::multipart::tests::{
+        E1, E2, create, head_current, ordered, part_with, plan, seed_bucket, upload_id,
+    };
+    use crate::pipeline::reclaim::LiveLeases;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    for case in ["pending", "published", "allow"] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        part_with(&md, &ctx, 1, (0x21, 0x31), 7, E1).unwrap();
+        let live = LiveLeases::default();
+        // the answer: the plan pins M1 (or, ALLOW, is made after the re-upload)
+        let pinned = (case != "allow").then(|| plan(&md, &ctx, &[(1, E1)]).unwrap());
+        let hold = (case == "pending").then(|| live.hold_complete(upload_id()));
+        // generation 0x26: its record (0xB0) is clear of part 1's (0x88)
+        part_with(&md, &ctx, 1, (0x26, 0x36), 7, E2).unwrap();
+        if case == "pending" {
+            let waited = c7_consume(&md, &ctx, &live).unwrap();
+            assert!(
+                waited.stopped,
+                "{case}: kind 8 waits for the answered Complete"
+            );
+            assert_eq!(waited.retired_rows, 0, "{case}");
+            assert_eq!(
+                state(&md, &ctx, record_of(0x21)),
+                ProtectionState::Protected
+            );
+        }
+        let p = pinned.unwrap_or_else(|| plan(&md, &ctx, &[(1, E2)]).unwrap());
+        ordered(&md, &ctx, &p, 0xD1, 10).unwrap();
+        drop(hold);
+        let done = c7_consume(&md, &ctx, &live).unwrap();
+        assert!(!done.stopped, "{case}");
+        let (old, new) = (record_of(0x21), record_of(0x26));
+        if case == "allow" {
+            assert_eq!(done.retired_rows, 1, "{case}: no completion names M1");
+            assert_eq!(state(&md, &ctx, old), ProtectionState::Retiring);
+            assert_eq!(state(&md, &ctx, new), ProtectionState::Protected);
+            continue;
+        }
+        assert_eq!(
+            done.retired_rows, 0,
+            "{case}: the completion's ASSEMBLY names M1"
+        );
+        assert_eq!(
+            state(&md, &ctx, old),
+            ProtectionState::Protected,
+            "{case}: the published object's part survives"
+        );
+        assert_eq!(
+            head_current(&md, &ctx),
+            vec![0xD1 ^ 0x0F; 16],
+            "{case}: published"
+        );
+    }
+}
+
+/// q79 C8a (iii): a pending one-sync Complete is held per upload, counted (two holds of one upload need both
+/// dropped), released on drop, and travels with its job (owned); another upload is never pending.
+#[test]
+fn c8a_a_complete_hold_is_counted_per_upload_and_released_on_drop() {
+    use crate::pipeline::reclaim::LiveLeases;
+    use nv_stx_types::id::UploadId;
+    let live = LiveLeases::default();
+    let (a, b) = (
+        UploadId::from_bytes([0x5A; 16]).unwrap(),
+        UploadId::from_bytes([0x5B; 16]).unwrap(),
+    );
+    assert!(!live.completes_pending(a));
+    let h1 = live.hold_complete(a);
+    let h2 = std::sync::Arc::new(live.hold_complete(a));
+    assert!(live.completes_pending(a) && !live.completes_pending(b));
+    let moved = std::thread::spawn(move || drop(h2));
+    moved.join().unwrap();
+    assert!(live.completes_pending(a), "one hold left");
+    drop(h1);
+    assert!(!live.completes_pending(a), "released");
+}
+
 /// q79 C8a DENY (nv-stx's ruling, conditions 2 and 3): a kind 8 retires nothing when
 /// - NAMED: the part row still names the manifest (a replay or an idempotent re-commit): `Some(0)`;
 /// - HELD: the upload, aborted, holds a given-up ordered Complete (ruling (c)): consumed (`Some(0)`), counted, left;
@@ -2479,6 +2570,7 @@ fn c8a_a_kind_8_retires_nothing_while_named_held_or_damaged() {
             &md,
             &maintenance(&ctx),
             p,
+            &crate::pipeline::reclaim::LiveLeases::default(),
             RETIRED_AT,
             mint(),
         ))
