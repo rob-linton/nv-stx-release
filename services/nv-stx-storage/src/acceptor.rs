@@ -89,10 +89,10 @@ use nv_stx_identity::revocation::client::FeedClient;
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedVoter};
 
-/// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
-/// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
-// q114 (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature,
-// SEAM-19 §3.28) holds 56, for the lb's 48 exec sessions and its 4 META-only ones with room to spare; the card keeps 40
+/// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40 on
+/// the card, so the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare. q114
+/// (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature, the
+/// SEAM-19 §3.28 profile) holds 56, for the lb's 48 exec sessions and its 4 META-only ones with room to spare.
 pub(crate) const MAX_SESSIONS: usize = if cfg!(feature = "generic") { 56 } else { 40 };
 /// The key name of storage's file-backed service key in its one-key store.
 pub(crate) const KEY_NAME: &str = "storage-service";
