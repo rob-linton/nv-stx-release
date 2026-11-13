@@ -77,6 +77,15 @@ pub(crate) const GET_READAHEAD: usize = 4;
 /// lifts c32 cold towards MinIO: b1, 6 November 2026, 64 MiB GET at c32 cold, four interleaved rounds, 2 workers 358,
 /// 246, 544 and 511 MiB/s (mean 415), 8 workers mean 598, 16 workers 611, 616, 595 and 573 (mean 599), MinIO 759 and
 /// 735; c1 cold 301 and 302 at 16 against 277 and 267 at 2. Pool memory is unchanged.
+/// The GET engine's concurrent streams per profile (q114, operator decision, 12 November 2026: "48 on big hosts only"):
+/// 48 in a generic-host build (the `generic` feature, SEAM-19 §3.28), 32 on the BlueField card until a card A/B.
+pub(crate) const fn get_streams(generic_host: bool) -> usize {
+    if generic_host { 48 } else { 32 }
+}
+
+/// This build's [`get_streams`].
+pub(crate) const GET_STREAMS: usize = get_streams(cfg!(feature = "generic"));
+
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
     read_workers: 16,
     verify_workers: 2,
@@ -84,27 +93,36 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
     depth: 4,
     // D9-4c PILOT: 32 concurrent GET streams (T1-37's c32 tier; the lb's exec pool of 32 sessions); at 4 a fifth
     // concurrent GET failed with ERR_RESERVE_EXHAUSTED (b1 warp get: c4 0 errors, c5 1, c8 3)
-    max_streams: 32,
+    // q114: 48 on a generic-host build (the lb's 48 exec sessions; LAB ae1a90973 v2 refused none), 32 on the card
+    max_streams: GET_STREAMS,
     readahead: GET_READAHEAD,
     respawn: DEFAULT_RESPAWN,
 };
 
 /// The GET engine's lease pool: `max_streams × (readahead + 2)` slots (each stream's windows in flight, the record at
-/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 192 slots,
-/// [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread). Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
+/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: on the card 192 slots,
+/// [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread); in a generic-host build 288 slots, 1152 MiB. Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
 /// stream and never waits. No ResourcePreset budget exists yet for it.
 pub(crate) const GET_POOL: PoolConfig = PoolConfig {
-    slots: 192,
+    // GET_STREAMS × 6 is at most 288: no truncation
+    #[allow(clippy::cast_possible_truncation)]
+    slots: (GET_STREAMS * (GET_READAHEAD + 2)) as u32,
     slot_bytes: GET_SLOT_BYTES,
     align: 4096,
 };
 
-/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 768 MiB per storage process.
+/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 768 MiB per storage process on
+/// the card, 1152 MiB on a generic host.
 pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_bytes;
 
 const _: () = assert!(
     GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 2)
-        && GET_POOL_BYTES == 768 << 20
+        && GET_POOL_BYTES
+            == if cfg!(feature = "generic") {
+                1152 << 20
+            } else {
+                768 << 20
+            }
 );
 
 // Every read worker can hold a blocking thread of the read runtime at once (each runs its read and verify under
