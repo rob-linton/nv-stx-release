@@ -9,8 +9,11 @@
 //!
 //! ```text
 //! nv-stx-verifier serve --dir DEV_ROOT_DIR --node NODE_ID --listen IP[:PORT] --associations FILE [--run-file FILE]
-//!     [--member-key FILE]
+//!     [--member-key FILE] [--time-source host|none] [--heartbeat-ms N] [--device-ttl-ms N]
 //! ```
+//!
+//! `--device-ttl-ms` (1000..=86400000, default 24 h) is a device decision's validity: a test run's short decisions make
+//! the agent's renewal observable (WP-D3-17 L1).
 //!
 //! * **Identity.** `--dir` is a WP-D0-08 development root ([`DevRoot::load`]). At start the verifier draws a fresh
 //!   P-256 key and has the root issue its `svc` leaf of role `verifier` for `--node`, the node it runs on. The root, not
@@ -124,8 +127,10 @@ const CHALLENGE_BURST: usize = 6;
 const CHALLENGE_WINDOW_MS: u64 = 60_000;
 /// SEAM-13 §3.25 `identity.verifier.queue_max_count`: challenges held at once.
 const CHALLENGE_CAPACITY: usize = 512;
-/// A development device decision's validity.
+/// A development device decision's validity (24 h), and the bounds `--device-ttl-ms` takes (WP-D3-17 L1: a test run's
+/// short decisions, so the agent's renewal is observable; this module is `dev-host-verifier` only).
 const DEVICE_DECISION_TTL_MS: u64 = 86_400_000;
+const DEVICE_TTL_MS_MIN: u64 = 1_000;
 /// SEAM-13 §3.17 `WatchRevocations`: the default heartbeat interval (15 s), and the bounds `--heartbeat-ms` takes.
 const HEARTBEAT_MS: u64 = 15_000;
 const HEARTBEAT_MS_MIN: u64 = 100;
@@ -146,6 +151,7 @@ pub(crate) struct ServeArgs {
     member_key: Option<PathBuf>,
     time: TimeSource,
     heartbeat: Duration,
+    device_ttl_ms: u64,
 }
 
 /// Where the verifier's challenge and decision times come from (SEAM-13 §6.1 `ID_TIME_UNTRUSTED`, CT-ID-37).
@@ -192,6 +198,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             "--member-key",
             "--time-source",
             "--heartbeat-ms",
+            "--device-ttl-ms",
         ]
         .contains(&k.as_str())
         {
@@ -225,6 +232,16 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                 format!("--heartbeat-ms {v}: not {HEARTBEAT_MS_MIN}..={HEARTBEAT_MS_MAX}")
             })?,
     };
+    let device_ttl_ms = match kv.get("--device-ttl-ms") {
+        None => DEVICE_DECISION_TTL_MS,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (DEVICE_TTL_MS_MIN..=DEVICE_DECISION_TTL_MS).contains(n))
+            .ok_or_else(|| {
+                format!("--device-ttl-ms {v}: not {DEVICE_TTL_MS_MIN}..={DEVICE_DECISION_TTL_MS}")
+            })?,
+    };
     Ok(ServeArgs {
         dir: PathBuf::from(need("--dir")?),
         node: NodeId::parse_text(need("--node")?).map_err(|_| "--node: not a NodeId".to_owned())?,
@@ -236,6 +253,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             .get("--time-source")
             .map_or(Ok(TimeSource::Host), |s| TimeSource::parse(s))?,
         heartbeat: Duration::from_millis(heartbeat),
+        device_ttl_ms,
     })
 }
 
@@ -333,6 +351,8 @@ struct State {
     /// Woken after every feed append, for `WatchRevocations`.
     feed_changed: Notify,
     heartbeat: Duration,
+    /// A device decision's validity (`--device-ttl-ms`, default 24 h).
+    device_ttl_ms: u64,
     /// The feed's `cluster_id`: the development cluster of this verifier's node (each development card is its own
     /// cluster, OD-ID-17 Q4, so the trust domain's one feed names the verifier's).
     feed_cluster: [u8; 16],
@@ -586,6 +606,7 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         feed: Mutex::new(feed),
         feed_changed: Notify::new(),
         heartbeat: args.heartbeat,
+        device_ttl_ms: args.device_ttl_ms,
         feed_cluster,
         watches: Arc::new(Semaphore::new(MAX_WATCHES)),
         admitted: Mutex::new(HashMap::new()),
@@ -1023,7 +1044,7 @@ async fn submit_evidence(
                 format!("nv-stx-verifier {}", env!("CARGO_PKG_VERSION")),
             ),
             issued_at_ms: now,
-            not_after_ms: now.saturating_add(DEVICE_DECISION_TTL_MS),
+            not_after_ms: now.saturating_add(state.device_ttl_ms),
             audience: vec![DEVICE_AUDIENCE.to_owned()],
             mode: DecisionMode::Development,
             extensions: Vec::new(),
@@ -1558,5 +1579,33 @@ mod tests {
         assert!(parse_args(&base("0.0.0.0:7470")).is_err());
         assert!(parse_args(&base("[::]:7470")).is_err());
         assert!(parse_args(&s(&["--dir", "/d"])).is_err());
+    }
+
+    /// WP-D3-17 L1: `--device-ttl-ms` defaults to the 24 h validity and takes only 1000..=86400000.
+    #[test]
+    fn args_bound_the_device_ttl() {
+        let node = NodeId::from_bytes([1; 16]).unwrap().to_text();
+        let with = |ttl: Option<&str>| {
+            let mut a = vec![
+                "--dir",
+                "/d",
+                "--node",
+                node.as_str(),
+                "--listen",
+                "127.0.0.1:0",
+                "--associations",
+                "/a",
+            ];
+            if let Some(t) = ttl {
+                a.extend(["--device-ttl-ms", t]);
+            }
+            parse_args(&s(&a)).map(|a| a.device_ttl_ms)
+        };
+        assert_eq!(with(None), Ok(DEVICE_DECISION_TTL_MS));
+        assert_eq!(with(Some("1000")), Ok(1_000));
+        assert_eq!(with(Some("86400000")), Ok(86_400_000));
+        for bad in ["999", "86400001", "0", "x"] {
+            assert!(with(Some(bad)).is_err(), "{bad}");
+        }
     }
 }

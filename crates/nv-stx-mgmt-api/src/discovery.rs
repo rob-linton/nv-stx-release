@@ -1079,14 +1079,14 @@ mod tests {
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"
         );
-        // the first ProductDispatch row's path is gone with it
+        // the first ProductDispatch row's path is gone with it, and the row never makes its feature implemented: API-B14
+        // with only its ProductDispatch row is planned; its served row (the KMS relay, #2233) makes it
+        // implemented-unqualified
         assert!(
             doc["paths"]
                 .get("/v1/namespaces/{namespace_id}/security-profile")
                 .is_none()
         );
-        // API-B14 also holds the KMS relay (#2233), a served row, so the feature is implemented; without that row the
-        // ProductDispatch row alone leaves it planned, never implemented (INV-MGT-34)
         let b14 = |routes: &[crate::route::RouteSpec]| {
             features_of(COVERAGE_MANIFEST, routes, &HostFacts::complete())
                 .unwrap()
@@ -1095,14 +1095,16 @@ mod tests {
                 .expect("API-B14 has a registry row, so it is reported")
                 .state
         };
-        assert_eq!(b14(crate::ROUTES), FeatureState::ImplementedUnqualified);
-        let without_relay: Vec<crate::route::RouteSpec> = crate::ROUTES
+        let without_served_b14: Vec<_> = ROUTES
             .iter()
-            .filter(|r| r.operation.0 != "system.kms.admin_requests.create")
-            .cloned()
+            .filter(|r| {
+                r.feature != "API-B14" || matches!(r.class, RouteClass::ProductDispatch { .. })
+            })
+            .copied()
             .collect();
-        assert!(without_relay.len() < crate::ROUTES.len());
-        assert_eq!(b14(&without_relay), FeatureState::Planned);
+        assert!(without_served_b14.iter().any(|r| r.feature == "API-B14"));
+        assert_eq!(b14(&without_served_b14), FeatureState::Planned);
+        assert_eq!(b14(ROUTES), FeatureState::ImplementedUnqualified);
         assert_eq!(doc["openapi"], "3.1.0");
     }
 

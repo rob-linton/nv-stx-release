@@ -179,6 +179,9 @@ pub(crate) struct ClaimHost {
     /// The ProductDispatch routes of a verified cluster session (KMS 2e (ii-a2)): CP-023's session and storage's SCC;
     /// `None` until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
     pub(crate) cluster_dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
+    /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
+    /// `node.toml` has no `[identity]`.
+    pub(crate) attester: Option<Arc<crate::attest::Attester>>,
     /// The node realm's provider-mechanism login broker behind `POST /v1/auth/challenges` (WP-D3-07 slice 4b); `None`
     /// when node.toml does not host `authn-reference`, and the routes then offer no mechanism.
     pub(crate) authn: Option<Arc<super::authn::AuthnBroker>>,
@@ -326,6 +329,7 @@ impl ClaimHost {
                 kms_relay: None,
                 cluster_verifier: None,
                 cluster_dispatch: None,
+                attester: None,
                 authn: None,
                 log_dir: None,
                 event_streams: super::events::EventStreams::new(
@@ -559,6 +563,12 @@ impl ClaimHost {
         dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
     ) -> Self {
         self.cluster_dispatch = dispatch;
+        self
+    }
+
+    /// The device attestation loop (WP-D3-17 L1): `Some` when `node.toml` has an `[identity]` table.
+    pub(crate) fn with_attester(mut self, attester: Option<Arc<crate::attest::Attester>>) -> Self {
+        self.attester = attester;
         self
     }
 

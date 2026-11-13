@@ -38,6 +38,7 @@ const BODIES: &[(&str, u16)] = bodies![
     deployment_gc::ProtectedTimestampLease,
     deployment_gc::RegistrationEpoch,
     deployment_gc::SafePoint,
+    derived_artifact::DerivedArtifact,
     destination_grant::DestinationGrant,
     folder_security::FolderSecurity,
     folder_security::SecurityDescriptorBody,

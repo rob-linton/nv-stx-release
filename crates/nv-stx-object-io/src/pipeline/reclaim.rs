@@ -490,6 +490,9 @@ async fn drop_inline_in<T: GuardedTxn>(
         key: s.key.clone(),
         generation: s.generation,
     })?;
+    // S3.5 slice 2: and so does a superseded derived version's lineage row (a supersede itself removes neither: the
+    // version and its row leave together here)
+    super::delete::delete_lineage_in(txn, s.bucket, &s.key, s.generation, &v.record)?;
     Ok(Some(true))
 }
 

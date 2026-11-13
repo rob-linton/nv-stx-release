@@ -168,6 +168,7 @@ fn run(fake: &Fake) -> EarlyComplete {
         metadata: None,
         gated: None,
         gate: None,
+        release: None,
     };
     complete_early(fake, &req, ids())
 }
