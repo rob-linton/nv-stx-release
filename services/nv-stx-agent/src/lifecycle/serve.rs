@@ -688,7 +688,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // journal-decided instance the provider set supervises (cp-023, cp-020) is the provider set's; any other
     // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
-    mgmt::unit_requests::start(
+    let unit_control = mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
         unit_plan,
         &*node.journal,
@@ -808,23 +808,54 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // storage that does not serve it answers 503 per request, never at start
     // WP-M0-20 task 4c slice 2d (SEAM-17 §3.21.3): on a KMS card (the KMS unit's account installed, as for
     // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. Interim, fail closed: no svc trust bundle reaches the
-    // agent yet, so no caller is authenticated, and no launch token is held until the role supervisor launches the KMS
-    let kms_relay = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+    // agent yet, so no caller is authenticated
+    let kms_scc = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
     .role_installed(nv_stx_types::ServiceRole::Kms)
     .then(|| {
+        std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/kms/supervisor.sock"),
+        ))
+    });
+    let kms_relay = kms_scc.as_ref().map(|scc| {
         tracing::info!(
             route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
             "KMS card: the KmsAdmin relay is served (no service-client trust yet: every caller is refused)"
         );
         std::sync::Arc::new(mgmt::kms_relay::KmsRelay::new(
             None,
-            std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
-                runtime_dir.join("supervisor/kms/supervisor.sock"),
-            )),
+            std::sync::Arc::clone(scc) as std::sync::Arc<dyn mgmt::kms_relay::KmsScc>,
         ))
     });
+    // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
+    // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
+    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
+    if let Some(scc) = &kms_scc {
+        let mode = devmode.clone();
+        let launcher = mgmt::kms_launch::KmsLauncher {
+            scc: std::sync::Arc::clone(scc),
+            journal: node.journal.clone(),
+            helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            node: node.node_id,
+            epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("kms-launch".into())
+            .spawn(move || {
+                if let Some(t) = unit_control {
+                    let _ = t.join();
+                }
+                drop(launcher.start());
+            });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "kms launch: the launch thread did not start; nothing launched");
+        }
+    } else {
+        drop(unit_control);
+    }
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
