@@ -3127,7 +3127,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent's dispatch to CP-023 is a later piece, so on agent.mgmt.cluster the row answers 501 ERR_FEATURE_PLANNED until it ships (INV-MGT-34); this host has no cluster session verifier yet, so that answer does not depend on the credential. encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
         "x-nv-stx-action": "mgmt:namespaces.security_profile.update",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,

@@ -1003,8 +1003,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     }
     // 1 ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile. It is in the network
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
-    // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster planned, 501 ERR_FEATURE_PLANNED, until
-    // the agent's dispatch exists (INV-MGT-34)
+    // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
+    // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
+    // before authentication)
     assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
@@ -1017,7 +1018,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         );
         for (authority, want) in [
             (Authority::Node, (421, "MGT_AUTHORITY_MISMATCH")),
-            (Authority::Cluster, (501, "ERR_FEATURE_PLANNED")),
+            (Authority::Cluster, (503, "AUZ_DEPENDENCY_UNAVAILABLE")),
         ] {
             let (status, _, body) = ask_on(&h, authority, req.as_bytes());
             assert_eq!(
@@ -4227,14 +4228,14 @@ fn a_cluster_product_dispatch_row_on_agent_mgmt_is_misdirected_before_any_handle
     assert_eq!(status, 401, "{body}");
 }
 
-/// KMS 2e (ii-a2) ALLOW-shaped (SEAM-17 INV-MGT-34): on `agent.mgmt.cluster` the same row answers planned, 501
-/// `ERR_FEATURE_PLANNED`: never a 404, a 421 or a silent success, because the agent's dispatch to CP-023 is a later
-/// piece. Nothing is journalled. This host has no cluster verifier, so the answer does not depend on the credential (the
-/// node token, which is no cluster credential, or none).
-/// PRESERVE: every other request on that listener is still the cluster realm's 503 `AUZ_DEPENDENCY_UNAVAILABLE`: a
-/// node route (`GET /v1/me`), and the row's path under a method no row serves.
+/// KMS 2e (ii-a2) DENY (SEAM-17 OD-MGT-27, SEAM-14 INV-AUZ-04): on `agent.mgmt.cluster`, which has no session verifier
+/// on this host yet, the cluster-only ProductDispatch row fails closed with the realm's 503 `AUZ_DEPENDENCY_UNAVAILABLE`
+/// before any routing, whatever the credential (the node token, which is no cluster credential, or none): the route's
+/// existence is told to no unauthenticated caller, and nothing is journalled. Its planned answer (501) comes after
+/// authentication once a cluster verifier exists. PRESERVE: the same refusal for a node route (`GET /v1/me`) and the
+/// row's path under a method no row serves, so the row is not singled out.
 #[test]
-fn a_cluster_product_dispatch_row_on_the_cluster_listener_is_planned() {
+fn a_cluster_product_dispatch_row_on_the_cluster_listener_fails_closed() {
     let d = tmp("pd-cluster");
     let h = host(&d.0, 17);
     claim(&h, "admin");
@@ -4252,7 +4253,7 @@ fn a_cluster_product_dispatch_row_on_the_cluster_listener_is_planned() {
             );
             assert_eq!(
                 (status, detail(&body).as_str()),
-                (501, "ERR_FEATURE_PLANNED"),
+                (503, "AUZ_DEPENDENCY_UNAVAILABLE"),
                 "{auth:?} {target}: {body}"
             );
         }

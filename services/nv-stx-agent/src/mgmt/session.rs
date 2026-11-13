@@ -534,20 +534,10 @@ async fn route<S: AsyncRead + Unpin>(
         };
     }
     // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
+    // KMS 2e (ii-a2): the cluster-only ProductDispatch rows too, fail closed. No route answers before authentication
+    // (SEAM-17 OD-MGT-27), so their planned answer waits for a cluster verifier; until then nothing on this listener,
+    // including a route's existence, is told to a caller this host cannot authenticate
     if matches!(authority, Authority::Cluster) {
-        // SEAM-17 INV-MGT-34: a ProductDispatch row served at cluster authority answers planned, never a silent no-op
-        // or a 404, until the agent's dispatch to its handler exists (KMS 2e (ii-a2), owner ruling; a later piece).
-        // Nothing is read, verified or dispatched. It comes before the realm's refusal only because this host has no
-        // cluster verifier to run first; when one lands, the planned answer moves after authentication.
-        let path = head
-            .target
-            .split_once('?')
-            .map_or(head.target.as_str(), |(p, _)| p);
-        if route::resolve(&head.method, path).is_some_and(|(row, _)| {
-            row.authorities.cluster && matches!(row.class, RouteClass::ProductDispatch { .. })
-        }) {
-            return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
-        }
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
     // WP-D3-07 slice 4b: the provider-mechanism login's two routes, the other entry points served without a session

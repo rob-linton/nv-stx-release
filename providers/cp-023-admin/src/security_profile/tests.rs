@@ -302,7 +302,7 @@ fn a_failed_forward_commits_nothing_and_an_unanswered_one_is_unknown() {
     assert_eq!(p["effect"], "unknown");
     assert_eq!(p["reconcile"]["kind"], "idempotency");
     assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304");
-    // SEAM-20 §3.16: the key itself never appears in the document
+    // the Idempotency-Key itself never appears in the document, only its fingerprint (SEAM-20 §3.16)
     assert!(!String::from_utf8_lossy(&r.body).contains(KEY));
 
     let f = Fwd::failing(
