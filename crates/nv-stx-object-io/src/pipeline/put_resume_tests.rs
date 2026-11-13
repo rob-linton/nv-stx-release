@@ -68,6 +68,7 @@ fn req(c: &Case) -> PublishRequest<'_> {
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     }
 }
 
