@@ -1966,6 +1966,11 @@ mod identity_admin;
 #[path = "bucket_admin_encryption_tests.rs"]
 mod encryption;
 
+// KMS slice 2e (ii-a1): the forwarded NamespaceSecurityProfile update (0xC0 append under the grant scope)
+#[cfg(test)]
+#[path = "namespace_profile_tests.rs"]
+mod namespace_profile;
+
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]
 #[path = "folder_admin_tests.rs"]

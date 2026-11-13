@@ -796,6 +796,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         part: None,
         complete: None,
         earlier,
+        chain: None,
     };
     let carrier_id = RecordId::from_bytes([0xD9; 16]).unwrap();
     let r = held

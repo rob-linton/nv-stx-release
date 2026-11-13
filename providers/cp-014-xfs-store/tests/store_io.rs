@@ -1482,6 +1482,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             part: None,
             complete: None,
             earlier: Vec::new(),
+            chain: None,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1654,6 +1655,7 @@ mod recycling {
             part: None,
             complete: None,
             earlier: Vec::new(),
+            chain: None,
         };
         object_meta_tlv(meta.encode().unwrap())
     }

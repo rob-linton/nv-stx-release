@@ -237,6 +237,53 @@ fn a_delete_removes_both_rows_with_the_b2_bump() {
     assert_eq!(bucket_policy(&mem, A), bp + 1);
 }
 
+/// The bucket's record as stored in namespace `ns`.
+fn record(mem: &Mem, ns: u8) -> BucketRecord {
+    mem.get::<BucketRecord>(
+        &scope(ns, OWNER, None),
+        &BucketRecordKey {
+            bucket: bucket(BKT),
+        },
+    )
+    .unwrap()
+    .record
+}
+
+/// S4.7 (SEAM-03 §3.16, BucketRecord tag 11): a new bucket has `folders_ever` false; the first create sets it in its
+/// own (b2) BucketPolicy write, keeping every other field; deleting every folder never clears it. A nested create
+/// (ancestor bump) writes no BucketRecord. Another namespace's bucket of the same name is untouched.
+#[test]
+fn s47_the_first_create_sets_folders_ever_and_no_delete_clears_it() {
+    let mem = with_bucket(A);
+    let other = with_bucket(B);
+    let before = record(&mem, A);
+    assert!(!before.folders_ever, "a new bucket has had no folder");
+    put(&mem, A, b"a/", &sd(1), 0xD1).unwrap();
+    let after = record(&mem, A);
+    assert!(after.folders_ever, "the first create opens the gate");
+    // the read-modify-write keeps every other field
+    let mut expect = before.clone();
+    expect.bucket_policy_generation += 1;
+    expect.folders_ever = true;
+    assert_eq!(after, expect);
+    // a nested create bumps its ancestor, never the record
+    put(&mem, A, b"a/b/", &sd(2), 0xD2).unwrap();
+    assert_eq!(record(&mem, A), after);
+    delete(&mem, A, b"a/b/", 0x61).unwrap();
+    delete(&mem, A, b"a/", 0x62).unwrap();
+    assert!(folder(&mem, A, b"a/").is_none());
+    let gone = record(&mem, A);
+    assert!(gone.folders_ever, "never cleared");
+    assert_eq!(
+        gone.bucket_policy_generation,
+        after.bucket_policy_generation + 1
+    );
+    // namespace B's bucket of the same name was never touched
+    assert!(!record(&other, B).folders_ever);
+    put(&other, B, b"x/", &sd(3), 0xD3).unwrap();
+    assert!(record(&other, B).folders_ever);
+}
+
 /// DENY before any transaction: another purpose or operation (an identity-mapping scope included), a prefix with 65
 /// candidate ancestors (never truncated), an empty prefix, a descriptor of 61,441 bytes. PRESERVE on the same fixture:
 /// 64 candidates and exactly 61,440 bytes are written.
