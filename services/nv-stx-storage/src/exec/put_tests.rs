@@ -4612,6 +4612,113 @@ mod bed_rerun {
                 }
             }
 
+            /// q79 C6 (XO condition on C5 review M1: merges before C10 turns chained answers on). A start that leaves an
+            /// OBJECT_META v6 carrier unpublished (refused or quarantined) keeps its whole chain from the sweep: the
+            /// carrier's v6 names only its final chunk and its last link record, so the rest of the chain's records,
+            /// row-less on other segments, are held by the namespace's orphan hold that the start's
+            /// [`crate::exec::serve::Unpublished`] takes. DENY: with the v6 carrier unpublished, the product reclaimer at a
+            /// zero delay unlinks none of the row-less records on segments the v6 does not name, over four passes.
+            /// ALLOW: the same start with the same carrier unchained (a v1 meta) holds only the segments it names, and
+            /// the same reclaimer reclaims those records.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn q79_c6_an_unpublished_v6_carriers_chain_survives_the_sweep() {
+                use crate::exec::reclaim::Reclaimer;
+                use nv_stx_format::object_meta::{MetaChain, MetaEarlierRecord, ObjectMetaV1};
+                let crash = tagged_crash(&[]);
+                let ctx = Arc::clone(&crash.job.ctx);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                // three stand-ins for the chain's records before its final chunk, each its own record (row-less: the
+                // reclaimer's metadata names none)
+                let stand_ins: Vec<(RecordId, Vec<u8>)> = (1..=3u8)
+                    .map(|k| {
+                        let mut n = m.clone();
+                        n.key = vec![b'l', b'0' + k];
+                        n.generation[15] ^= k;
+                        n.commit_id[15] ^= k;
+                        let mut id = *main_id.as_bytes();
+                        id[14] ^= k;
+                        (RecordId::from_bytes(id).unwrap(), n.encode().unwrap())
+                    })
+                    .collect();
+                for chained in [true, false] {
+                    let tag = if chained { "c6-v6" } else { "c6-v1" };
+                    let mut records: Vec<(RecordId, &[u8])> =
+                        stand_ins.iter().map(|(id, b)| (*id, &b[..])).collect();
+                    records.push((main_id, &v[..]));
+                    let (_pool, st, read, at) = real_carriers_on(&crash.store, &records, tag, 4);
+                    // the carrier as the start's scan lists it: its receipt at its own place
+                    let mut r = crash.store.meta_receipts.lock().unwrap()[0].clone();
+                    r.locator.segment_id = at[3].0;
+                    r.locator.offset = at[3].1;
+                    let mut carrier = m.clone();
+                    if chained {
+                        // the v6 names stand-in 0 as its last link record; the other two only the chain reaches
+                        let mut prev = r.locator;
+                        prev.segment_id = at[0].0;
+                        prev.offset = at[0].1;
+                        carrier.carrier_is_object = false;
+                        carrier.chain = Some(MetaChain {
+                            chunks: 2,
+                            final_commit_id: [0xD1; 16],
+                            final_manifest_id: [0xE1; 16],
+                            prev: MetaEarlierRecord {
+                                record_id: *stand_ins[0].0.as_bytes(),
+                                locator: prev,
+                                sha256: [1; 32],
+                            },
+                        });
+                    }
+                    let named = [at[3].0, at[0].0];
+                    let elsewhere: Vec<RecordId> = stand_ins
+                        .iter()
+                        .zip(&at)
+                        .filter(|(_, a)| !named.contains(&a.0))
+                        .map(|((id, _), _)| *id)
+                        .collect();
+                    assert!(
+                        !elsewhere.is_empty(),
+                        "harness: {tag}: a stand-in sits on a segment the carrier does not name"
+                    );
+                    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+                    crate::exec::serve::Unpublished::of(&[(carrier, r)])
+                        .hold(&reclaim, &crash.live.scope);
+                    reclaim.note(&ctx, *read.capability.as_bytes());
+                    let md = crate::exec::audit_sealer::run_tests::Mem::default();
+                    let sweep = StoreScope {
+                        ops: StoreOps::RECLAIM,
+                        ..read.clone()
+                    };
+                    let mut unlinked = 0;
+                    for _ in 0..4 {
+                        unlinked += block_on(
+                            reclaim.run_once(&md, &st, |_, _| vec![(read.clone(), sweep.clone())]),
+                        )
+                        .unlinked_segments;
+                    }
+                    let on: Vec<RecordId> = block_on(st.scan_segments(&read))
+                        .unwrap()
+                        .iter()
+                        .flat_map(|g| g.records.iter().map(|r| r.record_id))
+                        .collect();
+                    if chained {
+                        assert_eq!(unlinked, 0, "{tag}: nothing unlinked");
+                        assert!(
+                            elsewhere.iter().all(|id| on.contains(id)),
+                            "{tag}: every row-less chain record survives the delay"
+                        );
+                    } else {
+                        assert!(unlinked > 0, "{tag}: the sweep runs");
+                        assert!(
+                            elsewhere.iter().all(|id| !on.contains(id)),
+                            "{tag}: unchained, those records are reclaimed"
+                        );
+                    }
+                }
+            }
+
             /// One start attempt's result: the replay's counts, and from the scan the quarantined regions, the carriers
             /// it listed (by segment and offset) and the segments it would settle on the replay floor.
             #[cfg(feature = "dev-failpoints")]
@@ -6491,6 +6598,197 @@ mod bed_rerun {
                 );
             }
 
+            /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
+            /// of 40 records (16-byte records, a 640-byte body in the admission vectors' range) through the REAL
+            /// `route_put_with` and the REAL publication port (`MdPublisher` over the in-memory store) is held as a
+            /// chain and answered one-sync. ALLOW: its final record carries OBJECT_META v6 (chain of 3 chunks, the final
+            /// chunk's 7 earlier records listed); the background publication publishes ONE version chunked under the
+            /// identities minted at admit (the v6's final chunk manifest is a staged page), with an answered kind-6
+            /// handoff and no kind 4. DENY (review HIGH on C4): with multi-record one-sync on but
+            /// `object_meta_one_sync_chained` off (its default until the replay reads v6, C5) the same body takes
+            /// two-sync (no mark, published before the answer).
+            #[test]
+            fn q79_c4_a_chained_body_is_answered_one_sync_and_published_chunked() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectVersion, PublicationMarker,
+                };
+                use nv_stx_metadata::records::record_directory::ManifestPageBody;
+                use nv_stx_object_io::pipeline::gc_handoff::Handoff;
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 640;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let md5 = vec![0x3D; 16];
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let policy = || {
+                    let mut m = bed_view::store(BucketState::Active);
+                    let key = bucket_key.encode_in(&ns(A)).unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    m.insert(key, value);
+                    m
+                };
+                let seed = |md: &Outbox| {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                };
+                for on in [true, false] {
+                    let md = Arc::new(Outbox::default());
+                    seed(&md);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(true);
+                    ack.set_chained(on);
+                    let b = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let mut p = permit(LEN as u64, sha.clone(), md5.clone(), Vec::new());
+                    sign_permit(&mut p, &permit_key()).unwrap();
+                    let mut s = Script::default();
+                    s.inbox.extend([
+                        window(&body, crc32c(&body)),
+                        ev(Event::StreamEnd(px::StreamEnd {
+                            total_len: LEN as u64,
+                        })),
+                        ev(Event::FinalValidationPermit(p)),
+                    ]);
+                    let store = MemStore::default();
+                    let (r, log) = captured_log(|| {
+                        serve_bench_wired(
+                            &mut s,
+                            &*md,
+                            Some(b),
+                            &rt,
+                            limits,
+                            policy(),
+                            |t| t.declared_len = Some(LEN as u64),
+                            |_| Wiring {
+                                store: &store,
+                                scope: store_scope(),
+                                stripe: None,
+                                ec: None,
+                            },
+                        )
+                    });
+                    let c = r.unwrap_or_else(|f| {
+                        panic!("on {on}: {:?} {}; log: {log}", f.status, f.error.code())
+                    });
+                    let o = committed_put(&c).clone();
+                    assert_eq!(o.commit_id, vec![0xC1; 16], "on {on}");
+                    let written = store.written.lock().unwrap().clone();
+                    assert_eq!(written.len(), 40, "on {on}: every record written");
+                    let metas = store.metas.lock().unwrap().clone();
+                    if on {
+                        assert!(ack.wait_bucket(bucket, READ_BARRIER));
+                        assert_eq!(
+                            ack.counts(),
+                            (1, 0),
+                            "answered early, published in the background"
+                        );
+                        assert_eq!(metas.len(), 1, "one carrier");
+                        let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                        let chain = m.chain.clone().expect("a v6 carrier");
+                        assert_eq!(chain.chunks, 3);
+                        assert_eq!(m.earlier.len(), 7, "the final chunk's earlier records");
+                        assert_eq!(m.logical_length, LEN as u64);
+                        let pages = md.mem.rows_of::<ManifestPageBody>();
+                        assert!(
+                            pages.len() >= 3,
+                            "three staged chunk pages (and the version's root): {}",
+                            pages.len()
+                        );
+                        let handoffs: Vec<Handoff> = md
+                            .mem
+                            .rows_of::<OutboxEvent>()
+                            .into_iter()
+                            .filter(|e| {
+                                e.r#type
+                                    == event_type(nv_stx_metadata::outbox::EventClass::GcHandoff)
+                            })
+                            .filter_map(|e| Handoff::decode(&e.data))
+                            .collect();
+                        assert!(
+                            handoffs.iter().any(|h| matches!(
+                                h,
+                                Handoff::AnsweredStagedChunks { chunks, .. }
+                                    if chunks.len() == 3
+                                        && chunks[2].as_bytes() == &chain.final_manifest_id
+                            )),
+                            "the answered kind-6 handoff names the admit identities: {handoffs:?}"
+                        );
+                        assert!(
+                            !handoffs
+                                .iter()
+                                .any(|h| matches!(h, Handoff::StagedChunks { .. })),
+                            "never kind 4 for an answered PUT"
+                        );
+                    } else {
+                        assert!(metas.is_empty(), "the chained key off: no mark");
+                        assert_eq!(ack.counts(), (0, 0), "no background publication");
+                    }
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectVersion>().len(),
+                        1,
+                        "on {on}: one version"
+                    );
+                    assert_eq!(
+                        md.outcomes.lock().unwrap().len(),
+                        1,
+                        "on {on}: published once"
+                    );
+                }
+            }
+
             /// E3b-2 HIGH fix: what a background publication was asked to publish, recorded on entry (before any hold):
             /// the answered PUT's own job, rebuilt, and the template a test's key writer builds its version of the same
             /// key from.
@@ -6554,6 +6852,8 @@ mod bed_rerun {
                         audit_event_id: self.audit_event_id,
                         outbox_event_id: self.outbox_event_id,
                         handoff_event_id: self.handoff_event_id,
+                        chunks: Vec::new(),
+                        staged_event_id: None,
                         // slice 2 of SEAM-21: an unlimited bucket, no W1 decision and no in-process hold
                         quota: None,
                         hold: None,
@@ -6594,6 +6894,8 @@ mod bed_rerun {
                         audit_event_id: tid(g),
                         outbox_event_id: tid(g),
                         handoff_event_id: tid(g.wrapping_add(1)),
+                        chunks: Vec::new(),
+                        staged_event_id: None,
                         // slice 2 of SEAM-21: an unlimited bucket, no W1 decision and no in-process hold
                         quota: None,
                         hold: None,
@@ -7484,6 +7786,7 @@ mod bed_rerun {
                             removed_event_id: None,
                             withdraw: &[],
                             withdraw_ids: &[],
+                            withdraw_chunks: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
@@ -7609,6 +7912,7 @@ mod bed_rerun {
                         marker_generation: None,
                         withdraw: &[],
                         withdraw_ids: &[],
+                        withdraw_chunks: &[],
                     },
                 )
                 .expect("the DELETE commits");
@@ -7671,10 +7975,12 @@ mod bed_rerun {
                     WithdrawalIds {
                         audit_event_id: tid(0x75),
                         outbox_event_id: tid(0x76),
+                        wake: None,
                     },
                     WithdrawalIds {
                         audit_event_id: tid(0x77),
                         outbox_event_id: tid(0x78),
+                        wake: None,
                     },
                 ];
                 let done = withdraw_commit(
@@ -7687,6 +7993,7 @@ mod bed_rerun {
                         key: &key,
                         withdraw: &withdraw,
                         withdraw_ids: &ids,
+                        withdraw_chunks: &[],
                         // the audit record's time (an all-zero time is refused)
                         now_ns: 1_762_000_000_000_000_000,
                     },
@@ -7802,6 +8109,7 @@ mod bed_rerun {
                         marker_generation: None,
                         withdraw: &[],
                         withdraw_ids: &[],
+                        withdraw_chunks: &[],
                     },
                 )
                 .expect("the DELETE commits");
@@ -8037,6 +8345,7 @@ mod bed_rerun {
                         marker_generation: None,
                         withdraw: &[],
                         withdraw_ids: &[],
+                        withdraw_chunks: &[],
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");
@@ -10156,6 +10465,7 @@ mod bed_rerun {
                             buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
                             epoch: 1,
                             seen: 0,
+                            features: 0,
                         },
                     )
                     .unwrap();
@@ -11328,7 +11638,10 @@ mod bed_rerun {
                 let mut fx = Fx::std();
                 let data = MemStore::default();
                 let mut put = open_part(&mut fx, &data);
-                assert!(put.defer_for_bench(false), "the part's one record is held");
+                assert!(
+                    put.defer_for_bench(false, false),
+                    "the part's one record is held"
+                );
                 send(&fx, &mut put, b"abc");
                 assert!(put.early_eligible());
                 let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
@@ -11375,7 +11688,7 @@ mod bed_rerun {
                     let mut fx = Fx::std();
                     let data = MemStore::default();
                     let mut put = open_part(&mut fx, &data);
-                    assert!(put.defer_for_bench(false));
+                    assert!(put.defer_for_bench(false, false));
                     send(&fx, &mut put, b"abc");
                     let p = part_permit(2);
                     let early = bed_view::block(put.permit_early(
@@ -11394,6 +11707,122 @@ mod bed_rerun {
                 let mut put = open_part(&mut fx, &data);
                 send(&fx, &mut put, b"abc");
                 assert!(!put.early_eligible(), "one-sync off: a part is never early");
+            }
+
+            /// q79 C8b DENY: with `object_meta_one_sync_chained` off (explicitly; on by default since C10) an UploadPart
+            /// of more than one page (40 16-byte records) is admitted as C7's paged two-sync part and never held as a
+            /// chain, nothing written at accept. ALLOW: with it
+            /// on, the same part is held as a chain (3 chunks) and answered `PartStaged` one-sync: its carrier's
+            /// OBJECT_META is v6 with the part section, and its job carries the part, the chain's admit identities and a
+            /// staged event ID (so its background commit stages the chain's chunk commits as the part's leaves, kind 9).
+            #[test]
+            fn c8b_a_part_over_one_page_is_held_as_a_chain_only_with_the_chained_key() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_metadata::records::multipart::UploadState;
+                const LEN: usize = 640;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                bed_view::with_upload(&mut store, UploadState::Initiated, 0);
+                let reads = ExecReads::new(store, &stand_ins);
+                let admit = |fx: &mut Fx| {
+                    let g = reserve_write(fx, A, 1);
+                    admitted(fx.admit(
+                        &part_with(A, "token-part-stage-a", Some(LEN as u64), g),
+                        fx.at(1),
+                    ))
+                };
+                // DENY: the key off, the part is admitted (C7's paged two-sync part) but never held as a chain
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let a = admit(&mut fx);
+                let mut put = PutExec::accept(
+                    &fx.s,
+                    a,
+                    &data,
+                    store_scope(),
+                    lb_peer(),
+                    Timeouts::default(),
+                    &limits,
+                    Seq(0xC1),
+                    fx.at(1),
+                )
+                .unwrap();
+                assert!(
+                    !put.defer_for_bench(false, false),
+                    "not held with the key off"
+                );
+                assert!(data.written.lock().unwrap().is_empty(), "nothing written");
+                // ALLOW: the key on
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let a = admit(&mut fx);
+                let mut put = PutExec::accept(
+                    &fx.s,
+                    a,
+                    &data,
+                    store_scope(),
+                    lb_peer(),
+                    Timeouts::default(),
+                    &limits,
+                    Seq(0xC1),
+                    fx.at(1),
+                )
+                .unwrap();
+                assert!(put.defer_for_bench(false, true), "held as a chain");
+                send_windows(&fx, &mut put, &[&body]);
+                assert!(put.early_eligible());
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &p,
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Acked(c, job) => {
+                        assert!(
+                            matches!(
+                                c.outcome.as_ref().and_then(|o| o.kind.as_ref()),
+                                Some(px::outcome::Kind::PartStaged(_))
+                            ),
+                            "{c:?}"
+                        );
+                        let part = job.part.as_ref().expect("a part job");
+                        assert_eq!(part.part_number, 2);
+                        assert_eq!(job.chunks.len(), 3, "the chain's admit identities");
+                        assert!(job.staged_event_id.is_some(), "a staged event ID");
+                        assert_eq!(job.ready.receipts().len(), 40);
+                    }
+                    other => panic!("not answered: {other:?}"),
+                }
+                assert_eq!(
+                    data.written.lock().unwrap().len(),
+                    40,
+                    "every record written"
+                );
+                let metas = data.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "one carrier");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert_eq!(m.chain.expect("a v6 carrier").chunks, 3);
+                assert_eq!(m.part.expect("the part section").part_number, 2);
             }
         }
     }
@@ -12986,7 +13415,7 @@ mod part_ready_gate {
         let store = MemStore::default();
         let mut put = open_part(&mut fx, &store);
         assert!(
-            put.defer_for_bench(false),
+            put.defer_for_bench(false, false),
             "harness: the part's one record is held"
         );
         put.set_part_ready(gate.map(|gate| PrePublishGate {
