@@ -376,12 +376,14 @@ pub(crate) fn run_bound(
 /// nothing is enqueued (fail closed); a production card still enqueues its hosted Starts. The requests are routed by
 /// the merged rule ([`route`]): never-recorded rows by node.toml, then the record-bound ones. When the journal cannot
 /// say which instances it decides, only the plan's Stops run (the helper stops a provider on an unreadable journal).
+/// Returns the request thread, `None` when nothing is enqueued: another producer that queues without the queue's lock
+/// beside these requests joins it first (the KMS launch at start).
 pub(crate) fn start(
     producer: Producer,
     plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
     journal: &std::sync::Mutex<dyn crate::bootstrap_store::Journal>,
     devmode: Option<&crate::devmode::DevMode>,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     let routed = {
         let j = journal
             .lock()
@@ -401,7 +403,7 @@ pub(crate) fn start(
         }
     };
     if plan.is_empty() && bound.is_empty() {
-        return;
+        return None;
     }
     let (seq, epoch) = inputs(journal, devmode);
     let spawned = std::thread::Builder::new()
@@ -413,8 +415,12 @@ pub(crate) fn start(
                 drop(run_bound(&producer, &bound, epoch));
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "unit control: the request thread did not start; nothing enqueued");
+    match spawned {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!(error = %e, "unit control: the request thread did not start; nothing enqueued");
+            None
+        }
     }
 }
 

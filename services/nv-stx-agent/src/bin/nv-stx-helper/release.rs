@@ -4,7 +4,8 @@
 //! `("cp-020", "nv-stx-cp-020-rack-telemetry")`, CP-020's management session (WP-D3-21 slice 3), and keyed by
 //! `("cp-006", "nv-stx-cp-006-telemetry-export")`, CP-006's `nvpv/1` session (S4.22 S2a).
 //!
-//! The admitted release digest `<d>` is the final component of the target of `installations/<instance>/active`. The
+//! The admitted release digest `<d>` is the final component of the target of `installations/<instance>/active` (for a
+//! role unit of the helper's `UnitControl`, `roles/<role>/active`, SEAM-19 §3.9: [`admitted_role_release`]). The
 //! rule is `nv_stx_config::bootstrap::INTERIM_CP023_ACTIVE`'s:
 //! - the link is a root-owned symlink in a root-owned `installations/<instance>/`, and its target is exactly
 //!   `../../releases/<d>` or `<root>/var/lib/nv-stx/releases/<d>`; any other text (another directory, `..` anywhere
@@ -27,6 +28,7 @@ use std::path::Path;
 
 use nv_stx_types::artifact::ArtifactDigest;
 use rustix::fs::{FileType, Mode, OFlags, fstat, openat, readlinkat};
+use rustix::io::Errno;
 
 /// The state directory below `/` on a card: `var/lib/nv-stx`.
 pub(crate) const CARD_STATE: [&str; 3] = ["var", "lib", "nv-stx"];
@@ -105,6 +107,29 @@ pub(crate) fn admitted_release(
     r: &ReleaseRoot<'_>,
     (instance, entrypoint): (&str, &str),
 ) -> Result<ArtifactDigest, String> {
+    admitted_below(r, "installations", instance, entrypoint)
+}
+
+/// The admitted release of a role (SEAM-19 §3.9 `roles/<role>/active -> ../../releases/<d>`), by the module's rule
+/// with `roles/` in place of `installations/`: the helper's role-unit `UnitControl` checks `expected_release` against it.
+#[allow(
+    dead_code,
+    reason = "the helper's role-unit UnitControl reads it; the agent's provider supervisors do not"
+)]
+pub(crate) fn admitted_role_release(
+    r: &ReleaseRoot<'_>,
+    (role, entrypoint): (&str, &str),
+) -> Result<ArtifactDigest, String> {
+    admitted_below(r, "roles", role, entrypoint)
+}
+
+/// The module's rule for `<kind>/<instance>/active` (`kind`: `installations` or `roles`).
+fn admitted_below(
+    r: &ReleaseRoot<'_>,
+    kind: &str,
+    instance: &str,
+    entrypoint: &str,
+) -> Result<ArtifactDigest, String> {
     trusted(
         r.root,
         "the root directory",
@@ -117,44 +142,30 @@ pub(crate) fn admitted_release(
         state = Some(dir_at(parent, c, r.owner_uid)?);
     }
     let state = state.as_ref().unwrap_or(r.root);
-    let inst = dir_at(
-        &dir_at(state, "installations", r.owner_uid)?,
-        instance,
-        r.owner_uid,
-    )?;
+    let inst = dir_at(&dir_at(state, kind, r.owner_uid)?, instance, r.owner_uid)?;
     let link = openat(
         &inst,
         "active",
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| format!("installations/{instance}/active: {e}"))?;
+    .map_err(|e| format!("{kind}/{instance}/active: {e}"))?;
     let st = fstat(&link).map_err(|e| format!("active: fstat: {e}"))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Symlink {
-        return Err(format!("installations/{instance}/active is not a symlink"));
+        return Err(format!("{kind}/{instance}/active is not a symlink"));
     }
     if st.st_uid != r.owner_uid {
         return Err(format!(
-            "installations/{instance}/active is owned by uid {}, not {}",
+            "{kind}/{instance}/active is owned by uid {}, not {}",
             st.st_uid, r.owner_uid
         ));
     }
     let target = readlinkat(&inst, "active", Vec::new())
-        .map_err(|e| format!("installations/{instance}/active: readlink: {e}"))?;
+        .map_err(|e| format!("{kind}/{instance}/active: readlink: {e}"))?;
     let target = target
         .to_str()
         .map_err(|_| "the active target is not UTF-8".to_owned())?;
-    let mut abs = r.root_path.to_path_buf();
-    abs.extend(r.state);
-    abs.push("releases");
-    let abs = format!("{}/", abs.display());
-    let name = target
-        .strip_prefix("../../releases/")
-        .or_else(|| target.strip_prefix(abs.as_str()))
-        .ok_or_else(|| format!("the active target {target:?} is not in releases/"))?;
-    if name.contains('/') || name == ".." || name == "." {
-        return Err(format!("the active target {target:?} leaves releases/"));
-    }
+    let name = active_name(r, target)?;
     let d = release_dir_digest(name)?;
     let release = dir_at(&dir_at(state, "releases", r.owner_uid)?, name, r.owner_uid)?;
     let bin = dir_at(&release, "bin", r.owner_uid)?;
@@ -167,6 +178,142 @@ pub(crate) fn admitted_release(
     .map_err(|e| format!("bin/{entrypoint}: {e}"))?;
     trusted(&exe, entrypoint, r.owner_uid, FileType::RegularFile)?;
     Ok(d)
+}
+
+/// The release directory name an `active` link's `target` names: exactly `../../releases/<name>` or the absolute
+/// `<root>/<state>/releases/<name>`, with no further `/` and never `.` or `..`.
+fn active_name<'t>(r: &ReleaseRoot<'_>, target: &'t str) -> Result<&'t str, String> {
+    let mut abs = r.root_path.to_path_buf();
+    abs.extend(r.state);
+    abs.push("releases");
+    let abs = format!("{}/", abs.display());
+    let name = target
+        .strip_prefix("../../releases/")
+        .or_else(|| target.strip_prefix(abs.as_str()))
+        .ok_or_else(|| format!("the active target {target:?} is not in releases/"))?;
+    if name.contains('/') || name == ".." || name == "." {
+        return Err(format!("the active target {target:?} leaves releases/"));
+    }
+    Ok(name)
+}
+
+/// The largest `roles/<role>/generation` file: 2^53 - 1 has 16 digits, plus the newline.
+const MAX_GENERATION_FILE: u64 = 32;
+
+/// Opens the directory `name` beneath `parent` as [`dir_at`] does, or `None` when it does not exist.
+fn dir_at_if(parent: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd>, String> {
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            trusted(&fd, name, owner, FileType::Directory)?;
+            Ok(Some(fd))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(format!(
+            "{name}: not an openable directory without a symlink ({e})"
+        )),
+    }
+}
+
+/// What `roles/<role>/` holds now (SEAM-19 §3.9), for the agent's start reconciliation of a role's activation (the
+/// SEAM-19 co-owners' ruling 2, C2): the release `roles/<role>/active` names (`None` when the link is absent) and the
+/// value of `roles/<role>/generation` (0 when the file is absent). A missing `roles/` or `roles/<role>/` is `(None, 0)`.
+///
+/// Every directory is opened beneath its parent with `O_NOFOLLOW` and checked as the module's walk checks it; the link
+/// must be a symlink of the expected owner with the module's target rule, and the generation file a regular file of the
+/// expected owner, not group- or other-writable, holding one decimal (no leading zero, at most 2^53 - 1) and a newline,
+/// the form the helper's `ActivateGeneration` writes. Anything else is an error, never `(None, 0)`. The release's
+/// entrypoint is not checked here: the helper's role start checks it, with the activation record, before any launch.
+#[allow(
+    dead_code,
+    reason = "the agent's KMS launch reads it; the helper reads roles/ through install.rs"
+)]
+pub(crate) fn role_state(
+    r: &ReleaseRoot<'_>,
+    role: &str,
+) -> Result<(Option<ArtifactDigest>, u64), String> {
+    trusted(
+        r.root,
+        "the root directory",
+        r.owner_uid,
+        FileType::Directory,
+    )?;
+    let mut state = None;
+    for c in r.state {
+        let parent = state.as_ref().unwrap_or(r.root);
+        state = Some(dir_at(parent, c, r.owner_uid)?);
+    }
+    let state = state.as_ref().unwrap_or(r.root);
+    let Some(roles) = dir_at_if(state, "roles", r.owner_uid)? else {
+        return Ok((None, 0));
+    };
+    let Some(dir) = dir_at_if(&roles, role, r.owner_uid)? else {
+        return Ok((None, 0));
+    };
+    let active = match openat(
+        &dir,
+        "active",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(link) => {
+            let st = fstat(&link).map_err(|e| format!("roles/{role}/active: fstat: {e}"))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Symlink || st.st_uid != r.owner_uid
+            {
+                return Err(format!(
+                    "roles/{role}/active is not a symlink owned by uid {}",
+                    r.owner_uid
+                ));
+            }
+            let target = readlinkat(&dir, "active", Vec::new())
+                .map_err(|e| format!("roles/{role}/active: readlink: {e}"))?;
+            let target = target
+                .to_str()
+                .map_err(|_| "the active target is not UTF-8".to_owned())?;
+            Some(release_dir_digest(active_name(r, target)?)?)
+        }
+        Err(Errno::NOENT) => None,
+        Err(e) => return Err(format!("roles/{role}/active: {e}")),
+    };
+    // its type is seen through an O_PATH descriptor before any real open, so a FIFO or device is never opened
+    let generation = match openat(
+        &dir,
+        "generation",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(path) => {
+            trusted(&path, "generation", r.owner_uid, FileType::RegularFile)?;
+            let fd = openat(
+                &dir,
+                "generation",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("roles/{role}/generation: {e}"))?;
+            trusted(&fd, "generation", r.owner_uid, FileType::RegularFile)?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(
+                &mut std::io::Read::take(std::fs::File::from(fd), MAX_GENERATION_FILE + 1),
+                &mut text,
+            )
+            .map_err(|e| format!("roles/{role}/generation: {e}"))?;
+            text.strip_suffix('\n')
+                .filter(|t| {
+                    !t.is_empty() && !t.starts_with('0') && t.bytes().all(|c| c.is_ascii_digit())
+                })
+                .and_then(|t| t.parse::<u64>().ok())
+                .filter(|g| *g <= nv_stx_config::helper::MAX_GENERATION)
+                .ok_or_else(|| format!("roles/{role}/generation is not one decimal generation"))?
+        }
+        Err(Errno::NOENT) => 0,
+        Err(e) => return Err(format!("roles/{role}/generation: {e}")),
+    };
+    Ok((active, generation))
 }
 
 #[cfg(test)]
@@ -429,5 +576,80 @@ pub(crate) mod tests {
         std::fs::remove_file(&l).unwrap();
         std::fs::create_dir(&l).unwrap();
         assert!(admitted(&t).is_err());
+    }
+
+    fn role_state_of(t: &Tree) -> Result<(Option<ArtifactDigest>, u64), String> {
+        let root = rustix::fs::open(
+            &t.0,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        role_state(
+            &ReleaseRoot {
+                root: &root,
+                root_path: &t.0,
+                state: &CARD_STATE,
+                owner_uid: std::fs::metadata(&t.0).unwrap().uid(),
+            },
+            "kms",
+        )
+    }
+
+    /// `roles/kms/` 0755 with `active -> target` (when given) and `generation` holding `text` (when given).
+    fn roles_kms(t: &Tree, target: Option<&str>, text: Option<&[u8]>) {
+        let dir = t.1.join("roles/kms");
+        std::fs::create_dir_all(&dir).unwrap();
+        for p in [t.1.join("roles"), dir.clone()] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if let Some(target) = target {
+            std::os::unix::fs::symlink(target, dir.join("active")).unwrap();
+        }
+        if let Some(text) = text {
+            std::fs::write(dir.join("generation"), text).unwrap();
+            std::fs::set_permissions(
+                dir.join("generation"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+    }
+
+    /// The agent's KMS launch reconciliation reads `roles/kms/` (ruling 2, C2): absent pieces read as `(None, 0)`, the
+    /// helper's own form reads back as its digest and generation, and anything else is an error, never `(None, 0)`.
+    /// Oracles: the digest is the test's constant [`D`], the generation the text the test wrote.
+    #[test]
+    fn role_state_reads_the_link_and_generation_the_helper_writes() {
+        let t = tree();
+        assert_eq!(role_state_of(&t), Ok((None, 0)), "no roles/ at all");
+        roles_kms(&t, None, None);
+        assert_eq!(role_state_of(&t), Ok((None, 0)), "an empty roles/kms/");
+        let t = tree();
+        roles_kms(&t, Some(&format!("../../releases/{D}")), Some(b"3\n"));
+        let want: ArtifactDigest = format!("sha256:{D}").parse().unwrap();
+        assert_eq!(role_state_of(&t), Ok((Some(want), 3)));
+        // a link switched with its generation unwritten (C3's partial state) reads as such, not as absent
+        let t = tree();
+        roles_kms(&t, Some(&format!("../../releases/{D}")), None);
+        assert_eq!(role_state_of(&t), Ok((Some(want), 0)));
+        // DENY: a generation not in the helper's form, a target outside releases/, a link that is not a symlink, and
+        // a symlinked roles/ are errors
+        for bad in [&b"03\n"[..], b"3", b"x\n", b"\n", b"9007199254740992\n"] {
+            let t = tree();
+            roles_kms(&t, Some(&format!("../../releases/{D}")), Some(bad));
+            assert!(role_state_of(&t).is_err(), "{bad:?} was read");
+        }
+        let t = tree();
+        roles_kms(&t, Some("../../elsewhere/x"), Some(b"1\n"));
+        assert!(role_state_of(&t).is_err());
+        let t = tree();
+        roles_kms(&t, None, Some(b"1\n"));
+        std::fs::create_dir(t.1.join("roles/kms/active")).unwrap();
+        assert!(role_state_of(&t).is_err());
+        let t = tree();
+        std::fs::create_dir_all(t.1.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", t.1.join("roles")).unwrap();
+        assert!(role_state_of(&t).is_err());
     }
 }

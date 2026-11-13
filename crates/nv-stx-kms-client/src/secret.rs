@@ -5,15 +5,97 @@
 //! reviewed implementation it shares with `nv-stx-kms-core` (OD-KEY-07 interim ruling (b), M0 freeze 6 November 2026).
 //! All `unsafe` stays in that crate; this one is `#![forbid(unsafe_code)]`.
 //!
-//! This first slice only builds the arena, fail closed: nothing in the session path uses it yet (a `SECRET_BODY` frame
-//! is still refused before its body is read, and a key-delivering release mode is
-//! [`KeyError::ModeNotSupported`](crate::KeyError::ModeNotSupported)). A service whose key-consumer set is empty never
+//! The arena is built fail closed. Slice 2a (WP-M0-20 task 4c) lands pool DEKs in it: the session accepts a
+//! `SECRET_BODY` frame only as the answer to `IssueDekBatch` or `UnwrapDeks`, and copies each DEK from the wiped frame
+//! buffer into a slot it took before the request was sent, handing it out as a [`SingleUseDek`] (write) or [`Dek`]
+//! (read), whose bytes reach only a [`KeyImportSink`]. `leased-working-key` stays
+//! [`KeyError::ModeNotSupported`](crate::KeyError::ModeNotSupported). A service whose key-consumer set is empty never
 //! builds one: [`KeyProviderHandle::Absent`](crate::KeyProviderHandle::Absent) holds no arena pages (SEAM-15 §3.9).
 
 pub use nv_stx_secret_mem::{ArenaError, SecretArena, SecretSlot};
 
 /// Length of one DEK slot: a DEK is 32 bytes (SEAM-15 §3.7 "DEK size").
 pub const DEK_LEN: usize = 32;
+
+/// Where a key's bytes go when they are used (SEAM-15 §3.9 `KeyImportSink`): the crypto engine that imports them
+/// (CP-011's `aws-lc-rs` wrapper, the SEAM-10 shim key import). It is lent the bytes for the call only; whatever key
+/// state it builds from them is its own (SEAM-15 OD-KEY-23).
+pub trait KeyImportSink {
+    /// Receives the key bytes, read in place from the locked slot.
+    fn import(&mut self, key: &[u8]);
+}
+
+/// A DEK for reading (SEAM-15 §3.9 `Dek`, the `ReadKey` DEK): in a locked, non-dumpable slot, `!Clone`, redacted
+/// `Debug`, zeroized on drop; its bytes reach only a [`KeyImportSink`]. There is no `as_bytes()`.
+pub struct Dek {
+    slot: SecretSlot,
+}
+
+/// A DEK for exactly one record seal (SEAM-15 §3.9 `SingleUseDek`): as [`Dek`], but [`SingleUseDek::expose_once`]
+/// consumes it, so it cannot seal twice (SEAM-15 INV-KEY-13).
+pub struct SingleUseDek {
+    slot: SecretSlot,
+}
+
+impl core::fmt::Debug for Dek {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-15 INV-KEY-27: never a key byte
+        f.write_str("Dek(<redacted>)")
+    }
+}
+
+impl core::fmt::Debug for SingleUseDek {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-15 INV-KEY-27: never a key byte
+        f.write_str("SingleUseDek(<redacted>)")
+    }
+}
+
+impl Dek {
+    /// The DEK in `slot` (a [`DEK_LEN`]-byte slot the session filled).
+    pub(crate) fn from_slot(slot: SecretSlot) -> Dek {
+        Dek { slot }
+    }
+
+    /// Lends the DEK's bytes to `sink`, read in place from the locked slot.
+    ///
+    /// # Errors
+    /// [`crate::KeyError::SecretMemory`] if the slot cannot be read.
+    pub fn expose_to(&self, sink: &mut dyn KeyImportSink) -> Result<(), crate::KeyError> {
+        self.slot
+            .expose(|b| sink.import(b))
+            .ok_or(crate::KeyError::SecretMemory)
+    }
+}
+
+impl SingleUseDek {
+    /// The DEK in `slot` (a [`DEK_LEN`]-byte slot the session filled).
+    pub(crate) fn from_slot(slot: SecretSlot) -> SingleUseDek {
+        SingleUseDek { slot }
+    }
+
+    /// Lends the DEK's bytes to `sink` once, then wipes it (the slot is zeroized when it drops here).
+    ///
+    /// # Errors
+    /// [`crate::KeyError::SecretMemory`] if the slot cannot be read.
+    pub fn expose_once(self, sink: &mut dyn KeyImportSink) -> Result<(), crate::KeyError> {
+        // SEAM-15 INV-KEY-13: consumed by value; a retry needs a new DEK
+        self.slot
+            .expose(|b| sink.import(b))
+            .ok_or(crate::KeyError::SecretMemory)
+    }
+}
+
+/// Copies a received DEK into a slot of the arena. The source is a view of the wiped frame buffer (SEAM-15 §3.12.3
+/// `SECRET_BODY`), never a plain heap copy of this crate's.
+pub(crate) fn land(mut slot: SecretSlot, dek: &[u8]) -> Option<SecretSlot> {
+    if dek.len() != DEK_LEN {
+        return None;
+    }
+    // SEAM-15 INV-KEY-12: the DEK's resting place is the locked, non-dumpable slot
+    slot.fill(|b| b.copy_from_slice(dek))?;
+    Some(slot)
+}
 
 /// The client's arena for its DEK slots: `mlock`ed and excluded from core dumps, or not built at all (SEAM-15
 /// INV-KEY-12). Each [`SecretSlot`] it hands out is `!Clone`, has a redacted `Debug`, and is zeroized on drop and again
