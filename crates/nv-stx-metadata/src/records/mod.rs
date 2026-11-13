@@ -54,6 +54,9 @@ pub mod cluster_session;
 // KMS 2e (ii-a2): SEAM-14 §3.3 TenantRecord 0x01 (minimal subset; pilot schema 0x0332), read only by the namespace
 // security-profile update's owner check; no bed or product writer yet (owed).
 pub mod tenant_record;
+// P9 9b-3: SEAM-03 §3.4.6 TenantNameIndex 0x02 (pilot schema 0x0339), the system-scope tenant-name uniqueness row,
+// written with TenantRecord 0x01 in one transaction.
+pub mod tenant_name_index;
 // Every body's schema_id is unique, SEAM-03 §3.6 (the central list and its completeness check).
 #[cfg(test)]
 #[path = "schema_ids_tests.rs"]
