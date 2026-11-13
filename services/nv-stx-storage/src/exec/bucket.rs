@@ -80,7 +80,8 @@ impl BucketCurrencyCheck for BucketCurrency<'_> {
             // S4.7: an identity-mapping operation names no bucket either
             BucketAdminTarget::Create { .. }
             | BucketAdminTarget::CreatePrincipal
-            | BucketAdminTarget::IdentityAdmin => self
+            | BucketAdminTarget::IdentityAdmin
+            | BucketAdminTarget::FolderSecurity => self
                 .carried_guards
                 .ok_or(AuthError::DependencyUnavailable)?,
             BucketAdminTarget::Delete { bucket } => self
@@ -148,12 +149,26 @@ pub(crate) fn operation_of(
 }
 
 /// The kind 13 target a `Dispatch` names: a bucket op (EXEC tag 9) or, S1.14 task 3, a CreateTenantPrincipal (tag 10),
-/// or, S4.7, an identity-mapping operation (tag 12).
+/// or, S4.7, an identity-mapping operation (tag 12) or a folder-security operation (tag 13).
 #[derive(Clone, Copy)]
 pub(crate) enum AdminTarget<'a> {
     Bucket(&'a px::BucketTarget),
     Principal(&'a px::PrincipalTarget),
     Identity(&'a px::IdentityMappingTarget),
+    Folder(&'a px::FolderSecurityTarget),
+}
+
+/// (S4.7, WP-D3-07) The SEAM-07 §3.9 operation a folder-security target's op names (`validate_target` refused every
+/// other op).
+pub(crate) fn folder_operation_of(
+    t: &px::FolderSecurityTarget,
+) -> Result<nv_stx_types::context::OperationCode, Refused> {
+    match t.op {
+        px::FOLDER_SECURITY_OP_PUT => Ok(authority::op::PUT_FOLDER_SECURITY),
+        px::FOLDER_SECURITY_OP_GET => Ok(authority::op::GET_FOLDER_SECURITY),
+        px::FOLDER_SECURITY_OP_DELETE => Ok(authority::op::DELETE_FOLDER_SECURITY),
+        _ => Err(structure()),
+    }
 }
 
 /// (S4.7) The SEAM-07 §3.9 operation an identity-mapping target's op names (`validate_target` refused every other op).
@@ -178,6 +193,7 @@ impl AdminTarget<'_> {
             }
             Self::Principal(_) => Err(structure()),
             Self::Identity(t) => identity_operation_of(t).map(|_| BucketAdminTarget::IdentityAdmin),
+            Self::Folder(t) => folder_operation_of(t).map(|_| BucketAdminTarget::FolderSecurity),
         }
     }
 
@@ -189,6 +205,7 @@ impl AdminTarget<'_> {
             }
             Self::Principal(_) => Err(structure()),
             Self::Identity(t) => identity_operation_of(t),
+            Self::Folder(t) => folder_operation_of(t),
         }
     }
 }
@@ -254,6 +271,29 @@ pub(crate) fn admit_identity_mapping(
         env,
         d,
         AdminTarget::Identity(t),
+        received_at,
+    )
+}
+
+/// (S4.7, WP-D3-07) Admits a `FolderSecurity` `Dispatch` by the same rows as [`admit_identity_mapping`]: the kind 13
+/// token's target is `FolderSecurity`, its operation the target's (69-71), and the context names no bucket and no object
+/// (the bucket name and the prefix are the target's, which CP-019 resolves inside the namespace only).
+pub(crate) fn admit_folder_security(
+    s: &mut ExecSession,
+    authority: AuthoritySource<'_>,
+    carried_guards: Option<[u8; 16]>,
+    env: &proto::Envelope,
+    d: &px::Dispatch,
+    t: &px::FolderSecurityTarget,
+    received_at: Instant,
+) -> Result<BucketAdmitted, Refused> {
+    admit_admin(
+        s,
+        authority,
+        carried_guards,
+        env,
+        d,
+        AdminTarget::Folder(t),
         received_at,
     )
 }
@@ -356,7 +396,8 @@ fn admit_admin(
     let bucket_ok = match target {
         BucketAdminTarget::Create { .. }
         | BucketAdminTarget::CreatePrincipal
-        | BucketAdminTarget::IdentityAdmin => ctx.bucket().is_none(),
+        | BucketAdminTarget::IdentityAdmin
+        | BucketAdminTarget::FolderSecurity => ctx.bucket().is_none(),
         BucketAdminTarget::Delete { bucket } => ctx.bucket().map(|b| b.bucket) == Some(bucket),
     };
     if *ctx.scope() != scope

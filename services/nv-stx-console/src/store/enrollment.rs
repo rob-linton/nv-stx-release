@@ -320,7 +320,7 @@ pub(crate) struct DevSession {
 impl DevSession {
     /// The workspace generation: 1, then one more per `D/reset` or `D/reseed`.
     pub(crate) fn workspace_generation(&self) -> u64 {
-        self.workspace_reset.map_or(1, |r| r.generation)
+        self.workspace_reset.as_ref().map_or(1, |r| r.generation)
     }
 }
 
@@ -333,9 +333,10 @@ pub(crate) enum WorkspaceResetKind {
     Reseed,
 }
 
-/// A workspace replacement the console recorded. The card applies it with `dev.workspace.reset|reseed`, which is
-/// not carried yet, so this records the request only and never that the card's workspace was replaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A workspace replacement the console recorded, and what each card answered to its `dev.workspace.reset|reseed`
+/// (WP-D1-04 task 5). A session card with no entry has not answered yet (no live channel, or the session was not
+/// started): its replacement is pending.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceReset {
     /// The new workspace generation, 2 or more.
@@ -343,6 +344,38 @@ pub(crate) struct WorkspaceReset {
     pub(crate) kind: WorkspaceResetKind,
     /// Unix milliseconds (the console's system clock).
     pub(crate) at_unix_ms: u64,
+    /// The cards' answers, in the session's card order. Left out of the JSON while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cards: Vec<CardWorkspace>,
+}
+
+/// One card's answer to a workspace replacement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CardWorkspace {
+    /// `nd_…`.
+    pub(crate) node_id: String,
+    pub(crate) outcome: CardWorkspaceOutcome,
+    /// The card's refusal (`refused`), its registered name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail_code: Option<String>,
+    /// What the card replaced (`applied`): the session's armed failpoints it dropped and the fixtures it reseeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) faults_cleared: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fixtures_reseeded: Option<u64>,
+}
+
+/// How a card answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CardWorkspaceOutcome {
+    /// The card replaced the workspace at this generation.
+    Applied,
+    /// The card refused it; nothing was replaced.
+    Refused,
+    /// The request went out and no answer came back: the card may or may not have replaced it.
+    Unknown,
 }
 
 /// The SSH/OS actions of SEAM-23 §3.20.4.
@@ -1001,12 +1034,13 @@ pub(crate) struct DeviceRollout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staged_unix_ms: Option<u64>,
     /// `core_upgrade`: the card's `CoreUpgrade` operation, `op_…` (canonical text only), once `POST S/upgrades`
-    /// answered it (SEAM-17 §3.15, OD-MGT-18).
+    /// answered it (SEAM-17 §3.15, OD-MGT-18). `service_upgrade` (S1.10 slice 2): the card's `service_upgrade`
+    /// operation, once `POST S/service-upgrades` answered it (SEAM-17 §3.12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) upgrade_id: Option<String>,
-    /// `core_upgrade`: whether the card accepted `POST S/upgrades/{id}/start`, or its answer was lost after it was
-    /// sent (the card's record then decides; the start is replayed under the same key only while the record is
-    /// `planned`).
+    /// `core_upgrade` (`service_upgrade` alike, on `S/service-upgrades`): whether the card accepted
+    /// `POST S/upgrades/{id}/start`, or its answer was lost after it was sent (the card's record then decides; the
+    /// start is replayed under the same key only while the record is `planned`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) upgrade_started: bool,
     /// `core_upgrade`: the loaded core digest the card reported after its restart (`sha256:…`), once read.
@@ -1025,7 +1059,8 @@ pub(crate) struct DeviceRollout {
     /// `install`, `update`: the installation generation the card reported active (`n + 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) effective_generation: Option<u64>,
-    /// The warning codes the card's installation answer carried (SEAM-23 INV-CON-50: copied, never acknowledged).
+    /// The warning codes the card's installation (or service-upgrade) answer carried (SEAM-23 INV-CON-50: copied, never
+    /// acknowledged).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) warnings: Vec<String>,
 }

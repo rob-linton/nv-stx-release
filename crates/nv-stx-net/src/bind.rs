@@ -123,7 +123,7 @@ pub use nv_stx_peer_seal::PeerCred;
 #[cfg(target_os = "linux")]
 pub use unix::{
     UnixListenerHandle, UnixSeqpacketConn, UnixSeqpacketListener, bind_unix, bind_unix_seqpacket,
-    group_gid, read_group_gid, resolve_socket_path,
+    connect_unix_seqpacket, group_gid, read_group_gid, resolve_socket_path,
 };
 
 #[cfg(test)]

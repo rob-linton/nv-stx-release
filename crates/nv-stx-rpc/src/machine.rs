@@ -215,6 +215,9 @@ struct StreamState {
     our_credits: u32,
     /// EVENTs the peer may still send on this stream.
     peer_allowance: u32,
+    /// (S4.7) The largest RESPONSE body this stream takes, chosen from its REQUEST's kind when it opened
+    /// (`exec::response_body_max`); `exec::FRAME_BODY_MAX` unless that was META `ReadPolicyState`.
+    response_max: u32,
 }
 
 /// One `nvrpc/1` session.
@@ -389,8 +392,20 @@ impl Session {
             return self.violation();
         }
         // SEAM-08 INV-RPC-28: on a session that agreed a larger max_frame_body, only a CompleteMultipartUpload
-        // Dispatch may exceed 64 KiB (§3.3); any other frame over it ends the session, on either side
-        if !crate::exec::body_within_bound(h.frame_type(), body) {
+        // Dispatch, a WindowPosted EVENT and (S4.7) a RESPONSE on a ReadPolicyState stream may exceed 64 KiB (§3.3);
+        // any other frame over it ends the session, on either side. A RESPONSE's bound is its stream's, read from the
+        // header alone (type, stream, body_len) before any body byte is looked at; a stream never opened is held to
+        // 64 KiB here and refused below
+        let within = if h.frame_type() == FrameType::Response {
+            let bound = self
+                .streams
+                .get(&h.stream_id())
+                .map_or(crate::exec::FRAME_BODY_MAX, |s| s.response_max);
+            h.body_len() <= bound
+        } else {
+            crate::exec::body_within_bound(h.frame_type(), body)
+        };
+        if !within {
             return self.violation();
         }
         match h.frame_type() {
@@ -535,6 +550,8 @@ impl Session {
                 peer_open: h.flags() & END_STREAM == 0,
                 our_credits: credits,
                 peer_allowance: credits,
+                // a peer's stream: we never take a RESPONSE on it (rule 9)
+                response_max: crate::exec::FRAME_BODY_MAX,
             },
         );
         Vec::new()
@@ -665,8 +682,20 @@ impl Session {
         Ok(())
     }
 
-    /// Opens a stream of ours (the caller then sends its REQUEST). Ready only, and never after a GOAWAY either way.
+    /// Opens a stream of ours (the caller then sends its REQUEST). Ready only, and never after a GOAWAY either way. Its
+    /// RESPONSE is held to `exec::FRAME_BODY_MAX`; [`Session::open_stream_for`] names the request's kind instead.
     pub fn open_stream(&mut self) -> Result<u64, LocalError> {
+        self.open_stream_bounded(crate::exec::FRAME_BODY_MAX)
+    }
+
+    /// [`Session::open_stream`] for a REQUEST of `service` and `method`: its RESPONSE may reach
+    /// `exec::response_body_max(service, method)` (S4.7: 128 KiB for META `ReadPolicyState` only), checked from each
+    /// RESPONSE header before its body is read.
+    pub fn open_stream_for(&mut self, service: u32, method: u32) -> Result<u64, LocalError> {
+        self.open_stream_bounded(crate::exec::response_body_max(service, method))
+    }
+
+    fn open_stream_bounded(&mut self, response_max: u32) -> Result<u64, LocalError> {
         if self.phase != Phase::Ready {
             return Err(LocalError::NotReady);
         }
@@ -683,6 +712,7 @@ impl Session {
                 peer_open: true,
                 our_credits: credits,
                 peer_allowance: credits,
+                response_max,
             },
         );
         Ok(id)

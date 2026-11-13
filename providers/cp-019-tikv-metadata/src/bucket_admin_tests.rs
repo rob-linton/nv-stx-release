@@ -355,6 +355,28 @@ impl BucketAdminTxn for MemTxn<'_> {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
     }
+
+    async fn current_namespace_profile(
+        &mut self,
+    ) -> Result<Option<NamespaceSecurityProfile>, MdError> {
+        use nv_stx_metadata::authority::ScanKey as _;
+        // the TikvTxn read's shape: the highest key of this scope's own 0xC0 range, decoded (owner stamp, R4, rules)
+        // and its body's version held to its key's
+        let r = nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?;
+        let rows = self.mem.rows.lock().unwrap();
+        let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
+            return Ok(None);
+        };
+        let body = crate::authority::decode_record::<NamespaceSecurityProfile>(k, v)?.record;
+        let key = NamespaceSecurityProfileKey::decode_under(&self.scope, k)?;
+        if key.profile_version != body.profile_version {
+            return Err(MdCodecError::ValueMalformed(
+                "profile body names another version than its key",
+            )
+            .into());
+        }
+        Ok(Some(body))
+    }
 }
 
 impl MetadataAuthority for Mem {
@@ -1938,3 +1960,13 @@ fn a_lock_enabled_bucket_is_never_suspended() {
 #[cfg(test)]
 #[path = "identity_admin_tests.rs"]
 mod identity_admin;
+
+// KMS slice 2e: CreateBucket resolving the namespace's default encryption (0xC0)
+#[cfg(test)]
+#[path = "bucket_admin_encryption_tests.rs"]
+mod encryption;
+
+// The folder-security unit half reuses it too (S4.7, WP-D3-07)
+#[cfg(test)]
+#[path = "folder_admin_tests.rs"]
+mod folder_admin;

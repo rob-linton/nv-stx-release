@@ -792,6 +792,7 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
             state: state as i32,
             context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         })
         .unwrap()
     };
@@ -1539,10 +1540,15 @@ fn record_live_admits_only_a_live_entry_at_its_generation() {
     let mut e = directory_entry(0x61);
     e.protection_state = ProtectionState::Protected as i32;
     e.live_generation = 7;
-    // ALLOW: Protected and UnderProtected at the expected generation
+    // ALLOW: Protected at the expected generation
     record_live(Some(&e), 7).unwrap();
+    // DENY (XO ruling 13 Nov, SEAM-03 L1734): UnderProtected, below its target protection, even at the generation
     e.protection_state = ProtectionState::UnderProtected as i32;
-    record_live(Some(&e), 7).unwrap();
+    assert_eq!(
+        code(&record_live(Some(&e), 7).unwrap_err()),
+        md::MD_CONFLICT
+    );
+    e.protection_state = ProtectionState::Protected as i32;
     // DENY: another generation (retired or flipped since the writer read it), and no entry at all
     assert_eq!(
         code(&record_live(Some(&e), 6).unwrap_err()),

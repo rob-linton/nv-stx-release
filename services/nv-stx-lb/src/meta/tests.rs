@@ -1631,3 +1631,101 @@ fn a_lost_meta_place_is_passed_over_until_replaced() {
     let s = pipeline.session();
     assert!(s.same(&a) || s.same(&d) || s.same(&c));
 }
+
+/// D503: a place only suspect (its session runs, another session of its node ended) is passed over like a lost one
+/// while another place is live, but is preferred to an ended place when every place is lost; `mark_live` clears a
+/// suspect place and never an ended one.
+#[test]
+fn d503_a_suspect_place_is_passed_over_but_preferred_to_an_ended_one() {
+    let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);
+    let (a, _ga) = Client::stalled(features);
+    let (b, _gb) = Client::stalled(features);
+    let m = MetaClient::over_targets(vec![(0, a.clone()), (1, b.clone())]).expect("two");
+    assert!(m.mark_suspect(1));
+    assert!(
+        (0..4).all(|_| m.session().same(&a)),
+        "suspect B passed over"
+    );
+    // every place lost: the running (suspect) one, never the ended one
+    assert!(m.mark_lost(0));
+    assert!(
+        (0..4).all(|_| m.session().same(&b)),
+        "suspect B before ended A"
+    );
+    // node B formed a session again: B is live; ended A is not cleared by it
+    assert!(m.mark_live(1));
+    assert!(!m.mark_live(0), "an ended place waits for its replacement");
+    assert!((0..4).all(|_| m.session().same(&b)));
+}
+
+/// D503 ALLOW (S5.6 3a: `LookupCredential` and `ReadPolicyState` landing on the down node's session were refused 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE`). The first place in turn is node B's session, whose node is down (every open lost
+/// before any answer, nothing marked); the call is sent once more on node A's live session, at `route_attempt` 2, and
+/// answers the grant.
+#[test]
+fn d503_a_meta_call_lost_on_a_down_node_is_retried_once_on_the_live_node() {
+    let (c, storage) = case("m-d503-retry");
+    let s = Script::meta(
+        &storage,
+        vec![Answer::Golden("meta-response-credential-answer")],
+    );
+    let ((got, dead_opens), _, r) = with_streams(&c, storage, s, async |client| {
+        let (dead, n) = Client::lost(client.features());
+        let m = MetaClient::over_targets(vec![(1, dead), (0, client)]).expect("two places");
+        let got = m
+            .lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
+            .await;
+        (got, n.load(Ordering::SeqCst))
+    });
+    assert!(got.is_ok(), "{got:?}");
+    assert_eq!(dead_opens, 1, "node B's session was tried once");
+    assert_eq!(r.meta.len(), 1, "node A answered the one retry");
+    let e = proto::Envelope::decode(r.meta[0].envelope.as_slice()).expect("an Envelope");
+    assert_eq!(e.ids.map(|i| i.route_attempt), Some(2));
+}
+
+/// D503 DENY: the retry is bounded and goes to another node only. With every node failing, a call is sent exactly
+/// twice (the first place, then one place of another node) and answers `Lost`, which the signing path maps to 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE` as before; a second place of the failed node is never the retry. On a single node there
+/// is no other node, so there is no retry at all.
+#[test]
+fn d503_a_lost_meta_call_is_retried_at_most_once_and_only_on_another_node() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);
+        let (b1, nb1) = Client::lost(features);
+        let (b2, nb2) = Client::lost(features);
+        let (a1, na1) = Client::lost(features);
+        let m = MetaClient::over_targets(vec![(1, b1), (1, b2), (0, a1)]).expect("three");
+        let got = m
+            .lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
+            .await;
+        assert_eq!(got.as_ref().err(), Some(&MetaError::Lost(Ending::Lost)));
+        assert_eq!(
+            got.err().map(|e| e.credential_code()),
+            Some(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+            "today's code"
+        );
+        // the drains count asynchronously: let them run
+        tokio::task::yield_now().await;
+        let opens = [nb1, nb2, na1].map(|n| n.load(Ordering::SeqCst));
+        assert_eq!(
+            opens,
+            [1, 0, 1],
+            "B's first place, then node A's; never B's second"
+        );
+        // a single node: no other node, no retry
+        let (s1, ns1) = Client::lost(features);
+        let (s2, ns2) = Client::lost(features);
+        let m = MetaClient::over_targets(vec![(0, s1), (0, s2)]).expect("two");
+        let got = m
+            .lookup_credential(&header(NS, 2), &golden_lookup(), &ep())
+            .await;
+        assert_eq!(got.err(), Some(MetaError::Lost(Ending::Lost)));
+        tokio::task::yield_now().await;
+        assert_eq!([ns1, ns2].map(|n| n.load(Ordering::SeqCst)), [1, 0]);
+    });
+}

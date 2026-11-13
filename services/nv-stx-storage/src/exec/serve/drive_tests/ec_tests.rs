@@ -86,6 +86,29 @@ fn bed_sized(tag: &str, target: u64) -> Bed {
 /// generation `placement`, with `drive_writers` on: the drive set as its store, the home pool's WRITE scope (`h = 0`),
 /// the EC plan under `ec_layout = "4+2"` with the test coder injected (`None`: the key off) and the stripe plan, each
 /// built as the arm builds it. The route test in `exec::tests::put_tests` drives the real `route_put_with` over it.
+impl Bed {
+    /// The same pools reopened from their roots on disk, as a restart reopens them: the drive set and every store are
+    /// dropped first, so only what the pools synced is read back (q79 C7: a paged part kept after its ack).
+    pub(in crate::exec) fn reopen(self) -> Bed {
+        let Bed { roots, set, pools } = self;
+        drop(set);
+        // segment IDs past the first run's, so a write after the restart never reuses one
+        let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
+        let stores = roots
+            .iter()
+            .zip(&pools)
+            .map(|(r, p)| open_store(&r.0, p.id, &ids, 1 << 26))
+            .collect();
+        let set = Arc::new(DriveSet::new(stores, DriveConfig::GENERIC).unwrap());
+        for p in &pools {
+            for a in &p.allocations {
+                set.bind_allocation(a.id, p.id).unwrap();
+            }
+        }
+        Bed { roots, set, pools }
+    }
+}
+
 pub(in crate::exec) fn route_wiring<'a>(
     bed: &'a Bed,
     ctx: &nv_stx_types::context::RequestContext,
@@ -157,6 +180,19 @@ async fn put_fed(
     coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
     shared: bool,
 ) -> (Mem, PutRequest) {
+    put_fed_held(bed, key, body, coder, shared, false).await
+}
+
+/// [`put_fed`]; with `held`, the session first holds its last record one-sync, as storage does at admit when
+/// `object_meta_one_sync_multi_record` is on (q79 slice 4: before the EC plan, which must release that hold).
+async fn put_fed_held(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    shared: bool,
+    held: bool,
+) -> (Mem, PutRequest) {
     let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -176,6 +212,12 @@ async fn put_fed(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
+    if held {
+        assert!(
+            s.defer_last_record(),
+            "harness: the body is held one-sync first"
+        );
+    }
     if let Some(coder) = coder {
         let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
         let setup = crate::ec::setup(Some(layout), Some(coder))
@@ -216,8 +258,8 @@ async fn put_fed(
         );
         assert_eq!(d.coding_scheme, 0x8001);
         assert_eq!(d.members.len(), 6);
-        assert_eq!(d.stripe_data_length, LEN as u64);
-        assert_eq!(d.fragment_length, RS as u64);
+        assert_eq!(d.stripe_data_length, body.len() as u64);
+        assert_eq!(d.fragment_length, body.len().div_ceil(4) as u64);
         assert_eq!(d.group_sha256, *ready.sha256());
     } else {
         // the base path: 4 MiB records, all on the home pool, no stripe
@@ -226,7 +268,9 @@ async fn put_fed(
     }
     let sha = *ready.sha256();
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
-    let verdict = ready.verdict(commit, [0x5A; 16], LEN as u64, &sha).unwrap();
+    let verdict = ready
+        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
+        .unwrap();
     let md = Mem::default();
     publish(
         &md,
@@ -507,6 +551,196 @@ async fn s412_corrupt_members_are_rebuilt_and_a_third_loss_releases_nothing() {
     refused("[0] + corrupt [1, 4]", &got, e);
 }
 
+/// 16 MiB: one 4+2 stripe of four 4 MiB records (the default record size), as the EC kit's C6 GET object.
+const LEN16: usize = 16 << 20;
+
+/// A deterministic pseudo-random body of `len` bytes (xorshift64, another seed than [`body`]).
+fn body_of(len: usize) -> Vec<u8> {
+    let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Truncates to 0 every segment file (every file over 1 MiB) of the pool under `root`, as the EC kit's C6 drive fault
+/// does to the segment files of one drive.
+fn truncate_segments(root: &Root) {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.metadata().unwrap().is_dir() {
+                files(&e.path(), out);
+            } else if e.metadata().unwrap().len() > 1 << 20 {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut segs = Vec::new();
+    files(&root.0, &mut segs);
+    assert!(!segs.is_empty(), "{}: no segment file", root.0.display());
+    for s in segs {
+        let f = std::fs::OpenOptions::new().write(true).open(&s).unwrap();
+        f.set_len(0).unwrap();
+        f.sync_all().unwrap();
+    }
+}
+
+/// A GET engine as storage runs it (`pools::GET_READ`: 32 streams with their readahead; `pools::GET_POOL`, its lease
+/// pool), over `md`'s rows and `bed`'s drives, with the test coder injected.
+fn engine_as_storage(bed: &Bed, md: Mem) -> GetEngine<Snaps> {
+    let slots = nv_stx_kernel::resources::buffers::HostPool::new(crate::pools::GET_POOL).unwrap();
+    let engine = GetEngine::start(
+        Snaps(md),
+        Arc::clone(&bed.set),
+        slots,
+        crate::pools::GET_READ,
+    );
+    assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
+    engine
+}
+
+/// The relay's slot ledger as storage binds it (acceptor.rs, R-E read-into-slot): `slots` slots of the engine's read
+/// window (`MAX_READ_WINDOW`, 1 MiB), reused within the namespace.
+fn relay_slots(slots: u32) -> nv_stx_kernel::resources::buffers::HostPool {
+    nv_stx_kernel::resources::buffers::HostPool::with_reuse(
+        nv_stx_kernel::resources::buffers::PoolConfig {
+            slots,
+            slot_bytes: nv_stx_encoded_store::store::MAX_READ_WINDOW,
+            align: 64,
+        },
+        nv_stx_kernel::resources::buffers::Reuse::SameNamespace,
+    )
+    .unwrap()
+}
+
+/// A relayed whole-object GET as serve.rs runs it in slot mode: bound to its own relay slot ledger of 4 slots, each
+/// slot granted at the start and granted again once the lb has sent its window. The bytes handed out, and the error
+/// that ended the GET early (at open or mid-stream).
+async fn read_slotted(
+    engine: &GetEngine<Snaps>,
+    req: &PutRequest,
+    scopes: ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
+    let get = GetRequest {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    let exec = ExecutionGeneration::new(1).unwrap();
+    let mut g = match engine.get(ctx(), &get, scopes, exec).await {
+        Ok(g) => g,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    assert!(
+        g.bind_slots(relay_slots(4)),
+        "a whole-object GET of 1 MiB pieces binds the relay's 1 MiB slots"
+    );
+    for i in 0..4 {
+        g.grant_slot(i);
+    }
+    let mut got = Vec::new();
+    while let Some(item) = g.next().await {
+        match item {
+            Ok(lease) => {
+                got.extend_from_slice(lease.view());
+                let i = lease.hand_off();
+                g.grant_slot(i);
+            }
+            Err(e) => return (got, Some(e)),
+        }
+    }
+    (got, None)
+}
+
+/// `n` GETs in flight at once on `engine`, GET `i` relayed in slot mode when `slotted`, else read into the engine's
+/// own leases with range `ranges[i % ranges.len()]`. Every GET that did not hand out exactly its part of `body`: its
+/// index, the error that ended it and the bytes it handed out.
+async fn concurrent(
+    engine: &Arc<GetEngine<Snaps>>,
+    req: &PutRequest,
+    pools: &[PoolData],
+    body: &Arc<Vec<u8>>,
+    n: usize,
+    slotted: bool,
+    ranges: &[Option<(usize, usize)>],
+) -> Vec<(usize, Option<GetError>, usize)> {
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let (engine, req, body) = (Arc::clone(engine), req.clone(), Arc::clone(body));
+        let scopes = scopes_without(pools, &[]);
+        let range = ranges[i % ranges.len()];
+        set.spawn(async move {
+            let (got, e) = if slotted {
+                read_slotted(&engine, &req, scopes).await
+            } else {
+                read(&engine, &req, range, scopes).await
+            };
+            let want = range
+                .filter(|_| !slotted)
+                .map_or(&body[..], |(a, b)| &body[a..b]);
+            (i, e, got.len(), got == want)
+        });
+    }
+    let mut failed = Vec::new();
+    while let Some(r) = set.join_next().await {
+        let (i, e, len, exact) = r.unwrap();
+        if e.is_some() || !exact {
+            failed.push((i, e, len));
+        }
+    }
+    failed.sort_by_key(|f| f.0);
+    failed
+}
+
+/// S4.12 C6 (rehearsal 3: the c32 degraded GET pass answered 501 × 42, 503 × 4 and 124 connection resets, while the
+/// single oracle GET read back). ALLOW: a 16 MiB 4+2 object whose data member's pool has had its segment files
+/// truncated to 0 (the kit's drive fault; nothing heals it) reads back whole and exact under 32 GETs in flight, on a GET
+/// engine configured as storage's: relayed whole-object GETs in slot mode (the relay's 1 MiB slots, the path a warp GET
+/// takes), and GETs into the engine's own leases, whole and by ranges. The healthy object passes the same rounds first,
+/// so a failure is the fault's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn s412_c6_a_truncated_member_is_rebuilt_under_32_concurrent_gets() {
+    let bed = bed("ec-c6");
+    let body = Arc::new(body_of(LEN16));
+    let (md, req) = put(&bed, b"ec-c6", &body, true).await;
+    let engine = Arc::new(engine_as_storage(&bed, md));
+    let rs = LEN16 / 4;
+    let ranges = [
+        None,
+        Some((rs - 3000, rs + 5000)),
+        Some((rs + 123, 2 * rs - 77)),
+        Some((3 * rs - 777, LEN16)),
+    ];
+    for fault in [false, true] {
+        if fault {
+            truncate_segments(&bed.roots[1]);
+        }
+        let tag = if fault {
+            "member 1 truncated"
+        } else {
+            "healthy"
+        };
+        for slotted in [true, false] {
+            let failed = concurrent(&engine, &req, &bed.pools, &body, 32, slotted, &ranges).await;
+            assert!(
+                failed.is_empty(),
+                "{tag}, 32 in flight, {}: {} of 32 failed (index, error, bytes): {failed:?}",
+                if slotted {
+                    "relayed whole (slot mode)"
+                } else {
+                    "own leases, whole and ranges"
+                },
+                failed.len()
+            );
+        }
+    }
+}
+
 /// PRESERVE (the key off): on the same six pools, a PUT without the EC plan is the base path: 4 MiB records on the
 /// home pool, no StripeDescriptor and no stripe in any entry; it reads back exact, and with its pool not open the GET
 /// is `NotLocal` as before (a plain record is never rebuilt, even with a coder injected).
@@ -715,6 +949,7 @@ fn seed_unversioned_bucket(md: &Mem) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let scope = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -1016,4 +1251,30 @@ async fn s412_m3_overwriting_an_erasure_coded_object_frees_the_old_parity_record
     let engine = engine(&bed, md);
     reads_back(&bed, &engine, &new_req, &new_body, "the new 4+2 version").await;
     reads_back(&bed, &engine, &plain_req, plain_body, "the plain object").await;
+}
+
+/// q79 slice 4 (review MED on #2182, lane nv-stx's flip-blocker test (1)): with multi-record one-sync on, storage holds
+/// a PutObject's last record at admit, before its EC plan. A 4+2 PUT held that way is still erasure-coded: the plan
+/// releases the hold, the stripe keeps its two parity records on pools 4 and 5 (`put_fed_held` asserts the rows), and
+/// the object reads back exactly with any two data pools lost; a third loss is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_a_held_4_2_put_keeps_its_parity_and_reads_with_two_data_pools_lost() {
+    let bed = bed("ec-q79-held");
+    let body = body();
+    let (md, req) = put_fed_held(
+        &bed,
+        b"ec-held",
+        &body,
+        Some(crate::ec::tests::test_coder()),
+        false,
+        true,
+    )
+    .await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0, 1][..], &[2, 3], &[0, 3], &[1, 2]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 2])).await;
+    refused("[0, 1, 2]", &got, e);
 }

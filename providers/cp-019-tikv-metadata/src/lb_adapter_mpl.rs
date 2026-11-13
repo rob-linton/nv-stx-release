@@ -6,7 +6,7 @@
 //! The order, every step before the snapshot refusing without a read:
 //! 1. decode (`ERR_MALFORMED_MESSAGE`);
 //! 2. the acceptance rule of skeleton item (c) (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the context guard kinds (`Folder` is `ERR_FEATURE_DISABLED`);
+//! 3. the context guard kinds (S4.7: a `Folder` guard is re-read like the others);
 //! 4. one snapshot: the context check, then
 //!    - `ListUploads`: the bucket's whole MultipartUpload `0x30` range in `list::SCAN_BATCH` batches (refused
 //!      `ERR_LIMIT_EXCEEDED` past `list::UPLOAD_SCAN_MAX` records, never cut short), `Initiated` only, after the

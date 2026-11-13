@@ -40,12 +40,18 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
+// KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
+// 0x032D).
+pub mod namespace_security_profile;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
 pub mod identity_mapping;
+// The SEAM-14 §3.14 namespace folder security: FolderSecurity 0x40 and SecurityDescriptor 0x41 (S4.7; pilot
+// 0x032A/0x032B).
+pub mod folder_security;
 // The infrastructure time state: TimePolicy 0x0F (0x0603), TimeFrontier 0x16 (0x0604) and NodeTimeStatus 0x18
 // (0x0605), SEAM-06 §3.15.2 (TrustedTime T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
 pub mod time_state;
