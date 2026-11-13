@@ -447,6 +447,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             None
         }
     };
+    // Per SEAM-17 §3.18.6 (S2.13): a dev-failpoints build's host journal consults the development-mode state's armed
+    // failpoints at its two mgt.journal.* points; a build without the feature has no such points at all
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        match node.journal.lock() {
+            Ok(mut j) => j.set_failpoints(dm.faults_handle()),
+            Err(_) => {
+                tracing::warn!(
+                    "development mode: the journal lock is poisoned; no journal failpoint is wired"
+                );
+            }
+        }
+    }
     // the packages store behind the upload routes (S1.7 PR-1)
     #[cfg(feature = "bed-probe-root")]
     let bed_state = a.state_root.as_deref();
