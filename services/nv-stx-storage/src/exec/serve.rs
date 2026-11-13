@@ -2749,18 +2749,24 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
         cap_key: nv_stx_auth::capability::SessionCapKey,
         permit_key: PermitKey,
         (instance_id, instance_generation): ([u8; 16], u64),
+        own: Option<(LocalService, [u8; 16])>,
     ) -> Option<Box<dyn ExecConn>> {
         let lb_node = *lb.service.node.as_bytes();
         let peer = authorized_peer(lb.service, &lb.namespaces, |node| {
             self.source.assigned_namespaces(node)
         });
+        // WP-D3-17 L2: the session's worker runs under the decision its HELLO_ACK presented, so the lb's capabilities
+        // bound to that admission are current here after storage's decision was refreshed; never another issuer
+        let (service, device_context_digest) = own
+            .filter(|(s, _)| s.issuer == self.service.issuer)
+            .unwrap_or((self.service, self.device_context_digest));
         let local = LocalExec {
             instance: InstanceRef {
                 id: InstanceId::from_bytes(instance_id).ok()?,
                 generation: nv_stx_types::generation::InstanceGeneration::new(instance_generation)?,
             },
-            service: self.service,
-            device_context_digest: self.device_context_digest,
+            service,
+            device_context_digest,
         };
         let mut session = ExecSession::new(SessionParts {
             peer,
@@ -6506,7 +6512,14 @@ impl<S: ExecSource> SessionExec<S> {
         // D37 item C (b) step 2: admission (SEAM-14 §3.15 steps 1-7) timed on its own, for the PUT split
         let t = super::spans::Timer::start();
         let admission = admit(&mut self.session, authority, env, d, kind, received_at);
-        t.end("exec.admit", admission.is_ok());
+        // S2.10 c: the policy generation the admitted context decided at (none on a refusal or a duplicate)
+        let generation = match &admission {
+            Ok(Admission::New(a)) => Some(nv_stx_telemetry::explain::SpanAttr::PolicyGeneration(
+                a.ctx.policy_generation().get(),
+            )),
+            _ => None,
+        };
+        t.end_with("exec.admit", admission.is_ok(), generation);
         let mut admitted = match admission {
             Ok(Admission::New(a)) => *a,
             // PILOT: a duplicate does not attach to the running execution yet

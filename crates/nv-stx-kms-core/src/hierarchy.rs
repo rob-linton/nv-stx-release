@@ -690,14 +690,24 @@ impl hkdf::KeyType for Len32 {
     }
 }
 
-/// `k' = HKDF-SHA-384(salt, ikm = wrapping_key, info = context, L = 32)`.
+/// `k' = HKDF-SHA-384(salt, ikm = wrapping_key, info = context, L = 32)`, under `kms-kwp-ctx-v1`'s salt.
 fn derive_kwp_key(
     wrapping_key: &[u8; KEY_LEN],
     context: &[u8],
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, HierarchyError> {
+    derive_kwp_key_salted(KWP_CTX_V1_SALT, wrapping_key, context)
+}
+
+/// `k' = HKDF-SHA-384(salt, ikm = wrapping_key, info = context, L = 32)`: the one derivation of both seams' KWP
+/// constructions, which differ only in their salt (SEAM-15 OD-KEY-02 C5).
+fn derive_kwp_key_salted(
+    salt: &[u8],
+    wrapping_key: &[u8; KEY_LEN],
+    context: &[u8],
+) -> Result<Zeroizing<[u8; KEY_LEN]>, HierarchyError> {
     // SEAM-22 INV-KMS-31: the extract step reads the wrapping key (the SEK for the AuSK) in place, no heap copy.
-    let prk = hkdf_extract(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT, wrapping_key)
-        .map_err(|_| HierarchyError::Crypto)?;
+    let prk =
+        hkdf_extract(hkdf::HKDF_SHA384, salt, wrapping_key).map_err(|_| HierarchyError::Crypto)?;
     #[cfg(test)]
     derive_probe::fire("derive_kwp_key");
     let info = [context];
@@ -782,6 +792,85 @@ pub fn kwp_ctx_v1_unwrap_into<C: NxkContext>(
     kek.unwrap_with_padding(wrapped, out)
         .map(|plain| plain.len())
         .map_err(|_| HierarchyError::UnwrapFailed)
+}
+
+/// HKDF salt of SEAM-15 `aes256-kwp-ctx-v1` (§3.7.3), distinct from `kms-kwp-ctx-v1`'s (OD-KEY-02 C5).
+pub const KEY_WRAP_V1_SALT: &[u8] = b"NVSTX-KEY-WRAP-v1";
+/// Length of an `aes256-kwp-ctx-v1` wrap of a 32-byte DEK (SEAM-15 §3.7.3 Output column).
+pub const KEY_WRAP_V1_WRAPPED_LEN: usize = 40;
+
+/// The `aes256-kwp-ctx-v1` key `k' = HKDF-SHA-384("NVSTX-KEY-WRAP-v1", kek, WrapContext v1, 32)`, refusing a context
+/// whose `wrap_alg` is not `aes256-kwp-ctx-v1` (SEAM-15 INV-KEY-14: the context binds the construction).
+fn key_wrap_v1_key(
+    kek: &[u8; KEY_LEN],
+    ctx: &nv_stx_kms_proto::wrap_context::WrapContext,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, HierarchyError> {
+    if ctx.wrap_alg() != nv_stx_kms_proto::wrap_context::WrapAlg::Aes256KwpCtxV1 {
+        return Err(HierarchyError::UnwrapFailed);
+    }
+    // SEAM-15 OD-KEY-23: the HMAC/HKDF state built from the KEK lives in aws-lc's memory for this call
+    derive_kwp_key_salted(KEY_WRAP_V1_SALT, kek, &ctx.to_bytes())
+}
+
+/// SEAM-15 `aes256-kwp-ctx-v1` (§3.7.3, OD-KEY-02 (a)): `AES-256-KWP(k', dek)` with
+/// `k' = HKDF-SHA-384(salt = "NVSTX-KEY-WRAP-v1", ikm = kek, info = WrapContext v1, L = 32)`; 40 bytes for a 32-byte
+/// DEK. The KMS wraps pool DEKs under a namespace KEK with it (SEAM-22 §3.6 second row), so clients persist a standard
+/// WRAPPED_DEK.
+///
+/// # Errors
+/// [`HierarchyError::UnwrapFailed`] for a context of another wrap algorithm; [`HierarchyError::Crypto`].
+pub fn key_wrap_v1_wrap(
+    kek: &[u8; KEY_LEN],
+    ctx: &nv_stx_kms_proto::wrap_context::WrapContext,
+    dek: &[u8; KEY_LEN],
+) -> Result<[u8; KEY_WRAP_V1_WRAPPED_LEN], HierarchyError> {
+    let k = key_wrap_v1_key(kek, ctx)?;
+    let aes = AesKek::new(&AES_256, k.as_slice()).map_err(|_| HierarchyError::Crypto)?;
+    let mut out = [0u8; KEY_WRAP_V1_WRAPPED_LEN];
+    let n = aes
+        .wrap_with_padding(dek, &mut out)
+        .map_err(|_| HierarchyError::Crypto)?
+        .len();
+    if n != KEY_WRAP_V1_WRAPPED_LEN {
+        return Err(HierarchyError::Crypto);
+    }
+    Ok(out)
+}
+
+/// The `aes256-kwp-ctx-v1` unwrap of `wrapped` straight into `out` (a locked 32-byte slot). Every failure (wrong KEK,
+/// any context field changed, a tampered or mis-sized wrap, a context of another wrap algorithm) is the one class
+/// [`HierarchyError::UnwrapFailed`] (SEAM-15 OD-KEY-02 C4), and `out` is wiped on it, so no partial key byte is
+/// released.
+///
+/// # Errors
+/// [`HierarchyError::UnwrapFailed`]; [`HierarchyError::BadKeyLength`] when `out` is not 32 bytes.
+pub fn key_wrap_v1_unwrap_into(
+    kek: &[u8; KEY_LEN],
+    ctx: &nv_stx_kms_proto::wrap_context::WrapContext,
+    wrapped: &[u8],
+    out: &mut [u8],
+) -> Result<(), HierarchyError> {
+    if out.len() != KEY_LEN {
+        return Err(HierarchyError::BadKeyLength);
+    }
+    let r = (|| {
+        if wrapped.len() != KEY_WRAP_V1_WRAPPED_LEN {
+            return Err(HierarchyError::UnwrapFailed);
+        }
+        let k = key_wrap_v1_key(kek, ctx)?;
+        let aes = AesKek::new(&AES_256, k.as_slice()).map_err(|_| HierarchyError::Crypto)?;
+        // KWP's in-place output needs the padded length (40 - 8 = 32 for a DEK); a shorter plaintext is refused
+        match aes.unwrap_with_padding(wrapped, out) {
+            Ok(plain) if plain.len() == KEY_LEN => Ok(()),
+            _ => Err(HierarchyError::UnwrapFailed),
+        }
+    })();
+    if r.is_err() {
+        // SEAM-15 OD-KEY-02: (C4) no partial key bytes are released
+        zeroize::Zeroize::zeroize(out);
+        return Err(HierarchyError::UnwrapFailed);
+    }
+    Ok(())
 }
 
 /// Test-only probe fired in [`commitment`] and [`verify_commitment`], whose HMAC key is the secret itself (SEK,

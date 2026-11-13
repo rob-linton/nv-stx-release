@@ -7,7 +7,8 @@
 //! and `Resume` (7) do not apply to a native-dependency. (8) reports the installed release. The result is `installed`,
 //! never `activated`: a dependent provider binds the release later, at its own `ActivateGeneration`.
 //!
-//! Pure: the plan request, the view and the view's cross-field rules ([`ServiceUpgradeView::check`]).
+//! Pure: the plan request, the view, the view's cross-field rules ([`ServiceUpgradeView::check`], which every reader
+//! applies) and the card's rule on the warnings it serves ([`ServiceUpgradeView::check_served`], the server's alone).
 
 use crate::Problem;
 use crate::auth::WarningView;
@@ -80,7 +81,8 @@ pub fn installed_path(name: &str, release_id: &str) -> String {
 
 /// `GET /v1/system/service-upgrades/{upgrade_id}` (and the plan's and start's answers). `ResourceMeta` is flattened in
 /// (SEAM-17 §3.4), so no member here shares a name with one of its members. The rules a server must never break are
-/// [`Self::check`].
+/// [`Self::check_served`]: [`Self::check`]'s, which a reader applies too, and the warning rule, which only the card
+/// applies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceUpgradeView {
     #[serde(flatten)]
@@ -124,12 +126,16 @@ pub enum ServiceViewInconsistent {
     InstalledPath,
     /// `failed` without `failure`, or `failure` in any other state.
     FailurePresence,
-    /// `warnings` is neither absent nor exactly the one plugin-change warning.
+    /// `warnings` is neither absent nor exactly the one plugin-change warning ([`ServiceUpgradeView::check_served`]
+    /// only).
     Warnings,
 }
 
 impl ServiceUpgradeView {
-    /// The rules the field types cannot express.
+    /// The rules the field types cannot express, on state, `installed_path` and `failure`, for the server and every
+    /// reader. It does not judge `warnings`: the card owns their text (SEAM-17 INV-MGT-21), and a reader copies what it
+    /// receives without re-checking it (SEAM-23 INV-CON-50), so a different warning never makes an answer unreadable
+    /// (SEAM-17 owner ruling with the SEAM-23 owner, 13 November 2026).
     pub fn check(&self) -> Result<(), ServiceViewInconsistent> {
         if self.meta.kind.as_str() != SERVICE_UPGRADE_KIND {
             return Err(ServiceViewInconsistent::Kind);
@@ -154,6 +160,12 @@ impl ServiceUpgradeView {
         if (self.state == ServiceUpgradeState::Failed) != self.failure.is_some() {
             return Err(ServiceViewInconsistent::FailurePresence);
         }
+        Ok(())
+    }
+
+    /// The card's rules on what it serves: [`Self::check`], then the warning rule.
+    pub fn check_served(&self) -> Result<(), ServiceViewInconsistent> {
+        self.check()?;
         // SEAM-17 INV-MGT-21: never a reworded, shortened or second warning
         if !self.warnings.is_empty() && self.warnings != [plugin_change_warning()] {
             return Err(ServiceViewInconsistent::Warnings);
@@ -266,17 +278,21 @@ mod tests {
         );
     }
 
-    /// SEAM-17 INV-MGT-21. ALLOW: no `warnings` (the view) and exactly the plugin-change warning (the plan's and the
-    /// start's answers) pass and round-trip; an empty view serializes no `warnings` member. DENY: a reworded text,
-    /// another code and a second copy are refused.
+    /// SEAM-17 INV-MGT-21, the card's rule ([`ServiceUpgradeView::check_served`]). ALLOW: no `warnings` (the view) and
+    /// exactly the plugin-change warning (the plan's and the start's answers) pass and round-trip; an empty view
+    /// serializes no `warnings` member. DENY: a reworded text, another code and a second copy are refused to the server.
+    /// A reader's [`ServiceUpgradeView::check`] does not judge warnings (SEAM-23 INV-CON-50): it passes all three, and
+    /// `check_served` still applies `check`'s rules (an installed view without its path is refused by both).
     #[test]
     fn the_warning_rule() {
         let w = serde_json::to_value(vec![plugin_change_warning()]).unwrap();
         let warned = view("planned", json!({"warnings": w}));
         let v = parse(&warned);
+        assert_eq!(v.check_served(), Ok(()));
         assert_eq!(v.check(), Ok(()));
         assert_eq!(serde_json::to_value(&v).unwrap(), warned);
         let bare = parse(&view("planned", json!({})));
+        assert_eq!(bare.check_served(), Ok(()));
         assert!(bare.warnings.is_empty());
         assert!(
             serde_json::to_value(&bare)
@@ -288,12 +304,18 @@ mod tests {
         let other_code = json!([{"code": "other", "text": w[0]["text"]}]);
         let twice = json!([w[0], w[0]]);
         for bad in [reworded, other_code, twice] {
+            let v = parse(&view("planned", json!({"warnings": bad})));
             assert_eq!(
-                parse(&view("planned", json!({"warnings": bad}))).check(),
+                v.check_served(),
                 Err(ServiceViewInconsistent::Warnings),
                 "{bad}"
             );
+            assert_eq!(v.check(), Ok(()), "a reader does not judge: {bad}");
         }
+        assert_eq!(
+            parse(&view("installed", json!({"warnings": w}))).check_served(),
+            Err(ServiceViewInconsistent::InstalledPath)
+        );
     }
 
     /// The plan request is strict: both members, no other.

@@ -16,8 +16,8 @@ use nv_stx_types::generation::{
     ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId, PrincipalId,
-    ProducerId, UploadId,
+    BucketId, DerivedArtifactId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId,
+    PrincipalId, ProducerId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
@@ -449,6 +449,9 @@ pub struct ResolveRead {
     pub range: Option<ByteRange>,
     /// 1..=16.
     pub window_pages: u16,
+    /// S3.5 slice 3a (field 7): the caller guards a lineage version's GET, HEAD and COPY source itself. `false` (a
+    /// caller from before the field) has CP-019 refuse such a version with `EXT_LINEAGE_DENIED` instead of planning it.
+    pub lineage_aware: bool,
 }
 
 impl core::fmt::Debug for ResolveRead {
@@ -461,6 +464,7 @@ impl core::fmt::Debug for ResolveRead {
             .field("version", &self.version)
             .field("range", &self.range)
             .field("window_pages", &self.window_pages)
+            .field("lineage_aware", &self.lineage_aware)
             .finish()
     }
 }
@@ -1227,6 +1231,10 @@ pub struct LbReadPlan {
     /// The version's ObjectTags `0x15` set (S4.6, field 16), as stored: empty for none, else 1..=10 tags ascending by key
     /// ([`crate::records::object_tags::tag_set_rule`]).
     pub tags: Vec<TagEntry>,
+    /// S3.5 slice 3a (field 17): ObjectVersion field 24, the `DerivedArtifactId` of a derived output's lineage row;
+    /// `None` for an ordinary version and always for a delete marker. A reader never serves a version with `Some`
+    /// (GET, HEAD, COPY source) until its lineage check passes (SEAM-16 INV-EXT-27); a DELETE is not a read.
+    pub lineage_ref: Option<DerivedArtifactId>,
 }
 
 /// One S3 tag of an `LbReadPlan` (field 16). Customer data: `Debug` shows only the two lengths.
@@ -1267,6 +1275,7 @@ impl core::fmt::Debug for LbReadPlan {
             .field("content_type_len", &self.content_type.len())
             .field("user_metadata", &self.user_metadata)
             .field("tags", &self.tags)
+            .field("lineage_ref", &self.lineage_ref)
             .finish()
     }
 }
@@ -1325,6 +1334,10 @@ impl LbReadPlan {
                 }
                 if !self.tags.is_empty() {
                     return Err(ShapeReject::shape(OP, "a delete marker with tags"));
+                }
+                // SEAM-03 INV-MD-38: S3.5 slice 3a, only an object has a lineage link (ObjectVersion's own rule)
+                if self.lineage_ref.is_some() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with lineage_ref"));
                 }
             }
         }

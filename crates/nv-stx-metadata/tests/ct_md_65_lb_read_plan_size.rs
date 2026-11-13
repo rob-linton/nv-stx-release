@@ -90,6 +90,8 @@ fn worst_case(entries: usize) -> LbReadPlan {
             })
             .collect(),
         tags: worst_tags(),
+        // S3.5 slice 3a: a derived version carries its lineage link (field 17)
+        lineage_ref: Some(nv_stx_types::id::DerivedArtifactId::from_bytes([0xFF; 16]).unwrap()),
     }
 }
 
@@ -120,8 +122,9 @@ fn ct_md_65_lb_read_plan_worst_case_fits_the_meta_1_bound() {
     //   confidence 2 | public_version 1+1+18 = 20 | last_modified_ms 11 | content_type 1+2+1,024 = 1,027
     //   user_metadata 2,048 x (1+1+(1+1+1)) = 10,240
     //   tags (S4.6, field 16: a 2-byte tag) 10 x (2+2+(key 1+2+512, value 1+2+1,024)) = 10 x 1,546 = 15,460
-    // = 29,332. A drift here means a field, a tag width or a bound moved; recount before changing the number.
-    assert_eq!(bytes.len(), 29_332);
+    //   lineage_ref (S3.5 slice 3a, field 17: a 2-byte tag) 2+1+16 = 19
+    // = 29,351. A drift here means a field, a tag width or a bound moved; recount before changing the number.
+    assert_eq!(bytes.len(), 29_351);
 }
 
 #[test]

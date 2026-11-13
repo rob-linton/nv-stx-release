@@ -6,8 +6,8 @@
 //! at receipt, so neither latency, a slow server, a retry nor a pause can make it later than the KMS's own deadline.
 //! There is no `extend`: a renewal is a new `AcquireLease` that yields a new [`Lease`].
 //!
-//! No key material is held here: the client has no locked arena yet (SEAM-15 OD-KEY-07), so the session refuses a
-//! `SECRET_BODY` frame and the lease carries identifiers, versions and the deadline only.
+//! No key material is held here: the lease carries identifiers, versions and the deadline only. Pool DEKs live in the
+//! client's locked arena, beside their lease, in a [`crate::pool::DekBatch`] (slice 2a).
 
 use core::time::Duration;
 
@@ -83,7 +83,7 @@ impl LeaseRequest {
     ///
     /// # Errors
     /// [`KeyError::ModeNotSupported`] for [`ReleaseMode::LeasedWorkingKey`]: its grant carries a working key, which
-    /// this client cannot hold until it has a locked arena (SEAM-15 OD-KEY-07, INV-KEY-12).
+    /// this client does not receive yet (only pool DEKs land in its arena; SEAM-15 INV-KEY-12).
     /// [`KeyError::RequestIdUnavailable`] if the random source fails.
     pub fn new(
         domain: KeyDomain,

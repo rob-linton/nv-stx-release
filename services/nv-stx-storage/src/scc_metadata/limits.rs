@@ -534,5 +534,4 @@ fn limits_answer(
 }
 
 #[cfg(test)]
-#[path = "limits_tests.rs"]
 mod tests;
