@@ -135,16 +135,17 @@ impl LeafRevocation for HeldFeed {
     }
 }
 
-/// Starts SEAM-13's feed client for `feed` under `bundle`, presenting `mk_cert` with the store's `MK`.
+/// The verifier members of `feed` under `bundle`, each with its own session presenting `mk_cert` with the store's `MK`
+/// (the dial the feed client and the device attestation loop share, `crate::attest`).
 ///
 /// # Errors
 /// [`Closed`], naming the key.
-pub(crate) fn start_feed(
+pub(crate) fn voters(
     feed: &IdentityFeed,
     bundle: &VerifiedTrustBundle,
     keys: &Keys,
     mk_cert: &[u8],
-) -> Result<HeldFeed, Closed> {
+) -> Result<Vec<FeedVoter>, Closed> {
     if feed.cluster_id != bundle.cluster_id() {
         return Err(closed(
             "identity.feed.cluster_id",
@@ -184,8 +185,21 @@ pub(crate) fn start_feed(
             tls,
         });
     }
+    Ok(voters)
+}
+
+/// Starts SEAM-13's feed client for `feed` under `bundle`, presenting `mk_cert` with the store's `MK`.
+///
+/// # Errors
+/// [`Closed`], naming the key.
+pub(crate) fn start_feed(
+    feed: &IdentityFeed,
+    bundle: &VerifiedTrustBundle,
+    keys: &Keys,
+    mk_cert: &[u8],
+) -> Result<HeldFeed, Closed> {
     FeedClient::spawn(FeedClientConfig {
-        voters,
+        voters: voters(feed, bundle, keys, mk_cert)?,
         trust_domain: bundle.trust_domain().to_owned(),
         cluster_id: bundle.cluster_id(),
         bundle_generation: bundle.generation(),
@@ -209,7 +223,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) mk_cert: Option<Vec<u8>>,
 }
 
-fn refused_key(e: &BootstrapError) -> String {
+/// The `node.toml` key a refused `[identity]` input names.
+pub(crate) fn refused_key(e: &BootstrapError) -> String {
     match e {
         BootstrapError::UnknownKey { path }
         | BootstrapError::Missing { path }
@@ -227,25 +242,6 @@ fn warn_closed(key: &str, reason: &str) {
         route = super::ADMIN_REQUESTS_PATH,
         "kms relay: closed, every caller is refused (S4.17; node.toml [identity])"
     );
-}
-
-/// Off a KMS card no relay reads `[identity]`; a refused input still gets its WARN, naming the key.
-pub(crate) fn warn_unused(identity: &Identity) {
-    let store = match &identity.store {
-        IdentityInput::Refused(e) => Some(e),
-        _ => None,
-    };
-    let feed = match &identity.feed {
-        IdentityInput::Refused(e) => Some(e),
-        _ => None,
-    };
-    for e in [store, feed].into_iter().flatten() {
-        tracing::warn!(
-            key = %refused_key(e),
-            reason = %e,
-            "node.toml [identity] refused (unused: not a KMS card)"
-        );
-    }
 }
 
 /// The relay over `scc` from `i`, always (module docs, "Never fatal").

@@ -649,6 +649,22 @@ details_schema = "audit-event.v1.proto#MgtRecoveryJournalRebuilt"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 Journal rebuild row (from the last valid snapshot and readable frames; never resets identity or floors)"
 
+# KMS 2e (ii-a2): `PATCH /v1/namespaces/{namespace_id}/security-profile` (cluster authority, MGT audit_code 93) moved a
+# namespace's security profile to its next version. Written by CP-019 as the `audit.required` outbox event of the
+# version's own transaction (T1, outbox partition 0; nv-stx3's SEAM-18 ruling and the XO's, 13 November 2026, SEAM-17
+# §3.6 "Storage"), so the version and its record commit together or not at all; the agent writes no J1 record for it.
+# Never sampled. Actor the dispatch's principal, target the namespace, `action` 93, origin http-cluster. Details: the
+# old and new versions (INV-TEL-43), the new default's mode only (1 none, 2 selected; the rest of the body is redacted)
+# and the request key's 8-byte fingerprint, never the Idempotency-Key.
+[[kind]]
+code           = 0x00070011
+name           = "mgt.namespace.security_profile_updated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceSecurityProfileUpdated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
