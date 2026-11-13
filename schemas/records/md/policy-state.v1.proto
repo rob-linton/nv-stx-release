@@ -32,7 +32,11 @@ message BucketRecord {
   uint32 state = 9;                   // 1 Active, 2 Deleting, 3 Tombstoned; 0 and others refused
   bytes context = 10;                 // SEAM-02 §3.13 BucketContext, DM-CBE, consumed whole; its bucket and
                                       // pipeline_generation equal the fields above
-  bytes provider_attachment = 64;     // S4.6 OL slice 2 (owner rulings, 10 Nov 2026): absent, or exactly one SEAM-02
+  bool folders_ever = 11;             // S4.7 (XO ruling with the SEAM-03 owner, 13 Nov 2026): absent = false. Set true
+                                      // in the CP-019 transaction of the bucket's first FolderSecurity 0x40 create,
+                                      // never cleared in v1. ReadPolicyState reads folders only when it is true. Not a
+                                      // BucketContext input
+  bytes provider_attachment = 64;    // S4.6 OL slice 2 (owner rulings, 10 Nov 2026): absent, or exactly one SEAM-02
                                       // ProviderAttachment (<= 1,096 B, canonical), the version-lifecycle provider's
                                       // Object Lock configuration, never interpreted by MD. Present means the bucket
                                       // is lock-enabled, and then versioning is 2 (Enabled). Not a BucketContext input

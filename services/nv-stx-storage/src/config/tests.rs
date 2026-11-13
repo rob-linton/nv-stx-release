@@ -1195,13 +1195,14 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
-/// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
-/// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
-/// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
-/// wrongly typed value refuse the start (exit 78), never clamped.
+/// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
+/// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
+/// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
+/// DENY: any other word, a threshold outside 4096..=64 MiB and a wrongly typed value refuse the start (exit 78), never
+/// clamped.
 #[cfg(feature = "data-path")]
 #[test]
-fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
+fn s629_the_data_io_keys_default_to_buffered_reads_and_refuse_anything_else() {
     use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
     let d = parse_t(&file(values("dio-default"), ROLE)).expect("the default config starts");
     assert_eq!(d.data_io, DataIo::default());
@@ -1211,16 +1212,16 @@ fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
             d.data_io.write_dontneed,
             d.data_io.direct_min_bytes
         ),
-        (ReadMode::Direct, true, 1 << 20)
+        (ReadMode::Buffered, true, 1 << 20)
     );
-    // the previous I/O stays one explicit pair of keys away
-    let mut v = values("dio-buffered-off");
-    v[DATA_READ_MODE_KEY] = json!("buffered");
+    // the 12 Nov direct-read default stays one explicit key away, and write advice one more
+    let mut v = values("dio-direct-off");
+    v[DATA_READ_MODE_KEY] = json!("direct");
     v[DATA_WRITE_DONTNEED_KEY] = json!(false);
     let old = parse_t(&file(v, ROLE)).expect("loads").data_io;
     assert_eq!(
         (old.read_mode, old.write_dontneed),
-        (ReadMode::Buffered, false)
+        (ReadMode::Direct, false)
     );
     for (word, mode) in [
         ("buffered", ReadMode::Buffered),
@@ -1287,17 +1288,15 @@ fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
     }
 }
 
-/// S6.27 c): `data_write_direct` is OFF when absent, so a start without it writes every record buffered as today.
-/// ALLOW: `true` and `false` load as given, with the other data I/O keys unchanged. DENY: a wrongly typed value refuses
-/// the start (exit 78), never read as either.
+/// S6.27 c): `data_write_direct` is ON when absent (Rob, 13 November 2026: "bypass page cache" meant PUTs), so a start
+/// without it writes large records `O_DIRECT`. ALLOW: `true` and `false` load as given (`false` is the buffered PUT
+/// path), with the other data I/O keys unchanged. DENY: a wrongly typed value refuses the start (exit 78), never read
+/// as either.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627c_data_write_direct_is_off_by_default() {
+fn s627c_data_write_direct_is_on_by_default() {
     let d = parse_t(&file(values("wd-default"), ROLE)).expect("the default config starts");
-    assert!(
-        !d.data_io.write_direct,
-        "data_write_direct must default off"
-    );
+    assert!(d.data_io.write_direct, "data_write_direct must default on");
     for on in [true, false] {
         let mut v = values("wd-set");
         v[DATA_WRITE_DIRECT_KEY] = json!(on);

@@ -32,11 +32,11 @@
 //! `manifest_id` 16 B, `page_count` u32, `root_digest` 32 B, `page_format_version` u32 (2), `upload` 16 B (3), or
 //! `staging_lease` 16 B, `count` u16 (1..=509) and `count` manifest IDs of 16 B (4), or `upload` 16 B (5, completion
 //! removed), or kind 4's fields then the PUT's `commit_id` 16 B (6, answered staged chunks; an older build decodes it as
-//! `None` and skips it: a leak, never a loss), or (7, q79 C7, part staged pages) `upload` 16 B, `part_number` u16
-//! (1..=10,000), `manifest` 16 B, `staging_lease` 16 B and `leaves` u16 (1..=509: pages 1..=leaves), or (8, q79 C8a,
-//! part replaced) `upload` 16 B, `part_number` u16 (1..=10,000), `manifest` 16 B and `root_digest` 32 B, or (9, q79
-//! C8b, answered part staged pages) kind 7's fields then the part's `commit_id` 16 B. Every ID is a non-zero SEAM-02
-//! ID; anything else decodes as `None`, never as a default.
+//! `None` and skips it: a leak, never a loss), or (7, q79 C7, part staged pages) `upload` 16 B,
+//! `part_number` u16 (1..=10,000), `manifest` 16 B, `staging_lease` 16 B and `leaves` u16 (1..=509: pages 1..=leaves), or
+//! (8, q79 C8a, part replaced) `upload` 16 B, `part_number` u16 (1..=10,000), `manifest` 16 B and `root_digest` 32 B, or
+//! (9, q79 C8b, answered part staged pages) kind 7's fields then the part's `commit_id` 16 B. Every ID is a non-zero
+//! SEAM-02 ID; anything else decodes as `None`, never as a default.
 use nv_stx_metadata::authority::{
     OutboxEventDraft, outbox_partition_from_digest, stripe_hash_input,
 };
@@ -92,16 +92,6 @@ pub enum Handoff {
         lease: StagingLeaseId,
         chunks: Vec<ManifestId>,
     },
-    /// (q79 C3b) An answered chunked PUT `commit` of `generation` under `lease` staged `chunks`; they are unreferenced
-    /// staging only once `commit`'s marker reads `Abandoned` and no version of `generation` exists.
-    AnsweredStagedChunks {
-        bucket: BucketId,
-        key: ObjectKey,
-        generation: InternalGenerationId,
-        lease: StagingLeaseId,
-        chunks: Vec<ManifestId>,
-        commit: CommitId,
-    },
     /// (q79 C7) A multipart part (`part_number` of `upload`, staged as `generation`) over 16 records staged `leaves`
     /// leaf pages (pages 1..=`leaves` of `manifest`) under `lease`; they are unreferenced staging once no part row of
     /// the upload names `manifest` (its commit failed, or a later upload of the number replaced it) or the upload is
@@ -115,6 +105,16 @@ pub enum Handoff {
         manifest: ManifestId,
         lease: StagingLeaseId,
         leaves: u16,
+    },
+    /// (q79 C3b) An answered chunked PUT `commit` of `generation` under `lease` staged `chunks`; they are unreferenced
+    /// staging only once `commit`'s marker reads `Abandoned` and no version of `generation` exists.
+    AnsweredStagedChunks {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+        lease: StagingLeaseId,
+        chunks: Vec<ManifestId>,
+        commit: CommitId,
     },
     /// (q79 C8b; lane nv-stx's SEAM-05 ruling, 13 November 2026) An ANSWERED (one-sync, chained) part's staged leaf
     /// pages, as [`Self::PartStagedPages`] names them, plus the part's own `commit`: they are unreferenced staging only
@@ -438,6 +438,12 @@ impl Handoff {
     }
 }
 
+/// q79 C7: a [`Handoff::PartStagedPages`]'s part number (1..=10,000) and leaf count (1..=509, one Interior root's
+/// entries) are in bounds.
+fn part_pages_in_bounds(part_number: u16, leaves: u16) -> bool {
+    (1..=10_000).contains(&part_number) && leaves > 0 && usize::from(leaves) <= MAX_CHUNKS
+}
+
 /// Kinds 7 and 9: `upload`, `part_number`, `manifest`, `lease` and `leaves`; `None` out of bounds.
 fn put_part_pages(
     out: &mut Vec<u8>,
@@ -584,12 +590,6 @@ impl AnsweredChunks {
             &self.handoff(bucket, key, generation),
         )
     }
-}
-
-/// q79 C7: a [`Handoff::PartStagedPages`]'s part number (1..=10,000) and leaf count (1..=509, one Interior root's
-/// entries) are in bounds.
-fn part_pages_in_bounds(part_number: u16, leaves: u16) -> bool {
-    (1..=10_000).contains(&part_number) && leaves > 0 && usize::from(leaves) <= MAX_CHUNKS
 }
 
 /// A big-endian payload reader (`gc.handoff` and `object.committed` payload v1).

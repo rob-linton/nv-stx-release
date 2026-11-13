@@ -66,6 +66,10 @@ const DEV_STATE_LAST: u64 = 8;
 const DEV_FAULT_ARM_LAST: u64 = 7;
 /// The `dev.faults.arm` answer's highest key.
 const DEV_FAULT_ARMED_LAST: u64 = 3;
+/// The `dev.workspace.reset|reseed` request body's highest key.
+const DEV_WORKSPACE_RESET_LAST: u64 = 1;
+/// The `dev.workspace.reset|reseed` answer's highest key.
+const DEV_WORKSPACE_RESULT_LAST: u64 = 3;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -116,6 +120,12 @@ pub const DEV_STATE_SNAPSHOT_OP: &str = "dev.state.snapshot";
 /// SEAM-17 §3.18.4 (WP-D1-11): arm one named failpoint (§3.18.6) on this card. A mutation (it carries an
 /// `operation_key`); its body is [`DevFaultArm`], its 200 body [`DevFaultArmed`].
 pub const DEV_FAULTS_ARM_OP: &str = "dev.faults.arm";
+/// SEAM-17 §3.18.4 (WP-D1-04 task 5): replace the development session's disposable workspace on this card, keeping
+/// its identity, binding and revocation floors. A mutation; its body is [`DevWorkspaceReset`], its 200 body
+/// [`DevWorkspaceResult`].
+pub const DEV_WORKSPACE_RESET_OP: &str = "dev.workspace.reset";
+/// As [`DEV_WORKSPACE_RESET_OP`], and the workspace's synthetic fixtures are reseeded.
+pub const DEV_WORKSPACE_RESEED_OP: &str = "dev.workspace.reseed";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -123,9 +133,11 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
     match name {
         DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
-        DEV_CAPABILITIES_GET_OP | DEV_STATE_SNAPSHOT_OP | DEV_FAULTS_ARM_OP => {
-            Some(ActionGroup::Dev)
-        }
+        DEV_CAPABILITIES_GET_OP
+        | DEV_STATE_SNAPSHOT_OP
+        | DEV_FAULTS_ARM_OP
+        | DEV_WORKSPACE_RESET_OP
+        | DEV_WORKSPACE_RESEED_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -2372,6 +2384,118 @@ impl DevFaultArmed {
                 "key 3 state is not a uint",
             )?)
             .ok_or(BodyError::Rule("key 3 state is not 1 (armed)"))?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// The `dev.workspace.reset|reseed` request body: `{1: generation}`, the console's new workspace generation of the
+/// development session (key 14.4), at least 2 (generation 1 is a session's first workspace).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevWorkspaceReset {
+    /// Key 1.
+    pub generation: NonZeroU64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevWorkspaceReset {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a generation below 2; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        if self.generation.get() < 2 {
+            return Err(BodyError::Rule("key 1 generation is below 2"));
+        }
+        encode_body(
+            vec![(u(1), u(self.generation.get()))],
+            &self.critical_keys,
+            DEV_WORKSPACE_RESET_LAST,
+        )
+    }
+
+    /// Decode a `dev.workspace.reset|reseed` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key or a generation below 2).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevWorkspaceReset, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_WORKSPACE_RESET_LAST,
+            "the workspace reset body is not a map",
+        )?;
+        let generation = nonzero(
+            b.need(1, "key 1 generation is missing")?,
+            "key 1 generation is not a uint >= 1",
+        )?;
+        if generation.get() < 2 {
+            return Err(BodyError::Rule("key 1 generation is below 2"));
+        }
+        Ok(DevWorkspaceReset {
+            generation,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// The `dev.workspace.reset|reseed` 200 body: `{1: generation, 2: faults_cleared, 3: fixtures_reseeded}`. The card
+/// applied `generation`: it dropped the session's `faults_cleared` armed failpoints (its disposable state on the card)
+/// and reseeded `fixtures_reseeded` synthetic fixtures (always 0 for `reset`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevWorkspaceResult {
+    /// Key 1: the generation applied, the request's.
+    pub generation: NonZeroU64,
+    /// Key 2.
+    pub faults_cleared: u64,
+    /// Key 3.
+    pub fixtures_reseeded: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevWorkspaceResult {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![
+                (u(1), u(self.generation.get())),
+                (u(2), u(self.faults_cleared)),
+                (u(3), u(self.fixtures_reseeded)),
+            ],
+            &self.critical_keys,
+            DEV_WORKSPACE_RESULT_LAST,
+        )
+    }
+
+    /// Decode a `dev.workspace.reset|reseed` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key or a generation of 0).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevWorkspaceResult, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_WORKSPACE_RESULT_LAST,
+            "the workspace reset answer is not a map",
+        )?;
+        Ok(DevWorkspaceResult {
+            generation: nonzero(
+                b.need(1, "key 1 generation is missing")?,
+                "key 1 generation is not a uint >= 1",
+            )?,
+            faults_cleared: uint(
+                b.need(2, "key 2 faults_cleared is missing")?,
+                "key 2 faults_cleared is not a uint",
+            )?,
+            fixtures_reseeded: uint(
+                b.need(3, "key 3 fixtures_reseeded is missing")?,
+                "key 3 fixtures_reseeded is not a uint",
+            )?,
             critical_keys: b.critical.clone(),
         })
     }
