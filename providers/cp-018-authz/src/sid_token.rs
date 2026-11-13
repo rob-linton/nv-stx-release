@@ -93,7 +93,7 @@ fn confers(m: &MappedSid<'_>, now_ms: u64) -> Result<Sid, SidTokenRefused> {
         Ok((sid, len)) if len == m.sid.len() && is_account_sid(&sid) => sid,
         _ => return Err(SidTokenRefused::NotAccountSid),
     };
-    // SEAM-14 INV-AUZ-26 / CT-AUZ-24: a retired SID, or one whose lookup row names another subject, confers nothing
+    // SEAM-14 INV-AUZ-26: a retired SID, or one whose lookup row names another subject, confers nothing (CT-AUZ-24)
     if m.sid_row != SidRow::Active {
         return Err(SidTokenRefused::SidNotActive(m.sid_row));
     }
