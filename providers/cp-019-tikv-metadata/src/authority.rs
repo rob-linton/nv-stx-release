@@ -85,7 +85,9 @@ use nv_stx_metadata::value::{
 use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
-use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
+#[cfg(any(test, feature = "test-doubles", feature = "bed-config-source"))]
+use tikv_client::Transaction;
+use tikv_client::{CheckLevel, TimestampExt, TransactionClient, TransactionOptions};
 
 /// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
 /// inside SEAM-03's 256 mutations, INV-MD-08).
