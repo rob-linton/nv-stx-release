@@ -1871,6 +1871,17 @@ administered on the console authority, `/v1/system/trust`) and records a `Consol
 selects compatible artifacts and filters targets; it is never authority: every card re-verifies under its own
 mode-bound policy [ARCH] (MVP §15 L1033; ADMIN §1.3 L72; DIST §4 L121; COV §5 L148).
 
+[PROPOSED] (as built, #2124, lane nv-stx, S4.26 slice 1) **The trust a production console prechecks with.**
+- **Source.** Uploads and imports use the console's stored `S/trust` policy, through `precheck_trust`
+  (`services/nv-stx-console/src/api/packages.rs` L546-559, shared by `import.rs`), with the console's clock read
+  once per precheck.
+- **Freshness.** The policy counts only while its freshness holds at that time (INV-CON-53, `verify` L589-593).
+- **Fail closed.** Stale or absent trust is no trust, and the precheck refuses at SEAM-19 step 10 with
+  `CON_UNSIGNED_REJECTED`. A store that cannot be read refuses the precheck with `ERR_DEPENDENCY_UNAVAILABLE`, never
+  "no policy".
+- **PDK role.** A PDK console prechecks in `Development` mode with no trust.
+- **Not authority.** The precheck stays non-authoritative (INV-CON-20).
+
 #### 3.16.4 Cache entries
 
 | Field | Type | Meaning |

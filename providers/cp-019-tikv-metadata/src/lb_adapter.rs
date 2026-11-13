@@ -34,7 +34,7 @@ use nv_stx_auth::s3cred::{
     RecordCredentialAuthority, RecordLookup, S3CredentialRecord, SECRET_LEN, SealedSecret,
     SecretOpener, is_record_access_key_id,
 };
-use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_errors::{Deadline, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
     PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES,
@@ -63,6 +63,8 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_counts.rs"]
+mod counts;
 #[path = "lb_adapter_indexes.rs"]
 mod indexes;
 #[path = "lb_adapter_limits.rs"]
@@ -272,6 +274,26 @@ pub trait PolicyStateStore: Send + Sync {
     /// # Errors
     /// The store's failure class.
     fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, MdError>> + Send;
+
+    /// (S4.2 C1) The whole-bucket version counts of namespace `ns`'s `bucket` at one fresh timestamp, under a
+    /// namespace snapshot lease the store registers and releases (`count_versions.rs`). Called only by the broker's
+    /// `CountVersions`, after its own admission. A store with no GC coordination (every store but `TikvAuthority`)
+    /// cannot protect the read, so the default refuses.
+    ///
+    /// # Errors
+    /// `MD_AUTHORITY_UNAVAILABLE` by default; `TikvAuthority`'s as its `count_bucket_versions_now`.
+    fn count_versions_now(
+        &self,
+        ns: &NamespaceScope,
+        bucket: BucketId,
+        deadline: Deadline,
+    ) -> impl Future<Output = Result<crate::count_versions::BucketVersionCount, MdError>> + Send
+    {
+        let _ = (ns, bucket, deadline);
+        core::future::ready(Err(
+            NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()
+        ))
+    }
 }
 
 /// The seal of [`GuardStandIns`] (lane nv-stx's #618 owner follow-up 1). The module is not `pub`, so no crate outside

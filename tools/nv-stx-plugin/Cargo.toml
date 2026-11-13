@@ -36,6 +36,9 @@ nv-stx-extension-api = { workspace = true }
 # tests/dev_serve.rs: the bed storage's development gate client against the real `dev --serve` (WP-D1-07 slice 2); a
 # dev edge only, never linked into the tool
 nv-stx-dev-gate = { workspace = true }
+# tests/dev_pdk_probe.rs (WP-D1-08 task 3): a minimal test subscriber that reads the broker's accepted plugin-metric
+# and plugin-log events, the host's own record of what it accepted; a dev edge only, never linked into the tool
+tracing = { workspace = true }
 
 [lints]
 workspace = true
