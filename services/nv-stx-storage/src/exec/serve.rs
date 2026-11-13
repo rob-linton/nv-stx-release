@@ -5790,10 +5790,12 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
-        // q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE): only a start naming exactly one storage node
-        // answers a Complete one-sync; none, unknown or more than one takes two-sync, decided before anything is written
-        if !super::complete_sync::one_sync_single_holder(
+        // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE): one storage node answers a Complete one-sync, several
+        // only under CP-017's cross-node barrier (C8d); none, unknown, or several without it take two-sync, decided
+        // before anything is written
+        if !super::complete_sync::one_sync_membership(
             self.host.source.window_source().map(|(holders, _)| holders),
+            self.host.reclaim.live().has_remote(),
         ) {
             ack.fell_back();
             return two_sync();

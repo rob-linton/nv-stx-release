@@ -190,6 +190,13 @@ impl LiveLeases {
         self.remote.set(remote).is_ok()
     }
 
+    /// q79 C10: whether the cross-node hook is installed ([`Self::set_remote`]): a multi-node one-sync Complete is
+    /// admitted only where it is (nv-stx's C8d condition 3).
+    #[must_use]
+    pub fn has_remote(&self) -> bool {
+        self.remote.get().is_some()
+    }
+
     /// q79 C8d: whether an upload-level retire of `bucket` must wait for another node's window: `false` with no hook
     /// (one storage node, or a product start, whose multi-node start takes two-sync), else the hook's answer, and `true`
     /// for a scope that names no tenant or namespace (fail closed). Each wait is counted ([`REMOTE_WINDOW_WAITS`]).
