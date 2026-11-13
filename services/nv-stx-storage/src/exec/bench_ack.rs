@@ -2815,6 +2815,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
         ec: None,
+        release: None,
     }
 }
 

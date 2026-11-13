@@ -1604,6 +1604,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 .unwrap_or_default(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
+            // S3.3: a Complete carries no release decision yet; the ungated row
+            release: None,
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -2094,6 +2096,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // the null row
             version: super::versioning::PublicVersion::Null,
             prior_null: Vec::new(),
+            // S3.3: a Complete carries no release decision yet; the ungated row
+            release: None,
         };
         let set = version_rows(
             &facts,

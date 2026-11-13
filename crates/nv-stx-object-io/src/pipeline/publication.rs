@@ -61,6 +61,7 @@ use nv_stx_metadata::authority::{
     RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnOptions,
     VersionReleaseRowKey, Versioned, commit_placed,
 };
+use nv_stx_metadata::lb_adapter::release_state_code;
 use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -73,11 +74,12 @@ use nv_stx_metadata::records::record_directory::{
     RecordRepresentation, ReprTag,
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
-use nv_stx_types::generation::NamespaceEpoch;
+use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
 use nv_stx_types::id::{
     AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
+use nv_stx_types::processing::{ReceiptRef, ReleaseState};
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
@@ -182,6 +184,44 @@ pub struct PublishRequest<'a> {
     /// every data record's entry names the stripe. `None` for every other publication; `Some` without the cargo
     /// feature `ec-provisional`, with chunks, inline or for a part is `ERR_INTERNAL` before any transaction.
     pub ec: Option<&'a super::ec::EcRows>,
+    /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
+    /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
+    pub release: Option<&'a ReleaseRecord>,
+}
+
+/// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
+/// (SEAM-03 ProcessingState `0x81`), taken from the kernel's release decision by the caller. object-io writes it as
+/// given, sorted; SEAM-03 R6 refuses the row, so nothing commits, unless the refs are unique, at most 32, under a
+/// non-zero generation, and all `Clean` when the state is `Released`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRecord {
+    /// The decision's release state.
+    pub state: ReleaseState,
+    /// The receipts the decision counted, in any order (the row stores them sorted by receipt ID).
+    pub receipts: Vec<ReceiptRef>,
+    /// The binding-set generation the decision was taken at.
+    pub binding_set_generation: BindingSetGeneration,
+}
+
+/// The version release row of a publication committed at `changed_at_ns` under `release` (E5).
+fn release_row(release: Option<&ReleaseRecord>, changed_at_ns: i64) -> VersionReleaseRow {
+    let Some(r) = release else {
+        // no gate: exactly the row every ungated publication has written since X5-b2
+        return VersionReleaseRow {
+            release_state: ReleaseStateCode::Released as i32,
+            changed_at_ns,
+            ..Default::default()
+        };
+    };
+    // SEAM-03 INV-MD-38: §3.6.7 R6 canonical form, one order, ascending by receipt ID bytes
+    let mut refs = r.receipts.clone();
+    refs.sort_unstable_by(|a, b| a.receipt.as_bytes().cmp(b.receipt.as_bytes()));
+    VersionReleaseRow {
+        release_state: i32::try_from(release_state_code(r.state)).unwrap_or(0),
+        required_receipts: refs.iter().map(ReceiptRef::to_bytes).collect(),
+        binding_set_generation: r.binding_set_generation.get(),
+        changed_at_ns,
+    }
 }
 
 /// (WP-D2-05 slice 1) The job a derived-output publication runs under (SEAM-16 §3.18.2: the job fence is checked in
@@ -815,6 +855,7 @@ fn build_over(
             .map(|h| h.record.null_version.clone())
             .unwrap_or_default(),
         upload: None,
+        release: req.release,
     };
     // W6 (SEAM-05 §3.14): the null version follows the provider's disposition for the bucket's versioning as this
     // transaction read it (`version_rows`: a `Null` version becomes the key's null version, a `Versioned` one keeps it)
@@ -897,6 +938,8 @@ pub(crate) struct VersionFacts<'a> {
     pub(crate) prior_null: Vec<u8>,
     /// q87 MP2 field 23: the upload a Complete publishes (its part records then belong to the upload), else `None`.
     pub(crate) upload: Option<UploadId>,
+    /// S3.3: the gated publication's release decision for the release row; `None` for no gate.
+    pub(crate) release: Option<&'a ReleaseRecord>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -1427,11 +1470,8 @@ pub(crate) fn version_rows(
             key: key.clone(),
             generation: f.generation,
         },
-        release: VersionReleaseRow {
-            release_state: ReleaseStateCode::Released as i32,
-            changed_at_ns: f.committed_at_ns,
-            ..Default::default()
-        },
+        // SEAM-05 INV-IO-26: E5, the release decision's state, receipts and binding-set generation; none, no gate
+        release: release_row(f.release, f.committed_at_ns),
         // SEAM-07 INV-S3-11: the PUT's tag set as its own row, under the version's tail; encode_body applies the
         // tag-set rule again, so a set GetObjectTagging would refuse is never written
         tags: (!f.metadata.tags.is_empty()).then(|| {
