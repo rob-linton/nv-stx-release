@@ -949,9 +949,10 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     {
         body.data.reasons.push(reason.to_owned());
     }
-    // WP-D3-17 L2b (operator ruling q122): a stale revocation feed is an alert, shown here while the relay keeps relaying
-    if let Some(reason) = host.kms_relay.as_ref().and_then(|r| r.alert_reason()) {
-        body.data.reasons.push(reason.to_owned());
+    // WP-D3-17 L2b (operator ruling q122): a stale revocation feed is an alert, shown here while the relay keeps relaying;
+    // an advisory, never a reason (the SEAM-19 key owner's condition (a): a reason means "not ready")
+    if let Some(advisory) = host.kms_relay.as_ref().and_then(|r| r.alert_advisory()) {
+        body.data.advise(advisory);
     }
     // WP-D3-17 L1, the same rule: a card holding no device decision says why (attestation never stops the agent)
     if let Some(reason) = host.attester.as_ref().and_then(|a| a.closed_reason()) {
@@ -962,6 +963,10 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         body.data
             .reasons
             .extend(d.reasons().into_iter().map(str::to_owned));
+        // WP-D3-17 L2b, the SEAM-19 key owner's condition (a): the lifetime check is an advisory, never a reason
+        for a in d.advisories() {
+            body.data.advise(a);
+        }
     }
     Some(body.with_count(installed))
 }

@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 use nv_stx_net::registry::{ListenerId, ListenerTransport, ServiceKind};
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_types::id::NodeId;
 use serde::Deserialize;
 
@@ -80,7 +79,8 @@ pub(crate) struct Values {
     placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
-    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    /// P3a: a product build's `[identity]` holds `[identity.store]` ([`StoreValues`]) and (WP-D3-17 L2b) `[identity.feed]`
+    /// with `identity.max_clock_skew_s`, never `identity.files`; absent, as before.
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
@@ -857,14 +857,13 @@ struct Identity {
     /// build. With `identity.files` it refuses (78).
     #[serde(default)]
     store: Option<StoreValues>,
-    /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]); absent, storage's HELLO gate
-    /// consults no feed (as before).
-    #[cfg(feature = "bed-file-identity")]
+    /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]). WP-D3-17 L2b (the XO's HIGH 2):
+    /// in every build, nv-stx-config's one shape (it holds no bed-only key). Absent: a `dev-*` trust domain starts with
+    /// the advisory `revocation_feed_unconfigured`, any other refuses the start (`acceptor::Identity::configure_feed`).
     #[serde(default)]
     feed: Option<FeedValues>,
     /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300): a feed message dated later than now plus this is refused
     /// (§3.16 rule 3). Read only with `[identity.feed]`.
-    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     max_clock_skew_s: Option<u64>,
 }
@@ -1043,15 +1042,14 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
 
 /// `[identity.feed]` as written: nv-stx-config's one shape (WP-D3-17 L2b, the SEAM-19 key owner's condition 1: storage,
 /// the lb and the agent share its type and its validation).
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_config::bootstrap::FeedValues;
 
 /// One verifier member storage reads the feed from (SEAM-13 §3.3 item 8, r11; XO ruling D2 of 9 Nov 2026: a
 /// configured list until SEAM-12 names the member-endpoint source).
-#[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedVoterConfig {
-    /// `member_id` (32 hex digits): the member, whose feed key comes from the admission-signers file.
+    /// `member_id` (32 hex digits): the member, whose feed key comes from the admission-signers file (bed) or the
+    /// verified trust bundle's feed-sign members (product), never from configuration.
     pub(crate) member_id: [u8; 16],
     /// `node` (a `NodeId` in its text form): the node the member's `verifier` leaf names.
     pub(crate) node: NodeId,
@@ -1059,17 +1057,17 @@ pub(crate) struct FeedVoterConfig {
     pub(crate) addr: SocketAddr,
 }
 
-/// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
-/// and refuses an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) at its HELLO gate and, WP-D3-17 L2b, on every
-/// Dispatch of an established session. `max_staleness_s` is the stale alert's threshold (L2b, operator ruling q122):
-/// a stale feed raises the alert and refuses nothing. Keys `identity.feed.*` and `identity.max_clock_skew_s` (SEAM-19
-/// rows owed in the docs PR).
-#[cfg(feature = "bed-file-identity")]
+/// S4.17 (a1); WP-D3-17 L2b (the XO's HIGH 2), every build: storage reads the verifier's revocation feed over
+/// `verifier.api` with its own `svc` leaf and refuses an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) at its
+/// HELLO gate and on every Dispatch, META call and `BindRelayPool` of an established session. `max_staleness_s` is the
+/// stale alert's threshold (L2b, operator ruling q122): a stale feed raises the alert and refuses nothing. Keys
+/// `identity.feed.*` and `identity.max_clock_skew_s` (SEAM-19 rows owed in the docs PR).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedConfig {
     /// `identity.feed.voters`: every verifier member (1-16, each `member_id` once), read by the restart read.
     pub(crate) voters: Vec<FeedVoterConfig>,
-    /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id`, the verifier's (development) cluster.
+    /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id` (a product identity's must be its verified
+    /// bundle's cluster; the bed's is the verifier's development cluster).
     pub(crate) cluster_id: [u8; 16],
     /// `identity.feed.max_staleness_s` (default 120, 1-3600), in milliseconds.
     pub(crate) max_staleness_ms: u64,
@@ -1078,7 +1076,6 @@ pub(crate) struct FeedConfig {
 }
 
 /// `[identity.feed]` through nv-stx-config's one validation ([`FeedValues::validate`]); `None` when absent.
-#[cfg(feature = "bed-file-identity")]
 fn feed_config(
     f: Option<&FeedValues>,
     skew: Option<u64>,
@@ -1177,8 +1174,8 @@ pub(crate) struct StorageConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
-    /// S4.17 (a1): the revocation feed storage's HELLO gate reads; `None` reads none.
-    #[cfg(feature = "bed-file-identity")]
+    /// S4.17 (a1): the revocation feed storage's HELLO gate, Dispatch, META and `BindRelayPool` checks read (WP-D3-17
+    /// L2b: every build); `None` reads none (a `dev-*` trust domain only, `acceptor::Identity::configure_feed`).
     pub(crate) identity_feed: Option<FeedConfig>,
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
@@ -1634,8 +1631,14 @@ fn parse_inner(
             ));
         }
     }
+    // WP-D3-17 L2b (the XO's HIGH 2): one parser in every build (the SEAM-19 key owner's condition 1)
     #[cfg(feature = "bed-file-identity")]
     let identity_feed = feed_config(v.identity.feed.as_ref(), v.identity.max_clock_skew_s)?;
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_feed = match &v.identity {
+        Some(i) => feed_config(i.feed.as_ref(), i.max_clock_skew_s)?,
+        None => None,
+    };
     // P3a: one identity source; a bed build's `identity.files` is required, so a store beside it is two
     #[cfg(feature = "bed-file-identity")]
     let identity_store = match &v.identity.store {
@@ -1790,7 +1793,6 @@ fn parse_inner(
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
-        #[cfg(feature = "bed-file-identity")]
         identity_feed,
         topology,
         #[cfg(feature = "bed-config-source")]

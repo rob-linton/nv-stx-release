@@ -1991,3 +1991,196 @@ fn l2_bound_storage_rpc_on_an_established_session_follows_storage_s_decision() {
         "a refreshed decision keeps it served"
     );
 }
+
+// ---- WP-D3-17 L2b HIGH fix round: the feed watch on the product path (the XO's HIGH 2; SEAM-19 conditions (b), (d)) --
+
+/// The feed's test clock: the identity's injected time.
+fn feed_now() -> u64 {
+    NOW_MS
+}
+
+/// A feed entry revoking every decision of `node` (SEAM-13 §3.16 subject `Node`, no key-epoch bound).
+#[cfg(not(feature = "bed-file-identity"))]
+fn revoke_node(node: [u8; 16]) -> nv_stx_identity::revocation::RevocationEntry {
+    nv_stx_identity::revocation::RevocationEntry {
+        id: [0xE6; 16],
+        subject: nv_stx_identity::revocation::Subject::Node {
+            node_id: node,
+            below_key_epoch: None,
+        },
+        reason: 1,
+        effective_generation: 1,
+        effective_from_ms: NOW_MS - 1,
+        issued_by: MEMBER_ID,
+    }
+}
+
+/// `s` as the product `[identity.store]` table (the paths the test world wrote).
+#[cfg(not(feature = "bed-file-identity"))]
+fn store_table(s: &IdentityStore) -> serde_json::Value {
+    let hex: String = s
+        .root_spki_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let p = |p: &std::path::Path| p.to_str().unwrap().to_owned();
+    serde_json::json!({
+        "root_spki_sha256": hex,
+        "trust_bundle": p(&s.trust_bundle),
+        "service_cert_chain": p(&s.service_cert_chain),
+        "key_store": p(&s.key_store),
+        "admission_result": p(&s.admission_result),
+    })
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b) (absence is explicit), on the product identity in every build.
+/// DENY: no `[identity.feed]` with a production identity (its verified bundle's domain `prod`) refuses, naming
+/// `identity.feed`, and raises no advisory. ALLOW, one input departing (the admitted identity's trust domain, a `dev-*`
+/// one): the start goes on with no feed and the advisory `revocation_feed_unconfigured`, an advisory never a reason
+/// (`STATUS=` names it under "advisories").
+#[test]
+fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-absent");
+    let s = w.storage(&w.content());
+    // DENY
+    let mut prod = Identity::load_product(&s, at_now, "test").unwrap();
+    let e = prod.configure_feed(None, feed_now).unwrap_err();
+    assert!(e.0.starts_with("identity.feed"), "{e}");
+    assert!(prod.feed.is_none());
+    assert!(prod.feed_state().advisories().is_empty());
+    // ALLOW
+    let mut dev = Identity::load_product(&s, at_now, "test").unwrap();
+    dev.peers.trust_domain = "dev-0123456789abcdef".to_owned();
+    dev.configure_feed(None, feed_now).unwrap();
+    assert!(dev.feed.is_none());
+    assert_eq!(
+        dev.feed_state().advisories(),
+        vec![AdvisoryCode::RevocationFeedUnconfigured]
+    );
+    assert_eq!(
+        super::feed_status(&dev.feed_state()),
+        "; advisories: revocation_feed_unconfigured"
+    );
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b), B1 (nv-stx): the dev/prod decision is the admitted identity's,
+/// never a free-text configuration value. DENY: a production-admitted node (bundle domain `prod`) whose product
+/// `node.toml` is full of dev-looking strings (every `identity.store` path under a `dev-0123456789abcdef` directory,
+/// `dev-*` topology labels) and has no `[identity.feed]` is still refused with exit 78, through the product start's own
+/// step (`serve::product_feed`).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_a_production_node_with_dev_looking_config_still_refuses_without_the_feed() {
+    let w = World::new("dev-0123456789abcdef");
+    let s = w.storage(&w.content());
+    let cfg = crate::config::tests::product_config(
+        serde_json::json!({ "store": store_table(&s) }),
+        serde_json::json!({
+            "site": "dev-0123456789abcdef",
+            "rack": "dev-bed",
+            "server": "dev-storage-0"
+        }),
+    )
+    .unwrap();
+    assert!(cfg.identity_feed.is_none());
+    assert!(
+        cfg.identity_store
+            .as_ref()
+            .unwrap()
+            .trust_bundle
+            .to_str()
+            .unwrap()
+            .contains("dev-0123456789abcdef")
+    );
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let e = crate::serve::product_feed(&mut ident, &cfg, feed_now).unwrap_err();
+    assert_eq!(e.exit_code(), 78, "{e}");
+    assert!(e.to_string().contains("identity.feed"), "{e}");
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (d): a product-feature build (no bed feature) parses
+/// `[identity.feed]` from its product configuration, starts the watch on the product identity (the bundle's feed-sign
+/// member as the voter's key, storage's product leaf and key store for the client; the voter never answers, so the
+/// feed stays never-read: the advisory `revocation_feed_stale`, never a refusal), and refuses a revoked peer. ALLOW: an
+/// unrevoked lb's decision passes the HELLO check and the per-request checks (Dispatch's and META/`BindRelayPool`'s) on
+/// the stale feed. DENY, after an entry revoking the lb's node is applied to that running feed: the same decision at
+/// HELLO is `ID_ADMISSION_REVOKED`, and the per-request checks of the session formed before it refuse (`PeerRevoked`).
+/// DENY: a feed whose `cluster_id` is not the verified bundle's is refused at start.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_product_build_parses_the_feed_starts_the_watch_and_refuses_a_revoked_lb() {
+    use super::{ExecAdmission, ExecExpired, RevocationCheck};
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-product-feed");
+    let s = w.storage(&w.content());
+    let voter = NodeId::from_bytes([0x11; 16]).unwrap().to_text();
+    let topology = serde_json::json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    let cfg = crate::config::tests::product_config(
+        serde_json::json!({
+            "store": store_table(&s),
+            "feed": crate::config::tests::feed_values(MEMBER_ID, &voter, CLUSTER),
+        }),
+        topology.clone(),
+    )
+    .unwrap();
+    assert!(cfg.identity_feed.is_some(), "parsed in a product build");
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    crate::serve::product_feed(&mut ident, &cfg, feed_now).unwrap();
+    assert!(ident.feed.is_some(), "the watch runs");
+    assert_eq!(
+        ident.feed_state().advisories(),
+        vec![AdvisoryCode::RevocationFeedStale],
+        "never read yet: stale, an advisory"
+    );
+    // ALLOW: an unrevoked lb on the stale feed
+    let (chain, d) = w.lb(
+        &w.svc_ca,
+        super::LB_ROLE,
+        &w.member,
+        DecisionMode::Production,
+    );
+    let (_, v) = verify_lb_credentials(&ident, &chain, &d).expect("admitted on a stale feed");
+    let admitted = ExecAdmission {
+        own: Arc::clone(&ident.held),
+        clock: at_now,
+        peer_not_after_ms: v.decision.common.not_after_ms,
+        peer_revocation: ident.feed.as_ref().map(|f| {
+            (
+                Arc::clone(f),
+                Arc::new(RevocationCheck::new(v.decision.clone())),
+            )
+        }),
+    };
+    assert_eq!(admitted.check(), Ok(()));
+    assert_eq!(admitted.check_peer(), Ok(()));
+    // the lb is revoked: an entry the running feed applied
+    ident
+        .feed_client()
+        .unwrap()
+        .test_enforce(&[revoke_node(LB_NODE)])
+        .unwrap();
+    // DENY
+    assert_eq!(
+        id_code(verify_lb_credentials(&ident, &chain, &d)),
+        code(IdCode::AdmissionRevoked)
+    );
+    assert_eq!(admitted.check(), Err(ExecExpired::PeerRevoked));
+    assert_eq!(admitted.check_peer(), Err(ExecExpired::PeerRevoked));
+    assert_eq!(ExecExpired::PeerRevoked.code(), IdCode::AdmissionRevoked);
+    // DENY: another cluster's feed
+    let other = crate::config::tests::product_config(
+        serde_json::json!({
+            "store": store_table(&s),
+            "feed": crate::config::tests::feed_values(MEMBER_ID, &voter, [0x5D; 16]),
+        }),
+        topology,
+    )
+    .unwrap();
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let e = crate::serve::product_feed(&mut ident, &other, feed_now).unwrap_err();
+    assert!(e.to_string().contains("identity.feed.cluster_id"), "{e}");
+    let _ = fs::remove_dir_all(&w.dir);
+}

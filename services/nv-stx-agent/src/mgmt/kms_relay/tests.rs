@@ -785,7 +785,8 @@ fn s4_17_kms_relay_deny_a_revoked_cp023_leaf_by_serial_or_node() {
 /// - DENY: with no feed configured or started, a valid CP-023 leaf is 503 `ID_REVOCATION_FEED_STALE` before the body,
 ///   nothing reaches the SCC, and readiness names `kms_relay_identity_feed_unavailable`;
 /// - ALLOW (was DENY): a stale feed, and the real feed client before its first quorum snapshot (one voter that never
-///   answers), relay the same leaf, the relay is not closed, and readiness carries the alert `revocation_feed_stale`;
+///   answers), relay the same leaf, the relay is not closed, and readiness carries the advisory `revocation_feed_stale`
+///   in `data.advisories`, never in `data.reasons` (the SEAM-19 key owner's condition (a));
 /// - DENY: a stale feed that applied an entry revoking the leaf's serial still refuses it, 409 `ID_ADMISSION_REVOKED`,
 ///   nothing relayed;
 /// - ALLOW: a fresh feed relays and readiness carries neither reason.
@@ -812,6 +813,8 @@ fn s4_17_kms_relay_deny_no_feed_and_relay_on_a_stale_feed() {
         )
         .unwrap();
         const STALE: &str = nv_stx_identity::revocation::watch::FEED_STALE_REASON;
+        const STALE_ADVISORY: nv_stx_config::readiness::AdvisoryCode =
+            nv_stx_identity::revocation::watch::FEED_STALE_ADVISORY;
         // DENY: no feed
         let b = bed("stale");
         let rec = Recorder::new(Ok(b"ok".to_vec()));
@@ -850,14 +853,16 @@ fn s4_17_kms_relay_deny_no_feed_and_relay_on_a_stale_feed() {
             let relay =
                 KmsRelay::new(Some(b.trust()), rec.clone()).with_feed(Some(feed), STALENESS_MS);
             assert_eq!(relay.closed_reason(false), None, "{who}: not closed");
-            assert_eq!(relay.alert_reason(), Some(STALE), "{who}");
+            assert_eq!(relay.alert_advisory(), Some(STALE_ADVISORY), "{who}");
             let (addr, h) = b.serve(Some(Arc::new(relay))).await;
             let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
             assert_eq!(parse(&resp).0, 200, "{who}");
             assert_eq!(rec.seen(), vec![opaque(10)], "{who}");
             let r = crate::mgmt::session::readiness_body(&h).unwrap();
+            // the SEAM-19 key owner's condition (a): an advisory, never a reason
+            assert_eq!(r.data.advisories, vec![STALE_ADVISORY], "{who}");
             assert!(
-                r.data.reasons.iter().any(|x| x == STALE),
+                !r.data.reasons.iter().any(|x| x == STALE),
                 "{who}: {:?}",
                 r.data.reasons
             );
@@ -896,6 +901,7 @@ fn s4_17_kms_relay_deny_no_feed_and_relay_on_a_stale_feed() {
             "{:?}",
             r.data.reasons
         );
+        assert!(r.data.advisories.is_empty(), "{:?}", r.data.advisories);
     });
 }
 

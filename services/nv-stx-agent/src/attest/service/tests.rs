@@ -495,10 +495,11 @@ fn until(within: Duration, what: &str, mut f: impl FnMut() -> bool) {
 const WITHIN: Duration = Duration::from_secs(5);
 
 /// WP-D3-17 L2b, the SEAM-19 key owner's condition 3 at run time: a held decision whose issued lifetime is not above the
-/// feed's alert threshold raises the readiness reason (with a WARN) and is still served (an alert, never a refusal).
-/// PRESERVE: the same decision under a threshold below its lifetime raises nothing.
+/// feed's alert threshold raises the readiness advisory (with a WARN; condition (a): an advisory, never a reason, so the
+/// reasons stay empty) and is still served (an alert, never a refusal). PRESERVE: the same decision under a threshold
+/// below its lifetime raises nothing.
 #[test]
-fn l2b_service_a_lifetime_not_above_the_threshold_raises_the_reason_and_still_serves() {
+fn l2b_service_a_lifetime_not_above_the_threshold_raises_the_advisory_and_still_serves() {
     let fake = Fake::new(decide(900));
     let d = spawn_with(&fake, held_device(), epoch1(), FAST, 120_000);
     let role = RoleKey::new();
@@ -507,9 +508,10 @@ fn l2b_service_a_lifetime_not_above_the_threshold_raises_the_reason_and_still_se
         d.offer(STORAGE, &pop).is_ok()
     });
     assert_eq!(
-        d.reasons(),
-        vec![nv_stx_identity::revocation::watch::STALENESS_NOT_BELOW_LIFETIME_REASON]
+        d.advisories(),
+        vec![nv_stx_identity::revocation::watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY]
     );
+    assert!(d.reasons().is_empty(), "{:?}", d.reasons());
     assert!(d.offer(STORAGE, &pop).is_ok(), "still served");
     // PRESERVE
     let fake = Fake::new(decide(900));
@@ -519,6 +521,7 @@ fn l2b_service_a_lifetime_not_above_the_threshold_raises_the_reason_and_still_se
         d.offer(STORAGE, &pop).is_ok()
     });
     assert!(d.reasons().is_empty());
+    assert!(d.advisories().is_empty());
 }
 
 #[test]

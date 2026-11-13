@@ -473,6 +473,48 @@ impl Client {
     }
 }
 
+/// WP-D3-17 L2b (MED 2): a client held to `gate` on a session task the test plays ([`GatedQueue`]), for the product
+/// build's session tests.
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+impl Client {
+    pub(crate) fn test_gated(gate: Arc<super::PeerGate>) -> (Client, GatedQueue) {
+        let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
+        (
+            Client {
+                commands,
+                features: FeatureSet::default(),
+                request_cap: nv_stx_rpc::exec::FRAME_BODY_MAX,
+                credit_batch: 1,
+                gate: Some(gate),
+            },
+            GatedQueue(queue),
+        )
+    }
+}
+
+/// The session task's end of [`Client::test_gated`]: what reached it.
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+pub(crate) struct GatedQueue(mpsc::Receiver<Command>);
+
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+impl GatedQueue {
+    /// Whether a request reached the session task within 10 s (it is answered `Lost`, so the open returns).
+    pub(crate) async fn opened(&mut self) -> bool {
+        match tokio::time::timeout(Duration::from_secs(10), self.0.recv()).await {
+            Ok(Some(Command::Open { reply, .. })) => {
+                let _ = reply.send(Err(OpenError::Lost));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether nothing reached the session task.
+    pub(crate) fn nothing_sent(&mut self) -> bool {
+        self.0.try_recv().is_err()
+    }
+}
+
 /// One of the lb's open streams: its frames, in order.
 pub(crate) struct Stream {
     id: u64,

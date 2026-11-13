@@ -17,8 +17,8 @@
 //!   `ID_ROLE_MISMATCH`. Then the bundle against the `0x8013` `trust_bundle_generation` floor, read only
 //!   (`ID_FLOOR_ROLLBACK`), and the revocation feed (§3.13.1 rule 1): no feed configured or started is
 //!   `ID_REVOCATION_FEED_STALE`, a revoked serial, node or lineage `ID_ADMISSION_REVOKED`. WP-D3-17 L2b (operator ruling
-//!   q122): a running feed that is stale relays on every entry it applied and raises the alert (readiness reason
-//!   `revocation_feed_stale`, [`KmsRelay::alert_reason`]; the watch's WARN and age gauge). The route is never served
+//!   q122): a running feed that is stale relays on every entry it applied and raises the alert (readiness advisory
+//!   `revocation_feed_stale`, [`KmsRelay::alert_advisory`]; the watch's WARN and age gauge). The route is never served
 //!   with a session and never over the console channel (its registry row is not channel-delegable).
 //! - **Trust sources** (S4.17, [`source`]): `node.toml`'s `[identity.store]` (the signed bundle under its pinned root)
 //!   and `[identity.feed]` (the verifier members, read with SEAM-13's feed client presenting the node's `MK`
@@ -321,7 +321,7 @@ pub(crate) mod reason {
     /// `[identity.feed]` absent, refused or not started.
     pub(crate) const FEED_UNAVAILABLE: &str = "kms_relay_identity_feed_unavailable";
     // (WP-D3-17 L2b) `kms_relay_identity_feed_stale` is retired: a stale feed no longer closes the relay; it raises the
-    // shared alert reason `revocation_feed_stale` ([`super::KmsRelay::alert_reason`]) while the relay keeps relaying
+    // shared advisory `revocation_feed_stale` ([`super::KmsRelay::alert_advisory`]) while the relay keeps relaying
 }
 
 impl KmsRelay {
@@ -393,18 +393,19 @@ impl KmsRelay {
         }
         match &self.feed {
             None => Some(reason::FEED_UNAVAILABLE),
-            // WP-D3-17 L2b: a stale feed never closes the relay ([`KmsRelay::alert_reason`])
+            // WP-D3-17 L2b: a stale feed never closes the relay ([`KmsRelay::alert_advisory`])
             Some(_) => None,
         }
     }
 
-    /// WP-D3-17 L2b (operator ruling q122): the alert readiness reason `revocation_feed_stale` while the running feed is
-    /// stale or not read yet since the agent started; the relay keeps relaying meanwhile. The crossing's WARN, its
-    /// reminder and the age gauge are the feed client's watch (`nv_stx_identity::revocation::watch`).
-    pub(crate) fn alert_reason(&self) -> Option<&'static str> {
+    /// WP-D3-17 L2b (operator ruling q122): the readiness advisory `revocation_feed_stale` while the running feed is
+    /// stale or not read yet since the agent started; the relay keeps relaying meanwhile. An advisory, never a reason
+    /// (the SEAM-19 key owner's condition (a)). The crossing's WARN, its reminder and the age gauge are the feed client's
+    /// watch (`nv_stx_identity::revocation::watch`).
+    pub(crate) fn alert_advisory(&self) -> Option<nv_stx_config::readiness::AdvisoryCode> {
         let f = self.feed.as_ref()?;
         (!f.is_fresh(source::wall_ms(), self.max_staleness_ms))
-            .then_some(nv_stx_identity::revocation::watch::FEED_STALE_REASON)
+            .then_some(nv_stx_identity::revocation::watch::FEED_STALE_ADVISORY)
     }
 
     /// The floor and revocation steps on an admitted leaf, in that order.
@@ -418,7 +419,7 @@ impl KmsRelay {
         }
         // SEAM-13 INV-ID-10: no feed configured or started refuses (fail closed: the relay was never given revocation
         // knowledge). WP-D3-17 L2b (operator ruling q122): a running feed that is stale, or not read yet since the
-        // agent started, relays on every entry it applied; its age is the watch's alert ([`KmsRelay::alert_reason`]),
+        // agent started, relays on every entry it applied; its age is the watch's alert ([`KmsRelay::alert_advisory`]),
         // never a refusal
         let feed = self.feed.as_ref().ok_or(id::ID_REVOCATION_FEED_STALE)?;
         // SEAM-13 INV-ID-11: a revoked serial, node or admission lineage never reaches the KMS (§3.13.1 rule 1), stale

@@ -4,7 +4,8 @@
 //! * **Stale alerts, it never refuses** (SEAM-13 INV-ID-10 as changed by L2b). A feed older than
 //!   `identity.feed.max_staleness_s`, or never applied since this process started, is an alert: [`Alarm`] WARNs once on
 //!   each crossing into stale and once out of it, plus a reminder every [`REMINDER_EVERY`] while it stays stale, never per
-//!   request; the consumer shows [`FEED_STALE_REASON`] as a readiness reason; the gauge [`FEED_AGE_METRIC`] reads the
+//!   request; the consumer shows [`FEED_STALE_ADVISORY`] as a readiness advisory (never a reason: the SEAM-19 key
+//!   owner's condition (a)); the gauge [`FEED_AGE_METRIC`] reads the
 //!   time since the last apply. Admissions keep being judged on their own `not_after` and on every entry already applied
 //!   (entries are never removed), so a stale feed never stops the cluster and never lifts a revocation.
 //! * **Revoked refuses within seconds** on an established session: [`RevocationCheck`] holds the peer's verified decision
@@ -12,22 +13,29 @@
 //!   re-read against the set once (no signature check, SEAM-13 INV-ID-31).
 //! * **Lifetime check** (the SEAM-19 key owner's condition 3, run time): [`staleness_below_lifetime`] on every decision
 //!   load or refresh; a decision whose issued lifetime is not above the alert threshold is WARNed about and shown as
-//!   [`STALENESS_NOT_BELOW_LIFETIME_REASON`].
+//!   the advisory [`STALENESS_NOT_BELOW_LIFETIME_ADVISORY`].
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use nv_stx_config::readiness::AdvisoryCode;
+
 use super::client::FeedClient;
 use crate::decision::AdmissionDecision;
 
-/// The readiness reason of a consumer whose feed is stale or not yet applied (SEAM-17 readiness, the SEAM-19 owner's
-/// rule 1 style; registered with SEAM-17's reasons in this change).
-pub const FEED_STALE_REASON: &str = "revocation_feed_stale";
-/// The readiness reason of a consumer holding a decision whose issued lifetime (`not_after - issued_at`) is not above
+/// The advisory of a consumer whose feed is stale or not yet applied: readiness's `data.advisories`, never a reason
+/// (the SEAM-19 key owner's condition (a): a reason means "not ready").
+pub const FEED_STALE_ADVISORY: AdvisoryCode = AdvisoryCode::RevocationFeedStale;
+/// The advisory of a consumer holding a decision whose issued lifetime (`not_after - issued_at`) is not above
 /// `identity.feed.max_staleness_s` (the SEAM-19 key owner's condition 3).
+pub const STALENESS_NOT_BELOW_LIFETIME_ADVISORY: AdvisoryCode =
+    AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime;
+/// [`FEED_STALE_ADVISORY`]'s wire name, as the WARN's `advisory` field carries it.
+pub const FEED_STALE_REASON: &str = FEED_STALE_ADVISORY.as_str();
+/// [`STALENESS_NOT_BELOW_LIFETIME_ADVISORY`]'s wire name.
 pub const STALENESS_NOT_BELOW_LIFETIME_REASON: &str =
-    "revocation_feed_staleness_not_below_admission_lifetime";
+    STALENESS_NOT_BELOW_LIFETIME_ADVISORY.as_str();
 /// The SEAM-18 gauge (`schemas/telemetry/metrics.v1.toml`, nv-stx3's row approval of 14 November 2026): seconds since
 /// the last applied voter-signed snapshot or watch message on the process's monotonic clock; absent until the first.
 pub const FEED_AGE_METRIC: &str = "nvstx_id_revocation_feed_age_seconds";
@@ -123,14 +131,14 @@ pub(crate) fn log(event: AlarmEvent, age_s: Option<u64>, max_staleness_s: u64, s
             max_staleness_s,
             last_applied_seq,
             nvstx_id_revocation_feed_age_seconds = age_s,
-            readiness_reason = FEED_STALE_REASON,
+            advisory = FEED_STALE_REASON,
             "{what}"
         ),
-        // SEAM-13 INV-ID-10: (the SEAM-18 row's condition 3) never applied shows as the reason only, never a fake age
+        // SEAM-13 INV-ID-10: (the SEAM-18 row's condition 3) never applied shows as the advisory only, never a fake age
         _ => tracing::warn!(
             max_staleness_s,
             never_applied = true,
-            readiness_reason = FEED_STALE_REASON,
+            advisory = FEED_STALE_REASON,
             "{what} (no snapshot applied since this process started)"
         ),
     }
@@ -188,24 +196,24 @@ pub fn staleness_below_lifetime(
     max_staleness_ms < not_after_ms.saturating_sub(issued_at_ms)
 }
 
-/// [`staleness_below_lifetime`], WARNed once per call when it fails (a decision load or refresh): the readiness reason
+/// [`staleness_below_lifetime`], WARNed once per call when it fails (a decision load or refresh): the readiness advisory
 /// to show, if any.
 pub fn check_lifetime(
     max_staleness_ms: u64,
     issued_at_ms: u64,
     not_after_ms: u64,
-) -> Option<&'static str> {
+) -> Option<AdvisoryCode> {
     if staleness_below_lifetime(max_staleness_ms, issued_at_ms, not_after_ms) {
         return None;
     }
     tracing::warn!(
         max_staleness_s = max_staleness_ms / 1000,
         lifetime_s = not_after_ms.saturating_sub(issued_at_ms) / 1000,
-        readiness_reason = STALENESS_NOT_BELOW_LIFETIME_REASON,
+        advisory = STALENESS_NOT_BELOW_LIFETIME_REASON,
         "identity.feed.max_staleness_s is not below this admission decision's issued lifetime: the decision can expire \
          before a stale feed is alerted on"
     );
-    Some(STALENESS_NOT_BELOW_LIFETIME_REASON)
+    Some(STALENESS_NOT_BELOW_LIFETIME_ADVISORY)
 }
 
 #[cfg(test)]
@@ -248,8 +256,13 @@ mod tests {
         assert!(!staleness_below_lifetime(120_000, 1_000, 61_000));
         assert_eq!(
             check_lifetime(120_000, 1_000, 121_000),
-            Some(STALENESS_NOT_BELOW_LIFETIME_REASON)
+            Some(STALENESS_NOT_BELOW_LIFETIME_ADVISORY)
         );
+        assert_eq!(
+            STALENESS_NOT_BELOW_LIFETIME_REASON,
+            "revocation_feed_staleness_not_below_admission_lifetime"
+        );
+        assert_eq!(FEED_STALE_REASON, "revocation_feed_stale");
         // ALLOW: the 72 h decision against the 120 s default
         assert!(staleness_below_lifetime(
             120_000,

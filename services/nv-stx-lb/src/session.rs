@@ -68,9 +68,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 #[cfg(feature = "bed-file-identity")]
 use crate::admission;
 use crate::admission::{Identity, PEER_AUDIENCE, SERVICE_KEY_NAME};
-use crate::config::{LbConfig, Topology, UidView, process_uids};
-#[cfg(feature = "bed-file-identity")]
-use crate::config::{LbConfigError, field};
+use crate::config::{LbConfig, LbConfigError, Topology, UidView, field, process_uids};
 
 /// The start budget (plan §0, M6): connecting and the whole handshake together. A constant, not a SEAM-19 tunable (no
 /// key is defined for it): the role unit sets no `TimeoutStartSec`, so systemd's default bounds the start from outside,
@@ -157,12 +155,8 @@ pub(crate) struct Inputs {
 /// WP-D3-17 L2b (S4.17; operator ruling q122, XO-approved): the lb's revocation feed, SEAM-13's
 /// [`FeedClient`](nv_stx_identity::revocation::client::FeedClient) over `[identity.feed]` (nv-stx-config's one parser).
 /// A stale feed is an alert (the client's watch: a WARN per crossing, a reminder every minute, the age gauge; and
-/// [`LbFeed::reasons`] in `STATUS=`), never a refusal; every entry it applied refuses storage's decision at HELLO_ACK and
-/// on every Dispatch of an established session. A bed build's (as nv-stx-storage's); a product build runs none yet.
-#[cfg_attr(
-    not(feature = "bed-file-identity"),
-    allow(dead_code, reason = "only a bed build starts the feed")
-)]
+/// [`LbFeed::advisories`] in `STATUS=`), never a refusal; every entry it applied refuses storage's decision at HELLO_ACK
+/// and on every request of an established session. A bed and a product build alike (the XO's HIGH 2).
 pub(crate) struct LbFeed {
     pub(crate) client: nv_stx_identity::revocation::client::FeedClient,
     max_staleness_ms: u64,
@@ -178,20 +172,17 @@ impl core::fmt::Debug for LbFeed {
     }
 }
 
-#[cfg_attr(
-    not(feature = "bed-file-identity"),
-    allow(dead_code, reason = "only a bed build starts the feed")
-)]
 impl LbFeed {
-    /// The readiness reasons the feed adds now: the stale alert, and the lifetime check's.
-    pub(crate) fn reasons(&self) -> Vec<&'static str> {
+    /// The readiness advisories the feed adds now: the stale alert, and the lifetime check's. Advisories, never reasons
+    /// (the SEAM-19 key owner's condition (a)).
+    pub(crate) fn advisories(&self) -> Vec<nv_stx_config::readiness::AdvisoryCode> {
         use nv_stx_identity::revocation::watch;
         let mut r = Vec::new();
         if self.client.is_stale() {
-            r.push(watch::FEED_STALE_REASON);
+            r.push(watch::FEED_STALE_ADVISORY);
         }
         if self.lifetime_short.load(Ordering::Relaxed) {
-            r.push(watch::STALENESS_NOT_BELOW_LIFETIME_REASON);
+            r.push(watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY);
         }
         r
     }
@@ -212,36 +203,130 @@ impl LbFeed {
 /// time (SEAM-13 §3.15a); 0 when the system clock cannot be read (every message is then future-dated and refused, so
 /// the feed stays stale: an alert, never a refusal).
 #[cfg(feature = "bed-file-identity")]
-fn bed_feed_clock() -> u64 {
+pub(crate) fn bed_feed_clock() -> u64 {
     admission::bed_clock().map_or(0, |(ms, _)| ms)
 }
 
+/// The feed-signing keys `[identity.feed]` voters must name (WP-D3-17 L2b, the XO's HIGH 2): the bed's signers file
+/// (one key set for decisions and the feed, SEAM-13 §3.15a), or the product bundle's `feed-sign` members (§3.3 item 8,
+/// r11: each answer under its member's own feed-signing key), never configuration.
+pub(crate) struct FeedKeys {
+    /// `(member_id, uncompressed P-256 point)`, one per member.
+    pub(crate) members: Vec<([u8; 16], Vec<u8>)>,
+    /// The product rule (the agent's, `kms_relay::source::voters`): `identity.feed.cluster_id` must be the verified
+    /// bundle's cluster. The bed's feed cluster is the verifier's development cluster, as before.
+    pub(crate) cluster: Option<[u8; 16]>,
+}
+
+impl FeedKeys {
+    /// The bed's: the signers file's members, the lb's peer trust.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn bed(me: &Identity) -> FeedKeys {
+        FeedKeys {
+            members: me
+                .peers
+                .member_keys()
+                .iter()
+                .map(|m| (m.member_id, m.public_key.to_vec()))
+                .collect(),
+            cluster: None,
+        }
+    }
+
+    /// A product identity's: the verified bundle's feed-sign members and its cluster.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) fn product(bundle: &nv_stx_identity::trust::VerifiedTrustBundle) -> FeedKeys {
+        FeedKeys {
+            members: bundle
+                .member_keys(nv_stx_identity::trust::Capability::FeedSign)
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            cluster: Some(bundle.cluster_id()),
+        }
+    }
+}
+
+/// What the lb's start made of `[identity.feed]` (the SEAM-19 key owner's condition (b): absence is explicit).
+pub(crate) enum FeedSetup {
+    /// The feed runs; every target's inputs hold it.
+    Running(Arc<LbFeed>),
+    /// No `[identity.feed]` in a `dev-*` trust domain: the advisory `revocation_feed_unconfigured`, no feed.
+    Unconfigured,
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b): with `[identity.feed]` the feed starts ([`start_feed`]); without
+/// it, a `dev-*` trust domain starts with the advisory `revocation_feed_unconfigured`, any other is refused (exit 78).
+/// The domain is the lb's admitted identity's (the verified bundle's, or the bed's signers file's, always `dev-*`),
+/// never a configuration value.
+///
+/// # Errors
+/// No feed in a production trust domain, or [`start_feed`]'s refusal.
+pub(crate) fn configure_feed(
+    me: &Identity,
+    targets: &mut [Inputs],
+    cfg: Option<&nv_stx_config::bootstrap::IdentityFeed>,
+    keys: &FeedKeys,
+    now_ms: fn() -> u64,
+) -> Result<FeedSetup, LbConfigError> {
+    match cfg {
+        Some(c) => start_feed(me, targets, c, keys, now_ms).map(FeedSetup::Running),
+        // SEAM-13 INV-ID-10: the dev/prod decision is the admitted identity's trust domain (SEAM-13 binding)
+        None if nv_stx_identity::names::is_dev_trust_domain(&me.peers.trust_domain) => {
+            tracing::warn!(
+                advisory = nv_stx_config::readiness::AdvisoryCode::RevocationFeedUnconfigured.as_str(),
+                trust_domain = %me.peers.trust_domain,
+                "no [identity.feed] in a dev-* trust domain: the lb starts and consults no revocation feed"
+            );
+            Ok(FeedSetup::Unconfigured)
+        }
+        None => Err(field(
+            "identity.feed",
+            "required in a production trust domain (a node without the revocation feed would never see a \
+             revocation)",
+        )),
+    }
+}
+
 /// WP-D3-17 L2b: starts the lb's revocation feed client with its own `svc` leaf and key and the trust bundle's anchors
-/// for each verifier's leaf (the lb's twin of nv-stx-storage's `Identity::start_feed`): the voters must name exactly the
-/// signers file's members, each read at its own address under a server check naming its node and under its own key.
-/// Every target's inputs get the feed. Checks the lb's own decision against the threshold (condition 3).
+/// for each verifier's leaf (the lb's twin of nv-stx-storage's `Identity::start_feed`), in a bed or a product build:
+/// the voters must name exactly `keys`' members, each read at its own address under a server check naming its node and
+/// under its own key. Every target's inputs get the feed. Checks the lb's own decision against the threshold
+/// (condition 3). Time is `now_ms`: the bed's system clock stand-in, or the product's synchronised kernel clock.
 ///
 /// # Errors
 /// A field refusal naming the key.
-#[cfg(feature = "bed-file-identity")]
 pub(crate) fn start_feed(
     me: &Identity,
     targets: &mut [Inputs],
     cfg: &nv_stx_config::bootstrap::IdentityFeed,
+    keys: &FeedKeys,
+    now_ms: fn() -> u64,
 ) -> Result<Arc<LbFeed>, LbConfigError> {
     use nv_stx_identity::revocation::client::{
         FeedClient, FeedClientConfig, FeedVoter, svc_leaf_client_config,
     };
-    let members = me.peers.member_keys();
-    // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (here the signers file), each once
+    // the agent's rule: a product feed is the verified bundle's cluster's
+    if keys.cluster.is_some_and(|c| c != cfg.cluster_id) {
+        return Err(field(
+            "identity.feed.cluster_id",
+            "is not the trust bundle's cluster",
+        ));
+    }
+    let members = &keys.members;
+    // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (the signers file on a bed), each once
     if cfg.voters.len() != members.len()
         || members
             .iter()
-            .any(|m| !cfg.voters.iter().any(|v| v.member_id == m.member_id))
+            .any(|(id, _)| !cfg.voters.iter().any(|v| v.member_id == *id))
     {
         return Err(field(
             "identity.feed.voters",
-            "must name each admission_signers member exactly once",
+            if keys.cluster.is_some() {
+                "must name each trust bundle feed-sign member exactly once"
+            } else {
+                "must name each admission_signers member exactly once"
+            },
         ));
     }
     let anchors = targets
@@ -255,13 +340,10 @@ pub(crate) fn start_feed(
         .collect();
     let mut voters = Vec::with_capacity(cfg.voters.len());
     for v in &cfg.voters {
-        let key = members
+        let (_, point) = members
             .iter()
-            .find(|m| m.member_id == v.member_id)
-            .ok_or(field(
-                "identity.feed.voters",
-                "a member the signers file lacks",
-            ))?;
+            .find(|(id, _)| *id == v.member_id)
+            .ok_or(field("identity.feed.voters", "a member the feed keys lack"))?;
         let tls = svc_leaf_client_config(
             Arc::clone(&me.service_key),
             SERVICE_KEY_NAME,
@@ -275,7 +357,7 @@ pub(crate) fn start_feed(
             member_id: v.member_id,
             node: v.node,
             addr: v.addr,
-            public_key: key.public_key.to_vec(),
+            public_key: point.clone(),
             tls,
         });
     }
@@ -288,7 +370,7 @@ pub(crate) fn start_feed(
         bundle_generation: me.bundle_generation,
         max_staleness_ms,
         max_skew_ms: cfg.max_clock_skew_s.saturating_mul(1000),
-        now_ms: bed_feed_clock,
+        now_ms,
     })
     .map_err(|_| field("identity.feed", "the feed client could not start"))?;
     tracing::info!(
@@ -350,7 +432,7 @@ impl Inputs {
                 anchors: anchors.to_vec(),
                 topology: cfg.topology.clone(),
                 peer: PeerRule::Account { uid: storage_uid },
-                // a product build runs no feed yet (as nv-stx-storage's product path)
+                // WP-D3-17 L2b: set by `start_feed` before any HELLO (the XO's HIGH 2)
                 feed: None,
             })
             .collect()

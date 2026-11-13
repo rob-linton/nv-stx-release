@@ -175,3 +175,222 @@ fn storage_checks_on_the_product_identity() {
         "role"
     );
 }
+
+/// WP-D3-17 L2b: the feed client's clock in these tests, the world's now.
+#[cfg(not(feature = "bed-file-identity"))]
+fn feed_now() -> u64 {
+    crate::admission::product_tests::NOW_MS
+}
+
+/// The product world's storage node (`World::storage`'s leaf and decision name it).
+#[cfg(not(feature = "bed-file-identity"))]
+const L2B_STORAGE_NODE: [u8; 16] = [0x3A; 16];
+
+/// A feed entry revoking every decision of `node` (SEAM-13 §3.16 subject `Node`, no key-epoch bound), issued by the
+/// world's member.
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2b_revoke_node(node: [u8; 16]) -> nv_stx_identity::revocation::RevocationEntry {
+    nv_stx_identity::revocation::RevocationEntry {
+        id: [0xE6; 16],
+        subject: nv_stx_identity::revocation::Subject::Node {
+            node_id: node,
+            below_key_epoch: None,
+        },
+        reason: 1,
+        effective_generation: 1,
+        effective_from_ms: feed_now() - 1,
+        issued_by: [0x4D; 16],
+    }
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b), on the lb's product identity ([`super::configure_feed`] with
+/// [`super::FeedKeys::product`]). DENY: no `[identity.feed]` in the `prod` trust domain (the verified bundle's) is a
+/// refusal naming `identity.feed`. ALLOW: the same identity in a `dev-*` domain starts unconfigured (the advisory
+/// `revocation_feed_unconfigured`, `main::watch_feed`).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_no_feed_refuses_a_production_lb_and_leaves_a_dev_one_unconfigured() {
+    let w = World::new("l2b-absent");
+    let s = w.lb_store(&w.content(), ServiceRole::Lb);
+    let (mut me, _, bundle) = load_product(&s, at_now, "test").unwrap();
+    assert_eq!(
+        me.peers.trust_domain, "prod",
+        "harness: a production domain"
+    );
+    let keys = super::FeedKeys::product(&bundle);
+    // DENY
+    let Err(e) = super::configure_feed(&me, &mut [], None, &keys, feed_now) else {
+        panic!("DENY: a production lb without [identity.feed] starts");
+    };
+    assert!(e.to_string().contains("identity.feed"), "{e}");
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    // ALLOW
+    me.peers.trust_domain = "dev-0123456789abcdef".to_owned();
+    assert!(matches!(
+        super::configure_feed(&me, &mut [], None, &keys, feed_now),
+        Ok(super::FeedSetup::Unconfigured)
+    ));
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (d) and the XO's HIGH 2, in a product build (no bed feature): the
+/// lb's real parser takes `[identity.feed]`, the product start's step starts the watch on the product identity (the
+/// bundle's feed-sign members as the voters' keys, the product leaf and key store), and a revoked storage is refused.
+/// ALLOW: before the revocation storage's credentials verify on the stale feed (an advisory, never a refusal). DENY:
+/// after the feed applied a revocation of storage's node, its credentials are refused with `ID_ADMISSION_REVOKED`; a
+/// feed naming another cluster is refused at start.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_product_build_parses_the_feed_starts_the_watch_and_refuses_a_revoked_storage() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    use std::sync::Arc;
+    let cfg = crate::config::tests::l2b_parsed_with_feed(crate::config::tests::l2b_world_feed());
+    let feed_cfg = cfg
+        .identity_feed
+        .as_ref()
+        .expect("parsed in a product build");
+    let w = World::new("l2b-product-feed");
+    let s = w.lb_store(&w.content(), ServiceRole::Lb);
+    let (me, anchors, bundle) = load_product(&s, at_now, "test").unwrap();
+    let keys = super::FeedKeys::product(&bundle);
+    // the product start's storage targets (`main::load`), whose svc anchors the feed client's server check uses
+    let mut targets = super::Inputs::product_targets(&cfg, &anchors, 4_243);
+    let Ok(super::FeedSetup::Running(feed)) =
+        super::configure_feed(&me, &mut targets, Some(feed_cfg), &keys, feed_now)
+    else {
+        panic!("the watch starts on the product identity");
+    };
+    assert!(
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| t.feed.as_ref().is_some_and(|f| Arc::ptr_eq(f, &feed))),
+        "every storage target checks storage against the running feed"
+    );
+    assert_eq!(
+        feed.advisories(),
+        vec![AdvisoryCode::RevocationFeedStale],
+        "never read yet: stale, an advisory"
+    );
+    let now = at_now().unwrap();
+    let storage = w.storage(
+        &w.svc_ca,
+        ServiceRole::Storage,
+        &w.member,
+        DecisionMode::Production,
+    );
+    let check = || {
+        outcome(verify_storage_credentials(
+            &me,
+            &anchors,
+            Some(&*feed),
+            &storage.0,
+            &storage.1,
+            now,
+        ))
+    };
+    // ALLOW
+    assert_eq!(check(), "accepted");
+    // DENY: storage's node revoked by an entry the running feed applied
+    feed.client
+        .test_enforce(&[l2b_revoke_node(L2B_STORAGE_NODE)])
+        .unwrap();
+    let got = check();
+    assert!(
+        got.starts_with(&format!("{:?}", registered(IdCode::AdmissionRevoked))),
+        "revoked: {got}"
+    );
+    // DENY: another cluster's feed
+    let mut other = crate::config::tests::l2b_world_feed();
+    other["cluster_id"] = serde_json::json!("5d".repeat(16));
+    let other = crate::config::tests::l2b_parsed_with_feed(other);
+    let mut targets = super::Inputs::product_targets(&other, &anchors, 4_243);
+    let Err(e) = super::configure_feed(
+        &me,
+        &mut targets,
+        other.identity_feed.as_ref(),
+        &keys,
+        feed_now,
+    ) else {
+        panic!("DENY: a feed of another cluster starts");
+    };
+    assert!(e.to_string().contains("identity.feed.cluster_id"), "{e}");
+}
+
+/// WP-D3-17 L2b MED 2, the established-session cut-off on the lb's side: [`super::PeerGate`] over storage's decision
+/// verified at HELLO_ACK, and the session's [`streams::Client`] that consults it before every request it opens.
+/// ALLOW: before the revocation the gate passes and a request reaches the session task. DENY: once the running feed
+/// applied a revocation of storage's node, the gate refuses and `Client::open` returns `NotAdmitted` with nothing sent.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_med2_a_revoked_storage_gets_no_request_on_its_established_session() {
+    use super::streams::{Client, OpenError};
+    use std::sync::Arc;
+    use zeroize::Zeroizing;
+    let cfg = crate::config::tests::l2b_parsed_with_feed(crate::config::tests::l2b_world_feed());
+    let w = World::new("l2b-med2");
+    let s = w.lb_store(&w.content(), ServiceRole::Lb);
+    let (me, anchors, bundle) = load_product(&s, at_now, "test").unwrap();
+    let mut targets = super::Inputs::product_targets(&cfg, &anchors, 4_243);
+    let Ok(super::FeedSetup::Running(feed)) = super::configure_feed(
+        &me,
+        &mut targets,
+        cfg.identity_feed.as_ref(),
+        &super::FeedKeys::product(&bundle),
+        feed_now,
+    ) else {
+        panic!("harness: the watch starts");
+    };
+    let storage = w.storage(
+        &w.svc_ca,
+        ServiceRole::Storage,
+        &w.member,
+        DecisionMode::Production,
+    );
+    let Ok((_, v)) = verify_storage_credentials(
+        &me,
+        &anchors,
+        Some(&*feed),
+        &storage.0,
+        &storage.1,
+        at_now().unwrap(),
+    ) else {
+        panic!("harness: storage admitted at HELLO_ACK");
+    };
+    let gate = Arc::new(super::PeerGate {
+        feed: Arc::clone(&feed),
+        check: nv_stx_identity::revocation::watch::RevocationCheck::new(v.decision.clone()),
+        logged: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (client, mut queue) = Client::test_gated(Arc::clone(&gate));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // ALLOW
+        assert_eq!(gate.check(), Ok(()));
+        let (opened, reached) = tokio::join!(
+            client.open(Zeroizing::new(vec![0xA0]), true),
+            queue.opened()
+        );
+        assert!(reached, "ALLOW: the request reached the session task");
+        assert!(
+            matches!(opened, Err(OpenError::Lost)),
+            "harness: answered Lost"
+        );
+        // DENY: storage revoked on its established session
+        feed.client
+            .test_enforce(&[l2b_revoke_node(L2B_STORAGE_NODE)])
+            .unwrap();
+        assert!(gate.check().is_err(), "DENY: the gate refuses");
+        let refused = client.open(Zeroizing::new(vec![0xA0]), true).await;
+        assert!(
+            matches!(refused, Err(OpenError::NotAdmitted)),
+            "DENY: NotAdmitted"
+        );
+        assert!(
+            queue.nothing_sent(),
+            "DENY: nothing reached the session task"
+        );
+    });
+}

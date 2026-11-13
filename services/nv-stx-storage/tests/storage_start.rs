@@ -348,10 +348,17 @@ fn a_missing_pool_root_is_not_created_at_start() {
     );
     // pilot shortcut 7b.3 (1): the node mode is the never-entered constant, reported with no supervisor channel; the
     // time evaluator (WP-D0-13 5/5a, reporting mode) admits no source on it, so it reports Unqualified
+    // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): a bed's dev-* identity without [identity.feed] carries the
+    // advisory revocation_feed_unconfigured; a product build without [identity.store] has no identity and no feed
+    let feed = if cfg!(feature = "bed-file-identity") {
+        "; advisories: revocation_feed_unconfigured"
+    } else {
+        ""
+    };
     assert!(
-        status.contains(
-            "; mode=production epoch=1; time=unqualified test_clock=false time_policy=none; data="
-        ),
+        status.contains(&format!(
+            "; mode=production epoch=1; time=unqualified test_clock=false time_policy=none{feed}; data="
+        )),
         "{status}"
     );
     assert!(

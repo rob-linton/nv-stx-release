@@ -304,6 +304,39 @@ impl FeedClient {
     }
 }
 
+/// Consumer test support (WP-D3-17 L2b, the SEAM-19 key owner's condition (d): a consumer's unit test holds a revoked
+/// peer against its real per-request check). Test tooling only: feature `bed-test-pki`, which only `[dev-dependencies]`
+/// enable, so no product or bed binary has it.
+#[cfg(any(test, feature = "bed-test-pki"))]
+impl FeedClient {
+    /// A client with no thread over an empty view (no snapshot: stale), as a consumer's test feed.
+    pub fn test_detached(
+        trust_domain: &str,
+        cluster_id: [u8; 16],
+        max_staleness_ms: u64,
+        now_ms: fn() -> u64,
+    ) -> FeedClient {
+        FeedClient {
+            shared: Arc::new(Shared {
+                view: Mutex::new(RevocationView::new(trust_domain, cluster_id)),
+                health: Health::default(),
+            }),
+            stop: Arc::new(AtomicBool::new(true)),
+            now_ms,
+            max_staleness_ms,
+        }
+    }
+
+    /// `entries` enforced as a restart-read answer's are on receipt ([`RevocationView::enforce`], the entry count moving
+    /// with them), on this client's view whether or not its thread runs: the test stand-in for a verified feed message.
+    ///
+    /// # Errors
+    /// As [`RevocationView::enforce`].
+    pub fn test_enforce(&self, entries: &[super::RevocationEntry]) -> Result<(), super::FeedError> {
+        self.shared.update(|v| v.enforce(entries))
+    }
+}
+
 /// The watch thread: every [`WATCH_TICK`], the stale alert's next step (module `watch`), until the client is dropped.
 fn watch(c: &FeedClient) {
     let mut alarm = Alarm::default();

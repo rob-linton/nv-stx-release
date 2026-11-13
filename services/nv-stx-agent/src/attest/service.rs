@@ -428,13 +428,18 @@ impl ServiceDecisions {
                 s.offer.as_ref()?;
                 reason_of(*r, s.cause?)
             })
-            .chain(
-                // WP-D3-17 L2b (the SEAM-19 key owner's condition 3): once, whichever held decision it is
-                g.slots
-                    .values()
-                    .any(|s| s.lifetime_short && s.held.is_some())
-                    .then_some(watch::STALENESS_NOT_BELOW_LIFETIME_REASON),
-            )
+            .collect()
+    }
+
+    /// The readiness advisories (WP-D3-17 L2b, the SEAM-19 key owner's conditions 3 and (a): the lifetime check is an
+    /// advisory, never a reason): once, whichever held decision it is.
+    pub(crate) fn advisories(&self) -> Vec<nv_stx_config::readiness::AdvisoryCode> {
+        let g = self.shared.lock();
+        g.slots
+            .values()
+            .any(|s| s.lifetime_short && s.held.is_some())
+            .then_some(watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY)
+            .into_iter()
             .collect()
     }
 }

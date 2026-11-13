@@ -410,10 +410,15 @@ fn wait_for(
     start.elapsed()
 }
 
-/// WP-D3-17 L2b: waits until `relay`'s alert reason is `want`, at most `within` (the verifier is down meanwhile).
-fn wait_alert(relay: &KmsRelay, want: Option<&'static str>, within: Duration, v: &Verifier) {
+/// WP-D3-17 L2b: waits until `relay`'s alert advisory is `want`, at most `within` (the verifier is down meanwhile).
+fn wait_alert(
+    relay: &KmsRelay,
+    want: Option<nv_stx_config::readiness::AdvisoryCode>,
+    within: Duration,
+    v: &Verifier,
+) {
     let start = Instant::now();
-    while relay.alert_reason() != want {
+    while relay.alert_advisory() != want {
         assert!(
             start.elapsed() < within,
             "the relay's alert never became {want:?} within {within:?}\n{}",
@@ -461,10 +466,11 @@ fn s4_17_e2e_a_verifier_restart_reopens_the_relay_within_the_retry_interval() {
     assert_relayed(&relay, &leaf, &opaque(10));
 
     // WP-D3-17 L2b, a ruled behaviour change (operator ruling q122): this half asserted 503 while stale. The verifier
-    // process goes away: once the feed is older than the bound, the alert is raised (readiness reason) and the relay
+    // process goes away: once the feed is older than the bound, the alert is raised (readiness advisory) and the relay
     // keeps relaying, never closed
     drop(verifier);
-    const STALE: &str = nv_stx_identity::revocation::watch::FEED_STALE_REASON;
+    const STALE: nv_stx_config::readiness::AdvisoryCode =
+        nv_stx_identity::revocation::watch::FEED_STALE_ADVISORY;
     wait_alert(
         &relay,
         Some(STALE),
@@ -476,7 +482,7 @@ fn s4_17_e2e_a_verifier_restart_reopens_the_relay_within_the_retry_interval() {
     // ALLOW: an outage of several bounds (scaled: 4 x the 1.5 s bound stands in for more than 15 minutes against the
     // 120 s default) keeps the relay serving, the alert still raised
     std::thread::sleep(Duration::from_millis(STALE_MS * 4));
-    assert_eq!(relay.alert_reason(), Some(STALE));
+    assert_eq!(relay.alert_advisory(), Some(STALE));
     assert_relayed(&relay, &leaf, &opaque(12));
     assert_eq!(
         rec.seen(),

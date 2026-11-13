@@ -415,9 +415,20 @@ struct Loaded {
     /// The S3 front end's inputs.
     #[cfg(feature = "provider-cp-021")]
     front: FrontInputs,
-    /// WP-D3-17 L2b: the revocation feed's client over `[identity.feed]` (a bed build with the table); its alert is the
-    /// `STATUS=` line's readiness reasons ([`StatusLine`]).
+    /// WP-D3-17 L2b: the revocation feed's client over `[identity.feed]` (a bed or a product build, the XO's HIGH 2); its
+    /// alert is the `STATUS=` line's advisories ([`StatusLine`]).
     feed: Option<std::sync::Arc<session::LbFeed>>,
+    /// WP-D3-17 L2b, the SEAM-19 key owner's condition (b): no `[identity.feed]` in a `dev-*` trust domain, the advisory
+    /// `revocation_feed_unconfigured`.
+    feed_unconfigured: bool,
+}
+
+/// [`session::configure_feed`]'s outcome as [`Loaded`]'s two feed fields.
+fn feed_fields(s: session::FeedSetup) -> (Option<std::sync::Arc<session::LbFeed>>, bool) {
+    match s {
+        session::FeedSetup::Running(f) => (Some(f), false),
+        session::FeedSetup::Unconfigured => (None, true),
+    }
 }
 
 /// [`serve::Inputs`] or the start's exit: 78 for a configuration refusal, 70 for an internal one.
@@ -443,11 +454,16 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     // E4b: one set of inputs per storage target (node)
     let mut targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
     // WP-D3-17 L2b (SEAM-13 INV-ID-10): the feed starts before any HELLO, so every session checks storage's decision
-    // against it; a stale feed is an alert, never a refusal
-    let feed = match &cfg.identity_feed {
-        Some(f) => Some(session::start_feed(&id, &mut targets, f).map_err(|e| config_refused(&e))?),
-        None => None,
-    };
+    // against it; a stale feed is an alert, never a refusal; without the table the bed's dev-* domain has the advisory
+    let (feed, feed_unconfigured) = session::configure_feed(
+        &id,
+        &mut targets,
+        cfg.identity_feed.as_ref(),
+        &session::FeedKeys::bed(&id),
+        session::bed_feed_clock,
+    )
+    .map(feed_fields)
+    .map_err(|e| config_refused(&e))?;
     let listener = listener_inputs(serve::Inputs::load(cfg, id.admission_ref.service.node))?;
     Ok(Loaded {
         id,
@@ -456,7 +472,16 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         #[cfg(feature = "provider-cp-021")]
         front,
         feed,
+        feed_unconfigured,
     })
+}
+
+/// WP-D3-17 L2b: the product feed's clock, the synchronised kernel clock's upper bound (SEAM-13 §3.16: freshness and
+/// every feed message's `issued_at_ms` on trusted time); 0 when unsynchronised, so every message is future-dated and
+/// refused and the feed stays stale (an alert, never a refusal of a peer).
+#[cfg(not(feature = "bed-file-identity"))]
+fn product_feed_clock() -> u64 {
+    kernel_time::kernel_identity_now().map_or(0, |(ms, _)| ms)
 }
 
 /// A product build's load (S1.23), in order, each before any HELLO or bind:
@@ -527,10 +552,12 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start, (&bundle, resolver.alias()))
         .map_err(|e| config_refused(&e))?;
-    #[cfg(not(feature = "provider-cp-021"))]
-    let _ = bundle;
     // S5.6: a product start dials every storage target (`storage_targets`; absent, the one registry socket)
-    let targets = session::Inputs::product_targets(cfg, &anchors, storage_uid);
+    let mut targets = session::Inputs::product_targets(cfg, &anchors, storage_uid);
+    // WP-D3-17 L2b (the XO's HIGH 2; the SEAM-19 key owner's condition (b)): the feed starts before any HELLO, on the
+    // product identity (the verified bundle's feed-sign members as the voters' keys, the lb's product leaf and key store
+    // for the client); no `[identity.feed]` is 78 outside a dev-* trust domain (the verified bundle's)
+    let (feed, feed_unconfigured) = product_feed(cfg, &id, &mut targets, &bundle)?;
     let listener = listener_inputs(serve::Inputs::endpoint(
         cfg,
         id.admission_ref.service.node,
@@ -542,9 +569,30 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
-        // a product build runs no feed yet (the bed-only `[identity.feed]`)
-        feed: None,
+        feed,
+        feed_unconfigured,
     })
+}
+
+/// WP-D3-17 L2b (the XO's HIGH 2): a product start's revocation feed over `[identity.feed]` on the product identity `id`
+/// under its verified `bundle` ([`session::configure_feed`] with [`session::FeedKeys::product`], on
+/// [`product_feed_clock`]); a refusal is 78.
+#[cfg(not(feature = "bed-file-identity"))]
+fn product_feed(
+    cfg: &config::LbConfig,
+    id: &admission::Identity,
+    targets: &mut [session::Inputs],
+    bundle: &nv_stx_identity::trust::VerifiedTrustBundle,
+) -> Result<(Option<std::sync::Arc<session::LbFeed>>, bool), u8> {
+    session::configure_feed(
+        id,
+        targets,
+        cfg.identity_feed.as_ref(),
+        &session::FeedKeys::product(bundle),
+        product_feed_clock,
+    )
+    .map(feed_fields)
+    .map_err(|e| config_refused(&e))
 }
 
 /// WP-D3-17 L2 (the XO's condition): no usable decision in a non-`dev-*` trust domain. The lb does not serve
@@ -712,6 +760,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         #[cfg(feature = "provider-cp-021")]
         front,
         feed,
+        feed_unconfigured,
     } = match load(cfg, start) {
         Ok(l) => l,
         Err(code) => return code,
@@ -869,10 +918,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 return EXIT_SOFTWARE;
             }
         }
-        // WP-D3-17 L2b: the STATUS= line from here on, with the feed's readiness reasons (q122: an alert, never a
-        // refusal); a never-read feed is stale, so a start before the first apply says so at once
+        // WP-D3-17 L2b: the STATUS= line from here on, with the feed's advisories (q122: an alert, never a refusal; and
+        // never a readiness reason, the SEAM-19 key owner's condition (a)); a never-read feed is stale, so a start before
+        // the first apply says so at once
         let status = StatusLine::new(&notifier);
-        let feed_watch = watch_feed(&status, feed.clone());
+        let feed_watch = watch_feed(&status, feed.clone(), feed_unconfigured);
         // The accept loop never ends by itself: when the session ends (a stop or a loss), the select drops it, which
         // closes lb.s3 and every connection
         let stop = async {
@@ -1252,13 +1302,13 @@ fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
     }
 }
 
-/// The running lb's `STATUS=` line: "serving" or (q81) degraded, then (WP-D3-17 L2b) the revocation feed's readiness
-/// reasons. Display only, as on nv-stx-storage, until roles report readiness to the agent (WP-M0-08 task 5); the feed
-/// watch's WARN carries the same alert in the log.
+/// The running lb's `STATUS=` line: "serving" or (q81) degraded, then (WP-D3-17 L2b) the revocation feed's advisories
+/// (never readiness reasons: the SEAM-19 key owner's condition (a)). Display only, as on nv-stx-storage, until roles
+/// report readiness to the agent (WP-M0-08 task 5); the feed watch's WARN carries the same alert in the log.
 struct StatusLine<'a> {
     note: &'a nv_stx_runtime::notify::Notifier,
     degraded: std::cell::Cell<bool>,
-    reasons: std::cell::RefCell<Vec<&'static str>>,
+    advisories: std::cell::RefCell<Vec<nv_stx_config::readiness::AdvisoryCode>>,
 }
 
 impl<'a> StatusLine<'a> {
@@ -1266,7 +1316,7 @@ impl<'a> StatusLine<'a> {
         Self {
             note,
             degraded: std::cell::Cell::new(false),
-            reasons: std::cell::RefCell::new(Vec::new()),
+            advisories: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -1280,51 +1330,59 @@ impl<'a> StatusLine<'a> {
         self.send();
     }
 
-    /// The feed's reasons now; the line is resent only when they changed.
-    fn set_reasons(&self, reasons: Vec<&'static str>) {
-        if *self.reasons.borrow() == reasons {
+    /// The feed's advisories now; the line is resent only when they changed.
+    fn set_advisories(&self, advisories: Vec<nv_stx_config::readiness::AdvisoryCode>) {
+        if *self.advisories.borrow() == advisories {
             return;
         }
-        *self.reasons.borrow_mut() = reasons;
+        *self.advisories.borrow_mut() = advisories;
         self.send();
     }
 
     fn send(&self) {
         notify_status(
             self.note,
-            &status_text(self.degraded.get(), &self.reasons.borrow()),
+            &status_text(self.degraded.get(), &self.advisories.borrow()),
         );
     }
 }
 
 /// The `STATUS=` text of [`StatusLine`].
-fn status_text(degraded: bool, reasons: &[&'static str]) -> String {
+fn status_text(degraded: bool, advisories: &[nv_stx_config::readiness::AdvisoryCode]) -> String {
     let base = if degraded {
         "degraded: storage session down, lb.s3 answers 503 while it is re-established"
     } else {
         "serving"
     };
-    if reasons.is_empty() {
+    if advisories.is_empty() {
         base.to_owned()
     } else {
-        format!("{base}; readiness reasons: {}", reasons.join(", "))
+        let names: Vec<&str> = advisories.iter().map(|a| a.as_str()).collect();
+        format!("{base}; advisories: {}", names.join(", "))
     }
 }
 
-/// WP-D3-17 L2b: the feed's readiness reasons onto `status`, read every
-/// [`nv_stx_identity::revocation::watch::WATCH_TICK`]; never ends (pending without a feed).
+/// WP-D3-17 L2b: the feed's advisories onto `status`, read every [`nv_stx_identity::revocation::watch::WATCH_TICK`];
+/// never ends. Without a feed: `revocation_feed_unconfigured` once when `unconfigured` (a `dev-*` domain with no
+/// `[identity.feed]`), then pending.
 async fn watch_feed(
     status: &StatusLine<'_>,
     feed: Option<std::sync::Arc<session::LbFeed>>,
+    unconfigured: bool,
 ) -> std::convert::Infallible {
     let Some(feed) = feed else {
+        if unconfigured {
+            status.set_advisories(vec![
+                nv_stx_config::readiness::AdvisoryCode::RevocationFeedUnconfigured,
+            ]);
+        }
         return std::future::pending().await;
     };
     let mut tick = tokio::time::interval(nv_stx_identity::revocation::watch::WATCH_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        status.set_reasons(feed.reasons());
+        status.set_advisories(feed.advisories());
     }
 }
 
@@ -1690,29 +1748,34 @@ fn cuobject_provider(
     Ok((adapter, None, None))
 }
 
-/// WP-D3-17 L2b: the `STATUS=` line names the feed's readiness reasons beside "serving" or degraded, and drops them
-/// when the feed recovers.
+/// WP-D3-17 L2b: the `STATUS=` line names the feed's advisories (never readiness reasons) beside "serving" or degraded,
+/// and drops them when the feed recovers.
 #[cfg(test)]
 mod status_line {
     use super::status_text;
+    use nv_stx_config::readiness::AdvisoryCode;
     use nv_stx_identity::revocation::watch::{
-        FEED_STALE_REASON, STALENESS_NOT_BELOW_LIFETIME_REASON,
+        FEED_STALE_ADVISORY, STALENESS_NOT_BELOW_LIFETIME_ADVISORY,
     };
 
     #[test]
-    fn the_status_line_names_the_feed_reasons_and_drops_them_on_recovery() {
+    fn the_status_line_names_the_feed_advisories_and_drops_them_on_recovery() {
         assert_eq!(status_text(false, &[]), "serving");
         assert_eq!(
-            status_text(false, &[FEED_STALE_REASON]),
-            "serving; readiness reasons: revocation_feed_stale"
+            status_text(false, &[FEED_STALE_ADVISORY]),
+            "serving; advisories: revocation_feed_stale"
         );
         assert_eq!(
             status_text(
                 true,
-                &[FEED_STALE_REASON, STALENESS_NOT_BELOW_LIFETIME_REASON]
+                &[FEED_STALE_ADVISORY, STALENESS_NOT_BELOW_LIFETIME_ADVISORY]
             ),
-            "degraded: storage session down, lb.s3 answers 503 while it is re-established; readiness reasons: \
+            "degraded: storage session down, lb.s3 answers 503 while it is re-established; advisories: \
              revocation_feed_stale, revocation_feed_staleness_not_below_admission_lifetime"
+        );
+        assert_eq!(
+            status_text(false, &[AdvisoryCode::RevocationFeedUnconfigured]),
+            "serving; advisories: revocation_feed_unconfigured"
         );
         assert_eq!(
             status_text(true, &[]),
