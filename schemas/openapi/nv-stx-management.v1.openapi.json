@@ -2175,7 +2175,7 @@
         "type": "object"
       },
       "ServiceUpgradeView": {
-        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state",
+        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
         "properties": {
           "failure": { "$ref": "#/components/schemas/Problem" },
           "installed_path": { "type": "string" },
@@ -2193,7 +2193,13 @@
           "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
           "signature_status": { "type": "string" },
           "state": { "enum": ["planned", "installing", "installed", "failed"], "type": "string" },
-          "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "warnings": {
+            "items": { "$ref": "#/components/schemas/Warning" },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          }
         },
         "required": [
           "id",

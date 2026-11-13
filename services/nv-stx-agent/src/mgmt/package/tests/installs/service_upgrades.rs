@@ -594,6 +594,59 @@ fn a_replay_answers_again_after_a_restart_and_a_reused_key_conflicts() {
     assert!(helper.verbs().is_empty(), "no second InstallRelease");
 }
 
+/// SEAM-17 INV-MGT-21 (owner ruling of 13 November 2026: a service upgrade is a plugin/provider change, MVP §20
+/// "Plugin changes"). ALLOW: the plan's 201 and the start's 202 each carry exactly one warning, equal to the
+/// plugin-installation routes' own `plugin_change_warning()` (code `plugin_change_compatibility`, the MVP §20 L1456 text
+/// byte for byte, nothing to confirm), and their replays are the same bodies, warning included. DENY: the view (`GET`)
+/// is no change and has no `warnings` member, planned and installed.
+#[test]
+fn the_plan_and_the_start_carry_the_plugin_change_warning_and_the_view_none() {
+    let d = tmp("su-warning");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let want =
+        serde_json::to_value(vec![nv_stx_mgmt_api::installation::plugin_change_warning()]).unwrap();
+    let carries_the_warning = |route: &str, b: &str| {
+        let v = json(b);
+        assert_eq!(v["warnings"], want, "{route}: {v}");
+        assert_eq!(
+            v["warnings"][0]["code"], PLUGIN_CHANGE_WARNING_CODE,
+            "{route}"
+        );
+        // the text on the wire is the constant's bytes, once
+        assert_eq!(
+            b.matches(PLUGIN_CHANGE_WARNING_TEXT).count(),
+            1,
+            "{route}: {b}"
+        );
+    };
+    let body = plan_body("native-dependency", &native().to_string());
+    let (s, _, planned) = plan(&h, Some(&admin), SU_KEY, &body);
+    assert_eq!(s, 201, "{planned}");
+    carries_the_warning("plan", &planned);
+    let id = upgrade_id(&planned);
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["state"], "planned");
+    assert!(json(&b).get("warnings").is_none(), "the view: {b}");
+    assert!(!b.contains(PLUGIN_CHANGE_WARNING_TEXT), "{b}");
+    let (s, _, started) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{started}");
+    carries_the_warning("start", &started);
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "installed", "{v}");
+    assert!(v.get("warnings").is_none(), "the view: {v}");
+    // the replays: the first answers, warning and all
+    let (s, head, again) = plan(&h, Some(&admin), SU_KEY, &body);
+    assert_eq!((s, &again), (201, &planned));
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+    let (s, head, again) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!((s, &again), (202, &started));
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+}
+
 fn refuses_with_mismatch(_: &HelperRequest) -> (Outcome, Option<&'static str>) {
     (Outcome::Refused, Some("DEP_ARTIFACT_DIGEST_MISMATCH"))
 }

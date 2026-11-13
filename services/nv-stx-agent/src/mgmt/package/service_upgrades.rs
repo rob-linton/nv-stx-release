@@ -38,6 +38,11 @@
 //!   an installed tree against the manifest, answers Executed on a match and never overwrites one.
 //! - **View** ([`view`]): the operation's latest rev, the staged record's name, release ID and statuses, and for an
 //!   installed upgrade the path `InstallRelease` wrote. The `ETag` is the operation's revision.
+//! - **Warning** ([`Answered`]): a service upgrade is a plugin/provider change (MVP §20 "Plugin changes"; SEAM-17 owner
+//!   ruling of 13 November 2026), so the plan's 201 and the start's 202, and their replays, carry the
+//!   plugin-installation routes' warning (`installation::plugin_change_warning`, MVP §20 L1456 verbatim) for every
+//!   kind served (today `native-dependency`), with no confirmation step (SEAM-17 INV-MGT-21). The view (`GET`)
+//!   carries none.
 //! - **Pin** ([`pins`]): a service upgrade that has not failed keeps its staged artifact: removing it is
 //!   `EXT_PACKAGE_REFERENCED` (`super::staged_remove`), since a dependent's `ActivateGeneration` reads the
 //!   dependency's staged manifest.
@@ -52,6 +57,7 @@ use nv_stx_config::helper::{self, HelperAction, HelperRequest, Outcome};
 use nv_stx_config::staged_artifact::{CodeTable, StagedArtifactRecord};
 use nv_stx_errors::{ErrorCode, dep, err, registry};
 use nv_stx_journal::frame::Frame;
+use nv_stx_mgmt_api::installation::plugin_change_warning;
 use nv_stx_mgmt_api::meta::{
     AuthorityScopeWire, Link, ParentRef, ResourceKind, ResourceMeta, Revision, Rfc3339Millis,
 };
@@ -327,13 +333,23 @@ fn problem_of(code: ErrorCode, request: &RequestId) -> Option<nv_stx_mgmt_api::P
     serde_json::from_slice(&body).ok()
 }
 
-/// The view of rev `op` of a service upgrade on `node`, with its staged record `staged` (when still served), checked
-/// by `ServiceUpgradeView::check` before it is served.
+/// What a rendered view answers (module doc, "Warning").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    /// `GET /{upgrade_id}`: no warning.
+    View,
+    /// The plan's 201 or the start's 202, first or replayed: the plugin-change warning.
+    Change,
+}
+
+/// The view of rev `op` of a service upgrade on `node`, with its staged record `staged` (when still served), as the
+/// `answered` route serves it, checked by `ServiceUpgradeView::check` before it is served.
 fn view(
     op: &OperationRecord,
     staged: Option<&StagedArtifactRecord>,
     node: &NodeId,
     request: &RequestId,
+    answered: Answered,
 ) -> Result<ServiceUpgradeView, ErrorCode> {
     let id = op.operation_id.to_text();
     let digest = digest_of_target(&op.target).ok_or(err::ERR_INTERNAL)?;
@@ -402,6 +418,12 @@ fn view(
         failure,
         signature_status,
         provenance_status,
+        // SEAM-17 INV-MGT-21: every plugin/provider change answer carries the MVP §20 L1456 warning, the installation
+        // routes' own value, with nothing to confirm; the view is no change and carries none
+        warnings: match answered {
+            Answered::Change => vec![plugin_change_warning()],
+            Answered::View => Vec::new(),
+        },
     };
     if let Err(e) = v.check() {
         tracing::error!(f.upgrade_id = %id, rule = ?e, "service upgrade: the view breaks a SEAM-17 rule; not served");
@@ -416,13 +438,15 @@ fn rendered(
     staged: Option<&StagedArtifactRecord>,
     node: &NodeId,
     request: &RequestId,
+    answered: Answered,
 ) -> Result<(Vec<u8>, String), ErrorCode> {
-    let v = view(op, staged, node, request)?;
+    let v = view(op, staged, node, request, answered)?;
     let body = serde_json::to_vec(&v).map_err(|_| err::ERR_INTERNAL)?;
     Ok((body, v.meta.revision.etag()))
 }
 
-/// A replay's renderer of a body over 1 KiB: the view of the rev the recorded entity tag names, as it was answered.
+/// A replay's renderer of a body over 1 KiB: the view of the rev the recorded entity tag names, as it was answered
+/// (only the plan and the start replay, so with the plugin-change warning).
 fn replay_body(
     frames: &[Frame],
     staged: &HashMap<[u8; 32], StagedArtifactRecord>,
@@ -441,7 +465,7 @@ fn replay_body(
         .into_iter()
         .find(|(_, r)| r.rev == rev)?;
     let digest = digest_of_target(&op.target)?;
-    rendered(&op, staged.get(&digest.0), node, request)
+    rendered(&op, staged.get(&digest.0), node, request, Answered::Change)
         .ok()
         .map(|(b, _)| b)
 }
@@ -620,7 +644,8 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
             rev: 1,
         };
         // the answer is rendered before the batch, so its idempotency record is in the same batch as the change
-        let (view_body, tag) = rendered(&op, Some(rec), &node_id, &by.request).map_err(code)?;
+        let (view_body, tag) =
+            rendered(&op, Some(rec), &node_id, &by.request, Answered::Change).map_err(code)?;
         commit(p, &mut t, node, by, &b, &op, (201, &view_body, &tag), false)?;
         Ok(Decided::Accepted(Answer::Tagged(201, view_body, tag), None))
     });
@@ -698,7 +723,8 @@ fn start(
             return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
         }
         let op = ops::next(&prev, OperationState::Running, None, t.now_unix_ms);
-        let (view_body, tag) = rendered(&op, Some(rec), &node_id, &by.request).map_err(code)?;
+        let (view_body, tag) =
+            rendered(&op, Some(rec), &node_id, &by.request, Answered::Change).map_err(code)?;
         let seq = commit(p, &mut t, node, by, &b, &op, (202, &view_body, &tag), true)?;
         let job = Job {
             upgrade_id: id,
@@ -747,8 +773,14 @@ fn get(
             return Err(code(err::ERR_CONCEALED_NOT_FOUND));
         };
         let digest = digest_of_target(&op.target).ok_or_else(|| code(err::ERR_INTERNAL))?;
-        let (body, tag) =
-            rendered(&op, t.staged.get(&digest.0), &node_id, request).map_err(code)?;
+        let (body, tag) = rendered(
+            &op,
+            t.staged.get(&digest.0),
+            &node_id,
+            request,
+            Answered::View,
+        )
+        .map_err(code)?;
         Ok(Decided::Answer(Answer::Tagged(200, body, tag)))
     });
     match decided {

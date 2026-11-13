@@ -140,7 +140,14 @@ fn a_console_plans_starts_and_reads_a_native_dependency_upgrade_to_installed() {
     );
     assert_eq!(etag_of(&started).as_deref(), Some("\"r2\""));
     assert_eq!(body_json(&started)["state"], "installing");
+    // SEAM-17 INV-MGT-21: over the channel too, the plan and the start carry the installation routes' warning and the
+    // view none
+    let warned =
+        serde_json::to_value(vec![nv_stx_mgmt_api::installation::plugin_change_warning()]).unwrap();
+    assert_eq!(body_json(&planned)["warnings"], warned);
+    assert_eq!(body_json(&started)["warnings"], warned);
     let v = body_json(&settled);
+    assert!(v.get("warnings").is_none(), "the view: {v}");
     assert_eq!(v["state"], "installed", "{v}");
     assert_eq!(
         v["installed_path"],
