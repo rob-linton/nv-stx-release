@@ -3063,3 +3063,77 @@ fn s43_a_copy_whose_row_names_another_segment_is_reclaimed_after_the_grace() {
         "the row, which names the live copy, is untouched"
     );
 }
+
+/// S4.3 slice 2, XO-promoted review M1: a compacted source holding k = 3 moved copies (each `Protected` row names its
+/// copy in segment [`ROW_SEGMENT`]) frees after ONE grace from the pass that first sees it, not one grace per copy. The
+/// first pass sights every copy (the sweep reads on past a moved copy not yet due); inside the grace the source is kept;
+/// at the grace it is proposed and unlinked under the locked recheck. Falsifier: with the sweep stopping at the first
+/// moved copy not yet due, only that copy is sighted, the second and third start their grace a pass later each, and the
+/// source is not proposed at `first + GRACE`.
+#[test]
+fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let copies: Vec<RecordId> = [0x44, 0x45, 0x46]
+        .into_iter()
+        .map(|g| {
+            put(&md, &ctx, g);
+            record_of(g)
+        })
+        .collect();
+    for r in &copies {
+        assert_eq!(
+            state(&md, &ctx, *r),
+            ProtectionState::Protected,
+            "harness: a live row"
+        );
+    }
+    let store = FakeStore {
+        segments: vec![segment(9, &copies, true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let first = 10_000;
+    let plan = |t| block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o))).unwrap();
+    assert!(plan(first).is_empty(), "first sighting: kept");
+    assert!(plan(first + GRACE - 1).is_empty(), "inside the grace: kept");
+    let due = plan(first + GRACE);
+    assert_eq!(
+        due.len(),
+        1,
+        "one grace after the first pass: the source is proposed"
+    );
+    assert_eq!(due[0].records, copies);
+    assert!(
+        block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &due[0],
+            first + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap(),
+        "the source is unlinked"
+    );
+    for r in &copies {
+        assert_eq!(
+            state(&md, &ctx, *r),
+            ProtectionState::Protected,
+            "every row is untouched"
+        );
+    }
+}

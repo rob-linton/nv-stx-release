@@ -2036,8 +2036,14 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
                 all_dead = false;
                 // a record with a row that is not dead pins the segment whatever the rest are: stop reading it (review
                 // MED: reading on would put every row of a busy namespace in one 30 s plan); only an orphan not yet due
-                // reads on, so its row-less neighbours' clocks start on this pass too
-                if orphans.is_none() || row.is_some() {
+                // reads on, so its row-less neighbours' clocks start on this pass too. S4.3 slice 2 (XO-promoted review
+                // M1): so does a moved copy not yet due, so every copy in a compacted source is sighted on the same
+                // pass and the source frees after one grace, not one grace per copy
+                let moved_wait = orphans.is_some()
+                    && row
+                        .as_ref()
+                        .is_some_and(|row| moved(&row.record, allocation, seg.segment));
+                if orphans.is_none() || (row.is_some() && !moved_wait) {
                     break;
                 }
             }
