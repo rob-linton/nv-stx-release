@@ -1458,3 +1458,74 @@ async fn c0_with_every_configured_pool_open_the_exec_server_and_its_reclaimer_st
     );
     assert_eq!(hosted.load(Ordering::SeqCst), 1);
 }
+
+/// C0 DENY (review H1 on the first C0 head): a pool registered to this node (its row) whose mount is missing from the
+/// configured mounts (`node.toml` `pools` drifted from the bed file or catalog) would never open while the pass read
+/// all-open, so the replay would skip it and the reclaimer would sweep the other pools' row-less records of its
+/// carriers. It keeps the role not open and the exec server unstarted, past `RECLAIM_DELAY`; the configured pool's
+/// `open` still ran (the pass logs every refusal), the unconfigured one is never opened.
+#[cfg(feature = "data-path")]
+#[tokio::test(start_paused = true)]
+async fn c0_a_registered_pool_missing_from_the_configured_mounts_never_starts_the_reclaimer() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A, B]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[B]),
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+            ],
+            OWN,
+            Handle::current(),
+        ),
+        host: GetHost::new(NoMeta, Handle::current())
+            .with_drive_writers(true)
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    };
+    let past = crate::exec::reclaim::RECLAIM_DELAY + Duration::from_secs(60);
+    let r = run_until(&mut o, 1, past).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert_eq!(
+        hosted.load(Ordering::SeqCst),
+        0,
+        "no exec server, no reclaimer"
+    );
+    assert_eq!((calls.of(A), calls.of(B)), (0, 1));
+}
+
+/// C0 ALLOW: another node's row whose mount this node does not configure (a multi-node bed file or catalog lists every
+/// node's pools) is not this node's pool: with its own pool configured and open the role is ready and the exec server
+/// (and its reclaimer) start.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_another_nodes_unconfigured_row_still_lets_this_node_start() {
+    let (lc, _, _) = Lc::new(&[(A, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut other = row(C, 3, AttachmentClass::DpuPcie);
+    other.node_id = [9; 16];
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A]),
+            vec![row(A, 1, AttachmentClass::DpuPcie), other],
+            OWN,
+            Handle::current(),
+        ),
+        host: GetHost::new(NoMeta, Handle::current())
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    };
+    let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    assert_eq!(hosted.load(Ordering::SeqCst), 1);
+}
