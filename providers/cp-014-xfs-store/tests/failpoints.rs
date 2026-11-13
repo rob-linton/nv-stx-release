@@ -567,6 +567,8 @@ fn a_direct_hinted_batch_issues_no_receipt_before_its_covering_sync() {
         write_dontneed: false,
         direct_min_bytes: 65_536,
         write_direct: false,
+        // no background zeroing: the only syncs are the ones this test counts
+        zero_ahead: false,
     });
     let rep = Representation {
         representation_version: 1,
