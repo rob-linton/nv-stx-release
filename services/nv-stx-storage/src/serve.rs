@@ -767,6 +767,8 @@ pub(crate) async fn product_prestart(
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // S6.27 (q116): one malloc_trim(0) per idle period, off unless `idle_trim_after_s` > 0
+                .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1106,6 +1108,8 @@ async fn start_and_serve(
             .with_drive_writers(cfg.drive_writers)
             // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
             .with_put_zero_copy(cfg.put_zero_copy)
+            // S6.27 (q116): one malloc_trim(0) per idle period, off unless `idle_trim_after_s` > 0
+            .with_idle_trim(cfg.idle_trim_after_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(

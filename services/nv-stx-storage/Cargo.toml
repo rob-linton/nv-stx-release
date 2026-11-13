@@ -117,6 +117,9 @@ nv-stx-identity = { workspace = true }
 # S1.23 P9: the product start's time, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened to storage's start-up
 # identity checks); its unsafe lives in that crate, so this one stays forbid(unsafe_code)
 nv-stx-kernel-clock = { workspace = true }
+# S6.27 (operator decision q116, 13 Nov 2026): the idle trim's one malloc_trim(0) (`idle_trim_after_s`, off by default);
+# its unsafe lives in that crate, so this one stays forbid(unsafe_code)
+nv-stx-malloc-trim = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }

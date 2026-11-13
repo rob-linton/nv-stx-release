@@ -145,6 +145,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "put_zero_copy_default")]
     put_zero_copy: bool,
+    /// S6.27 ([`IDLE_TRIM_AFTER_S_KEY`]; operator decision q116, 13 November 2026, "idle malloc_trim"): once storage
+    /// has served no request for this many seconds, it calls `malloc_trim(0)` once, so glibc returns the free arena
+    /// memory a PUT burst left behind (`exec::idle_trim`); the next request re-arms it. 0 (the default when absent) is
+    /// off until an A/B decides; at most [`MAX_IDLE_TRIM_AFTER_S`]. Only a `data-path` build accepts it (every other
+    /// build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    idle_trim_after_s: u32,
     /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
     /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
@@ -321,6 +329,15 @@ pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 /// S6.27: the key of the PUT copy-cut (on by default in x86_64 builds, off on aarch64 until measured there).
 #[cfg(feature = "data-path")]
 pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
+
+/// S6.27 (operator decision q116): the key of the idle trim, the idle seconds after which storage calls
+/// `malloc_trim(0)` once; 0 (the default) is off.
+#[cfg(feature = "data-path")]
+pub(crate) const IDLE_TRIM_AFTER_S_KEY: &str = "idle_trim_after_s";
+
+/// The largest idle wait the key accepts: one hour. A larger value is refused at load, never clamped.
+#[cfg(feature = "data-path")]
+pub(crate) const MAX_IDLE_TRIM_AFTER_S: u32 = 3_600;
 
 /// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
 #[cfg(feature = "data-path")]
@@ -1289,6 +1306,9 @@ pub(crate) struct StorageConfig {
     /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); on by default in x86_64 builds, off on aarch64.
     #[cfg(feature = "data-path")]
     pub(crate) put_zero_copy: bool,
+    /// S6.27 (q116): the idle trim's wait in seconds ([`IDLE_TRIM_AFTER_S_KEY`]), 0 to 3600; 0 (the default) is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) idle_trim_after_s: u32,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
     /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); direct reads, write advice on, 1 MiB, no
     /// direct writes by default.
@@ -1814,6 +1834,11 @@ fn parse_inner(
     // S4.12 slice 2: the provider library, only beside `ec_layout` (with the key off it is never named, so never loaded)
     #[cfg(feature = "data-path")]
     let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
+    // S6.27 (q116): refused above one hour at start, never clamped silently
+    #[cfg(feature = "data-path")]
+    if v.idle_trim_after_s > MAX_IDLE_TRIM_AFTER_S {
+        return Err(field(IDLE_TRIM_AFTER_S_KEY, "0 (off) to 3600 seconds"));
+    }
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1864,6 +1889,8 @@ fn parse_inner(
 
         #[cfg(feature = "data-path")]
         put_zero_copy: v.put_zero_copy,
+        #[cfg(feature = "data-path")]
+        idle_trim_after_s: v.idle_trim_after_s,
         #[cfg(feature = "data-path")]
         data_io: data_io(
             v.data_read_mode.as_deref(),

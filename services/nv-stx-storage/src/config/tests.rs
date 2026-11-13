@@ -1160,6 +1160,38 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
+/// S6.27 (operator decision q116, 13 November 2026, "idle malloc_trim"): `idle_trim_after_s` is 0 (off) when absent,
+/// so a start without it never trims (the default changes only after an A/B). ALLOW: 0, 1, 30 and the bound 3600 load
+/// as given. DENY: 3601, a negative number, 2^32, a string and a boolean refuse the start (exit 78), never clamped or
+/// read as off.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_idle_trim_after_s_is_off_by_default_and_bounded() {
+    let d = parse_t(&file(values("itrim-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.idle_trim_after_s, 0, "the idle trim must default off");
+    for ok in [0u32, 1, 30, MAX_IDLE_TRIM_AFTER_S] {
+        let mut v = values("itrim-set");
+        v[IDLE_TRIM_AFTER_S_KEY] = json!(ok);
+        let c = parse_t(&file(v, ROLE)).expect("idle_trim_after_s loads");
+        assert_eq!(c.idle_trim_after_s, ok);
+    }
+    let mut v = values("itrim-over");
+    v[IDLE_TRIM_AFTER_S_KEY] = json!(MAX_IDLE_TRIM_AFTER_S + 1);
+    assert!(
+        matches!(
+            refused(v),
+            StorageConfigError::Field { key, .. } if key == IDLE_TRIM_AFTER_S_KEY
+        ),
+        "3601 must be refused with the key's name"
+    );
+    // (a fraction never reaches the parse: the effective config's canonical JSON has integers only)
+    for bad in [json!(-1), json!(1u64 << 32), json!("30"), json!(true)] {
+        let mut v = values("itrim-bad");
+        v[IDLE_TRIM_AFTER_S_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
 /// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
 /// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
