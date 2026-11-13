@@ -1124,6 +1124,7 @@ impl<S: ExecSource> ExecHost<S> {
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
         lineage: Option<super::derived::LineageBinding>,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     ) -> Arc<super::derived::DerivedSink>
     where
         S: ExecSource<StandIns = SharedBedSource>,
@@ -1154,6 +1155,7 @@ impl<S: ExecSource> ExecHost<S> {
             ext,
             bench: self.bench.clone(),
             lineage,
+            authz,
         })
     }
 

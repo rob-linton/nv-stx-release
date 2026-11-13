@@ -32,20 +32,24 @@ use super::resolve::prime_object_read;
 use crate::authority::{TikvAuthority, TikvPolicySnapshot};
 use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
+use nv_stx_auth::decision::PolicySnapshot as AuthzSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, MetadataScope, MultipartUploadKey, NamespaceKey, ObjectHeadKey,
-    PolicyStripeKey, StripeScope, WriterLockKey,
+    BucketRecordKey, DerivedArtifactKey, MdError, MetadataScope, MultipartUploadKey, NamespaceKey,
+    ObjectHeadKey, ObjectVersionKey, PolicyStripeKey, StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
+use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
 use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+use nv_stx_metadata::records::publication::{EntryKind, ObjectVersion};
 use nv_stx_metadata::records::publication::{ObjectHead, PolicyStripe};
 use nv_stx_metadata::records::writer_lock::WriterLock;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::InternalGenerationId;
+use nv_stx_types::id::PrincipalId;
 use nv_stx_types::id::UploadId;
 use nv_stx_types::id::{BucketId, EndpointId};
 use nv_stx_types::name::ObjectKey;
@@ -782,4 +786,251 @@ fn active_bucket(record: &BucketRecord, id: BucketId) -> Result<Option<BucketCon
         return Ok(None);
     }
     Ok(Some(record.bucket_context()?))
+}
+
+// ---- S3.5 slice 4: the derived writer's owner read (SEAM-16 §3.17; XO pre-key item 5) --------------------------------
+
+/// One source version of a derived output, as storage's derived writer names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerSource {
+    /// The source's bucket (of the output's namespace).
+    pub bucket: BucketId,
+    /// Its key.
+    pub key: ObjectKey,
+    /// Its exact version.
+    pub generation: InternalGenerationId,
+}
+
+/// What one snapshot says about one [`OwnerSource`] for the binding's owner principal.
+#[derive(Clone, Debug)]
+pub struct OwnerSourceFacts {
+    /// The policy snapshot the owner's read of the source is decided over: read in the asked namespace for the source's
+    /// own bucket, with the owner as the confirmed member and the guards the evaluator consumes. `None` when the owner
+    /// is no `Active` member homed in the namespace's tenant, the namespace has no NsPolicy stripe 0, or the bucket is
+    /// absent, another namespace's or not `Active`: the writer denies each.
+    pub snapshot: Option<AuthzSnapshot>,
+    /// The source's bucket has ever held a folder (BucketRecord `folders_ever`), so a folder ACL layer may apply to it.
+    pub folders_ever: bool,
+    /// The source is its key's current version (`s3:GetObject`); any other is `s3:GetObjectVersion`.
+    pub current: bool,
+    /// The source's own hop count: 0 for an ordinary object version, its DerivedArtifact row's `hop_count` for a
+    /// derived one. `None` when the version is absent or not an object version, or its lineage row is absent or names
+    /// another artifact.
+    pub hop: Option<u32>,
+}
+
+/// [`read_owner_sources`]' answer.
+#[derive(Clone, Debug)]
+pub struct OwnerReadFacts {
+    /// The namespace's persisted authorization selection (its stand-in's); `None` when none is held (refused).
+    pub authz_selection:
+        Option<nv_stx_types::profile::Selection<nv_stx_types::profile::ProviderRef>>,
+    /// One per asked source, in order.
+    pub sources: Vec<OwnerSourceFacts>,
+}
+
+/// (S3.5 slice 4) The facts storage's derived writer decides `owner`'s read of each of `sources` on, all in **one**
+/// snapshot of `scope`: the namespace's authorization selection, NsPolicy stripe 0, the owner's membership (the stored
+/// mirror row, then the stand-in, as the broker's search admission reads it), each distinct source bucket's record,
+/// catalog entry and policy, and each source's head, version and (for a derived source) DerivedArtifact row. A bucket is
+/// read once however many sources name it. Not an LB adapter operation: nothing here is reachable from nv-stx-lb.
+///
+/// # Errors
+/// The store's failure class (the writer retries; never a verdict); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for
+/// stored state that fails its checks.
+pub async fn read_owner_sources<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    owner: &PrincipalId,
+    sources: &[OwnerSource],
+) -> Result<OwnerReadFacts, MdError> {
+    let mut snap = store.snapshot().await?;
+    let snap = &mut snap;
+    let authz_selection = stand_ins
+        .namespace_authority(scope)
+        .map(|s| s.authz_selection);
+    let stripe0 = stripe_generation(
+        &mut *snap,
+        scope,
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+    )
+    .await?;
+    // SEAM-14 INV-AUZ-13: the owner acts in the namespace only as an Active member of it, homed in its tenant; a mirror
+    // row that fails its checks is no membership (as the broker's search admission reads it)
+    let facts = match super::stored_facts(&mut *snap, scope, owner).await {
+        Ok(Some(f)) => Some(f),
+        Ok(None) => stand_ins.principal_facts(scope, owner),
+        Err(e) if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH => {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let member = facts.filter(|f| {
+        f.facts.membership == super::MembershipFact::Active
+            && match f.facts.home {
+                nv_stx_types::principal::PrincipalHome::Tenant(t) => t == scope.tenant,
+                nv_stx_types::principal::PrincipalHome::System => true,
+            }
+    });
+    let mut buckets: Vec<(BucketId, Option<(AuthzSnapshot, bool)>)> = Vec::new();
+    let mut out = Vec::with_capacity(sources.len());
+    for s in sources {
+        if !buckets.iter().any(|(b, _)| *b == s.bucket) {
+            let read = match (stripe0, member.as_ref()) {
+                (Some(stripe0), Some(m)) => {
+                    owner_snapshot(
+                        &mut *snap,
+                        stand_ins,
+                        scope,
+                        owner,
+                        m.mirror_generation,
+                        stripe0,
+                        s.bucket,
+                    )
+                    .await?
+                }
+                _ => None,
+            };
+            buckets.push((s.bucket, read));
+        }
+        let (snapshot, folders_ever) = buckets
+            .iter()
+            .find(|(b, _)| *b == s.bucket)
+            .and_then(|(_, r)| r.clone())
+            .map_or((None, false), |(snap, f)| (Some(snap), f));
+        let (current, hop) = source_version(&mut *snap, scope, s).await?;
+        out.push(OwnerSourceFacts {
+            snapshot,
+            folders_ever,
+            current,
+            hop,
+        });
+    }
+    Ok(OwnerReadFacts {
+        authz_selection,
+        sources: out,
+    })
+}
+
+/// The owner's policy snapshot for bucket `id` (with its `folders_ever`), read as the broker's search admission reads
+/// one: the record by ID, then the catalog by its name, which must name this very bucket; `None` for an absent, foreign
+/// or not `Active` bucket.
+async fn owner_snapshot<P: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut P,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    owner: &PrincipalId,
+    mirror: NonZeroU64,
+    stripe0: NonZeroU64,
+    id: BucketId,
+) -> Result<Option<(AuthzSnapshot, bool)>, MdError> {
+    // SEAM-03 INV-MD-05: an ID of another namespace is not under this namespace's key; the same answer as none
+    let Some(record) =
+        read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let name_key = nv_stx_metadata::authority::BucketNameKey {
+        name: record.name.clone(),
+    }
+    .encode_in(scope)?;
+    let Some((bucket, policy, _versioning, folders_ever)) =
+        super::read_bucket(snap, scope, &record.name, name_key)
+            .await?
+            .filter(|(b, ..)| b.context.bucket == id)
+    else {
+        return Ok(None);
+    };
+    let policy_generation = PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?;
+    let guards = PolicyGuardSet::new(
+        [
+            Some((PolicyGuardKey::NsPolicy { stripe: 0 }, stripe0)),
+            Some((
+                PolicyGuardKey::PrincipalMirror { principal: *owner },
+                mirror,
+            )),
+            stand_ins
+                .tenant_mirror(scope)
+                .map(|g| (PolicyGuardKey::TenantMirror, g)),
+            Some((
+                PolicyGuardKey::BucketPolicy { bucket: id },
+                policy.generation,
+            )),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
+    .map_err(|_| super::error(nv_stx_errors::err::ERR_INTERNAL))?;
+    Ok(Some((
+        AuthzSnapshot {
+            scope: *scope,
+            bucket: Some(id),
+            policy_generation,
+            bucket_owner: Some(bucket.owner),
+            namespace_owner: stand_ins.namespace_owner(scope),
+            bucket_policy: Some((policy.generation.get(), policy.document.unwrap_or_default())),
+            // SEAM-14 INV-AUZ-62: membership only for this principal, confirmed in this snapshot
+            namespace_member: Some(*owner),
+            guards,
+        },
+        folders_ever,
+    )))
+}
+
+/// Whether `s` is its key's current version, and its hop count ([`OwnerSourceFacts::hop`]).
+async fn source_version<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    s: &OwnerSource,
+) -> Result<(bool, Option<u32>), MdError> {
+    let head = read_record::<ObjectHead, _>(
+        &mut *snap,
+        ObjectHeadKey {
+            bucket: s.bucket,
+            key: s.key.clone(),
+        }
+        .encode_in(scope)?,
+    )
+    .await?;
+    let current = head.is_some_and(|h| h.current.as_slice() == s.generation.as_bytes());
+    let Some(version) = read_record::<ObjectVersion, _>(
+        &mut *snap,
+        ObjectVersionKey {
+            bucket: s.bucket,
+            key: s.key.clone(),
+            generation: s.generation,
+        }
+        .encode_in(scope)?,
+    )
+    .await?
+    else {
+        return Ok((current, None));
+    };
+    if EntryKind::try_from(version.kind) != Ok(EntryKind::Object) {
+        return Ok((current, None));
+    }
+    let hop = match (version.lineage_ref.is_empty(), version.lineage()) {
+        (true, _) => Some(0),
+        (false, None) => None,
+        (false, Some(artifact)) => read_record::<DerivedArtifact, _>(
+            snap,
+            DerivedArtifactKey {
+                bucket: s.bucket,
+                key: s.key.clone(),
+                generation: s.generation,
+                artifact,
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .filter(|r| r.artifact() == Some(artifact))
+        .map(|r| r.hop_count),
+    };
+    Ok((current, hop))
 }

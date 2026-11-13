@@ -33,6 +33,15 @@
 //!   namespace (or in a bucket this publication did not read as that namespace's own), or more than
 //!   [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct source buckets, refuses the output `EXT_LINEAGE_DENIED`. Off (absent): no
 //!   lineage, and the publication is exactly the one before.
+//! - **Owner read and bounds (S3.5 slice 4; XO pre-key item 5, SEAM-16 §3.18.5).** The key names the binding's owner
+//!   principal (`[dev_gate] owner_principal`, required with it), and a lineage record exists only if that owner may read
+//!   every source it records, decided before any write by the namespace's own evaluator ([`owner_may_read`]: the
+//!   persisted authorization selection resolved as the broker's search resolves it, over a policy snapshot CP-019
+//!   reads for the owner in one snapshot), `s3:GetObject` for a current source and `s3:GetObjectVersion` for any other.
+//!   More than [`MAX_LINEAGE_POLICY_READS`] distinct (bucket, folder chain) evaluations, any deny, a source in a bucket
+//!   that ever held a folder (its folder ACL layer is not evaluated here: fail closed) or no snapshot refuses
+//!   `EXT_LINEAGE_DENIED`; an output whose hop count (1 + its sources' greatest) would pass [`MAX_HOP_COUNT`] refuses
+//!   `EXT_FANOUT_EXCEEDED`. A transient read or evaluator failure retries and publishes nothing.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -77,7 +86,13 @@ use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, committed_at_ns, ingest_derived, ordered_at_ns};
 use super::serve::DataPath;
 use crate::meta_serve::SharedAuthority;
+use nv_stx_auth::decision::{
+    AuthzRequest, AuthzTarget, DecisionEffect, choose_evaluator, resolve_evaluator,
+};
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{OwnerReadFacts, OwnerSource};
+use nv_stx_types::Cbe as _;
 
 /// How long one derived publication may take, from its fresh read to its commit.
 const PUBLISH_DEADLINE: Duration = Duration::from_secs(10);
@@ -234,17 +249,21 @@ pub(crate) struct LineageBinding {
     pub(crate) binding_generation: u64,
     /// SHA-256 of the binding's configuration.
     pub(crate) config_digest: [u8; 32],
+    /// (S3.5 slice 4, XO pre-key item 5) The binding's owner principal, who must be allowed to read every source a
+    /// lineage record names. Not optional: no binding writes lineage without one.
+    pub(crate) owner: PrincipalId,
 }
 
 impl LineageBinding {
     /// The bed's: the dev gate's binding for the release `package` under `generation`, the very identity its receipts
-    /// name (`receipts::dev_gate_binding`).
-    pub(crate) fn dev_gate(package: [u8; 32], generation: u64) -> Self {
+    /// name (`receipts::dev_gate_binding`), owned by `owner` (`[dev_gate] owner_principal`).
+    pub(crate) fn dev_gate(package: [u8; 32], generation: u64, owner: PrincipalId) -> Self {
         let (binding, config_digest) = super::receipts::dev_gate_binding(&package, generation);
         Self {
             binding,
             binding_generation: generation,
             config_digest,
+            owner,
         }
     }
 }
@@ -252,26 +271,57 @@ impl LineageBinding {
 /// One source version of a derived output: its bucket, key and generation.
 pub(crate) type LineageSourceRef<'a> = (BucketId, &'a [u8], [u8; 16]);
 
-/// (S3.5 slice 3b-ii; SEAM-16 §3.17) The lineage record of an output published in `output_ns`, or `None` when `on` is
-/// `None` (`[dev_gate] lineage` off: nothing is minted or checked). `owned` are the buckets this publication read as
-/// `output_ns`'s own; `source_ns` is the source context's namespace.
+/// (S3.5 slice 4; SEAM-05 owner's ruling of 13 November 2026, the M1 bound) The most distinct (source bucket, folder
+/// chain) evaluations one owner-read check makes: nv-stx-lb's `MAX_LINEAGE_POLICY_READS`, the same number, so a record
+/// this writer accepts is never one the lb guard refuses for its spread.
+pub(crate) const MAX_LINEAGE_POLICY_READS: usize = 16;
+
+/// (SEAM-16 §3.18.5 [PROPOSED] default) The greatest hop count a derived output may have: 1 + its sources' greatest.
+pub(crate) const MAX_HOP_COUNT: u32 = 4;
+
+/// The longest candidate folder of `key` (through its last `/` that is not the key's own last byte; empty for none):
+/// with the key's `too_long` it fixes the folder chain a policy read sends, as nv-stx-lb's lineage guard counts it.
+fn folder_of(key: &[u8]) -> &[u8] {
+    let last = key.len().saturating_sub(1);
+    key.iter()
+        .take(last)
+        .rposition(|b| *b == b'/')
+        .and_then(|i| key.get(..=i))
+        .unwrap_or_default()
+}
+
+/// What one evaluation is shared by: the source bucket, the key's folder and whether its chain is too long to send.
+type EvalSlot<'a> = (BucketId, &'a [u8], bool);
+
+/// Whether `sources` need more than [`MAX_LINEAGE_POLICY_READS`] distinct (bucket, folder chain) evaluations (a bounded
+/// scan of at most [`MAX_SOURCES`] sources, stopping at the first slot over the cap).
+fn over_eval_cap(sources: &[LineageSourceRef<'_>]) -> bool {
+    let mut seen: Vec<EvalSlot<'_>> = Vec::with_capacity(MAX_LINEAGE_POLICY_READS);
+    for (bucket, key, _) in sources {
+        let too_long = nv_stx_metadata::lb_adapter::FolderChain::of(key).is_err();
+        let slot = (*bucket, folder_of(key), too_long);
+        if !seen.contains(&slot) {
+            if seen.len() == MAX_LINEAGE_POLICY_READS {
+                return true;
+            }
+            seen.push(slot);
+        }
+    }
+    false
+}
+
+/// (S3.5 slice 4) The checks a lineage record passes before anything is read for it or written: at most
+/// [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct source buckets and [`MAX_SOURCES`] sources; every source of the output's own
+/// namespace, in a bucket in `owned`; at most [`MAX_LINEAGE_POLICY_READS`] distinct evaluations.
 ///
 /// # Errors
-/// `EXT_LINEAGE_DENIED`, before anything is written: more than [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct source buckets
-/// or more than [`MAX_SOURCES`] sources; a source namespace other than the output's, or a source bucket not in `owned`.
-/// `ERR_INTERNAL` for a record the codec would refuse; a mint failure's code, retried.
-pub(crate) fn lineage_of(
-    on: Option<&LineageBinding>,
+/// `EXT_LINEAGE_DENIED` for each.
+pub(crate) fn lineage_bounds(
     output_ns: &NamespaceScope,
     owned: &[BucketId],
     source_ns: &NamespaceScope,
     sources: &[LineageSourceRef<'_>],
-    release_digest: [u8; 32],
-    entropy: &mut impl IdEntropy,
-) -> Result<Option<DerivedArtifact>, PublishFailure> {
-    let Some(b) = on else {
-        return Ok(None);
-    };
+) -> Result<(), PublishFailure> {
     let mut buckets: Vec<BucketId> = Vec::with_capacity(MAX_LINEAGE_SOURCE_BUCKETS);
     for (bucket, _, _) in sources {
         if !buckets.contains(bucket) {
@@ -293,6 +343,175 @@ pub(crate) fn lineage_of(
             "exec: a derived output names a source outside its namespace; refused (EXT_LINEAGE_DENIED)"
         );
         return Err(refused(ext::EXT_LINEAGE_DENIED));
+    }
+    // SEAM-16 INV-EXT-35: (S3.5 slice 4, the M1 bound) over the evaluation cap is refused before any read or
+    // evaluation: fail closed, never a partial check
+    if over_eval_cap(sources) {
+        tracing::warn!(
+            cap = MAX_LINEAGE_POLICY_READS,
+            code = "EXT_LINEAGE_DENIED",
+            "exec: a derived output's owner-read check is over its evaluation cap; refused"
+        );
+        return Err(refused(ext::EXT_LINEAGE_DENIED));
+    }
+    Ok(())
+}
+
+/// (S3.5 slice 4) What the owner-read check decides on: CP-019's one-snapshot read for the owner, and the host's
+/// admitted authorization providers (`None`: none admitted, so only an explicit no-provider selection decides).
+#[derive(Clone, Copy)]
+pub(crate) struct OwnerRead<'a> {
+    pub(crate) facts: &'a OwnerReadFacts,
+    pub(crate) admitted: Option<&'a AuthzProviders>,
+}
+
+/// A source the owner may not read: logged with its index and the code only (SEAM-18 INV-TEL-10: never its bucket or
+/// key), refused `EXT_LINEAGE_DENIED`.
+fn owner_denied(index: usize) -> PublishFailure {
+    tracing::warn!(
+        source = index,
+        code = "EXT_LINEAGE_DENIED",
+        "exec: a derived output's owner may not read a lineage source; refused, nothing published"
+    );
+    refused(ext::EXT_LINEAGE_DENIED)
+}
+
+/// (S3.5 slice 4; XO pre-key item 5) Whether `owner` may read every one of `sources` (already within
+/// [`lineage_bounds`]), each decided by the namespace's own evaluator exactly as the broker's search decides a hit:
+/// the persisted selection through `choose_evaluator` and `resolve_evaluator` (a selected provider not admitted here
+/// never falls back to owner-only), over the snapshot `read` holds for the source's bucket; `s3:GetObject` for a
+/// current source, `s3:GetObjectVersion` for any other. Also returns the sources' greatest hop count.
+///
+/// # Errors
+/// `EXT_LINEAGE_DENIED`: no selection or one that does not decode, a source with no snapshot (the owner is no active
+/// member, or the bucket is not the namespace's active one), a bucket that ever held a folder, a source version that is
+/// gone, or any deny. Retried, nothing published: a selected provider not admitted, or an evaluator that gives no
+/// decision (`AUZ_EVALUATOR_UNAVAILABLE`).
+pub(crate) fn owner_may_read(
+    owner: PrincipalId,
+    scope: &NamespaceScope,
+    sources: &[LineageSourceRef<'_>],
+    read: OwnerRead<'_>,
+) -> Result<u32, PublishFailure> {
+    if read.facts.sources.len() != sources.len() {
+        tracing::error!("exec: the owner read answered another number of sources; refused");
+        return Err(refused(err::ERR_INTERNAL));
+    }
+    let choice = choose_evaluator(read.facts.authz_selection.as_ref().map(|s| s.to_cbe_vec()).as_deref())
+        .map_err(|_| {
+            tracing::warn!(
+                code = "EXT_LINEAGE_DENIED",
+                "exec: the output namespace holds no authorization selection; a lineage record is refused"
+            );
+            refused(ext::EXT_LINEAGE_DENIED)
+        })?;
+    // SEAM-14 INV-AUZ-62: a selected provider with no admitted instance here fails closed (retried), never owner-only
+    let evaluator = resolve_evaluator(&choice, |p| read.admitted.and_then(|admitted| admitted(p)))
+        .map_err(|_| {
+            tracing::warn!(
+                "exec: the namespace's authorization provider is not admitted here; the derived output is retried"
+            );
+            PublishFailure::Retry(nv_stx_errors::auz::AUZ_EVALUATOR_UNAVAILABLE)
+        })?;
+    let get = "s3:GetObject".parse::<nv_stx_auth::action::ActionId>();
+    let get_version = "s3:GetObjectVersion".parse::<nv_stx_auth::action::ActionId>();
+    let (Ok(get), Ok(get_version)) = (get, get_version) else {
+        return Err(refused(err::ERR_INTERNAL));
+    };
+    let mut hop = 0u32;
+    for (index, ((bucket, key, _), facts)) in sources.iter().zip(&read.facts.sources).enumerate() {
+        // a source version that is gone (or not an object, or a derived one whose row is missing) is no source
+        let Some(source_hop) = facts.hop else {
+            return Err(owner_denied(index));
+        };
+        hop = hop.max(source_hop);
+        let Some(snapshot) = facts.snapshot.as_ref() else {
+            return Err(owner_denied(index));
+        };
+        // SEAM-14 INV-AUZ-23: a folder ACL layer may apply in a bucket that ever held a folder, and this check runs the
+        // product layer only: fail closed rather than decide on half of the decision
+        if facts.folders_ever {
+            return Err(owner_denied(index));
+        }
+        let Ok(object) = ObjectKey::from_wire_bytes(key) else {
+            return Err(owner_denied(index));
+        };
+        let decision = evaluator
+            .evaluate(
+                &AuthzRequest {
+                    scope: *scope,
+                    principal: owner,
+                    action: if facts.current {
+                        get.clone()
+                    } else {
+                        get_version.clone()
+                    },
+                    target: AuthzTarget::Object(*bucket, object),
+                },
+                snapshot,
+            )
+            .map_err(|_| {
+                tracing::warn!(
+                    source = index,
+                    "exec: the evaluator gave no decision on a lineage source; the derived output is retried"
+                );
+                PublishFailure::Retry(nv_stx_errors::auz::AUZ_EVALUATOR_UNAVAILABLE)
+            })?;
+        // SEAM-14 INV-AUZ-22: any effect but Allow refuses the whole output
+        if !matches!(decision.effect, DecisionEffect::Allow) {
+            return Err(owner_denied(index));
+        }
+    }
+    Ok(hop)
+}
+
+/// (S3.5 slice 3b-ii; SEAM-16 §3.17) The lineage record of an output published in `output_ns`, or `None` when `on` is
+/// `None` (`[dev_gate] lineage` off: nothing is minted or checked). `owned` are the buckets this publication read as
+/// `output_ns`'s own; `source_ns` is the source context's namespace; `owner` is CP-019's read of the sources for the
+/// binding's owner (S3.5 slice 4), which a record needs.
+///
+/// # Errors
+/// Before anything is written: [`lineage_bounds`]' refusals, checked first (so over the evaluation cap no evaluator
+/// runs); `EXT_LINEAGE_DENIED` with no owner read, or for any source the owner may not read ([`owner_may_read`]);
+/// `EXT_FANOUT_EXCEEDED` for a hop count over [`MAX_HOP_COUNT`]. `ERR_INTERNAL` for a record the codec would refuse; a
+/// mint or transient evaluator failure's code, retried.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is one fact the record is decided on"
+)]
+pub(crate) fn lineage_of(
+    on: Option<&LineageBinding>,
+    output_ns: &NamespaceScope,
+    owned: &[BucketId],
+    source_ns: &NamespaceScope,
+    sources: &[LineageSourceRef<'_>],
+    owner: Option<OwnerRead<'_>>,
+    release_digest: [u8; 32],
+    entropy: &mut impl IdEntropy,
+) -> Result<Option<DerivedArtifact>, PublishFailure> {
+    let Some(b) = on else {
+        return Ok(None);
+    };
+    lineage_bounds(output_ns, owned, source_ns, sources)?;
+    // XO pre-key item 5: no lineage record without its owner's read of every source
+    let Some(read) = owner else {
+        tracing::warn!(
+            code = "EXT_LINEAGE_DENIED",
+            "exec: a derived output's lineage has no owner read; refused"
+        );
+        return Err(refused(ext::EXT_LINEAGE_DENIED));
+    };
+    let source_hop = owner_may_read(b.owner, output_ns, sources, read)?;
+    // SEAM-16 INV-EXT-35: the hop bound (§3.18.5 [PROPOSED] default 4): an output one hop past its deepest source
+    let hop_count = source_hop.saturating_add(1);
+    if hop_count > MAX_HOP_COUNT {
+        tracing::warn!(
+            hop = hop_count,
+            cap = MAX_HOP_COUNT,
+            code = "EXT_FANOUT_EXCEEDED",
+            "exec: a derived output's hop count is over its bound; refused, nothing published"
+        );
+        return Err(refused(ext::EXT_FANOUT_EXCEEDED));
     }
     let artifact = ids::mint::<Storage, DerivedArtifactKind>(entropy)
         .map_err(|e| PublishFailure::Retry(NvStxError::from(e).code()))?;
@@ -316,7 +535,7 @@ pub(crate) fn lineage_of(
         binding_generation: b.binding_generation,
         release_digest: release_digest.to_vec(),
         config_digest: b.config_digest.to_vec(),
-        hop_count: 1,
+        hop_count,
         policy: DependencyPolicy::Dependent.code(),
     };
     nv_stx_metadata::records::publication::Body::check(&row).map_err(|_| {
@@ -361,6 +580,9 @@ pub(crate) struct DerivedSink {
     /// (S3.5 slice 3b-ii) `[dev_gate] lineage`: the binding every output's lineage record names; `None` (the key absent
     /// or `false`) writes no lineage.
     pub(crate) lineage: Option<LineageBinding>,
+    /// (S3.5 slice 4) The authorization providers this host admitted (the linked CP-018 for its configured release),
+    /// which the owner-read check resolves a namespace's selection through; `None` admits none.
+    pub(crate) authz: Option<AuthzProviders>,
 }
 
 impl core::fmt::Debug for DerivedSink {
@@ -508,6 +730,43 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
 }
 
 impl DerivedSink {
+    /// (S3.5 slice 4) CP-019's one-snapshot read of `sources` in `scope` for `owner`. A source that names no object key
+    /// or version, or stored state that fails its checks, refuses `EXT_LINEAGE_DENIED`; an outage is retried. Nothing
+    /// is written either way.
+    async fn owner_read(
+        &self,
+        scope: &NamespaceScope,
+        owner: PrincipalId,
+        sources: &[LineageSourceRef<'_>],
+    ) -> Result<OwnerReadFacts, PublishFailure> {
+        let mut asked = Vec::with_capacity(sources.len());
+        for (bucket, key, generation) in sources {
+            let (Ok(key), Ok(generation)) = (
+                ObjectKey::from_wire_bytes(key),
+                InternalGenerationId::from_bytes(*generation),
+            ) else {
+                return Err(refused(ext::EXT_LINEAGE_DENIED));
+            };
+            asked.push(OwnerSource {
+                bucket: *bucket,
+                key,
+                generation,
+            });
+        }
+        self.reads
+            .owner_sources(scope, &owner, &asked)
+            .await
+            .map_err(|code| {
+                if code == nv_stx_errors::md::MD_VALUE_MALFORMED
+                    || code == nv_stx_errors::md::MD_OWNERSHIP_MISMATCH
+                {
+                    refused(ext::EXT_LINEAGE_DENIED)
+                } else {
+                    PublishFailure::Retry(code)
+                }
+            })
+    }
+
     async fn publish(
         &self,
         source: &RequestContext,
@@ -542,12 +801,26 @@ impl DerivedSink {
         // the committed version the job was enqueued for, and the one bucket read as this namespace's own is the
         // output's, which the kernel minted into the job context
         let owned: Vec<BucketId> = ctx.bucket().map(|b| b.bucket).into_iter().collect();
+        let sources = [(p.bucket, p.source_key.as_slice(), p.source_generation)];
+        // S3.5 slice 4 (XO pre-key item 5): with the key on, the bounds first (nothing read over them), then CP-019's one
+        // snapshot of the sources for the binding's owner, decided in `lineage_of` before any write
+        let owner_facts = match self.lineage.as_ref() {
+            None => None,
+            Some(b) => {
+                lineage_bounds(ctx.scope(), &owned, source.scope(), &sources)?;
+                Some(self.owner_read(ctx.scope(), b.owner, &sources).await?)
+            }
+        };
         let lineage = lineage_of(
             self.lineage.as_ref(),
             ctx.scope(),
             &owned,
             source.scope(),
-            &[(p.bucket, p.source_key.as_slice(), p.source_generation)],
+            &sources,
+            owner_facts.as_ref().map(|facts| OwnerRead {
+                facts,
+                admitted: self.authz.as_ref(),
+            }),
             self.ext.release_digest,
             &mut entropy,
         )?;

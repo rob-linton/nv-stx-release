@@ -911,6 +911,24 @@ fn product_exec_inputs(
     Ok((instance, service, digest))
 }
 
+/// (S3.5 slice 4) The authorization providers the derived writer's owner-read check may resolve a namespace's
+/// selection to: the broker's own (`meta_serve::cp018_providers` for the configured `authz.cp018_provider` release),
+/// or none, so a namespace that selects a provider fails closed and only an explicit no-provider selection decides.
+#[cfg(feature = "dev-gate")]
+fn derived_authz_providers(
+    cfg: &StorageConfig,
+) -> Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders> {
+    #[cfg(feature = "provider-cp-018")]
+    {
+        cfg.cp018_provider.map(crate::meta_serve::cp018_providers)
+    }
+    #[cfg(not(feature = "provider-cp-018"))]
+    {
+        let _ = cfg;
+        None
+    }
+}
+
 async fn start_and_serve(
     cfg: &StorageConfig,
     read: Option<tokio::runtime::Handle>,
@@ -1285,13 +1303,18 @@ async fn start_and_serve(
                             binding: [0u8; 16],
                         },
                         // S3.5 slice 3b-ii: lineage only with `[dev_gate] lineage = true` (absent: none written),
-                        // naming the gate's binding as its receipts do
-                        cfg.dev_gate_lineage.then(|| {
+                        // naming the gate's binding as its receipts do; (slice 4) owned by `[dev_gate]
+                        // owner_principal`, which the config requires with the key
+                        cfg.dev_gate_lineage.map(|owner| {
                             crate::exec::derived::LineageBinding::dev_gate(
                                 g.release_digest,
                                 cfg.dev_gate_binding_generation,
+                                owner,
                             )
                         }),
+                        // S3.5 slice 4: the owner-read check resolves a namespace's selection through the same
+                        // admitted providers as the broker's search (the linked CP-018, its configured release only)
+                        derived_authz_providers(cfg),
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d), Some(sink)),

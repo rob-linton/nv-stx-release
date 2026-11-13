@@ -5884,3 +5884,116 @@ fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
         "`[dev_gate] lineage` reads"
     );
 }
+
+/// S3.5 slice 4 tripwire (XO ruling: no binding writes lineage without an owner principal). The one lineage writer
+/// (above) builds its record only from a `LineageBinding`, so this scans storage's non-test sources whatever the
+/// features and fails if a binding can exist, or reach the writer, without an owner: the struct's `owner` field must be
+/// a plain `PrincipalId` (never an `Option`); the struct is built in exactly one place, `LineageBinding::dev_gate`, which
+/// takes the owner; that constructor is called once, in serve.rs, from the config's `dev_gate_lineage`, which is
+/// `Some(owner)` only (the config refuses `lineage = true` without `[dev_gate] owner_principal`:
+/// `config::tests::s35_dev_gate_lineage_requires_an_owner_principal`); and `lineage_of` refuses a key that is on with no
+/// owner read, then decides for `b.owner`. The behavioural half is
+/// `derived::tests::s35_tripwire_lineage_is_decided_for_the_bindings_owner_only`.
+#[test]
+fn s35_tripwire_no_binding_writes_lineage_without_an_owner_principal() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+                continue;
+            }
+            let name = p.to_string_lossy().into_owned();
+            let test_file =
+                name.ends_with("tests.rs") || name.contains("/tests/") || name.contains("_tests/");
+            if name.ends_with(".rs") && !test_file {
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() > 10, "the walk found storage's sources");
+    let flat = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let mut literals = Vec::new();
+    let mut constructors = Vec::new();
+    for (name, src) in &files {
+        let code = flat(src);
+        for (at, _) in code.match_indices("LineageBinding{") {
+            // the type's own declaration and impl blocks are not literals
+            let before = &code[..at];
+            if !(before.ends_with("struct") || before.ends_with("impl")) {
+                literals.push((name.clone(), at));
+            }
+        }
+        for (at, _) in code.match_indices("LineageBinding::dev_gate(") {
+            let from_config =
+                code[..at].ends_with("cfg.dev_gate_lineage.map(|owner|{crate::exec::derived::");
+            constructors.push((name.clone(), from_config));
+        }
+    }
+    let derived = flat(
+        &files
+            .iter()
+            .find(|(n, _)| n.ends_with("/src/exec/derived.rs"))
+            .expect("exec/derived.rs")
+            .1,
+    );
+    // the owner is a plain principal, never optional
+    let decl = &derived[derived
+        .find("pub(crate)structLineageBinding{")
+        .expect("the struct")..];
+    let decl = &decl[..decl.find('}').unwrap()];
+    assert!(decl.contains("pub(crate)owner:PrincipalId,"), "{decl}");
+    assert!(!decl.contains("Option<PrincipalId>"), "{decl}");
+    // no literal outside the type's own impl, whose one function is the owner-taking constructor
+    assert!(literals.is_empty(), "LineageBinding literals: {literals:?}");
+    let raw = &files
+        .iter()
+        .find(|(n, _)| n.ends_with("/src/exec/derived.rs"))
+        .unwrap()
+        .1;
+    let imp = &raw[raw.find("\nimpl LineageBinding {").expect("the impl")..];
+    let imp = flat(&imp[..imp.find("\n}\n").expect("the impl's end")]);
+    assert_eq!(imp.matches("fn").count(), 1, "one constructor: {imp}");
+    assert!(
+        imp.contains("fndev_gate(package:[u8;32],generation:u64,owner:PrincipalId)->Self{"),
+        "dev_gate takes the owner: {imp}"
+    );
+    assert!(imp.contains("owner,}"), "and keeps it: {imp}");
+    // called once, from the config's owner
+    assert_eq!(constructors.len(), 1, "dev_gate calls: {constructors:?}");
+    assert!(
+        constructors[0].0.ends_with("/src/serve.rs"),
+        "{constructors:?}"
+    );
+    assert!(constructors[0].1, "from `cfg.dev_gate_lineage`'s owner");
+    let config = flat(
+        &files
+            .iter()
+            .find(|(n, _)| n.ends_with("/src/config.rs"))
+            .expect("config.rs")
+            .1,
+    );
+    assert!(
+        config.contains("pub(crate)dev_gate_lineage:Option<nv_stx_types::id::PrincipalId>,"),
+        "the key carries its owner"
+    );
+    assert!(config.contains("dev_gate_lineage:lineage_owner(v.dev_gate.as_ref())?,"));
+    // the writer refuses a key with no owner read, then decides for the binding's owner
+    let body = &derived[derived.find("pub(crate)fnlineage_of(").expect("lineage_of")..];
+    let no_read = body
+        .find("letSome(read)=ownerelse{")
+        .expect("no owner read refuses");
+    let decided = body
+        .find("owner_may_read(b.owner,")
+        .expect("decided for b.owner");
+    let minted = body
+        .find("ids::mint::<Storage,DerivedArtifactKind>")
+        .expect("the mint");
+    assert!(
+        no_read < decided && decided < minted,
+        "owner checks before the record"
+    );
+}

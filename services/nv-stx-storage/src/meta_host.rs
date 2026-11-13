@@ -424,4 +424,4 @@ mod tests;
 
 // S4.2: the broker search in a CP-018 namespace through `with_cp018` (the file gates itself on `provider-cp-018`)
 #[cfg(test)]
-mod search_cp018_tests;
+pub(crate) mod search_cp018_tests;

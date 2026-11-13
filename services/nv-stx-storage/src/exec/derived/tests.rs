@@ -24,6 +24,17 @@ use nv_stx_types::profile::{Selection, TrustClass};
 use nv_stx_types::repr::ReprTag;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
+use core::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nv_stx_auth::decision::{
+    AuthorizationEvaluator, AuthzDecision, AuthzError, EvaluatorIdentity, OwnerOnlyEvaluator,
+    PolicySnapshot as AuthzSnapshot,
+};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{OwnerSourceFacts, read_owner_sources};
+use nv_stx_types::profile::ProviderRef;
+use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+
 use super::*;
 use crate::exec::audit_sealer::run_tests::{bucket, ctx, tid};
 
@@ -498,23 +509,101 @@ fn deny_a_failed_limits_read_and_allow_an_answered_one() {
 
 // ---- S3.5 slice 3b-ii: the lineage writer behind `[dev_gate] lineage` (SEAM-16 §3.17) ------------------------------
 
-/// The bed's lineage binding (`[dev_gate] lineage = true`, binding generation 1).
-fn lineage_on() -> LineageBinding {
-    LineageBinding::dev_gate(ext().release_digest, 1)
+/// The binding's owner principal (`[dev_gate] owner_principal`).
+fn owner() -> PrincipalId {
+    tid(0x0E)
 }
 
-/// [`lineage_of`] for one source `(bucket, SOURCE_KEY, SOURCE_GENERATION)` of an output in [`scope`]'s `bucket()`.
+/// The bed's lineage binding (`[dev_gate] lineage = true`, binding generation 1), owned by [`owner`].
+fn lineage_on() -> LineageBinding {
+    LineageBinding::dev_gate(ext().release_digest, 1, owner())
+}
+
+/// What CP-019 reads for [`owner`] of a source in `bucket` of [`scope`]: every guard owner-only consumes, `bucket_owner`
+/// as the bucket's owner, the owner a confirmed member.
+fn owner_snapshot(bucket: BucketId, bucket_owner: PrincipalId) -> AuthzSnapshot {
+    let g = |n| NonZeroU64::new(n).unwrap();
+    AuthzSnapshot {
+        scope: scope(),
+        bucket: Some(bucket),
+        policy_generation: PolicyGeneration::new(5).unwrap(),
+        bucket_owner: Some(bucket_owner),
+        namespace_owner: None,
+        bucket_policy: Some((1, Vec::new())),
+        namespace_member: Some(owner()),
+        guards: PolicyGuardSet::new(vec![
+            (PolicyGuardKey::NsPolicy { stripe: 0 }, g(5)),
+            (PolicyGuardKey::PrincipalMirror { principal: owner() }, g(9)),
+            (PolicyGuardKey::TenantMirror, g(2)),
+            (PolicyGuardKey::BucketPolicy { bucket }, g(1)),
+        ])
+        .unwrap(),
+    }
+}
+
+/// An owner read of `sources` under `selection`, each in a bucket `bucket_owner` owns, current, at hop `hop`.
+fn read_facts(
+    sources: &[LineageSourceRef<'_>],
+    selection: Selection<ProviderRef>,
+    bucket_owner: PrincipalId,
+    hop: u32,
+) -> OwnerReadFacts {
+    OwnerReadFacts {
+        authz_selection: Some(selection),
+        sources: sources
+            .iter()
+            .map(|(b, _, _)| OwnerSourceFacts {
+                snapshot: Some(owner_snapshot(*b, bucket_owner)),
+                folders_ever: false,
+                current: true,
+                hop: Some(hop),
+            })
+            .collect(),
+    }
+}
+
+/// The core owner-only evaluator decides (the namespace selects no provider), and the owner owns every source bucket.
+fn allowing(sources: &[LineageSourceRef<'_>]) -> OwnerReadFacts {
+    read_facts(sources, Selection::None, owner(), 0)
+}
+
+/// [`lineage_of`] for `sources` of an output in [`scope`], whose own buckets are `owned`, with `read`.
+fn lineage_with(
+    owned: &[BucketId],
+    sources: &[LineageSourceRef<'_>],
+    read: Option<OwnerRead<'_>>,
+) -> Result<Option<DerivedArtifact>, PublishFailure> {
+    lineage_of(
+        Some(&lineage_on()),
+        &scope(),
+        owned,
+        &scope(),
+        sources,
+        read,
+        ext().release_digest,
+        &mut OsEntropy::new(),
+    )
+}
+
+/// [`lineage_of`] for one source `(bucket, SOURCE_KEY, SOURCE_GENERATION)` of an output in [`scope`]'s `bucket()`, the
+/// owner allowed to read it.
 fn lineage_one(
     on: Option<&LineageBinding>,
     source_ns: &NamespaceScope,
     source_bucket: BucketId,
 ) -> Result<Option<DerivedArtifact>, PublishFailure> {
+    let sources = [(source_bucket, SOURCE_KEY, SOURCE_GENERATION)];
+    let facts = allowing(&sources);
     lineage_of(
         on,
         &scope(),
         &[bucket()],
         source_ns,
-        &[(source_bucket, SOURCE_KEY, SOURCE_GENERATION)],
+        &sources,
+        Some(OwnerRead {
+            facts: &facts,
+            admitted: None,
+        }),
         ext().release_digest,
         &mut OsEntropy::new(),
     )
@@ -583,7 +672,7 @@ fn s35_the_lineage_record_names_the_source_version_and_the_binding() {
     assert_ne!(again.artifact_id, row.artifact_id, "a fresh artifact each");
     // the binding generation is in the configuration digest
     assert_ne!(
-        LineageBinding::dev_gate(ext().release_digest, 2).config_digest,
+        LineageBinding::dev_gate(ext().release_digest, 2, owner()).config_digest,
         b.config_digest
     );
 }
@@ -627,14 +716,14 @@ fn s35_deny_more_than_eight_source_buckets_and_allow_eight() {
         .map(|b| (*b, SOURCE_KEY, SOURCE_GENERATION))
         .collect();
     let write = |n: usize| {
-        lineage_of(
-            Some(&lineage_on()),
-            &scope(),
+        let facts = allowing(&sources[..n]);
+        lineage_with(
             &buckets,
-            &scope(),
             &sources[..n],
-            ext().release_digest,
-            &mut OsEntropy::new(),
+            Some(OwnerRead {
+                facts: &facts,
+                admitted: None,
+            }),
         )
     };
     let row = write(8).unwrap().unwrap();
@@ -647,6 +736,364 @@ fn s35_deny_more_than_eight_source_buckets_and_allow_eight() {
     );
     assert_eq!(
         write(9),
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
+}
+
+// ---- S3.5 slice 4: the owner read (XO pre-key item 5) and the hop bound (SEAM-16 §3.18.5, INV-EXT-35) ----------------
+
+/// `f`'s result and every line it logged on this thread at WARN or above, as plain text.
+fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// A test provider: counts its evaluations and records each action and principal, then decides as owner-only does
+/// (or gives no decision when `unavailable`).
+#[derive(Default)]
+struct Counting {
+    calls: AtomicUsize,
+    asked: Mutex<Vec<(String, PrincipalId)>>,
+    unavailable: bool,
+}
+
+impl AuthorizationEvaluator for Counting {
+    fn identity(&self) -> EvaluatorIdentity {
+        EvaluatorIdentity {
+            name: "test.counting".into(),
+            generation: 1,
+        }
+    }
+    fn evaluate(
+        &self,
+        req: &AuthzRequest,
+        snap: &AuthzSnapshot,
+    ) -> Result<AuthzDecision, AuthzError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.asked
+            .lock()
+            .unwrap()
+            .push((req.action.as_str().to_owned(), req.principal));
+        if self.unavailable {
+            return Err(AuthzError::Unavailable);
+        }
+        OwnerOnlyEvaluator.evaluate(req, snap)
+    }
+}
+
+/// The test provider's release.
+fn counting_release() -> ProviderRef {
+    ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x28; 16]).unwrap(),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x29; 16]).unwrap(),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x2a; 32]),
+    }
+}
+
+/// The host admits `evaluator` as [`counting_release`] (and nothing else).
+fn admitting(evaluator: Arc<Counting>) -> AuthzProviders {
+    Arc::new(move |p: &ProviderRef| {
+        (*p == counting_release()).then(|| evaluator.clone() as Arc<dyn AuthorizationEvaluator>)
+    })
+}
+
+/// XO pre-key item 5, over a REAL policy snapshot: CP-019's `read_owner_sources` reads the store (the broker search
+/// test's `photos`, whose namespace selects CP-018 and whose policy lets READER read everything but `secret/`) and the
+/// host's admitted REAL CP-018 `ProductPolicyEvaluator` (`meta_serve::cp018_providers`) decides. DENY: READER owns the
+/// binding and the source `secret/1` is in the output's own namespace and bucket, so the refusal is the evaluator's,
+/// not the namespace check's: `EXT_LINEAGE_DENIED` from `lineage_of`, which `publish` runs before the pool is first
+/// touched, so no derived version and no `0x17` row exist; the refusal is logged with the source's index and the code
+/// only, never the key or bucket. ALLOW: the same owner's source `photos/1.jpg` gives a record; and with no CP-018
+/// admitted the same namespace is retried (fail closed, never owner-only), with nothing built.
+#[cfg(feature = "provider-cp-018")]
+#[test]
+fn s35_deny_a_source_the_owner_may_not_read_and_allow_one_it_may() {
+    use crate::meta_host::search_cp018_tests as fx;
+    let rt = fx::runtime();
+    let store = fx::store();
+    let guards = fx::fixture();
+    let scope = fx::scope();
+    let reader = fx::p(fx::READER);
+    let admitted = crate::meta_serve::cp018_providers(fx::release());
+    let generation = [0x77; 16];
+    let decide = |key: &'static [u8], admitted: Option<&AuthzProviders>| {
+        let sources = [(fx::bucket_id(), key, generation)];
+        let asked = [OwnerSource {
+            bucket: fx::bucket_id(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+            generation: InternalGenerationId::from_bytes(generation).unwrap(),
+        }];
+        let facts = rt
+            .block_on(read_owner_sources(&store, &guards, &scope, &reader, &asked))
+            .unwrap();
+        assert!(facts.sources[0].snapshot.is_some(), "a real snapshot");
+        assert!(facts.sources[0].current);
+        assert_eq!(facts.sources[0].hop, Some(0));
+        captured_log(|| {
+            lineage_of(
+                Some(&LineageBinding::dev_gate(ext().release_digest, 1, reader)),
+                &scope,
+                &[fx::bucket_id()],
+                &scope,
+                &sources,
+                Some(OwnerRead {
+                    facts: &facts,
+                    admitted,
+                }),
+                ext().release_digest,
+                &mut OsEntropy::new(),
+            )
+        })
+    };
+    let (denied, log) = decide(b"secret/1", Some(&admitted));
+    assert_eq!(
+        denied,
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
+    assert!(log.contains("source=0"), "{log}");
+    assert!(log.contains("EXT_LINEAGE_DENIED"), "{log}");
+    assert!(!log.contains("secret") && !log.contains("photos"), "{log}");
+    let (allowed, _) = decide(b"photos/1.jpg", Some(&admitted));
+    let row = allowed.unwrap().expect("a lineage record");
+    assert_eq!(row.sources[0].key, b"photos/1.jpg".to_vec());
+    let (none_admitted, _) = decide(b"photos/1.jpg", None);
+    assert_eq!(
+        none_admitted,
+        Err(PublishFailure::Retry(
+            nv_stx_errors::auz::AUZ_EVALUATOR_UNAVAILABLE
+        ))
+    );
+}
+
+/// The owner-read decision's cases, through the namespace's selected provider (a counting stub over owner-only).
+/// ALLOW: the owner of every source bucket; a current source is asked `s3:GetObject`, any other `s3:GetObjectVersion`,
+/// each for the binding's owner. DENY (`EXT_LINEAGE_DENIED`, nothing built): another bucket owner; no snapshot (the
+/// owner is no active member, or the bucket is not the namespace's); a bucket that ever held a folder (its folder ACL
+/// layer is not run here); a source version that is gone; no selection; no owner read at all. Transient (retried,
+/// nothing built, never an allow): the selected provider is not admitted, or gives no decision.
+#[test]
+fn s35_the_owner_read_is_decided_per_source_and_fails_closed() {
+    let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
+    let denied = Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED));
+    let selected = Selection::Selected(counting_release());
+    let run = |facts: &OwnerReadFacts, evaluator: &Arc<Counting>| {
+        let admitted = admitting(evaluator.clone());
+        lineage_with(
+            &[bucket()],
+            &src,
+            Some(OwnerRead {
+                facts,
+                admitted: Some(&admitted),
+            }),
+        )
+    };
+    // ALLOW, current then not current
+    let ev = Arc::new(Counting::default());
+    let mut facts = read_facts(&src, selected.clone(), owner(), 0);
+    assert!(run(&facts, &ev).unwrap().is_some());
+    facts.sources[0].current = false;
+    assert!(run(&facts, &ev).unwrap().is_some());
+    assert_eq!(
+        *ev.asked.lock().unwrap(),
+        vec![
+            ("s3:GetObject".to_owned(), owner()),
+            ("s3:GetObjectVersion".to_owned(), owner()),
+        ]
+    );
+    // DENY: the evaluator's
+    assert_eq!(
+        run(&read_facts(&src, selected.clone(), tid(0x0D), 0), &ev),
+        denied
+    );
+    // DENY before the evaluator: no snapshot, a folder bucket, a gone version, no selection
+    let ev = Arc::new(Counting::default());
+    let mut f = read_facts(&src, selected.clone(), owner(), 0);
+    f.sources[0].snapshot = None;
+    assert_eq!(run(&f, &ev), denied);
+    let mut f = read_facts(&src, selected.clone(), owner(), 0);
+    f.sources[0].folders_ever = true;
+    assert_eq!(run(&f, &ev), denied);
+    let mut f = read_facts(&src, selected.clone(), owner(), 0);
+    f.sources[0].hop = None;
+    assert_eq!(run(&f, &ev), denied);
+    let mut f = read_facts(&src, selected.clone(), owner(), 0);
+    f.authz_selection = None;
+    assert_eq!(run(&f, &ev), denied);
+    assert_eq!(ev.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        lineage_with(&[bucket()], &src, None),
+        denied,
+        "no owner read"
+    );
+    // transient: retried, nothing built
+    let unavailable = Err(PublishFailure::Retry(
+        nv_stx_errors::auz::AUZ_EVALUATOR_UNAVAILABLE,
+    ));
+    let down = Arc::new(Counting {
+        unavailable: true,
+        ..Counting::default()
+    });
+    assert_eq!(
+        run(&read_facts(&src, selected, owner(), 0), &down),
+        unavailable
+    );
+    let other = Selection::Selected(ProviderRef {
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x2b; 16]).unwrap(),
+        ..counting_release()
+    });
+    assert_eq!(run(&read_facts(&src, other, owner(), 0), &ev), unavailable);
+}
+
+/// The evaluation cap (SEAM-05 owner's ruling, the lb's `MAX_LINEAGE_POLICY_READS` = 16). ALLOW: 16 distinct (bucket,
+/// folder chain) evaluations (16 folders of one bucket) give a record, each source evaluated. DENY: a 17th folder is
+/// refused `EXT_LINEAGE_DENIED` before any evaluator call (the counting stub saw none) and before any read
+/// (`lineage_bounds`, which `publish` runs before CP-019's read, refuses it alone), so nothing is written; the refusal is
+/// logged with the cap and the code. Sources sharing a folder share one evaluation slot: 17 keys in one folder pass.
+#[test]
+fn s35_seventeen_evaluations_are_refused_before_any_and_sixteen_are_evaluated() {
+    assert_eq!(MAX_LINEAGE_POLICY_READS, 16);
+    let keys: Vec<Vec<u8>> = (0..17u8)
+        .map(|i| format!("f{i:02}/a.jpg").into_bytes())
+        .collect();
+    let sources: Vec<LineageSourceRef<'_>> = keys
+        .iter()
+        .map(|k| (bucket(), k.as_slice(), SOURCE_GENERATION))
+        .collect();
+    let selected = Selection::Selected(counting_release());
+    let run = |sources: &[LineageSourceRef<'_>]| {
+        let ev = Arc::new(Counting::default());
+        let admitted = admitting(ev.clone());
+        let facts = read_facts(sources, selected.clone(), owner(), 0);
+        let out = captured_log(|| {
+            lineage_with(
+                &[bucket()],
+                sources,
+                Some(OwnerRead {
+                    facts: &facts,
+                    admitted: Some(&admitted),
+                }),
+            )
+        });
+        (out, ev.calls.load(Ordering::SeqCst))
+    };
+    let ((sixteen, _), calls) = run(&sources[..16]);
+    assert_eq!(sixteen.unwrap().unwrap().sources.len(), 16);
+    assert_eq!(calls, 16);
+    let ((seventeen, log), calls) = run(&sources);
+    assert_eq!(
+        seventeen,
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
+    assert_eq!(calls, 0, "no evaluation over the cap");
+    assert!(
+        log.contains("EXT_LINEAGE_DENIED") && log.contains("cap=16"),
+        "{log}"
+    );
+    assert_eq!(
+        lineage_bounds(&scope(), &[bucket()], &scope(), &sources),
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED)),
+        "the pre-read gate"
+    );
+    assert_eq!(
+        lineage_bounds(&scope(), &[bucket()], &scope(), &sources[..16]),
+        Ok(())
+    );
+    // one folder: one slot however many keys
+    let same: Vec<Vec<u8>> = (0..17u8)
+        .map(|i| format!("f/{i:02}.jpg").into_bytes())
+        .collect();
+    let same: Vec<LineageSourceRef<'_>> = same
+        .iter()
+        .map(|k| (bucket(), k.as_slice(), SOURCE_GENERATION))
+        .collect();
+    let ((one_slot, _), calls) = run(&same);
+    assert!(one_slot.unwrap().is_some());
+    assert_eq!(calls, 17, "each source still decided on its own key");
+}
+
+/// INV-EXT-35, the hop bound (§3.18.5 [PROPOSED] `max_hop_count = 4`; hop = 1 + the sources' greatest). ALLOW: an
+/// ordinary source gives hop 1, and a source at hop 3 gives hop 4. DENY: a source at hop 4 would give 5, refused
+/// `EXT_FANOUT_EXCEEDED` before anything is written (no record).
+#[test]
+fn s35_deny_an_output_past_the_hop_bound_and_allow_one_at_it() {
+    assert_eq!(MAX_HOP_COUNT, 4);
+    let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
+    let at = |hop: u32| {
+        let facts = read_facts(&src, Selection::None, owner(), hop);
+        lineage_with(
+            &[bucket()],
+            &src,
+            Some(OwnerRead {
+                facts: &facts,
+                admitted: None,
+            }),
+        )
+    };
+    assert_eq!(at(0).unwrap().unwrap().hop_count, 1);
+    assert_eq!(at(3).unwrap().unwrap().hop_count, 4);
+    assert_eq!(
+        at(4),
+        Err(PublishFailure::Refused(ext::EXT_FANOUT_EXCEEDED))
+    );
+}
+
+/// The tripwire's behavioural half (XO ruling: no binding writes lineage without an owner principal). A lineage
+/// binding cannot be built without an owner (`LineageBinding::dev_gate` takes one, the field is no `Option`), the
+/// evaluator is asked for exactly that owner, and the key on with no owner read refuses: there is no path to a record
+/// that skips the owner (the static half is `exec::tests::s35_tripwire_no_binding_writes_lineage_without_an_owner_principal`).
+#[test]
+fn s35_tripwire_lineage_is_decided_for_the_bindings_owner_only() {
+    let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
+    let ev = Arc::new(Counting::default());
+    let admitted = admitting(ev.clone());
+    let facts = read_facts(&src, Selection::Selected(counting_release()), owner(), 0);
+    let read = OwnerRead {
+        facts: &facts,
+        admitted: Some(&admitted),
+    };
+    let other = LineageBinding::dev_gate(ext().release_digest, 1, tid(0x0D));
+    // another binding's owner does not own the bucket: refused, and it was that owner who was asked
+    assert_eq!(
+        lineage_of(
+            Some(&other),
+            &scope(),
+            &[bucket()],
+            &scope(),
+            &src,
+            Some(read),
+            ext().release_digest,
+            &mut OsEntropy::new(),
+        ),
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
+    assert_eq!(ev.asked.lock().unwrap()[0].1, tid(0x0D));
+    assert!(
+        lineage_with(&[bucket()], &src, Some(read))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(ev.asked.lock().unwrap()[1].1, owner());
+    assert_eq!(
+        lineage_with(&[bucket()], &src, None),
         Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
     );
 }
