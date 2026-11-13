@@ -174,6 +174,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     object_meta_group_publication: bool,
+    /// q79 slice 3 ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]; SEAM-05 ruling (a) of lane nv-stx on #2169): a PutObject
+    /// of 2..=16 records is answered one-sync, its last record carrying the OBJECT_META v5 once every earlier record is
+    /// durable. ON when absent since q79 slice 4, which landed the last of lane nv-stx's two conditions on #2180 (a failed
+    /// carrier sync answered outcome-unknown, slice 3; the start's replay of a v5 carrier checking each earlier record's
+    /// SHA-256, slice 4); a product key (every `data-path` build), `false` turns it off. Without one-sync it does nothing.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "object_meta_one_sync_multi_record_default")]
+    object_meta_one_sync_multi_record: bool,
     /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
@@ -265,6 +273,13 @@ pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
 fn object_meta_one_sync_default() -> bool {
+    true
+}
+
+/// q79 slice 4 (XO, 13 November 2026, on lane nv-stx's condition): multi-record one-sync is on unless the values say
+/// `false`.
+#[cfg(feature = "data-path")]
+fn object_meta_one_sync_multi_record_default() -> bool {
     true
 }
 
@@ -380,6 +395,10 @@ fn data_io(
 /// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
+
+/// The key of q79's multi-record one-sync (a body of 2..=16 records): on unless the values say `false` (slice 4).
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY: &str = "object_meta_one_sync_multi_record";
 
 /// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
 /// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
@@ -1318,6 +1337,9 @@ pub(crate) struct StorageConfig {
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
+    /// q79's multi-record one-sync ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]); on by default (slice 4).
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_one_sync_multi_record: bool,
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
@@ -1903,6 +1925,8 @@ fn parse_inner(
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
+        #[cfg(feature = "data-path")]
+        object_meta_one_sync_multi_record: v.object_meta_one_sync_multi_record,
         #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "data-path")]

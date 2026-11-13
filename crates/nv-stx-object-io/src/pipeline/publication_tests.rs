@@ -2681,6 +2681,8 @@ fn job_row() -> nv_stx_metadata::records::job::Job {
         exhausted: false,
         replays: 0,
         output_generation: Vec::new(),
+        binding_id: Vec::new(),
+        binding_generation: 0,
     }
 }
 

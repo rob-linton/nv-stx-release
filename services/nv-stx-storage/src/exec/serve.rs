@@ -1340,6 +1340,7 @@ impl<S: ExecSource> ExecHost<S> {
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
+        node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
         upto: Option<u64>,
         quarantine: &super::bench_replay::Quarantine,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
@@ -1462,6 +1463,9 @@ impl<S: ExecSource> ExecHost<S> {
                 rt: self.rt.clone(),
                 upto,
                 carriers: self.read_carriers(store, &read, &metas),
+                earlier: Box::new(move |earlier, carrier| {
+                    read_earlier(node, cap, earlier, carrier)
+                }),
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
@@ -1791,10 +1795,17 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             // S6.27 (SEAM-04 owner's Q2): every pool is scanned for carriers, each against its own
                             // allocations' replay floors (one per pool, never one for the set)
                             let mut scopes: Vec<NamespaceScope> = Vec::new();
+                            // q79 slice 4: a v5 carrier's earlier records may sit on any of the node's pools
+                            let node: Vec<_> = drives
+                                .each()
+                                .zip(&pools)
+                                .map(|((_, open), p)| (open.store(), &p.allocations[..]))
+                                .collect();
                             for ((_, open), p) in drives.each().zip(&pools) {
                                 for s in self.bench_replay(
                                     open.store(),
                                     &p.allocations,
+                                    &node,
                                     upto,
                                     quarantine,
                                 )? {
@@ -2108,6 +2119,59 @@ pub(crate) const FLOOR_TICK: std::time::Duration = std::time::Duration::from_sec
 /// publication's settle budget); past it the pass lists nothing and the next one tries again.
 pub(crate) const FLOOR_SETTLE_BOUND: std::time::Duration =
     super::bench_ack::SETTLE_BUDGET.saturating_add(std::time::Duration::from_secs(5));
+
+/// q79 slice 4: `earlier`, the earlier records of the OBJECT_META v5 carrier `carrier`, each read whole from whichever of
+/// the node's pools (`node`) its locator names, under that pool's allocation's READ scope, its receipt rebuilt from the
+/// verified record ([`nv_stx_cp_014_xfs_store::store::XfsStore::read_with_receipt_blocking`]) and checked against its
+/// entry ([`super::bench_replay::check_earlier`]). The replay calls it only for a carrier whose publication is not
+/// settled (SEAM-05 condition of lane nv-stx on #2186).
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` when a record is on no pool of this node, cannot be read or does not match: the replay then
+/// holds the carrier.
+fn read_earlier(
+    node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
+    cap: [u8; 16],
+    earlier: &[nv_stx_format::object_meta::MetaEarlierRecord],
+    carrier: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+) -> Result<Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>, NvStxError> {
+    use nv_stx_encoded_store::store::ReadRequest;
+    super::bench_replay::check_earlier(earlier, |e| {
+        let unreadable = || NvStxError::builder(err::ERR_NOT_AVAILABLE).build();
+        // SEAM-04 INV-PF-09: the pool the locator names, under the allocation it names, of the carrier's namespace
+        let (st, a) = node
+            .iter()
+            .filter(|(st, _)| st.config().pool_id == e.locator.pool_id)
+            .find_map(|(st, allocs)| {
+                allocs
+                    .iter()
+                    .find(|a| {
+                        a.id == e.locator.allocation_id
+                            && a.tenant == *carrier.tenant.as_bytes()
+                            && a.namespace == *carrier.namespace.as_bytes()
+                    })
+                    .map(|a| (*st, a))
+            })
+            .ok_or_else(unreadable)?;
+        let read = replay_read_scope(a, cap)?;
+        let record_id =
+            nv_stx_types::id::RecordId::from_bytes(e.record_id).map_err(|_| unreadable())?;
+        let len = usize::try_from(e.locator.span_len).map_err(|_| unreadable())?;
+        let mut buf = vec![0u8; len];
+        let (r, n) = st.read_with_receipt_blocking(
+            &read,
+            ReadRequest {
+                record_id,
+                security_domain: carrier.security_domain,
+                locator: e.locator,
+                range: None,
+            },
+            &mut buf,
+        )?;
+        buf.truncate(n);
+        Ok((r, buf))
+    })
+}
 
 /// The READ scope of the crash replay's scan of allocation `a` (and of its replay floor), under capability `cap`.
 ///
