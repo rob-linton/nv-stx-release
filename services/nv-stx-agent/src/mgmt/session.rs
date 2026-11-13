@@ -535,6 +535,19 @@ async fn route<S: AsyncRead + Unpin>(
     }
     // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
     if matches!(authority, Authority::Cluster) {
+        // SEAM-17 INV-MGT-34: a ProductDispatch row served at cluster authority answers planned, never a silent no-op
+        // or a 404, until the agent's dispatch to its handler exists (KMS 2e (ii-a2), owner ruling; a later piece).
+        // Nothing is read, verified or dispatched. It comes before the realm's refusal only because this host has no
+        // cluster verifier to run first; when one lands, the planned answer moves after authentication.
+        let path = head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p);
+        if route::resolve(&head.method, path).is_some_and(|(row, _)| {
+            row.authorities.cluster && matches!(row.class, RouteClass::ProductDispatch { .. })
+        }) {
+            return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
+        }
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
     // WP-D3-07 slice 4b: the provider-mechanism login's two routes, the other entry points served without a session
@@ -664,13 +677,19 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // SEAM-17 INV-MGT-03: a Recovery row is agent.recovery.local's (§3.19; recovery_https is not implemented), so a node
     // session asking for it here is misdirected (421), before any handler; a recovery token never reaches this point
-    if matches!(row.class, RouteClass::Recovery { .. }) {
+    // SEAM-17 INV-MGT-03: so is a row not served at node authority (KMS 2e (ii-a2): today the cluster-only
+    // ProductDispatch rows, agent.mgmt.cluster's), before any handler
+    if matches!(row.class, RouteClass::Recovery { .. }) || !row.authorities.node {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
     }
     // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
     // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
-    // a caller without the row's role learns nothing about the family.
-    if matches!(row.class, RouteClass::Reserved { .. }) {
+    // a caller without the row's role learns nothing about the family. A ProductDispatch row at node authority (none
+    // yet) has no handler either until the agent's dispatch exists, so it answers the same way.
+    if matches!(
+        row.class,
+        RouteClass::Reserved { .. } | RouteClass::ProductDispatch { .. }
+    ) {
         if let Err(r) = require_roles(row, &session, host) {
             return Answer::Refused(r);
         }

@@ -165,9 +165,16 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B14"]
+      "operations": ["namespaces.security_profile.update"],
+      "tests": [
+        "ct_mgt_35_every_documented_operation_is_routed",
+        "a_cluster_product_dispatch_row_on_agent_mgmt_is_misdirected_before_any_handler",
+        "a_cluster_product_dispatch_row_on_the_cluster_listener_is_planned",
+        "the_security_profile_row_is_a_cluster_product_dispatch",
+        "the_served_document_has_every_served_row_and_no_reserved_one"
+      ],
+      "requirement_refs": ["COV API-B14", "SEAM-17 §3.2 ProductDispatch", "SEAM-02 NamespaceSecurityProfile"],
+      "notes": "PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only. Registry, generator and router only: on agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler; on agent.mgmt.cluster it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece), so the feature stays planned and the served document omits it. encryption_default selected is refused 501 at the handler until a later slice. Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes."
     },
     {
       "feature_id": "API-B15",
