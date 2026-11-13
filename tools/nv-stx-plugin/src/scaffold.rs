@@ -22,19 +22,50 @@ use nv_stx_errors::ErrorKind;
 use nv_stx_package::assemble::CONFIGLESS_SCHEMA;
 use std::path::{Path, PathBuf};
 
-/// The only template so far (`async-worker` arrives later in WP-D1-06).
+/// The default template (`new` without `--template`).
 pub(crate) const TEMPLATE: &str = "rust-multi-hook";
+/// The async processing worker template: one `object.committed` observer, CP-008's starting point (WP-D2-01 task 2).
+pub(crate) const ASYNC_WORKER: &str = "async-worker";
 /// The SDK version the generated `Cargo.toml` pins (`nv-stx-plugin-sdk = "=<this>"`); a test keeps it equal to the
 /// SDK crate's own version.
 pub(crate) const SDK_VERSION: &str = "0.1.0";
 
-const CARGO_TMPL: &str = include_str!("../templates/rust-multi-hook/Cargo.toml.tmpl");
-/// The PDK's toolchain pin, the bytes `new` writes; also the pin `pack --build-only` checks a project against
-/// (CT-WS-14 parity).
+/// The PDK's toolchain pin, the bytes `new` writes for every template; also the pin `pack --build-only` checks a
+/// project against (CT-WS-14 parity).
 pub(crate) const TOOLCHAIN: &[u8] =
     include_bytes!("../templates/rust-multi-hook/rust-toolchain.toml");
-const MAIN_RS: &str = include_str!("../templates/rust-multi-hook/src/main.rs");
-const TEMPLATE_ENTRY: &str = "plugin!(\"rust-multi-hook\"";
+
+/// One template compiled into the tool: its `Cargo.toml` template and `src/main.rs`, whose `plugin!` entry carries
+/// the template's own name until `render` gives it the plugin's.
+struct Template {
+    name: &'static str,
+    cargo: &'static str,
+    main_rs: &'static str,
+}
+
+impl Template {
+    fn entry(&self) -> String {
+        format!("plugin!(\"{}\"", self.name)
+    }
+}
+
+/// Every template `new --template` accepts, the default first.
+const TEMPLATES: [Template; 2] = [
+    Template {
+        name: TEMPLATE,
+        cargo: include_str!("../templates/rust-multi-hook/Cargo.toml.tmpl"),
+        main_rs: include_str!("../templates/rust-multi-hook/src/main.rs"),
+    },
+    Template {
+        name: ASYNC_WORKER,
+        cargo: include_str!("../templates/async-worker/Cargo.toml.tmpl"),
+        main_rs: include_str!("../templates/async-worker/src/main.rs"),
+    },
+];
+
+/// The hooks that are async observers (SEAM-16 §3.9.1, the SDK macro's `OBSERVERS`): they never gate, so the author
+/// manifest lists them as optional.
+const OBSERVER_HOOKS: [&str; 1] = ["object.committed"];
 
 /// Rust keywords (strict and reserved) plus names Cargo refuses for a package.
 const RESERVED: &[&str] = &[
@@ -164,9 +195,15 @@ fn author_manifest(name: &str, hooks: &[String]) -> String {
          [hooks]\n"
     );
     for h in hooks {
-        s.push_str(&format!(
-            "\"{h}\" = {{ bundle = \"core\", required = true }}\n"
-        ));
+        if OBSERVER_HOOKS.contains(&h.as_str()) {
+            s.push_str(&format!(
+                "\"{h}\" = {{ bundle = \"observe\", required = false }}\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "\"{h}\" = {{ bundle = \"core\", required = true }}\n"
+            ));
+        }
     }
     s.push_str(
         "\n# Capabilities gate host methods (SEAM-16 §3.14). The template's hooks read only the context they are\n\
@@ -409,21 +446,69 @@ pub(crate) fn render(
     sdk: Option<&SdkPath>,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
     check_name(name)?;
-    if template != TEMPLATE {
+    let Some(t) = TEMPLATES.iter().find(|t| t.name == template) else {
+        let names: Vec<&str> = TEMPLATES.iter().map(|t| t.name).collect();
         return Err(Failure::new(
             ErrorKind::UnsupportedFeature,
-            format!("unknown template {template:?} (available: {TEMPLATE})"),
+            format!(
+                "unknown template {template:?} (available: {})",
+                names.join(", ")
+            ),
         ));
+    };
+    render_template(t, name, sdk)
+}
+
+/// The crates a rendered `Cargo.toml` may depend on: the two a plugin names (SEAM-01 INV-WS-17, the purity gate's
+/// `PLUGIN_DIRECT`).
+const RENDER_DEPS: [&str; 2] = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+
+/// Every dependency a `Cargo.toml` declares, in any table (`[dependencies]`, `[build-dependencies]`,
+/// `[dev-dependencies]` and their `[target.*]` forms), as (table, crate); `Err` when the text is not TOML.
+fn declared_deps(cargo: &str) -> Result<Vec<(String, String)>, String> {
+    let v: toml::Value = toml::from_str(cargo).map_err(|e| e.to_string())?;
+    const TABLES: [&str; 3] = ["dependencies", "build-dependencies", "dev-dependencies"];
+    let mut out = Vec::new();
+    let mut take = |at: &toml::Value, prefix: &str| {
+        for table in TABLES {
+            if let Some(deps) = at.get(table).and_then(toml::Value::as_table) {
+                for (name, spec) in deps {
+                    // a renamed dependency names its crate in `package`
+                    let krate = spec
+                        .get("package")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(name);
+                    out.push((format!("{prefix}{table}"), krate.to_owned()));
+                }
+            }
+        }
+    };
+    take(&v, "");
+    if let Some(targets) = v.get("target").and_then(toml::Value::as_table) {
+        for (cfg, at) in targets {
+            take(at, &format!("target.{cfg}."));
+        }
     }
+    Ok(out)
+}
+
+/// `render` for one template. Also refuses, as a tool fault, a template whose rendered `Cargo.toml` depends on any
+/// crate but the SDK (XO, 12 Nov 2026: the render's dependency set is the SDK only, whatever a template says).
+fn render_template(
+    t: &Template,
+    name: &str,
+    sdk: Option<&SdkPath>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
     // the template is compiled into the tool: a template that does not fit is a tool fault
-    if MAIN_RS.matches(TEMPLATE_ENTRY).count() != 1 {
+    let entry = t.entry();
+    if t.main_rs.matches(entry.as_str()).count() != 1 {
         return Err(Failure::internal(
             "the template's plugin! entry name is not where the tool expects it",
         ));
     }
-    let hooks = template_hooks(MAIN_RS).map_err(Failure::internal)?;
+    let hooks = template_hooks(t.main_rs).map_err(Failure::internal)?;
     let registry_dep = "nv-stx-plugin-sdk = \"={{sdk_version}}\"";
-    if CARGO_TMPL.matches(registry_dep).count() != 1 {
+    if t.cargo.matches(registry_dep).count() != 1 {
         return Err(Failure::internal(
             "the Cargo.toml template's SDK dependency is not where the tool expects it",
         ));
@@ -435,7 +520,8 @@ pub(crate) fn render(
             s.dir.display()
         ),
     };
-    let cargo = CARGO_TMPL
+    let cargo = t
+        .cargo
         .replace(registry_dep, &dep)
         .replace("{{name}}", name)
         .replace("{{sdk_version}}", SDK_VERSION);
@@ -444,7 +530,21 @@ pub(crate) fn render(
             "the Cargo.toml template has a placeholder the tool does not fill",
         ));
     }
-    let main_rs = MAIN_RS.replace(TEMPLATE_ENTRY, &format!("plugin!(\"{name}\""));
+    let deps = declared_deps(&cargo)
+        .map_err(|e| Failure::internal(format!("the rendered Cargo.toml is not TOML: {e}")))?;
+    if let Some((table, krate)) = deps
+        .iter()
+        .find(|(_, k)| !RENDER_DEPS.contains(&k.as_str()))
+    {
+        return Err(Failure::internal(format!(
+            "the {} template's Cargo.toml declares {krate} in [{table}]; a plugin depends only on the SDK \
+             (INV-WS-17)",
+            t.name
+        )));
+    }
+    let main_rs = t
+        .main_rs
+        .replace(entry.as_str(), &format!("plugin!(\"{name}\""));
     Ok(vec![
         (PathBuf::from("Cargo.toml"), cargo.into_bytes()),
         (PathBuf::from("rust-toolchain.toml"), TOOLCHAIN.to_vec()),
@@ -931,6 +1031,143 @@ mod tests {
         );
     }
 
+    /// WP-D2-01 task 2, CP-008: `plugins/cp-008-derived-output` is the `async-worker` template's render for its
+    /// package name, byte for byte: the author manifest, the descriptor and (until WP-D2-09 grows it into the derived
+    /// output) the source. Its `Cargo.toml` and pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
+    #[test]
+    fn the_cp008_derived_output_is_what_the_async_worker_template_renders() {
+        let name = "nv-stx-cp-008-derived-output";
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-008-derived-output");
+        let f = render(name, ASYNC_WORKER, None).unwrap();
+        for rel in ["nv-stx-plugin.toml", "config.schema.json", "src/main.rs"] {
+            let checked_in = std::fs::read(dir.join(rel)).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&checked_in).unwrap(),
+                file(&f, rel),
+                "plugins/cp-008-derived-output/{rel} differs from the async-worker template's render"
+            );
+        }
+    }
+
+    /// The `async-worker` template: the same five files as the default, one `object.committed` observer listed as
+    /// optional in its own bundle, no capability, the plugin's name in `plugin!` and the shared toolchain pin. The
+    /// expected manifest line is written by hand from SEAM-16 §3.10.4 (async optional), not computed by the code.
+    #[test]
+    fn the_async_worker_template_renders_an_optional_observer() {
+        let f = render("demo-derive", ASYNC_WORKER, None).unwrap();
+        let names: Vec<_> = f
+            .iter()
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Cargo.toml",
+                "rust-toolchain.toml",
+                "src/main.rs",
+                "nv-stx-plugin.toml",
+                "config.schema.json"
+            ]
+        );
+        assert_eq!(
+            template_hooks(TEMPLATES[1].main_rs).unwrap(),
+            ["object.committed"]
+        );
+        let m = file(&f, "nv-stx-plugin.toml");
+        assert!(
+            m.contains("\n\"object.committed\" = { bundle = \"observe\", required = false }\n")
+        );
+        assert!(!m.contains("required = true"));
+        assert!(m.contains("name      = \"demo-derive\""));
+        assert!(m.contains("request = []"));
+        let main = file(&f, "src/main.rs");
+        assert!(main.contains("nv_stx_plugin_sdk::plugin!(\"demo-derive\", derive_on_commit);"));
+        assert!(!main.contains("\"async-worker\""));
+        assert!(main.contains("#![forbid(unsafe_code)]"));
+        let cargo = file(&f, "Cargo.toml");
+        assert!(
+            cargo.contains("name = \"demo-derive\"")
+                && cargo.contains("nv-stx-plugin-sdk = \"=0.1.0\"")
+        );
+        assert_eq!(f[1].1, TOOLCHAIN);
+        assert_eq!(
+            f[1].1,
+            std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/templates/async-worker/rust-toolchain.toml"
+            ))
+            .unwrap()
+        );
+        assert_eq!(f[4].1, CONFIGLESS_SCHEMA);
+        // the default template is unchanged by the second one
+        let d = render("demo-derive", TEMPLATE, None).unwrap();
+        assert!(
+            file(&d, "nv-stx-plugin.toml")
+                .contains("\"put.admit\" = { bundle = \"core\", required = true }")
+        );
+    }
+
+    /// The render's dependency set is the SDK only (XO, 12 Nov 2026). ALLOW: every template, in the registry and the
+    /// path form, renders a `Cargo.toml` whose only dependency is nv-stx-plugin-sdk. DENY (falsification): a template
+    /// whose `Cargo.toml` adds nv-stx-kernel (normal), nv-stx-types (build), nv-stx-testkit (a target-specific dev
+    /// edge) or a renamed internal crate is refused as a tool fault, and nothing is rendered.
+    #[test]
+    fn the_render_depends_only_on_the_sdk_and_refuses_a_template_that_does_not() {
+        let sdk = SdkPath {
+            dir: PathBuf::from("/x/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/x/Cargo.lock"),
+        };
+        for t in &TEMPLATES {
+            for form in [None, Some(&sdk)] {
+                let f = render("demo-deps", t.name, form).unwrap();
+                let deps = declared_deps(file(&f, "Cargo.toml")).unwrap();
+                assert_eq!(
+                    deps,
+                    [("dependencies".to_owned(), "nv-stx-plugin-sdk".to_owned())],
+                    "{}",
+                    t.name
+                );
+            }
+        }
+        let base = TEMPLATES[1].cargo;
+        for (extra, krate, table) in [
+            (
+                "\n[dependencies.nv-stx-kernel]\npath = \"../k\"\n",
+                "nv-stx-kernel",
+                "dependencies",
+            ),
+            (
+                "\n[build-dependencies]\nnv-stx-types = { path = \"../t\" }\n",
+                "nv-stx-types",
+                "build-dependencies",
+            ),
+            (
+                "\n[target.'cfg(unix)'.dev-dependencies]\nnv-stx-testkit = { path = \"../tk\" }\n",
+                "nv-stx-testkit",
+                "target.cfg(unix).dev-dependencies",
+            ),
+            (
+                "\n[build-dependencies]\nsdk-ish = { package = \"nv-stx-types\", path = \"../t\" }\n",
+                "nv-stx-types",
+                "build-dependencies",
+            ),
+        ] {
+            let cargo: &'static str = Box::leak(format!("{base}{extra}").into_boxed_str());
+            let bad = Template {
+                name: ASYNC_WORKER,
+                cargo,
+                main_rs: TEMPLATES[1].main_rs,
+            };
+            let e = render_template(&bad, "demo-deps", None).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Internal, "{krate}");
+            assert!(
+                e.detail.contains(&format!("declares {krate} in [{table}]")),
+                "{krate}: {}",
+                e.detail
+            );
+        }
+    }
+
     #[test]
     fn renders_the_five_files_from_the_template() {
         let f = render("demo-check", TEMPLATE, None).unwrap();
@@ -987,7 +1224,7 @@ mod tests {
         let m = file(&f, "nv-stx-plugin.toml");
         // independent oracle: the hooks the template is known to declare
         assert_eq!(
-            template_hooks(MAIN_RS).unwrap(),
+            template_hooks(TEMPLATES[0].main_rs).unwrap(),
             ["put.admit", "head.admit"]
         );
         assert!(m.contains("\"put.admit\" = { bundle = \"core\", required = true }"));
@@ -1031,7 +1268,7 @@ mod tests {
             assert!(check_name(good).is_ok(), "{good:?}");
         }
         assert_eq!(
-            render("demo", "async-worker", None).unwrap_err().kind,
+            render("demo", "c-worker", None).unwrap_err().kind,
             ErrorKind::UnsupportedFeature
         );
         assert_eq!(
