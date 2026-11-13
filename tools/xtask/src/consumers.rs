@@ -457,9 +457,15 @@ mod tests {
             pkgs.is_empty() && unowned == ["Cargo.lock"],
             "{pkgs:?} {unowned:?}"
         );
+        // S3.13: the hosted CP-007 run is a root-workspace consumer (nv-stx-storage's closure), so the root lockfile
+        // reaches it too.
         assert_eq!(
             ids,
-            ["s3-put-get-head-delete", "s3-two-namespace-isolation"]
+            [
+                "cp-007-hosted",
+                "s3-put-get-head-delete",
+                "s3-two-namespace-isolation"
+            ]
         );
         let (_, _, ids) = pick(&["plugins/Cargo.lock"]);
         assert_eq!(
