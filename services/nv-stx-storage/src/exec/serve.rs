@@ -5790,6 +5790,14 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
+        // q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE): only a start naming exactly one storage node
+        // answers a Complete one-sync; none, unknown or more than one takes two-sync, decided before anything is written
+        if !super::complete_sync::one_sync_single_holder(
+            self.host.source.window_source().map(|(holders, _)| holders),
+        ) {
+            ack.fell_back();
+            return two_sync();
+        }
         // SEAM-21 INV-ADM-02: a limited bucket's Complete is charged in its own transaction, so it takes two-sync
         // (`complete_sync::one_sync_unlimited`); decided before anything is written
         let scope = *a.ctx.scope();
