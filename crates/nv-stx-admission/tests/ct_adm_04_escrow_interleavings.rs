@@ -9,6 +9,7 @@
 //! order of steps from many concurrent requests is a random serial schedule.
 //!
 //! The PRNG is a fixed-seed splitmix64, so every failure reproduces from the seed it prints.
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use nv_stx_admission::escrow::{
     EscrowRefusal, ShardCounts, commit_reserved, fits, free, net_delta, release, reserve,
