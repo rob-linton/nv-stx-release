@@ -1040,7 +1040,8 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
         // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
         (DomainClass::Administrative, Some(t), None)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose() == ScopePurpose::ClusterBootstrap =>
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
         {
             if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
                 ([0u8; 16], [0u8; 16])
