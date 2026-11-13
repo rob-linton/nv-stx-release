@@ -1,15 +1,32 @@
 //! The preset → BOM binding the agent's preflight reads (SEAM-19 §3.27, §3.8; 0.29).
 //!
 //! `node.toml` `resources.preset` selects `<name>@<revision>`; the agent reads
-//! `/usr/lib/nv-stx/core/share/presets/<name>@<revision>.json` (§3.9). This version reads and checks exactly three
-//! members of that `ResourcePreset` file: `schema`, `id` and `bom`. Every other member (slices, reserves, budgets) and
-//! `check_fit` belong to the §3.8 slice, which validates the full schema; they are not read here.
+//! `/usr/lib/nv-stx/core/share/presets/<name>@<revision>.json` (§3.9). [`PresetBinding`] reads exactly three members
+//! of that `ResourcePreset` file: `schema`, `id` and `bom`. The full record of §3.8 (the budget block: card totals,
+//! platform baseline, reserves, slices and unit budgets) is [`ResourcePreset`], read strictly against
+//! `schemas/config/resource-preset.v1.schema.json`, and [`check_fit`] is its fit check (rules 1-7, `DEP_PRESET_UNFIT`).
 
 use std::fmt;
 
 use serde_json::Value;
 
 use crate::bom::is_lower_hex_64;
+
+mod fit;
+mod model;
+
+pub use fit::{
+    AGENT_MEMORY_FLOOR_BYTES, AGENT_TASKS_FLOOR, FitFailure, FitOutcome, FitRule, FitSummary,
+    Observed, PresetUnfit, REGISTERED_HARD_CAP_BYTES, check_fit, needs_worker_pool, provider_unit,
+    required_units, units,
+};
+pub use model::{
+    AcceleratorBudget, AcceleratorKind, BaselineMeasurement, Budget, CardTotals, CpuSet,
+    MAX_ACCELERATORS, MAX_BASELINE_SERVICES, MAX_ID, MAX_SAFE_INTEGER, MAX_SERVICE_NAME,
+    MAX_SLICES, MAX_TEXT, MAX_UNITS_PER_SLICE, MAX_WEIGHT, PlacementProfile, PlatformBaseline,
+    PresetStatus, RegisteredBudget, Reserves, ResourcePreset, SliceBudget, UnitBudget,
+    WorkerLimits, WorkerPoolBudget, cpu_list, is_slice_name, is_unit_name,
+};
 
 /// The preset record's schema tag.
 pub const SCHEMA: &str = "nv-stx.resource-preset.v1";
@@ -33,10 +50,12 @@ pub enum PresetFileError {
         /// The value found, if it was a string.
         found: Option<String>,
     },
-    /// `id` is absent or not a string.
+    /// `id` is absent or not a string ([`ResourcePreset::from_json`]: or not `<name>@<revision>`).
     Id,
     /// `bom` is absent or not 64 lowercase hex digits.
     Bom,
+    /// The full record breaks the schema or a rule it cannot state ([`ResourcePreset::from_json`] only).
+    Invalid(String),
 }
 
 impl fmt::Display for PresetFileError {
@@ -45,8 +64,9 @@ impl fmt::Display for PresetFileError {
             Self::Syntax(m) => write!(f, "not a preset record: {m}"),
             Self::Schema { found: Some(s) } => write!(f, "schema {s:?} is not {SCHEMA:?}"),
             Self::Schema { found: None } => write!(f, "schema must be {SCHEMA:?}"),
-            Self::Id => f.write_str("`id` must be a string"),
+            Self::Id => f.write_str("`id` must be a `<name>@<revision>` string"),
             Self::Bom => f.write_str("`bom` must be 64 lowercase hex digits"),
+            Self::Invalid(m) => write!(f, "not a valid resource preset: {m}"),
         }
     }
 }
