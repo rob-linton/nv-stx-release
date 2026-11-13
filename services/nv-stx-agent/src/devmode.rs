@@ -45,7 +45,9 @@
 //! - **Armed failpoints** (WP-D1-11): the state holds the card's in-memory failpoint registry
 //!   ([`crate::mgmt::console::faults`]). Every durable transition clears it under the write lock, and
 //!   `dev.faults.arm` arms only under the read lock after checking `Development` at the request's epoch, so no fault
-//!   outlives the mode or epoch it was armed in. The registry's own lock is taken after the state's.
+//!   outlives the mode or epoch it was armed in. The registry's own lock is taken after the state's, and (S2.13) after
+//!   the journal's when a `mgt.journal.*` point consults it: it is always the innermost lock, never held while taking
+//!   another.
 //!
 //! **Preconditions** (SEAM-17 §3.18.2's eight names). Only `dedicated_card` has a live source in this build (the
 //! node.toml declaration read at start). Each other check rests on a stated build fact, given beside it:
@@ -311,8 +313,9 @@ pub(crate) struct DevMode {
     agent: Mutex<Option<Arc<AgentIdentity>>>,
     /// The armed failpoints (WP-D1-11; per SEAM-17 §3.18.6 "disarmed on … mode change or core restart"): process
     /// memory, so a restart starts empty; every transition clears it under the state's write lock, and
-    /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`.
-    faults: FaultRegistry,
+    /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`. Shared
+    /// (S2.13) with the host journal's `mgt.journal.*` failpoints in a `dev-failpoints` build.
+    faults: Arc<FaultRegistry>,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -381,7 +384,7 @@ impl DevMode {
             dev_identity,
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
-            faults: FaultRegistry::default(),
+            faults: Arc::default(),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -678,6 +681,13 @@ impl DevMode {
     #[cfg(any(test, feature = "dev-failpoints"))]
     pub(crate) fn faults(&self) -> &FaultRegistry {
         &self.faults
+    }
+
+    /// The same registry, shared with the host journal's `mgt.journal.*` points (S2.13: the agent hands it to its
+    /// [`crate::journal::store::Store`] at start). Only in a `dev-failpoints` build.
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn faults_handle(&self) -> Arc<FaultRegistry> {
+        Arc::clone(&self.faults)
     }
 
     /// Drops the failpoints the development session `dev_session` armed (`dev.workspace.reset|reseed`, which calls
