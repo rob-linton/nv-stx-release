@@ -302,6 +302,59 @@ fn ct_auz_62_identity_mapping_token_verifies_only_for_its_namespace_and_operatio
     );
 }
 
+/// S4.7 (WP-D3-07): the PutFolderSecurity token (target `FolderSecurity`, wire tag 5, operation 69; the reference's
+/// `token-kcap-folder-put`). PRESERVE: it verifies for exactly its request. DENY at step 5: another namespace, another
+/// folder-security operation, the identity-mapping target or operation; and the identity-mapping token never verifies
+/// as a folder-security one.
+#[test]
+fn ct_auz_62_folder_security_token_verifies_only_for_its_namespace_and_operation() {
+    const PUT_FOLDER_SECURITY: u16 = 69;
+    const DELETE_FOLDER_SECURITY: u16 = 71;
+    const PUT_IDENTITY_MAPPING: u16 = 65;
+    let t = vector("token-kcap-folder-put");
+    let f = BucketAdminTarget::FolderSecurity;
+    let body = check(&t, 2, &f, PUT_FOLDER_SECURITY).expect("verifies for its request");
+    assert_eq!(body.binding.target, BucketAdminTarget::FolderSecurity);
+    assert_eq!(body.binding.operation, OperationCode(PUT_FOLDER_SECURITY));
+    assert_eq!(body.ops, CapOps::BUCKET_ADMIN);
+    for (ns, target, op, why) in [
+        (12, f.clone(), PUT_FOLDER_SECURITY, "another namespace"),
+        (
+            2,
+            f.clone(),
+            DELETE_FOLDER_SECURITY,
+            "another folder operation",
+        ),
+        (
+            2,
+            BucketAdminTarget::IdentityAdmin,
+            PUT_FOLDER_SECURITY,
+            "the identity-mapping target",
+        ),
+        (
+            2,
+            f.clone(),
+            PUT_IDENTITY_MAPPING,
+            "the identity-mapping operation",
+        ),
+    ] {
+        assert_eq!(
+            code(check(&t, ns, &target, op)),
+            AuthError::CapabilityInvalid,
+            "{why}"
+        );
+    }
+    assert_eq!(
+        code(check(
+            &vector("token-kcap-identity-put"),
+            2,
+            &f,
+            PUT_FOLDER_SECURITY
+        )),
+        AuthError::CapabilityInvalid
+    );
+}
+
 /// S1.14 task 3: the CreateTenantPrincipal token (target `CreatePrincipal`, wire tag 3, operation 55; the reference's
 /// `token-kcap-principal-create`). PRESERVE: it verifies for exactly its request, and its binding names the namespace
 /// and nothing else. DENY at step 5: the same token for another namespace, for CreateBucket's operation or target, or

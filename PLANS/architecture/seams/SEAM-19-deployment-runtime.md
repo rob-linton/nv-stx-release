@@ -10,8 +10,8 @@
 | nv-stx services and tools involved | Every nv-stx runtime component is deployed, supervised, configured and budgeted under this seam. **Producers/enforcers:** `nv-stx-agent` with its built-in management host (the one resident core process; owner of the host installation journal, development-mode state machine, role lifecycle, footprint reporting, and the lazily launched privileged helper/updater oneshots); the off-card builder (`cargo xtask dist`, SEAM-01) and `nv-stx-plugin pack` (artifact producers). **Supervised processes:** `nv-stx-lb`, `nv-stx-storage` (with the extension host and its isolated plugin workers and configuration preview workers), `nv-stx-kms` (dedicated KMS cards, or a separate development process), `nv-stx-verifier` (device verifier and service-admission workers; name confirmed by the product owner 31 Oct 2026, not named by the architecture), `nv-stx-console` (headless console and PDK console backend; name confirmed by the product owner 31 Oct 2026, not named by the architecture), trusted provider processes (CP-023 administration, CP-020 rack telemetry publisher and 1 Hz baseline, CP-005 backup, CP-006 telemetry export, authentication providers, SEAM-26 NVIDIA adapters `nv-stx-provider@nvi-NN-<name>`). **Tools:** `nv-stxctl` (local enable/disable, `development enable/disable`, `console register`, footprint and status inspection), `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (deploy through the production path, read mode/epoch and supervision state), the Claude Code `nv-stx-dev-*` skills (SSH/OS recovery that must discover the published supervision profile). **Third parties under this seam's process model:** systemd and the OS package manager, TiKV and PD (shared metadata), HAProxy when it runs on a BlueField, and the pre-existing NVIDIA/OEM platform services (OVS, DOCA Telemetry Service, DMS, kubelet) as the protected platform baseline |
 | Owning crates | `crates/nv-stx-config/` (L1: config schema, layering, paths, resource presets, helper request, BOM record; `devmode::NodeMode` and the readiness record types `readiness::{NodeReadiness, RoleReadiness, RoleDesired, ProcessState, DataReady, AdmissionView, FootprintState}`, homed at L1 so L1/L2 consumers can use them: SEAM-13 §3.3, SEAM-17 §3.18.3, SEAM-11 OD-TOP-25 (a); brief §4); `crates/nv-stx-runtime/` (L4: shared service main, panic policy, signals, `sd_notify`, supervisor channel, readiness behaviour, re-exporting the `nv-stx-config` readiness types; proposed by SEAM-01 §3.1); `crates/nv-stx-package/` (artifact container, digests, signature envelope, trust policy, verification policy and records; co-owned with SEAM-16, which owns the extension sections of the manifest, SEAM-01 §3.4); agent modules `services/nv-stx-agent/src/{journal,devmode,lifecycle,supervisor,footprint,upgrade,hardening,bom}/` and the helper binary `services/nv-stx-agent/src/bin/nv-stx-helper.rs` (proposed); `packaging/` (systemd units, `sysusers.d`/`tmpfiles.d`, core-only `.deb` recipe; proposed top-level directory, OD-DEP-19) |
 | Consuming crates/services | `services/nv-stx-agent/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`; `crates/nv-stx-extension/` (worker spawn placement, cgroup and UID rules, `PackageVerifier` use), `crates/nv-stx-mgmt-api/` (upgrade, footprint, readiness, mode status resources; `NodeMode` through the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`, SEAM-01 §3.3), `crates/nv-stx-console-proto/` (artifact digests and kinds in transfer), `crates/nv-stx-identity/` (identity key location, credential rotation at re-entry, `NodeMode`), `crates/nv-stx-telemetry/` (log/audit locations and budgets), `crates/nv-stx-admission/` (preset budgets, rendered `ResourceEnvelope` values), `crates/nv-stx-topology/` (instance tags from bootstrap config, per-role readiness record), `crates/nv-stx-net/` (bind addresses), `crates/nv-stx-kms-core/` (state directory), `crates/nv-stx-transport/` and `crates/nv-stx-rpc/` (socket paths), `crates/nv-stx-nvidia/` (memlock/hugepage limits); `providers/cp-0xx-*`; `plugins/*` (artifact format); `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tools/xtask/`; `tests/scenarios/` |
-| Machine-readable schemas | `schemas/config/node-bootstrap.v1.schema.json`, `schemas/config/presets/*.toml`, `schemas/formats/artifact-container.v1.md`, `schemas/formats/artifact-manifest.v1.schema.json`, `schemas/formats/dsse-artifact-statement.v1.schema.json`, `schemas/formats/trust-policy.v1.schema.json`, `schemas/formats/verification-record.v1.schema.json`, `schemas/formats/fixtures/{artifact,host-journal}/`, `schemas/records/dep/host-journal-dep.v1.cddl` (DEP's host-journal payloads: `0x8041`, §3.18.1, since 0.23; `0x8042`, §3.18.3; `0x8002`, §3.20, since 0.44), `schemas/telemetry/footprint-report.v1.schema.json` (shared with SEAM-18), `schemas/errors/dep.v1.toml` (shared with SEAM-20) (all to be created) |
-| Planned schemas (created with the code that first needs them) | `schemas/config/effective-config.v1.schema.json`, `schemas/config/resource-preset.v1.schema.json`, `schemas/config/supervision-profile.v1.schema.json`, `schemas/config/helper-request.v1.schema.json`, `schemas/config/platform-bom.v1.schema.json`, `schemas/formats/host-journal.v1.md`, `schemas/records/dep/{devmode,core-upgrade,installation,card-hardening}.v1.schema.json`, The supervisor channel's message schema is SEAM-17's `schemas/rpc/mgmt/v1/service-control.proto` (§3.7) |
+| Machine-readable schemas | `schemas/config/node-bootstrap.v1.schema.json`, `schemas/config/resource-preset.v1.schema.json` (the §3.8 `ResourcePreset`, since #2103; the shipped presets are JSON at `share/presets/<name>@<revision>.json`), `schemas/config/presets/*.toml` (the EC2 device mapping file, §3.28.4), `schemas/formats/artifact-container.v1.md`, `schemas/formats/artifact-manifest.v1.schema.json`, `schemas/formats/dsse-artifact-statement.v1.schema.json`, `schemas/formats/trust-policy.v1.schema.json`, `schemas/formats/verification-record.v1.schema.json`, `schemas/formats/fixtures/{artifact,host-journal}/`, `schemas/records/dep/host-journal-dep.v1.cddl` (DEP's host-journal payloads: `0x8041`, §3.18.1, since 0.23; `0x8042`, §3.18.3; `0x8002`, §3.20, since 0.44), `schemas/telemetry/footprint-report.v1.schema.json` (shared with SEAM-18), `schemas/errors/dep.v1.toml` (shared with SEAM-20) (all to be created) |
+| Planned schemas (created with the code that first needs them) | `schemas/config/effective-config.v1.schema.json`, `schemas/config/supervision-profile.v1.schema.json`, `schemas/config/helper-request.v1.schema.json`, `schemas/config/platform-bom.v1.schema.json`, `schemas/formats/host-journal.v1.md`, `schemas/records/dep/{devmode,core-upgrade,installation,card-hardening}.v1.schema.json`, The supervisor channel's message schema is SEAM-17's `schemas/rpc/mgmt/v1/service-control.proto` (§3.7) |
 | Architecture sources | MVP §1 (L6-L22, L36-L40, L48-L50), §2 (L56-L57), §3 (L80-L82, L155-L283), §4 (L288-L314, L343), §5 (L355-L367), §6 (L391-L397, L428-L440), §10 (L663-L682, L720-L724), §11 (L762, L783-L788, L814), §12 (L822-L866, L908, L934-L938, L956), §15 (L1017-L1081), §16 (L1141-L1195), §17 (L1199-L1208), §18 (L1221, L1230-L1237, L1243-L1249, L1282-L1291, L1299, L1309-L1310, L1316-L1364), §19 (L1370-L1408), §20 (L1416-L1420, L1448, L1530-L1546), §21 (L1556-L1584), §22 (L1592-L1674), §23 (L1678-L1756); ADMIN §1 (L17), §1.1 (L21-L46), §1.2 (L50-L54), §1.3 (L58-L74), §3 (L95-L106), §4 (L140), §5.2 (L196-L202), §8 (L256), §9.3 (L295-L307), §9.4 (L313-L322), §9.5 (L328-L346), §9.7 (L360-L368); PDE §1-§8 (L11-L176); DIST §1-§6 (L9-L155); CPD intro (L9-L31), §1 (L35-L61), §4 (L162-L183), §6 (L249-L277); MKT §1 (L21-L35), §2 (L65-L66), §3 (L74-L129), §5 (L169-L188), §13 (L628, L661), §16 (L712-L724), §17 (L741-L776); PCFG §1 (L13-L15), §2 (L38), §3 (L56-L81), §7 (L193-L213); COV §2 (L33-L62), §3 (L75-L91), §5 (L136-L148); NVI §1-§6 (L9-L179); CONF §1 (L15-L23), §5.6 (L247), §12 (L465), §15.1 (L621); CHECK (L98, L218, L228); FUTURE-FEATURES (L207); FUTURE-AI-DATA-CENTER-PLAN §3 (L45); brief §6 (dev-card facts) |
 
 ## 1 Purpose and boundary
@@ -1006,6 +1006,39 @@ aggregate card total (NVI §4 L144):
    a simulated, off-card or host-resident runtime and never moves metadata off the DPU [ARCH] (PDE §2 L25;
    MKT §11 L513; MVP §6 L391).
 
+[PROPOSED] (#2103 97d9ab739, S1.4 WP-D0-04 pieces 1-2, lane nv-stx3; SEAM-19 owner rulings, 13 November 2026) **As
+built.**
+- **The record.** `nv_stx_config::preset::ResourcePreset` reads a preset strictly against
+  `schemas/config/resource-preset.v1.schema.json`. Every object is closed. There is no duplicate key, no `null`, and
+  every integer is at most 2^53-1.
+- **How it differs from the sketch above.**
+  - The budget block (`card`, `platform_baseline`, `reserves`, `slices`) is present whole or absent.
+  - `card` holds card totals: `cpus`, `ram_bytes`, `registered_memory_ceiling_bytes`, `os_memlock_limit_bytes`,
+    `hugepages_2m`, `nic_queues`. It is not a card-match pattern.
+  - A unit may carry `registered` (`pool_bytes`, `secret_arena_bytes`, `concurrent_windows`, `bytes_per_window`,
+    `transform_scratch_bytes`, `repair_reserve_bytes`) and `worker_pool`, which sits on the storage unit.
+  - A unit budget may be slice-level: it sits in its own slice.
+  - Top-level `cpu_separation` (rule 3) and `evidence`, which is present exactly when `status` is not `proposed`.
+- **The fit check.** `check_fit` is pure and evaluates rules 1-7, reporting every failure (rule 8) as
+  `DEP_PRESET_UNFIT`.
+  - **Unbudgeted presets.** A preset without the budget block is `Unbudgeted`: not evaluated and never a pass. Only
+    the `empty-core` profile may be unbudgeted; any other profile without a budget fails rule 7.
+  - **Separation.** `cpu_separation` needs the completion and metadata units pinned to CPU sets.
+  - **Floors [PROPOSED].** With a data role, both reserves are above 0 (rule 5). The agent's `memory_max_bytes` is at
+    least 128 MiB (the §3.23 idle target) and its `tasks_max` at least 64, the shipped unit's value (rule 6;
+    `AGENT_MEMORY_FLOOR_BYTES`, `AGENT_TASKS_FLOOR`).
+  - **Registered cap.** The nv-stx-lb plus nv-stx-storage registered cap is the code constant
+    `REGISTERED_HARD_CAP_BYTES` = 512 MiB, copied from SEAM-09 §8. The owner's view is that it belongs in a preset
+    field; that needs the SEAM-09 owner.
+  - **Memlock source.** Rule 2 checks each unit's `memlock_bytes` against the preset's
+    `card.os_memlock_limit_bytes`, which records the BOM's value. The fsp01 r3 BOM's `memlock_login_shell_kib`
+    (4,094,592 KiB) is the login shell's `RLIMIT_MEMLOCK`, a proxy, unmeasured for units.
+  - **Not yet summed.** SEAM-26 vendor-service budgets (`NVP_INTEGRATION_UNFIT`) and worker-pool CPU.
+- **At the agent (§3.12).** The agent's preflight runs the check against the node's MemTotal and online CPUs. An
+  unfit preset stops the start before READY with exit 78 and `DEP_PRESET_UNFIT` (`lifecycle/preset.rs`). Exit 78 is
+  INTERIM: the target refuses the roles with `DEP_PRESET_UNFIT` while management stays up, except that an unfit agent
+  or management budget (rules 5 and 6) stays exit 78.
+
 Provider unit budgets [PROPOSED]: the `UnitBudget` of a `nv-stx-provider@<instance>` unit is rendered from its
 descriptor's `budget.per_instance` for an NVIDIA adapter (SEAM-26 §3.11, OD-NVP-18) and from the manifest
 `resources` (§3.14) for every other provider; it counts in the fit check like any other unit and outside the core
@@ -1194,7 +1227,7 @@ Kinds of configuration [PROPOSED]:
 | Node bootstrap | TOML (OD-DEP-11) | `/etc/nv-stx/node.toml` | Operator or provisioning image | `nv-stx-agent`, `nv-stxctl` |
 | Desired state (signed, versioned) | JSON over the management API | Host journal (node-local scope) or the installed product backend (cluster scope) | SEAM-17/SEAM-23 delivery | `nv-stx-agent` |
 | Effective role configuration | Canonical JSON (RFC 8785), schema per role release | `/var/lib/nv-stx/services/<role>/effective-<gen>.json` | `nv-stx-agent` | the role process |
-| Resource preset | TOML | `schemas/config/presets/*.toml` in releases | Release pipeline | agent fit check |
+| Resource preset | JSON (`schemas/config/resource-preset.v1.schema.json`, since #2103) | `share/presets/<name>@<revision>.json` in the core package (`packaging/core/share/presets/`) | Release pipeline | agent preflight and fit check (§3.8, §3.27) |
 | Third-party config (TiKV, PD, HAProxy) | Native format rendered from typed config | `/var/lib/nv-stx/services/<svc>/` | agent | third-party process |
 
 Bootstrap file (keys from the [ARCH] example configuration shape, MVP §11 L783-L788):
@@ -1659,12 +1692,43 @@ Statement v1 with one subject whose `digest.sha256` is the artifact digest's hex
 naming `runDetails.builder.id` and `buildDefinition.externalParameters.{source_repository, source_revision}`. The
 trust timestamp is never shipped inside an `.nvx`; the trust route accepts it into `TrustPolicy.freshness`.
 
+[PROPOSED] (#2158 13c989b41 and #2166 df1ea123f, lane nv-stx3, F3 of #2150; SEAM-19 owner conditions, 13 November
+2026) **Freshness only from a trust-root-signed timestamp** (INV-DEP-11). `TrustPolicy.freshness`, the revocation
+state step 12 judges, changes through the two trust PUT routes only with a verified trust timestamp, and on those
+routes its `sequence` never goes back.
+- **Carriage.** Both trust PUT routes, the card's `PUT /v1/system/trust` (SEAM-17 §3.12) and the console's `S/trust`
+  (SEAM-23 §3.16.4), take the envelope in the header `X-Nv-Stx-Trust-Timestamp` as unpadded base64url.
+- **Recovery is not covered.** The node-root break-glass verb `POST /local/v1/trust/reprovision` (`nv-stxctl trust
+  reprovision`, `PackageHost::reprovision_trust` in `services/nv-stx-agent/src/mgmt/package.rs`) replaces the whole
+  policy, `freshness` included, with no timestamp and no `sequence` check: only parse, admissibility, an unchanged
+  class and a higher generation. A node root reprovisioning from an older policy file can therefore roll `freshness`
+  and its revocation lists back; it is node-root authorised, the same model as rotation below.
+- **Verification.** `nv_stx_package::trust::verify_trust_timestamp(envelope, roots)` requires:
+  - the exact `payloadType`;
+  - every signature by a listed root, verifying over PAE (an unknown key or a bad signature refuses the envelope);
+  - the strict `nv-stx.trust-timestamp.v1` body, with unknown members refused.
+- **Acceptance.** The verified block must equal the policy's `freshness`, and its `sequence` must be above the stored
+  one (`DEP_ROLLBACK_REFUSED`).
+- **Which roots.** A changed block verifies against the STORED policy's roots. A rotation is therefore two PUTs: the
+  new roots with `freshness` unchanged, then the new root's timestamp.
+- **Clock.** The +300 s `issued_at_s` bound applies on qualified trusted time. Without it, only that bound is skipped,
+  with a WARN and the audit clock `unqualified`.
+- **Re-signing.** `tools/signing/nvx-sign.py timestamp` re-signs a policy's timestamp with its key set's root
+  (`packaging/trust/SIGNING-ROOTS.md`, "Freshness re-sign").
+
+[PROPOSED] (operator ruling M1, 13 November 2026) **The trust model.** Trust-root rotation is node-admin authorised:
+the two-step PUT that replaces the roots is a node-admin action, as setting the trust policy already is. The trust
+timestamp (`X-Nv-Stx-Trust-Timestamp`) guards against replay and rollback of an older trust snapshot. It does not guard
+against a hostile node admin, who can rotate to roots of their own and sign their own freshness. **Recorded future
+hardening (no code today, no OD number):** cross-signed rotation, in which the old roots sign the new ones.
+
 [PROPOSED] (#1613, WP-D3-29 task 3; rulings of lane nv-stx3 as SEAM-19 co-owner; on main at c7baa7276) A `profile`
 artifact's pins are its manifest `dependencies[]` entries (§3.14 table: name, `artifact_kind`, `artifact_digest`);
 `nv-stxctl plugins import-dir` matches every bundled `.nvx` against them by digest, name and kind (SEAM-23 §3.16).
-The trust timestamp envelope has no card route of its own: `PUT /v1/system/trust` takes a whole `TrustPolicy`, so a
-card-direct offline bundle's envelope is shape-checked by the CLI and not sent, and the card's step 12 freshness check
-runs against the policy already in force.
+The trust timestamp envelope has no card route of its own. `PUT /v1/system/trust` takes it only as the
+`X-Nv-Stx-Trust-Timestamp` header of a whole-`TrustPolicy` PUT (since #2166, above). A card-direct offline bundle's
+envelope is shape-checked by `import-dir` and not sent: its reason line names `nv-stxctl trust update --timestamp`. The
+card's step 12 freshness check runs against the policy already in force.
 
 Algorithms: ECDSA P-256/SHA-256 and Ed25519 through `aws-lc-rs`; ML-DSA-65 reserved as an optional second
 signature [PROPOSED] (OD-DEP-08). Signature bytes: Ed25519 the raw 64 bytes; ECDSA P-256 ASN.1 DER (Cosign-compatible);
@@ -3378,7 +3442,7 @@ pub struct BomLimits {
 | Rule | Tag |
 |---|---|
 | The agent's preflight compares `PlatformFacts` with the BOM bound to the selected preset; a mismatch on card, mode, firmware, BSP/DOCA, kernel, glibc, systemd or cgroup mode fails with `DEP_PLATFORM_UNSUPPORTED` before any role starts | [ARCH] check before installation (PDE §2 L23); check point [PROPOSED] |
-| The BOM bound to the selected preset (0.29): `node.toml` `resources.preset` names `<name>@<revision>`, read from `share/presets/<name>@<revision>.json` (§3.9). This version reads and checks exactly three members, each failing closed with exit 78: `schema` = `nv-stx.resource-preset.v1`; `id` = the selected preset = the file-name stem; `bom` = 64 lowercase hex. The other `ResourcePreset` members and `check_fit` belong to the §3.8 slice and are not read here. The BOM is `share/bom/<bom>.json`. It is accepted only when four values are equal: the file-name stem, the `bom_digest` recomputed over the file (RFC 8785 canonical JSON without the `bom_digest` member, `nv_stx_config::bom::digest_of`; never the file's SHA-256), the file's own `bom_digest` and the preset's `bom`. A BOM outside the canonical subset (a float, an integer beyond 2^53, a string outside printable ASCII, a duplicate key) is refused (78), never normalised. Only then is it read for the preflight. With no preset or BOM shipped, every node exits 78 "preset … not found" | [PROPOSED] |
+| The BOM bound to the selected preset (0.29): `node.toml` `resources.preset` names `<name>@<revision>`, read from `share/presets/<name>@<revision>.json` (§3.9). The binding is three members, each failing closed with exit 78: `schema` = `nv-stx.resource-preset.v1`; `id` = the selected preset = the file-name stem; `bom` = 64 lowercase hex. Since #2103 the whole preset is read strictly as the §3.8 `ResourcePreset` (`schemas/config/resource-preset.v1.schema.json`), and a budgeted one is then put through `check_fit` (§3.8 "As built"). The BOM is `share/bom/<bom>.json`. It is accepted only when four values are equal: the file-name stem, the `bom_digest` recomputed over the file (RFC 8785 canonical JSON without the `bom_digest` member, `nv_stx_config::bom::digest_of`; never the file's SHA-256), the file's own `bom_digest` and the preset's `bom`. A BOM outside the canonical subset (a float, an integer beyond 2^53, a string outside printable ASCII, a duplicate key) is refused (78), never normalised. Only then is it read for the preflight. With no preset or BOM shipped, every node exits 78 "preset … not found" | [PROPOSED] |
 | Probe sources (0.29): std-only reads of world-readable files, no exec, no root, no vendor tool (INV-DEP-43), one snapshot, all missing facts named in one exit 78. Kernel: `/proc/sys/kernel/osrelease`. glibc: the `release version <X.Y>` string, exactly once, in the `libc.so.6` that `/proc/self/maps` names as executable, read up to a hard cap. systemd: the installed version `N` of the one `libsystemd-shared-<N>.so` in `/usr/lib/<multiarch>/systemd/`, not PID 1's. Cgroup mode: the `/proc/mounts` entry mounted exactly at `/sys/fs/cgroup`, `cgroup2` mapped to `cgroup2fs` (`stat -fc %T`'s name, the BOM's source) and any other type passed through verbatim (so it mismatches, 69). More than one candidate is ambiguous (78). §3.27 card facts are read unprivileged by the agent from the card's own files: psid /sys/class/infiniband/mlx5_*/board_id; firmware …/fw_ver (every function must agree; a disagreement is Unreadable); generation hca_type 41692 = bf3, cross-checked against DMI product_name; bsp DMI bios_version (OD-DEP-35 (a)); execution_mode dpu when some /sys/class/net/*/phys_port_name is c<N>pf<M>, else Absent, never nic; part_number DMI product_sku (compared form is the SKU; the platform BOM records that form: fsp01 r3 900-9D3B6-00CV-AA0, VPD form a note only); doca: /opt/mellanox/doca/VERSION, compared exactly. A missing fact is Absent and fails closed. No fact needs root. `cpu_features` is not probed in this version (an empty, documented snapshot, owed) | [PROPOSED] |
 | `PlatformFacts.os` (0.29) is `<ID>-<VERSION_ID>` from `/etc/os-release` (else `/usr/lib/os-release`), values unquoted per os-release(5) and lowercase as os-release(5) requires (an uppercase value is refused (78), never lowercased), and valid under the manifest `target.os` grammar (`nv_stx_package::manifest::valid_target_os`, the one validator). `ID` or `VERSION_ID` given twice is ambiguous (78). It is not a preflight dimension, and it is not the BOM's `os.distribution`. Step 5 compares it with manifest `target.os` exactly, so a wrong form fails closed | [PROPOSED] |
 | Test-only card facts (0.29, part of the sealed `bed-probe-root` scope, SEAM-01 §3.5/§3.14): in a build with that feature only, and only when `--probe-root` was given, the injected prober reads the seven card facts from `<probe-root>/nv-stx-test/card-facts`: `key=value` lines, exactly the keys `part_number`, `psid`, `generation`, `execution_mode`, `firmware`, `bsp`, `doca` (`doca=none` means no DOCA). An unknown key, a malformed line or a missing key is exit 78, and a key given twice is ambiguous (78). The production prober never reads it. Under a probe root every probed path, this file included, is resolved through its symlinks and must stay inside the resolved root (else 78). READY reached on injected facts is process-test evidence only, never card or BOM-preflight evidence: `xtask dist` refuses the feature, and a card run binds to a dist record (SEAM-01 INV-WS-49) | [PROPOSED] |
@@ -3811,7 +3875,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-23 | Provider process crash and removal (including CP-023 and CP-019): agent stays management-ready and can reinstall through the API | real-card |
 | CT-DEP-24 | Restart storage while lb runs and vice versa: the other role is not restarted; DMA is not assumed stopped (FencePending observed when induced) | real-card |
 | CT-DEP-25 | lb drain order: keep-alive close / GOAWAY, bounded interval, capability revocation and DMA fence before identity destruction, `StopReady` content | real-card (HAProxy on the host for functional forwarding) |
-| CT-DEP-26 | Preset fit: unfit combinations rejected with `DEP_PRESET_UNFIT`; platform reserve CPUs never assigned; rendered drop-ins match the preset | unit + real-card |
+| CT-DEP-26 | Preset fit: unfit combinations rejected with `DEP_PRESET_UNFIT`; platform reserve CPUs never assigned; rendered drop-ins match the preset. Status (#2103): the unit half is done (`crates/nv-stx-config/tests/ct_dep_26_preset_fit.rs`); the real-card half and drop-in rendering are open | unit + real-card |
 | CT-DEP-27 | Worker memory/pid/fd/CPU exhaustion contained in its cgroup leaf; management responsive; slot UID not reused until clean | real-card |
 | CT-DEP-28 | Missing provider ⇒ no restart loop; config error exit 78 not restarted; start limit leads to explicit `Failed` | real-card |
 | CT-DEP-29 | Management address absent at start ⇒ `NET_BIND_ADDRESS_ABSENT` reported, wait without wildcard bind; appears later ⇒ bind; no firewall/route change | real-card |

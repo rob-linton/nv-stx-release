@@ -106,7 +106,18 @@ pub fn test_tier_feature(name: &str, feature: &str) -> bool {
     name == "crc-fast" && (feature == "ffi" || feature == "panic-handler")
 }
 
-/// The INV-WS-59 findings of one resolved release graph: every test-tier crate and test-tier feature in it.
+/// First-party test-hook features (SEAM-15 OD-KEY-07 (b)): `nv-stx-secret-mem/test-hooks` exposes the locked arena's
+/// address range, a slot's raw bytes as a heap copy (`raw_slot`) and a slot-to-arena handle, for the memory tests of
+/// nv-stx-kms-core and nv-stx-kms-client, whose `[dev-dependencies]` alone enable it. A shipped graph never holds it.
+/// It is not a `layers.toml` `[mint.dev-only]` seal because `xtask dist --example` audits an example's `normal,dev`
+/// graph with the seals, and the off-card examples (`kms-feasibility`, `kms-client-canary`) legitimately hold it.
+pub fn test_hook_feature(name: &str, feature: &str) -> bool {
+    name == "nv-stx-secret-mem" && feature == "test-hooks"
+}
+
+/// The INV-WS-59 findings of one resolved release graph: every test-tier crate, test-tier feature and first-party
+/// test-hook feature in it. Callers apply it to shipped graphs only: `xtask dist` for a binary (never `--example`) and
+/// `check-deps` for every `[artifacts]` package on every build dist accepts.
 pub fn test_tier_findings(nodes: &[Node]) -> Vec<String> {
     let mut out = Vec::new();
     for n in nodes {
@@ -119,6 +130,13 @@ pub fn test_tier_findings(nodes: &[Node]) -> Vec<String> {
         for feat in n.features.iter().filter(|f| test_tier_feature(&n.name, f)) {
             out.push(format!(
                 "{}/{feat} is resolved (only the test-tier S3 driver's aws-smithy-checksums enables it)",
+                n.name
+            ));
+        }
+        for feat in n.features.iter().filter(|f| test_hook_feature(&n.name, f)) {
+            out.push(format!(
+                "{}/{feat} is resolved (a test hook: raw secret-slot bytes; only the [dev-dependencies] of \
+                 nv-stx-kms-core and nv-stx-kms-client may enable it)",
                 n.name
             ));
         }
@@ -225,5 +243,27 @@ mod tests {
             ])
             .is_empty()
         );
+    }
+
+    /// SEAM-15 OD-KEY-07 (b), the test-hook predicate on shipped graphs. DENY: a graph whose nv-stx-secret-mem
+    /// resolves `test-hooks` (alone or beside `inherited-fd`). ALLOW: nv-stx-secret-mem with no feature (lb, storage)
+    /// or `inherited-fd` (the KMS binary), and a `test-hooks` feature of any other crate.
+    #[test]
+    fn secret_mem_test_hooks_refused_in_a_shipped_graph() {
+        for feats in [&["test-hooks"][..], &["inherited-fd", "test-hooks"][..]] {
+            let f = test_tier_findings(&[node("nv-stx-secret-mem", feats)]);
+            assert_eq!(f.len(), 1, "DENY {feats:?}: {f:?}");
+            assert!(f[0].contains("nv-stx-secret-mem/test-hooks"), "{f:?}");
+        }
+        assert!(
+            test_tier_findings(&[
+                node("nv-stx-secret-mem", &[]),
+                node("nv-stx-kms-client", &[]),
+            ])
+            .is_empty()
+        );
+        assert!(test_tier_findings(&[node("nv-stx-secret-mem", &["inherited-fd"])]).is_empty());
+        assert!(test_tier_findings(&[node("other", &["test-hooks"])]).is_empty());
+        assert!(!test_hook_feature("nv-stx-secret-mem", "inherited-fd"));
     }
 }

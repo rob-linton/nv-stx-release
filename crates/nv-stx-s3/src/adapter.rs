@@ -313,6 +313,17 @@ impl core::fmt::Debug for IdentityMappingView {
     }
 }
 
+/// (S4.7, WP-D3-07) A stored canonical security descriptor as an answer carries it. Its SIDs are tenant data: `Debug`
+/// shows the length only (SEAM-18 INV-TEL-10).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorBytes<'a>(pub &'a [u8]);
+
+impl core::fmt::Debug for DescriptorBytes<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "DescriptorBytes(<len={}>)", self.0.len())
+    }
+}
+
 /// What one committed writer-lock operation hands its caller (S4.6, SEAM-06 §3.13's response fields): the lock's
 /// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire and reconcile only, the token's
 /// 280-character text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
@@ -462,6 +473,20 @@ pub enum SuccessOutcome<'a> {
         /// More mappings may follow the page's last subject.
         truncated: bool,
     },
+    /// `PutFolderSecurity` and `GetFolderSecurity` (S4.7, WP-D3-07, operations 69 and 70; pilot, SEAM-07 text owed in
+    /// the docs PR): `200` with `x-nv-stx-descriptor-generation`, `x-nv-stx-guard-generation` and `Cache-Control:
+    /// no-store`. A put answers with no body, only after storage committed it (or found the same bytes stored); a get
+    /// with the stored canonical descriptor bytes as `application/octet-stream`.
+    FolderSecurity {
+        /// The stored canonical descriptor bytes (a get's body); `None` for a put.
+        descriptor: Option<DescriptorBytes<'a>>,
+        /// The descriptor record's generation, >= 1.
+        descriptor_generation: u64,
+        /// The folder record's guard generation, >= 1.
+        guard_generation: u64,
+    },
+    /// `DeleteFolderSecurity` (S4.7, operation 71): `204` with no body, once the removal committed.
+    DeleteFolderSecurity,
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
     GetBucketPolicy {
         /// The stored document, rendered verbatim.
@@ -967,6 +992,11 @@ impl ErrorTarget {
             S3OperationId::PutIdentityMapping
             | S3OperationId::GetIdentityMapping
             | S3OperationId::DeleteIdentityMapping => S3Resource::Object,
+            // S4.7 (WP-D3-07): a folder-security operation names one exact prefix of a bucket, so an absent record, an
+            // absent bucket and another namespace's bucket are one concealed `NoSuchKey`, never a hint which is absent
+            S3OperationId::PutFolderSecurity
+            | S3OperationId::GetFolderSecurity
+            | S3OperationId::DeleteFolderSecurity => S3Resource::Object,
             S3OperationId::CreateBucket
             | S3OperationId::DeleteBucket
             | S3OperationId::HeadBucket

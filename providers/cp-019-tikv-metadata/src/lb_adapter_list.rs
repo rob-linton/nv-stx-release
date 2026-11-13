@@ -6,7 +6,7 @@
 //! The order, every step before the snapshot refusing without a read:
 //! 1. decode (`ERR_MALFORMED_MESSAGE`);
 //! 2. the acceptance rule of skeleton item (c) (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the context guard kinds (`Folder` is `ERR_FEATURE_DISABLED`);
+//! 3. the context guard kinds (S4.7: a `Folder` guard is re-read like the others);
 //! 4. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it);
 //! 5. the continuation token, opened and bound to this bucket, endpoint generation, principal and query
 //!    (`MD_TOKEN_INVALID` for every mismatch);
@@ -87,7 +87,6 @@ where
     ///   stripe ≥ 16 (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard (before any read).
     /// - `AUZ_TIME_UNTRUSTED`: no trusted time.
     /// - `MD_TOKEN_INVALID`: a continuation token that does not open, or names another bucket, endpoint generation,
     ///   principal or query (before any read).
