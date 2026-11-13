@@ -162,8 +162,8 @@ impl Visit for Fields {
     }
 }
 
-/// Writes `s` as a JSON string literal.
-fn json_str(out: &mut String, s: &str) {
+/// Writes `s` as a JSON string literal (also [`crate::explain`]'s writer).
+pub(crate) fn json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
