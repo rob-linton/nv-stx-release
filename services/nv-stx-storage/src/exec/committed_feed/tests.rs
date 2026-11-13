@@ -353,7 +353,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     });
     s.answers.lock().unwrap().extend([RETRY, TAKEN]);
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000_000);
     fn now() -> u64 {
         NOW.load(std::sync::atomic::Ordering::SeqCst)
@@ -405,7 +405,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         committed(b"k", 0x32, 1).encode().unwrap(),
     );
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     let bare = CommittedFeed::new(
         Box::new(Port(Arc::new(Script::default()))),
         sink.clone(),
@@ -447,7 +447,7 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         );
     }
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     let feed_for = |names: &[&str]| {
         let port = Arc::new(Script {
             package: Some([0xd7; 32]),
@@ -1712,5 +1712,279 @@ mod derived_output {
         assert_eq!(run.delivered, 1);
         assert_eq!(keys(&s), vec![b".nvstx-derived/y.txt".to_vec()]);
         assert_eq!(acked(&mem, &c), 2);
+    }
+}
+
+/// S3.4 (WP-D2-04 slice 1): a port that delivers each event as a job, so its worker heartbeats and checkpoints through
+/// the event's lease, against the real coordinator over the in-memory double. The coordinator's record answers every
+/// step; the feed's own checkpoint and finish are checked against it again, whatever the worker asked or saw (owner
+/// constraint of 12 November 2026).
+mod job_lease {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use nv_stx_metadata::authority::JobKey;
+    use nv_stx_metadata::records::job::{Job, MAX_JOB_PROGRESS_LEN};
+
+    use super::*;
+    use crate::exec::jobs::{LEASE_MS, SKEW_MS};
+
+    const A: [u8; 16] = [0xA1; 16];
+    const B: [u8; 16] = [0xB2; 16];
+
+    /// What the worker does during its invocation, with the lease the port was handed; it returns what each step
+    /// answered.
+    type Act = Box<dyn FnOnce(&dyn JobLease) -> Vec<Result<(), ExtError>> + Send>;
+
+    #[derive(Default)]
+    struct JobScript {
+        act: Mutex<Option<Act>>,
+        answered: Mutex<Vec<Result<(), ExtError>>>,
+        calls: Mutex<u32>,
+    }
+
+    struct JobPort(Arc<JobScript>);
+
+    impl Deliver for JobPort {
+        fn deliver(&self, _ev: &CommittedEvent) -> (Delivery, &'static str) {
+            panic!("a job port is called only through deliver_job")
+        }
+
+        fn takes_job(&self) -> bool {
+            true
+        }
+
+        fn deliver_job(
+            &self,
+            _ev: &CommittedEvent,
+            lease: &dyn JobLease,
+        ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+            *self.0.calls.lock().unwrap() += 1;
+            let act = self.0.act.lock().unwrap().take();
+            if let Some(act) = act {
+                let r = act(lease);
+                self.0.answered.lock().unwrap().extend(r);
+            }
+            // the worker acknowledges the event either way: its answer never decides what the job comes to
+            (Delivery::Delivered, ACK, None)
+        }
+    }
+
+    fn feed(now: fn() -> u64) -> (Arc<CommittedFeed>, Arc<JobScript>) {
+        let s = Arc::new(JobScript::default());
+        let f = CommittedFeed::new(
+            Box::new(JobPort(s.clone())),
+            Arc::default(),
+            crate::stamp::tests::ANY,
+        )
+        .with_jobs(Jobs::with_holder(A, now));
+        (Arc::new(f), s)
+    }
+
+    fn ns_of(c: &RequestContext) -> NsKey {
+        let s = c.scope();
+        (*s.tenant.as_bytes(), *s.namespace.as_bytes())
+    }
+
+    fn job(mem: &Mem, c: &RequestContext, j: nv_stx_types::id::JobId) -> Job {
+        mem.get::<Job>(&scope(c), &JobKey { job: j })
+            .expect("the job row")
+    }
+
+    fn one_event(mem: &Mem) {
+        emitted(
+            mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(b"k1", 0x21, 5).encode().unwrap(),
+        );
+    }
+
+    /// The broker refuses a checkpoint over its bound before the port is asked; the bound is the job record's.
+    #[test]
+    fn the_broker_s_checkpoint_bound_is_the_job_record_s() {
+        assert_eq!(
+            nv_stx_extension::broker::job::MAX_CHECKPOINT,
+            MAX_JOB_PROGRESS_LEN
+        );
+    }
+
+    /// ALLOW: a worker that heartbeats keeps its job `running` past one `LEASE_MS` from the claim: each heartbeat renews
+    /// the lease in the coordinator's record, so a second holder's claim at that time is refused (nothing written), and
+    /// the worker's checkpoint is the job's progress until the feed records the answer and finishes it `succeeded`.
+    #[test]
+    fn a_worker_s_heartbeats_keep_its_job_past_one_lease_and_refuse_a_second_claimer() {
+        static NOW: AtomicU64 = AtomicU64::new(200_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let (f, s) = feed(now);
+        let claimed = Arc::new(Mutex::new(None));
+        {
+            let (mem, c, f, claimed) = (mem.clone(), c.clone(), f.clone(), claimed.clone());
+            *s.act.lock().unwrap() = Some(Box::new(move |lease| {
+                let jid = f.pending_job(ns_of(&c), P, 1).expect("the running job");
+                let mut r = Vec::new();
+                NOW.fetch_add(LEASE_MS / 2, Ordering::SeqCst);
+                r.push(lease.heartbeat());
+                // past the claim's own lease end: only the heartbeat's renewal holds the job now
+                NOW.fetch_add(LEASE_MS / 2 + SKEW_MS + 1, Ordering::SeqCst);
+                r.push(lease.heartbeat());
+                let before = job(&mem, &c, jid);
+                assert_eq!(before.job_state(), Some(JobState::Running));
+                let other = Jobs::with_holder(B, now);
+                let refused = block_on(other.claim(&*mem, &scope(&c), bucket(), jid));
+                assert_eq!(job(&mem, &c, jid), before, "a refused claim writes nothing");
+                *claimed.lock().unwrap() = Some(refused.map(|_| ()).map_err(|e| e.code()));
+                r.push(lease.checkpoint(b"half"));
+                assert_eq!(job(&mem, &c, jid).progress, b"half".to_vec());
+                r
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!(*s.answered.lock().unwrap(), vec![Ok(()), Ok(()), Ok(())]);
+        assert_eq!(
+            *claimed.lock().unwrap(),
+            Some(Err(nv_stx_errors::md::MD_LEASE_FENCED))
+        );
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        let j = job(
+            &mem,
+            &c,
+            f.jobs.as_ref().unwrap().enqueued.lock().unwrap()[0],
+        );
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!((j.fence, j.attempts), (1, 1));
+        assert_eq!(j.progress, ACK.as_bytes().to_vec());
+        assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// Review H1: a job port's page settles one event, so each job's lease steps run under a fresh page scope; two
+    /// events are still both delivered in one pass, in order, each as its own job.
+    #[test]
+    fn a_job_port_delivers_each_event_under_its_own_page() {
+        static NOW: AtomicU64 = AtomicU64::new(205_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        emitted(
+            &mem,
+            P,
+            2,
+            EventClass::ObjectCommitted,
+            committed(b"k2", 0x22, 7).encode().unwrap(),
+        );
+        let (f, s) = feed(now);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried), (2, 0));
+        assert_eq!(*s.calls.lock().unwrap(), 2);
+        assert_eq!(f.jobs.as_ref().unwrap().enqueued.lock().unwrap().len(), 2);
+        assert_eq!(acked(&mem, &c), 2);
+    }
+
+    /// DENY: the job is cancelled (fence + 1) while its worker runs: the worker's next heartbeat and checkpoint answer
+    /// `EXT_LEASE_FENCED` from the coordinator's record and write nothing; the worker still acknowledges, and the feed's
+    /// own checkpoint and finish are refused by the same record, so nothing is written and the cancel is the job's
+    /// recorded outcome. ALLOW: the next pass moves the cursor past it without delivering it again.
+    #[test]
+    fn a_cancel_during_the_invocation_fences_the_worker_and_the_feed_s_finish() {
+        static NOW: AtomicU64 = AtomicU64::new(210_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let (f, s) = feed(now);
+        {
+            let (mem, c, f) = (mem.clone(), c.clone(), f.clone());
+            *s.act.lock().unwrap() = Some(Box::new(move |lease| {
+                let jid = f.pending_job(ns_of(&c), P, 1).expect("the running job");
+                let mut r = vec![lease.heartbeat()];
+                let other = Jobs::with_holder(B, now);
+                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid)).unwrap();
+                let cancelled = job(&mem, &c, jid);
+                r.push(lease.heartbeat());
+                r.push(lease.checkpoint(b"late"));
+                assert_eq!(
+                    job(&mem, &c, jid),
+                    cancelled,
+                    "a fenced step writes nothing"
+                );
+                r
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!(
+            *s.answered.lock().unwrap(),
+            vec![
+                Ok(()),
+                Err(ExtError::LeaseFenced),
+                Err(ExtError::LeaseFenced)
+            ]
+        );
+        assert_eq!((run.delivered, run.retried), (0, 1));
+        let jid = f.jobs.as_ref().unwrap().enqueued.lock().unwrap()[0];
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Cancelled));
+        assert_eq!(j.fence, 2);
+        assert!(
+            j.progress.is_empty(),
+            "nothing the fenced attempt learnt is written"
+        );
+        assert_eq!(acked(&mem, &c), 0);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.recorded), (0, 1));
+        assert_eq!(*s.calls.lock().unwrap(), 1, "never delivered again");
+        assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// §1a (owner constraint): the coordinator's record is the check, not the worker. The lease lapses while a worker
+    /// that never heartbeats runs, and another holder takes the job over (fence 2). The old worker never called, so it
+    /// saw no fence, and still the feed's late checkpoint and finish under fence 1 are refused, nothing of the old
+    /// attempt is written, and the job stays the new holder's.
+    #[test]
+    fn a_late_finish_after_a_takeover_is_refused_without_any_worker_heartbeat() {
+        static NOW: AtomicU64 = AtomicU64::new(220_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let (f, s) = feed(now);
+        {
+            let (mem, c, f) = (mem.clone(), c.clone(), f.clone());
+            *s.act.lock().unwrap() = Some(Box::new(move |_lease| {
+                let jid = f.pending_job(ns_of(&c), P, 1).expect("the running job");
+                NOW.fetch_add(LEASE_MS + SKEW_MS, Ordering::SeqCst);
+                let other = Jobs::with_holder(B, now);
+                let l = block_on(other.claim(&*mem, &scope(&c), bucket(), jid)).unwrap();
+                assert_eq!(l.fence, 2, "taken over");
+                Vec::new()
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert!(
+            s.answered.lock().unwrap().is_empty(),
+            "the worker never called"
+        );
+        assert_eq!((run.delivered, run.retried), (0, 1));
+        let jid = f.jobs.as_ref().unwrap().enqueued.lock().unwrap()[0];
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Leased));
+        assert_eq!(j.fence, 2);
+        assert_eq!(j.lease_holder, B.to_vec());
+        assert!(
+            j.progress.is_empty(),
+            "the late attempt's checkpoint wrote nothing"
+        );
+        assert_eq!(acked(&mem, &c), 0);
     }
 }

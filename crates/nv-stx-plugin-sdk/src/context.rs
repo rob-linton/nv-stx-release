@@ -7,7 +7,9 @@ use nv_stx_plugin_sdk_rt::config::{self as rt_config, BindingSettings};
 use nv_stx_plugin_sdk_rt::host::{self as rt_host, CORRELATION_LEN};
 use nv_stx_plugin_sdk_rt::proto;
 
-use crate::host::{self, BindingKey, HostError, Level, PermittedMetadata, ReadChunk, SourceHandle};
+use crate::host::{
+    self, BindingKey, HostError, JobHandle, Level, PermittedMetadata, ReadChunk, SourceHandle,
+};
 
 /// The binding's settings every context offers (WP-D2-02 slice 4; SEAM-16 §3.13, §3.16, INV-EXT-45). The runtime
 /// fills them from the session's `HELLO_ACK`; a context built with `::new` (a unit-test fixture) has `{}` and the
@@ -461,8 +463,9 @@ impl PartContext {
 /// key and length, and the request's content type and user metadata. It runs after the PUT is acknowledged, so its
 /// answer never changes that PUT (INV-EXT-24), and it holds no handle to object bytes.
 ///
-/// [DESIGN] interim (WP-D1-07 task 5 slice 1): SEAM-16 §3.13 sketches `JobContext<Settings>` with a version
-/// reference and host calls; those arrive with the outbox consumer and the job runtime.
+/// [DESIGN] interim (WP-D1-07 task 5 slice 1; S3.4): SEAM-16 §3.13 sketches `JobContext<Settings>` with a version
+/// reference and host calls. The M1 subset is here: when the host delivers the event as a job, [`Self::job`] gives its
+/// [`JobHandle`] (heartbeat and checkpoint); the version reference arrives later.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommittedEvent {
     bucket: String,
@@ -473,6 +476,7 @@ pub struct CommittedEvent {
     config: Arc<BindingSettings>,
     correlation: Option<[u8; CORRELATION_LEN]>,
     source: Option<SourceHandle>,
+    job: Option<JobHandle>,
 }
 
 impl CommittedEvent {
@@ -493,6 +497,7 @@ impl CommittedEvent {
             config: Arc::default(),
             correlation: None,
             source: None,
+            job: None,
         }
     }
 
@@ -501,6 +506,7 @@ impl CommittedEvent {
             config: rt_config::current(),
             correlation: rt_host::correlation(),
             source: SourceHandle::from_wire(&input.source_handle),
+            job: JobHandle::from_wire(&input.job_handle),
             ..CommittedEvent::new(
                 &input.bucket,
                 &input.key,
@@ -545,6 +551,13 @@ impl CommittedEvent {
     /// `metadata.read`; `None` otherwise, and on a context built with `::new`.
     pub fn source(&self) -> Option<&SourceHandle> {
         self.source.as_ref()
+    }
+
+    /// The handle of the job this delivery runs as (S3.4), given by the host when it delivers the event as a job;
+    /// `None` otherwise, and on a context built with `::new`. A long observer heartbeats through it at least every
+    /// [`crate::host::HEARTBEAT_INTERVAL`] and stops when a heartbeat answers `EXT_LEASE_FENCED`.
+    pub fn job(&self) -> Option<&JobHandle> {
+        self.job.as_ref()
     }
 
     host_methods!();

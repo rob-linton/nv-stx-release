@@ -27,14 +27,22 @@
 //! of the system-scope administrative ClusterBootstrap `0x2B` latch only, its key under the system administrative header
 //! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
 //! scope's CommitId), and the unchecked operations are refused.
+//!
+//! (S4.2 task 8a; SEAM-03 §3.3, CT-MD-61) [`ScopePurpose::MeteringReconcile`] is restricted too. A CP-023 usage
+//! reconciliation scope may get and range-read only UsageCounterShard `0x61` and UsageReconciliation `0x63` of its
+//! one namespace. It may not read any other family, ObjectVersion `0x11` and ObjectVersionOrder `0x19` included, by
+//! key or by range. It may not write or delete anything and writes no marker, and the unchecked operations, `resolve`
+//! and read snapshots are refused. Its one other read, `count_bucket_versions` (OD-MD-26), is a broker operation of
+//! its own, not a `GuardedTxn` read through this gate.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
     FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
     FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_PLUGIN_BINDING, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
+    FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut,
+    MdError, MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey,
+    ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
@@ -53,11 +61,15 @@ pub enum FamilyOp {
     Delete,
 }
 
-/// Whether `purpose` restricts families at all: only the two outbox-grant purposes do.
+/// Whether `purpose` restricts families at all: the two outbox-grant purposes, the bootstrap latch and the metering
+/// reconciliation do.
 pub fn restricts(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery | ScopePurpose::ClusterBootstrap
+        ScopePurpose::OutboxScan
+            | ScopePurpose::FeedDelivery
+            | ScopePurpose::ClusterBootstrap
+            | ScopePurpose::MeteringReconcile
     )
 }
 
@@ -103,6 +115,14 @@ pub fn family_admitted(
                 // binding head and rows read only, so a delivery under the grant follows the same binding plan as one
                 // under a live context (SEAM-16 INV-EXT-18)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
+        ),
+        // SEAM-03 INV-MD-02: §3.3 (CT-MD-61), a MeteringReconcile scope reads 0x61 and 0x63 only and writes nothing
+        ScopePurpose::MeteringReconcile => matches!(
+            (family, op),
+            (
+                FAMILY_USAGE_COUNTER_SHARD | FAMILY_USAGE_RECONCILIATION,
+                Get | Scan
+            )
         ),
         _ => true,
     }
@@ -329,8 +349,11 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
     pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
         match self.purpose {
-            // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row
-            ScopePurpose::OutboxScan | ScopePurpose::ClusterBootstrap => Err(violation()),
+            // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row; a metering
+            // reconciliation (S4.2 task 8a) is read-only
+            ScopePurpose::OutboxScan
+            | ScopePurpose::ClusterBootstrap
+            | ScopePurpose::MeteringReconcile => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

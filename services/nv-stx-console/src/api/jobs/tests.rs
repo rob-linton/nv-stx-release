@@ -249,6 +249,8 @@ struct Card {
     core: Mutex<core_upgrade::CoreCard>,
     /// WP-D1-02 task 5: the `S/plugin-installations` and `/v1/operations` half ([`install::InstallCard`]).
     inst: Mutex<install::InstallCard>,
+    /// S1.10 slice 2: the `S/service-upgrades` half ([`service_upgrade::SvcCard`]).
+    svc: Mutex<service_upgrade::SvcCard>,
 }
 
 impl Card {
@@ -330,6 +332,9 @@ impl CardLink for Card {
             .push((op.method.name().to_owned(), op.path.clone()));
         if install::is_route(&op.path) {
             return Ok(self.install_route(&op));
+        }
+        if service_upgrade::is_route(&op.path) {
+            return Ok(self.service_route(node, &op));
         }
         if !op.path.starts_with(UPLOADS_PATH) {
             return Ok(self.core_route(node, &op));
@@ -1021,3 +1026,4 @@ mod groups_eligibility;
 mod install;
 mod profile;
 mod roles;
+mod service_upgrade;
