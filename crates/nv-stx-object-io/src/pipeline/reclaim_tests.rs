@@ -2538,13 +2538,14 @@ fn c8a_a_complete_hold_is_counted_per_upload_and_released_on_drop() {
         UploadId::from_bytes([0x5B; 16]).unwrap(),
     );
     assert!(!live.completes_pending(a));
-    let h1 = live.hold_complete(a);
-    let h2 = std::sync::Arc::new(live.hold_complete(a));
+    let first = live.hold_complete(a);
+    // never `h2`: a whole-word confined crate name in code fails check-deps (INV-WS-57)
+    let second = std::sync::Arc::new(live.hold_complete(a));
     assert!(live.completes_pending(a) && !live.completes_pending(b));
-    let moved = std::thread::spawn(move || drop(h2));
+    let moved = std::thread::spawn(move || drop(second));
     moved.join().unwrap();
     assert!(live.completes_pending(a), "one hold left");
-    drop(h1);
+    drop(first);
     assert!(!live.completes_pending(a), "released");
 }
 
