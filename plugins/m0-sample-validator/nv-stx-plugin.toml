@@ -1,0 +1,17 @@
+# Author manifest (SEAM-16 §3.4.1) of the WP-M0-15 first sample (EX-M0-18), shaped as `nv-stx-plugin new` writes it
+# for the rust-multi-hook template; `nv-stx-plugin pack` derives the full manifest.json from it.
+[package]
+name      = "nv-stx-m0-sample-validator"
+version   = "0.1.0"
+publisher = "dev-local"        # unsigned development package (SEAM-19 §3.14)
+class     = "bucket-plugin"
+sdk-abi   = "1"                # nvwk/1
+entry     = "bin/nv-stx-m0-sample-validator"
+
+# The one hook src/main.rs implements: the put.admit metadata gate (WP-M0-15 design §2.5).
+[hooks]
+"put.admit" = { bundle = "core", required = true }
+
+# The gate reads only the context it is given, so it requests no capability (SEAM-16 §3.14).
+[capabilities]
+request = []

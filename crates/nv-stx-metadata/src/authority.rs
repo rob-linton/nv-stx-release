@@ -1219,6 +1219,7 @@ read_set_key!(
     ManifestPageKey,
     RecordDirectoryKey,
     RecordOwnerKey,
+    RecordPinKey,
 );
 
 impl ReadSetKey for VersionReleaseRowKey {
@@ -1353,6 +1354,48 @@ impl Record for RecordOwner {
             }
             .encode_in(ns)?,
         ))
+    }
+}
+
+/// RecordPin family tag (§3.4.4 `0x23`).
+pub const FAMILY_RECORD_PIN: u8 = 0x23;
+
+/// RecordPin `0x23` key (§3.4.4, §3.15; S4.2 task 4): `0x23 ‖ record_id ‖ pin_kind ‖ holder`, plain (not grouped), so a
+/// sweep holding only the record ID finds every pin of the record under one prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordPinKey {
+    pub record: RecordId,
+    pub kind: crate::records::record_directory::PinKind,
+    /// The holder's 16-byte ID, of the kind `kind` names (never all zero).
+    pub holder: [u8; 16],
+}
+
+impl ReadSetKey for RecordPinKey {
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.record.as_bytes())?;
+        k.u8(self.kind as u8);
+        k.id(&self.holder)?;
+        Ok(())
+    }
+}
+
+impl Record for crate::records::record_directory::RecordPin {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    const SCHEMA_ID: u16 = crate::records::record_directory::RECORD_PIN_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION;
+    type Key = RecordPinKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
     }
 }
 

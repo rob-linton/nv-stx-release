@@ -15,8 +15,10 @@
 //! attempts, or that was refused for good, in `dead-letter` with its code as the recorded `outcome`, and adds the
 //! durable [`Jobs::cancel`]. Residuals (SEAM-16 §3.18): no idempotency key (slice 5), binding, dependencies, outputs,
 //! authorised replay or user-facing cancel route yet.
-//! [`Jobs::unfinished`] (slice 2) pages the queue index so a restarted coordinator resumes the jobs it left. The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`) until SEAM-16 §6.1's
-//! `EXT_LEASE_FENCED` is registered.
+//! [`Jobs::unfinished`] (slice 2) pages the queue index so a restarted coordinator resumes the jobs it left. The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`): the
+//! coordinator decides on the metadata record, so its refusal is SEAM-03's code, for good (owner nv-stx's ruling on
+//! #2109, 12 November 2026). SEAM-16 §6.1's `EXT_LEASE_FENCED` is the plugin-facing code, mapped where a refusal leaves
+//! storage for a worker or an extension publication (the committed feed's job port, the derived output's job check).
 use nv_stx_errors::backoff::EXT_JOB;
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_kernel::ids::{self, Storage};
@@ -670,8 +672,8 @@ fn log(job: JobId, state: JobState, fence: u64, attempt: u32) {
     );
 }
 
-/// A refused lease (SEAM-16 §6.1 `EXT_LEASE_FENCED`'s kind, `fenced`, under `MD_LEASE_FENCED` until it is
-/// registered).
+/// A refused lease: SEAM-03's `MD_LEASE_FENCED` (kind `fenced`), the coordinator's own code; the plugin-facing
+/// `EXT_LEASE_FENCED` is mapped at the boundary (module docs).
 fn fenced(job: JobId, why: &'static str) -> NvStxError {
     tracing::warn!(job = %job.to_text(), why, "ext.job: refused");
     NvStxError::builder(md::MD_LEASE_FENCED).build()

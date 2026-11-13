@@ -602,6 +602,12 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.s(&format!("{p}policy_sha256"), &x.policy_sha256);
                     f.s(&format!("{p}policy_class"), &x.policy_class);
+                    if let Some(s) = x.freshness_sequence {
+                        f.u(&format!("{p}freshness_sequence"), s);
+                    }
+                    if let Some(h) = &x.timestamp_sha256 {
+                        f.s(&format!("{p}timestamp_sha256"), h);
+                    }
                 }
                 Some(Details::MgtTrustReprovisioned(x)) => {
                     let p = f.m("details.mgt_trust_reprovisioned");

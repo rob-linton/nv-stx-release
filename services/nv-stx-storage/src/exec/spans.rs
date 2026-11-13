@@ -791,9 +791,10 @@ impl ExecSpans {
 
 #[cfg(feature = "bed-config-source")]
 impl ExecSpans {
-    /// Opens the span file in the spool of the pool at `mount`. A failure is logged and spans stay off.
-    pub(crate) fn attach(&self, mount: &Path) {
-        let started = SpoolFile::open(&spool_dir(mount), SPAN_FILE, SPAN_FILE_CAP)
+    /// Opens the span file in the spool of the pool at `mount`, rotating at `cap` bytes ([`SPAN_FILE_CAP`] unless the
+    /// bed's `[metadata] bed_span_spool_mib` sets it). A failure is logged and spans stay off.
+    pub(crate) fn attach(&self, mount: &Path, cap: u64) {
+        let started = SpoolFile::open(&spool_dir(mount), SPAN_FILE, cap)
             .and_then(|f| LineWriter::start("nvstx-spool-span", f, QUEUE_LINES, Lines::Spans));
         match started {
             Ok(w) => {
@@ -926,12 +927,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&mount);
         let spans = ExecSpans::default();
         spans.record(&l); // not attached yet: dropped, never an error
-        spans.attach(&mount);
+        spans.attach(&mount, SPAN_FILE_CAP);
         spans.record(&l);
         spans.sync();
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
         assert_eq!(text, format!("{l}\n"));
         let _ = std::fs::remove_dir_all(&mount);
+    }
+
+    /// S5.13 spans v2 follow-up: the cap `attach` is given is the one the span file rotates at. Past a small cap the
+    /// file has rotated to `.1`; the same lines under the default 2 MiB cap stay in one file.
+    #[test]
+    fn the_span_file_rotates_at_the_cap_it_is_attached_with() {
+        let env = envelope(*rid().as_bytes());
+        let l = line(
+            &env,
+            "get",
+            1_000,
+            250,
+            Some([0x34; 8]),
+            &proto::ResponseEnvelope::default(),
+        );
+        let lines = 4096 / l.len() + 2; // just over 4 KiB of lines
+        for (cap, rotated) in [(4096, true), (SPAN_FILE_CAP, false)] {
+            let mount =
+                std::env::temp_dir().join(format!("nvstx-spans-cap-{}-{cap}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&mount);
+            let spans = ExecSpans::default();
+            spans.attach(&mount, cap);
+            // one write per line: the writer may join queued lines into one write, and a first write is never split
+            for _ in 0..lines {
+                spans.record(&l);
+                spans.sync();
+            }
+            let dir = spool_dir(&mount);
+            assert_eq!(
+                dir.join(format!("{SPAN_FILE}.1")).exists(),
+                rotated,
+                "cap {cap}"
+            );
+            let now = std::fs::metadata(dir.join(SPAN_FILE)).unwrap().len();
+            assert!(now <= cap, "cap {cap}: the current file holds {now} bytes");
+            let _ = std::fs::remove_dir_all(&mount);
+        }
     }
 
     /// The XO's order of 7 November 2026: span starts are nanoseconds, so a Dispatch's phases order inside one
@@ -982,7 +1020,7 @@ mod tests {
         let mount = std::env::temp_dir().join(format!("nvstx-spans-one-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&mount);
         let spans = ExecSpans::default();
-        spans.attach(&mount);
+        spans.attach(&mount, SPAN_FILE_CAP);
         spans.record(&all);
         spans.sync();
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
