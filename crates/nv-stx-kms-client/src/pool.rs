@@ -89,7 +89,7 @@ impl DekBatch {
         clock: &dyn MonotonicClock,
     ) -> Result<Option<WriteKey>, KeyError> {
         if let Err(e) = self.lease.check_live_on(clock) {
-            // SEAM-15 §3.8: an unused pooled DEK is zeroized at lease end (each slot wipes on drop)
+            // SEAM-15: (§3.8) an unused pooled DEK is zeroized at lease end (each slot wipes on drop)
             self.items.clear();
             return Err(e);
         }

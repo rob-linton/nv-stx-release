@@ -866,7 +866,7 @@ pub fn key_wrap_v1_unwrap_into(
         }
     })();
     if r.is_err() {
-        // SEAM-15 OD-KEY-02 C4: no partial key bytes are released
+        // SEAM-15 OD-KEY-02: (C4) no partial key bytes are released
         zeroize::Zeroize::zeroize(out);
         return Err(HierarchyError::UnwrapFailed);
     }
