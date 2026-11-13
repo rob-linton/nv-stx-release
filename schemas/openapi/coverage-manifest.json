@@ -76,10 +76,17 @@
         "s419b_the_2xx_carries_the_generation_and_this_namespaces_audit_ref",
         "allow_a_namespace_ceiling_within_its_tenants_with_one_t1_row_per_commit",
         "deny_a_namespace_ceiling_above_its_tenants_writes_no_t1_row",
-        "deny_a_stale_if_match_and_the_second_of_two_writes_from_one_generation"
+        "deny_a_stale_if_match_and_the_second_of_two_writes_from_one_generation",
+        "deny_a_caller_who_is_not_the_tenants_active_root_writes_nothing",
+        "allow_a_namespace_change_carries_the_callers_fields_and_answers_revision_plus_one",
+        "deny_a_principal_of_another_tenant_or_the_system_before_anything_is_sent",
+        "deny_a_tenant_change_as_planned_and_allow_the_tenant_read",
+        "a_change_answers_outcome_unknown_without_its_t1_row_and_passes_refusals_through",
+        "the_providers_route_table_serves_the_limits_operations",
+        "s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision"
       ],
       "requirement_refs": ["COV API-B05", "SEAM-21 §3.5", "SEAM-21 §3.20", "SEAM-17 §3.2 ProductDispatch"],
-      "notes": "WP-D3-19 task 2 (S4.19 slice (b)): GET/PATCH /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only, forwarded to CP-019 over storage's SCC (metadata.tenant_limits.get, metadata.namespace_limits.get/update). The configured LimitsConfig 0x09 document only: enforced_generation \"0\", apply_state \"pending\" (SEAM-21 OD-ADM-10). A namespace PATCH commits the document, its idempotency record and its T1 audit row (0x00070012, code 96) in one transaction. The tenant PATCH answers 501 ERR_FEATURE_PLANNED until a transactional tenant audit stream exists (task 3, XO ruling of 14 November 2026). Planned, not user-callable: the agent's product-dispatch relay and the cluster session verifier are not on main; user and bucket scopes, /usage and enforcement follow in later slices."
+      "notes": "WP-D3-19 task 2 (S4.19 slice (b)): GET/PATCH /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only, forwarded to CP-019 over storage's SCC (metadata.tenant_limits.get, metadata.namespace_limits.get/update). The configured LimitsConfig 0x09 document only: enforced_generation \"0\", apply_state \"pending\" (SEAM-21 OD-ADM-10). A namespace PATCH commits the document, its idempotency record and its T1 audit row (0x00070012, code 96) in one transaction, after CP-019's owner check (only the tenant's Active root, SEAM-14 INV-AUZ-62). The route's revision is the configured generation + 1 (SEAM-17 revisions start at 1). The tenant PATCH answers 501 ERR_FEATURE_PLANNED until a transactional tenant audit stream exists (task 3, XO ruling of 14 November 2026). Planned, not user-callable: the agent's product-dispatch relay and the cluster session verifier are not on main (#2308), and that relay does not yet route GET or {tenant_id} rows; user and bucket scopes, /usage and enforcement follow in later slices."
     },
     {
       "feature_id": "API-B06",

@@ -26,6 +26,7 @@
 //!   the route, the revision is the configured generation + 1, in both directions:
 //!   - `If-Match: "r1"` names a scope with no document;
 //!   - every answer's ETag and its body's `etag` field are `"r<generation + 1>"`.
+//!
 //!   CP-019 and storage keep the generation itself.
 
 use nv_stx_errors::{ErrorCode, auz, err};
