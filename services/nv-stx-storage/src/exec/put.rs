@@ -597,6 +597,89 @@ fn etag_of(content_md5: &[u8]) -> Vec<u8> {
     out
 }
 
+/// LAB S6.29 (sweep stage timing, no PR): one PUT's stage times in microseconds, logged once (target
+/// `nvstx_lab_putstage`) when its exec is dropped. `first` is accept to the first window's arrival; `recv_wait` the gaps
+/// between one window's handling ending and the next one's arrival (upstream starvation); `queue` arrival to handling;
+/// `busy` window handling (of it, `hash` the window digest pass and `cut` the record cuts with their store writes and
+/// waits); `tail` the stream end to the drop (finish, publication, answer).
+struct LabStage {
+    start: Instant,
+    first: Option<Instant>,
+    last_end: Option<Instant>,
+    end: Option<Instant>,
+    windows: u64,
+    len: u64,
+    recv_wait_ns: u64,
+    queue_ns: u64,
+    busy_ns: u64,
+    hash_ns: u64,
+    cut_ns: u64,
+}
+
+fn lab_span(from: Instant, to: Instant) -> u64 {
+    u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl LabStage {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            first: None,
+            last_end: None,
+            end: None,
+            windows: 0,
+            len: 0,
+            recv_wait_ns: 0,
+            queue_ns: 0,
+            busy_ns: 0,
+            hash_ns: 0,
+            cut_ns: 0,
+        }
+    }
+
+    /// One window: it arrived at `at`, its handling began at `t0` and ends now.
+    fn window(&mut self, at: Instant, t0: Instant) {
+        let now = Instant::now();
+        if self.first.is_none() {
+            self.first = Some(at);
+        }
+        if let Some(e) = self.last_end {
+            self.recv_wait_ns = self.recv_wait_ns.saturating_add(lab_span(e, at));
+        }
+        self.queue_ns = self.queue_ns.saturating_add(lab_span(at, t0));
+        self.busy_ns = self.busy_ns.saturating_add(lab_span(t0, now));
+        self.windows = self.windows.saturating_add(1);
+        self.last_end = Some(now);
+    }
+
+    fn end(&mut self, len: u64) {
+        self.len = len;
+        self.end = Some(Instant::now());
+    }
+}
+
+impl Drop for LabStage {
+    fn drop(&mut self) {
+        let Some(end) = self.end else { return };
+        let now = Instant::now();
+        let us = |ns: u64| ns.checked_div(1000).unwrap_or(0);
+        tracing::info!(
+            target: "nvstx_lab_putstage",
+            len = self.len,
+            windows = self.windows,
+            total_us = us(lab_span(self.start, now)),
+            first_us = us(self.first.map_or(0, |f| lab_span(self.start, f))),
+            recv_wait_us = us(self.recv_wait_ns),
+            queue_us = us(self.queue_ns),
+            busy_us = us(self.busy_ns),
+            hash_us = us(self.hash_ns),
+            cut_us = us(self.cut_ns),
+            tail_us = us(lab_span(end, now)),
+            "lab put stage"
+        );
+    }
+}
+
 /// The record IDs of one PUT, minted by the storage kernel over the execution's entropy.
 pub(crate) struct Minted<'e, E: IdEntropy>(pub(crate) &'e mut E);
 
@@ -658,6 +741,8 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// (SEAM-04 0.14) The stream a chunked PUT writes on, and every segment its receipts name so far.
     stream: Option<StagingLeaseId>,
     written: Vec<SegmentRef>,
+    /// LAB S6.29 (no PR): this PUT's stage times, logged once when it is dropped.
+    lab: LabStage,
     /// Set when publication is called and never cleared: after it, metadata may reference the records, so the stream's
     /// segments are kept whatever the outcome.
     publish_began: bool,
@@ -881,6 +966,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             received_crc32c: 0,
             stream: ingest.stream(),
             written: Vec::new(),
+            lab: LabStage::new(),
             publish_began: false,
             lease,
             quota: None,
@@ -1212,6 +1298,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         body: WindowBody<'_>,
         at: Instant,
     ) -> Result<(), PutRefused> {
+        let lab_t0 = Instant::now();
         let bytes = body.as_slice();
         if self.outcome != Outcome::Pending {
             return Err(out_of_order());
@@ -1258,6 +1345,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 }
             }
         }
+        if let Some(i) = self.ingest.as_ref() {
+            (self.lab.hash_ns, self.lab.cut_ns) = i.lab_stage_ns();
+        }
+        self.lab.window(at, lab_t0);
         if let Err(e) = written {
             let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
             return Err(self.abandon(r));
@@ -1324,6 +1415,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         };
         #[cfg(not(feature = "data-path"))]
         let finished = ingest.finish();
+        self.lab.end(self.req.len);
         match finished {
             Ok(ready) => self.ready = Some(ready),
             Err(e) => {

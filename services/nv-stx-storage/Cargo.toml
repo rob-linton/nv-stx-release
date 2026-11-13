@@ -143,7 +143,7 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
 # q90 Q4: rustix `time` for the window read lease's CLOCK_BOOTTIME (`exec::node_window::Boottime`), as nv-stx-lb's
 # `BoottimeClock`.
-rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"] }
+rustix = { workspace = true, features = ["net", "fs", "event", "process", "time", "thread"] }
 # D9-1b (the bed nvrpc/1 acceptor, SEAM-08 §3.6): prost to decode `proto::Hello` and encode `HelloAck`/RESPONSE bodies
 # (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` for the HELLO_ACK nonce, the per-process `InstanceId` and the per-session
 # `cap_key_id`; zeroize for the frame buffers (SEAM-08 INV-RPC-19). All three [library], already in the graph.

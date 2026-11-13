@@ -84,6 +84,8 @@ mod exec;
 // S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
 #[cfg(feature = "data-path")]
 mod ec;
+// LAB S6.29 (no PR): the hash-pin switch
+mod lab_pin;
 mod serve;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
 #[cfg(feature = "bed-config-source")]

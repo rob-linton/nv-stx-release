@@ -91,6 +91,11 @@
 //! ```
 
 use aws_lc_rs::digest::{Context, SHA256};
+
+/// LAB S6.29: nanoseconds since `t`, saturating.
+fn lab_ns(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
     EncodedStore, GatherBatch, GatherWrite, RecordWrite, Representation, StoreOps, StoreScope,
@@ -641,6 +646,10 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// S6.29 q121: the write path of every data-record batch this PUT writes ([`PutSession::set_write_io`]); the
     /// manifest pages and commit mark stay [`WriteIo::Pool`].
     write_io: WriteIo,
+    /// LAB S6.29 (sweep stage timing, no PR): nanoseconds in this PUT's window digest pass and in its record cuts
+    /// (record digests, batch hand-off, store writes and waits)
+    lab_hash_ns: u64,
+    lab_cut_ns: u64,
     /// B4: `Some` for an inline body ([`PutSession::begin_object`]): the bytes received so far; no record is written.
     inline: Option<Vec<u8>>,
     failed: bool,
@@ -811,6 +820,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             stream,
             // S6.29 q121: the size gate, from the declared length (a part's own length for a part)
             write_io: limits.write_io_for(req.len),
+            lab_hash_ns: 0,
+            lab_cut_ns: 0,
             cutter: RecordCutter::new(plan),
             sha: Context::new(&SHA256),
             receipts: Vec::new(),
@@ -873,7 +884,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        let t = std::time::Instant::now();
         self.sha.update(window);
+        self.lab_hash_ns = self.lab_hash_ns.saturating_add(lab_ns(t));
         let mut done: Vec<Payload> = Vec::new();
         let inline = self.inline.is_some();
         let fed = self.cutter.feed(window, |_, r| {
@@ -891,7 +904,16 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             buf.extend_from_slice(window);
             return Ok(());
         }
-        self.cut(done, ids).await
+        let t = std::time::Instant::now();
+        let r = self.cut(done, ids).await;
+        self.lab_cut_ns = self.lab_cut_ns.saturating_add(lab_ns(t));
+        r
+    }
+
+    /// LAB S6.29: (window digest ns, record cut ns) so far.
+    #[must_use]
+    pub fn lab_stage_ns(&self) -> (u64, u64) {
+        (self.lab_hash_ns, self.lab_cut_ns)
     }
 
     /// S6.27 (the PUT copy-cut): [`Self::write`] for a window held as `Bytes` (a slice of the frame it arrived in). The
@@ -914,7 +936,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.inline.is_some() || self.holds_record() {
             return self.write(&window, ids).await;
         }
+        let t = std::time::Instant::now();
         self.sha.update(&window);
+        self.lab_hash_ns = self.lab_hash_ns.saturating_add(lab_ns(t));
         let mut done: Vec<Payload> = Vec::new();
         let fed = self.cutter.feed_shared(window, |_, parts| {
             done.push(Payload::Parts(parts));
@@ -924,7 +948,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             self.failed = true;
             return Err(e);
         }
-        self.cut(done, ids).await
+        let t = std::time::Instant::now();
+        let r = self.cut(done, ids).await;
+        self.lab_cut_ns = self.lab_cut_ns.saturating_add(lab_ns(t));
+        r
     }
 
     /// The records a window completed: gathered, and written a batch at a time.

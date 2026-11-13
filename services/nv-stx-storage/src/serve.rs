@@ -384,7 +384,18 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
         tracing::error!(err.code = "ERR_INTERNAL", error = %e, "panic policy");
         return 70;
     }
-    let workers = rt_workers(std::thread::available_parallelism().ok());
+    // LAB S6.29 (no PR): `NVSTX_LAB_HASH_PIN=1`, the workers one per physical core and everything else on the other
+    // siblings (`crate::lab_pin`)
+    let lab_pin = crate::lab_pin::plan();
+    if let Some(p) = &lab_pin {
+        crate::lab_pin::pin_main(p);
+    }
+    let workers = match &lab_pin {
+        Some(p) => {
+            std::num::NonZeroUsize::new(p.primaries.len()).unwrap_or(std::num::NonZeroUsize::MIN)
+        }
+        None => rt_workers(std::thread::available_parallelism().ok()),
+    };
     let rt = match nv_stx_runtime::service::build_runtime(
         &nv_stx_runtime::service::RuntimeSpec::new("storage").with_worker_threads(workers),
     ) {
@@ -394,6 +405,9 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
             return 70;
         }
     };
+    if let Some(p) = &lab_pin {
+        crate::lab_pin::pin_workers(&rt, p);
+    }
     // D9 E2b: the runtime reserved for the read path (object-io's `GetEngine::start` precondition), built only where a
     // GET engine can be hosted: a bed-config-source build whose config names `bed_source`, or (P3b-2 S5) a product
     // start whose `identity.store` names a meta-plane credential (its exec server's GETs)
