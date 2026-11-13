@@ -2699,6 +2699,21 @@ impl MetadataAuthority for TikvAuthority {
     }
 }
 
+/// SEAM-05 OD-IO-05 (G2): the commits a policy writer's drain waits for when a commit's outcome is undetermined, until
+/// a reconcile settles each (`commit_settled`): every publication's own CommitId, one per marker, and a self-marked
+/// scope's CommitId when there is no marker.
+pub(crate) fn drain_held(markers: &[MarkerPut], self_marked: Option<&CommitId>) -> Vec<[u8; 16]> {
+    let first = markers
+        .first()
+        .map(|m| m.key().commit())
+        .or(self_marked.copied());
+    first
+        .into_iter()
+        .map(|c| *c.as_bytes())
+        .chain(markers.iter().skip(1).map(|m| *m.key().commit().as_bytes()))
+        .collect()
+}
+
 fn not_found() -> MdError {
     // a resolve of a missing head or version. Keys are built under the scope, so another namespace's record and a
     // record that does not exist look the same (SEAM-20 §3.9 concealment); the kernel maps it to NoSuchKey/Version
@@ -3756,15 +3771,12 @@ impl GuardedTxn for TikvTxn<'_> {
             }),
             Err(e) => {
                 let mapped = map_client_error(e, commit_id.as_ref());
-                if let (tikv_client::Error::UndeterminedError(_), Some(a), Some(id)) =
-                    (e, &self._active, commit_id.as_ref())
-                {
+                if let (tikv_client::Error::UndeterminedError(_), Some(a)) = (e, &self._active) {
                     // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
                     // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it. S6.28 L1:
                     // so does every other member of a group, each until its own reconcile
-                    a.undetermined(*id.as_bytes());
-                    for m in markers.iter().skip(1) {
-                        a.undetermined(*m.key().commit().as_bytes());
+                    for c in drain_held(&markers, self.scope.self_marked_commit()) {
+                        a.undetermined(c);
                     }
                 }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
