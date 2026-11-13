@@ -11644,6 +11644,394 @@ fn e4_a_a_hint_under_another_tenant_namespace_or_bucket_is_never_taken() {
     );
 }
 
+/// D503: one exec place of a two-node pool. `Live`: node A's one scripted session (it serves the GET). `Dead(i)`: a
+/// session of a node that is down, as storage instance `i` (every open is lost before any answer).
+#[derive(Clone, Copy)]
+enum D503Place {
+    Live,
+    Dead(nv_stx_types::topology::InstanceRef),
+}
+
+/// D503: what a run of GETs on a two-node pool saw.
+struct D503Run {
+    /// Each GET's answer and the bytes on its connection.
+    answers: Vec<(Answer, Vec<u8>)>,
+    /// The opens the dead exec sessions saw (each GET attempt on one is one open).
+    dead_opens: usize,
+    /// The opens the down node's META session saw.
+    meta_dead_opens: usize,
+    /// The ResolveRead calls storage answered.
+    resolves: usize,
+}
+
+/// D503: another storage instance than the golden plan's holder (node B when A holds the key, or the reverse).
+fn d503_other_instance() -> nv_stx_types::topology::InstanceRef {
+    nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0xB0; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(1).unwrap(),
+    }
+}
+
+/// D503: the golden plan's holder.
+fn d503_holder() -> nv_stx_types::topology::InstanceRef {
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder")
+}
+
+/// D503: `gets` GETs of `/own/k` on a pool of `places` (target, place), in that order, node A's live session admitted
+/// as `live`. META runs over [the down node's session (target 1), the live session (target 0)], the down node's first
+/// in turn. Nothing is marked lost unless `mark` names places to mark (`(place, ended)`: ended or suspect), so by
+/// default this is the window before the old supervisor's sweep. `hint`: a holder hint for the key, written first.
+fn d503_run(
+    tag: &str,
+    d: Arc<Double>,
+    live: nv_stx_types::topology::InstanceRef,
+    places: Vec<(usize, D503Place)>,
+    mark: Vec<(usize, bool)>,
+    hint: Option<nv_stx_types::topology::InstanceRef>,
+    gets: usize,
+) -> D503Run {
+    let (c, storage) = case(tag);
+    let sc = get_serving_script(&storage, &d);
+    let slot = super::holder_hint::slot(
+        &NamespaceScope {
+            tenant: TenantId::from_bytes(T).unwrap(),
+            namespace: NamespaceId::from_bytes(A).unwrap(),
+        },
+        &nv_stx_types::id::BucketId::from_bytes(crate::pipeline::double::bucket_id(&A, b"own"))
+            .unwrap(),
+        b"k",
+    );
+    let dd = Arc::clone(&d);
+    let (run, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            use crate::session::streams::Client;
+            peer.storage.instance = live;
+            let features = client.features();
+            let mut dead = Vec::new();
+            let mut members: Vec<(usize, Option<super::exec::ExecClient>)> = Vec::new();
+            for (target, place) in &places {
+                members.push((
+                    *target,
+                    match place {
+                        D503Place::Dead(i) => {
+                            let (dc, n) = Client::lost(features);
+                            dead.push(n);
+                            Some(super::exec::ExecClient::new(dc, peer.twin(*i)))
+                        }
+                        D503Place::Live => None,
+                    },
+                ));
+            }
+            let mut peer = Some(peer);
+            let members = members
+                .into_iter()
+                .map(|(t, m)| {
+                    (
+                        t,
+                        m.unwrap_or_else(|| {
+                            super::exec::ExecClient::new(
+                                client.clone(),
+                                peer.take().expect("harness: one live place"),
+                            )
+                        }),
+                    )
+                })
+                .collect();
+            let (meta_dead, meta_n) = Client::lost(features);
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.meta = crate::meta::MetaClient::over_targets(vec![(1, meta_dead), (0, client)])
+                .expect("harness: META");
+            p.exec = super::exec::ExecPool::with_targets(members);
+            let pool = p.exec.clone().expect("harness: an EXEC pool");
+            assert_eq!(pool.targets(), 2, "harness: two nodes");
+            for (i, ended) in mark {
+                if ended {
+                    pool.mark_lost(i);
+                } else {
+                    pool.mark_suspect(i);
+                }
+            }
+            if let Some(h) = hint {
+                p.holder_hints.put(slot, h);
+            }
+            let mut answers = Vec::new();
+            for _ in 0..gets {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &get_own(),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                answers.push((a, conn.into_inner().1));
+            }
+            D503Run {
+                answers,
+                dead_opens: dead.iter().map(|n| n.load(Ordering::SeqCst)).sum(),
+                meta_dead_opens: meta_n.load(Ordering::SeqCst),
+                resolves: dd.calls(crate::pipeline::double::RESOLVE_READ),
+            }
+        });
+    run
+}
+
+fn d503_served(run: &D503Run, what: &str) {
+    for (i, (a, written)) in run.answers.iter().enumerate() {
+        assert_eq!(
+            a.response.status,
+            200,
+            "{what}, GET {i}: {:?} at {:?}",
+            a.code.name(),
+            a.stage
+        );
+        assert!(
+            written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "{what}, GET {i}: the version's bytes on the connection"
+        );
+    }
+}
+
+/// D503 ALLOW (S5.6 3a: with node B down the lb answered 503 for keys whose holder, node A, was up). Node B is down and
+/// none of its sessions is marked yet (the window that lasted up to 10 s under the old supervisor), META goes to node
+/// B's session first in turn, and B's exec place is first in the pool's rotation:
+/// - a key node A holds (the plan names A) answers 200 with its bytes: every authn/authz/ResolveRead META call that
+///   lands on node B's session is sent once more on node A's, and succeeds;
+/// - an inline key (the plan names no holder) answers 200: a GET routed to node B's dead session is lost before any
+///   answer and runs once on node A's;
+/// - the same with B's places marked (ended): the GETs go straight to node A.
+#[test]
+fn d503_with_node_b_down_keys_on_node_a_and_inline_keys_answer_200_before_any_sweep() {
+    let a = d503_holder();
+    let b = d503_other_instance();
+    // held by node A: no GET dispatch ever reaches node B
+    let run = d503_run(
+        "d503-a-held",
+        Arc::new(world().serving_plan()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        Vec::new(),
+        None,
+        3,
+    );
+    d503_served(&run, "a key node A holds");
+    assert_eq!(run.dead_opens, 0, "no GET of a key A holds goes to node B");
+    assert!(
+        run.meta_dead_opens >= 1,
+        "harness: a META call landed on node B's session and was retried ({})",
+        run.meta_dead_opens
+    );
+    // inline: the plan names no holder, and node B's place is first in turn
+    let run = d503_run(
+        "d503-inline",
+        Arc::new(world().serving_plan_holderless()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        Vec::new(),
+        None,
+        4,
+    );
+    d503_served(&run, "an inline key");
+    assert!(
+        (1..=4).contains(&run.dead_opens),
+        "a GET routed to node B ran once more on node A, at most once per GET ({})",
+        run.dead_opens
+    );
+    // PRESERVE: B's place marked as the supervisor now marks it at once: no GET is routed to node B at all
+    let run = d503_run(
+        "d503-inline-marked",
+        Arc::new(world().serving_plan_holderless()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        vec![(0, true)],
+        None,
+        3,
+    );
+    d503_served(&run, "an inline key, B marked");
+    assert_eq!(run.dead_opens, 0);
+}
+
+/// D503 DENY: a key held only on the down node still answers 503 with today's code (`ERR_TRANSPORT_LOST`), never another
+/// node's read and never a 404, whether node B's places are marked or not. And the retry is bounded: with every place
+/// failing, a GET answers 503 after exactly one retry (two opens), never a loop.
+#[test]
+fn d503_a_key_held_only_on_the_down_node_still_answers_503_after_at_most_one_retry() {
+    let a = d503_other_instance();
+    let b = d503_holder();
+    let refused = |run: &D503Run, what: &str| {
+        for (i, (x, written)) in run.answers.iter().enumerate() {
+            assert_eq!(
+                x.response.status,
+                503,
+                "{what}, GET {i}: {:?}",
+                x.code.name()
+            );
+            assert_eq!(x.code, err::ERR_TRANSPORT_LOST, "{what}, GET {i}");
+            assert!(
+                !written
+                    .windows(SERVED_BYTES.len())
+                    .any(|w| w == SERVED_BYTES),
+                "{what}, GET {i}: no object byte"
+            );
+        }
+    };
+    // node B (the holder) has one place, unmarked: one attempt, no other place of the holder to retry on
+    let run = d503_run(
+        "d503-b-held",
+        Arc::new(world().serving_plan()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        Vec::new(),
+        None,
+        2,
+    );
+    refused(&run, "B holds the key, unmarked");
+    // GET 1: the routed attempt only (no other place of the holder); GET 2 carries the hint GET 1's plan wrote (node
+    // B): the hint's attempt, then its one fallback (ResolveRead, routed to B again), then the answer
+    assert_eq!(
+        run.dead_opens, 3,
+        "1 + 2 attempts, never node A's read, never more"
+    );
+    // marked (ended): the same answer
+    let run = d503_run(
+        "d503-b-held-marked",
+        Arc::new(world().serving_plan()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        vec![(0, true)],
+        None,
+        2,
+    );
+    refused(&run, "B holds the key, marked");
+    // the holder's only place is still tried once per GET; GET 2's hint (node B, no live session) is skipped
+    assert_eq!(run.dead_opens, 2, "one attempt per GET");
+    // the holder has two places, both dead and unmarked: exactly one retry per GET (two opens), then 503
+    let run = d503_run(
+        "d503-b-held-two",
+        Arc::new(world().serving_plan()),
+        a,
+        vec![
+            (1, D503Place::Dead(b)),
+            (1, D503Place::Dead(b)),
+            (0, D503Place::Live),
+        ],
+        Vec::new(),
+        None,
+        1,
+    );
+    refused(&run, "B holds the key on two dead places");
+    assert_eq!(run.dead_opens, 2, "exactly one retry, then the answer");
+    // both nodes failing for an inline key: node B's session and node A's other session are dead and unmarked, and the
+    // live one is passed over (marked): exactly one retry, then 503
+    let run = d503_run(
+        "d503-both-down",
+        Arc::new(world().serving_plan_holderless()),
+        a,
+        vec![
+            (1, D503Place::Dead(b)),
+            (0, D503Place::Dead(d503_other_instance())),
+            (0, D503Place::Live),
+        ],
+        vec![(2, true)],
+        None,
+        1,
+    );
+    refused(&run, "an inline key with both nodes failing");
+    assert_eq!(run.dead_opens, 2, "exactly one retry, then the answer");
+}
+
+/// D503: the holder hint path. A PUT-time hint naming node B, which is down:
+/// - unmarked, its Dispatch is lost before any answer: treated as a hint that did not hold (dropped, routed by
+///   ResolveRead), so the key node A holds answers 200; the next GET takes no hint and never reaches B;
+/// - marked (B has no live session): the hint is skipped, nothing is sent to B, and the GET answers 200.
+#[test]
+fn d503_a_holder_hint_naming_a_down_node_falls_back_to_resolve_read() {
+    let a = d503_holder();
+    let b = d503_other_instance();
+    let run = d503_run(
+        "d503-hint-lost",
+        Arc::new(world().serving_plan()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        Vec::new(),
+        Some(b),
+        2,
+    );
+    d503_served(&run, "a hint naming down node B");
+    assert_eq!(
+        run.dead_opens, 1,
+        "the hint's one Dispatch, then never B again"
+    );
+    assert_eq!(
+        run.resolves, 1,
+        "only the hint's fallback resolves; the second GET takes the re-written hint (node A) with no ResolveRead"
+    );
+    let run = d503_run(
+        "d503-hint-skipped",
+        Arc::new(world().serving_plan()),
+        a,
+        vec![(1, D503Place::Dead(b)), (0, D503Place::Live)],
+        vec![(0, false)],
+        Some(b),
+        1,
+    );
+    d503_served(&run, "a hint naming node B, B marked");
+    assert_eq!(
+        run.dead_opens, 0,
+        "a hint whose node has no live session is skipped"
+    );
+}
+
+/// D503, the XO's bound (one transport-loss retry per request, never stacked): a hint naming the holder whose first two
+/// places are lost before any answer, with a third, live place of the same holder. A GET may make at most two exec
+/// Dispatches: the hint's, then its one ResolveRead fallback; it never re-picks a third time. Whatever order the pool
+/// picks in: a 200 means at most one lost Dispatch before the serving one, and a 503 means exactly two.
+#[test]
+fn d503_a_hint_fallback_is_the_requests_one_retry_and_no_get_repick_stacks_on_it() {
+    let h = d503_holder();
+    let other = d503_other_instance();
+    let run = d503_run(
+        "d503-no-stack",
+        Arc::new(world().serving_plan()),
+        h,
+        vec![
+            (0, D503Place::Dead(h)),
+            (0, D503Place::Dead(h)),
+            (0, D503Place::Live),
+            (1, D503Place::Dead(other)),
+        ],
+        Vec::new(),
+        Some(h),
+        1,
+    );
+    let (a, _) = &run.answers[0];
+    match a.response.status {
+        200 => assert!(
+            run.dead_opens <= 1,
+            "a served GET made at most two Dispatches ({} lost before the serving one)",
+            run.dead_opens
+        ),
+        503 => {
+            assert_eq!(a.code, err::ERR_TRANSPORT_LOST);
+            assert_eq!(
+                run.dead_opens, 2,
+                "the hint's Dispatch and its one fallback, never a third"
+            );
+        }
+        s => panic!("unexpected status {s}: {:?}", a.code.name()),
+    }
+}
+
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
 /// the lb range have no unit, so no systemctl call is ever made for them. ALLOW: both edges name their
 /// `nvstx-lbworker@` unit and a broker socket under `/run/nv-stx/lbworkers`.

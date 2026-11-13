@@ -1377,3 +1377,171 @@ fn capabilities_list_the_arm_op_on_every_build() {
     assert_eq!(console_op_group(DEV_FAULTS_ARM_OP), Some(ActionGroup::Dev));
     assert!(!lookup(DEV_FAULTS_ARM_OP).unwrap().read);
 }
+
+/// `op` (`dev.workspace.reset` or `…reseed`) at workspace `generation` with request ID byte `id`: group `dev`, an
+/// operation key, key 14 for this card at g 1 and development epoch 2 (the epoch `FaultsCard`'s enable reached).
+fn workspace_req(id: u8, op: &str, generation: u64) -> ChannelRequest {
+    use nv_stx_console_proto::envelope::DevWorkspaceReset;
+    let mut r = dev_req(id);
+    r.op = ChannelOp::Named(op.to_owned());
+    r.operation_key = Some(format!("con-workspace-{id:032x}"));
+    r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+    r.body = BodyDescriptor::Inline(
+        DevWorkspaceReset {
+            generation: NonZeroU64::new(generation).unwrap(),
+            critical_keys: Vec::new(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    r
+}
+
+/// WP-D1-04 task 5 DENY (both builds; SEAM-17 §3.18.4 authz of a card op), each refused with nothing written: a
+/// session without `channel.dev`, a binding without group `dev` delegated, a request without an operation key, a
+/// development binding at another epoch, and a body that does not decode. The paired ALLOW is the next test.
+#[test]
+fn dev_workspace_refusals_replace_nothing_and_write_nothing() {
+    use nv_stx_console_proto::envelope::{DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP};
+    let card = FaultsCard::new("workspace-deny");
+    let before = card.written();
+    let at = Instant::now();
+    for (i, op) in [DEV_WORKSPACE_RESET_OP, DEV_WORKSPACE_RESEED_OP]
+        .into_iter()
+        .enumerate()
+    {
+        let base = 10 * u8::try_from(i).unwrap();
+        let refused = |a: &mut SessionAuth, r: ChannelRequest, want: ErrorCode, what: &str| {
+            let resp = card.run(a, &r, at);
+            assert_eq!(code_of(&resp), Some(want), "{op} {what}");
+            assert_eq!(card.written(), before, "{op} {what}: nothing written");
+        };
+        let mut no_channel_dev = card.deleg.dev_auth(ConsoleRole::Pdk, false);
+        refused(
+            &mut no_channel_dev,
+            workspace_req(base + 1, op, 2),
+            con::CON_ACTION_NOT_DELEGATED,
+            "channel.dev not negotiated",
+        );
+        let mut no_dev = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        no_dev.effective = vec![ActionGroup::Observe];
+        refused(
+            &mut no_dev,
+            workspace_req(base + 2, op, 2),
+            con::CON_ACTION_NOT_DELEGATED,
+            "group dev not delegated",
+        );
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let mut r = workspace_req(base + 3, op, 2);
+        r.operation_key = None;
+        refused(
+            &mut a,
+            r,
+            err::ERR_IDEMPOTENCY_KEY_REQUIRED,
+            "no operation key",
+        );
+        let mut r = workspace_req(base + 4, op, 2);
+        r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(3).unwrap();
+        refused(&mut a, r, con::CON_MODE_EPOCH_STALE, "another epoch");
+        let mut r = workspace_req(base + 5, op, 2);
+        r.body = BodyDescriptor::Inline(vec![0xa1, 0x01, 0x01]);
+        refused(&mut a, r, err::ERR_MALFORMED_MESSAGE, "generation 1");
+    }
+}
+
+/// WP-D1-04 task 5 ALLOW (both builds): on a `pdk` binding with `dev` delegated, in `Development` at the binding's
+/// epoch, reset then reseed answer 200 naming their generation with nothing journalled (the binding and the
+/// development state write no frame: identity, generations, delegation and floors are as they were); a build without
+/// `dev-failpoints` holds no armed failpoint, so none is cleared, and no fixture set exists, so none is reseeded.
+#[test]
+fn dev_workspace_reset_and_reseed_answer_their_generation_and_write_nothing() {
+    use nv_stx_console_proto::envelope::{
+        DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevWorkspaceResult,
+    };
+    let card = FaultsCard::new("workspace-allow");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let target = card
+        .deleg
+        .store
+        .current(DelegationCard::binding_id())
+        .unwrap();
+    let before = card.written();
+    let at = Instant::now();
+    for (id, op, generation) in [
+        (1, DEV_WORKSPACE_RESET_OP, 2),
+        (2, DEV_WORKSPACE_RESEED_OP, 3),
+    ] {
+        let resp = card.run(&mut a, &workspace_req(id, op, generation), at);
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None), "{op}");
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer")
+        };
+        assert_eq!(
+            DevWorkspaceResult::decode(b).unwrap(),
+            DevWorkspaceResult {
+                generation: NonZeroU64::new(generation).unwrap(),
+                faults_cleared: 0,
+                fixtures_reseeded: 0,
+                critical_keys: Vec::new(),
+            },
+            "{op}"
+        );
+    }
+    assert_eq!(card.written(), before, "nothing journalled");
+    let after = card
+        .deleg
+        .store
+        .current(DelegationCard::binding_id())
+        .unwrap();
+    assert_eq!(
+        (
+            after.g,
+            after.credential_generation,
+            after.delegation_revision,
+            after.key_epoch,
+            after.journal_high_seq
+        ),
+        (
+            target.g,
+            target.credential_generation,
+            target.delegation_revision,
+            target.key_epoch,
+            target.journal_high_seq
+        ),
+        "the binding and its floors are untouched"
+    );
+}
+
+/// WP-D1-04 task 5 ALLOW, `dev-failpoints` build: a reset drops exactly the failpoints its own development session
+/// armed (two), keeps another session's (one), and a second reset clears none.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_a_workspace_reset_drops_only_its_sessions_faults() {
+    use nv_stx_console_proto::envelope::{DEV_WORKSPACE_RESET_OP, DevWorkspaceResult};
+    let card = FaultsCard::new("workspace-faults");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let at = Instant::now();
+    for (id, seq) in [(1, 1), (2, 2)] {
+        let resp = card.run(&mut a, &arm_req(id, &fault(me, seq)), at);
+        assert_eq!(resp.http_status, 200);
+    }
+    let mut other = arm_req(3, &fault(me, 1));
+    other.dev.as_mut().unwrap().dev_session_id = DevSessionId::from_bytes([0x63; 16]).unwrap();
+    assert_eq!(card.run(&mut a, &other, at).http_status, 200);
+    assert_eq!(card.armed(at), 3);
+    let cleared = |a: &mut SessionAuth, id: u8, generation: u64| {
+        let resp = card.run(
+            a,
+            &workspace_req(id, DEV_WORKSPACE_RESET_OP, generation),
+            at,
+        );
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer: {resp:?}")
+        };
+        DevWorkspaceResult::decode(b).unwrap().faults_cleared
+    };
+    assert_eq!(cleared(&mut a, 4, 2), 2);
+    assert_eq!(card.armed(at), 1, "another session's fault stays");
+    assert_eq!(cleared(&mut a, 5, 3), 0);
+}

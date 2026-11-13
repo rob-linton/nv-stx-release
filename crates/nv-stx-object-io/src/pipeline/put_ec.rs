@@ -79,6 +79,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         {
             return plain(EcPlain::Session);
         }
+        // q79 slice 4 (review MED on #2182): an erasure-coded PUT is never held one-sync; a last-record hold taken before
+        // the plan (storage holds at admit, before `set_ec`) is released here, before any byte, so the stripe keeps its
+        // parity
+        self.release_last();
         let (k, m) = (usize::from(plan.k), usize::from(plan.m));
         if k == 0
             || m == 0
