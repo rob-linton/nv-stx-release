@@ -179,6 +179,7 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             user_metadata: Vec::new(),
             generation: [0x31; 16],
             bucket_id: bucket(),
+            binding: None,
         }
     );
     // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
@@ -603,6 +604,206 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
     assert_eq!((run.delivered, run.skipped, run.retried), (0, 1, 0));
     assert_eq!(keys(&port).len(), 1);
     assert_eq!(acked(&mem, &c), 2);
+}
+
+/// S4.23 slice 1b, the product path: the feed's worker port (`WorkerDeliver` over the supervised gate) launches the
+/// worker of the bucket's own binding with the binding's stored settings in `HELLO_ACK`, here CP-001's
+/// `{"key_prefix":"in/"}`, and delivers `in/a` and `out/a` to that one worker (CP-001's own filter then builds the
+/// event for `in/a` only, `plugins/cp-001-notifications`). The binding's next generation, with new settings, gets a
+/// fresh worker launched with them (never the old one).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
+    use nv_stx_extension::supervisor::{
+        BindingConfigOffer, LiveWorker, ObservedObject, SupervisedGate, WorkerKey, WorkerLauncher,
+    };
+    use nv_stx_extension_api::dispatch::MetadataView;
+    use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+    use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    use nv_stx_types::id::BindingId;
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(95_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    const DEV: [u8; 32] = [0xD1; 32];
+    type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
+    struct W(Seen);
+    impl LiveWorker for W {
+        fn digest(&self) -> [u8; 32] {
+            DEV
+        }
+        fn pid(&self) -> i32 {
+            7
+        }
+        fn gate(
+            &mut self,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            Ok(GateOutcome::Continue)
+        }
+        fn observe(
+            &mut self,
+            _: HookId,
+            object: ObservedObject<'_>,
+            _: Duration,
+            _: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            self.0.lock().unwrap().push(object.key.to_vec());
+            Ok(())
+        }
+        fn kill(&mut self) {}
+    }
+    /// Records each launch's key and settings; refuses settings the broker would refuse, as the real launchers do.
+    struct L {
+        launches: Mutex<Vec<(WorkerKey, Vec<u8>)>>,
+        seen: Seen,
+    }
+    struct H(Arc<L>);
+    impl WorkerLauncher for H {
+        fn launch(
+            &self,
+            key: &WorkerKey,
+            config: &BindingConfigOffer,
+        ) -> Result<Box<dyn LiveWorker>, ExtError> {
+            config.check().map_err(|_| ExtError::ProviderUnavailable)?;
+            self.0
+                .launches
+                .lock()
+                .unwrap()
+                .push((*key, config.settings_json.clone()));
+            Ok(Box::new(W(self.0.seen.clone())))
+        }
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let store = |k: Vec<u8>, body: Vec<u8>| {
+        mem.rows.lock().unwrap().insert(k, (1, body));
+    };
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 1,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    store(PluginBindingKey::head(bucket()).encode(&s).unwrap(), head);
+    let bind = |generation: u64, settings: &[u8]| {
+        let b = PluginBinding {
+            binding_id: vec![1; 16],
+            generation,
+            bucket_id: bucket().as_bytes().to_vec(),
+            installation_id: vec![0x55; 16],
+            installation_generation: 1,
+            release_digest: DEV.to_vec(),
+            schema_digest: vec![0xCD; 32],
+            desired_state: DesiredState::Enabled as i32,
+            disable_mode: 0,
+            effective_state: EffectiveState::Active as i32,
+            reason: 0,
+            subscriptions: vec![Subscription {
+                hook: 8,
+                mode: HookMode::Async as i32,
+                required: false,
+                deadline_ms: 0,
+            }],
+            order: 1,
+            settings: Some(settings.to_vec()),
+        };
+        let mut body = Vec::new();
+        b.encode_body(&mut body).unwrap();
+        // one binding at a time: the previous generation's row goes
+        if generation > 1 {
+            let old = PluginBindingKey::binding(
+                bucket(),
+                BindingId::from_bytes([1; 16]).unwrap(),
+                generation - 1,
+            )
+            .unwrap();
+            mem.rows.lock().unwrap().remove(&old.encode(&s).unwrap());
+        }
+        let k = PluginBindingKey::binding(
+            bucket(),
+            BindingId::from_bytes([1; 16]).unwrap(),
+            generation,
+        )
+        .unwrap();
+        store(k.encode(&s).unwrap(), body);
+    };
+    let commit = |order: u64, k: &[u8]| {
+        emitted(
+            &mem,
+            P,
+            order,
+            EventClass::ObjectCommitted,
+            committed(k, 0x60 + u8::try_from(order).unwrap(), 1)
+                .encode()
+                .unwrap(),
+        );
+    };
+    let launcher = Arc::new(L {
+        launches: Mutex::default(),
+        seen: Arc::default(),
+    });
+    // the port's own key: the fixed dev binding, which a bucket with records never uses
+    let gate = Arc::new(SupervisedGate::new(
+        H(launcher.clone()),
+        WorkerKey {
+            binding: [0; 16],
+            generation: 1,
+            digest: DEV,
+        },
+    ));
+    let port = WorkerDeliver::new(gate, DEV).unwrap();
+    let f = CommittedFeed::new(Box::new(port), Arc::default(), crate::stamp::tests::ANY)
+        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    // ALLOW: the binding's settings reach the one launch, under the binding's own key
+    bind(1, br#"{"key_prefix":"in/"}"#);
+    commit(1, b"in/a");
+    commit(2, b"out/a");
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.retried), (2, 0));
+    assert_eq!(
+        *launcher.launches.lock().unwrap(),
+        vec![(
+            WorkerKey {
+                binding: [1; 16],
+                generation: 1,
+                digest: DEV,
+            },
+            br#"{"key_prefix":"in/"}"#.to_vec()
+        )]
+    );
+    assert_eq!(
+        *launcher.seen.lock().unwrap(),
+        vec![b"in/a".to_vec(), b"out/a".to_vec()]
+    );
+    assert_eq!(acked(&mem, &c), 2);
+    // the binding's next generation with new settings: a fresh worker under the new key, with the new settings (the
+    // first worker never serves them). Settings that are not one canonical JSON object never reach here: the record
+    // codec refuses them (MD_VALUE_MALFORMED), so the page fails and its events are held
+    bind(2, br#"{"key_suffix":".jpg"}"#);
+    commit(3, b"in/b.jpg");
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.retried), (1, 0));
+    assert_eq!(
+        launcher.launches.lock().unwrap().last(),
+        Some(&(
+            WorkerKey {
+                binding: [1; 16],
+                generation: 2,
+                digest: DEV,
+            },
+            br#"{"key_suffix":".jpg"}"#.to_vec()
+        ))
+    );
+    assert_eq!(launcher.launches.lock().unwrap().len(), 2);
+    assert_eq!(acked(&mem, &c), 3);
 }
 
 // =====================================================================================================================

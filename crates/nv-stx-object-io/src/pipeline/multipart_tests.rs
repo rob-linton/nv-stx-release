@@ -668,6 +668,7 @@ fn complete_event(
             metadata: None,
             gated: None,
             gate: None,
+            release: None,
             versioning: None,
             retention_time: None,
         },
@@ -1072,6 +1073,7 @@ fn complete_bound(
             metadata: None,
             gated: None,
             gate: None,
+            release: None,
             versioning: p,
             retention_time: None,
         },
@@ -2027,6 +2029,7 @@ fn gated_req<'a>(
         metadata,
         gated,
         gate: None,
+        release: None,
     }
 }
 
@@ -2185,7 +2188,10 @@ fn a_gate_denies_or_annotates_a_complete_with_nothing_published_on_a_deny() {
         user_metadata: vec![(b"x-nvstx-plugin-dev-schema-version".to_vec(), b"3".to_vec())],
         tags: Vec::new(),
     };
-    let out = block_on(complete_upload_gated(&md, &req, |_| Ok(meta.clone()))).unwrap();
+    let out = block_on(complete_upload_gated(&md, &req, |_| {
+        Ok((meta.clone(), None))
+    }))
+    .unwrap();
     assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
     let v = read::<ObjectVersion>(
         &md,
@@ -2205,6 +2211,146 @@ fn a_gate_denies_or_annotates_a_complete_with_nothing_published_on_a_deny() {
         .collect();
     assert_eq!(stored, meta.user_metadata);
     assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+// ---------------------------------------------------------- S3.5 (WP-D2-05 slice 1): a Complete's version release row
+
+/// The release row key of the Complete's assembled version.
+fn complete_release_key() -> nv_stx_metadata::authority::VersionReleaseRowKey {
+    nv_stx_metadata::authority::VersionReleaseRowKey {
+        bucket: bucket_ctx().bucket,
+        key: key(KEY),
+        generation: complete_gen(),
+    }
+}
+
+/// The stored body bytes of the Complete's release row, exactly as the double holds them.
+fn complete_release_bytes(md: &Mem, ctx: &RequestContext) -> Option<Vec<u8>> {
+    let kb = complete_release_key().encode(&scope(ctx)).unwrap();
+    md.0.lock().unwrap().rows.get(&kb).map(|(b, _)| b.clone())
+}
+
+fn clean_ref(receipt: u8) -> nv_stx_types::processing::ReceiptRef {
+    nv_stx_types::processing::ReceiptRef {
+        receipt: nv_stx_types::id::ReceiptId::from_bytes([receipt; 16]).unwrap(),
+        binding: nv_stx_types::id::BindingId::from_bytes([0xB1; 16]).unwrap(),
+        hook: 0x0006,
+        evidence: nv_stx_types::processing::EvidenceState::Clean,
+        expires_at_ms: Some(1_762_000_100_000),
+    }
+}
+
+fn two_listed() -> [ListedPart<'static>; 2] {
+    [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ]
+}
+
+/// PRESERVE: an ungated Complete's release row is byte for byte the one main wrote before S3.5: `Released` (field
+/// 1 = 1), no `required_receipts`, `binding_set_generation` 0 (both omitted), and `changed_at_ns` the Complete's
+/// 1_762_000_000_000_000_001. The golden is laid by the independent reference `tools/fixture-ref/md_bodies.py`
+/// (`release({"state": 1, "at": 1_762_000_000_000_000_001})`), not by this crate's writer.
+#[test]
+fn an_ungated_complete_s_release_row_s_bytes_are_unchanged() {
+    const GOLDEN: &str = "0801208180f4f1a1b5f8b918";
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    let got: String = complete_release_bytes(&md, &ctx)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(got, GOLDEN);
+}
+
+/// ALLOW: a dev-gated Complete (`complete_upload_gated`, the orchestration storage runs) writes the release decision
+/// its gate returned: the state, the refs as v1 `ReceiptRef` bytes sorted ascending by receipt ID whatever order the
+/// decision gave, and the binding-set generation; `receipt_refs()` reads them back.
+#[test]
+fn a_gated_complete_writes_its_refs_sorted_and_its_generation() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = two_listed();
+    let req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    let decision = ReleaseRecord {
+        state: nv_stx_types::processing::ReleaseState::Released,
+        receipts: vec![clean_ref(0x02), clean_ref(0x01)],
+        binding_set_generation: nv_stx_types::generation::BindingSetGeneration::new(7).unwrap(),
+    };
+    block_on(complete_upload_gated(&md, &req, |_| {
+        Ok((PutMetadata::default(), Some(decision.clone())))
+    }))
+    .unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let rel = read::<nv_stx_metadata::records::publication::VersionReleaseRow>(
+        &md,
+        &ctx,
+        &complete_release_key(),
+    )
+    .unwrap()
+    .record;
+    assert_eq!(
+        rel.release_state,
+        nv_stx_metadata::records::publication::ReleaseStateCode::Released as i32
+    );
+    assert_eq!(rel.binding_set_generation, 7);
+    assert_eq!(rel.changed_at_ns, 1_762_000_000_000_000_001);
+    // the writer emits sorted bytes
+    assert_eq!(
+        rel.required_receipts,
+        vec![clean_ref(0x01).to_bytes(), clean_ref(0x02).to_bytes()]
+    );
+    assert_eq!(
+        rel.receipt_refs().unwrap(),
+        vec![clean_ref(0x01), clean_ref(0x02)]
+    );
+}
+
+/// DENY: a gated Complete whose decision the release row cannot hold (`Released` over a ref that is not `Clean`) is
+/// refused by SEAM-03 R6 in the writer: nothing commits, no release row exists and the upload stays `Initiated`.
+#[test]
+fn deny_a_gated_complete_s_released_decision_over_a_non_clean_ref_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = two_listed();
+    let req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    let decision = ReleaseRecord {
+        state: nv_stx_types::processing::ReleaseState::Released,
+        receipts: vec![nv_stx_types::processing::ReceiptRef {
+            evidence: nv_stx_types::processing::EvidenceState::Malicious,
+            ..clean_ref(0x01)
+        }],
+        binding_set_generation: nv_stx_types::generation::BindingSetGeneration::new(7).unwrap(),
+    };
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    assert!(
+        block_on(complete_upload_gated(&md, &req, |_| {
+            Ok((PutMetadata::default(), Some(decision.clone())))
+        }))
+        .is_err()
+    );
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(md.0.lock().unwrap().commits, commits);
+    assert!(complete_release_bytes(&md, &ctx).is_none());
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
 }
 
 // =====================================================================================================================
@@ -2237,6 +2383,7 @@ fn complete_req<'a>(
         metadata: None,
         gated: None,
         gate: None,
+        release: None,
         retention_time: None,
     }
 }
@@ -3002,3 +3149,77 @@ fn s625_a_superseded_ordered_complete_writes_no_record() {
 // q79 C7: parts over 16 records (leaf pages under an Interior root)
 #[path = "multipart_c7_tests.rs"]
 pub(crate) mod c7;
+
+/// q79 C8c (review MED: a restart's replay re-quarantines a given-up Complete and holds its upload again): a commit
+/// whose marker is already `Abandoned` (the S6.23 DELETE withdrew it, and the gate dropped its hold) is never held
+/// again, so the dropped hold stays dropped across restarts. ALLOW: a commit with no marker is held as before.
+#[test]
+fn c8c_a_withdrawn_given_up_complete_is_never_held_again() {
+    use nv_stx_metadata::authority::{PublicationMarkerKey, Record, ScopePurpose};
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let given_up = CommitId::from_bytes([0xD7; 16]).unwrap();
+    let hold = |m: u8| {
+        block_on(hold_upload(
+            &md,
+            &ctx,
+            bucket_ctx().bucket,
+            &k,
+            upload_id(),
+            given_up,
+            T0 + 100,
+            (
+                CommitId::from_bytes([m; 16]).unwrap(),
+                InternalGenerationId::from_bytes([0xE8; 16]).unwrap(),
+            ),
+        ))
+    };
+    // the DELETE's withdrawal: the given-up Complete's marker reads Abandoned
+    let marker = PublicationMarker {
+        commit_id: given_up.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Abandoned as i32,
+        bucket_id: bucket_ctx().bucket.as_bytes().to_vec(),
+        key: KEY.to_vec(),
+        generation: vec![0x6A; 16],
+        expires_after_ns: 0,
+    };
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let mk = PublicationMarkerKey::Object {
+        bucket: bucket_ctx().bucket,
+        key: k.clone(),
+        commit: given_up,
+    }
+    .encode(&scope)
+    .unwrap();
+    let mut body = Vec::new();
+    marker.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(mk, (body, 1));
+    hold(0xE7).unwrap();
+    assert!(
+        upload_row(&md, &ctx).holds.is_empty(),
+        "a withdrawn commit is not held again"
+    );
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Aborted);
+    // ALLOW: no marker, held
+    let md2 = Mem::default();
+    two_parts(&md2, &ctx);
+    block_on(hold_upload(
+        &md2,
+        &ctx,
+        bucket_ctx().bucket,
+        &k,
+        upload_id(),
+        given_up,
+        T0 + 100,
+        (
+            CommitId::from_bytes([0xE7; 16]).unwrap(),
+            InternalGenerationId::from_bytes([0xE8; 16]).unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(upload_row(&md2, &ctx).holds.len(), 1);
+}

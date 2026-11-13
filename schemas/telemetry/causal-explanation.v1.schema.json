@@ -26,7 +26,7 @@
             "additionalProperties": false,
             "properties": {
               "svc": { "$ref": "#/$defs/svc" },
-              "reason": { "enum": ["source_missing", "source_unreadable", "no_spans", "unlinked", "publication_unrecorded"] }
+              "reason": { "enum": ["source_missing", "source_unreadable", "no_spans", "unlinked", "publication_unrecorded", "spans_dropped"] }
             }
           }
         }

@@ -97,6 +97,10 @@ impl<'a> Candidate<'a> {
 /// SHA-256, or a Complete's ordered-parts digest (task 3 (b), `CompleteCandidate::parts_digest`).
 /// With both it and the gate's receipt book, each answer mints a receipt, and an allowing receipt that satisfies the
 /// whole §3.16.1 predicate answers in place of the gate (span outcome `reused`), when the bed turns reuse on.
+///
+/// S3.5: the product calls [`run_released`] on every path (a PUT's and a Complete's release row records the decision);
+/// this metadata-only form remains for the tests that check the answer alone.
+#[cfg(test)]
 pub(crate) fn run(
     g: &PrePublishGate,
     ctx: &RequestContext,
