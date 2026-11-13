@@ -667,3 +667,97 @@ fn walk(dir: &std::path::Path) -> u64 {
         })
         .sum()
 }
+
+/// C0b (XO ruling, 13 November 2026; the rollback MED of q79 C0 #2204). A carrier the start's scan quarantines (one
+/// this build cannot read: a newer build's OBJECT_META v5 after a rollback is `PF_FORMAT_UNSUPPORTED`) may list
+/// earlier records on other segments that no scanned meta names and that have no metadata row. Here three records
+/// written and never published stand for them (their segment holds nothing else), on a real CP-014 pool, swept by the product
+/// reclaimer with a zero delay over several passes. DENY: with the namespace's orphans held (`hold_orphans`, which the
+/// scan's quarantine sets) every record survives and nothing is unlinked. ALLOW: the same namespace with no hold
+/// reclaims them.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_records() {
+    use crate::exec::reclaim::Reclaimer;
+    for held in [true, false] {
+        let ids = Arc::new(SegIds(AtomicU64::new(0)));
+        let tag = if held { "c0b-held" } else { "c0b-free" };
+        let (p0, a0) = ([0xB4; 16], [0xC4; 16]);
+        let (_root, s0) = real_pool(tag, p0, a0, &ids);
+        let pools = vec![PoolData {
+            id: p0,
+            allocations: vec![allocation(a0)],
+            placement: None,
+        }];
+        let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+        set.bind_allocation(a0, p0).unwrap();
+        let ctx = ctx();
+        let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+        let home = scopes[0].1.clone();
+        let body = vec![0x5Au8; 3 << 20];
+        let req = put_req(body.len() as u64, b"c0b");
+        let limits = EngineLimits {
+            record_size: 1 << 20,
+            ..EngineLimits::DEFAULT
+        };
+        let mut s = PutSession::begin(
+            &ctx,
+            &*set,
+            home,
+            &req,
+            &limits,
+            StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
+        )
+        .unwrap();
+        let mut rids = Ids(0xB0, 0);
+        s.write(&body, &mut rids).await.unwrap();
+        let ready = s.finish().unwrap();
+        let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+        assert_eq!(records.len(), 3, "harness: three records");
+        let md = Mem::default();
+        let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+        reclaim.note(&ctx, CAP);
+        if held {
+            let sc = ctx.scope();
+            reclaim.hold_orphans(*sc.tenant.as_bytes(), *sc.namespace.as_bytes());
+        }
+        // several passes: the first sights each orphan (its clock starts), later ones may take it
+        let mut unlinked = 0;
+        for _ in 0..4 {
+            let run = reclaim
+                .run_once(&md, &*set, |ctx, cap| {
+                    pools
+                        .iter()
+                        .filter_map(|p| {
+                            Some((
+                                super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                                super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                            ))
+                        })
+                        .collect()
+                })
+                .await;
+            unlinked += run.unlinked_segments;
+        }
+        let on: Vec<RecordId> = set
+            .scan_segments(&store_scope_only(&pools[0], &ctx))
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|g| g.records.iter().map(|r| r.record_id))
+            .collect();
+        if held {
+            assert_eq!(unlinked, 0, "held: nothing unlinked");
+            assert!(
+                records.iter().all(|r| on.contains(r)),
+                "held: every row-less record survives the delay"
+            );
+        } else {
+            assert!(unlinked > 0, "not held: the orphans are reclaimed");
+            assert!(
+                records.iter().any(|r| !on.contains(r)),
+                "not held: row-less records are unlinked"
+            );
+        }
+    }
+}
