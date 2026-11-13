@@ -2,17 +2,19 @@
 //! check that runs before routing (S1.18 sub-item, XO assignment of 13 November 2026; scope reviewed by nv-stx3 for
 //! S1.18, nv-stx5 for SEAM-03 and sent to nv-stx7 for SEAM-14).
 //!
-//! The verifier is pure. The record comes from the caller's `resolve` (in the agent, an SCC dispatch to storage, which
-//! reads CP-019 administrative `0x29` CredentialHashIndex then that `0x28` Session and the principal's standing), and
-//! trusted time from a [`Clock`]. Refusal order (each later step runs only after every earlier one passed):
+//! The verifier is pure. The record and trusted time both come from the caller's one `resolve` ([`ResolveAnswer`]; in
+//! the agent, an SCC dispatch to storage, which reads its qualified time and then CP-019 administrative `0x29`
+//! CredentialHashIndex, that `0x28` Session and the principal's standing). Refusal order (each later step runs only
+//! after every earlier one passed):
 //!
 //! 1. The presented text is an access token (`nvx1a_`, strict parse): else `AUZ_TOKEN_INVALID`, the same answer as an
-//!    unknown token, so the parser is no oracle.
-//! 2. Trusted time is available (SEAM-14 §3.7 L721, OD-AUZ-05; the XO's R-A ruling of 10 November 2026: the
-//!    synchronised kernel clock's upper bound until SEAM-06 `TrustedClock`): else `AUZ_TIME_UNTRUSTED` (503,
-//!    retryable), before any lookup.
-//! 3. The lookup answers: a failure is `AUZ_DEPENDENCY_UNAVAILABLE` (503, never a 401 that sends the client to log in
-//!    again); no record is `AUZ_TOKEN_INVALID`.
+//!    unknown token, so the parser is no oracle; nothing is asked.
+//! 2. The lookup answers: a failure is `AUZ_DEPENDENCY_UNAVAILABLE` (503, never a 401 that sends the client to log in
+//!    again).
+//! 3. Trusted time came with the answer (SEAM-14 §3.7 L721, OD-AUZ-05; XO ruling TT-A1: storage's qualified time, SEAM-06
+//!    T2, over the SCC, as the caller judged it): else `AUZ_TIME_UNTRUSTED` (503, retryable), whatever the answer
+//!    found, so an untrusted clock answers every token alike (storage reads its time before any record, §3.8
+//!    placement); no record is then `AUZ_TOKEN_INVALID`.
 //! 4. The record's access hash equals the presented one in constant time; its audience is `ClusterMgmt(<the cluster
 //!    storage named>)` and its authority that cluster (INV-AUZ-49); its deadlines are within §3.7's cluster bounds.
 //!    Else `AUZ_TOKEN_INVALID`.
@@ -49,7 +51,6 @@ use nv_stx_types::principal::AuthorityScope;
 use crate::AuthError;
 use crate::local::StoreError;
 use crate::realm::Audience;
-use crate::s3cred::Clock;
 use crate::session::{Assurance, Restriction, SessionState};
 use crate::token::{self, TokenHash, TokenKind};
 
@@ -146,10 +147,20 @@ pub struct VerifiedClusterSession {
     pub absolute_expires_at_ms: u64,
 }
 
-/// One lookup by access-token hash: `Ok(None)` when no session is indexed under it (every miss answers alike), `Err`
-/// when the store cannot be read.
-pub type ResolveFn<'a> =
-    &'a mut dyn FnMut(&TokenHash) -> Result<Option<(ResolvedSession, ClusterId)>, StoreError>;
+/// One lookup's answer: the trusted time it brought and what it found.
+#[derive(Clone, Debug)]
+pub struct ResolveAnswer {
+    /// Trusted time for this request, Unix ms, the protective (upper) side, as the caller judged it from the answer's
+    /// own reading (in the agent: storage's `upper_ms` plus the monotonic time elapsed since the request was sent);
+    /// `None` when the answer brought no trusted time.
+    pub now_ms: Option<u64>,
+    /// The session and the cluster storage serves; `None` when no session is indexed under the hash (every miss
+    /// answers alike).
+    pub found: Option<(ResolvedSession, ClusterId)>,
+}
+
+/// One lookup by access-token hash; `Err` when the store cannot be read.
+pub type ResolveFn<'a> = &'a mut dyn FnMut(&TokenHash) -> Result<ResolveAnswer, StoreError>;
 
 /// Whether `rec`'s deadlines sit within §3.7's cluster bounds, measured from its authentication time: a record that
 /// claims a longer life than any issuer may grant is refused, never honoured.
@@ -168,22 +179,22 @@ fn within_bounds(rec: &ClusterSessionView, now: u64) -> bool {
 }
 
 /// Verifies `presented` as a cluster access token (module docs for the order). `resolve` is asked at most once, and
-/// only after the token parsed and trusted time was read.
+/// only after the token parsed; its answer brings the one trusted reading.
 ///
 /// # Errors
-/// `AUZ_TOKEN_INVALID`, `AUZ_TIME_UNTRUSTED`, `AUZ_DEPENDENCY_UNAVAILABLE`, `AUZ_TOKEN_EXPIRED`, `AUZ_SESSION_REVOKED`
-/// or `AUZ_PRINCIPAL_INACTIVE`, as the module docs order them.
+/// `AUZ_TOKEN_INVALID`, `AUZ_DEPENDENCY_UNAVAILABLE`, `AUZ_TIME_UNTRUSTED`, `AUZ_TOKEN_EXPIRED` or
+/// `AUZ_SESSION_REVOKED`, as the module docs order them.
 pub fn verify_cluster_access(
     presented: &str,
-    clock: &dyn Clock,
     resolve: ResolveFn<'_>,
 ) -> Result<VerifiedClusterSession, AuthError> {
     let h = token::parse(TokenKind::Access, presented)?;
-    // SEAM-14 OD-AUZ-05: cluster expiry needs trusted time, never the local wall clock; checked before the lookup, so
-    // an untrusted clock answers every token alike (§3.8 placement rule). This is the one reading; TrustedClock
-    // replaces the caller's Clock and nothing here
-    let now = clock.now_ms().ok_or(AuthError::TimeUntrusted)?;
-    let Some((found, cluster)) = resolve(&h).map_err(|_| AuthError::DependencyUnavailable)? else {
+    let answer = resolve(&h).map_err(|_| AuthError::DependencyUnavailable)?;
+    // SEAM-14 OD-AUZ-05: cluster expiry needs trusted time, never the local wall clock (XO ruling TT-A1: storage's
+    // qualified time over the SCC); judged before anything the answer found, so an untrusted clock answers every
+    // token alike. This is the one reading, used for this request only
+    let now = answer.now_ms.ok_or(AuthError::TimeUntrusted)?;
+    let Some((found, cluster)) = answer.found else {
         return Err(AuthError::TokenInvalid);
     };
     let rec = &found.record;

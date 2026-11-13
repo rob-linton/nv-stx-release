@@ -10,15 +10,18 @@
 //! 5. When the qualifier says a frontier write is due, it CASes TimeFrontier from the bytes it read
 //!    (`cas_time_frontier`). The certifier is this authority's writer node, set once from the verified identity.
 //!
-//! The result goes to [`TimeStatus`], which the STATUS line reads, and a log line marks each change. Nothing on the
-//! request path reads it yet: no time-dependent feature exists on the raw path. The host clock is never read.
+//! The result goes to [`TimeStatus`], which the STATUS line reads, and a log line marks each change. The evaluator is
+//! shared through a [`TimeHandle`]: since XO ruling TT-A1 the request path reads it for `internal.auz.session_resolve`
+//! (`scc_session`), whose answer carries storage's qualified time to the agent. The product start runs the same sampler
+//! ([`spawn_product`]); with no TimePolicy row it samples nothing (no NTS dial) and time stays unqualified. The host
+//! clock is never read.
 //!
 //! Trust anchors: a source's `trust_anchor_ref` is resolved only in the `file:<absolute path>` form, a PEM bundle
 //! read into an explicit `RootCertStore` (INV-WS-53: no OS store). Any other reference leaves that source unsampled,
 //! which fails closed. A bundle registry (`bundle:<name>`) is a SEAM-19 follow-up.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nv_stx_net::tls::nts_ke;
@@ -28,8 +31,8 @@ pub(crate) use crate::time_status::TimeStatus;
 use nv_stx_locks::time::nts::{self, KeResponse, Request, Sample, SivKey};
 use nv_stx_locks::time::qualify::{SourceSample, TimePolicyParams};
 use nv_stx_locks::time::{
-    Evaluator, MonotonicClock, QualifiedNow, SourceKind, TimeSource, TimeState, TimeUnavailable,
-    UnixMillis,
+    Evaluator, MonotonicClock, QualifiedNow, SourceKind, TimeQuality, TimeSource, TimeState,
+    TimeUnavailable, UnixMillis,
 };
 use nv_stx_metadata::records::time_state::{
     TimeFrontier, TimePolicy, TimePolicySource, TimeSourceKind,
@@ -82,20 +85,62 @@ pub(crate) trait Probe {
     fn reset(&mut self);
 }
 
+/// The node's one time evaluator, shared by the sampler thread (which feeds it) and the request path (which reads it:
+/// `internal.auz.session_resolve`, XO ruling TT-A1), with the boottime clock both read.
+#[derive(Clone)]
+pub(crate) struct TimeHandle {
+    evaluator: Arc<Mutex<Evaluator>>,
+    clock: Arc<dyn MonotonicClock>,
+}
+
+impl TimeHandle {
+    /// A handle over `evaluator`, read on `clock`.
+    pub(crate) fn new(evaluator: Evaluator, clock: Arc<dyn MonotonicClock>) -> Self {
+        Self {
+            evaluator: Arc::new(Mutex::new(evaluator)),
+            clock,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Evaluator> {
+        self.evaluator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `TrustedTime::now()` at this instant's boottime, with the quality of the reading (`TestClock` while the
+    /// development test clock is an admitted source).
+    ///
+    /// # Errors
+    /// [`TimeUnavailable`] in every state but `Qualified`.
+    pub(crate) fn now(&self) -> Result<(QualifiedNow, TimeQuality), TimeUnavailable> {
+        let at = self.clock.boottime_ns();
+        let mut e = self.lock();
+        let q = e.now_at(at)?;
+        let quality = if e.test_clock() {
+            TimeQuality::TestClock
+        } else {
+            TimeQuality::Qualified
+        };
+        Ok((q, quality))
+    }
+}
+
 /// The sampler's state between ticks.
 pub(crate) struct Sampler<S, P> {
     store: S,
     probe: P,
-    clock: Box<dyn MonotonicClock>,
     node: NodeId,
     development: bool,
     generation: Option<u64>,
-    evaluator: Evaluator,
+    /// The evaluator and its clock, shared with the request path; never locked across a probe or a store call.
+    time: TimeHandle,
     status: Arc<TimeStatus>,
 }
 
 impl<S: TimeStore, P: Probe> Sampler<S, P> {
-    /// A sampler that certifies frontiers as `node` and reports into `status`.
+    /// A sampler that certifies frontiers as `node` and reports into `status`, on its own evaluator and `clock`.
+    #[cfg(test)]
     pub(crate) fn new(
         store: S,
         probe: P,
@@ -104,16 +149,35 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         development: bool,
         status: Arc<TimeStatus>,
     ) -> Self {
+        let time = TimeHandle::new(Evaluator::new(None, development), Arc::from(clock));
+        Self::with_time(store, probe, time, node, development, status)
+    }
+
+    /// A sampler that feeds `time`'s evaluator (on its clock), certifies frontiers as `node` and reports into
+    /// `status`.
+    pub(crate) fn with_time(
+        store: S,
+        probe: P,
+        time: TimeHandle,
+        node: NodeId,
+        development: bool,
+        status: Arc<TimeStatus>,
+    ) -> Self {
         Self {
             store,
             probe,
-            clock,
             node,
             development,
             generation: None,
-            evaluator: Evaluator::new(None, development),
+            time,
             status,
         }
+    }
+
+    /// The handle the request path reads.
+    #[cfg(test)]
+    pub(crate) fn time(&self) -> TimeHandle {
+        self.time.clone()
     }
 
     /// One tick (module documentation); returns how long to wait before the next.
@@ -129,8 +193,12 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         };
         let Some((policy, _)) = state.policy else {
             self.generation = None;
-            self.evaluator = Evaluator::new(None, self.development);
-            self.status.set(self.evaluator.status_text());
+            let text = {
+                let mut e = self.time.lock();
+                *e = Evaluator::new(None, self.development);
+                e.status_text()
+            };
+            self.status.set(text);
             return IDLE_TICK;
         };
         let params = params(&policy);
@@ -139,13 +207,15 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                 .frontier
                 .as_ref()
                 .map(|(f, _)| UnixMillis::from_millis(f.hwm_lower_ms));
-            self.evaluator =
+            *self.time.lock() =
                 Evaluator::qualifying(&sources(&policy), params, self.development, self.node, hwm);
             self.probe.reset();
             self.generation = Some(policy.generation);
         }
         // T2b-3 review M1: the stored frontier, whichever node wrote it, holds the rollback check of this tick
-        if let (Some((f, _)), Some(q)) = (&state.frontier, self.evaluator.qualifier_mut()) {
+        if let Some((f, _)) = &state.frontier
+            && let Some(q) = self.time.lock().qualifier_mut()
+        {
             q.observe_frontier(UnixMillis::from_millis(f.hwm_lower_ms));
         }
         let mut sampled = 0usize;
@@ -157,10 +227,11 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         for src in &nts {
             match self
                 .probe
-                .sample(src, policy.drift_bound_ppm, self.clock.as_ref())
+                .sample(src, policy.drift_bound_ppm, self.time.clock.as_ref())
             {
                 Ok(s) => {
-                    if self.evaluator.observe(&src.id, SourceSample::from(s)) {
+                    let observed = self.time.lock().observe(&src.id, SourceSample::from(s));
+                    if observed {
                         sampled = sampled.saturating_add(1);
                     }
                 }
@@ -170,8 +241,8 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                 }
             }
         }
-        let now = self.clock.boottime_ns();
-        let qualified = self.evaluator.now_at(now);
+        let now = self.time.clock.boottime_ns();
+        let qualified = self.time.lock().now_at(now);
         let frontier = self.frontier_step(&state.frontier, state.frontier_raw.as_deref(), now);
         self.status.set(status_line(
             &qualified,
@@ -190,8 +261,9 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         stored_raw: Option<&[u8]>,
         now: u64,
     ) -> Option<i64> {
-        let q = self.evaluator.qualifier_mut()?;
-        if let Some(hwm) = q.frontier_due(now) {
+        // the evaluator is never locked across the store's CAS: the request path reads it meanwhile
+        let due = self.time.lock().qualifier_mut()?.frontier_due(now);
+        if let Some(hwm) = due {
             let generation = stored
                 .as_ref()
                 .map_or(Some(1), |(f, _)| f.generation.checked_add(1));
@@ -204,7 +276,11 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                 };
                 use nv_stx_cp_019_tikv_metadata::time_state::FrontierCas;
                 match self.store.cas(stored_raw, &new) {
-                    Ok(FrontierCas::Applied) => q.frontier_written(hwm, now),
+                    Ok(FrontierCas::Applied) => {
+                        if let Some(q) = self.time.lock().qualifier_mut() {
+                            q.frontier_written(hwm, now);
+                        }
+                    }
                     // another node wrote first: the next tick reads its bytes and decides again
                     Ok(FrontierCas::Conflict { .. }) => {
                         tracing::info!(
@@ -220,7 +296,11 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                 }
             }
         }
-        q.frontier().map(UnixMillis::as_millis)
+        self.time
+            .lock()
+            .qualifier_mut()
+            .and_then(|q| q.frontier())
+            .map(UnixMillis::as_millis)
     }
 }
 
@@ -422,13 +502,11 @@ impl Probe for NtsProbe {
 }
 
 /// The CP-019 broker as the sampler's store, called from the sampler thread on the storage runtime.
-#[cfg(feature = "bed-config-source")]
 pub(crate) struct Broker {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
 }
 
-#[cfg(feature = "bed-config-source")]
 impl TimeStore for Broker {
     fn read(&self) -> Result<nv_stx_cp_019_tikv_metadata::time_state::TimeStateRead, String> {
         self.rt
@@ -447,7 +525,7 @@ impl TimeStore for Broker {
     }
 }
 
-/// Starts the sampler thread for the life of the process.
+/// Starts the sampler thread for the life of the process (the bed start).
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn spawn(
     meta: crate::meta_serve::SharedAuthority,
@@ -456,13 +534,43 @@ pub(crate) fn spawn(
     development: bool,
     status: Arc<TimeStatus>,
 ) {
+    let _ = start(meta, rt, node, development, status);
+}
+
+/// The product start's sampler (XO ruling TT-A1): the bed's, over the product's metadata store, certifying frontiers as
+/// this storage instance's node, in the pilot node mode; returns the handle `internal.auz.session_resolve` reads.
+pub(crate) fn spawn_product(
+    meta: &crate::meta_serve::SharedAuthority,
+    local: &nv_stx_kernel::authority::LocalService,
+    status: &Arc<TimeStatus>,
+) -> TimeHandle {
+    start(
+        meta.clone(),
+        tokio::runtime::Handle::current(),
+        local.issuer.node,
+        crate::node_mode::at_start().development_epoch_active(),
+        Arc::clone(status),
+    )
+}
+
+/// Starts the sampler thread for the life of the process and returns its time handle: unqualified until the sampler
+/// qualifies, and for good when the thread does not start (fail closed).
+fn start(
+    meta: crate::meta_serve::SharedAuthority,
+    rt: tokio::runtime::Handle,
+    node: NodeId,
+    development: bool,
+    status: Arc<TimeStatus>,
+) -> TimeHandle {
+    let time = TimeHandle::new(Evaluator::new(None, development), Arc::new(BoottimeClock));
+    let fed = time.clone();
     let spawned = std::thread::Builder::new()
         .name("nvstx-time".into())
         .spawn(move || {
-            let mut sampler = Sampler::new(
+            let mut sampler = Sampler::with_time(
                 Broker { meta, rt },
                 NtsProbe::default(),
-                Box::new(BoottimeClock),
+                fed,
                 node,
                 development,
                 status,
@@ -475,6 +583,7 @@ pub(crate) fn spawn(
     if spawned.is_err() {
         tracing::error!("storage: the time sampler thread did not start; time stays unqualified");
     }
+    time
 }
 
 #[cfg(test)]

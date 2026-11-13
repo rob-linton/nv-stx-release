@@ -43,8 +43,12 @@ const PID: [u8; 16] = [0xA1; 16];
 const TENANT: [u8; 16] = [0x0E; 16];
 const CLUSTER: [u8; 16] = [0x09; 16];
 const T0: u64 = 1_800_000_000_000;
-/// The kernel clock the deps read: synchronised, at `T0`.
-const NOW_MS: i128 = 1_800_000_000_000;
+/// Storage's qualified reading the deps hold: `[T0 - 20, T0 + 20]` ms, `Qualified` (XO ruling TT-A1).
+const AT: wire::ServedTime = wire::ServedTime {
+    lower_ms: T0 - 20,
+    upper_ms: T0 + 20,
+    quality: wire::QUALITY_QUALIFIED,
+};
 
 /// A hash whose 32 bytes are all distinct, so its hex can be searched for in the logs.
 fn hash() -> [u8; 32] {
@@ -205,7 +209,8 @@ struct Deps {
     store: Store,
     cluster: Option<ClusterId>,
     local: LocalService,
-    synchronised: bool,
+    /// Storage's qualified time (`None`: not qualified).
+    time: Option<wire::ServedTime>,
     /// Admission views read: the grant is minted only after one.
     lives: AtomicUsize,
     rt: tokio::runtime::Runtime,
@@ -217,7 +222,7 @@ impl Deps {
             store: Store::default(),
             cluster: Some(ClusterId::from_bytes(CLUSTER).unwrap()),
             local: local(),
-            synchronised: true,
+            time: Some(AT),
             lives: AtomicUsize::new(0),
             rt: tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -287,18 +292,8 @@ impl SessionResolveDeps for Deps {
     fn local(&self) -> &LocalService {
         &self.local
     }
-    fn clock(&self) -> io::Result<nv_stx_kernel_clock::KernelClockReading> {
-        Ok(nv_stx_kernel_clock::KernelClockReading {
-            realtime_ns: NOW_MS * 1_000_000,
-            state: 0,
-            status: if self.synchronised {
-                0
-            } else {
-                nv_stx_kernel_clock::STA_UNSYNC
-            },
-            max_error_us: 0,
-            est_error_us: 0,
-        })
+    fn time(&self) -> Option<wire::ServedTime> {
+        self.time
     }
     fn live(&self) -> Result<AdmissionLive, ErrorCode> {
         self.lives.fetch_add(1, Ordering::SeqCst);
@@ -389,12 +384,17 @@ fn fresh() -> [u8; 16] {
     [u8::try_from(NEXT.fetch_add(1, Ordering::Relaxed) % 250 + 1).unwrap(); 16]
 }
 
+std::thread_local! {
+    /// The next request's deadline, Unix ms: 2 s after the reading by default (each test runs on its own thread).
+    static DEADLINE: std::cell::Cell<u64> = const { std::cell::Cell::new(T0 + 2_000) };
+}
+
 fn request(op: &str, rid: [u8; 16], body: Vec<u8>) -> DispatchRequest {
     DispatchRequest {
         request_id: rid.to_vec(),
         operation: op.into(),
         body,
-        deadline_unix_ms: u64::try_from(NOW_MS).unwrap() + 2_000,
+        deadline_unix_ms: DEADLINE.get(),
         ..Default::default()
     }
 }
@@ -471,7 +471,10 @@ fn s118_step4_a_host_dispatch_with_a_seeded_chain_answers_found() {
     let mut s = opened(&l, &d);
     let r = resolve_as(&mut s, &host(), hash().to_vec());
     assert_eq!(r.status, 200);
-    let (found, cluster) = wire::decode(&r.body).unwrap().expect("found");
+    let decoded = wire::decode(&r.body).unwrap();
+    // XO ruling TT-A1: the FOUND answer carries storage's qualified reading as read
+    assert_eq!(decoded.time, Some(AT));
+    let (found, cluster) = decoded.found.expect("found");
     let c = ClusterId::from_bytes(CLUSTER).unwrap();
     assert_eq!(cluster, c);
     let v = &found.record;
@@ -560,8 +563,9 @@ fn s118_step4_a_malformed_body_is_refused() {
     assert_eq!(d.counts(), (0, 0, 0));
 }
 
-/// DENY: an unknown token, a Suspended principal, a Deleted one and one Active at another state generation all answer
-/// the same `DispatchResponse` bytes: 200 with the one `NOT_FOUND` body.
+/// DENY (nv-stx7's TT-A1 condition): at one injected instant, an unknown token, a Suspended principal, a Deleted one and
+/// one Active at another state generation all answer the same `DispatchResponse` bytes, in full: 200 with the one
+/// `NOT_FOUND` body, which carries the reading and nothing else, so the time never tells two misses apart.
 #[test]
 fn s118_step4_every_miss_answers_byte_identical_not_found() {
     let answer_for = |p: Option<PrincipalRecord>| {
@@ -574,7 +578,17 @@ fn s118_step4_every_miss_answers_byte_identical_not_found() {
     };
     let unknown = answer_for(None);
     let r = decode_response(&unknown).unwrap();
-    assert_eq!((r.status, r.body.as_slice()), (200, &wire::NOT_FOUND[..]));
+    assert_eq!(
+        (r.status, r.body.as_slice()),
+        (200, wire::encode_not_found(&AT).as_slice())
+    );
+    let decoded = wire::decode(&r.body).unwrap();
+    assert!(decoded.found.is_none());
+    assert_eq!(
+        decoded.time,
+        Some(AT),
+        "the NOT_FOUND answer carries the reading"
+    );
     for (what, p) in [
         ("suspended", principal(PRINCIPAL_SUSPENDED, 3)),
         ("deleted", principal(PRINCIPAL_DELETED, 3)),
@@ -584,8 +598,68 @@ fn s118_step4_every_miss_answers_byte_identical_not_found() {
     }
 }
 
+/// DENY (XO ruling TT-A1; no TimePolicy row, so no qualified time): a seeded valid chain and an unknown token alike
+/// answer 503 `AUZ_TIME_UNTRUSTED` with no admission view, so no grant, and no read. ALLOW on the same chain: with a
+/// qualified reading it is 200 `FOUND` carrying that reading.
+#[test]
+fn tt_a1_no_qualified_time_is_503_with_no_grant_and_no_read() {
+    let (l, mut d) = (launch(), Deps::new());
+    d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+    d.time = None;
+    let mut s = opened(&l, &d);
+    for body in [hash().to_vec(), [0x11; 32].to_vec()] {
+        let r = resolve_as(&mut s, &host(), body);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (503, "AUZ_TIME_UNTRUSTED")
+        );
+    }
+    assert_eq!(
+        d.counts(),
+        (0, 0, 0),
+        "no admission view, no begin, no read"
+    );
+    let (l, d) = (launch(), Deps::new());
+    d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+    let mut s = opened(&l, &d);
+    let r = resolve_as(&mut s, &host(), hash().to_vec());
+    assert_eq!(r.status, 200);
+    let decoded = wire::decode(&r.body).unwrap();
+    assert_eq!(decoded.time, Some(AT));
+    assert!(decoded.found.is_some());
+}
+
+/// nv-stx's TT-A1 condition: every dispatch deadline is clamped to `min(deadline, reading.upper + 5 s)`, with no special
+/// case. ALLOW: a far-future deadline (`DEADLINE_NO_WALL_CLOCK`, the agent's) answers `FOUND`, and its grant lives at
+/// most 5 s. DENY: a deadline at or before the reading's upper bound is `ERR_DEADLINE_EXCEEDED` with no read.
+#[test]
+fn tt_a1_a_far_future_deadline_is_clamped_to_five_seconds() {
+    let far = deadline_of(nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK, &AT).unwrap();
+    let start = std::time::Instant::now();
+    assert!(!far.expired(start + MAX_RESOLVE - Duration::from_millis(100)));
+    assert!(far.expired(start + MAX_RESOLVE + Duration::from_millis(100)));
+    let near = deadline_of(AT.upper_ms + 1_000, &AT).unwrap();
+    assert!(near.expired(start + Duration::from_millis(1_100)));
+    assert_eq!(
+        deadline_of(AT.upper_ms, &AT).unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+
+    let (l, d) = (launch(), Deps::new());
+    d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+    let mut s = opened(&l, &d);
+    DEADLINE.set(nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK);
+    let r = resolve_as(&mut s, &host(), hash().to_vec());
+    assert_eq!(r.status, 200);
+    assert!(wire::decode(&r.body).unwrap().found.is_some());
+    DEADLINE.set(AT.upper_ms);
+    let r = resolve_as(&mut s, &host(), hash().to_vec());
+    assert_eq!(detail_code(&r), "ERR_DEADLINE_EXCEEDED");
+    assert_eq!(d.counts(), (1, 2, 3), "only the far-deadline lookup read");
+}
+
 /// DENY (fail closed): a store that cannot answer, and a storage instance with no verified cluster, both answer 503
-/// `AUZ_DEPENDENCY_UNAVAILABLE`, never `NOT_FOUND`; no cluster reads nothing. An unsynchronised kernel clock is
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, never `NOT_FOUND`; no cluster reads nothing. A reading of no qualified time is
 /// `AUZ_TIME_UNTRUSTED`, before the grant.
 #[test]
 fn s118_step4_a_store_failure_or_no_cluster_is_503() {
@@ -610,7 +684,7 @@ fn s118_step4_a_store_failure_or_no_cluster_is_503() {
     assert_eq!(d.counts(), (0, 0, 0));
 
     let (l, mut d) = (launch(), Deps::new());
-    d.synchronised = false;
+    d.time = None;
     let mut s = opened(&l, &d);
     let r = resolve_as(&mut s, &host(), hash().to_vec());
     assert_eq!(detail_code(&r), "AUZ_TIME_UNTRUSTED");
@@ -637,12 +711,12 @@ fn s118_step4_the_hash_never_appears_in_any_log() {
         d.store.rows.lock().unwrap().insert(key, vec![0xFF; 7]);
         assert_eq!(
             resolve_as(&mut s, &host(), hash().to_vec()).body,
-            wire::NOT_FOUND.to_vec()
+            wire::encode_not_found(&AT)
         );
         d.store.rows.lock().unwrap().clear();
         assert_eq!(
             resolve_as(&mut s, &host(), hash().to_vec()).body,
-            wire::NOT_FOUND.to_vec()
+            wire::encode_not_found(&AT)
         );
         d.store.unreachable.store(true, Ordering::SeqCst);
         assert_eq!(resolve_as(&mut s, &host(), hash().to_vec()).status, 503);

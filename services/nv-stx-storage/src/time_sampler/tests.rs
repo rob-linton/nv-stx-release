@@ -188,6 +188,84 @@ fn two_agreeing_sources_qualify_and_write_the_frontier() {
     assert!(cas[1].1.hwm_lower_ms > cas[0].1.hwm_lower_ms);
 }
 
+/// A probe that counts every dial; it never answers.
+struct Counting(Arc<AtomicU64>);
+impl Probe for Counting {
+    fn sample(
+        &mut self,
+        _: &TimePolicySource,
+        _: u32,
+        _: &dyn MonotonicClock,
+    ) -> Result<Sample, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("counted".into())
+    }
+    fn reset(&mut self) {}
+}
+
+/// XO ruling TT-A1 (the product start runs this sampler): with no TimePolicy row the sampler starts and ticks as
+/// usual, makes no NTS attempt at all (zero dials over several ticks), and the handle the request path reads stays
+/// unqualified, so `internal.auz.session_resolve` answers 503 `AUZ_TIME_UNTRUSTED`.
+#[test]
+fn tt_a1_no_time_policy_dials_nothing_and_the_handle_stays_unqualified() {
+    let s = store(None);
+    let clock = Clock::default();
+    let dials = Arc::new(AtomicU64::new(0));
+    let status = Arc::new(TimeStatus::new(String::new()));
+    let mut t = Sampler::new(
+        &s,
+        Counting(Arc::clone(&dials)),
+        Box::new(clock.clone()),
+        NodeId::from_bytes(NODE).unwrap(),
+        false,
+        Arc::clone(&status),
+    );
+    let time = t.time();
+    for _ in 0..3 {
+        assert_eq!(t.tick(), IDLE_TICK);
+        clock.0.fetch_add(30_000_000_000, Ordering::SeqCst);
+    }
+    assert_eq!(dials.load(Ordering::SeqCst), 0, "no NTS attempt");
+    assert!(time.now().is_err());
+    assert!(
+        status.text().contains("time_policy=none"),
+        "{}",
+        status.text()
+    );
+    // PRESERVE on the same counter: with a policy the same probe is dialled for each source
+    let s = store(Some(policy()));
+    let mut t = Sampler::new(
+        &s,
+        Counting(Arc::clone(&dials)),
+        Box::new(clock.clone()),
+        NodeId::from_bytes(NODE).unwrap(),
+        false,
+        status,
+    );
+    t.tick();
+    assert_eq!(dials.load(Ordering::SeqCst), 2);
+}
+
+/// XO ruling TT-A1: the request path's handle reads the evaluator the sampler feeds: unqualified before the first
+/// tick, then the qualified interval at the handle's own boottime, `Qualified` (no test clock).
+#[test]
+fn tt_a1_the_handle_reads_what_the_sampler_qualified() {
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, _) = sampler(&s, vec![], &clock);
+    let time = t.time();
+    assert!(time.now().is_err(), "nothing sampled yet");
+    t.tick();
+    let (q, quality) = time.now().unwrap();
+    assert_eq!(quality, TimeQuality::Qualified);
+    let mid_ms = (T0_NS + 1_000_000_000) / 1_000_000;
+    assert!(
+        q.lower().as_millis() <= mid_ms && mid_ms <= q.upper().as_millis(),
+        "{q:?}"
+    );
+}
+
 /// DENY: one reachable source of two never qualifies a production node (min_agreeing 2) and writes no frontier.
 #[test]
 fn one_source_of_two_does_not_qualify() {

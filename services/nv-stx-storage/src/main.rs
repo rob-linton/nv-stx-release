@@ -92,8 +92,9 @@ mod exec;
 #[cfg(feature = "data-path")]
 mod ec;
 mod serve;
-// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
-#[cfg(feature = "bed-config-source")]
+// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
+// build with a data path (the bed's metadata source and the product start alike)
+#[cfg(feature = "data-path")]
 mod time_sampler;
 mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here

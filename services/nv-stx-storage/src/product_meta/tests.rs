@@ -1007,7 +1007,13 @@ mod start_order {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(product_prestart(cfg, store, at_now, account))
+            .block_on(product_prestart(
+                cfg,
+                store,
+                at_now,
+                account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
+            ))
     }
 
     fn empty(dir: &std::path::Path) -> bool {

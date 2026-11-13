@@ -1733,9 +1733,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     if !row.authorities.cluster {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
     }
-    // the roles column names node roles only, which never bind a cluster session. Both refuse it (SEAM-17 ruling,
-    // nv-stx, 13 November 2026): the route-registry generator rejects a cluster-only row with roles, and this AUZ_DENIED
-    // stays as defence in depth (and is today the only refusal for a node-and-cluster row with roles)
+    // the roles column names node roles only, which never bind a cluster session. Both refuse it (SEAM-17 rulings,
+    // nv-stx, 13 and 14 November 2026): the route-registry generator rejects any row with cluster authority and roles,
+    // and this AUZ_DENIED stays as defence in depth
     if !row.roles.is_empty() {
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }

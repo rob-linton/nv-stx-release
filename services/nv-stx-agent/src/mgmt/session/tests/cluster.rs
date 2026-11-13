@@ -1,11 +1,12 @@
 //! S1.18 step 6: the cluster session check of `agent.mgmt.cluster`, through the real listener (`respond` on a duplex,
 //! [`Authority::Cluster`]), against a stand-in storage role on the SCC: a fake transport that answers `Hello` with a
 //! `HelloAck` and each `internal.auz.session_resolve` dispatch with a `cluster_session::wire` body, through the agent's
-//! own `SupervisorStorageScc` and `nv_stx_mgmt_api::scc::product_dispatch`. Every DENY is paired with the ALLOW on the
-//! same fixture.
+//! own `SupervisorStorageScc` and `nv_stx_mgmt_api::scc::product_dispatch`. Storage's answers carry its qualified time
+//! (XO ruling TT-A1); the agent's monotonic clock is a fake the stand-in storage advances while it answers. Every DENY
+//! is paired with the ALLOW on the same fixture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use nv_stx_auth::cluster_session::{ClusterSessionView, ClusterStanding, ResolvedSession, wire};
 use nv_stx_auth::realm::Audience;
@@ -23,14 +24,14 @@ use prost::Message as _;
 
 use super::*;
 use crate::mgmt::cluster_session::{
-    ClockReading, ClusterVerifier, KernelClock, OP_SESSION_RESOLVE, SCC_BUDGET_MS,
-    SupervisorStorageScc,
+    ClusterVerifier, Monotonic, OP_SESSION_RESOLVE, SupervisorStorageScc,
 };
 
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
 const T0: u64 = 1_800_000_000_000;
-/// The kernel clock's reading: 10 minutes after T0, maximum error 0, so the R-A upper bound is `NOW + 1`.
+/// Storage's reading: 10 minutes after T0, `[NOW, NOW + 1]`, so with no elapsed time the session is judged at
+/// `NOW + 1`.
 const NOW: u64 = T0 + 10 * MINUTE_MS;
 /// The storage launch's instance token byte.
 const LAUNCH: u8 = 0x5a;
@@ -39,20 +40,22 @@ fn cluster(b: u8) -> ClusterId {
     ClusterId::from_bytes([b; 16]).unwrap()
 }
 
-/// A fixed kernel clock reading, or none.
-struct Fixed(Option<ClockReading>);
-impl KernelClock for Fixed {
-    fn read(&self) -> Option<ClockReading> {
-        self.0
+/// Storage's qualified reading `[NOW, NOW + 1]`.
+fn served() -> wire::ServedTime {
+    wire::ServedTime {
+        lower_ms: NOW,
+        upper_ms: NOW + 1,
+        quality: wire::QUALITY_QUALIFIED,
     }
 }
 
-fn synced(max_error_us: i64) -> Option<ClockReading> {
-    Some(ClockReading {
-        realtime_ns: i128::from(NOW) * 1_000_000,
-        synchronised: true,
-        max_error_us,
-    })
+/// The agent's monotonic clock in the tests: moved only by the stand-in storage while it answers.
+#[derive(Default)]
+struct Mono(AtomicU64);
+impl Monotonic for Mono {
+    fn now_ns(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// What the stand-in storage saw: dials, packets the agent sent, and each reassembled dispatch with its role and origin.
@@ -132,22 +135,28 @@ impl SccTransport for FakeStorage {
 }
 
 /// A host for node `last` whose cluster listener asks the stand-in storage (launched with [`LAUNCH`], answering its
-/// `HelloAck` with `ack_token`) on a kernel clock reading `clock`.
+/// `HelloAck` with `ack_token`), which takes `elapsed_ms` of the agent's monotonic time to answer each dispatch.
 fn cluster_host(
     d: &Path,
     last: u8,
-    clock: Option<ClockReading>,
+    elapsed_ms: u64,
     ack_token: u8,
     answer: Answer,
 ) -> (Arc<ClaimHost>, Arc<Seen>) {
-    cluster_host_on(d, last, Arc::new(Fixed(clock)), ack_token, answer)
+    let mono = Arc::new(Mono::default());
+    let m2 = Arc::clone(&mono);
+    let slow: Answer = Arc::new(move |req: &DispatchRequest| {
+        m2.0.fetch_add(elapsed_ms * 1_000_000, Ordering::SeqCst);
+        answer(req)
+    });
+    cluster_host_on(d, last, mono, ack_token, slow)
 }
 
-/// [`cluster_host`] on any kernel clock source.
+/// [`cluster_host`] timing its lookups on `mono`, with `answer` as it is.
 fn cluster_host_on(
     d: &Path,
     last: u8,
-    clock: Arc<dyn KernelClock>,
+    mono: Arc<dyn Monotonic>,
     ack_token: u8,
     answer: Answer,
 ) -> (Arc<ClaimHost>, Arc<Seen>) {
@@ -169,7 +178,7 @@ fn cluster_host_on(
             }) as Box<dyn SccTransport + Send>)
         },
     );
-    let verifier = ClusterVerifier::new(clock, Arc::new(scc));
+    let verifier = ClusterVerifier::with_monotonic(Arc::new(scc), mono);
     let h = ClaimHost::open(j, node(last), 1_762_400_000_000)
         .unwrap()
         .0
@@ -207,20 +216,41 @@ fn ok(body: Vec<u8>) -> DispatchResponse {
 }
 
 /// Storage (serving cluster 9) answering `FOUND` with `rec` and its principal's standing `standing` (0: absent or not
-/// Active) for `tok`'s hash, and `NOT_FOUND` for every other hash.
+/// Active) for `tok`'s hash, and `NOT_FOUND` for every other hash, both at its reading [`served`].
 fn storage_with(tok: &IssuedToken, rec: ClusterSessionView, standing: u64) -> Answer {
+    storage_at(tok, rec, standing, Some(served()))
+}
+
+/// [`storage_with`] at the reading `time` (`None`: an older storage, whose answers carry no time).
+fn storage_at(
+    tok: &IssuedToken,
+    rec: ClusterSessionView,
+    standing: u64,
+    time: Option<wire::ServedTime>,
+) -> Answer {
     let hash = tok.hash();
     let found = ResolvedSession {
         record: rec,
         standing: PrincipalStateGeneration::new(standing)
             .map(|state_generation| ClusterStanding { state_generation }),
     };
-    let body = wire::encode_found(&found, cluster(9));
+    // the wire form at a reading, with the time stripped for an older storage
+    let at = move |body: Vec<u8>| match time {
+        Some(_) => body,
+        None => {
+            let mut r = wire::SessionResolveResult::decode(body.as_slice()).unwrap();
+            r.time = None;
+            r.encode_to_vec()
+        }
+    };
+    let t = time.unwrap_or_else(served);
+    let found_body = at(wire::encode_found(&found, cluster(9), &t));
+    let miss_body = at(wire::encode_not_found(&t));
     Arc::new(move |req: &DispatchRequest| {
         if req.body.as_slice() == hash.as_bytes() {
-            ok(body.clone())
+            ok(found_body.clone())
         } else {
-            ok(wire::encode_not_found())
+            ok(miss_body.clone())
         }
     })
 }
@@ -239,20 +269,14 @@ fn patch_as(h: &Arc<ClaimHost>, bearer: Option<&str>) -> (u16, String, String) {
 
 /// ALLOW: a valid `ClusterMgmt(this cluster)` access token passes the check and reaches the security-profile route,
 /// whose answer is its planned 501 (the agent's dispatch to CP-023 is a later piece), after exactly one resolve: role
-/// `authorization`, the host's origin, the 32-byte hash of the presented token as the body (never its text) and a
-/// deadline `SCC_BUDGET_MS` after the R-A upper bound. PRESERVE: with the same token a node-only route is misdirected
+/// `authorization`, the host's origin, the 32-byte hash of the presented token as the body (never its text) and the
+/// no-wall-clock deadline sentinel (storage clamps it). PRESERVE: with the same token a node-only route is misdirected
 /// (421) and a path no row names is the concealed 404, each after its own resolve.
 #[test]
 fn a_valid_cluster_token_reaches_the_security_profile_route() {
     let d = tmp("cluster-allow");
     let tok = access();
-    let (h, seen) = cluster_host(
-        &d.0,
-        40,
-        synced(0),
-        LAUNCH,
-        storage_with(&tok, record(&tok, 9), 3),
-    );
+    let (h, seen) = cluster_host(&d.0, 40, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
     let bearer = format!("Bearer {}", tok.text());
     let (status, _, body) = patch_as(&h, Some(&bearer));
     assert_eq!(
@@ -269,7 +293,10 @@ fn a_valid_cluster_token_reaches_the_security_profile_route() {
         assert_eq!(req.operation, OP_SESSION_RESOLVE);
         assert_eq!(req.body.as_slice(), tok.hash().as_bytes());
         assert_eq!(req.body.len(), 32);
-        assert_eq!(req.deadline_unix_ms, NOW + 1 + SCC_BUDGET_MS);
+        assert_eq!(
+            req.deadline_unix_ms,
+            nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK
+        );
         assert!(req.principal.is_none() && req.authority.is_none());
     }
     let (status, _, body) = ask_on(
@@ -301,13 +328,7 @@ fn a_valid_cluster_token_reaches_the_security_profile_route() {
 fn no_token_or_another_kind_of_token_is_refused_before_any_lookup() {
     let d = tmp("cluster-notoken");
     let tok = access();
-    let (h, seen) = cluster_host(
-        &d.0,
-        41,
-        synced(0),
-        LAUNCH,
-        storage_with(&tok, record(&tok, 9), 3),
-    );
+    let (h, seen) = cluster_host(&d.0, 41, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
     let refresh = token::issue(TokenKind::Refresh).unwrap();
     let claim_secret = token::issue_claim_secret().unwrap();
     for auth in [
@@ -326,8 +347,8 @@ fn no_token_or_another_kind_of_token_is_refused_before_any_lookup() {
         assert!(head.contains("www-authenticate: Bearer"), "{head}");
     }
     assert_eq!(
-        seen.dials(),
-        0,
+        (seen.dials(), seen.packets()),
+        (0, 0),
         "no SCC session for a token that does not parse"
     );
     let (status, _, body) = patch_as(&h, Some(&format!("Bearer {}", tok.text())));
@@ -354,7 +375,7 @@ fn a_node_token_or_another_clusters_session_is_refused() {
             }
         })
     };
-    let (h, seen) = cluster_host(&d.0, 42, synced(0), LAUNCH, both);
+    let (h, seen) = cluster_host(&d.0, 42, 0, LAUNCH, both);
     claim(&h, "admin");
     let node_token = login(&h, "admin");
     for bearer in [node_token.as_str(), other.text()] {
@@ -370,97 +391,18 @@ fn a_node_token_or_another_clusters_session_is_refused() {
     assert_eq!(status, 501, "{body}");
 }
 
-/// DENY: a session past its access expiry is 401 `AUZ_TOKEN_EXPIRED` on the R-A reading. ALLOW: the same session one
-/// millisecond inside it (the upper bound is the reading plus 1 ms at error 0) passes.
+/// TT-A1. DENY: a stale session (access expired a minute before storage's reading) and one expiring exactly at the
+/// reading's upper bound are 401 `AUZ_TOKEN_EXPIRED`. ALLOW: the same session one millisecond past the upper bound
+/// passes, judged at the given `upper_ms` (no elapsed time).
 #[test]
 fn an_expired_cluster_token_is_refused() {
-    let d = tmp("cluster-expired");
-    let tok = access();
-    let mut expired = record(&tok, 9);
-    expired.access_expires_at_ms = NOW + 1;
-    let (h, _) = cluster_host(&d.0, 43, synced(0), LAUNCH, storage_with(&tok, expired, 3));
-    let bearer = format!("Bearer {}", tok.text());
-    let (status, _, body) = patch_as(&h, Some(&bearer));
-    assert_eq!(
-        (status, detail(&body).as_str()),
-        (401, "AUZ_TOKEN_EXPIRED"),
-        "{body}"
-    );
-    let d2 = tmp("cluster-inside");
-    let mut inside = record(&tok, 9);
-    inside.access_expires_at_ms = NOW + 2;
-    let (h2, _) = cluster_host(&d2.0, 44, synced(0), LAUNCH, storage_with(&tok, inside, 3));
-    let (status, _, body) = patch_as(&h2, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
-}
-
-/// DENY (SEAM-14 OD-AUZ-05): no reading, an unsynchronised clock and a maximum error over 5 s are each 503
-/// `AUZ_TIME_UNTRUSTED` before any lookup: zero SCC dials and zero packets. ALLOW: a synchronised clock at exactly
-/// 5 s error passes on the same storage.
-#[test]
-fn an_untrusted_clock_is_refused_before_any_lookup() {
     let tok = access();
     let bearer = format!("Bearer {}", tok.text());
-    let unsynced = Some(ClockReading {
-        synchronised: false,
-        ..synced(0).unwrap()
-    });
-    for (n, clock) in [None, unsynced, synced(5_000_001), synced(-1)]
-        .into_iter()
-        .enumerate()
-    {
-        let d = tmp("cluster-clock");
-        let (h, seen) = cluster_host(
-            &d.0,
-            45,
-            clock,
-            LAUNCH,
-            storage_with(&tok, record(&tok, 9), 3),
-        );
-        let (status, head, body) = patch_as(&h, Some(&bearer));
-        assert_eq!(
-            (status, detail(&body).as_str()),
-            (503, "AUZ_TIME_UNTRUSTED"),
-            "clock {n}: {body}"
-        );
-        assert!(!head.contains("www-authenticate"), "{head}");
-        assert_eq!((seen.dials(), seen.packets()), (0, 0), "clock {n}");
-    }
-    let d = tmp("cluster-clock-ok");
-    let mut rec = record(&tok, 9);
-    // the upper bound at 5 s error is NOW + 5,001 ms: still inside the access window
-    rec.access_expires_at_ms = NOW + 5_002;
-    let (h, _) = cluster_host(
-        &d.0,
-        46,
-        synced(5_000_000),
-        LAUNCH,
-        storage_with(&tok, rec, 3),
-    );
-    let (status, _, body) = patch_as(&h, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
-}
-
-/// SEAM-01 owners' ruling (c), the injected-clock pair: a synchronised clock at the 5 s error bound lets a valid
-/// session pass (the ALLOW of `an_untrusted_clock_is_refused_before_any_lookup`, repeated here). DENY on that same
-/// clock: a stale session, its access expiry a minute before the reading, and one whose expiry lies inside the
-/// reading's error window (NOW + 5,001 ms, the R-A upper bound) are each 401 `AUZ_TOKEN_EXPIRED` after their one
-/// lookup. ALLOW: the expiry one millisecond past the window passes.
-#[test]
-fn a_stale_session_is_refused_on_an_injected_five_second_clock() {
-    let tok = access();
-    let bearer = format!("Bearer {}", tok.text());
-    for (n, expires) in [NOW - MINUTE_MS, NOW + 5_001].into_iter().enumerate() {
-        let d = tmp("cluster-stale");
-        let mut rec = record(&tok, 9);
-        rec.access_expires_at_ms = expires;
-        let (h, seen) = cluster_host(
-            &d.0,
-            47,
-            synced(5_000_000),
-            LAUNCH,
-            storage_with(&tok, rec, 3),
-        );
+    for (n, expires) in [NOW - MINUTE_MS, NOW + 1].into_iter().enumerate() {
+        let d = tmp("cluster-expired");
+        let mut expired = record(&tok, 9);
+        expired.access_expires_at_ms = expires;
+        let (h, seen) = cluster_host(&d.0, 43, 0, LAUNCH, storage_with(&tok, expired, 3));
         let (status, _, body) = patch_as(&h, Some(&bearer));
         assert_eq!(
             (status, detail(&body).as_str()),
@@ -469,52 +411,150 @@ fn a_stale_session_is_refused_on_an_injected_five_second_clock() {
         );
         assert_eq!(seen.dials(), 1, "case {n}: one lookup");
     }
-    let d = tmp("cluster-fresh");
+    let d2 = tmp("cluster-inside");
+    let mut inside = record(&tok, 9);
+    inside.access_expires_at_ms = NOW + 2;
+    let (h2, _) = cluster_host(&d2.0, 44, 0, LAUNCH, storage_with(&tok, inside, 3));
+    let (status, _, body) = patch_as(&h2, Some(&bearer));
+    assert_eq!(status, 501, "{body}");
+}
+
+/// TT-A1 (nv-stx7's condition: elapsed from the send). The stand-in storage takes 2 s of the agent's monotonic time to
+/// answer, so the session is judged at `upper_ms + 2,000`. DENY: a session expiring between `upper_ms` and
+/// `upper_ms + elapsed` (at `upper_ms + 1,000`, and at exactly `upper_ms + 2,000`) is 401 `AUZ_TOKEN_EXPIRED`, though
+/// storage's own reading alone would pass it. ALLOW: one millisecond past `upper_ms + elapsed` passes.
+#[test]
+fn the_elapsed_time_since_the_send_is_added_to_storages_reading() {
+    let tok = access();
+    let bearer = format!("Bearer {}", tok.text());
+    let upper = served().upper_ms;
+    for (n, expires) in [upper + 1_000, upper + 2_000].into_iter().enumerate() {
+        let d = tmp("cluster-elapsed");
+        let mut rec = record(&tok, 9);
+        rec.access_expires_at_ms = expires;
+        let (h, _) = cluster_host(&d.0, 45, 2_000, LAUNCH, storage_with(&tok, rec, 3));
+        let (status, _, body) = patch_as(&h, Some(&bearer));
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (401, "AUZ_TOKEN_EXPIRED"),
+            "case {n}: {body}"
+        );
+    }
+    let d = tmp("cluster-elapsed-ok");
     let mut rec = record(&tok, 9);
-    rec.access_expires_at_ms = NOW + 5_002;
-    let (h, seen) = cluster_host(
+    rec.access_expires_at_ms = upper + 2_001;
+    let (h, _) = cluster_host(&d.0, 45, 2_000, LAUNCH, storage_with(&tok, rec, 3));
+    let (status, _, body) = patch_as(&h, Some(&bearer));
+    assert_eq!(status, 501, "{body}");
+}
+
+/// TT-A1 (nv-stx's conditions; SEAM-14 OD-AUZ-05). DENY: storage's own 503 `AUZ_TIME_UNTRUSTED` (no TimePolicy row),
+/// an answer carrying no time (an older storage: `FOUND` with a valid session, and `NOT_FOUND` alike), a reading of
+/// quality `TestClock`, and a reading wider than 2 x 5 s are each 503 `AUZ_TIME_UNTRUSTED` (never a 401, never a
+/// wall-clock fallback) after the one lookup, with nothing further asked. ALLOW: a reading exactly 2 x 5 s wide passes.
+#[test]
+fn an_answer_without_trusted_time_is_503_time_untrusted() {
+    let tok = access();
+    let bearer = format!("Bearer {}", tok.text());
+    let untrusted: Answer = Arc::new(|req: &DispatchRequest| {
+        nv_stx_mgmt_api::dispatch::problem_response(
+            auz::AUZ_TIME_UNTRUSTED,
+            &<[u8; 16]>::try_from(req.request_id.as_slice()).unwrap(),
+        )
+        .unwrap()
+    });
+    let wide = wire::ServedTime {
+        lower_ms: NOW - 5_000,
+        upper_ms: NOW + 5_001,
+        quality: wire::QUALITY_QUALIFIED,
+    };
+    let test_clock = wire::ServedTime {
+        quality: wire::QUALITY_TEST_CLOCK,
+        ..served()
+    };
+    let cases: Vec<(&str, Answer)> = vec![
+        ("storage 503", untrusted),
+        ("no time, found", storage_at(&tok, record(&tok, 9), 3, None)),
+        (
+            "no time, not found",
+            storage_at(&access(), record(&access(), 9), 3, None),
+        ),
+        (
+            "test clock",
+            storage_at(&tok, record(&tok, 9), 3, Some(test_clock)),
+        ),
+        (
+            "over the bound",
+            storage_at(&tok, record(&tok, 9), 3, Some(wide)),
+        ),
+    ];
+    for (what, answer) in cases {
+        let d = tmp("cluster-untrusted");
+        let (h, seen) = cluster_host(&d.0, 46, 0, LAUNCH, answer);
+        let (status, head, body) = patch_as(&h, Some(&bearer));
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (503, "AUZ_TIME_UNTRUSTED"),
+            "{what}: {body}"
+        );
+        assert!(!head.contains("www-authenticate"), "{what}: {head}");
+        assert_eq!(seen.dials(), 1, "{what}: the one lookup, nothing further");
+        assert_eq!(seen.dispatches.lock().unwrap().len(), 1, "{what}");
+    }
+    let d = tmp("cluster-at-bound");
+    let at_bound = wire::ServedTime {
+        lower_ms: NOW - 9_999,
+        upper_ms: NOW + 1,
+        quality: wire::QUALITY_QUALIFIED,
+    };
+    let (h, _) = cluster_host(
         &d.0,
-        47,
-        synced(5_000_000),
+        46,
+        0,
         LAUNCH,
-        storage_with(&tok, rec, 3),
+        storage_at(&tok, record(&tok, 9), 3, Some(at_bound)),
     );
     let (status, _, body) = patch_as(&h, Some(&bearer));
     assert_eq!(status, 501, "{body}");
-    assert_eq!(seen.dials(), 1);
 }
 
-/// A kernel clock source the test switches: (reading, whether there is a source at all). `(None, false)` is the
-/// production agent's `NoKernelClock`.
-struct Switch(Mutex<(Option<ClockReading>, bool)>);
-impl KernelClock for Switch {
-    fn read(&self) -> Option<ClockReading> {
-        self.0.lock().unwrap().0
-    }
-    fn has_source(&self) -> bool {
-        self.0.lock().unwrap().1
-    }
-}
-
-/// SEAM-01 owners' ruling (c), SEAM-18 (WARN is never written at request rate). On one verifier: three requests with
-/// no clock source warn once, naming the cause (`no_source`) and that cluster sessions stay 503 until TrustedClock,
-/// and log the other two at debug; a change to an unsynchronised clock warns again, carrying the two suppressed
-/// repeats; a trusted reading logs one info for two requests, which pass (501); a later unreadable clock warns again.
-/// Every untrusted request is still the 503 `AUZ_TIME_UNTRUSTED` with zero lookups. The oracle is this test's own
-/// subscriber.
+/// SEAM-18 (WARN is never written at request rate), kept under TT-A1. On one verifier, the stand-in storage switched
+/// between answers: three of storage's own 503 `AUZ_TIME_UNTRUSTED` warn once, naming the cause
+/// (`storage_untrusted`) and that cluster sessions stay 503 until a trusted reading exists, and log the other two at
+/// debug; two answers without time warn again, carrying the two suppressed repeats; two qualified answers log one info
+/// and pass (501); a later test-clock reading warns again. Every untrusted request is the 503 `AUZ_TIME_UNTRUSTED`. The
+/// oracle is this test's own subscriber.
 #[test]
 fn untrusted_time_warns_once_per_state_and_names_the_cause() {
     let tok = access();
     let bearer = format!("Bearer {}", tok.text());
-    let clock = Arc::new(Switch(Mutex::new((None, false))));
-    let d = tmp("cluster-clock-log");
-    let (h, seen) = cluster_host_on(
-        &d.0,
-        48,
-        Arc::clone(&clock) as Arc<dyn KernelClock>,
-        LAUNCH,
+    // 0: storage's 503; 1: no time; 2: qualified; 3: test clock
+    let mode = Arc::new(AtomicUsize::new(0));
+    let m2 = Arc::clone(&mode);
+    let answers = [
+        Arc::new(|req: &DispatchRequest| {
+            nv_stx_mgmt_api::dispatch::problem_response(
+                auz::AUZ_TIME_UNTRUSTED,
+                &<[u8; 16]>::try_from(req.request_id.as_slice()).unwrap(),
+            )
+            .unwrap()
+        }) as Answer,
+        storage_at(&tok, record(&tok, 9), 3, None),
         storage_with(&tok, record(&tok, 9), 3),
-    );
+        storage_at(
+            &tok,
+            record(&tok, 9),
+            3,
+            Some(wire::ServedTime {
+                quality: wire::QUALITY_TEST_CLOCK,
+                ..served()
+            }),
+        ),
+    ];
+    let switched: Answer =
+        Arc::new(move |req: &DispatchRequest| answers[m2.load(Ordering::SeqCst)](req));
+    let d = tmp("cluster-clock-log");
+    let (h, _) = cluster_host(&d.0, 48, 0, LAUNCH, switched);
     let log = Arc::new(Mutex::new(String::new()));
     let ask = |want: u16, n: usize| {
         for _ in 0..n {
@@ -529,22 +569,12 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
         }
     };
     ask(503, 3);
-    let unsynced = Some(ClockReading {
-        synchronised: false,
-        ..synced(0).unwrap()
-    });
-    *clock.0.lock().unwrap() = (unsynced, true);
+    mode.store(1, Ordering::SeqCst);
     ask(503, 2);
-    assert_eq!(
-        (seen.dials(), seen.packets()),
-        (0, 0),
-        "no lookup untrusted"
-    );
-    *clock.0.lock().unwrap() = (synced(0), true);
+    mode.store(2, Ordering::SeqCst);
     ask(501, 2);
-    *clock.0.lock().unwrap() = (None, true);
+    mode.store(3, Ordering::SeqCst);
     ask(503, 1);
-    assert_eq!(seen.dials(), 2, "only the two trusted requests looked up");
 
     let text = log.lock().unwrap().clone();
     let lines: Vec<&str> = text
@@ -560,25 +590,23 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
             })
             .collect()
     };
-    let first = at("WARN", "no_source");
+    let first = at("WARN", "storage_untrusted");
     assert_eq!(first.len(), 1, "{text}");
     assert!(
-        first[0].contains("no trusted clock source")
+        first[0].contains("storage has no qualified time")
             && first[0].contains("AUZ_TIME_UNTRUSTED")
-            && first[0].contains(
-                "cluster sessions stay 503 until a trusted reading exists (TrustedClock)"
-            )
+            && first[0].contains("cluster sessions stay 503 until a trusted reading exists")
             && first[0].contains("suppressed=0"),
         "{}",
         first[0]
     );
-    assert_eq!(at("DEBUG", "no_source").len(), 2, "{text}");
-    let changed = at("WARN", "unsynchronised");
+    assert_eq!(at("DEBUG", "storage_untrusted").len(), 2, "{text}");
+    let changed = at("WARN", "absent");
     assert_eq!(changed.len(), 1, "{text}");
     assert!(changed[0].contains("suppressed=2"), "{}", changed[0]);
-    assert_eq!(at("DEBUG", "unsynchronised").len(), 1, "{text}");
+    assert_eq!(at("DEBUG", "absent").len(), 1, "{text}");
     assert_eq!(at("INFO", "trusted").len(), 1, "{text}");
-    assert_eq!(at("WARN", "unreadable").len(), 1, "{text}");
+    assert_eq!(at("WARN", "not_qualified").len(), 1, "{text}");
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("WARN")).count(),
         3,
@@ -610,7 +638,7 @@ fn storage_unavailable_is_a_503_never_a_401() {
     .enumerate()
     {
         let d = tmp("cluster-storage");
-        let (h, seen) = cluster_host(&d.0, 47, synced(0), ack, answer);
+        let (h, seen) = cluster_host(&d.0, 47, 0, ack, answer);
         let (status, head, body) = patch_as(&h, Some(&bearer));
         assert_eq!(
             (status, detail(&body).as_str()),
@@ -625,13 +653,7 @@ fn storage_unavailable_is_a_503_never_a_401() {
         );
     }
     let d = tmp("cluster-storage-ok");
-    let (h, _) = cluster_host(
-        &d.0,
-        48,
-        synced(0),
-        LAUNCH,
-        storage_with(&tok, record(&tok, 9), 3),
-    );
+    let (h, _) = cluster_host(&d.0, 48, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
     let (status, _, body) = patch_as(&h, Some(&bearer));
     assert_eq!(status, 501, "{body}");
 }
@@ -651,7 +673,7 @@ fn a_suspended_principal_and_a_moved_generation_answer_like_an_unknown_token() {
         let (h, _) = cluster_host(
             &d.0,
             49,
-            synced(0),
+            0,
             LAUNCH,
             storage_with(&tok, record(&tok, 9), standing),
         );
@@ -667,13 +689,7 @@ fn a_suspended_principal_and_a_moved_generation_answer_like_an_unknown_token() {
     }
     assert_eq!(answers[0], answers[1]);
     let d = tmp("cluster-conceal-ok");
-    let (h, _) = cluster_host(
-        &d.0,
-        50,
-        synced(0),
-        LAUNCH,
-        storage_with(&tok, record(&tok, 9), 3),
-    );
+    let (h, _) = cluster_host(&d.0, 50, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
     let (status, _, body) = patch_as(&h, Some(&bearer));
     assert_eq!(status, 501, "{body}");
 }
@@ -744,26 +760,19 @@ fn the_token_and_its_hash_never_reach_a_log() {
         .unwrap()
     });
     let garbage: Answer = Arc::new(|_: &DispatchRequest| ok(vec![0xff, 0xff]));
-    let unsynced = Some(ClockReading {
-        synchronised: false,
-        ..synced(0).unwrap()
-    });
     let log = Arc::new(Mutex::new(String::new()));
-    let cases: Vec<(Option<ClockReading>, Answer, u16)> = vec![
-        (synced(0), storage_with(&tok, record(&tok, 9), 3), 501),
-        (
-            synced(0),
-            storage_with(&access(), record(&access(), 9), 3),
-            401,
-        ),
-        (synced(0), storage_with(&tok, record(&tok, 9), 0), 401),
-        (synced(0), refused, 503),
-        (synced(0), garbage, 503),
-        (unsynced, storage_with(&tok, record(&tok, 9), 3), 503),
+    let cases: Vec<(Answer, u16)> = vec![
+        (storage_with(&tok, record(&tok, 9), 3), 501),
+        (storage_with(&access(), record(&access(), 9), 3), 401),
+        (storage_with(&tok, record(&tok, 9), 0), 401),
+        (refused, 503),
+        (garbage, 503),
+        // TT-A1: an older storage's answer, without time
+        (storage_at(&tok, record(&tok, 9), 3, None), 503),
     ];
-    for (n, (clock, answer, want)) in cases.into_iter().enumerate() {
+    for (n, (answer, want)) in cases.into_iter().enumerate() {
         let d = tmp("cluster-logs");
-        let (h, _) = cluster_host(&d.0, 51, clock, LAUNCH, answer);
+        let (h, _) = cluster_host(&d.0, 51, 0, LAUNCH, answer);
         let (status, _, body) =
             tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
                 patch_as(&h, Some(&bearer))
@@ -774,7 +783,7 @@ fn the_token_and_its_hash_never_reach_a_log() {
     assert!(
         text.contains("storage refused the resolve")
             && text.contains("malformed")
-            && text.contains("unsynchronised"),
+            && text.contains("clock_state=absent"),
         "the capture saw the refusals: {text}"
     );
     assert!(!text.contains(tok.text()), "token text in a log line");

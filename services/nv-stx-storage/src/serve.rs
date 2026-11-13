@@ -641,6 +641,7 @@ pub(crate) async fn product_prestart(
     store: &crate::config::IdentityStore,
     clock: crate::acceptor::Clock,
     lb_account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    time_status: &Arc<crate::time_status::TimeStatus>,
 ) -> Result<ProductReady, StartError> {
     let start = crate::product_start::check(store, cfg.catalog.as_ref(), clock).map_err(|e| {
         match e {
@@ -803,12 +804,14 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 let e = e.with_bench(bench);
+                let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
                     &scc_own,
                     service,
                     e.s1_boot(),
+                    time,
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
@@ -937,6 +940,7 @@ async fn start_and_serve(
                 store,
                 crate::product_start::synced_clock,
                 nv_stx_net::proc_ids::read_account_uid,
+                &time_status,
             )
             .await?,
         ),

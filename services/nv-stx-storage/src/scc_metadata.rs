@@ -528,6 +528,9 @@ pub(crate) struct ProductHandler {
     /// This process's audit `boot_epoch` (the S1 spool's boot, >= 1); `None`: the spool did not open, and every update
     /// is refused before anything is read or written.
     boot_epoch: Option<u32>,
+    /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
+    /// qualified time.
+    time: crate::time_sampler::TimeHandle,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -932,6 +935,7 @@ impl ProductHandler {
         local: nv_stx_kernel::authority::LocalService,
         rt: tokio::runtime::Handle,
         boot_epoch: Option<u32>,
+        time: crate::time_sampler::TimeHandle,
     ) -> Self {
         Self {
             authority,
@@ -940,6 +944,7 @@ impl ProductHandler {
             local,
             rt,
             boot_epoch,
+            time,
         }
     }
 
@@ -1156,8 +1161,10 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn local(&self) -> &nv_stx_kernel::authority::LocalService {
         &self.local
     }
-    fn clock(&self) -> io::Result<nv_stx_kernel_clock::KernelClockReading> {
-        nv_stx_kernel_clock::read()
+    fn time(&self) -> Option<nv_stx_auth::cluster_session::wire::ServedTime> {
+        // SEAM-14 OD-AUZ-05: (XO ruling TT-A1) the T2 Evaluator's qualified time, never the kernel or system clock
+        let (q, quality) = self.time.now().ok()?;
+        crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         use crate::own_admission::NotAdmitted;
@@ -1216,6 +1223,7 @@ pub(crate) fn start(
     own: &Arc<crate::acceptor::OwnAdmission>,
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
+    time: crate::time_sampler::TimeHandle,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
@@ -1229,6 +1237,7 @@ pub(crate) fn start(
         local,
         tokio::runtime::Handle::current(),
         boot_epoch,
+        time,
     ));
 }
 

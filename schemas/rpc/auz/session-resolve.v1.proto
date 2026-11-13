@@ -12,8 +12,15 @@
 //
 // Result: `DispatchResponse` status 200 with `body` = a `SessionResolveResult`. A store failure, or a storage instance
 // with no verified cluster identity, is a problem document instead (`AUZ_DEPENDENCY_UNAVAILABLE`, 503), never
-// `NOT_FOUND`. Every miss (no session indexed under the hash, a row that fails its checks, a principal not Active at the
-// session's generation) is the one `NOT_FOUND` encoding, byte for byte: `08 02`.
+// `NOT_FOUND`; a storage instance with no qualified time answers `AUZ_TIME_UNTRUSTED` (503) before any read. Every miss
+// (no session indexed under the hash, a row that fails its checks, a principal not Active at the session's generation)
+// is the one `NOT_FOUND` encoding: at one instant, byte for byte the same for every miss.
+//
+// Time (XO ruling TT-A1; SEAM-14 OD-AUZ-05): both outcomes carry `time`, storage's qualified time (SEAM-06 T2
+// Evaluator), read once before the lookup and independent of the token, the principal and the outcome. The agent has
+// no wall clock: it judges the session at `time.upper_ms` plus its own monotonic time elapsed since it sent the
+// request, and only for the request this answer is for. An answer without `time` (an older storage), a `quality` other
+// than 1, or an interval wider than 2 x 5 s (R-A's error bound) is answered 503 `AUZ_TIME_UNTRUSTED`.
 //
 // The hand-written prost mirror is `nv_stx_auth::cluster_session::wire` (no build.rs, no protoc). Field numbers are
 // never reused.
@@ -24,7 +31,7 @@ package nvstx.auz.v1;
 enum SessionResolveOutcome {
   SESSION_RESOLVE_OUTCOME_UNSPECIFIED = 0; // refused at decode: an empty body is never an answer
   SESSION_RESOLVE_OUTCOME_FOUND = 1;
-  SESSION_RESOLVE_OUTCOME_NOT_FOUND = 2;   // every other field absent
+  SESSION_RESOLVE_OUTCOME_NOT_FOUND = 2;   // every other field absent but `time`
 }
 
 message SessionResolveResult {
@@ -33,6 +40,14 @@ message SessionResolveResult {
   // The Principal `0x04` row's state_generation while it is Active; 0 = no standing (absent, Suspended or Deleted).
   uint64 standing_state_generation = 3;    // FOUND only
   bytes cluster_id = 4;                    // FOUND only: 16 B, the cluster storage's verified catalog names
+  QualifiedTimeWire time = 5;              // FOUND and NOT_FOUND; absent = no trusted time (503 at the agent)
+}
+
+// Storage's `QualifiedNow` for one answer: the true time lies in [lower_ms, upper_ms].
+message QualifiedTimeWire {
+  uint64 lower_ms = 1;                     // Unix ms
+  uint64 upper_ms = 2;                     // Unix ms, non-zero, >= lower_ms
+  uint32 quality = 3;                      // nv-stx-locks TimeQuality code: 1 Qualified, 3 TestClock (never accepted)
 }
 
 // The `0x28` Session row's fields the verifier reads (SEAM-14 §3.7; nv_stx_auth::cluster_session::ClusterSessionView).

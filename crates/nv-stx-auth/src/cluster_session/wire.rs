@@ -3,9 +3,12 @@
 //!
 //! The request body is the 32-byte access-token hash alone ([`TOKEN_HASH_LEN`]); there is no request message. The
 //! result is `FOUND` with what [`super::verify_cluster_access`] needs ([`ResolvedSession`] and the cluster storage
-//! serves) or `NOT_FOUND`, one encoding for every miss ([`NOT_FOUND`]). The decoder refuses anything it cannot turn into
-//! those types whole: an unset outcome, a `FOUND` without its session, a field outside its rule, a `NOT_FOUND` that
-//! carries anything. Nothing here logs, and no `Debug` prints the access hash.
+//! serves) or `NOT_FOUND`, one encoding for every miss at one instant ([`encode_not_found`]). Both carry storage's
+//! qualified time ([`ServedTime`], XO ruling TT-A1), which depends on storage's clock only, never on the token, the
+//! principal or the outcome (nv-stx7's condition). The decoder refuses anything it cannot turn into those types whole:
+//! an unset outcome, a `FOUND` without its session, a field outside its rule, a `NOT_FOUND` that carries anything but
+//! the time, a time with `upper_ms` 0 or `lower_ms > upper_ms`. An absent time decodes as `None` (an older storage);
+//! the agent answers it `AUZ_TIME_UNTRUSTED`. Nothing here logs, and no `Debug` prints the access hash.
 
 use core::fmt;
 
@@ -22,8 +25,30 @@ use crate::token::TokenHash;
 /// The request body's one length: SHA-256 of the presented access token.
 pub const TOKEN_HASH_LEN: usize = 32;
 
-/// The one `NOT_FOUND` encoding: field 1 (varint) = 2. Every miss answers exactly these bytes.
-pub const NOT_FOUND: [u8; 2] = [0x08, 0x02];
+/// The `quality` of a qualified reading: nv-stx-locks `TimeQuality::Qualified`'s code. The only one the agent accepts.
+pub const QUALITY_QUALIFIED: u32 = 1;
+/// The `quality` of a development test-clock reading: nv-stx-locks `TimeQuality::TestClock`'s code (never accepted).
+pub const QUALITY_TEST_CLOCK: u32 = 3;
+
+/// Storage's qualified time for one answer (`QualifiedTimeWire`): the true time lies in `[lower_ms, upper_ms]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServedTime {
+    /// The earliest possible true time, Unix ms.
+    pub lower_ms: u64,
+    /// The latest possible true time, Unix ms; non-zero.
+    pub upper_ms: u64,
+    /// The nv-stx-locks `TimeQuality` code ([`QUALITY_QUALIFIED`], [`QUALITY_TEST_CLOCK`]).
+    pub quality: u32,
+}
+
+/// One decoded answer: storage's time (`None`: the answer carried none) and what the lookup found (`None`: a miss).
+#[derive(Clone, Debug)]
+pub struct Decoded {
+    /// Storage's reading, as sent.
+    pub time: Option<ServedTime>,
+    /// The session and the cluster storage serves, for `FOUND`.
+    pub found: Option<(ResolvedSession, ClusterId)>,
+}
 
 /// `SessionResolveOutcome`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -46,6 +71,8 @@ pub struct SessionResolveResult {
     pub standing_state_generation: u64,
     #[prost(bytes = "vec", tag = "4")]
     pub cluster_id: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    pub time: Option<QualifiedTimeWire>,
 }
 
 impl fmt::Debug for SessionResolveResult {
@@ -54,7 +81,29 @@ impl fmt::Debug for SessionResolveResult {
         f.debug_struct("SessionResolveResult")
             .field("outcome", &self.outcome)
             .field("session", &self.session)
+            .field("time", &self.time)
             .finish_non_exhaustive()
+    }
+}
+
+/// `QualifiedTimeWire`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QualifiedTimeWire {
+    #[prost(uint64, tag = "1")]
+    pub lower_ms: u64,
+    #[prost(uint64, tag = "2")]
+    pub upper_ms: u64,
+    #[prost(uint32, tag = "3")]
+    pub quality: u32,
+}
+
+impl From<&ServedTime> for QualifiedTimeWire {
+    fn from(t: &ServedTime) -> Self {
+        Self {
+            lower_ms: t.lower_ms,
+            upper_ms: t.upper_ms,
+            quality: t.quality,
+        }
     }
 }
 
@@ -113,15 +162,21 @@ impl fmt::Display for MalformedResult {
 
 impl std::error::Error for MalformedResult {}
 
-/// The `NOT_FOUND` body.
+/// The `NOT_FOUND` body at storage's reading `time`: the outcome and the time only, so every miss answered at one
+/// instant is the same bytes.
 #[must_use]
-pub fn encode_not_found() -> Vec<u8> {
-    NOT_FOUND.to_vec()
+pub fn encode_not_found(time: &ServedTime) -> Vec<u8> {
+    SessionResolveResult {
+        outcome: SessionResolveOutcome::NotFound as i32,
+        time: Some(time.into()),
+        ..SessionResolveResult::default()
+    }
+    .encode_to_vec()
 }
 
-/// The `FOUND` body of `found`, served for `cluster`.
+/// The `FOUND` body of `found`, served for `cluster` at storage's reading `time`.
 #[must_use]
-pub fn encode_found(found: &ResolvedSession, cluster: ClusterId) -> Vec<u8> {
+pub fn encode_found(found: &ResolvedSession, cluster: ClusterId, time: &ServedTime) -> Vec<u8> {
     let r = &found.record;
     let row_cluster = match r.authority {
         AuthorityScope::Cluster(c) => c.as_bytes().to_vec(),
@@ -163,6 +218,7 @@ pub fn encode_found(found: &ResolvedSession, cluster: ClusterId) -> Vec<u8> {
         }),
         standing_state_generation: found.standing.map_or(0, |s| s.state_generation.get()),
         cluster_id: cluster.as_bytes().to_vec(),
+        time: Some(time.into()),
     }
     .encode_to_vec()
 }
@@ -171,19 +227,36 @@ fn id16(b: &[u8]) -> Result<[u8; 16], MalformedResult> {
     <[u8; 16]>::try_from(b).map_err(|_| MalformedResult)
 }
 
-/// The agent's reading of a result body: `None` for `NOT_FOUND`, the session and cluster for `FOUND`.
+/// The time an answer carries: `None` when absent; refused when `upper_ms` is 0 or the interval is inverted.
+fn time_of(t: Option<QualifiedTimeWire>) -> Result<Option<ServedTime>, MalformedResult> {
+    let Some(t) = t else {
+        return Ok(None);
+    };
+    if t.upper_ms == 0 || t.lower_ms > t.upper_ms {
+        return Err(MalformedResult);
+    }
+    Ok(Some(ServedTime {
+        lower_ms: t.lower_ms,
+        upper_ms: t.upper_ms,
+        quality: t.quality,
+    }))
+}
+
+/// The agent's reading of a result body: storage's time, and `None` for `NOT_FOUND` or the session and cluster for
+/// `FOUND`.
 ///
 /// # Errors
 /// [`MalformedResult`] for a body that does not decode or breaks a rule (module docs).
-pub fn decode(body: &[u8]) -> Result<Option<(ResolvedSession, ClusterId)>, MalformedResult> {
+pub fn decode(body: &[u8]) -> Result<Decoded, MalformedResult> {
     let r = SessionResolveResult::decode(body).map_err(|_| MalformedResult)?;
-    match SessionResolveOutcome::try_from(r.outcome) {
+    let time = time_of(r.time)?;
+    let found = match SessionResolveOutcome::try_from(r.outcome) {
         Ok(SessionResolveOutcome::NotFound) => {
-            // the one miss encoding: nothing else may ride with it
+            // the one miss encoding: nothing but the time may ride with it
             if r.session.is_some() || r.standing_state_generation != 0 || !r.cluster_id.is_empty() {
                 return Err(MalformedResult);
             }
-            Ok(None)
+            None
         }
         Ok(SessionResolveOutcome::Found) => {
             let s = r.session.ok_or(MalformedResult)?;
@@ -237,10 +310,11 @@ pub fn decode(body: &[u8]) -> Result<Option<(ResolvedSession, ClusterId)>, Malfo
             };
             let standing = PrincipalStateGeneration::new(r.standing_state_generation)
                 .map(|state_generation| ClusterStanding { state_generation });
-            Ok(Some((ResolvedSession { record, standing }, cluster)))
+            Some((ResolvedSession { record, standing }, cluster))
         }
-        _ => Err(MalformedResult),
-    }
+        _ => return Err(MalformedResult),
+    };
+    Ok(Decoded { time, found })
 }
 
 #[cfg(test)]

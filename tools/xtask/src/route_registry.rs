@@ -439,13 +439,13 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
             }
         }
         // SEAM-17 INV-MGT-03: node and cluster authority stay apart; the roles column names node roles, which never
-        // bind a cluster session, so a cluster-only row with roles is refused here (nv-stx's ruling, 13 November 2026),
-        // and the agent's cluster_route also refuses it at runtime (AUZ_DENIED, defence in depth). A node-and-cluster
-        // row with roles is not refused here (open question)
-        if row.authorities == ["cluster"] && !row.roles.is_empty() {
+        // bind a cluster session, so any row served at cluster authority (cluster-only, or node and cluster) with roles
+        // is refused here (nv-stx's rulings, 13 and 14 November 2026), and the agent's cluster_route also refuses it
+        // at runtime (AUZ_DENIED, defence in depth)
+        if row.authorities.iter().any(|a| a == "cluster") && !row.roles.is_empty() {
             err(format!(
-                "roles {:?} on a cluster-only row: the roles column names node roles, which never bind a cluster \
-                 session; a cluster-only row takes no roles",
+                "roles {:?} on a row with cluster authority: the roles column names node roles, which never bind a \
+                 cluster session; a row with cluster authority takes no roles",
                 row.roles
             ));
         }
@@ -1529,14 +1529,15 @@ mod tests {
             .replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1)
     }
 
-    /// SEAM-17 ruling (nv-stx, 13 November 2026). DENY: a cluster-only row with a non-empty roles column, a
-    /// `product_dispatch` row and a `builtin` row alike, is refused with a message naming the row and its roles.
-    /// ALLOW: the same rows with no roles generate. The committed registry has no such row: `committed_registry_generates`
-    /// runs the same validation over it.
+    /// SEAM-17 rulings (nv-stx, 13 and 14 November 2026). DENY: a row with cluster authority and a non-empty roles
+    /// column is refused with a message naming the row and its roles: a cluster-only `product_dispatch` row, a
+    /// cluster-only `builtin` row, and a node-and-cluster `builtin` row. ALLOW: the same rows with no roles generate,
+    /// and a node-only row keeps its roles (the `good` rows). The committed registry has no such row:
+    /// `committed_registry_generates` runs the same validation over it.
     #[test]
-    fn a_cluster_only_row_with_roles_is_refused() {
-        let refusal = "roles [\"node.admin\"] on a cluster-only row: the roles column names node roles, which never \
-                       bind a cluster session";
+    fn a_row_with_cluster_authority_and_roles_is_refused() {
+        let refusal = "roles [\"node.admin\"] on a row with cluster authority: the roles column names node roles, \
+                       which never bind a cluster session";
         let dispatch = dispatch_row(
             "namespaces.security_profile.update",
             "PATCH",
@@ -1549,12 +1550,19 @@ mod tests {
             1,
         );
         assert!(builtin.contains(r#""roles":["node.admin"]"#), "{builtin}");
+        let both = row("system.both.get", "GET", "/v1/system/both").replacen(
+            r#""authorities":["node"]"#,
+            r#""authorities":["node","cluster"]"#,
+            1,
+        );
+        assert!(both.contains(r#""roles":["node.admin"]"#), "{both}");
         for (op, with_roles) in [
             (
                 "namespaces.security_profile.update",
                 dispatch.replacen(r#""roles":[]"#, r#""roles":["node.admin"]"#, 1),
             ),
             ("system.cluster.get", builtin.clone()),
+            ("system.both.get", both.clone()),
         ] {
             let mut rows = good();
             rows.push(with_roles);
@@ -1567,6 +1575,7 @@ mod tests {
         for ok in [
             dispatch,
             builtin.replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1),
+            both.replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1),
         ] {
             let mut rows = good();
             rows.push(ok);

@@ -35,6 +35,9 @@ pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 pub const MAX_TARGET_CHAIN: usize = 8;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
+/// [`DispatchRequest::deadline_unix_ms`] of a caller that has no wall clock (XO ruling TT-A1): the handler's own cap
+/// alone bounds it.
+pub const DEADLINE_NO_WALL_CLOCK: u64 = u64::MAX;
 
 /// One dispatched management request, host → handler (`nvstx.mgmt.dispatch.v1.DispatchRequest`).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -66,7 +69,10 @@ pub struct DispatchRequest {
     /// The request's JSON body.
     #[prost(bytes = "vec", tag = "10")]
     pub body: Vec<u8>,
-    /// The deadline, Unix milliseconds; not 0.
+    /// The deadline, Unix milliseconds; not 0. [`DEADLINE_NO_WALL_CLOCK`] (`u64::MAX`) is the sentinel of a caller with
+    /// no wall clock (the agent's `internal.auz.session_resolve`, XO ruling TT-A1): no special case anywhere, since every
+    /// handler clamps any deadline to its own `now + cap` (storage's 5 s), and the caller bounds the wait on its own
+    /// monotonic clock (the agent's 4 s).
     #[prost(uint64, tag = "11")]
     pub deadline_unix_ms: u64,
 }

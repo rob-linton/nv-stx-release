@@ -24,14 +24,6 @@ fn sgen(n: u64) -> PrincipalStateGeneration {
     PrincipalStateGeneration::new(n).unwrap()
 }
 
-/// Trusted time at a fixed reading, or none.
-struct At(Option<u64>);
-impl Clock for At {
-    fn now_ms(&self) -> Option<u64> {
-        self.0
-    }
-}
-
 /// An active cluster-9 session for `tok`, issued at T0 with the §3.7 defaults (access 15 min, idle 60 min, absolute
 /// 12 h), its principal at state generation 3 when it was issued.
 fn record(tok: &IssuedToken) -> ClusterSessionView {
@@ -59,8 +51,8 @@ fn standing() -> Option<ClusterStanding> {
     })
 }
 
-/// Verifies `presented` at `now` against a store holding `found` for storage's `cluster`; also answers how often the
-/// lookup ran.
+/// Verifies `presented` against a store holding `found` for storage's `cluster`, whose answer brings trusted time `now`
+/// (`None`: none); also answers how often the lookup ran.
 fn verify(
     presented: &str,
     now: Option<u64>,
@@ -71,9 +63,12 @@ fn verify(
     let mut answer = Some(found);
     let mut resolve = |_: &TokenHash| {
         calls.set(calls.get() + 1);
-        answer.take().unwrap().map(|o| o.map(|r| (r, cluster)))
+        answer.take().unwrap().map(|o| ResolveAnswer {
+            now_ms: now,
+            found: o.map(|r| (r, cluster)),
+        })
     };
-    let r = verify_cluster_access(presented, &At(now), &mut resolve);
+    let r = verify_cluster_access(presented, &mut resolve);
     (r, calls.get())
 }
 
@@ -104,18 +99,30 @@ fn allow_an_in_window_session_of_this_cluster() {
     );
 }
 
-/// DENY: no trusted time answers AUZ_TIME_UNTRUSTED (503, retryable) before any lookup, for a good token and a bad
-/// one alike (SEAM-14 §3.7 L721, §3.8 placement; nv-stx7's ruling).
+/// DENY (SEAM-14 §3.7 L721, §3.8 placement; XO ruling TT-A1): an answer without trusted time is AUZ_TIME_UNTRUSTED
+/// (503, retryable) before anything it found is looked at: a valid session, an unknown token and an expired session
+/// alike. A store failure stays AUZ_DEPENDENCY_UNAVAILABLE. ALLOW: the same valid session with time verifies.
 #[test]
-fn deny_untrusted_time_refuses_before_any_lookup() {
+fn deny_untrusted_time_refuses_whatever_the_answer_found() {
     let tok = token::issue(TokenKind::Access).unwrap();
-    let (r, calls) = verify(tok.text(), None, ok(record(&tok)), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::TimeUntrusted);
-    assert_eq!(calls, 0, "the lookup never ran");
-    // a malformed token is refused first, as an unknown one, still with no lookup
+    let mut expired = record(&tok);
+    expired.access_expires_at_ms = T0;
+    for found in [ok(record(&tok)), Ok(None), ok(expired)] {
+        let (r, calls) = verify(tok.text(), None, found, cluster(9));
+        assert_eq!(r.unwrap_err(), AuthError::TimeUntrusted);
+        assert_eq!(calls, 1, "the one lookup brought no time");
+    }
+    let (r, _) = verify(tok.text(), None, Err(StoreError::Unavailable), cluster(9));
+    assert_eq!(r.unwrap_err(), AuthError::DependencyUnavailable);
+    // a malformed token is refused first, as an unknown one, with no lookup
     let (r, calls) = verify("nvx1a_short", None, ok(record(&tok)), cluster(9));
     assert_eq!(r.unwrap_err(), AuthError::TokenInvalid);
     assert_eq!(calls, 0);
+    assert!(
+        verify(tok.text(), Some(NOW), ok(record(&tok)), cluster(9))
+            .0
+            .is_ok()
+    );
 }
 
 /// DENY: past the access, idle or absolute deadline (each at exactly the deadline) is AUZ_TOKEN_EXPIRED.
