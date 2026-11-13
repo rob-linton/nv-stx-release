@@ -3,7 +3,8 @@
 //!
 //! - **Schema.** `schemas/rpc/mgmt/v1/dispatch.proto` (package `nvstx.mgmt.dispatch.v1`). The prost mirrors are
 //!   hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-dispatch/v1/`, laid by
-//!   `tools/fixture-ref/mgmt_dispatch.py` without a protobuf library (`tests/ct_mgt_78_dispatch_bodies.rs`).
+//!   `tools/fixture-ref/mgmt_dispatch.py` without a protobuf library (`tests/ct_mgt_80_dispatch_bodies.rs`; the
+//!   CT-MGT-80 row is owed to the daily docs PR).
 //! - **Fields.** Numbers follow §3.2.1's struct order. This slice declares request 1, 2, 5, 8, 10, 11 and response 1-3.
 //!   The others (request 3 authority, 4 principal, 6 path_params, 7 query, 9 idempotency, 12 trace, 13
 //!   development_epoch; response 4 location, 5 operation_id, 6 audit_ref, 7 warnings) are defined by the slice that

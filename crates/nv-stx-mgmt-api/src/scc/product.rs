@@ -8,7 +8,7 @@
 use core::fmt;
 use std::collections::{HashMap, VecDeque};
 
-use super::{ProductDispatch, ProductDispatchResult, Role, ScBody};
+use super::{DispatchOrigin, ProductDispatch, ProductDispatchResult, Role, ScBody};
 
 /// Largest fragment in one packet. With the other fields (a 16-byte `request_id`, a role name of at most 13 bytes,
 /// `part`, `last` and the envelope) a full fragment's packet stays under the 64 KiB `MAX_PACKET_BYTES`.
@@ -105,9 +105,14 @@ impl HandlerSet {
 }
 
 /// Splits an encoded `DispatchRequest` into `ProductDispatch` packets of at most [`MAX_FRAGMENT_BYTES`]; an empty
-/// encoding is one empty final part.
+/// encoding is one empty final part. Every part carries the same `origin` (only the agent calls this).
 #[must_use]
-pub fn split_dispatch(request_id: &[u8; 16], role: HandlerRole, encoded: &[u8]) -> Vec<ScBody> {
+pub fn split_dispatch(
+    request_id: &[u8; 16],
+    role: HandlerRole,
+    origin: &DispatchOrigin,
+    encoded: &[u8],
+) -> Vec<ScBody> {
     fragments(encoded)
         .map(|(part, last, fragment)| {
             ScBody::ProductDispatch(ProductDispatch {
@@ -116,6 +121,7 @@ pub fn split_dispatch(request_id: &[u8; 16], role: HandlerRole, encoded: &[u8]) 
                 part,
                 last,
                 fragment: fragment.to_vec(),
+                origin: Some(origin.clone()),
             })
         })
         .collect()
@@ -142,7 +148,11 @@ fn fragments(encoded: &[u8]) -> impl Iterator<Item = (u32, bool, &[u8])> {
         let start = i.saturating_mul(MAX_FRAGMENT_BYTES).min(encoded.len());
         let end = start.saturating_add(MAX_FRAGMENT_BYTES).min(encoded.len());
         let part = u32::try_from(i).unwrap_or(u32::MAX);
-        (part, i.saturating_add(1) == n, encoded.get(start..end).unwrap_or_default())
+        (
+            part,
+            i.saturating_add(1) == n,
+            encoded.get(start..end).unwrap_or_default(),
+        )
     })
 }
 
@@ -169,6 +179,8 @@ pub enum PartRefusal {
     },
     /// [`MAX_OPEN_DISPATCHES`] requests are already open.
     TooManyOpen,
+    /// A part's header (its role and origin) differs from part 0's.
+    HeaderChanged,
 }
 
 impl PartRefusal {
@@ -185,12 +197,18 @@ impl fmt::Display for PartRefusal {
         match self {
             Self::RequestIdMalformed => f.write_str("dispatch request_id is malformed"),
             Self::OutOfOrder { expected, got } => {
-                write!(f, "dispatch part {got} arrived where part {expected} was due")
+                write!(
+                    f,
+                    "dispatch part {got} arrived where part {expected} was due"
+                )
             }
             Self::UnknownRequest => f.write_str("dispatch part of a request that is not open"),
             Self::ClosedRequest => f.write_str("dispatch part of a closed request"),
             Self::TooLarge { max } => write!(f, "dispatch exceeds {max} bytes"),
             Self::TooManyOpen => write!(f, "more than {MAX_OPEN_DISPATCHES} dispatches open"),
+            Self::HeaderChanged => {
+                f.write_str("dispatch part's role or origin differs from part 0's")
+            }
         }
     }
 }
@@ -222,11 +240,19 @@ impl fmt::Debug for Assembled {
     }
 }
 
+/// One open request: the part due next, part 0's header and the fragments so far.
+#[derive(Debug)]
+struct Open {
+    next: u32,
+    header: Vec<u8>,
+    buf: Vec<u8>,
+}
+
 /// Reassembles one session's dispatch parts (§3.2.1 rules 1-3).
 #[derive(Debug)]
 pub struct DispatchAssembler {
     max_total: usize,
-    open: HashMap<[u8; 16], (u32, Vec<u8>)>,
+    open: HashMap<[u8; 16], Open>,
     closed: VecDeque<[u8; 16]>,
 }
 
@@ -247,13 +273,16 @@ impl DispatchAssembler {
         self.open.len()
     }
 
-    /// Takes one part. `Ok(Some)` when it completed its request, `Ok(None)` when more parts are due.
+    /// Takes one part. `header` is what every part of a request must repeat unchanged (the role side passes the
+    /// part's role and encoded origin; the agent passes nothing for results). `Ok(Some)` when the part completed its
+    /// request, `Ok(None)` when more parts are due.
     ///
     /// # Errors
     /// [`Refused`]: the part fails its request, which is closed; the assembler stays usable.
     pub fn push(
         &mut self,
         request_id: &[u8],
+        header: &[u8],
         part: u32,
         last: bool,
         fragment: &[u8],
@@ -271,15 +300,17 @@ impl DispatchAssembler {
             request_id: Some(id),
             reason,
         };
-        if let Some((next, buf)) = self.open.get_mut(&id) {
-            let expected = *next;
-            let total = buf.len().saturating_add(fragment.len());
+        if let Some(open) = self.open.get_mut(&id) {
+            let expected = open.next;
+            let total = open.buf.len().saturating_add(fragment.len());
             let reason = if part != expected {
                 Some(PartRefusal::OutOfOrder {
                     expected,
                     got: part,
                 })
-            } else if total > self.max_total {
+            } else if open.header != header {
+                Some(PartRefusal::HeaderChanged)
+            } else if total > self.max_total || (!last && expected == u32::MAX) {
                 Some(PartRefusal::TooLarge {
                     max: self.max_total,
                 })
@@ -291,25 +322,16 @@ impl DispatchAssembler {
                 self.close(id);
                 return Err(refuse(reason));
             }
-            buf.extend_from_slice(fragment);
+            open.buf.extend_from_slice(fragment);
             if last {
-                let (_, encoded) = self.open.remove(&id).unwrap_or_default();
+                let encoded = self.open.remove(&id).map(|o| o.buf).unwrap_or_default();
                 self.close(id);
                 return Ok(Some(Assembled {
                     request_id: id,
                     encoded,
                 }));
             }
-            *next = match expected.checked_add(1) {
-                Some(n) => n,
-                None => {
-                    self.open.remove(&id);
-                    self.close(id);
-                    return Err(refuse(PartRefusal::TooLarge {
-                        max: self.max_total,
-                    }));
-                }
-            };
+            open.next = expected.saturating_add(1); // below u32::MAX: checked above
             return Ok(None);
         }
         if self.closed.contains(&id) {
@@ -338,7 +360,14 @@ impl DispatchAssembler {
                 encoded: fragment.to_vec(),
             }));
         }
-        self.open.insert(id, (1, fragment.to_vec()));
+        self.open.insert(
+            id,
+            Open {
+                next: 1,
+                header: header.to_vec(),
+                buf: fragment.to_vec(),
+            },
+        );
         Ok(None)
     }
 
@@ -347,5 +376,253 @@ impl DispatchAssembler {
         if self.closed.len() > CLOSED_REMEMBERED {
             self.closed.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod tests {
+    use super::super::{HostOrigin, OriginFrom};
+    use super::*;
+
+    const MAX: usize = (1 << 20) + (64 << 10);
+
+    fn id(n: u8) -> [u8; 16] {
+        [n; 16]
+    }
+
+    fn host() -> DispatchOrigin {
+        DispatchOrigin {
+            from: Some(OriginFrom::Host(HostOrigin {})),
+        }
+    }
+
+    /// Feeds split packets back through an assembler, as the role side does.
+    fn reassemble(
+        a: &mut DispatchAssembler,
+        parts: &[ScBody],
+    ) -> Vec<Result<Option<Assembled>, Refused>> {
+        parts
+            .iter()
+            .map(|p| match p {
+                ScBody::ProductDispatch(d) => a.push(
+                    &d.request_id,
+                    d.role.as_bytes(),
+                    d.part,
+                    d.last,
+                    &d.fragment,
+                ),
+                ScBody::ProductDispatchResult(r) => {
+                    a.push(&r.request_id, &[], r.part, r.last, &r.fragment)
+                }
+                _ => panic!("not a dispatch packet"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handler_roles_wire_and_capability() {
+        for r in HandlerRole::ALL {
+            assert_eq!(HandlerRole::from_wire(r.wire()), Some(r));
+            assert!(HandlerSet::offered(&[r.capability()]).contains(r));
+        }
+        assert_eq!(HandlerRole::from_wire("Metadata"), None);
+        assert_eq!(HandlerRole::from_wire("search"), None);
+        // Deny: a near-miss capability names no handler.
+        let near = [
+            "mgmt-handler.v2:metadata",
+            "mgmt-handler.v1:metadata ",
+            "mgmt-handler.v1:",
+            "metadata",
+        ];
+        let set = HandlerSet::offered(&near.map(String::from));
+        assert!(HandlerRole::ALL.iter().all(|r| !set.contains(*r)));
+    }
+
+    #[test]
+    fn split_and_reassemble_round_trip() {
+        for len in [
+            0,
+            1,
+            MAX_FRAGMENT_BYTES,
+            MAX_FRAGMENT_BYTES + 1,
+            3 * MAX_FRAGMENT_BYTES + 7,
+            MAX,
+        ] {
+            let encoded: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let parts = split_dispatch(&id(1), HandlerRole::Metadata, &host(), &encoded);
+            assert_eq!(
+                parts.len(),
+                len.div_ceil(MAX_FRAGMENT_BYTES).max(1),
+                "{len}"
+            );
+            for p in &parts {
+                // Every packet fits the SCC bound.
+                let raw = super::super::encode_packet(p.clone()).expect("packet within bound");
+                assert!(raw.len() <= super::super::MAX_PACKET_BYTES);
+            }
+            let mut a = DispatchAssembler::new(MAX);
+            let out = reassemble(&mut a, &parts);
+            let (done, pending) = out.split_last().unwrap();
+            assert!(pending.iter().all(|r| matches!(r, Ok(None))), "{len}");
+            let done = done.clone().unwrap().unwrap();
+            assert_eq!(done.request_id, id(1));
+            assert_eq!(done.encoded, encoded, "{len}");
+            assert_eq!(a.open_count(), 0);
+            // The result side round-trips too.
+            let res = split_dispatch_result(&id(2), &encoded);
+            let out = reassemble(&mut a, &res);
+            assert_eq!(
+                out.last().unwrap().clone().unwrap().unwrap().encoded,
+                encoded
+            );
+        }
+    }
+
+    #[test]
+    fn deny_out_of_order_repeated_and_missing_parts() {
+        let mut a = DispatchAssembler::new(MAX);
+        assert_eq!(a.push(&id(1), b"h", 0, false, b"a"), Ok(None));
+        // A repeat of part 0 fails the request, and every later part of it is refused as closed.
+        assert_eq!(
+            a.push(&id(1), b"h", 0, false, b"a").unwrap_err().reason,
+            PartRefusal::OutOfOrder {
+                expected: 1,
+                got: 0
+            }
+        );
+        assert_eq!(
+            a.push(&id(1), b"h", 1, true, b"b").unwrap_err().reason,
+            PartRefusal::ClosedRequest
+        );
+        // A gap.
+        assert_eq!(a.push(&id(2), b"h", 0, false, b"a"), Ok(None));
+        assert_eq!(
+            a.push(&id(2), b"h", 2, true, b"c").unwrap_err().reason,
+            PartRefusal::OutOfOrder {
+                expected: 1,
+                got: 2
+            }
+        );
+        // A first part other than 0.
+        assert_eq!(
+            a.push(&id(3), b"h", 1, true, b"b").unwrap_err().reason,
+            PartRefusal::UnknownRequest
+        );
+        // Allow: the session continues; a fresh request completes.
+        assert_eq!(a.push(&id(4), b"h", 0, false, b"a"), Ok(None));
+        let done = a.push(&id(4), b"h", 1, true, b"b").unwrap().unwrap();
+        assert_eq!(done.encoded, b"ab");
+        // A completed request is closed too.
+        assert_eq!(
+            a.push(&id(4), b"h", 2, true, b"c").unwrap_err().reason,
+            PartRefusal::ClosedRequest
+        );
+        assert_eq!(
+            a.push(&id(4), b"h", 0, true, b"c").unwrap_err().reason,
+            PartRefusal::ClosedRequest
+        );
+    }
+
+    #[test]
+    fn deny_malformed_request_id() {
+        let mut a = DispatchAssembler::new(MAX);
+        for bad in [&[0u8; 16][..], &[1u8; 15][..], &[1u8; 17][..], &[][..]] {
+            assert_eq!(
+                a.push(bad, b"h", 0, true, b"x"),
+                Err(Refused {
+                    request_id: None,
+                    reason: PartRefusal::RequestIdMalformed
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn deny_header_change_between_parts() {
+        let mut a = DispatchAssembler::new(MAX);
+        assert_eq!(a.push(&id(1), b"metadata|host", 0, false, b"a"), Ok(None));
+        assert_eq!(
+            a.push(&id(1), b"metadata|provider", 1, true, b"b")
+                .unwrap_err()
+                .reason,
+            PartRefusal::HeaderChanged
+        );
+        assert_eq!(a.open_count(), 0);
+    }
+
+    #[test]
+    fn deny_over_the_bound_allow_at_it() {
+        let mut a = DispatchAssembler::new(10);
+        // Allow: exactly the bound, in two parts.
+        assert_eq!(a.push(&id(1), b"", 0, false, &[7; 6]), Ok(None));
+        assert_eq!(
+            a.push(&id(1), b"", 1, true, &[7; 4])
+                .unwrap()
+                .unwrap()
+                .encoded
+                .len(),
+            10
+        );
+        // Deny: one byte over, on a later part and on part 0 alone.
+        assert_eq!(a.push(&id(2), b"", 0, false, &[7; 6]), Ok(None));
+        let r = a.push(&id(2), b"", 1, true, &[7; 5]).unwrap_err();
+        assert_eq!(
+            r,
+            Refused {
+                request_id: Some(id(2)),
+                reason: PartRefusal::TooLarge { max: 10 }
+            }
+        );
+        assert!(r.reason.is_limit());
+        assert_eq!(
+            a.push(&id(3), b"", 0, true, &[7; 11]).unwrap_err().reason,
+            PartRefusal::TooLarge { max: 10 }
+        );
+        assert_eq!(a.open_count(), 0);
+    }
+
+    #[test]
+    fn deny_the_33rd_open_dispatch() {
+        let mut a = DispatchAssembler::new(MAX);
+        for n in 1..=MAX_OPEN_DISPATCHES as u8 {
+            assert_eq!(a.push(&id(n), b"", 0, false, b"a"), Ok(None));
+        }
+        assert_eq!(a.open_count(), MAX_OPEN_DISPATCHES);
+        let r = a.push(&id(0xee), b"", 0, false, b"a").unwrap_err();
+        assert_eq!(r.reason, PartRefusal::TooManyOpen);
+        assert!(r.reason.is_limit());
+        // A single-part request is refused too: the limit counts before the part is looked at.
+        assert_eq!(
+            a.push(&id(0xef), b"", 0, true, b"a").unwrap_err().reason,
+            PartRefusal::TooManyOpen
+        );
+        // Allow: completing one frees a slot.
+        assert!(a.push(&id(1), b"", 1, true, b"b").unwrap().is_some());
+        assert_eq!(
+            a.push(&id(0xf0), b"", 0, true, b"a")
+                .unwrap()
+                .unwrap()
+                .encoded,
+            b"a"
+        );
+    }
+
+    #[test]
+    fn closed_memory_is_bounded() {
+        let mut a = DispatchAssembler::new(MAX);
+        for n in 0..(CLOSED_REMEMBERED as u16 + 10) {
+            let mut rid = [0x80u8; 16];
+            rid[..2].copy_from_slice(&n.to_be_bytes());
+            assert!(a.push(&rid, b"", 0, true, b"a").unwrap().is_some());
+        }
+        assert_eq!(a.closed.len(), CLOSED_REMEMBERED);
     }
 }

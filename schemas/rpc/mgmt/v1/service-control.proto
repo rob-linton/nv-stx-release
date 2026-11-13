@@ -108,6 +108,31 @@ message ProductDispatch {
   uint32 part = 3;
   bool last = 4;
   bytes fragment = 5;
+  DispatchOrigin origin = 6;
+}
+
+// Who caused a ProductDispatch (the SEAM-17 owners' ruling, 13 November 2026). Only the agent sets it, outside the
+// DispatchRequest: `host` for the agent's own dispatches, `provider` only from the admission of the nvpv/1 session whose
+// REQUEST (host method `metadata.dispatch`, SEAM-16 §3.19.5) it forwards. It attests a fact and grants nothing: the
+// handler's allowlist, keyed by origin, decides what that origin may name. Every part carries it and every part's is
+// the same; an absent origin or an unset `from` is refused before any handler runs.
+message DispatchOrigin {
+  oneof from {
+    HostOrigin host = 1;
+    ProviderOrigin provider = 2;
+  }
+}
+
+// The agent's own dispatch.
+message HostOrigin {}
+
+// A forwarded provider REQUEST. `provider_code` is the host method's code (0x0101 `metadata.dispatch`), `provider` the
+// admitted provider instance (`cp-023`) and `release_digest` its admitted release digest (32 bytes, not all zero). A
+// handler keys its allowlist by (provider_code, provider), never by the digest, which it logs.
+message ProviderOrigin {
+  uint32 provider_code = 1;
+  string provider = 2;
+  bytes release_digest = 3;
 }
 
 // One fragment of an encoded DispatchResponse, role -> agent (§3.2.1 rule 1).

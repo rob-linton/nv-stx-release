@@ -95,6 +95,9 @@ pub struct ProductDispatch {
     /// The bytes of this fragment.
     #[prost(bytes = "vec", tag = "5")]
     pub fragment: Vec<u8>,
+    /// Who caused the dispatch; set only by the agent, never from the body. Required ([`check_origin`]).
+    #[prost(message, optional, tag = "6")]
+    pub origin: Option<DispatchOrigin>,
 }
 
 impl fmt::Debug for ProductDispatch {
@@ -104,7 +107,94 @@ impl fmt::Debug for ProductDispatch {
             .field("part", &self.part)
             .field("last", &self.last)
             .field("fragment", &format_args!("<{} bytes>", self.fragment.len()))
+            .field("origin", &self.origin)
             .finish_non_exhaustive()
+    }
+}
+
+/// `DispatchOrigin`: who caused a `ProductDispatch` (SEAM-17 owners' ruling, 13 November 2026).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct DispatchOrigin {
+    /// `None` when unset, which [`check_origin`] refuses.
+    #[prost(oneof = "OriginFrom", tags = "1, 2")]
+    pub from: Option<OriginFrom>,
+}
+
+/// `DispatchOrigin.from`.
+#[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+pub enum OriginFrom {
+    /// The agent's own dispatch.
+    #[prost(message, tag = "1")]
+    Host(HostOrigin),
+    /// A forwarded provider `REQUEST`.
+    #[prost(message, tag = "2")]
+    Provider(ProviderOrigin),
+}
+
+/// The agent's own dispatch.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct HostOrigin {}
+
+/// A forwarded provider `REQUEST`: the host method's code, the admitted provider instance and its release digest.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ProviderOrigin {
+    /// The host method's code (`0x0101` `metadata.dispatch`, SEAM-16 §3.19.5).
+    #[prost(uint32, tag = "1")]
+    pub provider_code: u32,
+    /// The admitted provider instance, for example `cp-023`.
+    #[prost(string, tag = "2")]
+    pub provider: String,
+    /// The admitted release digest: 32 bytes, not all zero. Logged, never an allowlist key.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+}
+
+/// SEAM-16 §3.19.5 host method `metadata.dispatch` (#2224): the `provider_code` of a forwarded CP-023 `REQUEST`.
+pub const HOST_METHOD_METADATA_DISPATCH: u32 = 0x0101;
+/// Longest `ProviderOrigin.provider`, in bytes.
+pub const MAX_PROVIDER_NAME_BYTES: usize = 64;
+
+/// A checked origin: the agent's own, or a provider's `(provider_code, provider)` with its digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The agent's own dispatch.
+    Host,
+    /// A forwarded provider `REQUEST`.
+    Provider {
+        /// The host method's code.
+        code: u32,
+        /// The provider instance.
+        provider: String,
+        /// The admitted release digest (logged only).
+        release_digest: [u8; 32],
+    },
+}
+
+/// Checks a dispatch's origin (SEAM-17 owners' ruling): present, `from` set, and a provider origin well formed.
+///
+/// # Errors
+/// [`SccRefusal::OriginMissing`] when absent or `from` is unset; [`SccRefusal::OriginMalformed`] for a provider origin
+/// with code 0, an empty, too long or non-printable name, or a digest that is not 32 non-zero bytes.
+pub fn check_origin(origin: Option<&DispatchOrigin>) -> Result<Origin, SccRefusal> {
+    match origin.and_then(|o| o.from.as_ref()) {
+        None => Err(SccRefusal::OriginMissing),
+        Some(OriginFrom::Host(_)) => Ok(Origin::Host),
+        Some(OriginFrom::Provider(p)) => {
+            let name_ok = !p.provider.is_empty()
+                && p.provider.len() <= MAX_PROVIDER_NAME_BYTES
+                && p.provider.bytes().all(|b| b.is_ascii_graphic());
+            let digest = <[u8; ARTIFACT_DIGEST_LEN]>::try_from(p.release_digest.as_slice())
+                .ok()
+                .filter(|d| !all_zero(d));
+            match digest {
+                Some(release_digest) if p.provider_code != 0 && name_ok => Ok(Origin::Provider {
+                    code: p.provider_code,
+                    provider: p.provider.clone(),
+                    release_digest,
+                }),
+                _ => Err(SccRefusal::OriginMalformed),
+            }
+        }
     }
 }
 
@@ -292,6 +382,10 @@ pub enum SccRefusal {
     ReleaseVersionMalformed,
     /// `capabilities` has too many entries, or an entry is empty, too long or not printable ASCII without spaces.
     CapabilitiesMalformed,
+    /// A `ProductDispatch` without an origin, or with `from` unset.
+    OriginMissing,
+    /// A provider origin with code 0, a malformed name or a malformed digest.
+    OriginMalformed,
 }
 
 impl fmt::Display for SccRefusal {
@@ -316,6 +410,8 @@ impl fmt::Display for SccRefusal {
             Self::DigestMalformed => f.write_str("HelloAck loaded_artifact_digest is malformed"),
             Self::ReleaseVersionMalformed => f.write_str("HelloAck release_version is malformed"),
             Self::CapabilitiesMalformed => f.write_str("HelloAck capabilities are malformed"),
+            Self::OriginMissing => f.write_str("ProductDispatch has no origin"),
+            Self::OriginMalformed => f.write_str("ProductDispatch origin is malformed"),
         }
     }
 }
