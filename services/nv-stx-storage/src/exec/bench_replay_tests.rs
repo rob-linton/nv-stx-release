@@ -3820,10 +3820,21 @@ fn q79_c5_given_up_chunks_are_returned_only_for_the_withdrawn_commits() {
     let c1 = chunk_ids(0).commit_id;
     let c2 = chunk_ids(1).commit_id;
     let generation: nv_stx_types::id::InternalGenerationId = tid(9);
-    g.note_chunks(c1, tid(0x70), vec![chunk_ids(0).manifest_id]);
+    g.note_chunks(c1, tid(0x70), vec![chunk_ids(0).manifest_id], None);
     assert_eq!(
         g.chunks_of(&[(c1, generation), (c2, generation)]),
-        vec![(c1, tid(0x70), vec![chunk_ids(0).manifest_id])]
+        vec![(c1, tid(0x70), vec![chunk_ids(0).manifest_id], None)]
     );
     assert!(g.chunks_of(&[(c2, generation)]).is_empty());
+    // q79 C8b: a given-up chained part keeps its part, so its DELETE emits kind 9 for its one manifest
+    let part = nv_stx_object_io::pipeline::gc_handoff::AnsweredPart {
+        upload: tid(0x5E),
+        part_number: 3,
+        leaves: 2,
+    };
+    g.note_chunks(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part));
+    assert_eq!(
+        g.chunks_of(&[(c2, generation)]),
+        vec![(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part))]
+    );
 }

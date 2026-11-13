@@ -3247,3 +3247,84 @@ fn c8b_an_answered_parts_leaves_retire_only_once_its_marker_is_terminal() {
         }
     }
 }
+
+/// q79 C8b (writer (b) of nv-stx's ruling): a given-up answered part (its leaves staged, its own marker absent: kind 9
+/// skipped) is withdrawn by a DELETE of its key, whose transaction writes its `Abandoned` marker and emits kind 9 for its
+/// one manifest; consumed, the 40 leaf records retire. Before the withdrawal they stay Protected.
+#[test]
+fn c8b_a_withdrawn_given_up_part_hands_its_leaves_over_in_the_withdrawal() {
+    use crate::pipeline::delete::{WithdrawRequest, WithdrawalIds, withdraw_given_up_only};
+    use crate::pipeline::gc_handoff::{AnsweredChunks, AnsweredPart};
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big_ordered, leaf_commits};
+    use crate::pipeline::multipart::tests::{create, page_key_in, seed_bucket, upload_id};
+    use crate::pipeline::reclaim::LiveLeases;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::id::{AuditEventId, OutboxEventId};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let big = big_case();
+    let stray = crate::pipeline::publication::staged_manifest(
+        &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+    )
+    .unwrap()
+    .page;
+    let k = page_key_in(KEY, big.manifest, 4)
+        .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+        .unwrap();
+    let mut body = Vec::new();
+    stray.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    assert!(commit_big_ordered(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).is_err());
+    c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    let protected = |md: &Mem| {
+        big.receipts
+            .iter()
+            .all(|r| state(md, &ctx, r.record_id) == ProtectionState::Protected)
+    };
+    assert!(
+        protected(&md),
+        "the given-up part's leaves stay before its withdrawal"
+    );
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let w = [(big.commit, big.put.generation)];
+    let ids = [WithdrawalIds {
+        audit_event_id: AuditEventId::from_bytes([0xA9; 16]).unwrap(),
+        outbox_event_id: OutboxEventId::from_bytes([0x29; 16]).unwrap(),
+        wake: None,
+    }];
+    let chunks = [AnsweredChunks {
+        commit: big.commit,
+        lease: big.receipts[0].staging_lease_id,
+        chunks: vec![big.manifest],
+        event_id: OutboxEventId::from_bytes([0x2B; 16]).unwrap(),
+        time_ns: 1,
+        part: Some(AnsweredPart {
+            upload: upload_id(),
+            part_number: 1,
+            leaves: 3,
+        }),
+    }];
+    block_on(withdraw_given_up_only(
+        &md,
+        &WithdrawRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            withdraw_chunks: &chunks,
+            now_ns: 1_762_000_000_000_000_000,
+        },
+    ))
+    .unwrap();
+    let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    assert!(!done.stopped);
+    assert!(
+        big.receipts
+            .iter()
+            .all(|r| state(&md, &ctx, r.record_id) == ProtectionState::Retiring),
+        "withdrawn: the leaves retire"
+    );
+}

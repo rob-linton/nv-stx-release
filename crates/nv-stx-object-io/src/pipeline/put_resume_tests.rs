@@ -241,6 +241,7 @@ mod answered {
             chunks: c.chunks.iter().map(|ch| ch.manifest_id).collect(),
             event_id: OutboxEventId::from_bytes([0x2A; 16]).unwrap(),
             time_ns: 1,
+            part: None,
         }
     }
 

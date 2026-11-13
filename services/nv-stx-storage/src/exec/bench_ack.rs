@@ -2857,6 +2857,7 @@ fn answered_chunks(job: &Job) -> Option<AnsweredChunks> {
         event_id: ids::mint::<Storage, OutboxEventKind>(&mut super::entropy::OsEntropy::new())
             .ok()?,
         time_ns: job.committed_at_ns,
+        part: None,
     })
 }
 

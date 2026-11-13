@@ -515,6 +515,18 @@ pub struct AnsweredChunks {
     pub event_id: OutboxEventId,
     /// The event's advisory time (never a decision, SEAM-06 INV-LK-31).
     pub time_ns: i64,
+    /// q79 C8b: for an answered chained PART, its upload, number and leaf count; `chunks` then holds exactly the part's
+    /// manifest, and the handoff is kind 9 ([`Handoff::AnsweredPartStagedPages`]).
+    pub part: Option<AnsweredPart>,
+}
+
+/// q79 C8b: the part an [`AnsweredChunks`] names (a given-up chained part's withdrawal hands its leaves to CP-017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnsweredPart {
+    pub upload: UploadId,
+    pub part_number: u16,
+    /// The part's leaf pages (1..=509): pages 1..=`leaves` of its manifest.
+    pub leaves: u16,
 }
 
 impl AnsweredChunks {
@@ -526,13 +538,26 @@ impl AnsweredChunks {
         key: &ObjectKey,
         generation: InternalGenerationId,
     ) -> Handoff {
-        Handoff::AnsweredStagedChunks {
-            bucket,
-            key: key.clone(),
-            generation,
-            lease: self.lease,
-            chunks: self.chunks.clone(),
-            commit: self.commit,
+        match (self.part, self.chunks.as_slice()) {
+            (Some(p), [manifest]) => Handoff::AnsweredPartStagedPages {
+                bucket,
+                key: key.clone(),
+                generation,
+                upload: p.upload,
+                part_number: p.part_number,
+                manifest: *manifest,
+                lease: self.lease,
+                leaves: p.leaves,
+                commit: self.commit,
+            },
+            _ => Handoff::AnsweredStagedChunks {
+                bucket,
+                key: key.clone(),
+                generation,
+                lease: self.lease,
+                chunks: self.chunks.clone(),
+                commit: self.commit,
+            },
         }
     }
 
@@ -547,6 +572,10 @@ impl AnsweredChunks {
         key: &ObjectKey,
         generation: InternalGenerationId,
     ) -> Option<OutboxEventDraft> {
+        // a part names exactly its one manifest (a wiring fault otherwise, refused by the caller)
+        if self.part.is_some() && self.chunks.len() != 1 {
+            return None;
+        }
         draft(
             ctx,
             self.event_id,
