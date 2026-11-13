@@ -356,6 +356,119 @@ fn a_heartbeat_flood_writes_the_job_at_most_once_per_renew_interval() {
     fenced_code(block_on(w.heartbeat(&mem, &s, bucket(), &lease)));
 }
 
+/// Slice 5b (5a's review M1): DENY a hostile checkpoint flood. A lease's checkpoint is written at most once per
+/// `CHECKPOINT_MIN_MS`; a sooner one is refused `ADM_RATE_LIMITED` with nothing written (never answered as written),
+/// and a worker whose lease moved on is refused as fenced first, from the record. ALLOW: the next checkpoint after the
+/// interval is written, and a new lease is not held back by the old lease's last write.
+#[test]
+fn a_checkpoint_flood_writes_the_job_at_most_once_per_interval() {
+    static NOW: AtomicU64 = AtomicU64::new(14_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    fn rate_limited(r: Result<(), NvStxError>) {
+        assert_eq!(r.unwrap_err().code(), adm::ADM_RATE_LIMITED);
+    }
+    const BD: [u8; 16] = [0xBD; 16];
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let w = Jobs::with_holder(A, now);
+    let bound = JobInput {
+        binding: Some((BD, 1)),
+        ..input()
+    };
+    let j = block_on(w.enqueue(&mem, &s, bucket(), bound)).unwrap();
+    let lease = block_on(w.claim(&mem, &s, bucket(), j)).unwrap();
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    let _ = (mem.counts(), mem.locked_rollbacks());
+
+    // DENY: 10,000 distinct checkpoints inside one interval: the first is written, every other one refused
+    block_on(w.worker_checkpoint(&mem, &s, bucket(), &lease, b"p0")).unwrap();
+    for i in 1..10_000u32 {
+        rate_limited(block_on(w.worker_checkpoint(
+            &mem,
+            &s,
+            bucket(),
+            &lease,
+            &i.to_be_bytes(),
+        )));
+    }
+    NOW.fetch_add(CHECKPOINT_MIN_MS - 1, Ordering::SeqCst);
+    rate_limited(block_on(w.worker_checkpoint(
+        &mem,
+        &s,
+        bucket(),
+        &lease,
+        b"late",
+    )));
+    assert_eq!(mem.counts().1, 1, "one commit for the flood");
+    assert_eq!(mem.locked_rollbacks(), 0, "the refusals take no lock");
+    assert_eq!(
+        job(&mem, &s, j).progress,
+        b"p0",
+        "the stored checkpoint is the one answered as written"
+    );
+
+    // ALLOW: after the interval the next checkpoint is written
+    NOW.fetch_add(1, Ordering::SeqCst);
+    block_on(w.worker_checkpoint(&mem, &s, bucket(), &lease, b"p1")).unwrap();
+    assert_eq!(job(&mem, &s, j).progress, b"p1");
+    assert_eq!(mem.counts().1, 1);
+    // ALLOW: the coordinator's own checkpoint (the feed records the observer's answer) right after a worker's is
+    // written: only the worker's host method is counted
+    block_on(w.checkpoint(&mem, &s, bucket(), &lease, b"ack")).unwrap();
+    assert_eq!(job(&mem, &s, j).progress, b"ack");
+    assert_eq!(mem.counts().1, 1);
+
+    // DENY: inside the interval, a worker whose lease moved on is refused as fenced (from the record), not rate limited
+    let forged = Lease {
+        fence: lease.fence + 7,
+        ..lease
+    };
+    fenced_code(block_on(w.worker_checkpoint(
+        &mem,
+        &s,
+        bucket(),
+        &forged,
+        b"x",
+    )));
+    assert_eq!(
+        (mem.counts().1, mem.locked_rollbacks()),
+        (0, 0),
+        "refused on the read"
+    );
+
+    // ALLOW: inside p1's interval the job is rebound and re-claimed by the same coordinator (a new fence, the same
+    // instant): the new lease checkpoints at once, since the counter is per lease, not per job; the old one is fenced
+    rate_limited(block_on(w.worker_checkpoint(
+        &mem,
+        &s,
+        bucket(),
+        &lease,
+        b"p2",
+    )));
+    block_on(w.rebind(&mem, &s, bucket(), j, &BD, 2)).unwrap();
+    let l2 = block_on(w.claim(&mem, &s, bucket(), j)).unwrap();
+    assert_ne!(l2.fence, lease.fence);
+    block_on(w.heartbeat(&mem, &s, bucket(), &l2)).unwrap();
+    block_on(w.worker_checkpoint(&mem, &s, bucket(), &l2, b"q0")).unwrap();
+    rate_limited(block_on(w.worker_checkpoint(
+        &mem,
+        &s,
+        bucket(),
+        &l2,
+        b"q1",
+    )));
+    fenced_code(block_on(w.worker_checkpoint(
+        &mem,
+        &s,
+        bucket(),
+        &lease,
+        b"stale",
+    )));
+    assert_eq!(job(&mem, &s, j).progress, b"q0");
+}
+
 /// Slice 4: a refusal for good ends the job `dead-letter` at once with its code as the recorded outcome (never
 /// retried, off the queue); a retry past `max_attempts` (5) dead-letters too, keeping the last failure's code. DENY: an
 /// outcome that is not a code name is refused before anything is written.
