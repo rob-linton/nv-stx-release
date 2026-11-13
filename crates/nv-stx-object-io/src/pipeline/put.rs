@@ -938,6 +938,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     }
 
     /// Whether the body's last record is held for the caller (q79 slice 2; always `false` without `object-meta`).
+    #[cfg(feature = "ec-provisional")]
     fn holds_last(&self) -> bool {
         #[cfg(feature = "object-meta")]
         return self.defer_last;
