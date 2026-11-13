@@ -86,6 +86,29 @@ fn bed_sized(tag: &str, target: u64) -> Bed {
 /// generation `placement`, with `drive_writers` on: the drive set as its store, the home pool's WRITE scope (`h = 0`),
 /// the EC plan under `ec_layout = "4+2"` with the test coder injected (`None`: the key off) and the stripe plan, each
 /// built as the arm builds it. The route test in `exec::tests::put_tests` drives the real `route_put_with` over it.
+impl Bed {
+    /// The same pools reopened from their roots on disk, as a restart reopens them: the drive set and every store are
+    /// dropped first, so only what the pools synced is read back (q79 C7: a paged part kept after its ack).
+    pub(in crate::exec) fn reopen(self) -> Bed {
+        let Bed { roots, set, pools } = self;
+        drop(set);
+        // segment IDs past the first run's, so a write after the restart never reuses one
+        let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
+        let stores = roots
+            .iter()
+            .zip(&pools)
+            .map(|(r, p)| open_store(&r.0, p.id, &ids, 1 << 26))
+            .collect();
+        let set = Arc::new(DriveSet::new(stores, DriveConfig::GENERIC).unwrap());
+        for p in &pools {
+            for a in &p.allocations {
+                set.bind_allocation(a.id, p.id).unwrap();
+            }
+        }
+        Bed { roots, set, pools }
+    }
+}
+
 pub(in crate::exec) fn route_wiring<'a>(
     bed: &'a Bed,
     ctx: &nv_stx_types::context::RequestContext,
@@ -157,6 +180,19 @@ async fn put_fed(
     coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
     shared: bool,
 ) -> (Mem, PutRequest) {
+    put_fed_held(bed, key, body, coder, shared, false).await
+}
+
+/// [`put_fed`]; with `held`, the session first holds its last record one-sync, as storage does at admit when
+/// `object_meta_one_sync_multi_record` is on (q79 slice 4: before the EC plan, which must release that hold).
+async fn put_fed_held(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    shared: bool,
+    held: bool,
+) -> (Mem, PutRequest) {
     let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -176,6 +212,12 @@ async fn put_fed(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
+    if held {
+        assert!(
+            s.defer_last_record(),
+            "harness: the body is held one-sync first"
+        );
+    }
     if let Some(coder) = coder {
         let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
         let setup = crate::ec::setup(Some(layout), Some(coder))
@@ -1208,4 +1250,30 @@ async fn s412_m3_overwriting_an_erasure_coded_object_frees_the_old_parity_record
     let engine = engine(&bed, md);
     reads_back(&bed, &engine, &new_req, &new_body, "the new 4+2 version").await;
     reads_back(&bed, &engine, &plain_req, plain_body, "the plain object").await;
+}
+
+/// q79 slice 4 (review MED on #2182, lane nv-stx's flip-blocker test (1)): with multi-record one-sync on, storage holds
+/// a PutObject's last record at admit, before its EC plan. A 4+2 PUT held that way is still erasure-coded: the plan
+/// releases the hold, the stripe keeps its two parity records on pools 4 and 5 (`put_fed_held` asserts the rows), and
+/// the object reads back exactly with any two data pools lost; a third loss is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_a_held_4_2_put_keeps_its_parity_and_reads_with_two_data_pools_lost() {
+    let bed = bed("ec-q79-held");
+    let body = body();
+    let (md, req) = put_fed_held(
+        &bed,
+        b"ec-held",
+        &body,
+        Some(crate::ec::tests::test_coder()),
+        false,
+        true,
+    )
+    .await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0, 1][..], &[2, 3], &[0, 3], &[1, 2]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 2])).await;
+    refused("[0, 1, 2]", &got, e);
 }

@@ -950,6 +950,12 @@ async fn route<S: AsyncRead + Unpin>(
                 })
         })
         .filter(|(n, _)| !n.is_empty() && !n.contains('/'));
+    let dev_readiness = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(dev::READINESS_SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_run = dev::run_path(&head.target);
@@ -1204,6 +1210,10 @@ async fn route<S: AsyncRead + Unpin>(
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         // T6c/T6d: D/cards/{node_id}/capabilities and /state send dev.capabilities.get or dev.state.snapshot to the card
+        // WP-D1-04 task 3: D/readiness, the session's cards' readiness projection
+        ("GET", _) if dev_readiness.is_some() => {
+            dev::readiness(dev_readiness.unwrap_or_default(), &session, console)
+        }
         ("GET", _) if dev_card_read.is_some() => match dev_card_read {
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
