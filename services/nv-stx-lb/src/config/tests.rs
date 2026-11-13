@@ -1480,6 +1480,65 @@ fn product_config(
     (cfg, held, w)
 }
 
+/// WP-D3-17 L2: a fake agent on `cfg`'s runtime directory serving the world's production Lb decision for `cfg`'s
+/// store (the start's agent fetch, in place of the provisioned file a `prod` bundle no longer accepts).
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2_agent_for(
+    cfg: &LbConfig,
+    w: &crate::admission::product_tests::World,
+) -> crate::agent_admission::tests::FakeAgent {
+    use crate::agent_admission::tests::{FakeAgent, Reply};
+    let s = cfg.identity_store.as_ref().expect("harness: a store");
+    let served = w.served_with(s, None, |_| {});
+    FakeAgent::spawn(&cfg.runtime_dir, move |_| Reply::Decision(served.clone()))
+}
+
+/// WP-D3-17 L2 DENY (the XO's condition: a provisioned `admission_result` bypasses the agent's revocation-checked
+/// renewal, so it is never a production source), through the real product start: a `prod` bundle with a provisioned production
+/// decision that verifies on its own (the file path loads it), and no agent: exit 75, one WARN naming the readiness
+/// reason `service_admission_lb_missing`, no storage session, no bind, never READY. ALLOW pairs: the two product starts
+/// above with a fake agent (a `prod` agent-served decision reaches the bind), and the bed starts (`lb_ready`, the
+/// `od_lk_25_*` PRESERVE half), whose `dev-*` provisioned file is still accepted.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2_a_prod_bundle_with_a_provisioned_file_and_no_agent_does_not_serve_storage_rpc() {
+    use crate::admission::product_tests::at_now;
+    let (cfg, _held, _w) = product_config("l2-no-agent");
+    let store = cfg.identity_store.as_ref().expect("harness: a store");
+    assert!(
+        crate::admission::load_product(store, at_now, "test").is_ok(),
+        "harness: the provisioned production file verifies on its own"
+    );
+    let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+    assert!(
+        lines.iter().any(
+            |l| l.contains("no service decision from the agent at start")
+                && l.contains("outcome=\"no_agent\"")
+        ),
+        "harness: NO DATA, the capture missed the start's agent fetch; {lines:#?}"
+    );
+    assert_eq!(
+        code, 75,
+        "DENY: restartable, before any session; {lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("WARN ")
+                && l.contains("reason=\"service_admission_lb_missing\"")
+                && l.contains("trust_domain=\"prod\""))
+            .count(),
+        1,
+        "DENY: one WARN naming the reason; {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("storage session")
+            || l.contains("lb.s3 bound")
+            || l.contains("READY=1")),
+        "DENY: no session, no bind, never READY; {lines:#?}"
+    );
+}
+
 /// The body of the item that starts at `marker` in `src`, up to the first line that is `end` (its closing brace).
 #[cfg(not(feature = "bed-file-identity"))]
 fn item<'a>(src: &'a str, marker: &str, end: &str) -> &'a str {
@@ -1508,6 +1567,8 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
     use crate::admission::product_tests::at_now;
     use crate::session::product_tests::{acceptor, product_storage};
     let (cfg, _held, w) = product_config("allow");
+    // WP-D3-17 L2 (the XO's condition): a `prod` bundle takes its decision from the agent, never the provisioned file
+    let agent = l2_agent_for(&cfg, &w);
     let storage = product_storage(&w);
     let mut script = acceptor::Script::conformant(&storage);
     // the world's bundle generation, which both sides send and sign with
@@ -1515,7 +1576,12 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
     let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
     let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
     let r = h.join().expect("harness: the acceptor thread");
+    agent.stop();
     let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    assert!(
+        has("the lb's service decision is the agent's"),
+        "L2 ALLOW: a prod agent-served decision; {lines:#?}"
+    );
     assert!(
         has("configuration") || has("product identity"),
         "harness: NO DATA, the capture missed the start path; {lines:#?}"
@@ -1892,12 +1958,15 @@ fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
             min_generation: core::num::NonZeroU64::MIN,
             floor: floor.clone(),
         });
+        // WP-D3-17 L2 (the XO's condition): a `prod` bundle takes its decision from the agent
+        let agent = l2_agent_for(&cfg, &w);
         let storage = product_storage(&w);
         let mut script = acceptor::Script::conformant(&storage);
         script.trust_bundle_generation = 3;
         let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
         let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
         let _ = h.join().expect("harness: the acceptor thread");
+        agent.stop();
         let has = |what: &str| lines.iter().any(|l| l.contains(what));
         assert!(
             has("product identity"),
