@@ -23,6 +23,7 @@ pub mod key;
 pub mod list;
 pub mod outbox;
 pub mod read_plan;
+pub mod record_pins;
 pub mod records;
 pub mod scope_gate;
 pub mod token;

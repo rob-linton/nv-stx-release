@@ -899,6 +899,61 @@ impl XfsStore {
         })
     }
 
+    /// q79 slice 4 (option (A) crash replay): one record of the scope read whole, verified as [`Self::read_blocking`]
+    /// verifies it, with its receipt rebuilt from the verified record and its segment's header exactly as the write
+    /// issued it, except `sync_seq` (a lane counter, never on disk: 0), as [`Self::scan_object_meta_blocking`] rebuilds a
+    /// carrier's. The replay of an OBJECT_META v5 carrier publishes the earlier records it lists with these receipts.
+    /// Returns the receipt and the payload's length in `buf`.
+    ///
+    /// # Errors
+    /// As [`Self::read_blocking`]; `PF_OWNERSHIP_MISMATCH` also when the verified record names another record or domain.
+    #[cfg(feature = "object-meta")]
+    pub fn read_with_receipt_blocking(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+    ) -> Result<(DurabilityReceipt, usize), PfError> {
+        // the writer epoch is the segment header's (checked against the scope's owner when the segment is opened)
+        let writer_epoch = self.open_for_read(scope, &req)?.header().writer_epoch;
+        let (record_id, security_domain, locator) =
+            (req.record_id, req.security_domain, req.locator);
+        let rec = self.read_blocking(scope, req, buf)?;
+        let h = &rec.header;
+        // SEAM-04 INV-PF-09: the verified record is the one the locator was asked for, in the scope's domain
+        if h.record_id != *record_id.as_bytes() || h.security_domain != *security_domain.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        let staging_lease_id =
+            StagingLeaseId::from_bytes(h.staging_lease_id).map_err(|_| mismatch())?;
+        // SEAM-04 INV-PF-11: the record verified whole; these are the values its receipt carried
+        let receipt = DurabilityReceipt {
+            receipt_version: RECEIPT_VERSION,
+            record_id,
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            security_domain,
+            node: self.cfg.node,
+            locator,
+            allocation_generation: scope.allocation_generation,
+            logical_length: h.logical_length,
+            stored_length: h.stored_length,
+            prefix_crc32c: locator.prefix_crc,
+            // the whole stored payload's CRC-32C, which the whole read just checked against the record's trailer
+            payload_crc32c: nv_stx_format::crc32c::crc32c(rec.payload),
+            representation: nv_stx_encoded_store::store::Representation::of(h),
+            flush_profile: self.cfg.flush_profile,
+            qualification: self.cfg.qualification,
+            sync_seq: 0,
+            writer_epoch,
+            staging_lease_id,
+            provider_digest: self.cfg.provider_digest,
+            scope_capability: scope.capability,
+        };
+        Ok((receipt, rec.payload.len()))
+    }
+
     /// The segment reader for `req`, after the checks every read makes before it opens a segment.
     fn open_for_read(
         &self,

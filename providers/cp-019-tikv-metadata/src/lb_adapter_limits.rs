@@ -6,7 +6,7 @@
 //! The order, every step before the snapshot refusing without a read:
 //! 1. decode (`ERR_MALFORMED_MESSAGE`; exactly one scope, SEAM-21 slice 1);
 //! 2. the acceptance rule of skeleton item (c) (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the context guard kinds (`Folder` is `ERR_FEATURE_DISABLED`);
+//! 3. the context guard kinds (S4.7: a `Folder` guard is re-read like the others);
 //! 4. the scope kind: only `Bucket` is served in slice 1; `Namespace` and `PrincipalInNamespace` limits have no
 //!    document yet and are `ERR_FEATURE_DISABLED`, never answered with defaults;
 //! 5. one snapshot: the context check, the bucket's record (`Active`, else `ERR_CONCEALED_NOT_FOUND`), then its
@@ -54,7 +54,7 @@ where
     /// - `ERR_MALFORMED_MESSAGE`: outside the fixed shape (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard, or a scope other than a bucket (before any read).
+    /// - `ERR_FEATURE_DISABLED`: a scope other than a bucket (before any read).
     /// - `AUZ_POLICY_CHANGED`: the context's policy generation or a guard differs from the store.
     /// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the namespace.
     /// - `ADM_DIMENSION_UNKNOWN`: the document names a dimension this binary does not know.

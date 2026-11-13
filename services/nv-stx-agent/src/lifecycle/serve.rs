@@ -527,7 +527,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )),
         _ => None,
     };
+    // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its
+    // session watches and `GET /v1/readiness` `data` reads; its sampler re-reads the units every SAMPLE_EVERY on the
+    // agent's runtime, for the agent's life
+    let data_stack = mgmt::data_stack::DataStack::host();
+    drop(tokio::spawn(
+        std::sync::Arc::clone(&data_stack).sample_every(mgmt::data_stack::SAMPLE_EVERY),
+    ));
     let claim_host = claim_host
+        .with_data_stack(Some(std::sync::Arc::clone(&data_stack)))
         // G2-R3: the startup inventory facts, served at GET /v1/system/nodes/{node_id}/inventory
         .with_inventory(inventory_facts)
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
@@ -575,7 +583,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 std::sync::Arc::new(
                     h.with_devmode(devmode.clone())
                         .with_packages(packages.clone())
-                        .with_retention(retention.clone()),
+                        .with_retention(retention.clone())
+                        .with_data_stack(std::sync::Arc::clone(&data_stack)),
                 )
             }),
         )
@@ -806,12 +815,50 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // one host for both sockets: the claim's account and sessions are the ones login, me and logout see
     // S4.2 c: POST /v1/search reaches the CP-019 broker at <runtime_dir>/mdbroker/broker.sock (SEAM-12 0x0026); a
     // storage that does not serve it answers 503 per request, never at start
-    let claim_host = std::sync::Arc::new(claim_host.with_broker(Some(std::sync::Arc::new(
-        mgmt::search::UnixBrokerClient::under(&runtime_dir),
-    ))));
+    // WP-M0-20 task 4c slice 2d (SEAM-17 §3.21.3): on a KMS card (the KMS unit's account installed, as for
+    // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. Interim, fail closed: no svc trust bundle reaches the
+    // agent yet, so no caller is authenticated, and no launch token is held until the role supervisor launches the KMS
+    let kms_relay = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+        crate::service_admission::PASSWD,
+    ))
+    .role_installed(nv_stx_types::ServiceRole::Kms)
+    .then(|| {
+        tracing::info!(
+            route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
+            "KMS card: the KmsAdmin relay is served (no service-client trust yet: every caller is refused)"
+        );
+        std::sync::Arc::new(mgmt::kms_relay::KmsRelay::new(
+            None,
+            std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+                runtime_dir.join("supervisor/kms/supervisor.sock"),
+            )),
+        ))
+    });
+    let claim_host = std::sync::Arc::new(
+        claim_host
+            .with_broker(Some(std::sync::Arc::new(
+                mgmt::search::UnixBrokerClient::under(&runtime_dir),
+            )))
+            .with_kms_relay(kms_relay),
+    );
+    // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)
+    let node_tls = match claim_host
+        .kms_relay
+        .as_ref()
+        .and_then(|r| r.client_verifier())
+    {
+        Some(v) => {
+            match mgmt::listener::tls_config_with_clients(std::sync::Arc::clone(&node.certified), v)
+            {
+                Ok(c) => c,
+                Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
+            }
+        }
+        None => std::sync::Arc::clone(&tls),
+    };
     let _server = tokio::spawn(mgmt::listener::serve(
         listeners,
-        std::sync::Arc::clone(&tls),
+        node_tls,
         std::sync::Arc::clone(&claim_host),
         mgmt::session::Authority::Node,
     ));

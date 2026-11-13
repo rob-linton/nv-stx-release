@@ -22,23 +22,55 @@
 //! marker rows are passed over by key, and their bodies are never decoded. A foreign or non-existent bucket ID has no
 //! rows in the scope's namespace and answers zero counts. The deadline is checked before every read: `MD_DEADLINE`,
 //! never a partial count.
+//!
+//! **Layout 4** (`object_meta_head_in_group`, `head_place.rs`). A head row is stored inside its group, at
+//! `ns ‖ 0xE7 ‖ bucket_id ‖ esc(key) ‖ 0x10`, but every read answers it under its logical key `ns ‖ 0x10 ‖ bucket_id ‖
+//! esc(key)`. Each answered key is therefore mapped back through layout 4's own bijection
+//! (`Placement::store_key`, which is the identity for every key that is not a complete head key) before the range
+//! check and before the next read's start. A head is not counted, and the next read never restarts outside the group
+//! range.
+//!
+//! **Read size** (the tikv-client response cap). A read answers whole values, and a group holds ObjectVersion rows of
+//! up to `MAX_STORED_VALUE_LEN` bytes (an inline payload). So each read asks for at most [`COUNT_SCAN_BATCH`] rows:
+//! the most rows of the largest key and value that fit `BATCH_ANSWER_BUDGET`, CP-019's one bound below the client's
+//! 4 MiB decoding cap. This is far below §3.23's 10,000 examined keys, so it conforms. A key-only read would be
+//! faster; it is not built.
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{Deadline, NvStxError, err, md};
 use nv_stx_metadata::authority::{
     FAMILY_OBJECT_VERSION_ORDER, MdError, MetadataScope, ScopePurpose,
 };
-use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf, read_header, strinc};
-use nv_stx_metadata::records::deployment_gc::{self as dg, LeaseState, OwnerScopeKind, SafePoint};
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf, MAX_KEY_LEN, read_header, strinc};
+use nv_stx_metadata::records::deployment_gc::{
+    self as dg, LeaseKind, LeaseState, OwnerScopeKind, SafePoint,
+};
 use nv_stx_metadata::records::publication::{EntryKind, ObjectVersionOrder};
+use nv_stx_metadata::value::MAX_STORED_VALUE_LEN;
 use nv_stx_types::id::{BucketId, MvccLeaseId, NamespaceId, TenantId};
 use std::time::Instant;
 
-use crate::authority::{TikvAuthority, decode_record};
+use crate::authority::{BATCH_ANSWER_BUDGET, TikvAuthority, decode_record};
+use crate::head_place::Placement;
 use crate::lb_adapter::PolicySnapshot;
 use crate::read_snapshot::SnapshotSource;
 
-/// At most this many keys examined per read (SEAM-03 §3.23, the `count_bucket_versions` row).
-pub const COUNT_SCAN_BATCH: u32 = 10_000;
+/// SEAM-03 §3.23's bound: at most this many keys examined per read (the `count_bucket_versions` row).
+pub const COUNT_EXAMINED_MAX: u32 = 10_000;
+
+/// The framing allowance per answered pair (field tags and length prefixes, with margin).
+const PAIR_FRAMING: usize = 64;
+
+/// The rows one read asks for: as many rows of the largest key ([`MAX_KEY_LEN`]) and the largest stored value
+/// ([`MAX_STORED_VALUE_LEN`]) as fit [`BATCH_ANSWER_BUDGET`], and never more than [`COUNT_EXAMINED_MAX`] (module doc).
+pub const COUNT_SCAN_BATCH: u32 = {
+    let row = MAX_KEY_LEN + MAX_STORED_VALUE_LEN + PAIR_FRAMING;
+    let n = BATCH_ANSWER_BUDGET / row;
+    if n > COUNT_EXAMINED_MAX as usize {
+        COUNT_EXAMINED_MAX
+    } else {
+        n as u32
+    }
+};
 
 /// The answer of `count_bucket_versions` (SEAM-03 §3.7): counts only, with no key, version ID, generation or resume
 /// position.
@@ -69,7 +101,63 @@ impl TikvAuthority {
     ) -> Result<BucketVersionCount, MdError> {
         count(self, scope, lease, bucket, COUNT_SCAN_BATCH).await
     }
+
+    /// (S4.2 C1) `count_bucket_versions` at one fresh timestamp: registers a `SnapshotInventory` lease of the scope's
+    /// namespace held by this broker (`BrokerLease::register_namespace`), counts under it, then releases it.
+    /// The purpose is checked before anything is registered. A release that fails is logged; its row expires after
+    /// [`COUNT_LEASE_TTL`], and the coordinator fences and sweeps it, so it never holds the safe point for good.
+    ///
+    /// # Errors
+    /// As [`TikvAuthority::count_bucket_versions`]; `MD_AUTHORITY_UNAVAILABLE` on an authority without a broker
+    /// lease (no GC coordination, so no lease can protect the read); the registration's refusal.
+    pub async fn count_bucket_versions_now(
+        &self,
+        scope: &MetadataScope,
+        bucket: BucketId,
+    ) -> Result<BucketVersionCount, MdError> {
+        // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only, before any lease is written
+        let (t, n) = metering(scope)?;
+        self.counted_now(&t, &n, scope.deadline(), bucket).await
+    }
+
+    /// (S4.2 C1) [`TikvAuthority::count_bucket_versions_now`] for namespace `(t, n)` as its caller admitted it: the
+    /// broker's own `CountVersions` operation, whose admission (the principal's `Active` membership and
+    /// `s3:ListBucketVersions` on the bucket, `lb_adapter_counts.rs`) derives the metering authority itself (SEAM-03
+    /// §3.7 [ARCH]: "scope derived by the broker"). Crate-private: no scope is minted for any other caller.
+    pub(crate) async fn counted_now(
+        &self,
+        t: &TenantId,
+        n: &NamespaceId,
+        deadline: Deadline,
+        bucket: BucketId,
+    ) -> Result<BucketVersionCount, MdError> {
+        within(deadline)?;
+        let gc = self
+            .gc_lease()
+            .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
+        let lease = gc
+            .register_namespace(
+                self.client(),
+                t.as_bytes(),
+                n.as_bytes(),
+                LeaseKind::SnapshotInventory,
+                COUNT_LEASE_TTL,
+            )
+            .await?;
+        let id = MvccLeaseId::from_bytes(lease.lease_id).map_err(|_| malformed())?;
+        let counted = count_in(self, t, n, deadline, &id, bucket, COUNT_SCAN_BATCH).await;
+        if let Err(e) = gc
+            .release_namespace(self.client(), t.as_bytes(), n.as_bytes(), &lease)
+            .await
+        {
+            tracing::warn!(code = %e.code(), "cp-019: a count's namespace lease was not released; it expires");
+        }
+        counted
+    }
 }
+
+/// How long a [`TikvAuthority::count_bucket_versions_now`] lease protects its timestamp if it is never released.
+pub const COUNT_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
@@ -83,11 +171,23 @@ fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
 
-fn within(scope: &MetadataScope) -> Result<(), MdError> {
-    if scope.deadline().expired(Instant::now()) {
+fn within(deadline: Deadline) -> Result<(), MdError> {
+    if deadline.expired(Instant::now()) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
     Ok(())
+}
+
+/// The namespace of a `MeteringReconcile` scope; any other purpose, or a scope without a namespace, is refused.
+fn metering(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
+    // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only
+    if scope.purpose() != ScopePurpose::MeteringReconcile {
+        return Err(violation());
+    }
+    match (scope.tenant_id(), scope.namespace_id()) {
+        (Some(t), Some(n)) => Ok((t, n)),
+        _ => Err(violation()),
+    }
 }
 
 /// The protected timestamp of `lease` for the namespace `(t, n)`, read in one fresh snapshot (module doc).
@@ -135,35 +235,47 @@ pub(crate) async fn count<S: SnapshotSource>(
     bucket: BucketId,
     batch: u32,
 ) -> Result<BucketVersionCount, MdError> {
-    // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only
-    if scope.purpose() != ScopePurpose::MeteringReconcile {
-        return Err(violation());
-    }
-    let (Some(t), Some(n)) = (scope.tenant_id(), scope.namespace_id()) else {
-        return Err(violation());
-    };
+    let (t, n) = metering(scope)?;
+    count_in(src, &t, &n, scope.deadline(), lease, bucket, batch).await
+}
+
+/// The count of namespace `(t, n)`'s `bucket` under `lease`, its caller's authority already checked.
+pub(crate) async fn count_in<S: SnapshotSource>(
+    src: &S,
+    t: &TenantId,
+    n: &NamespaceId,
+    deadline: Deadline,
+    lease: &MvccLeaseId,
+    bucket: BucketId,
+    batch: u32,
+) -> Result<BucketVersionCount, MdError> {
     if batch == 0 {
         return Err(NvStxError::builder(err::ERR_INTERNAL).build());
     }
-    within(scope)?;
-    let ts = leased_ts(src, &t, &n, lease).await?;
+    within(deadline)?;
+    let ts = leased_ts(src, t, n, lease).await?;
     // SEAM-03 INV-MD-07: both bounds extend the scope's own namespace header and this bucket's group prefix
     let mut k = KeyBuf::namespace(t.as_bytes(), n.as_bytes(), FAMILY_OBJECT_GROUP)?;
     k.id(bucket.as_bytes())?;
     let prefix = k.as_bytes().to_vec();
     let end = strinc(&prefix)?;
+    // layout 4's head bijection (module doc); the identity for every key that is not a complete head key
+    let grouped = Placement::HEADS_GROUPED;
     let (_, mut snap) = src.raw_snapshot(Some(ts)).await?;
     let (mut versions, mut delete_markers) = (0u64, 0u64);
     let mut start = prefix.clone();
     let want = usize::try_from(batch).unwrap_or(usize::MAX);
     loop {
-        within(scope)?;
+        within(deadline)?;
         let rows = snap.scan(start.clone(), end.clone(), batch).await?;
+        let mut stored_last = None;
         for (key, value) in &rows {
+            let stored = grouped.store_key(key.clone());
             // SEAM-03 INV-MD-07: a scanned row outside the bucket's group range is a store fault, never counted
-            if !key.starts_with(prefix.as_slice()) || key.as_slice() >= end.as_slice() {
+            if !stored.starts_with(prefix.as_slice()) || stored.as_slice() >= end.as_slice() {
                 return Err(malformed());
             }
+            stored_last = Some(stored);
             let (h, _) = read_header(key)?;
             if h.record_family != FAMILY_OBJECT_VERSION_ORDER {
                 continue;
@@ -180,17 +292,18 @@ pub(crate) async fn count<S: SnapshotSource>(
         if rows.len() < want {
             break;
         }
-        let Some((last, _)) = rows.last() else {
+        // the next read starts after the last row's STORED key (a layout-4 head answers under its logical key)
+        let Some(last) = stored_last else {
             break;
         };
-        start = last.clone();
+        start = last;
         start.push(0x00);
     }
     // the lease still protects `ts` after the scan: a fence mid-scan is MD_LEASE_FENCED, never a short count
-    if leased_ts(src, &t, &n, lease).await? != ts {
+    if leased_ts(src, t, n, lease).await? != ts {
         return Err(fenced());
     }
-    within(scope)?;
+    within(deadline)?;
     Ok(BucketVersionCount {
         bucket_id: bucket,
         snapshot_ts: ts,

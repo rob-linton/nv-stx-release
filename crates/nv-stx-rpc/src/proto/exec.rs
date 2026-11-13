@@ -169,7 +169,7 @@ pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
     #[prost(
         oneof = "target_identity::Kind",
-        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12"
+        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13"
     )]
     pub kind: Option<target_identity::Kind>,
 }
@@ -213,6 +213,9 @@ pub mod target_identity {
         /// (S4.7, pilot) A Put/Get/Delete/ListIdentityMappings on the namespace's SID realm, unary.
         #[prost(message, tag = "12")]
         IdentityMapping(super::IdentityMappingTarget),
+        /// (S4.7, WP-D3-07, pilot) A Put/Get/DeleteFolderSecurity of one exact prefix of a bucket, unary.
+        #[prost(message, tag = "13")]
+        FolderSecurity(super::FolderSecurityTarget),
     }
 }
 
@@ -333,6 +336,82 @@ impl core::fmt::Debug for IdentityMappingEntry {
             .field("valid_until_ms", &self.valid_until_ms)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
+    }
+}
+
+/// (S4.7, WP-D3-07, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR) One folder-security operation on
+/// one exact prefix of a bucket of the namespace (SEAM-14 §3.14 FolderSecurity), carrying a SEAM-14 kind 13
+/// `BucketAdmin` token whose binding target is `FolderSecurity`. `Dispatch.op` is the 2-byte big-endian `S3OperationId`
+/// of its operation (69-71). The bucket name, the prefix and the descriptor are tenant data: `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct FolderSecurityTarget {
+    /// [`FOLDER_SECURITY_OP_PUT`], [`FOLDER_SECURITY_OP_GET`] or [`FOLDER_SECURITY_OP_DELETE`]; 0 and every other code
+    /// are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// The bucket's name, 3..=63 bytes, resolved by CP-019 inside the envelope's namespace only.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket: Vec<u8>,
+    /// The exact prefix, 1..=[`FOLDER_SECURITY_PREFIX_MAX`] bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub prefix: Vec<u8>,
+    /// PUT: the canonical self-relative descriptor the lb validated, 1..=[`FOLDER_SECURITY_DESCRIPTOR_MAX`] bytes;
+    /// empty otherwise.
+    #[prost(bytes = "vec", tag = "4")]
+    pub descriptor: Vec<u8>,
+}
+
+impl core::fmt::Debug for FolderSecurityTarget {
+    // SEAM-18 INV-TEL-10: bucket names, prefixes and descriptors are tenant data; only lengths show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderSecurityTarget")
+            .field("op", &self.op)
+            .field("bucket_len", &self.bucket.len())
+            .field("prefix_len", &self.prefix.len())
+            .field("descriptor_len", &self.descriptor.len())
+            .finish()
+    }
+}
+
+/// `FolderSecurityTarget.op`: PutFolderSecurity.
+pub const FOLDER_SECURITY_OP_PUT: u32 = 1;
+/// `FolderSecurityTarget.op`: GetFolderSecurity.
+pub const FOLDER_SECURITY_OP_GET: u32 = 2;
+/// `FolderSecurityTarget.op`: DeleteFolderSecurity.
+pub const FOLDER_SECURITY_OP_DELETE: u32 = 3;
+/// The longest exact prefix (an S3 key's bound).
+pub const FOLDER_SECURITY_PREFIX_MAX: usize = 1_024;
+/// The largest descriptor (SEAM-03 §3.6.10, 60 KiB; equal to nv-stx-metadata's `MAX_DESCRIPTOR_BYTES`).
+pub const FOLDER_SECURITY_DESCRIPTOR_MAX: usize = 61_440;
+
+/// (S4.7) What a `FolderSecurityTarget` answers. `Debug` shows lengths and numbers only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct FolderSecurityDone {
+    /// GET: the stored canonical descriptor, 1..=[`FOLDER_SECURITY_DESCRIPTOR_MAX`] bytes; PUT, DELETE: empty.
+    #[prost(bytes = "vec", tag = "1")]
+    pub descriptor: Vec<u8>,
+    /// PUT, GET: the descriptor record's generation, >= 1; DELETE: 0.
+    #[prost(uint64, tag = "2")]
+    pub descriptor_generation: u64,
+    /// PUT, GET: the folder record's guard generation, >= 1; DELETE: 0.
+    #[prost(uint64, tag = "3")]
+    pub guard_generation: u64,
+    /// PUT, DELETE: the 16-byte storage-minted `CommitId`; GET: empty.
+    #[prost(bytes = "vec", tag = "4")]
+    pub commit_id: Vec<u8>,
+}
+
+impl core::fmt::Debug for FolderSecurityDone {
+    // SEAM-18 INV-TEL-10: a descriptor's SIDs are tenant data; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderSecurityDone")
+            .field("descriptor_len", &self.descriptor.len())
+            .field("descriptor_generation", &self.descriptor_generation)
+            .field("guard_generation", &self.guard_generation)
+            .field("commit_id_len", &self.commit_id.len())
+            .finish()
     }
 }
 
@@ -990,7 +1069,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -1029,6 +1108,9 @@ pub mod outcome {
         /// (S4.7, pilot) An identity-mapping operation's answer.
         #[prost(message, tag = "10")]
         IdentityMapping(super::IdentityMappingDone),
+        /// (S4.7, WP-D3-07, pilot) A folder-security operation's answer.
+        #[prost(message, tag = "11")]
+        FolderSecurity(super::FolderSecurityDone),
     }
 }
 

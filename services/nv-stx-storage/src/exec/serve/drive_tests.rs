@@ -368,8 +368,19 @@ fn real_pool_sized(
     )
     .unwrap();
     std::fs::create_dir(path.join("t")).unwrap();
-    let root = std::os::fd::OwnedFd::from(std::fs::File::open(&path).unwrap());
-    let store = XfsStore::new(
+    let store = open_store(&path, pool_id, ids, target);
+    (Root(path), store)
+}
+
+/// A real CP-014 store over the pool root `path` as it is on disk (q79 slice 3: reopened after a crash).
+fn open_store(
+    path: &std::path::Path,
+    pool_id: DriveId,
+    ids: &Arc<SegIds>,
+    target: u64,
+) -> XfsStore {
+    let root = std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
+    XfsStore::new(
         root,
         XfsStoreConfig {
             node: NodeId::from_bytes([8; 16]).unwrap(),
@@ -384,8 +395,7 @@ fn real_pool_sized(
         },
         Arc::clone(ids) as Arc<dyn SegmentIdSource>,
         Arc::new(BaselineRepr),
-    );
-    (Root(path), store)
+    )
 }
 
 /// S6.29-AIS-L1 option C, the input of the reserve-time decline. ALLOW: a node with two pools, the namespace allocated
@@ -661,4 +671,318 @@ fn walk(dir: &std::path::Path) -> u64 {
             if m.is_dir() { walk(&e.path()) } else { m.len() }
         })
         .sum()
+}
+
+/// q79 slice 3 (operator ruling q117: the acceptance bar is recovery from the data blocks alone). A one-sync PutObject
+/// of six records striped over two real CP-014 pools (batches of four: records 1-4 on one pool, 5 on the other) holds
+/// its last record until the five earlier ones are durable,
+/// then writes it with the OBJECT_META v5 that lists them (ID, locator, SHA-256). The process then "crashes": every
+/// store is dropped and nothing is published, so no metadata row exists. Reopened from disk, the scan of the pools finds
+/// the one carrier; each earlier record, read back by the locator its entry names on whichever pool holds it, hashes to
+/// its entry's digest, and the records joined in order are the body, whose digest is the one the carrier recorded. The
+/// oracles are the body itself and Python `hashlib` digests of it, never a value the product computed.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
+    use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, ObjectMetaV1, TLV_OBJECT_META};
+    /// `hashlib.sha256(b[k*4096:(k+1)*4096])` for the body below, k = 0..5, and of the whole body.
+    const SHA: [&str; 5] = [
+        "d67c656e01756650d77717b0839985a056ec28ffe174601d690fc407a2ceffca",
+        "2e13fb740c07993dfd4f3d696f66b037abfa0b5a3dec47da8bd6ea84201b9013",
+        "9f54e7ab01fe50508a6abf926e74a3a062417a3240bcca406cf7e9ac7e123d31",
+        "bd0d6f36f0ca99d07eb313dacbda6b598a3e8ff33565bcb878b86b2d0232619c",
+        "ebac248ce23a2c9c796860cd8b16293a2d3fa1f84597f94b7f40605f7c95a9d8",
+    ];
+    const SHA_ALL: &str = "c1eb350d1f38825ae32fa469da2d85ed7a4ab60a3aa8435b503acc65b2b5585d";
+    const RS: usize = 4096;
+    const LEN: usize = 5 * RS + 100;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (p0, a0) = ([0x92; 16], [0xA2; 16]);
+    let (p1, a1) = ([0x93; 16], [0xA3; 16]);
+    let (root0, s0) = real_pool("q79-p0", p0, a0, &ids);
+    let (root1, s1) = real_pool("q79-p1", p1, a1, &ids);
+    let set = Arc::new(DriveSet::new(vec![s0, s1], DriveConfig::GENERIC).unwrap());
+    let pools = vec![
+        PoolData {
+            id: p0,
+            allocations: vec![allocation(a0)],
+            placement: None,
+        },
+        PoolData {
+            id: p1,
+            allocations: vec![allocation(a1)],
+            placement: None,
+        },
+    ];
+    for p in &pools {
+        for a in &p.allocations {
+            set.bind_allocation(a.id, p.id).unwrap();
+        }
+    }
+    let ctx = ctx();
+    let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+    let home = scopes[0].1.clone();
+    // python: bytes((i % 251) ^ ((i >> 12) & 0xff) for i in range(LEN))
+    let body: Vec<u8> = (0..LEN)
+        .map(|i| (i % 251) as u8 ^ ((i >> 12) & 0xff) as u8)
+        .collect();
+    let req = put_req(LEN as u64, b"q79-six-records");
+    let limits = EngineLimits {
+        record_size: RS as u64,
+        ..EngineLimits::DEFAULT
+    };
+    let mut s = PutSession::begin(
+        &ctx,
+        &*set,
+        home,
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.set_stripe(&ctx, drive_plan(&*set, scopes, 0, DEFAULT_STRIPE))
+            .unwrap()
+    );
+    assert!(
+        s.defer_last_record(),
+        "a six-record body holds its last record"
+    );
+    let mut rids = Ids(0xD0, 0);
+    for w in body.chunks(5000) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let (mut ready, held) = s.finish_deferred().unwrap();
+    let held = held.expect("the last record is held");
+    assert_eq!(
+        ready.receipts().len(),
+        5,
+        "every earlier record is durable first"
+    );
+    let earlier: Vec<MetaEarlierRecord> = ready
+        .receipts()
+        .iter()
+        .zip(held.earlier_sha256())
+        .map(|(r, sha256)| MetaEarlierRecord {
+            record_id: *r.record_id.as_bytes(),
+            locator: r.locator,
+            sha256: *sha256,
+        })
+        .collect();
+    let meta = ObjectMetaV1 {
+        bucket: *req.bucket.as_bytes(),
+        generation: *req.generation.as_bytes(),
+        commit_id: [0x61; 16],
+        manifest_id: [0x71; 16],
+        policy_generation: 1,
+        placement_generation: 1,
+        committed_at_ns: 1,
+        logical_length: ready.logical_length(),
+        sha256: *ready.sha256(),
+        etag: b"\"e\"".to_vec(),
+        key: req.key.as_bytes().to_vec(),
+        content_type: Vec::new(),
+        principal: vec![0x16; 59],
+        user_metadata: Vec::new(),
+        tags: Vec::new(),
+        records: Vec::new(),
+        carrier_is_object: false,
+        audit: Some(MetaAudit {
+            request_id: [0x23; 16],
+            audit_event_id: [0x24; 16],
+        }),
+        part: None,
+        complete: None,
+        earlier,
+    };
+    let carrier_id = RecordId::from_bytes([0xD9; 16]).unwrap();
+    let r = held
+        .write(carrier_id, Some(meta.encode().unwrap()))
+        .await
+        .unwrap();
+    ready.push_deferred_receipt(r).unwrap();
+    assert_eq!(ready.receipts().len(), 6);
+    // the crash: every store is closed and nothing was published
+    drop(held);
+    drop(set);
+    let stores = [
+        (
+            p0,
+            open_store(&root0.0, p0, &ids, 1 << 26),
+            store_scope_only(&pools[0], &ctx),
+        ),
+        (
+            p1,
+            open_store(&root1.0, p1, &ids, 1 << 26),
+            store_scope_only(&pools[1], &ctx),
+        ),
+    ];
+    let mut found = Vec::new();
+    for (_, st, read) in &stores {
+        found.extend(st.scan_object_meta_blocking(read).unwrap());
+    }
+    assert_eq!(found.len(), 1, "one carrier on the pools: {found:?}");
+    let (m, carrier) = found.pop().unwrap();
+    assert_eq!(carrier.record_id, carrier_id);
+    assert!(!m.carrier_is_object && m.records.is_empty());
+    assert_eq!(m.earlier.len(), 5);
+    assert_eq!(
+        (m.logical_length, hex(&m.sha256)),
+        (LEN as u64, SHA_ALL.to_owned())
+    );
+    let domain = ctx.bucket().unwrap().encryption.security_domain;
+    let read_at = |id: [u8; 16], locator: RecordLocatorV1| {
+        let (_, st, read) = stores
+            .iter()
+            .find(|(p, _, _)| *p == locator.pool_id)
+            .expect("the entry names one of the node's pools");
+        let mut buf = vec![0u8; 2 * RS];
+        let req = ReadRequest {
+            record_id: RecordId::from_bytes(id).unwrap(),
+            security_domain: domain,
+            locator,
+            range: None,
+        };
+        async move {
+            let rec: EncodedRecord<&mut [u8]> = st.read_record(read, req, &mut buf).await.unwrap();
+            assert!(
+                rec.header.tlvs.iter().all(|t| t.typ != TLV_OBJECT_META),
+                "an earlier record carries no mark"
+            );
+            rec.payload.to_vec()
+        }
+    };
+    let mut rebuilt = Vec::new();
+    let mut on = std::collections::BTreeSet::new();
+    for (k, e) in m.earlier.iter().enumerate() {
+        on.insert(e.locator.pool_id);
+        assert_eq!(hex(&e.sha256), SHA[k], "entry {k}'s digest");
+        let bytes = read_at(e.record_id, e.locator).await;
+        assert_eq!(
+            bytes,
+            body[k * RS..(k + 1) * RS],
+            "record {k} read back by its entry"
+        );
+        rebuilt.extend_from_slice(&bytes);
+    }
+    assert_eq!(on.len(), 2, "the earlier records sit on both pools");
+    let mut buf = vec![0u8; 2 * RS];
+    let last = stores
+        .iter()
+        .find(|(p, _, _)| *p == carrier.locator.pool_id)
+        .map(|(_, st, read)| (st, read))
+        .unwrap();
+    let tail = last
+        .0
+        .read_record(
+            last.1,
+            ReadRequest {
+                record_id: carrier.record_id,
+                security_domain: domain,
+                locator: carrier.locator,
+                range: None,
+            },
+            &mut buf,
+        )
+        .await
+        .unwrap()
+        .payload
+        .to_vec();
+    rebuilt.extend_from_slice(&tail);
+    assert_eq!(rebuilt, body, "the body rebuilt from its blocks alone");
+}
+
+/// C0b (XO ruling, 13 November 2026; the rollback MED of q79 C0 #2204). A carrier the start's scan quarantines (one
+/// this build cannot read: a newer build's OBJECT_META v5 after a rollback is `PF_FORMAT_UNSUPPORTED`) may list
+/// earlier records on other segments that no scanned meta names and that have no metadata row. Here three records
+/// written and never published stand for them (their segment holds nothing else), on a real CP-014 pool, swept by the product
+/// reclaimer with a zero delay over several passes. DENY: with the namespace's orphans held (`hold_orphans`, which the
+/// scan's quarantine sets) every record survives and nothing is unlinked. ALLOW: the same namespace with no hold
+/// reclaims them.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_records() {
+    use crate::exec::reclaim::Reclaimer;
+    for held in [true, false] {
+        let ids = Arc::new(SegIds(AtomicU64::new(0)));
+        let tag = if held { "c0b-held" } else { "c0b-free" };
+        let (p0, a0) = ([0xB4; 16], [0xC4; 16]);
+        let (_root, s0) = real_pool(tag, p0, a0, &ids);
+        let pools = vec![PoolData {
+            id: p0,
+            allocations: vec![allocation(a0)],
+            placement: None,
+        }];
+        let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+        set.bind_allocation(a0, p0).unwrap();
+        let ctx = ctx();
+        let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+        let home = scopes[0].1.clone();
+        let body = vec![0x5Au8; 3 << 20];
+        let req = put_req(body.len() as u64, b"c0b");
+        let limits = EngineLimits {
+            record_size: 1 << 20,
+            ..EngineLimits::DEFAULT
+        };
+        let mut s = PutSession::begin(
+            &ctx,
+            &*set,
+            home,
+            &req,
+            &limits,
+            StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
+        )
+        .unwrap();
+        let mut rids = Ids(0xB0, 0);
+        s.write(&body, &mut rids).await.unwrap();
+        let ready = s.finish().unwrap();
+        let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+        assert_eq!(records.len(), 3, "harness: three records");
+        let md = Mem::default();
+        let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+        reclaim.note(&ctx, CAP);
+        if held {
+            let sc = ctx.scope();
+            reclaim.hold_orphans(*sc.tenant.as_bytes(), *sc.namespace.as_bytes());
+        }
+        // several passes: the first sights each orphan (its clock starts), later ones may take it
+        let mut unlinked = 0;
+        for _ in 0..4 {
+            let run = reclaim
+                .run_once(&md, &*set, |ctx, cap| {
+                    pools
+                        .iter()
+                        .filter_map(|p| {
+                            Some((
+                                super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                                super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                            ))
+                        })
+                        .collect()
+                })
+                .await;
+            unlinked += run.unlinked_segments;
+        }
+        let on: Vec<RecordId> = set
+            .scan_segments(&store_scope_only(&pools[0], &ctx))
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|g| g.records.iter().map(|r| r.record_id))
+            .collect();
+        if held {
+            assert_eq!(unlinked, 0, "held: nothing unlinked");
+            assert!(
+                records.iter().all(|r| on.contains(r)),
+                "held: every row-less record survives the delay"
+            );
+        } else {
+            assert!(unlinked > 0, "not held: the orphans are reclaimed");
+            assert!(
+                records.iter().any(|r| !on.contains(r)),
+                "not held: row-less records are unlinked"
+            );
+        }
+    }
 }
