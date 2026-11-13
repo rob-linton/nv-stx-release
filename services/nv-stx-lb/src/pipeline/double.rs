@@ -146,6 +146,9 @@ pub(crate) struct Double {
     /// With `serves_plan`: `Some(true)`, the plan's version stores [`PLAN_CONTENT_TYPE`] and [`PLAN_USER_METADATA`];
     /// `Some(false)`, it stores neither; `None`, the golden plan's own.
     pub(crate) plan_metadata: Option<bool>,
+    /// D503: with `serves_plan`, the plan names no holder (its pages carry no candidate: an inline version, which any
+    /// storage serves).
+    pub(crate) plan_holderless: bool,
     /// With `serves_plan` (S4.6 slice 2): every `ResolveRead` answers the golden delete-marker plan.
     pub(crate) serves_marker: bool,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
@@ -321,11 +324,16 @@ pub(crate) const PLAN_TAGS: [(&str, &str); 2] = [("env", "prod"), ("note", "a<b"
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
-fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
+fn resolved_plan(body: &[u8], metadata: Option<bool>, holderless: bool) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
     let mut plan =
         wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    if holderless {
+        for p in &mut plan.pages {
+            p.candidates.clear();
+        }
+    }
     // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
     if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
         plan.generation = t.generation();
@@ -468,6 +476,7 @@ impl Double {
             serves_plan: false,
             serves_marker: false,
             plan_metadata: None,
+            plan_holderless: false,
             resolve_refusals: Vec::new(),
             serves_marker_only: false,
             resolve_versions: Mutex::new(Vec::new()),
@@ -499,6 +508,13 @@ impl Double {
     pub(crate) fn serving_delete_marker(mut self) -> Self {
         self.serves_plan = true;
         self.serves_marker = true;
+        self
+    }
+
+    /// D503: [`Double::serving_plan`], the plan naming no holder (an inline version: any storage serves it).
+    pub(crate) fn serving_plan_holderless(mut self) -> Self {
+        self.serves_plan = true;
+        self.plan_holderless = true;
         self
     }
 
@@ -620,7 +636,7 @@ impl Double {
                             .expect("harness: a plan");
                         ok(proto::response_envelope::Body::LbReadPlan(bytes))
                     }
-                    None => resolved_plan(body, self.plan_metadata),
+                    None => resolved_plan(body, self.plan_metadata, self.plan_holderless),
                 }
             }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
