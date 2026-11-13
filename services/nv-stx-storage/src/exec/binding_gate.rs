@@ -114,9 +114,10 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
 /// - `Run`: the one active binding of this release subscribed to `hook`. Two would need two settings in one worker:
 ///   the plan becomes `Refuse(EXT_PROVIDER_UNAVAILABLE)`, so a PUT is refused and an event held, never run under
 ///   another binding's settings (SEAM-16 INV-EXT-18, INV-EXT-29).
-/// - Any other plan: the one binding of this release subscribed to `hook`, in any state, if there is exactly one, so
-///   that a recorded `object.committed` job of a binding that is no longer active (draining, suspended) still runs
-///   under its own binding's settings; `None` otherwise (the feed then holds such a job).
+/// - Any other plan: the one `Draining` binding of this release subscribed to `hook`, if there is exactly one, so that
+///   a recorded `object.committed` job of a binding disabled with drain still runs under its own settings (SEAM-16:
+///   only drain runs recorded work). A binding disabled with cancel, suspended or revoked is never named, so its jobs
+///   never run: `None` (the feed then cancels or holds such a job).
 fn bound_from(
     hook: u32,
     bindings: &[PluginBinding],
@@ -157,7 +158,11 @@ fn bound_from(
     } else {
         (
             plan,
-            one(bindings.iter().filter(of_release)).and_then(bound_of),
+            one(bindings
+                .iter()
+                .filter(of_release)
+                .filter(|b| matches!(b.effective(), Ok(EffectiveState::Draining))))
+            .and_then(bound_of),
         )
     }
 }
@@ -509,8 +514,44 @@ mod tests {
             Some(br#"{"key_prefix":"in/"}"#.to_vec())
         );
         assert_eq!(
-            bound_from(OBJECT_COMMITTED, &[draining], Some(OTHER)).1,
+            bound_from(
+                OBJECT_COMMITTED,
+                std::slice::from_ref(&draining),
+                Some(OTHER)
+            )
+            .1,
             None
         );
+        // DENY (XO, promoted M1): a binding disabled with cancel, suspended or revoked names nothing, so a recorded job
+        // never runs under it
+        for (d, m, e) in [
+            (
+                DesiredState::Disabled,
+                DisableMode::Cancel,
+                EffectiveState::Cancelling,
+            ),
+            (
+                DesiredState::Disabled,
+                DisableMode::Cancel,
+                EffectiveState::Disabled,
+            ),
+            (
+                DesiredState::Enabled,
+                DisableMode::Unspecified,
+                EffectiveState::Suspended,
+            ),
+        ] {
+            let b = PluginBinding {
+                desired_state: d as i32,
+                disable_mode: m as i32,
+                effective_state: e as i32,
+                ..draining.clone()
+            };
+            assert_eq!(
+                bound_from(OBJECT_COMMITTED, &[b], Some(DEV)).1,
+                None,
+                "{e:?}"
+            );
+        }
     }
 }

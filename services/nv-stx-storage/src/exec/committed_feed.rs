@@ -900,19 +900,37 @@ impl CommittedFeed {
         if !bound && self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
             return Settled::Delivered;
         }
-        // S4.23 slice 1c (review M1 on #2282): a recorded job of a bucket with records runs only under its own binding
-        // (`binding_gate::bound_from` names it in any state); with none (two bindings of the release, or none left),
-        // it is held, never delivered under the port's own key and `{}` settings
-        if known.is_some() && plan != Plan::NoRecords && ev.binding.is_none() {
-            tracing::warn!(
-                "object.committed feed: a recorded job's bucket names no one binding to run it under; held"
-            );
-            return Settled::Retry;
-        }
         let Some(jobs) = self.jobs.as_ref() else {
             tracing::warn!("object.committed feed: no job coordinator; not delivered");
             return Settled::Retry;
         };
+        // S4.23 slice 1c (review M1/M2 on #2282, promoted by the XO): a recorded job of a bucket with records runs only
+        // under its own binding (`binding_gate::bound_from` names an active one, or one disabled with drain). With none:
+        // `Refuse` (a binding that must see it cannot now) holds it (SEAM-16 INV-EXT-18); otherwise no binding may run it
+        // (removed, disabled with cancel, suspended or revoked), so the job is cancelled durably (§3.18.1) and recorded:
+        // never delivered under the port's own key and `{}`, and never left to stop the partition
+        if let Some(j) = known
+            && plan != Plan::NoRecords
+            && ev.binding.is_none()
+        {
+            if let Plan::Refuse(code) = plan {
+                tracing::warn!(code = %code, "object.committed feed: a recorded job's binding cannot run it now; held");
+                return Settled::Retry;
+            }
+            tracing::warn!(job = ?j, "object.committed feed: no binding may run a recorded job any more; cancelled");
+            if jobs.cancel(md, scope, bucket, j).await.is_ok() {
+                return Settled::Recorded;
+            }
+            // a job that already ended settles as its record says; anything else is tried again
+            return match jobs.read(md, scope, j).await {
+                Ok(Some(r)) => match r.job_state() {
+                    Some(JobState::Succeeded) => Settled::Delivered,
+                    Some(JobState::DeadLetter | JobState::Cancelled) => Settled::Recorded,
+                    _ => Settled::Retry,
+                },
+                _ => Settled::Retry,
+            };
+        }
         let job = match known {
             Some(j) => j,
             None => {

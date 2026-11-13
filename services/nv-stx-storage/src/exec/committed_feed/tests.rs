@@ -806,6 +806,94 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
     assert_eq!(acked(&mem, &c), 3);
 }
 
+/// S4.23 slice 1c (the XO's promoted M2 on #2288): DENY a recorded job whose binding was removed while it waited is
+/// never delivered again (the port is not called) and never stops its partition: it is cancelled durably and
+/// recorded, and the cursor moves past it.
+#[test]
+fn s423_a_recorded_job_whose_binding_was_removed_is_cancelled_not_held() {
+    use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    use nv_stx_types::id::BindingId;
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(97_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    const DEV: [u8; 32] = [0xD1; 32];
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 1,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    mem.rows.lock().unwrap().insert(
+        PluginBindingKey::head(bucket()).encode(&s).unwrap(),
+        (1, head),
+    );
+    let b = PluginBinding {
+        binding_id: vec![1; 16],
+        generation: 1,
+        bucket_id: bucket().as_bytes().to_vec(),
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: DEV.to_vec(),
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+    };
+    let mut body = Vec::new();
+    b.encode_body(&mut body).unwrap();
+    let bk = PluginBindingKey::binding(bucket(), BindingId::from_bytes([1; 16]).unwrap(), 1)
+        .unwrap()
+        .encode(&s)
+        .unwrap();
+    mem.rows.lock().unwrap().insert(bk.clone(), (1, body));
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"in/a", 0x71, 1).encode().unwrap(),
+    );
+    let port = Arc::new(Script {
+        package: Some(DEV),
+        answers: Mutex::new(VecDeque::from([RETRY])),
+        ..Script::default()
+    });
+    let f = CommittedFeed::new(
+        Box::new(Port(port.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    // the binding's delivery fails once: its job is recorded and waits
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.retried), (0, 1));
+    assert_eq!(keys(&port).len(), 1);
+    // the binding is removed while the job waits; once its backoff is due, the job is cancelled, not delivered or held
+    mem.rows.lock().unwrap().remove(&bk);
+    NOW.fetch_add(1_200, std::sync::atomic::Ordering::SeqCst);
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.retried, run.recorded), (0, 0, 1));
+    assert_eq!(keys(&port).len(), 1, "never delivered again");
+    assert_eq!(acked(&mem, &c), 1, "the partition moves on");
+}
+
 // =====================================================================================================================
 // WP-D2-04 task 2, slice 1: each delivery is one HookDelivery job (Job 0x82, JobQueueIndex 0x83)
 // =====================================================================================================================
