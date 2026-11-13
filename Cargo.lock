@@ -3020,6 +3020,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "nv-stx-version-lifecycle-reference",
+ "object",
  "prost 0.14.4",
  "rcgen",
  "rustix",

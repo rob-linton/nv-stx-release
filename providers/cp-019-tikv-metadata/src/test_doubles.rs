@@ -354,6 +354,14 @@ impl MemPolicyStore {
     pub fn stored_keys(&self) -> Vec<Vec<u8>> {
         self.map.keys().cloned().collect()
     }
+    /// (S3.5 pre-key item 6) Every stored `(key, value)`, keys as stored: the same rows a real-TiKV test seeds with
+    /// [`put_raw_rows`], so it decides over the very records the in-memory tests do.
+    pub fn stored_rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
     /// Every later snapshot reads but takes no TSO of its own (`read_ts` is `None`).
     pub fn set_no_tso(&mut self, no_tso: bool) {
         self.no_tso = no_tso;
@@ -401,6 +409,70 @@ fn kv_pairs(rows: Vec<tikv_client::KvPair>) -> Vec<(Vec<u8>, Vec<u8>)> {
     rows.into_iter()
         .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
         .collect()
+}
+
+/// (S3.5 pre-key item 6) Writes `rows` (encoded keys and values, as [`MemPolicyStore::stored_rows`] holds them) into
+/// the real TiKV behind `authority` in one optimistic transaction: a real-TiKV test's seed, for a caller that may not
+/// name the TiKV client (nv-stx-storage, SEAM-03 INV-MD-01). Test tooling only; no product or bed build has it.
+///
+/// # Errors
+/// The store's failure class ([`crate::authority::map_client_error`]); nothing is written.
+pub async fn put_raw_rows(
+    authority: &crate::authority::TikvAuthority,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), MdError> {
+    use crate::authority::map_client_error;
+    let mut t = authority
+        .client()
+        .begin_with_options(
+            tikv_client::TransactionOptions::new_optimistic()
+                .drop_check(tikv_client::CheckLevel::Warn),
+        )
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    for (k, v) in rows {
+        if let Err(e) = t.put(k, v).await {
+            let _ = t.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    }
+    t.commit()
+        .await
+        .map(|_| ())
+        .map_err(|e| map_client_error(&e, None))
+}
+
+/// (S3.5 pre-key item 6) Every stored `(key, value)` in `[lo, hi)`, at most `limit`, read raw at one fresh timestamp
+/// from the real TiKV behind `authority`: a real-TiKV test's oracle of what a writer committed, independent of the
+/// writer's own reads. Test tooling only.
+///
+/// # Errors
+/// The store's failure class.
+pub async fn scan_raw_rows(
+    authority: &crate::authority::TikvAuthority,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: u32,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    use crate::authority::map_client_error;
+    let client = authority.client();
+    let ts = client
+        .current_timestamp()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    let mut snap = client.snapshot(
+        ts,
+        tikv_client::TransactionOptions::new_optimistic().read_only(),
+    );
+    Ok(snap
+        .scan(lo..hi, limit)
+        .await
+        .map_err(|e| map_client_error(&e, None))?
+        .map(|p| {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            (Vec::<u8>::from(k), v)
+        })
+        .collect())
 }
 
 /// A test TSO: PD's shape (physical milliseconds above 18 logical bits), from a fixed physical time (9 November 2026;

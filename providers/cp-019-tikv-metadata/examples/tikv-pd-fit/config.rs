@@ -3,6 +3,10 @@
 
 use std::fmt::Write as _;
 
+// the sibling module, by `super` (not `crate`): nv-stx-storage's derived-output e2e test includes these modules below
+// its crate root (S3.5 pre-key item 6)
+use super::pki::TlsFiles;
+
 /// Starting values [PROPOSED] from the method §3.3; tuned by the WP-M0-11 task 2 measurements.
 #[derive(Clone, Debug)]
 pub(crate) struct FitConfig {
@@ -26,7 +30,7 @@ pub(crate) struct FitConfig {
     pub(crate) pd_quota_backend: String,
     /// TLS on every PD and TiKV listener (WP-M0-11 task 2a); `None` renders the plain-text fit configuration
     /// byte for byte as before.
-    pub(crate) tls: Option<crate::pki::TlsFiles>,
+    pub(crate) tls: Option<TlsFiles>,
     /// OD-ID-16 qualification: `security.cert-allowed-cn` on PD and TiKV (rendered only with TLS and when non-empty).
     pub(crate) cert_allowed_cn: Vec<String>,
     /// OD-ID-16 qualification: `false` renders TiKV `status-addr = ""` (whether that disables the status server on
@@ -393,7 +397,7 @@ mod tests {
         assert!(!plain.render_tikv().contains("[security]"));
         assert!(!missing_keys(&plain.render_pd(), PD_TLS_REQUIRED).is_empty());
         let mut t = plain.clone();
-        t.tls = Some(crate::pki::TlsFiles {
+        t.tls = Some(TlsFiles {
             ca: "/r/tls/ca.pem".into(),
             cert: "/r/tls/server.pem".into(),
             key: "/r/tls/server-key.pem".into(),
@@ -422,7 +426,7 @@ mod tests {
     /// the status switch changes only TiKV's `status-addr`. The defaults render exactly as before (PRESERVE).
     #[test]
     fn qualification_options_render_only_when_set() {
-        let files = crate::pki::TlsFiles {
+        let files = TlsFiles {
             ca: "/r/ca.pem".into(),
             cert: "/r/s.pem".into(),
             key: "/r/k.pem".into(),
