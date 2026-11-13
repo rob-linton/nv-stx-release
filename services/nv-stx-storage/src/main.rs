@@ -51,6 +51,9 @@ mod product_rings;
 // started beside the product exec server
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_metadata;
+// S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_session;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;

@@ -228,6 +228,8 @@ pub fn verify_cluster_access(
     })
 }
 
+pub mod wire;
+
 #[cfg(test)]
 #[path = "cluster_session_tests.rs"]
 mod tests;
