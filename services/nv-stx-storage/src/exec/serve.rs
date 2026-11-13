@@ -1864,6 +1864,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
+        // q79 C8d (nv-stx's ruling, condition 3): every bed start installs the cross-node barrier of CP-017's upload-level
+        // retires, whatever its holder count now (a node may join later); a product start runs no multi-node one-sync
+        #[cfg(feature = "bed-config-source")]
+        {
+            let own =
+                nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();
+            let meta = self.meta.clone();
+            let remote = Arc::new(super::node_window::RemoteReclaimWindows { meta, own });
+            let _ = self.reclaim.live().set_remote(remote);
+        }
         spawn_reclaimer(
             self.reclaim.clone(),
             self.meta.clone(),

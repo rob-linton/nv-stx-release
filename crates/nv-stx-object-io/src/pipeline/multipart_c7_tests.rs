@@ -308,11 +308,22 @@ fn c7_a_paged_part_a_complete_drops_retires_through_the_upload_gate() {
     };
     let mut n = 0u16;
     let mut gate = |lwm| {
-        block_on(reclaim_upload(&md, &scope, &u, lwm, 1_000, || {
-            n += 1;
-            let [a, b] = n.to_be_bytes();
-            Ok(CommitId::from_bytes([0xE7, a, b, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]).unwrap())
-        }))
+        block_on(reclaim_upload(
+            &md,
+            &scope,
+            &u,
+            &crate::pipeline::reclaim::LiveLeases::default(),
+            lwm,
+            1_000,
+            || {
+                n += 1;
+                let [a, b] = n.to_be_bytes();
+                Ok(
+                    CommitId::from_bytes([0xE7, a, b, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3])
+                        .unwrap(),
+                )
+            },
+        ))
         .unwrap()
     };
     let state = |record| {

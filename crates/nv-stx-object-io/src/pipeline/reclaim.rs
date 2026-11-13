@@ -103,11 +103,34 @@ pub struct DeadSegment {
 /// process answered and has not yet published (or given up). Their pinned ASSEMBLY lives only in the carrier record until
 /// the publication writes the completion, so a part manifest such a Complete names is not yet visible in metadata; kind
 /// 7 and kind 8 wait while one is pending (bounded: the publication ends, or the Complete is quarantined and held).
+///
+/// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): and, where storage can run more than one storage node, the
+/// hook ([`RemoteWindows`]) through which every upload-level retire asks whether another node may hold an answered,
+/// unpublished one-sync write of the bucket (a Complete whose pinned ASSEMBLY no metadata names yet).
 #[derive(Debug, Default)]
 pub struct LiveLeases {
     held: Mutex<HashMap<[u8; 16], usize>>,
     completes: std::sync::Arc<Mutex<HashMap<[u8; 16], usize>>>,
+    remote: std::sync::OnceLock<std::sync::Arc<dyn RemoteWindows>>,
 }
+
+/// q79 C8d: another storage node's answered, unpublished one-sync writes, as its q90 NodeWindow row lists their buckets.
+/// Storage installs one wherever it can run more than one storage node; it reads the rows at call time (a node joining
+/// later is seen), and answers `true` (wait) whenever it cannot prove otherwise: rows unreadable, a scope it cannot
+/// name, or another node's row listing the bucket and not settled past the call's own fresh snapshot.
+pub trait RemoteWindows: Send + Sync + core::fmt::Debug {
+    /// Whether another node may hold an answered, unpublished one-sync write of `bucket` in `ns` (fail closed).
+    fn pending<'a>(
+        &'a self,
+        ns: nv_stx_types::NamespaceScope,
+        bucket: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>>;
+}
+
+/// q79 C8d: upload-level retires (kinds 3, 5, 7 and 8, and the upload gate) that waited on another node's window: a
+/// stuck or down peer shows here. Process-wide.
+pub static REMOTE_WINDOW_WAITS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// q79 C8a: a pending one-sync Complete of an upload, held from before its answer until its publication ends (published,
 /// given up or failed); dropping it releases it. Owned, so it travels with the background job.
@@ -156,6 +179,42 @@ impl LiveLeases {
         self.held
             .lock()
             .map_or(true, |held| held.contains_key(lease.as_bytes()))
+    }
+
+    /// q79 C8d: installs the cross-node hook (once; a second is ignored and answered `false`).
+    pub fn set_remote(&self, remote: std::sync::Arc<dyn RemoteWindows>) -> bool {
+        self.remote.set(remote).is_ok()
+    }
+
+    /// q79 C8d: whether an upload-level retire of `bucket` must wait for another node's window: `false` with no hook
+    /// (one storage node, or a product start, whose multi-node start takes two-sync), else the hook's answer, and `true`
+    /// for a scope that names no tenant or namespace (fail closed). Each wait is counted ([`REMOTE_WINDOW_WAITS`]).
+    pub async fn remote_pending(&self, scope: &MetadataScope, bucket: BucketId) -> bool {
+        let Some(remote) = self.remote.get() else {
+            return false;
+        };
+        let pending = match (scope.tenant_id(), scope.namespace_id()) {
+            (Some(tenant), Some(namespace)) => {
+                remote
+                    .pending(nv_stx_types::NamespaceScope { tenant, namespace }, bucket)
+                    .await
+            }
+            _ => true,
+        };
+        if pending {
+            let n = REMOTE_WINDOW_WAITS
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            if n == 1 || n.is_multiple_of(100) {
+                tracing::warn!(
+                    waits = n,
+                    origin = ORIGIN,
+                    "io.reclaim: an upload-level retire waits on another storage node's window (an answered, \
+                     unpublished one-sync write of its bucket there)"
+                );
+            }
+        }
+        pending
     }
 
     /// q79 C8a: holds `upload` as having an answered, unpublished one-sync Complete until the returned hold drops.
@@ -1583,7 +1642,8 @@ const GATE_PASSES: usize = 4;
 ///   completion references retires ([`referenced_parts`]), each batch rechecking the upload as planned. Run again
 ///   whenever one of its completions stops being live (MP2a: a Complete's version is retired without its parts).
 /// - A hold (a given-up acked Complete, design v2 H3), a `Completed` upload with no recorded completion (completed
-///   before MP2), or a live completion whose ASSEMBLY cannot be read reclaims nothing. `Initiated`, `Expired` or an
+///   before MP2), or a live completion whose ASSEMBLY cannot be read reclaims nothing. q79 C8d: `None` (not due)
+///   while another storage node's window lists the bucket ([`LiveLeases::remote_pending`]). `Initiated`, `Expired` or an
 ///   absent upload: nothing.
 ///
 /// # Errors
@@ -1593,10 +1653,16 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     u: &AbortedUpload,
+    live: &LiveLeases,
     lwm: u64,
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    // q79 C8d (nv-stx's ruling (c)): another node may hold an answered, unpublished Complete of the upload, whose pinned
+    // parts no metadata names yet: wait (`None`) before any locked read, so the gate's snapshot follows the barrier
+    if live.remote_pending(scope, u.bucket).await {
+        return Ok(None);
+    }
     for _ in 0..GATE_PASSES {
         let row = {
             let mut txn = md
@@ -2077,7 +2143,8 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
 ) -> Result<Option<usize>, NvStxError> {
     // q79 C8a (iii): an answered one-sync Complete of the upload this process has not yet published may name the
     // manifest; its completion is not in metadata yet, so wait (bounded: it publishes, or is quarantined and held)
-    if live.completes_pending(p.upload) {
+    // q79 C8d: and another node's (its window lists the bucket), before the locked recheck
+    if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
         return Ok(None);
     }
     let records = {
@@ -2321,7 +2388,11 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
-    if live.is_live(p.lease) || live.completes_pending(p.upload) {
+    // q79 C8d: before the locked recheck, whose snapshot is then taken after the barrier
+    if live.is_live(p.lease)
+        || live.completes_pending(p.upload)
+        || live.remote_pending(scope, p.bucket).await
+    {
         return Ok(None);
     }
     let records = {
@@ -2478,7 +2549,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 // q87 MP2c: a Complete's version (linked, field 23) retires nothing itself; its upload's gate runs
                 match retire(md, scope, &s, now_ms, &mut mint).await {
                     Ok(n) => match linked_upload(md, scope, &s).await {
-                        Ok(Some(u)) => reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint)
+                        Ok(Some(u)) => reclaim_upload(md, scope, &u, live, lwm, now_ms, &mut mint)
                             .await
                             .map(|r| r.map(|m| m + n)),
                         Ok(None) => Ok(Some(n)),
@@ -2514,7 +2585,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     generation,
                 };
                 // q87 MP2c: through the upload gate, never at once (design v2 §3.5)
-                reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
+                reclaim_upload(md, scope, &u, live, lwm, now_ms, &mut mint).await
             }
             // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and the
             // upload-level gate (MP2c) reclaims what no live completion references
@@ -2530,7 +2601,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     upload,
                     generation,
                 };
-                reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
+                reclaim_upload(md, scope, &u, live, lwm, now_ms, &mut mint).await
             }
             Handoff::StagedChunks {
                 bucket,

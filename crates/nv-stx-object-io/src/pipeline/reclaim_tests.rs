@@ -1204,6 +1204,7 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
             &md,
             &scope,
             &u,
+            &crate::pipeline::reclaim::LiveLeases::default(),
             u64::MAX,
             RETIRED_AT,
             mint()
@@ -1217,7 +1218,16 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
     abort(&md, &ctx, KEY, 0xA1).unwrap();
     // the first pass stamps abort_ts and is not due
     assert_eq!(
-        block_on(reclaim_upload(&md, &scope, &u, 0, RETIRED_AT, mint())).unwrap(),
+        block_on(reclaim_upload(
+            &md,
+            &scope,
+            &u,
+            &crate::pipeline::reclaim::LiveLeases::default(),
+            0,
+            RETIRED_AT,
+            mint()
+        ))
+        .unwrap(),
         None
     );
     let upload_key = MultipartUploadKey {
@@ -1229,14 +1239,32 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
         .record
         .abort_ts;
     assert_eq!(
-        block_on(reclaim_upload(&md, &scope, &u, ts + 1, RETIRED_AT, mint())).unwrap(),
+        block_on(reclaim_upload(
+            &md,
+            &scope,
+            &u,
+            &crate::pipeline::reclaim::LiveLeases::default(),
+            ts + 1,
+            RETIRED_AT,
+            mint()
+        ))
+        .unwrap(),
         Some(2)
     );
     for g in [0x21, 0x23] {
         assert_eq!(state(&md, &ctx, record_of(g)), ProtectionState::Retiring);
     }
     assert_eq!(
-        block_on(reclaim_upload(&md, &scope, &u, ts + 1, 9_999, mint())).unwrap(),
+        block_on(reclaim_upload(
+            &md,
+            &scope,
+            &u,
+            &crate::pipeline::reclaim::LiveLeases::default(),
+            ts + 1,
+            9_999,
+            mint()
+        ))
+        .unwrap(),
         Some(0),
         "idempotent: nothing left to flip"
     );
@@ -1250,6 +1278,7 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
             &md,
             &scope,
             &other,
+            &crate::pipeline::reclaim::LiveLeases::default(),
             u64::MAX,
             RETIRED_AT,
             mint()
@@ -2509,6 +2538,115 @@ fn c8a_a_complete_hold_is_counted_per_upload_and_released_on_drop() {
     assert!(live.completes_pending(a), "one hold left");
     drop(h1);
     assert!(!live.completes_pending(a), "released");
+}
+
+/// q79 C8d: another storage node's window, as the bed's barrier answers it: `pending` while that node's row lists the
+/// bucket unsettled (a fake: the test flips it when node A publishes).
+#[derive(Debug, Default)]
+struct PeerWindow(std::sync::atomic::AtomicBool);
+
+impl crate::pipeline::reclaim::RemoteWindows for PeerWindow {
+    fn pending<'a>(
+        &'a self,
+        _ns: nv_stx_types::NamespaceScope,
+        _bucket: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>> {
+        let p = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { p })
+    }
+}
+
+/// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026), the two-node case: node A answered a one-sync Complete that
+/// pins part 1's M1 (its window lists the bucket); part 1 is re-uploaded (M2) and node B's CP-017 consumes the kind 8
+/// for M1. B's process holds no pending Complete of its own, so only the cross-node barrier stops it:
+/// - while A's row lists the bucket, B's kind 8 waits (the cursor stops) and every upload-level retire does too: an
+///   Aborted upload's gate (kind 3) neither stamps nor retires;
+/// - A publishes and its row settles: B's kind 8 reads M1 as Named (the completions guard) and M1 survives;
+/// - one storage node (no hook installed) is unchanged.
+///
+/// Without the barrier B retired M1 at once (the red run in the PR body).
+#[test]
+fn c8d_another_nodes_answered_complete_holds_this_nodes_upload_level_retires() {
+    use crate::pipeline::multipart::tests::{
+        E1, E2, abort, create, head_current, ordered, part_with, plan, seed_bucket, upload_id,
+    };
+    use crate::pipeline::publication::tests::read;
+    use crate::pipeline::reclaim::{LiveLeases, REMOTE_WINDOW_WAITS};
+    use nv_stx_metadata::authority::MultipartUploadKey;
+    use nv_stx_metadata::records::multipart::MultipartUpload;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let peer = std::sync::Arc::new(PeerWindow::default());
+    let live = LiveLeases::default();
+    assert!(live.set_remote(peer.clone()));
+    // kind 8
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), 7, E1).unwrap();
+    let on_a = plan(&md, &ctx, &[(1, E1)]).unwrap();
+    peer.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    part_with(&md, &ctx, 1, (0x26, 0x36), 7, E2).unwrap();
+    let waits = REMOTE_WINDOW_WAITS.load(std::sync::atomic::Ordering::Relaxed);
+    let waited = c7_consume(&md, &ctx, &live).unwrap();
+    assert!(waited.stopped, "B's kind 8 waits on A's window");
+    assert_eq!(waited.retired_rows, 0);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x21)),
+        ProtectionState::Protected
+    );
+    assert!(
+        REMOTE_WINDOW_WAITS.load(std::sync::atomic::Ordering::Relaxed) > waits,
+        "counted"
+    );
+    ordered(&md, &ctx, &on_a, 0xD1, 10).unwrap();
+    peer.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    let done = c7_consume(&md, &ctx, &live).unwrap();
+    assert!(!done.stopped);
+    assert_eq!(done.retired_rows, 0, "A's completion names M1");
+    assert_eq!(
+        state(&md, &ctx, record_of(0x21)),
+        ProtectionState::Protected
+    );
+    assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
+    // kind 3: an Aborted upload's gate waits too (nothing stamped)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), 7, E1).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let abort_ts = |md: &Mem| {
+        read::<MultipartUpload>(
+            md,
+            &ctx,
+            &MultipartUploadKey {
+                bucket: bucket_ctx().bucket,
+                upload: upload_id(),
+            },
+        )
+        .unwrap()
+        .record
+        .abort_ts
+    };
+    peer.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let waited = c7_consume(&md, &ctx, &live).unwrap();
+    assert!(waited.stopped, "the upload gate waits on A's window");
+    assert_eq!(
+        abort_ts(&md),
+        0,
+        "nothing stamped while A's row lists the bucket"
+    );
+    peer.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    c7_consume(&md, &ctx, &live).unwrap();
+    assert_ne!(abort_ts(&md), 0, "the gate runs once A's row settled");
+    // one storage node: no hook, unchanged (the stamp pass runs at once)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), 7, E1).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    assert_ne!(abort_ts(&md), 0, "one node: no barrier");
 }
 
 /// q79 C8a DENY (nv-stx's ruling, conditions 2 and 3): a kind 8 retires nothing when

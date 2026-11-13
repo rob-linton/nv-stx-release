@@ -1871,6 +1871,10 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         .bucket()
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    // q79 C8d (nv-stx's ruling (b)): this transaction begins after the caller took the key's place and its order stamp
+    // `T_c`, so its snapshot sees every part re-upload committed before it, and one committed later has a commit order
+    // above `T_c`, whose reclaim waits on this node's window row. Never hoist this read before the place: the
+    // cross-node proof that no answered Complete's pinned part is retired depends on it.
     let mut txn = md
         .begin(&scope, TxnOptions::publication(ctx.deadline()))
         .await?;

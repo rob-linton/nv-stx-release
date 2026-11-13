@@ -636,3 +636,98 @@ fn e4c_only_a_pool_less_node_of_a_multi_holder_bed_skips_the_replay() {
     assert!(!pool_less_start(true, 2));
     assert!(!pool_less_start(true, 1));
 }
+
+/// q79 C8d (nv-stx's SEAM-05 ruling, conditions 1 and 3): the verdict of CP-017's cross-node barrier over one read of
+/// the rows. Pending: another node's row lists the bucket and has not settled past the read (`mark <= T_R`); a node
+/// absent from this start's holders (joined later) counts the same; a failed read is pending (fail closed); with no
+/// identity of its own, every listing row counts. Not pending: only this node's own row lists it (one storage node),
+/// another node's row settled past the read, or lists only other buckets.
+#[test]
+fn c8d_the_cross_node_reclaim_barrier_waits_on_any_other_nodes_unsettled_listing() {
+    use super::node_window::{remote_pending_of, remote_rows_hold};
+    let (own, peer, joined) = (
+        NodeId::from_bytes([0x0A; 16]).unwrap(),
+        NodeId::from_bytes([0x0B; 16]).unwrap(),
+        NodeId::from_bytes([0x0C; 16]).unwrap(),
+    );
+    let row = |n: NodeId, mark: u64, b: &[u8]| NodeWindow {
+        node: n.as_bytes().to_vec(),
+        s: mark,
+        mark,
+        buckets: b.iter().map(|x| bucket(*x).as_bytes().to_vec()).collect(),
+        ..NodeWindow::default()
+    };
+    let t_r = 100;
+    // pending: a peer's unsettled listing, a node that joined after the start, no identity of our own
+    assert!(remote_rows_hold(
+        &[row(peer, 90, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(remote_rows_hold(
+        &[row(own, 90, &[]), row(joined, 50, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(remote_rows_hold(
+        &[row(own, 90, &[1])],
+        None,
+        bucket(1),
+        t_r
+    ));
+    // not pending: own row only (one storage node), a peer settled past the read, a peer listing another bucket
+    assert!(!remote_rows_hold(
+        &[row(own, 90, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(!remote_rows_hold(
+        &[row(peer, 101, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(!remote_rows_hold(
+        &[row(peer, 90, &[2])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(!remote_rows_hold(&[], Some(own), bucket(1), t_r));
+    // DENY: unreadable rows are pending, never "not pending"
+    let failed = Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+    assert!(remote_pending_of(failed, Some(own), bucket(1)));
+    assert!(!remote_pending_of(
+        Ok((t_r, vec![row(own, 90, &[1])])),
+        Some(own),
+        bucket(1)
+    ));
+}
+
+/// q79 C8d (condition 3), pinned in the source (the start has no in-process harness): the start installs the barrier
+/// on every bed start, unconditionally (never behind the holder count), and before the reclaimer thread spawns.
+#[test]
+fn c8d_every_bed_start_installs_the_barrier_before_the_reclaimer() {
+    let src = include_str!("serve.rs");
+    let at = |needle: &str| {
+        src.find(needle)
+            .unwrap_or_else(|| panic!("{needle} not found"))
+    };
+    let install = at("let _ = self.reclaim.live().set_remote(remote);");
+    assert!(
+        install < at("        spawn_reclaimer(\n"),
+        "installed before the reclaimer spawns"
+    );
+    let before = &src[install.saturating_sub(400)..install];
+    assert!(
+        before.contains("#[cfg(feature = \"bed-config-source\")]\n        {\n            let own"),
+        "installed unconditionally in a bed build"
+    );
+    assert!(
+        !before.contains("window_source") && !before.contains("holder"),
+        "never behind the holder count"
+    );
+}

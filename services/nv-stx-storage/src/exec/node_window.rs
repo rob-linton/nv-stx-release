@@ -884,6 +884,70 @@ pub(crate) fn own_rows_clear(
     Ok(true)
 }
 
+/// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): CP-017's cross-node barrier for every upload-level retire
+/// (object-io `RemoteWindows`). It reads every node's row of the namespace at one fresh snapshot at call time, so a node
+/// that joined after this start is seen, and answers pending while another node's row lists the bucket and has not
+/// settled past that snapshot (the q90 barrier's rule, `NodeWindow::holds`). Fail closed: unreadable rows are pending,
+/// and with no node identity of its own every listing row counts. Installed on every bed start, whatever the holder
+/// count; with one storage node it costs one row read and passes.
+pub(crate) struct RemoteReclaimWindows {
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
+    pub(crate) own: Option<NodeId>,
+}
+
+impl core::fmt::Debug for RemoteReclaimWindows {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RemoteReclaimWindows")
+            .field("own", &self.own)
+            .finish_non_exhaustive()
+    }
+}
+
+impl nv_stx_object_io::pipeline::reclaim::RemoteWindows for RemoteReclaimWindows {
+    fn pending<'a>(
+        &'a self,
+        ns: NamespaceScope,
+        bucket: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let read = self.meta.authority().bed_node_windows(&ns).await;
+            remote_pending_of(read, self.own, bucket)
+        })
+    }
+}
+
+/// q79 C8d: the verdict of one window read: pending (wait) on a failed read (fail closed), else
+/// [`remote_rows_hold`] at the read's own snapshot.
+pub(crate) fn remote_pending_of(
+    read: Result<(u64, Vec<NodeWindow>), NvStxError>,
+    own: Option<NodeId>,
+    bucket: BucketId,
+) -> bool {
+    match read {
+        Ok((t_r, rows)) => remote_rows_hold(&rows, own, bucket, t_r),
+        Err(e) => {
+            tracing::warn!(
+                code = %e.code(),
+                "q79 C8d: the window rows could not be read; an upload-level retire waits"
+            );
+            true
+        }
+    }
+}
+
+/// q79 C8d: whether another node's row (not `own`'s) lists `bucket` and has not settled past `t_r`.
+pub(crate) fn remote_rows_hold(
+    rows: &[NodeWindow],
+    own: Option<NodeId>,
+    bucket: BucketId,
+    t_r: u64,
+) -> bool {
+    let key = *bucket.as_bytes();
+    rows.iter().any(|w| {
+        own.is_none_or(|n| w.node.as_slice() != n.as_bytes().as_slice()) && w.holds(&key, t_r)
+    })
+}
+
 /// [`WindowPort`] over the bed metadata (CP-019's bed-only calls), run to its end on `rt`.
 pub(crate) struct MdWindow {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
