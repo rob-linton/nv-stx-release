@@ -11959,6 +11959,46 @@ fn d503_a_holder_hint_naming_a_down_node_falls_back_to_resolve_read() {
     );
 }
 
+/// D503, the XO's bound (one transport-loss retry per request, never stacked): a hint naming the holder whose first two
+/// places are lost before any answer, with a third, live place of the same holder. A GET may make at most two exec
+/// Dispatches: the hint's, then its one ResolveRead fallback; it never re-picks a third time. Whatever order the pool
+/// picks in: a 200 means at most one lost Dispatch before the serving one, and a 503 means exactly two.
+#[test]
+fn d503_a_hint_fallback_is_the_requests_one_retry_and_no_get_repick_stacks_on_it() {
+    let h = d503_holder();
+    let other = d503_other_instance();
+    let run = d503_run(
+        "d503-no-stack",
+        Arc::new(world().serving_plan()),
+        h,
+        vec![
+            (0, D503Place::Dead(h)),
+            (0, D503Place::Dead(h)),
+            (0, D503Place::Live),
+            (1, D503Place::Dead(other)),
+        ],
+        Vec::new(),
+        Some(h),
+        1,
+    );
+    let (a, _) = &run.answers[0];
+    match a.response.status {
+        200 => assert!(
+            run.dead_opens <= 1,
+            "a served GET made at most two Dispatches ({} lost before the serving one)",
+            run.dead_opens
+        ),
+        503 => {
+            assert_eq!(a.code, err::ERR_TRANSPORT_LOST);
+            assert_eq!(
+                run.dead_opens, 2,
+                "the hint's Dispatch and its one fallback, never a third"
+            );
+        }
+        s => panic!("unexpected status {s}: {:?}", a.code.name()),
+    }
+}
+
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
 /// the lb range have no unit, so no systemctl call is ever made for them. ALLOW: both edges name their
 /// `nvstx-lbworker@` unit and a broker socket under `/run/nv-stx/lbworkers`.

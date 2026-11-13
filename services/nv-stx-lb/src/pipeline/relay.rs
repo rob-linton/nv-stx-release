@@ -825,6 +825,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         let hint = (pool.targets() > 1 && r.p.op() == S3OperationId::GetObject).then(|| {
             super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes)
         });
+        // D503 (XO bound: one transport-loss retry per request): set when the hinted node's session was lost and the
+        // GET fell back to ResolveRead, so that fallback is this request's one retry and the re-pick below never runs
+        let mut lost_retry_spent = false;
         if let Some(slot) = &hint
             && let Some(holder) = self.holder_hints.get(slot)
         {
@@ -858,6 +861,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                                  ResolveRead"
                             );
                             self.holder_hints.forget(slot);
+                            lost_retry_spent = true;
                         }
                         done => return done,
                     },
@@ -886,7 +890,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             // D503: a GET whose session was lost before storage answered anything runs once more, on another live
             // session (the plan's holder's, or for a plan with no holder any node's), never twice and never after an
             // answer byte; with none, the first failure is the answer
-            Err(e) if r.p.op() == S3OperationId::GetObject && lost_before_answer(&e) => {
+            Err(e)
+                if r.p.op() == S3OperationId::GetObject
+                    && !lost_retry_spent
+                    && lost_before_answer(&e) =>
+            {
                 let holder = plan
                     .as_ref()
                     .and_then(|p| p.as_ref().ok())
