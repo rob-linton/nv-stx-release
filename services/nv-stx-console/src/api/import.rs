@@ -40,7 +40,8 @@
 //! Slice 3b (nv-stx3's rulings D329h-R1..R8 of 8 November 2026) ends an import in the console cache (SEAM-23 §3.16.2
 //! Verifying → Cached | Failed):
 //! - The staged file is prechecked exactly as an upload ([`packages::verify`], SEAM-19 steps 2-14 through
-//!   `verify_target_independent`; `Development` on a PDK-role console, else `Production`; no trust policy yet), with
+//!   `verify_target_independent`; `Development` on a PDK-role console, else `Production` under the stored `S/trust`
+//!   policy while it is fresh, [`packages::precheck_trust`]), with
 //!   no release binding: an import names a digest only. A refusal fails the operation with the upload path's code
 //!   (`DEP_*`, `CON_UNSIGNED_REJECTED` in production for an unsigned or `development_only` artifact,
 //!   `DEP_ARTIFACT_LAYOUT_INVALID`); the staged file is removed and no entry is written.
@@ -501,7 +502,10 @@ fn header(b: &[u8; BLOCK]) -> Option<(&[u8], u64, u8)> {
 /// R8: the artifact digest of the staged container: entry 1 must be `nvx-layout` = `nvx 1\n`, entry 2 `manifest.json`
 /// (at most `nv_stx_package::verify::MAX_MANIFEST_BYTES` and within the staged size), and the digest is
 /// `nv_stx_package::artifact_digest` over that entry's bytes. Full verification is each card's (SEAM-23 INV-CON-20).
-fn manifest_digest(f: &mut std::fs::File, size: u64) -> Result<ArtifactDigest, ErrorCode> {
+pub(super) fn manifest_digest(
+    f: &mut std::fs::File,
+    size: u64,
+) -> Result<ArtifactDigest, ErrorCode> {
     Ok(nv_stx_package::artifact_digest(&manifest_bytes(f, size)?))
 }
 
@@ -652,7 +656,10 @@ fn cache_import(c: &Console, rec: &ImportOperation, i: &Imported, pdk: bool) -> 
         release: None,
     };
     // SEAM-23 INV-CON-20: the console precheck selects artifacts only; every card verifies again under its own policy
-    let entry = match packages::verify(c.wall_ms(), &i.staged, &x, pdk, "import", &rec.owner) {
+    let clock = c.wall_ms();
+    let entry = match packages::precheck_trust(c, pdk)
+        .and_then(|t| packages::verify(clock, &i.staged, &x, pdk, t.as_ref(), "import", &rec.owner))
+    {
         Ok(e) => e,
         Err(f) => {
             let _ = std::fs::remove_file(&i.staged);

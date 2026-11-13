@@ -975,9 +975,9 @@ impl<T> ExecPool<T> {
     ///   before.
     ///
     /// Known limit: a pair cached eligible is trusted for [`place::PAIR_TTL`]; a node that loses the namespace's
-    /// allocation inside it declines the PUT's own reservation, which the client gets as a retryable 503 (main's
-    /// behaviour before option C), until the pair lapses or a session is re-established. Each placement is counted in
-    /// `counts`.
+    /// allocation inside it declines the PUT's own reservation, which the client gets as main's behaviour before
+    /// option C: HTTP 501 `ERR_NOT_AVAILABLE`, retry class `after_change`, not a retryable 503 (S6.29 lp5 bench
+    /// run). That lasts until the pair lapses or a session is re-established. Each placement is counted in `counts`.
     pub(crate) async fn place_put_probed(
         &self,
         namespace: [u8; 16],
