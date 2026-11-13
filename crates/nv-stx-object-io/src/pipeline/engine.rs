@@ -63,10 +63,16 @@ impl EngineLimits {
     }
 }
 
-/// S6.29 q121: the size gate's default, 0 (off: every PUT on the pool's `data_write_direct`) until the 64 MiB..1 GiB
-/// crossover sweep (x86 + arm64, MinIO paired) measures where `O_DIRECT` starts to win; the measured threshold
-/// replaces it. Measured so far (x86 i4i.16xlarge, 13 November 2026, ABBA): PUT 1 GiB c32 direct +5.4 %, PUT 64 MiB
-/// c32 buffered +3.9 %; arm64 i4g.16xlarge even in every PUT cell.
+/// S6.29 q121 (Rob: "ship whatever is fastest"; XO ruling on the rwx4 counted read-out, 13 November 2026): the size
+/// gate's default per architecture, the smallest swept size where every PUT hinted `O_DIRECT` beat every PUT
+/// buffered beyond max(3 %, both arms' spreads) with no larger size slower. rwx4 counted, PUT c32, 4 instance-store
+/// drives, ABBA plus A/A, MinIO paired: x86_64 (i4i.16xlarge) even at 64 MiB (+1.4 %), direct faster from 128 MiB
+/// (+6.2 %) to 1 GiB (+5.9..+7.0 %), so 128 MiB; aarch64 (i4g.16xlarge) even at every size 64 MiB..1 GiB (within
+/// 0.6 %), so 0 (off: every PUT on the pool's `data_write_direct`). Every other architecture is unmeasured and off.
+#[cfg(target_arch = "x86_64")]
+pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 128 << 20;
+/// S6.29 q121: off on every architecture but x86_64 (see the x86_64 definition for the measurement).
+#[cfg(not(target_arch = "x86_64"))]
 pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 0;
 
 /// S6.29 q121: the smallest non-zero size gate: one record (4 MiB), below which every PUT is one record.

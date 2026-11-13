@@ -1391,8 +1391,8 @@ fn s627c_data_write_direct_is_on_by_default() {
     }
 }
 
-/// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine default (off until the sweep
-/// sets it). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine's per-arch default, read back
+/// as the measured number (128 MiB on x86_64, off elsewhere; rwx4 counted). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
 /// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
 /// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
 #[cfg(feature = "data-path")]
@@ -1403,6 +1403,15 @@ fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
     assert_eq!(
         d.direct_min_object_bytes,
         EngineLimits::DEFAULT.direct_min_object_bytes
+    );
+    let measured: u64 = if cfg!(target_arch = "x86_64") {
+        134_217_728
+    } else {
+        0
+    };
+    assert_eq!(
+        d.direct_min_object_bytes, measured,
+        "absent reads back the measured per-arch default"
     );
     for n in [0u64, 4 << 20, 64 << 20, 1 << 30, 5 << 30] {
         let mut v = values("sg-set");
