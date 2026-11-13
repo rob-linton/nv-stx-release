@@ -510,3 +510,54 @@ fn kms2e_ii_a2_a_concurrent_losers_md_conflict_reaches_the_client_retryable() {
     // the forward happened once; nothing was retried behind the client's back
     assert_eq!(f.seen.borrow().len(), 1);
 }
+
+/// DENY (#2250 review M1; SEAM-20 INV-ERR-13): CP-019's `MD_AMBIGUOUS_COMMIT`, rendered as storage renders it (effect
+/// unknown, `reconcile` kind `commit` with the commit identity, operator audience only), never reaches the route's
+/// caller as it is: CP-023 answers `ERR_OUTCOME_UNKNOWN` reconciled by the Idempotency-Key fingerprint, exactly the
+/// answer of an unanswered forward, with no commit kind, no commit identity and not the key itself in the document.
+/// PRESERVE: a refusal whose effect is known (a stale If-Match's `ERR_REVISION_CONFLICT`) still passes through byte
+/// for byte.
+#[test]
+fn deny_an_ambiguous_commit_is_rewritten_to_outcome_unknown_by_the_key_fingerprint() {
+    const COMMIT_ID: &str = "ci_01h00000000000000000000077";
+    let ambiguous = dispatch::problem_response_reconciled(
+        nv_stx_errors::md::MD_AMBIGUOUS_COMMIT,
+        &RID,
+        Some(nv_stx_errors::map::problem::ProblemReconcile {
+            kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+            id: COMMIT_ID.to_owned(),
+        }),
+    )
+    .unwrap();
+    let a: serde_json::Value = serde_json::from_slice(&ambiguous.body).unwrap();
+    assert_eq!(
+        (a["detail_code"].as_str(), a["reconcile"]["kind"].as_str()),
+        (Some("MD_AMBIGUOUS_COMMIT"), Some("commit")),
+        "the fixture is CP-019's operator-only rendering"
+    );
+    let f = Fwd::failing(1, Forwarded::Answered(ambiguous));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["effect"], "unknown");
+    assert_eq!(p["reconcile"]["kind"], "idempotency");
+    assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304");
+    let text = String::from_utf8_lossy(&r.body);
+    assert!(!text.contains(COMMIT_ID), "{text}");
+    assert!(!text.contains("commit\""), "{text}");
+    assert!(!text.contains(KEY), "{text}");
+    // the same answer an unanswered forward gets
+    let u = update_k(
+        &request(NONE, Some(1)),
+        &Authz(Ok(())),
+        &Fwd::failing(1, Forwarded::Unknown),
+    );
+    assert_eq!((r.status, r.body), (u.status, u.body));
+    assert_eq!(f.seen.borrow().len(), 1);
+
+    let stale =
+        dispatch::problem_response(nv_stx_errors::err::ERR_REVISION_CONFLICT, &RID).unwrap();
+    let f = Fwd::failing(1, Forwarded::Answered(stale.clone()));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r, stale);
+}
