@@ -2949,8 +2949,8 @@ pub(crate) mod harness {
         pub(crate) static SNDBUF_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
-    /// A current-thread runtime with every driver.
-    #[cfg(any(feature = "provider-cp-021", feature = "bed-file-identity"))]
+    /// A current-thread runtime with every driver. Every test build has a user: `product_tests::storage_rpc` (S5.6-3a
+    /// slice 1a, every build without `bed-file-identity`, the zero-provider one included) or the bed's `tests`.
     #[allow(clippy::expect_used, reason = "test harness")]
     pub(crate) fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
