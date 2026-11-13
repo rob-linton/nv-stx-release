@@ -558,7 +558,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
     let leaves = if req.leaves.is_empty() {
         Vec::new()
     } else {
-        stage_part_leaves(md, staged, bucket, req.leaves).await?
+        stage_part_leaves(md, req, bucket).await?
     };
     let StagedManifest {
         root: _,
@@ -738,11 +738,40 @@ async fn commit_part_with<Md: MetadataAuthority>(
 /// A leaf that is not staged abandons the part with nothing committed (`IO_CANDIDATE_ABANDONED`).
 async fn stage_part_leaves<Md: MetadataAuthority>(
     md: &Md,
-    staged: &PublishRequest<'_>,
+    req: &PartCommitRequest<'_>,
     bucket: BucketId,
-    leaves: &[CommitId],
 ) -> Result<Vec<InteriorEntry>, NvStxError> {
+    let staged = req.staged;
+    let leaves = req.leaves;
     let scope = MetadataScope::from_verified(staged.ctx, ScopePurpose::ObjectIo)?;
+    // q79 C7 (nv-stx's ruling Q2): the first leaf transaction also commits the part's durable handoff of every leaf it
+    // will stage, so a part whose commit fails or crashes, or that a later upload of its number replaces, leaves CP-017
+    // the event (kind 7); its leaves are unreferenced staging once no part row of the upload names this manifest
+    let mut handoff = {
+        let lease = staged
+            .receipts
+            .first()
+            .map(|r| r.staging_lease_id)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let h = Handoff::PartStagedPages {
+            bucket,
+            key: staged.put.key.clone(),
+            generation: staged.put.generation,
+            upload: req.upload_id,
+            part_number: req.part_number,
+            manifest: staged.manifest_id,
+            lease,
+            leaves: u16::try_from(leaves.len()).map_err(|_| refuse(err::ERR_INTERNAL))?,
+        };
+        let event_id = staged
+            .staged_event_id
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let first = leaves.first().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        Some(
+            gc_handoff::draft(staged.ctx, event_id, *first, staged.committed_at_ns, &h)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        )
+    };
     let mut entries = Vec::with_capacity(leaves.len());
     let mut start = 0u64;
     for (index, (commit, receipts)) in leaves
@@ -788,6 +817,10 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }
+        }
+        if let (Ok(()), Some(ev)) = (&wrote, handoff.take()) {
+            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06)
+            wrote = txn.emit(ev).await.map(|_| ());
         }
         if let Err(e) = wrote {
             let _ = txn.rollback().await;

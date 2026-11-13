@@ -34,6 +34,8 @@ pub(crate) fn commit_big(
 ) -> Result<PartOutcome, NvStxError> {
     let mut staged = case.req(ctx);
     staged.etag = E1.to_vec();
+    // the kind-7 handoff its first leaf transaction commits
+    staged.staged_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x7E; 16]).unwrap());
     block_on(commit_part(
         md,
         &PartCommitRequest {

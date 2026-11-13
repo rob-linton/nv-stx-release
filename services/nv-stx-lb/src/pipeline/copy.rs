@@ -66,8 +66,11 @@ pub(crate) const PART_COPY_LIMIT: u64 = 16 * 4 * 1024 * 1024;
 
 /// Whether an UploadPartCopy of `len` bytes is within the pilot's limits ([`COPY_LIMIT`], [`PART_COPY_LIMIT`]).
 pub(crate) const fn part_copy_fits(len: u64) -> bool {
-    len <= COPY_LIMIT && len <= PART_COPY_LIMIT
+    len <= PART_COPY_LIMIT
 }
+
+// the part limit is the tighter one, so a part within it is within the gathering limit too
+const _: () = assert!(PART_COPY_LIMIT <= COPY_LIMIT);
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 

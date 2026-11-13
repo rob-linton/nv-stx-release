@@ -1899,6 +1899,19 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 }
             }
         }
+        // and the `gc.handoff` event its first leaf transaction commits (kind 7: CP-017 retires the leaves once no part
+        // row names them)
+        let part_staged_event = if leaves.is_empty() {
+            None
+        } else {
+            match ids::mint::<Storage, OutboxEventKind>(&mut self.entropy) {
+                Ok(e) => Some(e),
+                Err(_) => {
+                    let r = internal(PutCheck::Engine);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+            }
+        };
         // WP-D0-11 (e): the IDs of the publication's T1 audit record and of the outbox event carrying it (SEAM-02 0x00A3,
         // 0x0022: the storage kernel's), drawn before anything is published
         // WP-D0-13 task 6: and of the `gc.handoff` events an overwrite, and a chunked PUT's first chunk, commit with
@@ -1948,7 +1961,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
-                staged_event_id: None,
+                staged_event_id: part_staged_event,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
                 // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field

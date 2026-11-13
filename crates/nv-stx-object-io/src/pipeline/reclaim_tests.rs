@@ -2069,6 +2069,180 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
     }
 }
 
+/// q79 C7: one consumer pass over KEY's partition with `live` leases; the pass's outcome.
+fn c7_consume(
+    md: &Mem,
+    ctx: &RequestContext,
+    live: &crate::pipeline::reclaim::LiveLeases,
+) -> Result<crate::pipeline::reclaim::Consumed, NvStxError> {
+    use crate::pipeline::gc_handoff::partition;
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(crate::pipeline::reclaim::consume_handoffs(
+        md,
+        &maintenance(ctx),
+        partition(bucket_ctx().bucket, &key),
+        bucket_ctx().bucket,
+        live,
+        u64::MAX,
+        RETIRED_AT,
+        mint(),
+    ))
+}
+
+/// q79 C7 (nv-stx's SEAM-05 ruling Q2, kind 7 `PartStagedPages`): a multipart part over 16 records hands its staged
+/// leaf pages to CP-017 in its first leaf transaction, and the consumer retires them only once no part row of a live
+/// upload names its manifest, rechecked locked.
+/// - ABANDONED: the part commit fails after its three leaves were staged (a stray page 4): its 40 records retire.
+/// - STORED: the part committed: nothing retires (the upload gate decides it).
+/// - SUPERSEDED: part 1 uploaded again as a one-page part: the first upload's 40 records retire, the new one's stays.
+/// - LIVE LEASE: the part's request still holds its lease: not due, the cursor waits, nothing retires.
+/// - MISMATCH: the part row names the manifest but its leaf page 2 is another page: nothing retires, it is counted,
+///   and the cursor waits.
+#[test]
+fn c7_a_parts_staged_leaf_pages_retire_only_once_no_part_row_names_them() {
+    use crate::pipeline::gc_handoff::Handoff;
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big, leaf_commits};
+    use crate::pipeline::multipart::tests::{E2, create, page_key_in, part_with, seed_bucket};
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::reclaim::{LiveLeases, PART_LEAVES_UNREADABLE};
+    use ProtectionState::{Protected, Retiring};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    for case in [
+        "abandoned",
+        "stored",
+        "superseded",
+        "live lease",
+        "mismatch",
+    ] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let big = big_case();
+        if case == "abandoned" {
+            let stray = crate::pipeline::publication::staged_manifest(
+                &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+            )
+            .unwrap()
+            .page;
+            let k = page_key_in(KEY, big.manifest, 4)
+                .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                .unwrap();
+            let mut body = Vec::new();
+            stray.encode_body(&mut body).unwrap();
+            md.0.lock().unwrap().rows.insert(k, (body, 1));
+            assert_eq!(
+                commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4))
+                    .unwrap_err()
+                    .code(),
+                nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                "harness: the part commit fails after its leaves"
+            );
+        } else {
+            commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).unwrap();
+        }
+        assert!(
+            handoffs(&md, &ctx).iter().any(|(_, _, h)| matches!(
+                h,
+                Handoff::PartStagedPages {
+                    leaves: 3,
+                    part_number: 1,
+                    ..
+                }
+            )),
+            "{case}: the first leaf transaction committed the kind-7 handoff"
+        );
+        if case == "superseded" {
+            // generation 0x26: its record numbers start past part 1's 40
+            part_with(&md, &ctx, 1, (0x26, 0x36), 7, E2).unwrap();
+        }
+        if case == "mismatch" {
+            let k = page_key_in(KEY, big.manifest, 2)
+                .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                .unwrap();
+            let p1 = md.0.lock().unwrap().rows[&page_key_in(KEY, big.manifest, 1)
+                .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                .unwrap()]
+                .0
+                .clone();
+            md.0.lock().unwrap().rows.insert(k, (p1, 9));
+        }
+        let live = LiveLeases::default();
+        let _held = (case == "live lease").then(|| live.hold(big.receipts[0].staging_lease_id));
+        let counted = PART_LEAVES_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed);
+        let done = c7_consume(&md, &ctx, &live);
+        let states: Vec<ProtectionState> = big
+            .receipts
+            .iter()
+            .map(|r| state(&md, &ctx, r.record_id))
+            .collect();
+        let all = |s: ProtectionState| states.iter().all(|x| *x == s);
+        match case {
+            "abandoned" | "superseded" => {
+                assert!(!done.unwrap().stopped, "{case}");
+                assert!(all(Retiring), "{case}: the 40 leaf records retire");
+                if case == "superseded" {
+                    assert_eq!(
+                        state(&md, &ctx, record_of(0x26)),
+                        Protected,
+                        "the new part 1"
+                    );
+                }
+            }
+            "stored" => {
+                assert!(!done.unwrap().stopped);
+                assert!(all(Protected), "stored: nothing retires");
+            }
+            "live lease" => {
+                assert!(done.unwrap().stopped, "not due");
+                assert!(all(Protected));
+            }
+            _ => {
+                assert!(
+                    done.unwrap().stopped,
+                    "mismatch: the cursor waits before it"
+                );
+                assert!(all(Protected), "mismatch: nothing retires");
+                assert!(
+                    PART_LEAVES_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) > counted,
+                    "mismatch: counted"
+                );
+            }
+        }
+    }
+}
+
+/// q79 C7: kind 7 round-trips; a part number outside 1..=10,000 or a leaf count of 0 or above 509 never encodes, and
+/// never decodes (a payload edited to carry one is `None`, never a default).
+#[test]
+fn c7_kind_7_part_staged_pages_round_trips_within_its_bounds() {
+    use crate::pipeline::gc_handoff::Handoff;
+    let h = |part_number: u16, leaves: u16| Handoff::PartStagedPages {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(0x21),
+        upload: nv_stx_types::id::UploadId::from_bytes([0x55; 16]).unwrap(),
+        part_number,
+        manifest: ManifestId::from_bytes([0x81; 16]).unwrap(),
+        lease: nv_stx_types::id::StagingLeaseId::from_bytes([0x4E; 16]).unwrap(),
+        leaves,
+    };
+    for (n, l) in [(1u16, 1u16), (10_000, 509), (7, 80)] {
+        let b = h(n, l).encode().unwrap();
+        assert_eq!(b[1], 7, "kind 7");
+        assert_eq!(Handoff::decode(&b), Some(h(n, l)));
+    }
+    for (n, l) in [(0u16, 3u16), (10_001, 3), (1, 0), (1, 510)] {
+        assert!(h(n, l).encode().is_none(), "{n} {l}");
+        let mut b = h(1, 3).encode().unwrap();
+        let at = b.len() - 2 - 16 - 16 - 2;
+        b[at..at + 2].copy_from_slice(&n.to_be_bytes());
+        let end = b.len() - 2;
+        b[end..].copy_from_slice(&l.to_be_bytes());
+        assert_eq!(Handoff::decode(&b), None, "{n} {l}");
+    }
+}
+
 /// S4.12 M3: names `record` (a data member, its row already published) as member 0 of a k = 1, m = 1 stripe `stripe`
 /// whose descriptor lists `data` as its data member and `parity` as its parity member, and writes the parity's
 /// directory entry (a copy of `record`'s, member 1) and the descriptor row, as an erasure-coded publication would.

@@ -831,6 +831,9 @@ enum Recheck<'a> {
     /// (PR-2) No version of the chunked PUT's generation exists, read locked, so a version commit of that generation
     /// conflicts with the flip instead of publishing over `Retiring` rows.
     Staged(&'a StagedChunks),
+    /// q79 C7: no part row of the upload names the part's manifest, or the upload is aborted, reclaimed or gone; the
+    /// upload and the part row read locked, so a part commit naming the manifest conflicts with the flip.
+    PartPages(&'a PartStagedPages),
 }
 
 impl<'a> Recheck<'a> {
@@ -849,6 +852,10 @@ impl<'a> Recheck<'a> {
                 bucket: c.bucket,
                 key: &c.key,
             },
+            Self::PartPages(p) => Obj {
+                bucket: p.bucket,
+                key: &p.key,
+            },
         }
     }
 
@@ -866,6 +873,7 @@ impl<'a> Recheck<'a> {
                 })
                 .await?
                 .is_none()),
+            Self::PartPages(p) => Ok(!part_names_manifest(txn, p).await?),
         }
     }
 
@@ -879,6 +887,14 @@ impl<'a> Recheck<'a> {
                 bucket_id: c.bucket.as_bytes().to_vec(),
                 key: c.key.as_bytes().to_vec(),
                 generation: c.generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+            Self::PartPages(p) => PublicationMarker {
+                commit_id: commit_id.as_bytes().to_vec(),
+                outcome: MarkerOutcome::Committed as i32,
+                bucket_id: p.bucket.as_bytes().to_vec(),
+                key: p.key.as_bytes().to_vec(),
+                generation: p.generation.as_bytes().to_vec(),
                 expires_after_ns: 0,
             },
         }
@@ -1852,6 +1868,210 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
     Ok(Some(flipped))
 }
 
+/// q79 C7: the leaf pages a multipart part over 16 records staged under `lease`, as its [`Handoff::PartStagedPages`]
+/// names them: pages 1..=`leaves` of `manifest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartStagedPages {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    /// The part's staged generation (its leaves' markers and owners name it).
+    pub generation: InternalGenerationId,
+    pub upload: UploadId,
+    pub part_number: u16,
+    pub manifest: ManifestId,
+    pub lease: StagingLeaseId,
+    pub leaves: u16,
+}
+
+/// q79 C7 (nv-stx's SEAM-05 ruling, 13 November 2026, Q2 as mapped to one part manifest): whether the part's leaves
+/// are still referenced, read locked: the upload (under this key) is `Initiated` or `Completed` and its part row at
+/// `part_number` names `manifest`. A part row cannot change once the upload leaves `Initiated` (a re-upload is refused
+/// then, and an ordered part over 16 records is refused), so a `Completed` upload's Complete listed exactly the
+/// manifest its part row names; an aborted, reclaimed or absent upload references nothing.
+async fn part_names_manifest<T: GuardedTxn>(
+    txn: &mut T,
+    p: &PartStagedPages,
+) -> Result<bool, NvStxError> {
+    let upload = txn
+        .get_for_update::<MultipartUpload>(&MultipartUploadKey {
+            bucket: p.bucket,
+            upload: p.upload,
+        })
+        .await?;
+    let live = upload.is_some_and(|u| {
+        u.record.key == p.key.as_bytes()
+            && (u.record.state == UploadState::Initiated as i32
+                || u.record.state == UploadState::Completed as i32)
+    });
+    if !live {
+        return Ok(false);
+    }
+    let row = txn
+        .get_for_update::<MultipartPart>(&MultipartPartKey {
+            bucket: p.bucket,
+            upload: p.upload,
+            part: p.part_number,
+        })
+        .await?;
+    Ok(row.is_some_and(|r| r.record.staged_manifest_id == p.manifest.as_bytes()))
+}
+
+/// q79 C7: the records of the leaf pages `p` names that are present (a part whose staging stopped part-way staged
+/// fewer), each checked as its own: a level-0 non-root leaf page of this manifest, of that page number and this
+/// namespace. A page that is not is `ERR_INTERNAL`.
+async fn part_page_records<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    p: &PartStagedPages,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    let obj = Recheck::PartPages(p).obj();
+    let own = (
+        scope.tenant_id().map(|t| *t.as_bytes()),
+        scope.namespace_id().map(|n| *n.as_bytes()),
+    );
+    let mut out = Vec::new();
+    for n in 1..=u32::from(p.leaves) {
+        let Some(page) = txn
+            .get::<ManifestPageBody>(&obj.page(p.manifest, n))
+            .await?
+        else {
+            continue;
+        };
+        let d = decode_manifest_page(page.record.as_bytes(), AuthTagPolicy::Absent)
+            .map_err(|_| bad())?;
+        if d.root
+            || d.assembly
+            || d.page_level != 0
+            || d.page_number != n
+            || d.manifest_id != *p.manifest.as_bytes()
+            || own != (Some(d.tenant_id), Some(d.namespace_id))
+        {
+            return Err(bad());
+        }
+        let Entries::Leaf(leaves) = &d.entries else {
+            return Err(bad());
+        };
+        for l in leaves {
+            out.push(RecordId::from_bytes(l.record_id).map_err(|_| bad())?);
+        }
+    }
+    Ok(out)
+}
+
+/// q79 C7 (nv-stx's condition (ii) as a consumer check): a part row names `p.manifest`, so its root (page 0) must list
+/// exactly pages 1..=`leaves`, each with the SHA-256 of the page stored. Anything else is an integrity mismatch:
+/// nothing is retired, it is warned and counted ([`PART_LEAVES_UNREADABLE`]), and the handoff stays for a later pass.
+async fn referenced_part_is_whole<T: GuardedTxn>(
+    txn: &mut T,
+    p: &PartStagedPages,
+) -> Result<bool, NvStxError> {
+    let obj = Recheck::PartPages(p).obj();
+    let mismatch = |why: &'static str| {
+        PART_LEAVES_UNREADABLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            origin = ORIGIN,
+            upload = ?p.upload.as_bytes(),
+            part_number = p.part_number,
+            why,
+            "io.reclaim: a part row names staged leaf pages its root does not match; nothing retired"
+        );
+        Ok(false)
+    };
+    let Some(root) = txn
+        .get::<ManifestPageBody>(&obj.page(p.manifest, 0))
+        .await?
+    else {
+        return mismatch("no root page");
+    };
+    let Ok(root) = decode_manifest_page(root.record.as_bytes(), AuthTagPolicy::Absent) else {
+        return mismatch("root does not decode");
+    };
+    let Entries::Interior(es) = &root.entries else {
+        return mismatch("root is not an Interior page");
+    };
+    if es.len() != usize::from(p.leaves) {
+        return mismatch("leaf count");
+    }
+    for (i, e) in es.iter().enumerate() {
+        let n = u32::try_from(i).ok().and_then(|i| i.checked_add(1));
+        let Some(page) = txn
+            .get::<ManifestPageBody>(&obj.page(p.manifest, e.child_page_number))
+            .await?
+        else {
+            return mismatch("leaf page missing");
+        };
+        if Some(e.child_page_number) != n || sha256(page.record.as_bytes()) != e.child_sha256 {
+            return mismatch("leaf page digest");
+        }
+    }
+    Ok(true)
+}
+
+/// q79 C7 (nv-stx's SEAM-05 ruling Q2): marks the records of the leaf pages a multipart part over 16 records staged
+/// `Retiring` at `now_ms` once they are unreferenced staging: no request of this process holds the part's lease, and
+/// (rechecked locked in each flip transaction) no part row of a live upload names its manifest. `None` while the lease
+/// is live (the part may still commit: the caller waits); `Some(0)` for a part whose row names the manifest (the
+/// upload-level gate decides it, walking its root); otherwise the rows flipped.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), a damaged leaf page, and a part row naming leaves its
+/// root does not match (`ERR_INTERNAL`: counted, nothing retired, the cursor waits before it).
+pub async fn retire_part_pages<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartStagedPages,
+    live: &LiveLeases,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    if live.is_live(p.lease) {
+        return Ok(None);
+    }
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if part_names_manifest(&mut txn, p).await? {
+                return if referenced_part_is_whole(&mut txn, p).await? {
+                    Ok(None)
+                } else {
+                    Err(refuse(err::ERR_INTERNAL))
+                };
+            }
+            part_page_records(&mut txn, scope, p).await.map(Some)
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Some(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            None => return Ok(Some(0)),
+        }
+    };
+    let flipped = flip(
+        md,
+        scope,
+        &records,
+        now_ms,
+        &mut mint,
+        Recheck::PartPages(p),
+    )
+    .await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: an unreferenced multipart part's staged leaf records are retiring"
+        );
+    }
+    Ok(Some(flipped))
+}
+
 /// (PR-2) The consumer ID of CP-017's persisted outbox cursor rows (OutboxConsumer `0x72`, one per partition).
 pub const RECLAIM_CONSUMER: &str = "cp017.reclaim";
 /// The key part of the publication marker a cursor advance commits under (SEAM-20 INV-ERR-13).
@@ -2021,6 +2241,29 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     chunks,
                 };
                 retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
+            }
+            // q79 C7: a part over 16 records' staged leaf pages
+            Handoff::PartStagedPages {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                lease,
+                leaves,
+            } => {
+                let p = PartStagedPages {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    lease,
+                    leaves,
+                };
+                retire_part_pages(md, scope, &p, live, now_ms, &mut mint).await
             }
         };
         handoffs += 1;
