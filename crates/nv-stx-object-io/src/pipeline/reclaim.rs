@@ -1767,7 +1767,11 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
 ) -> Result<Vec<DeadSegment>, NvStxError> {
+    // S6.28 P3 measurement (XO GO of 13 November 2026): the scan's cost per pass, logged below
+    let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
+    let scan_ms = scan_started.elapsed().as_millis();
+    let records_scanned: usize = segments.iter().map(|s| s.records.len()).sum();
     let floor = reclaim_floor(scope);
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -1842,8 +1846,11 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         // a record seen present (it committed) or gone (unlinked) leaves the clock; the rest keep their first sighting
         o.clock.keep_only(&absent);
     }
-    tracing::debug!(
+    // S6.28 P3: INFO, so a bench reads every pass's scan size and time (one line per allocation per pass)
+    tracing::info!(
         scanned,
+        records_scanned,
+        scan_ms,
         proposed = out.len(),
         origin = ORIGIN,
         "io.reclaim: sweep planned"

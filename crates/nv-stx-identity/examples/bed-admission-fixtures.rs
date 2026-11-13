@@ -11,10 +11,14 @@
 //!   --trust-domain dev-bed --cluster-id <32 hex> --member-key <path, PKCS#8 DER, created 0600 if absent> \
 //!   --signers-out <path> --decision lb:<lb cert, PEM or DER>:<out> --decision storage:<cert>:<out> \
 //!   [--node lb=<nd_...>] [--node storage=<nd_...>] [--instance storage:<32 hex>] \
-//!   --now-ms "$(date +%s%3N)" [--audience peers]... [--ttl-s 86400]
+//!   --now-ms "$(date +%s%3N)" [--audience peers]... [--audience-for storage=kms]... [--ttl-s 86400]
 //! ```
 //!
 //! The issue time is an argument: the tool reads no clock (SEAM-06), and the bed passes its own.
+//!
+//! `--audience` lists every decision's audiences (`peers` when none is given). `--audience-for <role>=<a>` adds `a` to
+//! that role's decisions only, so a bed that runs the colocated KMS gives storage's decision `kms` beside `peers`
+//! (WP-M0-20 task 4c) while the lb's keeps `peers` alone.
 //!
 //! `--node` sets a decision's `node_id` to the bed's seeded node. Storage takes the lb peer's node, and its own, from the
 //! verified decision and matches it against the bed's `assignments[]` and `holders[]`, so a random node there is
@@ -65,8 +69,23 @@ struct Args {
     /// `--instance <role>:<32 hex>` (slice 1c): that role's decision key 39. A role without one carries no key 39.
     instances: Vec<(u64, [u8; 16])>,
     audience: Vec<String>,
+    /// `--audience-for <role>=<a>`: audiences added to that role's decisions only.
+    role_audience: Vec<(u64, String)>,
     ttl_s: u64,
     now_ms: u64,
+}
+
+impl Args {
+    /// The audiences of `role`'s decisions: every `--audience`, then that role's `--audience-for`, each once.
+    fn audience_of(&self, role: u64) -> Vec<String> {
+        let mut out = self.audience.clone();
+        for (r, a) in &self.role_audience {
+            if *r == role && !out.contains(a) {
+                out.push(a.clone());
+            }
+        }
+        out
+    }
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -74,7 +93,7 @@ fn usage(msg: &str) -> ExitCode {
     eprintln!(
         "usage: --trust-domain dev-<id> --cluster-id <32 hex> --member-key <path> --signers-out <path> \
          --decision <lb|storage>:<cert>:<out> [--decision ...] [--node <lb|storage>=<nd_...>]... \
-         [--instance <lb|storage>:<32 hex>]... --now-ms <unix ms> [--audience <a>]... [--ttl-s <n>]"
+         [--instance <lb|storage>:<32 hex>]... --now-ms <unix ms> [--audience <a>]... [--audience-for <lb|storage>=<a>]... [--ttl-s <n>]"
     );
     ExitCode::from(2)
 }
@@ -129,6 +148,7 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut nodes: Vec<(u64, [u8; 16])> = Vec::new();
     let mut instances: Vec<(u64, [u8; 16])> = Vec::new();
     let mut audience = Vec::new();
+    let mut role_audience = Vec::new();
     let mut ttl_s = 86_400;
     let mut now_ms = None;
     while let Some(flag) = it.next() {
@@ -139,6 +159,17 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--member-key" => key = Some(val()?),
             "--signers-out" => signers = Some(val()?),
             "--audience" => audience.push(val()?),
+            "--audience-for" => {
+                let v = val()?;
+                let (role, a) = v
+                    .split_once('=')
+                    .ok_or("--audience-for: <lb|storage>=<audience>")?;
+                let role = role_code(role).ok_or("--audience-for: role must be lb or storage")?;
+                if a.is_empty() {
+                    return Err("--audience-for: an empty audience".into());
+                }
+                role_audience.push((role, a.to_owned()));
+            }
             "--ttl-s" => ttl_s = val()?.parse().map_err(|_| "--ttl-s: an integer")?,
             "--now-ms" => now_ms = Some(val()?.parse().map_err(|_| "--now-ms: an integer")?),
             "--decision" => {
@@ -199,6 +230,7 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         nodes,
         instances,
         audience,
+        role_audience,
         ttl_s,
         now_ms: now_ms.ok_or("--now-ms is required (the tool reads no clock)")?,
     })
@@ -300,7 +332,7 @@ fn run(a: &Args) -> Result<(), String> {
                 verifier: (member_id, "bed-fixture".to_owned()),
                 issued_at_ms: now,
                 not_after_ms: now.saturating_add(a.ttl_s.saturating_mul(1000)),
-                audience: a.audience.clone(),
+                audience: a.audience_of(*role),
                 mode: DecisionMode::Development,
                 extensions: Vec::new(),
                 separation: Separation::Host,
@@ -329,7 +361,7 @@ fn run(a: &Args) -> Result<(), String> {
         .map_err(|e| format!("{out}: {e}"))?;
         // the same check the lb runs at load (§3.15a), for every listed audience
         let never = |_: &[u8; 16], _: u64| false;
-        for aud in &a.audience {
+        for aud in &a.audience_of(*role) {
             let ctx = VerifyContext {
                 trust_domain: signers.trust_domain(),
                 cluster_id: *signers.cluster_id(),
@@ -406,6 +438,7 @@ mod tests {
             nodes: Vec::new(),
             instances: Vec::new(),
             audience: vec!["peers".to_owned()],
+            role_audience: Vec::new(),
             ttl_s: 3600,
             now_ms: NOW,
         }
@@ -540,6 +573,59 @@ mod tests {
         };
         assert_eq!(adm_of(&st_out, st_spki), *adm.as_bytes());
         assert_ne!(adm_of(&lb_out, lb_spki), *adm.as_bytes());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--audience-for storage=kms` (WP-M0-20 task 4c): storage's decision verifies for `peers` and `kms`; the lb's in
+    /// the same run keeps `peers` alone and is refused for `kms`. DENY: a malformed flag is a usage error.
+    #[test]
+    fn audience_for_adds_an_audience_to_one_role() {
+        let dir = scratch("aud");
+        let (lb, lb_spki) = cert(&dir, "lb");
+        let (st, st_spki) = cert(&dir, "storage");
+        let lb_out = dir.join("lb.cose").display().to_string();
+        let st_out = dir.join("storage.cose").display().to_string();
+        let mut a = args(
+            &dir,
+            "dev-bed",
+            vec![(2, lb, lb_out.clone()), (3, st, st_out.clone())],
+        );
+        let parsed = parse_from(argv(&["--audience-for", "storage=kms"])).unwrap();
+        assert_eq!(parsed.role_audience, vec![(3, "kms".to_owned())]);
+        a.role_audience = parsed.role_audience;
+        run(&a).unwrap();
+        let signers = decode_admission_signers(&fs::read(&a.signers_out).unwrap()).unwrap();
+        let keys = signers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let verifies = |out: &str, spki: [u8; 32], audience: &str| {
+            let ctx = VerifyContext {
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
+                audience,
+                expected_kind: DecisionKind::Service,
+                now_ms: NOW + 1,
+                member_keys: &keys,
+                require_production: false,
+                is_revoked: &never,
+                presented_spki_sha256: Some(spki),
+            };
+            verify_decision(&fs::read(out).unwrap(), &ctx).is_ok()
+        };
+        assert!(verifies(&st_out, st_spki, "peers"));
+        assert!(verifies(&st_out, st_spki, "kms"));
+        assert!(verifies(&lb_out, lb_spki, "peers"));
+        assert!(
+            !verifies(&lb_out, lb_spki, "kms"),
+            "the lb's decision is unchanged"
+        );
+        for extra in [
+            vec!["--audience-for", "storage"],
+            vec!["--audience-for", "agent=kms"],
+            vec!["--audience-for", "storage="],
+            vec!["--audience-for"],
+        ] {
+            assert!(parse_from(argv(&extra)).is_err(), "{extra:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

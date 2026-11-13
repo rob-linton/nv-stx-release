@@ -19,9 +19,10 @@ use nv_stx_metadata::records::publication::{
     ObjectVersion, ObjectVersionOrder, PolicyStripe, PublicationMarker, Representation,
     VersionReleaseRow, decode_body, decode_object_head, encode_body,
 };
-use nv_stx_types::id::{PackageId, ReleaseId};
-use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::id::{BindingId, PackageId, ReceiptId, ReleaseId};
+use nv_stx_types::processing::{EvidenceState, ReceiptRef, ReleaseState};
 use nv_stx_types::{ArtifactDigest, Cbe, ProviderAttachment, ProviderRef};
+use prost::Message;
 use std::path::PathBuf;
 
 struct Fixture {
@@ -784,4 +785,218 @@ fn schema_ids_match_the_generated_registry() {
             || (r.2 >> 8 == 0x12 && r.1 == 0x90);
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
+}
+
+// ---- S3.3 (WP-D2-03): R6, required_receipts are strict SEAM-16 ReceiptRef v1 entries (OD-EXT-02 default (a)) ----
+
+/// A ref to receipt `[r; 16]` by binding `[0xB1; 16]` on hook 0x0006, with `evidence` and an expiry.
+fn rref(r: u8, evidence: EvidenceState) -> ReceiptRef {
+    ReceiptRef {
+        receipt: ReceiptId::from_bytes([r; 16]).unwrap(),
+        binding: BindingId::from_bytes([0xB1; 16]).unwrap(),
+        hook: 0x0006,
+        evidence,
+        expires_at_ms: Some(1_793_664_000_000),
+    }
+}
+
+/// A Released row at generation 4 carrying `refs` in the given order.
+fn with_refs(refs: &[ReceiptRef]) -> VersionReleaseRow {
+    VersionReleaseRow {
+        required_receipts: refs.iter().map(ReceiptRef::to_bytes).collect(),
+        ..release()
+    }
+}
+
+/// Refused by the writer (`encode_body`) and by the reader (`decode_body` of the same bytes laid without the check).
+fn refused_both_ways(r: &VersionReleaseRow) {
+    assert!(
+        matches!(encode_body(r), Err(MdCodecError::ValueMalformed(_))),
+        "writer accepted {r:?}"
+    );
+    assert!(
+        matches!(
+            decode_body::<VersionReleaseRow>(&r.encode_to_vec()),
+            Err(MdCodecError::ValueMalformed(_))
+        ),
+        "reader accepted {r:?}"
+    );
+}
+
+// PRESERVE: a row with refs round-trips through the writer and the reader, and receipt_refs() reads them back; the
+// empty set (every ungated publication) is still accepted
+#[test]
+fn release_row_with_receipt_refs_round_trips() {
+    let refs = [
+        rref(1, EvidenceState::Clean),
+        ReceiptRef {
+            expires_at_ms: None,
+            ..rref(2, EvidenceState::Clean)
+        },
+    ];
+    let row = with_refs(&refs);
+    let bytes = encode_body(&row).unwrap();
+    let back: VersionReleaseRow = decode_body(&bytes).unwrap();
+    assert_eq!(back, row);
+    assert_eq!(back.receipt_refs().unwrap(), refs.to_vec());
+    let empty = VersionReleaseRow {
+        binding_set_generation: 0,
+        ..release()
+    };
+    assert_eq!(
+        decode_body::<VersionReleaseRow>(&encode_body(&empty).unwrap()).unwrap(),
+        empty
+    );
+    assert_eq!(empty.receipt_refs().unwrap(), vec![]);
+}
+
+// DENY: a malformed entry refuses the whole row on both paths, and receipt_refs() returns the error, never the good
+// entries before it
+#[test]
+fn deny_release_row_with_a_bad_ref_entry() {
+    let good = rref(1, EvidenceState::Clean).to_bytes();
+    let mut bad_version = rref(2, EvidenceState::Clean).to_bytes();
+    bad_version[0] = 0x02;
+    let mut evidence_0 = rref(2, EvidenceState::Clean).to_bytes();
+    evidence_0[39] = 0;
+    let mut wrong_kind = rref(2, EvidenceState::Clean).to_bytes();
+    wrong_kind[1..3].copy_from_slice(&0x0043u16.to_be_bytes());
+    for bad in [
+        good[..48].to_vec(),
+        [good.clone(), vec![0]].concat(),
+        bad_version,
+        evidence_0,
+        wrong_kind,
+        b(0x52, 16),
+    ] {
+        let row = VersionReleaseRow {
+            required_receipts: vec![good.clone(), bad],
+            ..release()
+        };
+        refused_both_ways(&row);
+        assert!(matches!(
+            row.receipt_refs(),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+}
+
+// DENY: a duplicate receipt ID and an unsorted set are refused (one canonical order: ascending receipt ID bytes)
+#[test]
+fn deny_release_row_with_a_duplicate_or_unsorted_set() {
+    refused_both_ways(&with_refs(&[
+        rref(1, EvidenceState::Clean),
+        rref(1, EvidenceState::Clean),
+    ]));
+    refused_both_ways(&with_refs(&[
+        rref(2, EvidenceState::Clean),
+        rref(1, EvidenceState::Clean),
+    ]));
+    // PRESERVE: the same two refs in ascending order are accepted
+    assert!(
+        encode_body(&with_refs(&[
+            rref(1, EvidenceState::Clean),
+            rref(2, EvidenceState::Clean)
+        ]))
+        .is_ok()
+    );
+}
+
+// DENY: 33 entries; PRESERVE: 32
+#[test]
+fn deny_release_row_with_33_refs() {
+    let refs: Vec<_> = (1..=33).map(|r| rref(r, EvidenceState::Clean)).collect();
+    refused_both_ways(&with_refs(&refs));
+    assert!(encode_body(&with_refs(&refs[..32])).is_ok());
+}
+
+// DENY: refs without a binding-set generation
+#[test]
+fn deny_release_row_with_refs_at_generation_0() {
+    refused_both_ways(&VersionReleaseRow {
+        binding_set_generation: 0,
+        ..with_refs(&[rref(1, EvidenceState::Clean)])
+    });
+}
+
+// DENY: Released while a counted receipt is not Clean (each non-Clean evidence state)
+#[test]
+fn deny_released_with_a_non_clean_ref() {
+    for e in [
+        EvidenceState::Pending,
+        EvidenceState::Malicious,
+        EvidenceState::Indeterminate,
+        EvidenceState::Error,
+        EvidenceState::Expired,
+    ] {
+        refused_both_ways(&with_refs(&[rref(1, EvidenceState::Clean), rref(2, e)]));
+        // PRESERVE: the same refs under a non-Released state (here Denied) are accepted
+        assert!(
+            encode_body(&VersionReleaseRow {
+                release_state: 3,
+                ..with_refs(&[rref(1, EvidenceState::Clean), rref(2, e)])
+            })
+            .is_ok()
+        );
+    }
+}
+
+// ALLOW: Released with every ref Clean passes check
+#[test]
+fn allow_released_with_every_ref_clean() {
+    let row = with_refs(&[rref(1, EvidenceState::Clean), rref(2, EvidenceState::Clean)]);
+    assert!(row.check().is_ok());
+    assert!(encode_body(&row).is_ok());
+}
+
+// Bound: 32 entries at the maximum entry length (expiry present), with every other field at its longest varint, fit
+// the family-0x81 value bound in a full MD value (§3.5 header and CRC included)
+#[test]
+fn the_32_ref_max_release_row_fits_the_value_bound() {
+    use nv_stx_metadata::key::{DomainClass, KeyBuf, read_header};
+    use nv_stx_metadata::value::{
+        MAX_VALUE_LEN, ValueHeader, ValueProtection, encode_value, max_value_len,
+    };
+    let refs: Vec<_> = (1..=32)
+        .map(|r| ReceiptRef {
+            expires_at_ms: Some(u64::MAX),
+            ..rref(r, EvidenceState::Clean)
+        })
+        .collect();
+    assert!(refs.iter().all(|r| r.to_bytes().len() == 49));
+    let row = VersionReleaseRow {
+        release_state: 1,
+        required_receipts: refs.iter().map(ReceiptRef::to_bytes).collect(),
+        binding_set_generation: u64::MAX,
+        changed_at_ns: i64::MIN,
+    };
+    let body = encode_body(&row).unwrap();
+    // 32 x (tag 1 + length 1 + 49) + state 2 + generation 11 + changed_at_ns 11
+    assert_eq!(body.len(), 1_656);
+    let (t, n) = ([0x11; 16], [0x22; 16]);
+    let key = read_header(KeyBuf::namespace(&t, &n, 0x81).unwrap().as_bytes())
+        .unwrap()
+        .0;
+    let value = encode_value(
+        &key,
+        &ValueHeader {
+            domain: DomainClass::Namespace,
+            family: 0x81,
+            protection: ValueProtection::None,
+            schema_id: VersionReleaseRow::SCHEMA_ID,
+            schema_version: 1,
+            flags: 0,
+            owner_tenant: t,
+            owner_namespace: n,
+            record_revision: u64::MAX,
+            required_caps: vec![],
+            ext: vec![],
+        },
+        &body,
+    )
+    .unwrap();
+    // fixed header 54 + ext length 4 + body length 4 + body + CRC 4
+    assert_eq!(value.len(), 1_722);
+    assert_eq!(max_value_len(&key), MAX_VALUE_LEN);
+    assert!(value.len() <= MAX_VALUE_LEN);
 }
