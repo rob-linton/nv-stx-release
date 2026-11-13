@@ -76,6 +76,8 @@ struct Launcher {
     #[allow(clippy::type_complexity)]
     next: Mutex<Vec<Option<([u8; 32], Vec<Result<GateOutcome, ExtError>>)>>>,
     kills: Mutex<Vec<(i32, Arc<AtomicBool>)>>,
+    /// The settings each launch was given, in order.
+    configs: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Launcher {
@@ -89,8 +91,16 @@ impl Launcher {
 }
 
 impl WorkerLauncher for Arc<Launcher> {
-    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+    fn launch(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+    ) -> Result<Box<dyn LiveWorker>, ExtError> {
         self.launches.fetch_add(1, Ordering::SeqCst);
+        self.configs
+            .lock()
+            .unwrap()
+            .push(config.settings_json.clone());
         let script = {
             let mut n = self.next.lock().unwrap();
             if n.is_empty() {
@@ -115,6 +125,47 @@ impl WorkerLauncher for Arc<Launcher> {
 fn supervisor() -> (Arc<Launcher>, WorkerSupervisor<Arc<Launcher>>) {
     let l = Arc::new(Launcher::default());
     (l.clone(), WorkerSupervisor::new(l))
+}
+
+/// S4.23 slice 1b: each launch gets the binding's settings; a worker serves only the settings it was launched with, so
+/// other settings under the same key start a fresh one (and the same settings keep it). A gate launches with `{}`.
+#[test]
+fn s423_a_worker_is_launched_with_its_bindings_settings_and_only_serves_them() {
+    let (l, s) = supervisor();
+    let object = ObservedObject {
+        bucket: b"b",
+        key: b"in/a",
+        size: 1,
+        content_type: b"",
+        user_metadata: &[],
+    };
+    let a = BindingConfigOffer {
+        settings_json: br#"{"key_prefix":"in/"}"#.to_vec(),
+    };
+    let b = BindingConfigOffer {
+        settings_json: br#"{"key_prefix":"out/"}"#.to_vec(),
+    };
+    let hook = HookId::from_name("object.committed").unwrap();
+    // the fake answers observe with its default (no event wire); the launches are what is checked
+    let _ = s.observe_configured(&key(1), &a, hook, object, DEADLINE, None);
+    let _ = s.observe_configured(&key(1), &a, hook, object, DEADLINE, None);
+    assert_eq!(
+        l.launches.load(Ordering::SeqCst),
+        1,
+        "same settings: same worker"
+    );
+    let _ = s.observe_configured(&key(1), &b, hook, object, DEADLINE, None);
+    assert_eq!(
+        l.launches.load(Ordering::SeqCst),
+        2,
+        "other settings: a fresh worker"
+    );
+    assert!(l.killed(100), "the first settings' worker was ended");
+    let _ = s.gate(&key(1), self::hook(), view(&[]), DEADLINE);
+    assert_eq!(
+        *l.configs.lock().unwrap(),
+        vec![a.settings_json, b.settings_json, b"{}".to_vec()]
+    );
 }
 
 #[test]

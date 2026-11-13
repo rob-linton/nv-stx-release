@@ -69,7 +69,8 @@ use nv_stx_identity::tls::mgmt::{KeyStoreTlsKey, MgmtPin};
 use nv_stx_identity::tls::verifier_api::{VerifierServerCheck, verifier_api_client_config};
 use nv_stx_identity::verifier_rpc::{
     FrameHeader, GetRevocationSnapshotRequest, HEADER_LEN, Message, OpenChallengeRequest,
-    ServiceAdmissionRequest, WatchRevocationsRequest, decode_body, encode_frame,
+    ServiceAdmissionRequest, ServiceAdmissionResponse, WatchRevocationsRequest, decode_body,
+    encode_frame,
 };
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::NodeId;
@@ -978,4 +979,156 @@ async fn connect_as(
     TlsConnector::from(Arc::new(cfg))
         .connect(ServerName::try_from("verifier.invalid").unwrap(), tcp)
         .await
+}
+
+/// WP-D3-17 L2a, on the real binary with `--service-ttl-ms 6000` (operator ruling q122; the lead's ruling on the
+/// supersede finding). ALLOW: a service decision lives exactly its TTL (the device decision and the leaf outlive it);
+/// a renewal of the same key past the retry window (half the lifetime) is a new decision, and the feed then still
+/// accepts the previous one (no supersede on renewal), both verifying through a consumer's view. DENY: a new key for the
+/// same (node, role) supersedes both earlier decisions (`ID_ADMISSION_REVOKED` through the view), while the new one
+/// verifies.
+#[test]
+fn l2a_a_renewal_of_the_same_key_supersedes_nothing_and_a_new_key_does() {
+    const TTL_MS: u64 = 6_000;
+    let base = std::env::temp_dir().join(format!("nvstx-verifier-l2a-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let _tmp = Tmp(base.clone());
+    let root = DevRoot::create(&base.join("dev-root"), IssueTime(now_s())).unwrap();
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = Card::new(&base.join("host"), [0x11; 16]);
+    let assoc = base.join("associations");
+    fs::write(
+        &assoc,
+        format!(
+            "{} {} 1\n{} {} 1\n",
+            card.node.to_text(),
+            card.pin.fingerprint.display(),
+            host.node.to_text(),
+            host.pin.fingerprint.display(),
+        ),
+    )
+    .unwrap();
+    let run_file = base.join("serve.run");
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_nv-stx-verifier"))
+            .arg("serve")
+            .arg("--dir")
+            .arg(base.join("dev-root"))
+            .arg("--node")
+            .arg(host.node.to_text())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--associations")
+            .arg(&assoc)
+            .arg("--run-file")
+            .arg(&run_file)
+            .args(["--service-ttl-ms", &TTL_MS.to_string()])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut s = connect(&run, &root, &card).await.unwrap();
+        let challenge = call(&mut s, 1, &open(card.node_bytes())).await.unwrap();
+        let Message::Decision(d) = call(&mut s, 2, &bundle(&card, &challenge)).await.unwrap()
+        else {
+            panic!("expected a device decision");
+        };
+        let members = [MemberKey {
+            member_id: run.member_id,
+            public_key: &run.member_public,
+        }];
+        let cluster = *dev_cluster(&card.node).unwrap().as_bytes();
+        let device_ctx = VerifyContext {
+            trust_domain: &run.trust_domain,
+            cluster_id: cluster,
+            audience: "svc-issuer",
+            expected_kind: DecisionKind::Device,
+            now_ms: now_s() * 1000,
+            member_keys: &members,
+            require_production: false,
+            is_revoked: &never_revoked,
+            presented_spki_sha256: None,
+        };
+        let device = verify_decision(&d.decision, &device_ctx).unwrap().decision;
+        let device_id = device.common.admission_id;
+        let mut a = connect_as(&run, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let st = ServiceRole::Storage;
+        let ask = |key: &ServiceKey| {
+            Message::ServiceAdmission(ServiceAdmissionRequest {
+                service_key: key.point(),
+                pop: key.pop(&run.trust_domain, &card.node, st, &device_id, 1),
+                role: u64::from(st.code()),
+                qualifier: String::new(),
+                device_decision: d.decision.clone(),
+                config_generation: 1,
+            })
+        };
+        let admitted = |m: Message| match m {
+            Message::ServiceDecision(sd) => sd,
+            other => panic!("expected a service decision, got {other:?}"),
+        };
+        let verify_in = |view: &RevocationView, sd: &ServiceAdmissionResponse| {
+            let leaf = CertificateDer::from(sd.chain[0].clone());
+            let ctx = VerifyContext {
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: now_s() * 1000,
+                presented_spki_sha256: Some(leaf_spki_sha256(leaf.as_ref()).unwrap()),
+                ..device_ctx
+            };
+            view.verify_decision(&sd.decision, &ctx)
+        };
+        let snapshot = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+        let feed_of = |m: Message| match m {
+            Message::RevocationFeed(f) => f.feed,
+            other => panic!("expected a feed message, got {other:?}"),
+        };
+        let view_now = |m: Message| {
+            let mut v = RevocationView::new(&run.trust_domain, run.feed_cluster);
+            v.apply(&feed_of(m), &members).unwrap();
+            v
+        };
+        let k = ServiceKey::new();
+        let first = admitted(call(&mut a, 1, &ask(&k)).await.unwrap());
+        let v1 = verify_in(&view_now(call(&mut a, 2, &snapshot).await.unwrap()), &first)
+            .expect("the first decision verifies");
+        // ALLOW: the TTL, never past the device decision (72 h) or the leaf (72 h)
+        assert_eq!(
+            v1.decision.common.not_after_ms - v1.decision.common.issued_at_ms,
+            TTL_MS
+        );
+        assert!(device.common.not_after_ms > v1.decision.common.not_after_ms);
+        // past the retry window (half the lifetime): a renewal of the same key
+        tokio::time::sleep(Duration::from_millis(TTL_MS / 2 + 200)).await;
+        let second = admitted(call(&mut a, 3, &ask(&k)).await.unwrap());
+        assert_ne!(
+            second.decision, first.decision,
+            "a renewal is a new decision"
+        );
+        let view = view_now(call(&mut a, 4, &snapshot).await.unwrap());
+        // ALLOW: no supersede on renewal: the previous decision still verifies through the feed, as the new one does
+        verify_in(&view, &first).expect("the renewed key's previous decision is not superseded");
+        let v2 = verify_in(&view, &second).expect("the renewal verifies");
+        assert!(v2.decision.common.generation > v1.decision.common.generation);
+        // DENY: a new key for the same (node, role) supersedes both earlier decisions
+        let third = admitted(call(&mut a, 5, &ask(&ServiceKey::new())).await.unwrap());
+        let view = view_now(call(&mut a, 6, &snapshot).await.unwrap());
+        for (what, sd) in [("first", &first), ("second", &second)] {
+            assert_eq!(
+                verify_in(&view, sd).unwrap_err(),
+                DecisionError::Revoked,
+                "{what}"
+            );
+        }
+        verify_in(&view, &third).expect("the new key's decision verifies");
+    });
 }

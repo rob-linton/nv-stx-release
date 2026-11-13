@@ -2749,18 +2749,24 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
         cap_key: nv_stx_auth::capability::SessionCapKey,
         permit_key: PermitKey,
         (instance_id, instance_generation): ([u8; 16], u64),
+        own: Option<(LocalService, [u8; 16])>,
     ) -> Option<Box<dyn ExecConn>> {
         let lb_node = *lb.service.node.as_bytes();
         let peer = authorized_peer(lb.service, &lb.namespaces, |node| {
             self.source.assigned_namespaces(node)
         });
+        // WP-D3-17 L2: the session's worker runs under the decision its HELLO_ACK presented, so the lb's capabilities
+        // bound to that admission are current here after storage's decision was refreshed; never another issuer
+        let (service, device_context_digest) = own
+            .filter(|(s, _)| s.issuer == self.service.issuer)
+            .unwrap_or((self.service, self.device_context_digest));
         let local = LocalExec {
             instance: InstanceRef {
                 id: InstanceId::from_bytes(instance_id).ok()?,
                 generation: nv_stx_types::generation::InstanceGeneration::new(instance_generation)?,
             },
-            service: self.service,
-            device_context_digest: self.device_context_digest,
+            service,
+            device_context_digest,
         };
         let mut session = ExecSession::new(SessionParts {
             peer,
