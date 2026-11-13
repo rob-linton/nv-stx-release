@@ -262,6 +262,9 @@ impl Drop for LeaseHold<'_> {
     }
 }
 
+/// A record's copy in one segment: (record ID, segment ID).
+type MovedAt = ([u8; 16], [u8; 16]);
+
 /// (PR-2; the XO's safety condition 2) When each row-less record was first seen absent, in this process's memory only.
 /// A record's first sighting is always the sweep's own `now`, never a persisted or earlier time, so a restart starts every
 /// grace again. Only records seen absent in the latest pass are kept.
@@ -271,7 +274,7 @@ pub struct OrphanClock {
     /// S4.3 slice 2: when each (record, segment) was first seen moved: the record's row names a copy elsewhere (a
     /// compaction switched it), so the bytes in this segment are a stale copy. Keyed by the segment too, so a copy left
     /// by a failed switch and the source of a later successful one never share a sighting.
-    first_moved: Mutex<HashMap<([u8; 16], [u8; 16]), u64>>,
+    first_moved: Mutex<HashMap<MovedAt, u64>>,
 }
 
 impl OrphanClock {
@@ -291,7 +294,7 @@ impl OrphanClock {
             .copied()
     }
 
-    fn keep_moved(&self, seen: &HashSet<([u8; 16], [u8; 16])>) {
+    fn keep_moved(&self, seen: &HashSet<MovedAt>) {
         if let Ok(mut m) = self.first_moved.lock() {
             m.retain(|k, _| seen.contains(k));
         }
@@ -2045,14 +2048,15 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
                 records: seg.records.iter().map(|r| r.record_id).collect(),
                 leases: seg.records.iter().map(|r| r.staging_lease).collect(),
             });
-        } else if let Some((live, dead_n, _)) = cand {
-            if !live.is_empty() && dead_n > live.len() {
-                compacts.push(CompactSegment {
-                    segment: seg.segment,
-                    live,
-                    dead: dead_n,
-                });
-            }
+        } else if let Some((live, dead_n, _)) = cand
+            && !live.is_empty()
+            && dead_n > live.len()
+        {
+            compacts.push(CompactSegment {
+                segment: seg.segment,
+                live,
+                dead: dead_n,
+            });
         }
     }
     let _ = txn.rollback().await;
