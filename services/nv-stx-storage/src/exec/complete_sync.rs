@@ -190,6 +190,7 @@ pub(crate) fn complete_early(
         complete: Some(MetaComplete {
             upload_id: *req.upload_id.as_bytes(),
         }),
+        earlier: Vec::new(),
     };
     // a meta the codec refuses (a field past its bound) has written nothing: two-sync, as a PUT whose meta will not fit
     let Ok(meta) = meta.encode() else {

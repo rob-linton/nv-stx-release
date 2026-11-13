@@ -789,6 +789,13 @@ pub struct MgtTrustUpdated {
     /// `production`, `pre-release` or `fixture`.
     #[prost(string, tag = "5")]
     pub policy_class: String,
+    /// At least 1 when present: the new policy's `freshness.sequence` (F3 of #2150).
+    #[prost(uint64, optional, tag = "6")]
+    pub freshness_sequence: Option<u64>,
+    /// 64 lowercase hex when present: SHA-256 of the verified trust timestamp envelope's exact bytes (never the
+    /// envelope); absent when the PUT sent none.
+    #[prost(string, optional, tag = "7")]
+    pub timestamp_sha256: Option<String>,
 }
 
 /// `DepUpgradePlanned` (SEAM-19 §3.18.1, `POST /v1/system/upgrades`): identifiers and digests only.

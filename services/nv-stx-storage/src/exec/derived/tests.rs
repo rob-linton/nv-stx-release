@@ -310,6 +310,8 @@ fn the_job_check_fences_a_lost_lease_and_replays_a_recorded_output() {
             .admit(row.as_ref(), Some(&g), generation(0x44))
             .unwrap_err();
         assert_eq!(job.seen(), Some(JobSeen::Fenced), "{row:?}");
+        // S3.4 slice 2: the fenced publication's refusal is the registered EXT_LEASE_FENCED (effect none)
+        assert_eq!(e.code(), ext::EXT_LEASE_FENCED, "{row:?}");
         assert_eq!(failure_of(&e, job.seen()), Err(PublishFailure::Fenced));
     }
     let mut done = job_row(JobState::Running, FENCE);

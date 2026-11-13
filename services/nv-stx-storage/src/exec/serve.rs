@@ -624,6 +624,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stripe: StripeMode,
     /// S6.27: the per-drive writer path and striping (`drive_writers`); on by default.
     drive_writers: bool,
+    /// S5.13 spans v2 follow-up (`[metadata] bed_span_spool_mib`): the size at which the span file rotates.
+    #[cfg(feature = "bed-config-source")]
+    span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
@@ -916,6 +919,8 @@ impl<S: ExecSource> ExecHost<S> {
             pools,
             stripe: DEFAULT_STRIPE,
             drive_writers: false,
+            #[cfg(feature = "bed-config-source")]
+            span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
             put_zero_copy: false,
             data: Arc::new(OnceLock::new()),
@@ -1368,6 +1373,9 @@ impl<S: ExecSource> ExecHost<S> {
             let read = replay_read_scope(a, cap)?;
             let scan_started = std::time::Instant::now();
             let scan = scan_replay(store, &read, &scope, quarantine)?;
+            // the bytes of every answered PUT this replay does not publish are kept (review H2 on 78bda90b7), and C0b: a
+            // quarantined region holds every row-less record of the namespace
+            hold_scan_regions(&self.reclaim, &scope, &scan);
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
             // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
@@ -1385,15 +1393,6 @@ impl<S: ExecSource> ExecHost<S> {
             let damaged = scan.damaged.len();
             let quarantined = scan.quarantined.len();
             let tail_unverified = scan.tail_unverified.len();
-            // the bytes of every answered PUT this replay does not publish are kept: the reclaimer never unlinks a
-            // segment holding a damaged, quarantined or unverified region (review H2 on 78bda90b7)
-            self.reclaim.hold(
-                scan.damaged
-                    .iter()
-                    .chain(&scan.quarantined)
-                    .map(|r| r.segment_id)
-                    .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
-            );
             // the scan's quarantines, audited by the namespace's replay: a stop refused on consecutive attempts names
             // its code, a region reached by resync after a damaged record is PF_CHECKSUM_MISMATCH's
             let scan_quarantined: Vec<super::bench_replay::QuarantineAudit> = scan
@@ -1622,6 +1621,19 @@ impl<S: ExecSource> ExecHost<S> {
         not(feature = "bed-config-source"),
         allow(dead_code, reason = "the knob is the bed's")
     )]
+    /// S5.13 spans v2 follow-up (the bed's `[metadata] bed_span_spool_mib`): the span file rotates at `cap` bytes.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_span_cap(mut self, cap: u64) -> Self {
+        if cap != super::spans::SPAN_FILE_CAP {
+            tracing::warn!(
+                cap,
+                "exec: the span spool size is set (bed measurement setting)"
+            );
+        }
+        self.span_cap = cap;
+        self
+    }
+
     pub(crate) fn with_stripe(mut self, stripe: StripeMode) -> Self {
         if stripe != StripeMode::Batch {
             tracing::warn!(stripe = ?stripe, "exec: the drive write variant is set (bed A/B knob)");
@@ -1890,7 +1902,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
     fn attach_spans(&self, mount: &Path) {
         // the spool is the bed's: a product build writes no span (SEAM-18's product sink is deferred)
         #[cfg(feature = "bed-config-source")]
-        self.spans.attach(mount);
+        self.spans.attach(mount, self.span_cap);
         #[cfg(not(feature = "bed-config-source"))]
         let _ = mount;
     }
@@ -2142,6 +2154,36 @@ fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
 fn segment_hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the start's scan of one allocation of `scope` makes the reclaimer keep:
+/// - every segment holding a damaged, quarantined or unverified region, since the answered PUTs there are not
+///   published by this replay (review H2 on 78bda90b7);
+/// - C0b (XO ruling, 13 November 2026): when the scan quarantined a region, every row-less record of `scope`
+///   ([`Reclaimer::hold_orphans`]). A quarantined region may be a carrier this build cannot read (a newer build's
+///   OBJECT_META after a rollback, `PF_FORMAT_UNSUPPORTED`) whose earlier records sit on other segments and pools with
+///   no row.
+pub(super) fn hold_scan_regions(
+    reclaim: &Reclaimer,
+    scope: &NamespaceScope,
+    scan: &nv_stx_cp_014_xfs_store::store::ObjectMetaScan,
+) {
+    reclaim.hold(
+        scan.damaged
+            .iter()
+            .chain(&scan.quarantined)
+            .map(|r| r.segment_id)
+            .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
+    );
+    if !scan.quarantined.is_empty() {
+        reclaim.hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+        tracing::warn!(
+            namespace = %scope.namespace,
+            quarantined = scan.quarantined.len(),
+            "BENCH REPLAY: the scan quarantined a region of this namespace; its row-less records are kept (no \
+             orphan is reclaimed in it until a start reads every region)"
+        );
+    }
 }
 
 /// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the

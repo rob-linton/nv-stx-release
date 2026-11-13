@@ -116,6 +116,51 @@ fn preserve_the_first_party_cp007_validator_checks_in_the_nested_workspace() {
     );
 }
 
+/// EX-M0-18 (S0.15): the two SDK-built sources the WP-D0-12 card kit packs, checked in the nested `plugins/`
+/// workspace: `m0-sample-validator` declares only the `put.admit` gate and `dev0-noop` only the optional
+/// `object.committed` observer. Each extension reads back with the typed reader, and neither requests a capability.
+#[test]
+fn preserve_the_m0_sample_validator_and_dev0_noop_check_in_the_nested_workspace() {
+    for (dir, hook, absent) in [
+        (
+            "m0-sample-validator",
+            "\"put.admit\"",
+            "\"object.committed\"",
+        ),
+        ("dev0-noop", "\"object.committed\"", "\"put.admit\""),
+    ] {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(dir);
+        assert!(
+            p.join("nv-stx-plugin.toml").is_file(),
+            "harness: {} has no nv-stx-plugin.toml (NO DATA)",
+            p.display()
+        );
+        let had_target = p.join("target").exists();
+        let (code, out, err) = check(&p);
+        assert_eq!(code, 0, "{dir}: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let ext =
+            nv_stx_package::extension::manifest::ExtensionManifest::from_value(&v["extension"])
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(ext.privileges()).unwrap(),
+            v["privileges"]
+        );
+        let text = v["extension"].to_string();
+        assert!(
+            text.contains(hook) && !text.contains(absent),
+            "{dir}: {text}"
+        );
+        assert_eq!(
+            p.join("target").exists(),
+            had_target,
+            "{dir}: --check writes nothing"
+        );
+    }
+}
+
 #[test]
 fn deny_an_unknown_author_manifest_key_exits_2() {
     let p = scaffold("typo");
