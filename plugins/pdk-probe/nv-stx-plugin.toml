@@ -1,0 +1,31 @@
+# Author manifest (SEAM-16 §3.4.1) of the PDK probe (WP-D1-08, S2.8); `nv-stx-plugin pack` derives the full
+# manifest.json from it. Shaped as `nv-stx-plugin new` writes it for the rust-multi-hook template.
+[package]
+name      = "nv-stx-pdk-probe"
+version   = "0.1.0"
+publisher = "dev-local"        # a registered publisher handle for a signed release (SEAM-19 §3.14)
+class     = "bucket-plugin"
+sdk-abi   = "1"                # nvwk/1
+entry     = "bin/nv-stx-pdk-probe"
+
+# Every hook src/main.rs implements: the put.admit metadata gate (required) and the object.committed observer
+# (optional: it runs after the PUT is acknowledged and never vetoes it, SEAM-16 INV-EXT-24).
+[hooks]
+"put.admit" = { bundle = "core", required = true }
+"object.committed" = { bundle = "observe", required = false }
+
+# Capabilities gate host methods (SEAM-16 §3.14). Only the object.committed observer calls host methods: one log
+# line (0x000B) and one counter (0x000A) per committed object.
+[capabilities."log.emit"]
+version = "1"
+reason  = "one bounded log line per committed object the probe observes"
+
+[capabilities."metric.emit"]
+version = "1"
+reason  = "one counter of the committed objects the probe observes"
+
+# The probe's one approved metric (SEAM-16 §3.12.4): the binding's approved set is exactly this list.
+[[metrics]]
+name = "objects_committed"
+kind = "counter"
+help = "committed objects with probe-id metadata that the probe observed"

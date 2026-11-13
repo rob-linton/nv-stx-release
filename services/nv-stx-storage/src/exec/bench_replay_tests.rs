@@ -277,6 +277,12 @@ struct Md {
     audits: RefCell<Vec<(NamespaceScope, PrincipalContext, OutboxEventDraft)>>,
     /// Quarantine audit writes still to fail (a TiKV blip).
     audit_fails: Cell<u32>,
+    /// q79 slice 4: each v5 carrier's checked earlier receipts, by the carrier's record ID, as `serve` reads them.
+    earlier: RefCell<HashMap<[u8; 16], Vec<DurabilityReceipt>>>,
+    /// q79 slice 4: every publication's receipts, in object order.
+    bodies: RefCell<Vec<Vec<DurabilityReceipt>>>,
+    /// q79 (#2186): the v5 carriers whose earlier records the replay asked for.
+    earlier_reads: Cell<u32>,
 }
 
 impl ReplayPort for Md {
@@ -347,6 +353,20 @@ impl ReplayPort for Md {
             .copied())
     }
 
+    fn earlier(
+        &self,
+        _earlier: &[nv_stx_format::object_meta::MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        self.earlier_reads.set(self.earlier_reads.get() + 1);
+        self.earlier
+            .borrow()
+            .get(carrier.record_id.as_bytes())
+            .cloned()
+            // as `MdReplay` answers a carrier whose records were not all read and checked
+            .ok_or_else(|| NvStxError::builder(io::IO_INTEGRITY_FAILURE).build())
+    }
+
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
         self.carriers
             .borrow()
@@ -365,6 +385,7 @@ impl ReplayPort for Md {
         if let Some(c) = &job.complete {
             self.completes.borrow_mut().push(c.root_page.clone());
         }
+        self.bodies.borrow_mut().push(job.ready.receipts().to_vec());
         if self.publish_fails.get() > 0 {
             self.publish_fails.set(self.publish_fails.get() - 1);
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
@@ -3030,6 +3051,31 @@ fn a_striped_carrier_holds_the_segments_of_its_records_on_every_pool() {
     assert_eq!(held.len(), 2);
 }
 
+/// q79 slice 2 (#2172 review MED): a v5 carrier (the body's last record) whose earlier records sit in two segments on
+/// other pools. The start holds every one of them with the carrier's own, so the orphan sweep never takes an earlier
+/// record of an answered PUT before a later start publishes it. Without the `earlier` chain only `[0x33; 16]` is held.
+#[test]
+fn a_v5_carrier_holds_the_segments_of_its_earlier_records() {
+    let (mut m, r) = meta(1, b"multi", 1, 100);
+    for (pool, seg) in [(0x41, 0x46), (0x42, 0x47)] {
+        let mut loc = r.locator;
+        loc.pool_id = [pool; 16];
+        loc.segment_id = [seg; 16];
+        m.earlier
+            .push(nv_stx_format::object_meta::MetaEarlierRecord {
+                record_id: [seg; 16],
+                locator: loc,
+                sha256: [0x5A; 32],
+            });
+    }
+    let held = super::bench_replay::carrier_segments(&[(m, r)]);
+    assert_eq!(
+        held,
+        [[0x33; 16], [0x46; 16], [0x47; 16]].into_iter().collect(),
+        "the carrier's segment and both earlier records' segments"
+    );
+}
+
 // ---------------------------------------------------------------- S6.28 L1: the group publication's leader and followers
 
 /// A publication port that records each group it is asked to publish (its member count) and answers `answers` in turn
@@ -3288,4 +3334,198 @@ fn group_publication_is_off_by_default_and_the_key_turns_it_on() {
         !super::bench_ack::Grouper::eligible(&ack, &jobs[0]),
         "off again"
     );
+}
+
+// ---------------------------------------------------------------- q79 slice 4: the replay of an OBJECT_META v5 carrier
+
+/// `hashlib.sha256(bytes([b]) * 65536)` for b = 1, 2: the earlier records' own digests.
+const SHA_ONES: &str = "916b144867c340614f515c7b0e5415c74832d899c05264ded2a277a6e81d81ff";
+const SHA_TWOS: &str = "da1acff5c9defdd68bfa1435c4b43e8d43ed10fcc7cbcb77a85c4482d5f5bda3";
+
+fn unhex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+/// A v5 meta of `key` (generation `g`): its carrier (the third record, 64 KiB) and two earlier 64 KiB records, of bytes
+/// 0x01 and 0x02, on another pool's segments; with each earlier record's rebuilt receipt and payload as a store returns
+/// them.
+/// An earlier record as a store returns it: its rebuilt receipt and its payload.
+type Stored = (DurabilityReceipt, Vec<u8>);
+
+fn v5_meta(key: &[u8], g: u8) -> ((ObjectMetaV1, DurabilityReceipt), Vec<Stored>) {
+    let (mut m, r) = meta(BUCKET, key, g, 100);
+    m.carrier_is_object = false;
+    m.logical_length = 3 * 65_536;
+    let mut stored = Vec::new();
+    for (k, (fill, sha)) in [(1u8, SHA_ONES), (2, SHA_TWOS)].into_iter().enumerate() {
+        let mut e = r.clone();
+        e.record_id = tid(0x70 + k as u8);
+        e.locator.pool_id = [0x41; 16];
+        e.locator.segment_id = [0x46 + k as u8; 16];
+        m.earlier
+            .push(nv_stx_format::object_meta::MetaEarlierRecord {
+                record_id: *e.record_id.as_bytes(),
+                locator: e.locator,
+                sha256: unhex32(sha),
+            });
+        stored.push((e, vec![fill; 65_536]));
+    }
+    ((m, r), stored)
+}
+
+/// The reader `serve` hands `check_earlier`: entry `k`'s stored record, matched by record ID and locator.
+fn reader(
+    stored: &[Stored],
+) -> impl FnMut(&nv_stx_format::object_meta::MetaEarlierRecord) -> Result<Stored, NvStxError> + '_ {
+    |e| {
+        stored
+            .iter()
+            .find(|(r, _)| *r.record_id.as_bytes() == e.record_id && r.locator == e.locator)
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_NOT_AVAILABLE).build())
+    }
+}
+
+/// q79 slice 4 ALLOW (SEAM-05 ruling (a) condition 3, lane nv-stx's test (2b)): a clean v5 carrier left unpublished by
+/// a crash replays to the whole object: each earlier record read back hashes to its entry (hashlib literals), and the
+/// publication carries the earlier records' receipts then the carrier's, in object order.
+#[test]
+fn q79_a_clean_v5_carrier_replays_to_the_whole_object() {
+    let md = Md::default();
+    let ((m, r), stored) = v5_meta(b"multi", 1);
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    assert_eq!(checked, vec![stored[0].0.clone(), stored[1].0.clone()]);
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked);
+    let n = run(&md, vec![(m, r.clone())]).unwrap();
+    assert_eq!(n.published, 1);
+    let bodies = md.bodies.borrow();
+    let ids: Vec<nv_stx_types::id::RecordId> = bodies[0].iter().map(|x| x.record_id).collect();
+    assert_eq!(
+        ids,
+        vec![tid(0x70), tid(0x71), r.record_id],
+        "earlier records, then the carrier"
+    );
+    assert_eq!(
+        bodies[0].iter().map(|x| x.logical_length).sum::<u64>(),
+        3 * 65_536
+    );
+}
+
+/// q79 slice 4 DENY (condition 3, lane nv-stx's test (2a)): an earlier record whose bytes do not hash to its entry (one
+/// byte flipped), or that the store cannot return, refuses the body, so the carrier is held: the replay fails as the
+/// record's own fault, nothing is published (no short or absent object: the key's earlier version stays its head),
+/// and once quarantined the start holds every segment the carrier names, its earlier records' included.
+#[test]
+fn q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_object() {
+    for case in ["flipped", "missing"] {
+        let md = Md::default();
+        let ((m, r), mut stored) = v5_meta(b"multi", 2);
+        match case {
+            "flipped" => stored[1].1[100] ^= 1,
+            _ => {
+                stored.remove(0);
+            }
+        }
+        let e = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap_err();
+        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
+        // the earlier version of the key, which the replay must leave as its head
+        let b: BucketId = tid(BUCKET);
+        let old = Head {
+            generation: [0x0E; 16],
+            committed_at_ns: Some(50),
+        };
+        md.heads.borrow_mut().insert((b, b"multi".to_vec()), old);
+        // serve leaves a carrier whose records failed out of the port's map
+        let e = run(&md, vec![(m.clone(), r.clone())]).unwrap_err();
+        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
+        assert!(
+            md.published.borrow().is_empty(),
+            "{case}: nothing published"
+        );
+        assert_eq!(
+            md.heads.borrow()[&(b, b"multi".to_vec())],
+            old,
+            "{case}: the old head stays"
+        );
+        let at = (r.locator.segment_id, r.locator.offset);
+        let n = run_quarantining(
+            &md,
+            vec![(m.clone(), r.clone())],
+            &super::bench_replay::Quarantine::from([(at, io::IO_INTEGRITY_FAILURE)]),
+        )
+        .unwrap();
+        assert_eq!((n.quarantined, n.published), (1, 0), "{case}");
+        assert!(
+            !super::bench_replay::floor_may_advance(&n),
+            "{case}: the floor stays"
+        );
+        let held = super::bench_replay::carrier_segments(&[(m, r)]);
+        assert!(
+            held.contains(&[0x46; 16]) && held.contains(&[0x47; 16]),
+            "{case}: the earlier records' segments are held with the carrier's"
+        );
+    }
+}
+
+/// q79 (SEAM-05 condition of lane nv-stx on #2186): a start re-reads a v5 carrier's earlier records only for a carrier
+/// whose publication is not settled. A carrier its key's head names (Current), one a later version replaced
+/// (Superseded) and one whose marker is Committed (published, then deleted) are passed with no read of any earlier
+/// record (the port answers none, so a read would also fail the start); only the unsettled one is read, once.
+#[test]
+fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
+    let b: BucketId = tid(BUCKET);
+    for case in ["current", "superseded", "committed"] {
+        let md = Md::default();
+        let ((m, r), _) = v5_meta(b"multi", 3);
+        match case {
+            "current" => {
+                md.heads.borrow_mut().insert(
+                    (b, b"multi".to_vec()),
+                    Head {
+                        generation: m.generation,
+                        committed_at_ns: Some(m.committed_at_ns),
+                    },
+                );
+            }
+            "superseded" => {
+                md.heads.borrow_mut().insert(
+                    (b, b"multi".to_vec()),
+                    Head {
+                        generation: [0x0F; 16],
+                        committed_at_ns: Some(m.committed_at_ns + 1),
+                    },
+                );
+            }
+            _ => {
+                md.markers.borrow_mut().insert(m.commit_id);
+            }
+        }
+        let n = run(&md, vec![(m, r)]).unwrap();
+        assert_eq!(md.earlier_reads.get(), 0, "{case}: no earlier record read");
+        assert_eq!(n.published, 0, "{case}");
+        assert_eq!(
+            (n.current, n.superseded, n.settled),
+            match case {
+                "current" => (1, 0, 0),
+                "superseded" => (0, 1, 0),
+                _ => (0, 0, 1),
+            },
+            "{case}"
+        );
+    }
+    // CONTRAST: the unsettled carrier (no head, marker absent) is the only one read
+    let md = Md::default();
+    let ((m, r), stored) = v5_meta(b"multi", 3);
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked);
+    let n = run(&md, vec![(m, r)]).unwrap();
+    assert_eq!((md.earlier_reads.get(), n.published), (1, 1));
 }
