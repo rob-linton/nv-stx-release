@@ -55,6 +55,7 @@ pub(crate) const ROLE_STORAGE: u64 = 3;
 
 /// Storage's identity: a `[leaf, issuer]` chain from `issue_mgmt_chain` (serverAuth leaf), its key in a `MemStore`
 /// (`"svc"`), the issuer as PEM (the lb's trust bundle), and its decision signed by the bed's member.
+#[derive(Clone)]
 pub(crate) struct StorageId {
     pub(crate) store: MemStore,
     pub(crate) chain: Vec<Vec<u8>>,
@@ -392,6 +393,8 @@ pub(crate) struct Report {
     pub(crate) at_release: Option<usize>,
     /// The lb's EVENT bodies, in arrival order, with END_STREAM.
     pub(crate) lb_events: Vec<(Vec<u8>, bool)>,
+    /// (WP-D3-17 L2) The decision bytes the lb's HELLO carried.
+    pub(crate) lb_admission_result: Vec<u8>,
 }
 
 /// Storage's offer: as storage's own (#576), `CORE_V1` required; P5-3d-1 scripts may add bit 15 and lower
@@ -578,6 +581,44 @@ pub(crate) struct LimitReport {
     pub(crate) refused: usize,
 }
 
+/// WP-D3-17 L2: binds `path` and serves every connection on its own thread with `make`'s script for `id` (a session the
+/// lb re-forms on a refreshed decision is accepted while its predecessor is still open), until `stop` is set or `max`
+/// connections were accepted; the reports in connection order once every session has ended.
+#[allow(
+    dead_code,
+    reason = "only lb_ready's make-before-break test serves concurrent sessions"
+)]
+pub(crate) fn spawn_each(
+    path: &Path,
+    id: StorageId,
+    make: impl Fn(&StorageId) -> Script + Send + 'static,
+    max: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<Vec<Report>> {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let mut sessions = Vec::new();
+        while sessions.len() < max && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let Ok(sock) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let (id, script, path) = (id.clone(), make(&id), path.clone());
+            sessions.push(std::thread::spawn(move || {
+                serve(&sock, &path, &id, &script)
+            }));
+        }
+        sessions
+            .into_iter()
+            .map(|t| t.join().expect("harness: a session thread"))
+            .collect()
+    })
+}
+
 /// Storage's session limit (nv-stx-storage `acceptor::MAX_SESSIONS`, a further connection closed at once with no
 /// wire signal): binds `path` and serves conformant handshakes ([`Script::conformant`], [`After::Close`]) to the first
 /// `limit` connections, holding each socket open until `stop`, and closes every later connection as soon as it is
@@ -718,6 +759,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
         }
     };
     r.lb_client_auth = Some(lb_chain_has_client_auth(&vh.service_cert_chain));
+    r.lb_admission_result = vh.admission_result.clone();
     let ours = storage_hello(s);
     let negotiated = hello::negotiate_hello(&ours, &vh).expect("negotiation");
     let rng = SystemRandom::new();

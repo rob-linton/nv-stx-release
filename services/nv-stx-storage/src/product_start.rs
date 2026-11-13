@@ -178,10 +178,23 @@ impl core::fmt::Display for Refused {
 }
 
 /// Runs steps 1-6 at `clock` (the product's [`synced_clock`]; tests inject one). Step 5 refuses nothing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
     clock: Clock,
+) -> Result<ProductStart, Refused> {
+    check_with(store, catalog, clock, None)
+}
+
+/// [`check`] with storage's decision `served` by the agent in place of the provisioned `identity.store.admission_result`
+/// (WP-D3-17 L2; `Identity::load_product_from`); `None` reads the file. Which one a start may use is
+/// `serve::product_prestart`'s rule.
+pub(crate) fn check_with(
+    store: &IdentityStore,
+    catalog: Option<&CatalogConfig>,
+    clock: Clock,
+    served: Option<&[u8]>,
 ) -> Result<ProductStart, Refused> {
     let (now_ms, _) = clock();
     if now_ms == 0 {
@@ -191,7 +204,7 @@ pub(crate) fn check(
                 .into(),
         ));
     }
-    check_at(store, catalog, clock, now_ms).map_err(Refused::Config)
+    check_at(store, catalog, clock, now_ms, served).map_err(Refused::Config)
 }
 
 /// Steps 2-6 at a synchronised `now_ms`.
@@ -200,8 +213,9 @@ fn check_at(
     catalog: Option<&CatalogConfig>,
     clock: Clock,
     now_ms: u64,
+    served: Option<&[u8]>,
 ) -> Result<ProductStart, String> {
-    let (identity, si) = Identity::load_product_with_source(store, clock, "kernel-synced")
+    let (identity, si) = Identity::load_product_from(store, clock, "kernel-synced", served)
         .map_err(|e| format!("product identity refused: {e}"))?;
     let Some(paths) = &store.secret_rings else {
         return Err(

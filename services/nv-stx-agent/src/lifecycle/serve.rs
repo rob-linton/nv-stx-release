@@ -878,13 +878,40 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         })
         .map(std::sync::Arc::new)
     };
+    // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
+    // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
+    let service_decisions = attester.as_ref().and_then(|a| {
+        use nv_stx_identity::floors::FloorStore as _;
+        let a = std::sync::Arc::clone(a);
+        let floors = node.floors.clone();
+        let epochs = node.floors.clone();
+        let dev = devmode.clone();
+        crate::attest::service::open(
+            &identity,
+            std::sync::Arc::new(move || {
+                floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            node.node_id,
+            std::sync::Arc::new(move || a.device_decision()),
+            std::sync::Arc::new(move || epochs.load().ok().map(|f| f.key_epoch.get())),
+            std::sync::Arc::new(move || {
+                let id = dev.as_deref()?.agent_identity().ok()?;
+                crate::attest::service::agent_certified(&id)
+            }),
+        )
+        .map(std::sync::Arc::new)
+    });
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
-            .with_attester(attester),
+            .with_attester(attester)
+            .with_service_decisions(service_decisions.clone()),
     );
     // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)
     let node_tls = match claim_host
@@ -931,9 +958,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // WP-D3-17 B3 (operator ruling q74 (c)): agent.svcadmit.local, a supervised unit's development leaf issued here from
     // the held root (refused outside Development). Bound only with the state machine open and a supervised unit's
     // account installed; a missing group or a refused bind leaves it absent, the safe side
-    let svcadmit_path = devmode
-        .clone()
-        .and_then(|dev| crate::service_admission::start(&runtime_dir, dev, node.node_id));
+    let svcadmit_path = devmode.clone().and_then(|dev| {
+        crate::service_admission::start(&runtime_dir, dev, node.node_id, service_decisions)
+    });
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
     // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)

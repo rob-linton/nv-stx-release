@@ -21,6 +21,9 @@ mod config;
 // INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build, the one a product
 // start loads (S1.23)
 mod admission;
+// WP-D3-17 L2: the lb's service decision from nv-stx-agent (`agent.svcadmit.local`), refreshed without a restart; the
+// provisioned file is the fallback in a dev-* trust domain only
+mod agent_admission;
 // S1.23 (XO ruling, 10 November 2026): the nvstx.log.v1 subscriber `main` installs first, every build
 mod log;
 // S6.29 (XO ruling): the soft open-file limit raised to the hard limit at start
@@ -117,6 +120,129 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
         ((i < n_exec).then_some(i), i.checked_sub(n_exec))
     } else {
         (Some(i), Some(i))
+    }
+}
+
+/// WP-D3-17 L2: how long a session replaced by one on a refreshed decision keeps serving the streams it already carries
+/// before its GOAWAY (never past the old decision's `not_after`, after which storage refuses its dispatches anyway).
+#[cfg(feature = "provider-cp-021")]
+const ROTATE_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// WP-D3-17 L2: the supervise loop's sessions, as [`reform`] reads and replaces them (index `i` is session `i` in each).
+#[cfg(feature = "provider-cp-021")]
+struct ReformState<'a> {
+    tasks: &'a mut Vec<tokio::task::JoinHandle<session::Held>>,
+    stoppers: &'a mut Vec<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Formed on an identity older than the current one.
+    stale: &'a mut Vec<bool>,
+    /// The `not_after_ms` of the decision each session was formed on.
+    formed_after: &'a mut Vec<u64>,
+    task_target: &'a [usize],
+    ins: &'a [session::Inputs],
+    inputs: &'a session::Inputs,
+    params: &'a session::StartParams,
+    n_exec: usize,
+    meta_only: bool,
+    pool: &'a pipeline::exec::ExecPool,
+    meta: &'a meta::MetaClient,
+    stop_rx: &'a tokio::sync::watch::Receiver<bool>,
+}
+
+/// WP-D3-17 L2, make-before-break (XO ruling 1, no SEAM-08 wire change): every stale session of `s` is re-formed on
+/// `cur`, the lb's refreshed identity. For each: a new session on `cur` (HELLO with the refreshed decision), its exec
+/// and META places replaced (new dispatches go to it at once), then the old session's own stop after
+/// [`ROTATE_DRAIN`] or at its decision's `not_after`, whichever is first (its open streams end on their own meanwhile;
+/// its stop sends GOAWAY). A re-form that fails keeps the old session (it serves until its decision's `not_after`,
+/// then storage refuses its dispatches) and sets `retry_at` for another try.
+#[cfg(feature = "provider-cp-021")]
+async fn reform<F, Fut>(
+    cur: &admission::Identity,
+    s: &mut ReformState<'_>,
+    stop_one: F,
+    retry_at: &mut Option<tokio::time::Instant>,
+) where
+    F: Fn(tokio::sync::watch::Receiver<bool>, tokio::sync::oneshot::Receiver<()>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    for i in 0..s.tasks.len() {
+        if !s.stale.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let (exec_at, meta_at) = places(i, s.n_exec, s.meta_only);
+        let kind = if exec_at.is_some() {
+            session::SessionKind::Exec
+        } else {
+            session::SessionKind::Meta
+        };
+        let input = s
+            .task_target
+            .get(i)
+            .and_then(|t| s.ins.get(*t))
+            .unwrap_or(s.inputs);
+        match tokio::time::timeout(
+            SESSION_ATTEMPT_BUDGET,
+            session::establish_as(cur, input, s.params, kind),
+        )
+        .await
+        {
+            Ok(Ok(r)) => {
+                let (own_tx, own_rx) = tokio::sync::oneshot::channel();
+                let (c, e, t) = session::serve_exec(r, stop_one(s.stop_rx.clone(), own_rx));
+                // SEAM-13 INV-ID-09: make-before-break: every new dispatch goes to the session on the refreshed
+                // decision; the old one takes none from here on
+                if let Some(x) = exec_at {
+                    s.pool
+                        .replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
+                }
+                if let Some(m) = meta_at {
+                    s.meta.replace(m, c);
+                }
+                let Some(slot) = s.tasks.get_mut(i) else {
+                    continue;
+                };
+                let old = std::mem::replace(slot, tokio::spawn(t));
+                let old_stop = s.stoppers.get_mut(i).and_then(|o| o.replace(own_tx));
+                let old_after = s.formed_after.get(i).copied().unwrap_or(0);
+                let grace = (cur.clock)()
+                    .map_or(std::time::Duration::ZERO, |(now, _)| {
+                        std::time::Duration::from_millis(old_after.saturating_sub(now))
+                    })
+                    .min(ROTATE_DRAIN);
+                tokio::spawn(async move {
+                    tokio::time::sleep(grace).await;
+                    if let Some(tx) = old_stop {
+                        let _ = tx.send(());
+                    }
+                    let _ = old.await;
+                });
+                if let Some(st) = s.stale.get_mut(i) {
+                    *st = false;
+                }
+                if let Some(f) = s.formed_after.get_mut(i) {
+                    *f = cur.not_after_ms;
+                }
+                tracing::info!(
+                    session = i,
+                    admission_generation = cur.admission_ref.generation.get(),
+                    drain_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
+                    "storage session re-formed on the refreshed service decision (make-before-break); the old one \
+                     drains, then GOAWAY"
+                );
+            }
+            Ok(Err(e)) => {
+                e.log("re-form");
+                *retry_at = Some(tokio::time::Instant::now() + SESSION_RETRY);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session = i,
+                    budget_s = SESSION_ATTEMPT_BUDGET.as_secs(),
+                    "a storage session re-form attempt timed out; the old session serves until its decision's \
+                     not_after"
+                );
+                *retry_at = Some(tokio::time::Instant::now() + SESSION_RETRY);
+            }
+        }
     }
 }
 
@@ -299,6 +425,7 @@ fn listener_inputs(r: Result<serve::Inputs, serve::LoadError>) -> Result<serve::
 #[cfg(feature = "bed-file-identity")]
 fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let id = loaded(cfg, start.session.uids).map_err(|e| config_refused(&e))?;
+    let id = bed_identity(cfg, id)?;
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
     // E4b: one set of inputs per storage target (node)
@@ -355,9 +482,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         );
         return Err(session::EXIT_TEMPFAIL);
     }
-    let (id, anchors, bundle) =
-        admission::load_product(store, p.identity_clock, kernel_time::SYNC_CLOCK_SOURCE)
-            .map_err(|e| config_refused(&e))?;
+    let (id, anchors, bundle) = product_identity(cfg, store, p.identity_clock)?;
     let resolver = match admission::load_endpoint(store, p.identity_clock) {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -399,6 +524,118 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         #[cfg(feature = "provider-cp-021")]
         front,
     })
+}
+
+/// WP-D3-17 L2 (the XO's condition): no usable decision in a non-`dev-*` trust domain. The lb does not serve
+/// storage.rpc: one WARN and `STATUS=` naming [`agent_admission::MISSING_REASON`], then 75 (restarted: the agent may
+/// answer later), before any storage session.
+fn admission_missing(trust_domain: &str) -> u8 {
+    tracing::warn!(
+        reason = agent_admission::MISSING_REASON,
+        trust_domain,
+        "no service decision from the agent and the provisioned admission_result is accepted only in a dev-* trust \
+         domain: the lb does not serve storage.rpc (exit 75, restarted)"
+    );
+    if let Ok(n) = nv_stx_runtime::notify::Notifier::from_env()
+        && let Err(e) = n.status(&format!("not ready: {}", agent_admission::MISSING_REASON))
+    {
+        tracing::warn!(error = %e, "STATUS= cannot be sent");
+    }
+    session::EXIT_TEMPFAIL
+}
+
+/// WP-D3-17 L2, the bed's source of the lb's decision: the agent's when it serves one that passes every check
+/// (`Identity::adopt` on the loaded files' identity, the skew cap included), else the provisioned file, which the
+/// signers decoder already holds to a `dev-*` trust domain (SEAM-13 INV-ID-56; checked again here).
+#[cfg(feature = "bed-file-identity")]
+fn bed_identity(
+    cfg: &config::LbConfig,
+    file: admission::Identity,
+) -> Result<admission::Identity, u8> {
+    let served = agent_admission::AgentClient::new(
+        &cfg.runtime_dir,
+        std::sync::Arc::clone(&file.service_key),
+    )
+    .and_then(|mut c| c.fetch_at_start(agent_admission::START_WAIT, agent_admission::START_RETRY));
+    if let Some(bytes) = served {
+        match (file.clock)()
+            .ok_or("no time")
+            .and_then(|(now_ms, _)| file.adopt(&bytes, now_ms))
+        {
+            Ok(id) => {
+                tracing::info!(
+                    admission_generation = id.admission_ref.generation.get(),
+                    not_after_ms = id.not_after_ms,
+                    "the lb's service decision is the agent's (WP-D3-17)"
+                );
+                return Ok(id);
+            }
+            Err(rule) => tracing::warn!(
+                rule,
+                "the agent's service decision is refused; the provisioned file is the fallback (dev-* only)"
+            ),
+        }
+    }
+    // SEAM-13 INV-ID-56: the provisioned file bypasses the revocation bound, so it is a dev-* source only
+    if !nv_stx_identity::names::is_dev_trust_domain(&file.peers.trust_domain) {
+        return Err(admission_missing(&file.peers.trust_domain));
+    }
+    Ok(file)
+}
+
+/// WP-D3-17 L2, a product build's source of the lb's decision, in order:
+/// 1. the agent's, when the identity apart from its decision loads (`admission::load_product_base`) and the agent
+///    serves a decision that passes every check (`ProductBase::identity`, the skew cap included);
+/// 2. otherwise, in a non-`dev-*` trust domain: none ([`admission_missing`], 75, before any storage session);
+/// 3. otherwise the provisioned file (`admission::load_product`, its refusals as before L2: a base that does not load
+///    is refused there).
+#[cfg(not(feature = "bed-file-identity"))]
+fn product_identity(
+    cfg: &config::LbConfig,
+    store: &config::IdentityStore,
+    clock: admission::Clock,
+) -> Result<
+    (
+        admission::Identity,
+        Vec<nv_stx_identity::cert::TrustAnchor<'static>>,
+        nv_stx_identity::trust::VerifiedTrustBundle,
+    ),
+    u8,
+> {
+    let label = kernel_time::SYNC_CLOCK_SOURCE;
+    if let Ok((base, anchors, bundle)) = admission::load_product_base(store, clock, label) {
+        let served = agent_admission::AgentClient::new(&cfg.runtime_dir, base.service_key())
+            .and_then(|mut c| {
+                c.fetch_at_start(agent_admission::START_WAIT, agent_admission::START_RETRY)
+            });
+        if let Some(bytes) = served {
+            match clock()
+                .ok_or("no trusted time")
+                .and_then(|(now_ms, _)| base.identity(&bytes, now_ms))
+            {
+                Ok(id) => {
+                    tracing::info!(
+                        admission_generation = id.admission_ref.generation.get(),
+                        not_after_ms = id.not_after_ms,
+                        "the lb's service decision is the agent's (WP-D3-17)"
+                    );
+                    return Ok((id, anchors, bundle));
+                }
+                Err(rule) => tracing::warn!(rule, "the agent's service decision is refused"),
+            }
+        }
+        // SEAM-13 INV-ID-56: the provisioned file bypasses the revocation bound, so it is a dev-* source only
+        if !base.is_dev() {
+            return Err(admission_missing(base.trust_domain()));
+        }
+    }
+    let (id, anchors, bundle) =
+        admission::load_product(store, clock, label).map_err(|e| config_refused(&e))?;
+    // SEAM-13 INV-ID-56: the same rule on the file path's own bundle
+    if !nv_stx_identity::names::is_dev_trust_domain(&id.peers.trust_domain) {
+        return Err(admission_missing(&id.peers.trust_domain));
+    }
+    Ok((id, anchors, bundle))
 }
 
 /// The [`STORAGE_ACCOUNT`] uid (`lookup`), refused when the lookup fails closed or names this process's own uid
@@ -625,10 +862,29 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // stop reaches every session, META is spread over all of them, and a session lost after READY is
             // re-established in its place (below)
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-            let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
-                let _ = rx.wait_for(|s| *s).await;
+            // WP-D3-17 L2: each session also has its own stop (`own`), so a session re-formed on a refreshed decision
+            // can end its predecessor alone; an `own` whose sender is dropped never fires
+            let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>,
+                            own: tokio::sync::oneshot::Receiver<()>| async move {
+                let own = async move {
+                    if own.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = rx.wait_for(|s| *s) => {}
+                    () = own => {}
+                }
             };
-            let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
+            // each session's own stop sender, by session index
+            let mut stoppers: Vec<Option<tokio::sync::oneshot::Sender<()>>> = Vec::new();
+            let own_stop = |stoppers: &mut Vec<Option<tokio::sync::oneshot::Sender<()>>>| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                stoppers.push(Some(tx));
+                rx
+            };
+            let (client, exec, task) =
+                session::serve_exec(ready, stop_one(stop_rx.clone(), own_stop(&mut stoppers)));
             let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
             let mut metas = vec![client];
             // E4b: each session task's target, so a lost session is re-established on its own node
@@ -637,7 +893,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
             let mut tasks = vec![tokio::spawn(task)];
             for (target, r) in more {
-                let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                let (c, e, t) =
+                    session::serve_exec(r, stop_one(stop_rx.clone(), own_stop(&mut stoppers)));
                 members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
                 metas.push(c);
                 tasks.push(tokio::spawn(t));
@@ -658,7 +915,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 metas = Vec::with_capacity(meta_only.len());
                 for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
-                    let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                    let (c, _exec, t) =
+                        session::serve_exec(r, stop_one(stop_rx.clone(), own_stop(&mut stoppers)));
                     metas.push(c);
                     tasks.push(tokio::spawn(t));
                     task_target.push(target);
@@ -683,7 +941,29 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 Some(front),
                 &mut connections,
             );
-            let (me, ins, params) = (&id, &targets, &start.session);
+            let (ins, params) = (&targets, &start.session);
+            // WP-D3-17 L2: the lb's current identity; the agent poll replaces it with each refreshed decision
+            // (`agent_admission::refresh`), and every session formed after that (a re-form or a re-establish) uses it
+            let mut cur = std::sync::Arc::new(id);
+            let (id_tx, mut id_rx) = tokio::sync::mpsc::channel(1);
+            let mut refreshing = match agent_admission::AgentClient::new(
+                &cfg.runtime_dir,
+                std::sync::Arc::clone(&cur.service_key),
+            ) {
+                Some(c) => {
+                    tokio::spawn(agent_admission::refresh(c, std::sync::Arc::clone(&cur), id_tx));
+                    true
+                }
+                None => {
+                    tracing::warn!("the lb's service key is not a P-256 key: its decision is never refreshed");
+                    false
+                }
+            };
+            // per session: formed on an identity older than `cur` (to be re-formed), and the not_after of the decision
+            // it was formed on (the old session's drain never runs past it)
+            let mut stale = vec![false; tasks.len()];
+            let mut formed_after = vec![cur.not_after_ms; tasks.len()];
+            let mut retry_at: Option<tokio::time::Instant> = None;
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
@@ -706,7 +986,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     }
                 };
                 loop {
-                    let (i, held) = std::future::poll_fn(|cx| {
+                    let ended = std::future::poll_fn(|cx| {
                         for (i, t) in tasks.iter_mut().enumerate() {
                             if let std::task::Poll::Ready(j) = std::pin::Pin::new(t).poll(cx) {
                                 return std::task::Poll::Ready((
@@ -720,8 +1000,62 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                             }
                         }
                         std::task::Poll::Pending
-                    })
-                    .await;
+                    });
+                    let retry = async {
+                        match retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let (i, held) = tokio::select! {
+                        e = ended => e,
+                        n = id_rx.recv(), if refreshing => {
+                            match n {
+                                Some(n) => {
+                                    // every session is re-formed on the refreshed decision (below)
+                                    cur = n;
+                                    stale.fill(true);
+                                }
+                                None => refreshing = false,
+                            }
+                            retry_at = None;
+                            reform(&cur, &mut ReformState {
+                                tasks: &mut tasks,
+                                stoppers: &mut stoppers,
+                                stale: &mut stale,
+                                formed_after: &mut formed_after,
+                                task_target: &task_target,
+                                ins,
+                                inputs,
+                                params,
+                                n_exec,
+                                meta_only: !shared,
+                                pool: &pool_places,
+                                meta: &meta_places,
+                                stop_rx: &stop_rx,
+                            }, stop_one, &mut retry_at).await;
+                            continue;
+                        }
+                        () = retry => {
+                            retry_at = None;
+                            reform(&cur, &mut ReformState {
+                                tasks: &mut tasks,
+                                stoppers: &mut stoppers,
+                                stale: &mut stale,
+                                formed_after: &mut formed_after,
+                                task_target: &task_target,
+                                ins,
+                                inputs,
+                                params,
+                                n_exec,
+                                meta_only: !shared,
+                                pool: &pool_places,
+                                meta: &meta_places,
+                                stop_rx: &stop_rx,
+                            }, stop_one, &mut retry_at).await;
+                            continue;
+                        }
+                    };
                     let lost = match held {
                         session::Held::Stopped => break session::Held::Stopped,
                         session::Held::Lost(e) if *stop_watch.borrow() => {
@@ -755,7 +1089,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                             r = tokio::time::timeout(
                                 SESSION_ATTEMPT_BUDGET,
                                 session::establish_as(
-                                    me,
+                                    &cur,
                                     task_target.get(i).and_then(|t| ins.get(*t)).unwrap_or(inputs),
                                     params,
                                     kind,
@@ -792,7 +1126,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     let Some(r) = again else {
                         break session::Held::Stopped;
                     };
-                    let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                    let (own_tx, own_rx) = tokio::sync::oneshot::channel();
+                    let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone(), own_rx));
                     if let Some(x) = exec_at {
                         pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
                     }
@@ -801,6 +1136,16 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     }
                     if let Some(slot) = tasks.get_mut(i) {
                         *slot = tokio::spawn(t);
+                    }
+                    // WP-D3-17 L2: formed on the current identity, so nothing to re-form for it
+                    if let Some(s) = stoppers.get_mut(i) {
+                        *s = Some(own_tx);
+                    }
+                    if let Some(s) = stale.get_mut(i) {
+                        *s = false;
+                    }
+                    if let Some(f) = formed_after.get_mut(i) {
+                        *f = cur.not_after_ms;
                     }
                     tracing::info!(session = i, "storage session re-established");
                     if degraded {

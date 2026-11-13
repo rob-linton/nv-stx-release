@@ -52,14 +52,22 @@ pub(crate) enum StartError {
     Internal(String),
     /// A condition a restart can clear (the kernel clock not yet synchronised at a product start): exit 75.
     Temporary(String),
+    /// WP-D3-17 L2: a non-`dev-*` domain and no agent-served decision (the provisioned file is never a production
+    /// source): exit 75, the readiness reason [`ADMISSION_MISSING_REASON`] in `STATUS=`; a restart may find the agent.
+    AdmissionMissing(String),
 }
+
+/// WP-D3-17 L2: the readiness reason a start refused for want of an agent-served decision names.
+pub(crate) const ADMISSION_MISSING_REASON: &str = "service_admission_storage_missing";
 
 impl StartError {
     pub(crate) fn exit_code(&self) -> u8 {
         match self {
             StartError::Config(_) => 78,
             StartError::Internal(_) => 70,
-            StartError::Temporary(_) => nv_stx_runtime::exit::TEMPORARY,
+            StartError::Temporary(_) | StartError::AdmissionMissing(_) => {
+                nv_stx_runtime::exit::TEMPORARY
+            }
         }
     }
 }
@@ -67,9 +75,10 @@ impl StartError {
 impl core::fmt::Display for StartError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            StartError::Config(s) | StartError::Internal(s) | StartError::Temporary(s) => {
-                f.write_str(s)
-            }
+            StartError::Config(s)
+            | StartError::Internal(s)
+            | StartError::Temporary(s)
+            | StartError::AdmissionMissing(s) => f.write_str(s),
         }
     }
 }
@@ -595,6 +604,7 @@ impl ProductReady {
         self,
         path: &Path,
         listener: Arc<SeqpacketListener>,
+        agent: std::path::PathBuf,
     ) -> Result<Box<dyn std::any::Any + Send>, StartError> {
         let ctx = product_process_ctx(
             self.start.identity,
@@ -605,7 +615,9 @@ impl ProductReady {
             #[cfg(feature = "data-path")]
             self.exec
                 .map(|e| (e.host as Arc<dyn crate::acceptor::ExecServe>, e.instance)),
-        )?;
+        )?
+        // WP-D3-17 L2: the decision refresh polls the agent
+        .with_agent(agent);
         crate::acceptor::Acceptor::spawn(listener, Arc::new(ctx))
             .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
             .map_err(|e| internal("nvrpc/1 acceptor", e))
@@ -620,6 +632,52 @@ fn product_refused(e: String) -> StartError {
         "the product start was refused; storage is not started"
     );
     StartError::Config(e)
+}
+
+/// WP-D3-17 L2: storage's decision at a product start (the XO's condition: a provisioned `admission_result` bypasses
+/// the agent's revocation-checked renewal, so it is never a production source). The agent on `agent` is asked first
+/// (`agent.svcadmit.local`, with storage's key store); its decision, unverified here, is checked in full by the identity
+/// load with the TTL cap. Without one, the provisioned file is used only when the signed bundle's trust domain is
+/// `dev-*`; in any other domain the start is refused ([`StartError::AdmissionMissing`], 75, WARN naming
+/// [`ADMISSION_MISSING_REASON`]). An unreadable bundle gives `None`, and the identity check refuses it (78).
+pub(crate) fn product_served(
+    store: &crate::config::IdentityStore,
+    agent: Option<&Path>,
+) -> Result<Option<Vec<u8>>, StartError> {
+    use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore as _};
+    let key = crate::acceptor::KEY_NAME;
+    let served = agent.and_then(|socket| {
+        let keys = FileKeyStore::open(&store.key_store).ok()?;
+        let spki = keys.public_key_spki(key).ok()?;
+        crate::svcadmit_client::Fetcher::new(socket.to_path_buf(), &spki)?.fetch_at_start(
+            &|m| keys.sign(key, m).ok(),
+            crate::svcadmit_client::START_WAIT,
+        )
+    });
+    if served.is_some() {
+        return Ok(served);
+    }
+    let domain = std::fs::read(&store.trust_bundle).ok().and_then(|b| {
+        nv_stx_identity::trust::verify_trust_bundle(&b, &store.root_spki_sha256)
+            .ok()
+            .map(|v| v.trust_domain().to_owned())
+    });
+    match domain {
+        // SEAM-13 INV-ID-17: outside a dev-* domain the role's decision comes from the agent only
+        Some(td) if !nv_stx_identity::names::is_dev_trust_domain(&td) => {
+            tracing::warn!(
+                readiness_reason = ADMISSION_MISSING_REASON,
+                trust_domain = %td,
+                "identity.store: no agent-served decision, and the provisioned admission_result is accepted only in a \
+                 dev-* domain; storage is not started (75, restarted)"
+            );
+            Err(StartError::AdmissionMissing(format!(
+                "{ADMISSION_MISSING_REASON}: identity.store.admission_result: no agent-served decision in trust domain \
+                 {td} (the provisioned file is accepted only in a dev-* domain)"
+            )))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// S1.23 P3b, a product start's steps before anything is written, in order; each refusal returns before the next step,
@@ -641,8 +699,12 @@ pub(crate) async fn product_prestart(
     store: &crate::config::IdentityStore,
     clock: crate::acceptor::Clock,
     lb_account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    agent: Option<&Path>,
 ) -> Result<ProductReady, StartError> {
-    let start = crate::product_start::check(store, cfg.catalog.as_ref(), clock).map_err(|e| {
+    // WP-D3-17 L2 (step 0): storage's decision from the agent, or the provisioned file in a dev-* domain only
+    let served = product_served(store, agent)?;
+    let start = crate::product_start::check_with(store, cfg.catalog.as_ref(), clock, served.as_deref())
+        .map_err(|e| {
         match e {
             crate::product_start::Refused::Unsynced(e) => {
                 tracing::error!(
@@ -916,16 +978,32 @@ async fn start_and_serve(
     // OD-LK-25 widened to storage's start-up identity checks), its rings installed, its bootstrap statement and catalog
     // verified and its META identity half checked; then the lb account is read and the product META host built, all
     // before anything is written ([`product_prestart`]); never on the system clock and never READY on a refusal
+    // WP-D3-17 L2: the agent's service-admission socket under the node runtime directory
+    let agent = crate::svcadmit_client::agent_socket(&cfg.runtime_dir);
     let product = match &cfg.identity_store {
         None => None,
         Some(store) => Some(
-            product_prestart(
+            match product_prestart(
                 cfg,
                 store,
                 crate::product_start::synced_clock,
                 nv_stx_net::proc_ids::read_account_uid,
+                Some(&agent),
             )
-            .await?,
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    // WP-D3-17 L2: the readiness reason reaches the supervisor before the refused start exits
+                    if matches!(e, StartError::AdmissionMissing(_))
+                        && let Err(n) =
+                            notifier.status(&format!("not ready: {ADMISSION_MISSING_REASON}"))
+                    {
+                        tracing::warn!(error = %n, "STATUS= cannot be sent");
+                    }
+                    return Err(e);
+                }
+            },
         ),
     };
     // a bed build's config parse refuses `[identity.store]` beside `identity.files`, so this never holds there
@@ -938,7 +1016,7 @@ async fn start_and_serve(
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
-    let mut ident = crate::acceptor::Identity::load(&cfg.identity)
+    let mut ident = crate::acceptor::Identity::load_with_agent(&cfg.identity, Some(&agent))
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
     // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
     #[cfg(feature = "bed-file-identity")]
@@ -1305,7 +1383,8 @@ async fn start_and_serve(
             Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
             None => ctx,
         };
-        ctx
+        // WP-D3-17 L2: the decision refresh polls the agent
+        ctx.with_agent(agent.clone())
     })
     .and_then(|ctx| {
         crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
@@ -1316,7 +1395,7 @@ async fn start_and_serve(
     // only the nvstx-lb account's uid; without one it has no identity, so it accepts and closes (XO D2, fail closed)
     #[cfg(not(feature = "bed-file-identity"))]
     let rpc_acceptor: Result<Box<dyn std::any::Any + Send>, StartError> = match product {
-        Some(p) => p.into_acceptor(&cfg.rpc_socket(), rpc_listener),
+        Some(p) => p.into_acceptor(&cfg.rpc_socket(), rpc_listener, agent.clone()),
         None => CloseAcceptor::spawn("rpc", rpc_listener)
             .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>),
     };

@@ -997,17 +997,55 @@ mod start_order {
         cfg
     }
 
+    /// WP-D3-17 L2: storage's decision as the agent serves it for `store`: the store's production decision re-signed by
+    /// the member with a 10-minute lifetime (within the service TTL cap), bound to the store's leaf.
+    fn served_for(w: &World, store: &IdentityStore) -> Vec<u8> {
+        let pem = fs::read(&store.service_cert_chain).unwrap();
+        let leaf = nv_stx_identity::cert::pem_certificates(&pem).unwrap()[0]
+            .as_ref()
+            .to_vec();
+        let mut d = w.decision(leaf_spki_sha256(&leaf).unwrap());
+        d.common.issued_at_ms = NOW_MS - 1000;
+        d.common.not_after_ms = NOW_MS + 600_000;
+        sign_decision(&d, |tbs| {
+            w.member
+                .sign(&SystemRandom::new(), tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        })
+        .unwrap()
+    }
+
+    /// The product prestart of `cfg` over `store` (a `prod` domain), with storage's decision delivered by a fake agent
+    /// serving `served` on a socket outside `cfg.runtime_dir` (WP-D3-17 L2: in a non-dev domain the decision comes from
+    /// the agent; the provisioned file is the fallback in a dev-* domain only).
     fn prestart(
         cfg: &StorageConfig,
         store: &IdentityStore,
         account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+        served: Vec<u8>,
     ) -> Result<crate::serve::ProductReady, StartError> {
+        let dir = store.key_store.parent().unwrap();
+        let agent = crate::svcadmit_client::fake::FakeAgent::start(
+            dir,
+            "agent.sock",
+            TD,
+            NodeId::from_bytes(NODE).unwrap(),
+            [0xD1; 16],
+            Ok(served),
+        );
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap()
-            .block_on(product_prestart(cfg, store, at_now, account))
+            .block_on(product_prestart(
+                cfg,
+                store,
+                at_now,
+                account,
+                Some(&agent.socket),
+            ))
     }
 
     fn empty(dir: &std::path::Path) -> bool {
@@ -1028,7 +1066,10 @@ mod start_order {
         let mut bad = store.clone();
         bad.admission_result = w.dir.join("garbage-decision");
         fs::write(&bad.admission_result, b"not a decision").unwrap();
-        let e = prestart(&cfg, &bad, lb_account).err().expect("refused");
+        // WP-D3-17 L2: the agent serves the garbage (in a prod domain the decision comes from the agent)
+        let e = prestart(&cfg, &bad, lb_account, b"not a decision".to_vec())
+            .err()
+            .expect("refused");
         assert_eq!(e.exit_code(), 78, "{e}");
         assert!(e.to_string().contains("product identity refused"), "{e}");
         assert!(!floor.exists(), "the catalog floor was written");
@@ -1040,7 +1081,9 @@ mod start_order {
             ("no account", &cfg, no_account),
             ("own uid", &cfg, own_account),
         ] {
-            let e = prestart(c, &store, account).err().expect(what);
+            let e = prestart(c, &store, account, served_for(&w, &store))
+                .err()
+                .expect(what);
             assert_eq!(e.exit_code(), 78, "{what}: {e}");
             assert!(empty(&c.runtime_dir), "{what}: something was written");
         }
@@ -1058,7 +1101,9 @@ mod start_order {
         let cfg = start_cfg(&w, "pd");
         let p = crate::product_start::check(&store, cfg.catalog.as_ref(), at_now).unwrap();
         assert!(p.meta.is_some(), "step 6 holds the META identity");
-        let e = prestart(&cfg, &store, lb_account).err().expect("refused");
+        let e = prestart(&cfg, &store, lb_account, served_for(&w, &store))
+            .err()
+            .expect("refused");
         assert_eq!(e.exit_code(), 70, "{e}");
         assert!(e.to_string().starts_with("META host"), "{e}");
         assert!(empty(&cfg.runtime_dir), "something was written");
@@ -1116,16 +1161,108 @@ mod start_order {
             ),
             ("no catalog", no_catalog),
         ] {
-            let e = prestart(&cfg, &store, lb_account).err().expect(what);
+            let e = prestart(&cfg, &store, lb_account, served_for(&w, &store))
+                .err()
+                .expect(what);
             assert_eq!(e.exit_code(), 78, "{what}: {e}");
             assert!(e.to_string().contains("holders[]"), "{what}: {e}");
             assert!(empty(&cfg.runtime_dir), "{what}: something was written");
         }
         // ALLOW: this node's row passes the check; the start goes on to the dial
         let cfg = start_cfg(&w, "h-row");
-        let e = prestart(&cfg, &store, lb_account).err().expect("no PD");
+        let e = prestart(&cfg, &store, lb_account, served_for(&w, &store))
+            .err()
+            .expect("no PD");
         assert_eq!(e.exit_code(), 70, "{e}");
         assert!(e.to_string().starts_with("META host"), "{e}");
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// The product prestart of `cfg` over `store` with the agent's socket at `agent` (where nothing may listen).
+    fn prestart_on(
+        cfg: &StorageConfig,
+        store: &IdentityStore,
+        agent: Option<&std::path::Path>,
+    ) -> Result<crate::serve::ProductReady, StartError> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(product_prestart(cfg, store, at_now, lb_account, agent))
+    }
+
+    /// WP-D3-17 L2, the XO's condition (a provisioned `admission_result` bypasses the agent's revocation-checked renewal,
+    /// so it is never a production source). DENY: a `prod` bundle with its provisioned Production decision and no agent
+    /// answering (a socket where nothing listens, and no socket at all) is refused 75 naming
+    /// `service_admission_storage_missing`, before anything is written; so is an agent-served decision whose
+    /// `not_after` is past the TTL cap (the day-long provisioned decision served as is: 78, identity refused). ALLOW: the
+    /// same start with the agent serving a 10-minute decision passes the identity step and reaches the dial (70), and the
+    /// identity holds the agent's decision, not the file's.
+    #[test]
+    fn l2_a_prod_start_takes_its_decision_from_the_agent_never_the_file() {
+        let w = World::new("l2-gate");
+        let store = with_rings(&w, w.store("g", true, &w.meta_ca), "g");
+        let cfg = start_cfg(&w, "g");
+        let nowhere = w.dir.join("no-agent.sock");
+        for agent in [Some(nowhere.as_path()), None] {
+            let e = prestart_on(&cfg, &store, agent)
+                .err()
+                .expect("no agent, prod");
+            assert!(matches!(e, StartError::AdmissionMissing(_)), "{e}");
+            assert_eq!(e.exit_code(), 75, "{e}");
+            assert!(
+                e.to_string()
+                    .contains(crate::serve::ADMISSION_MISSING_REASON),
+                "{e}"
+            );
+            assert!(empty(&cfg.runtime_dir), "something was written");
+        }
+        let day_long = fs::read(&store.admission_result).unwrap();
+        let e = prestart(&cfg, &store, lb_account, day_long)
+            .err()
+            .expect("over the cap");
+        assert_eq!(e.exit_code(), 78, "{e}");
+        assert!(e.to_string().contains("TTL cap"), "{e}");
+        // ALLOW
+        let served = served_for(&w, &store);
+        let e = prestart(&cfg, &store, lb_account, served.clone())
+            .err()
+            .expect("no PD");
+        assert_eq!(e.exit_code(), 70, "{e}");
+        assert!(e.to_string().starts_with("META host"), "{e}");
+        let start =
+            crate::product_start::check_with(&store, cfg.catalog.as_ref(), at_now, Some(&served))
+                .unwrap();
+        let held = start.identity.held().current();
+        assert!(held.served(), "the agent's decision is held");
+        assert_eq!(held.not_after_ms(), NOW_MS + 600_000);
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// WP-D3-17 L2, the rule itself (`serve::product_served`). DENY: a `prod` bundle with no agent is refused. ALLOW: the
+    /// same store under a `dev-*` bundle uses its provisioned file (`None`: the identity load reads the file), with or
+    /// without an agent socket configured.
+    #[test]
+    fn l2_the_provisioned_file_is_a_source_only_in_a_dev_domain() {
+        let w = World::new("l2-dev");
+        let store = w.store("d", true, &w.meta_ca);
+        let nowhere = w.dir.join("no-agent.sock");
+        assert!(matches!(
+            crate::serve::product_served(&store, Some(&nowhere)),
+            Err(StartError::AdmissionMissing(_))
+        ));
+        let mut dev = w.content(true);
+        dev.trust_domain = "dev-0123456789abcdef".to_owned();
+        fs::write(&store.trust_bundle, w.root.sign_bundle(&dev).unwrap()).unwrap();
+        assert!(matches!(
+            crate::serve::product_served(&store, Some(&nowhere)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            crate::serve::product_served(&store, None),
+            Ok(None)
+        ));
         let _ = fs::remove_dir_all(&w.dir);
     }
 }
