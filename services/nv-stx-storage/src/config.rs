@@ -1913,6 +1913,7 @@ fn parse_inner(
         bed_stripe,
         #[cfg(feature = "bed-config-source")]
         bench_publication_hold_file,
+        #[cfg(feature = "bed-config-source")]
         bed_span_file_cap,
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
