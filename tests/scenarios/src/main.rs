@@ -637,12 +637,17 @@ fn run_set_cmd(args: &[String]) -> ExitCode {
 
 const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --endpoint <ip:port> [--host <sni>] \
      --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir> [--region <r>] [--level real-card|unit] \
-     [--dev-limitation <registered>]... [--source-revision <40-hex>] [--step-timeout-s <s>]";
+     [--dev-limitation <registered>]... [--source-revision <40-hex>] [--step-timeout-s <s>]\n       \
+     nv-stx-scenarios scenario run <scenario.toml> --actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>... \
+     --ca <ca.pem> --out <dir> [same options]  (one --actor per declared [[actor]]; never with --endpoint, --host, \
+     --creds or --bucket)";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
 /// a key the cleanup could not delete is named on stderr (`left behind: <key>`) and never changes the exit code.
-/// Credentials come only from the 0600 file (`Credentials::from_file`), never from argv, and are never printed.
+/// Credentials come only from the 0600 file (`Credentials::from_file`), never from argv, and are never printed. A
+/// scenario with `[[actor]]` binds each actor with `--actor <name>=<ip:port>,<sni>,<creds file>,<bucket>` (WP-D3-01
+/// task 3) under the shared `--ca`; the bound set must be exactly the declared one.
 fn scenario_cmd(args: &[String]) -> ExitCode {
     use nv_stx_scenarios::s3load::tls;
     use nv_stx_scenarios::scenario::{Scenario, run};
@@ -658,29 +663,97 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
     ) else {
         return usage("expected `scenario run <scenario.toml>`");
     };
-    let parsed = (|| -> Result<(Scenario, run::Endpoint, run::Options, PathBuf), String> {
+    /// The single endpoint, or one per declared `[[actor]]`.
+    enum Bound {
+        Single(run::Endpoint),
+        Actors(Vec<run::ActorEndpoint>),
+    }
+    let parsed = (|| -> Result<(Scenario, Bound, run::Options, PathBuf), String> {
         let sc = Scenario::load(&PathBuf::from(path))?;
-        let addr: std::net::SocketAddr = arg(args, "--endpoint")
-            .ok_or("--endpoint is required")?
-            .parse()
-            .map_err(|_| "--endpoint is not ip:port")?;
-        let host = arg(args, "--host").unwrap_or_else(|| addr.ip().to_string());
-        let creds = Credentials::from_file(&PathBuf::from(
-            arg(args, "--creds").ok_or("--creds is required")?,
-        ))
-        .map_err(|e| e.to_string())?;
         // server verification is not optional: there is no plain or no-verify path (per SEAM-01 INV-WS-53)
         let tls = tls::client(tls::certs_pem(&PathBuf::from(
             arg(args, "--ca").ok_or("--ca is required")?,
         ))?)?;
-        let bucket = arg(args, "--bucket").ok_or("--bucket is required")?;
-        if bucket.is_empty()
-            || !bucket
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        {
-            return Err(format!("--bucket `{bucket}` is not an S3 bucket name"));
-        }
+        let region = arg(args, "--region").unwrap_or_else(|| "us-east-1".into());
+        let check_bucket = |bucket: &str| {
+            if bucket.is_empty()
+                || !bucket
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            {
+                return Err(format!("bucket `{bucket}` is not an S3 bucket name"));
+            }
+            Ok(())
+        };
+        let actor_args: Vec<&String> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--actor")
+            .map(|(i, _)| args.get(i + 1).ok_or("--actor needs a value"))
+            .collect::<Result<_, _>>()?;
+        let bound = if actor_args.is_empty() {
+            if !sc.actors.is_empty() {
+                return Err(
+                    "the scenario declares [[actor]]: bind each one with --actor".to_owned(),
+                );
+            }
+            let addr: std::net::SocketAddr = arg(args, "--endpoint")
+                .ok_or("--endpoint is required")?
+                .parse()
+                .map_err(|_| "--endpoint is not ip:port")?;
+            let host = arg(args, "--host").unwrap_or_else(|| addr.ip().to_string());
+            let creds = Credentials::from_file(&PathBuf::from(
+                arg(args, "--creds").ok_or("--creds is required")?,
+            ))
+            .map_err(|e| e.to_string())?;
+            let bucket = arg(args, "--bucket").ok_or("--bucket is required")?;
+            check_bucket(&bucket).map_err(|e| format!("--{e}"))?;
+            Bound::Single(run::Endpoint {
+                addr,
+                host,
+                tls,
+                bucket,
+                region,
+                creds,
+            })
+        } else {
+            if let Some(f) = ["--endpoint", "--host", "--creds", "--bucket"]
+                .into_iter()
+                .find(|f| args.iter().any(|a| a == f))
+            {
+                return Err(format!("--actor and {f} do not mix"));
+            }
+            let mut actors = Vec::new();
+            for v in actor_args {
+                let (name, rest) = v.split_once('=').ok_or_else(|| {
+                    format!("--actor `{v}` is not <name>=<ip:port>,<sni>,<creds>,<bucket>")
+                })?;
+                let [addr, host, creds, bucket] = rest.split(',').collect::<Vec<_>>()[..] else {
+                    return Err(format!(
+                        "--actor {name}: expected <ip:port>,<sni>,<creds file>,<bucket>"
+                    ));
+                };
+                let addr: std::net::SocketAddr = addr
+                    .parse()
+                    .map_err(|_| format!("--actor {name}: `{addr}` is not ip:port"))?;
+                let creds = Credentials::from_file(&PathBuf::from(creds))
+                    .map_err(|e| format!("--actor {name}: {e}"))?;
+                check_bucket(bucket).map_err(|e| format!("--actor {name}: {e}"))?;
+                actors.push(run::ActorEndpoint {
+                    name: name.to_owned(),
+                    endpoint: run::Endpoint {
+                        addr,
+                        host: host.to_owned(),
+                        tls: tls.clone(),
+                        bucket: bucket.to_owned(),
+                        region: region.clone(),
+                        creds,
+                    },
+                });
+            }
+            run::check_actors(&sc, actors.iter().map(|a| a.name.as_str()))?;
+            Bound::Actors(actors)
+        };
         let level = match arg(args, "--level").as_deref() {
             None | Some("real-card") => Level::RealCard,
             Some("unit") => Level::Unit,
@@ -716,14 +789,6 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             .ok()
             .filter(|d| !d.is_zero())
             .ok_or("--step-timeout-s must be positive")?;
-        let ep = run::Endpoint {
-            addr,
-            host,
-            tls,
-            bucket,
-            region: arg(args, "--region").unwrap_or_else(|| "us-east-1".into()),
-            creds,
-        };
         let opts = run::Options {
             level,
             source_revision,
@@ -731,9 +796,9 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             step_timeout,
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
-        Ok((sc, ep, opts, out))
+        Ok((sc, bound, opts, out))
     })();
-    let (sc, ep, opts, out) = match parsed {
+    let (sc, bound, opts, out) = match parsed {
         Ok(v) => v,
         Err(e) => return usage(&e),
     };
@@ -744,7 +809,13 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return usage(&format!("runtime: {e}")),
     };
-    let o = rt.block_on(run::run(&sc, &ep, &opts));
+    let o = match &bound {
+        Bound::Single(ep) => rt.block_on(run::run(&sc, ep, &opts)),
+        Bound::Actors(actors) => match rt.block_on(run::run_actors(&sc, actors, &opts)) {
+            Ok(o) => o,
+            Err(e) => return usage(&e),
+        },
+    };
     let written = match run::write(&out, &o) {
         Ok(p) => p,
         Err(e) => {

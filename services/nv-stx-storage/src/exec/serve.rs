@@ -634,7 +634,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     put_zero_copy: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
-    /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
+    /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
+    /// configured, then `Present` ([`Self::with_keys`], WP-M0-20 task 4c), which still refuses every key-using request.
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
     put_meters: PutMeters,
@@ -840,6 +841,13 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         self.writer_lock_acquire = enabled;
+        self
+    }
+
+    /// WP-M0-20 task 4c: the key provider every PUT and derived output admits its key path through (`[kms]`'s
+    /// `Present` handle); `Absent` without one. Set before [`Self::derived_sink`], which takes a copy.
+    pub(crate) fn with_keys(mut self, keys: KeyProviderHandle) -> Self {
+        self.keys = keys;
         self
     }
 
@@ -1120,7 +1128,7 @@ impl<S: ExecSource> ExecHost<S> {
             reads: self.reads.clone(),
             data: self.data.clone(),
             service: self.service,
-            keys: self.keys,
+            keys: self.keys.clone(),
             limits: self.limits,
             sealer: self.sealer.clone(),
             index: self.index.clone(),
@@ -1875,6 +1883,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
+        // q79 C8d (nv-stx's ruling, condition 3): every bed start installs the cross-node barrier of CP-017's upload-level
+        // retires, whatever its holder count now (a node may join later); a product start runs no multi-node one-sync
+        #[cfg(feature = "bed-config-source")]
+        {
+            let own =
+                nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();
+            let meta = self.meta.clone();
+            let remote = Arc::new(super::node_window::RemoteReclaimWindows { meta, own });
+            let _ = self.reclaim.live().set_remote(remote);
+        }
         spawn_reclaimer(
             self.reclaim.clone(),
             self.meta.clone(),
@@ -5646,6 +5664,14 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
+        // q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE): only a start naming exactly one storage node
+        // answers a Complete one-sync; none, unknown or more than one takes two-sync, decided before anything is written
+        if !super::complete_sync::one_sync_single_holder(
+            self.host.source.window_source().map(|(holders, _)| holders),
+        ) {
+            ack.fell_back();
+            return two_sync();
+        }
         // SEAM-21 INV-ADM-02: a limited bucket's Complete is charged in its own transaction, so it takes two-sync
         // (`complete_sync::one_sync_unlimited`); decided before anything is written
         let scope = *a.ctx.scope();
@@ -5758,6 +5784,9 @@ impl<S: ExecSource> SessionExec<S> {
             audit_event_id,
             outbox_event_id,
         };
+        // q79 C8a (nv-stx's SEAM-05 ruling (iii)): held before the plan pins the parts, until the job is dropped: a part
+        // manifest the answered Complete names is not in metadata until its publication, so CP-017 waits meanwhile
+        let pending = Arc::new(self.host.reclaim.live().hold_complete(req.upload_id));
         let Some(decided) = serving(io, || complete_early(&ports, &req, ids)) else {
             return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
         };
@@ -5768,7 +5797,10 @@ impl<S: ExecSource> SessionExec<S> {
                 drop(slot);
                 two_sync()
             }
-            EarlyComplete::Acked(outcome, job) => {
+            EarlyComplete::Acked(outcome, mut job) => {
+                if let Some(c) = job.complete.as_mut() {
+                    c.pending = Some(pending);
+                }
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(

@@ -313,3 +313,84 @@ fn one_sync_complete_only_for_an_unlimited_bucket() {
         "served from the cache"
     );
 }
+
+/// q79 C8a (nv-stx's SEAM-05 ruling (iii) and condition 1), pinned in the source (the bed arm has no in-process serve
+/// harness): (a) `SessionExec::complete_one_sync` takes the upload's pending-Complete hold before `complete_early`
+/// (whose plan pins the parts) and hands it to the job, which drops it when its publication ends; (b) the start spawns
+/// CP-017's reclaimer only after the crash replay succeeded (`replay_until_done` loops until it does), so a restart's
+/// unpublished Complete is published or quarantined (held) before any kind 7 or kind 8 is consumed.
+#[test]
+fn c8a_the_complete_hold_precedes_the_plan_and_the_reclaimer_follows_the_replay() {
+    let src = include_str!("serve.rs");
+    let arm = src
+        .split("fn complete_one_sync(")
+        .nth(1)
+        .expect("SessionExec::complete_one_sync");
+    let at = |s: &str, needle: &str| {
+        s.find(needle)
+            .unwrap_or_else(|| panic!("{needle} not found"))
+    };
+    let hold = at(arm, ".hold_complete(req.upload_id)");
+    assert!(
+        hold < at(arm, "complete_early(&ports"),
+        "held before the plan"
+    );
+    assert!(
+        at(arm, "c.pending = Some(pending)") < at(arm, "slot.send(job)"),
+        "handed to the job"
+    );
+    let replay = at(src, "super::bench_ack::replay_until_done(");
+    let reclaimer = at(src, "        spawn_reclaimer(\n");
+    assert!(replay < reclaimer, "the reclaimer starts after the replay");
+    assert_eq!(
+        src.matches("        spawn_reclaimer(\n").count(),
+        1,
+        "one spawn site"
+    );
+}
+
+/// q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE), the interim until q79 C8d: a Complete answers
+/// one-sync only on a start naming exactly ONE storage node. DENY: two (or more) holders, none, or an unknown count take
+/// two-sync and are counted (the two-sync Complete records its completion before its answer, `multipart::complete_upload`).
+/// ALLOW: one holder keeps one-sync.
+#[test]
+fn q120_a_complete_answers_one_sync_only_on_exactly_one_storage_node() {
+    use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_single_holder};
+    use std::sync::atomic::Ordering;
+    for (holders, one_sync) in [
+        (Some(2), false),
+        (Some(5), false),
+        (None, false),
+        (Some(0), false),
+        (Some(1), true),
+    ] {
+        let before = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed);
+        assert_eq!(one_sync_single_holder(holders), one_sync, "{holders:?}");
+        let counted = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > before;
+        assert_eq!(counted, !one_sync, "{holders:?}: a fallback is counted");
+    }
+}
+
+/// q120: the bed Complete arm (`SessionExec::complete_one_sync`) consults [`one_sync_single_holder`] with the source's
+/// holder count, and does so before the key's place, the carrier and the ceiling probe: a multi-node bed's Complete
+/// writes nothing one-sync. (The arm has no in-process serve harness; this pins its order in the source, as the
+/// metering publisher guard does.)
+#[test]
+fn q120_the_bed_complete_arm_checks_the_holder_count_before_anything_else() {
+    let src = include_str!("serve.rs");
+    let arm = src
+        .split("fn complete_one_sync(")
+        .nth(1)
+        .expect("SessionExec::complete_one_sync");
+    let at = |needle: &str| {
+        arm.find(needle)
+            .unwrap_or_else(|| panic!("{needle} not in the arm"))
+    };
+    let gate = at(
+        "one_sync_single_holder(\n            self.host.source.window_source().map(|(holders, _)| holders),",
+    );
+    assert!(gate < at("one_sync_unlimited("), "before the ceiling probe");
+    assert!(gate < at("complete_gate("), "before the audit reserve");
+    assert!(gate < at("bench.start("), "before the key's place");
+    assert!(gate < at("complete_early("), "before the carrier");
+}

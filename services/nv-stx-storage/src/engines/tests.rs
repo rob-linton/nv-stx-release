@@ -398,6 +398,12 @@ async fn a_closed_health_source_is_not_ready() {
 /// named only where the bridge, the STATUS text and their tests live; and the off-process constant is false. The
 /// supervisor-channel work must flip all of it deliberately. Every needle is built with `concat!`, so the scan never
 /// finds this test's own source (D9 E2b MED-1).
+///
+/// One file is exempt from the socket needles, by its exact path (XO ruling, 13 November 2026, KMS 2e (ii-a1)):
+/// `scc_metadata.rs` binds storage's supervisor socket for the `ProductDispatch(Metadata)` channel only. It still may
+/// not name the readiness types, and its own test `the_scc_session_sends_only_hello_ack_and_dispatch_results` is the
+/// structural oracle that the channel carries no readiness: the session answers only `HelloAck` and
+/// `ProductDispatchResult`.
 #[test]
 fn the_data_readiness_never_leaves_the_process_yet() {
     // at runtime (`black_box` keeps it out of const evaluation): flipping the constant turns this test red rather
@@ -438,8 +444,10 @@ fn the_data_readiness_never_leaves_the_process_yet() {
             } else if p.extension().is_some_and(|x| x == "rs") {
                 let rel = p.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
                 let text = std::fs::read_to_string(&p).unwrap();
-                for n in needles {
-                    assert!(!text.contains(n), "{rel} names {n}");
+                if rel != SUPERVISOR_SOCKET_OWNER {
+                    for n in needles {
+                        assert!(!text.contains(n), "{rel} names {n}");
+                    }
                 }
                 if !may_name_types.contains(&rel.as_str()) {
                     for t in types {
@@ -452,13 +460,16 @@ fn the_data_readiness_never_leaves_the_process_yet() {
     }
     // harness: the scan read storage's sources, the allowlisted files among them, or it proves nothing
     assert!(scanned.len() > 5, "the scan read {scanned:?}");
-    for f in may_name_types {
+    for f in may_name_types.iter().chain([&SUPERVISOR_SOCKET_OWNER]) {
         assert!(
             scanned.iter().any(|s| s == f),
             "harness: {f} not scanned: {scanned:?}"
         );
     }
 }
+
+/// The one storage source that may name the supervisor socket (relative to `src/`; the XO ruling above).
+const SUPERVISOR_SOCKET_OWNER: &str = "scc_metadata.rs";
 
 /// STATUS shows the readiness as text, with its reasons, within the notifier's limit.
 #[test]
