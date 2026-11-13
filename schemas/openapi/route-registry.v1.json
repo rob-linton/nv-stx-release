@@ -2043,7 +2043,7 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 91,
+      "audit_code": 93,
       "request_schema": "NamespaceSecurityProfileUpdate",
       "response_schema": "NamespaceSecurityProfileView",
       "openapi": {

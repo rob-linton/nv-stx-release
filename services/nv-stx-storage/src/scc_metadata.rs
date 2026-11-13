@@ -599,7 +599,7 @@ fn deadline_of(
 const PROFILE_OPERATION: &str = "namespaces.security_profile.update";
 
 /// The route's registry `audit_code` (SEAM-17; the event's `action`).
-const PROFILE_ACTION: u32 = 91;
+const PROFILE_ACTION: u32 = 93;
 
 /// The dispatch's attribution and replay binding (SEAM-17 §3.2.1 fields 4 and 9), as the agent filled them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

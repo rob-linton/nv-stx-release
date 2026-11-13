@@ -846,7 +846,7 @@ fn kms2e_ii_a2_the_audit_draft_carries_this_namespaces_t1_event() {
     );
     let ev = d.event();
     assert_eq!(ev.event_id, [0xae; 16]);
-    assert_eq!(ev.action, 91);
+    assert_eq!(ev.action, 93);
     assert_eq!(ev.request_id, RID);
     assert!(ev.trace_id.is_empty());
     // field 15: the dispatch's actor_key_digest verbatim (rulings (c), (d))
