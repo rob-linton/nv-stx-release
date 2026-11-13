@@ -355,9 +355,14 @@ pub struct DevelopmentSummary {
 }
 
 /// `GET /v1/readiness` (§3.11 `Readiness`, trimmed v1).
+///
+/// `C` is the type of `installed_count`: `u32` for `GET /v1/readiness`, the node view and the support bundle (an
+/// unreadable count refuses those), and `Option<u32>` for the readiness member of `POST /v1/recovery/resume`
+/// ([`crate::recovery::ResumeReadiness`]), where an unreadable count is JSON `null` (SEAM-17 owner ruling,
+/// 13 November 2026). The member is required on decode for every `C`, so `null` is never confused with an omission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Readiness {
+pub struct Readiness<C = u32> {
     /// The authority that answered.
     pub authority_scope: AuthorityScopeWire,
     /// The node ID text.
@@ -370,10 +375,52 @@ pub struct Readiness {
     pub data: DataReadiness,
     /// Per-role readiness.
     pub roles: Vec<RoleReadiness>,
-    /// Installed plugin and provider count.
-    pub installed_count: u32,
+    /// Installed plugin and provider count. Always present on the wire: `deserialize_with` makes a missing member a
+    /// decode error even when `C` is an `Option` (serde would otherwise read the omission as `None`).
+    #[serde(
+        deserialize_with = "required_member",
+        bound(deserialize = "C: Deserialize<'de>")
+    )]
+    pub installed_count: C,
     /// The development-mode projection.
     pub development: DevelopmentSummary,
+}
+
+/// Decodes a member as `C` itself; used through `deserialize_with` only so that serde refuses the member's absence.
+fn required_member<'de, D, C>(d: D) -> Result<C, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    C: Deserialize<'de>,
+{
+    C::deserialize(d)
+}
+
+impl<C> Readiness<C> {
+    /// This answer with its `installed_count` member replaced by `installed_count`, of count type `D`: the resume
+    /// route's nullable count is built from the same answer `GET /v1/readiness` gives.
+    #[must_use]
+    pub fn with_count<D>(self, installed_count: D) -> Readiness<D> {
+        let Self {
+            authority_scope,
+            node_id,
+            as_of,
+            management,
+            data,
+            roles,
+            installed_count: _,
+            development,
+        } = self;
+        Readiness {
+            authority_scope,
+            node_id,
+            as_of,
+            management,
+            data,
+            roles,
+            installed_count,
+            development,
+        }
+    }
 }
 
 impl Readiness {
@@ -1060,6 +1107,43 @@ mod tests {
             1
         );
         assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
+    }
+
+    /// The resume route's readiness (`ResumeReadiness`, owner ruling 13 November 2026): an unknown count is JSON
+    /// `null` with the key present, a known one a number, and both round-trip. DENY: a body without the member is
+    /// refused for the nullable form as for the `u32` one, and `null` is refused by the `u32` form.
+    #[test]
+    fn the_resume_readiness_count_is_nullable_and_required() {
+        use crate::recovery::ResumeReadiness;
+        let r = Readiness::empty_host(
+            "nd_x".to_owned(),
+            Rfc3339Millis::from_unix_millis(0).unwrap(),
+            vec!["agent.mgmt".to_owned()],
+            DevelopmentSummary {
+                mode: "production".to_owned(),
+                development_epoch: "1".to_owned(),
+            },
+        );
+        let unknown: ResumeReadiness = r.clone().with_installed_count(3).with_count(None);
+        let v = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(v.get("installed_count"), Some(&Value::Null));
+        assert_eq!(v["node_id"], "nd_x");
+        assert_eq!(
+            serde_json::from_value::<ResumeReadiness>(v.clone()).unwrap(),
+            unknown
+        );
+        let known: ResumeReadiness = r.clone().with_count(Some(2));
+        let k = serde_json::to_value(&known).unwrap();
+        assert_eq!(k["installed_count"], 2);
+        assert_eq!(serde_json::from_value::<ResumeReadiness>(k).unwrap(), known);
+        // DENY: the member is required in both forms, and only the resume form takes null
+        let mut missing = v.clone();
+        missing.as_object_mut().unwrap().remove("installed_count");
+        assert!(serde_json::from_value::<ResumeReadiness>(missing.clone()).is_err());
+        assert!(serde_json::from_value::<Readiness>(missing).is_err());
+        assert!(serde_json::from_value::<Readiness>(v).is_err());
+        // the u32 form is unchanged
+        assert_eq!(serde_json::to_value(&r).unwrap()["installed_count"], 0);
     }
 
     /// S6-R10: the empty host passes (the agent service passes; the unassigned roles and the unassociated cluster are

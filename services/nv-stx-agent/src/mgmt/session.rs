@@ -51,6 +51,7 @@ use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
 use nv_stx_mgmt_api::node;
 use nv_stx_mgmt_api::operation::{Operation, OperationList, OperationRecord};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
+use nv_stx_mgmt_api::recovery::ResumeReadiness;
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, OperationId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -885,18 +886,21 @@ pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
 }
 
 /// The readiness `POST /v1/recovery/resume` answers with. Its audit record and reconcile request are already done when
-/// it is built, so an unreadable installed count never turns the resume into a refusal: the count reads 0 (the
-/// zero-plugin value), and the same response's `providers` section is `unavailable` with the reason. `None` only when
-/// the wall clock has no RFC 3339 form.
-pub(crate) fn resume_readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
-    let installed = installed_count(host).unwrap_or_else(|| {
-        tracing::warn!("recovery resume: the installed count cannot be read; readiness reports 0");
-        0
-    });
+/// it is built, so an unreadable installed count never turns the resume into a refusal: the count is JSON `null`, never
+/// 0 (SEAM-17 owner ruling, 13 November 2026; INV-MGT-04: never an invented number), and the same response's
+/// `providers` section is `unavailable` with the reason. `None` only when the wall clock has no RFC 3339 form.
+pub(crate) fn resume_readiness_body(host: &ClaimHost) -> Option<ResumeReadiness> {
+    let installed = installed_count(host);
+    if installed.is_none() {
+        tracing::warn!(
+            "recovery resume: the installed count cannot be read; readiness reports null"
+        );
+    }
     readiness_with(host, installed)
 }
 
-fn readiness_with(host: &ClaimHost, installed: u32) -> Option<discovery::Readiness> {
+/// The readiness body with `installed` as its count, `u32` for `GET /v1/readiness` or `Option<u32>` for the resume.
+fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readiness<C>> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
@@ -908,7 +912,7 @@ fn readiness_with(host: &ClaimHost, installed: u32) -> Option<discovery::Readine
     let as_of = host.wall(host.now_ms()).ok()?;
     Some(
         discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
-            .with_installed_count(installed),
+            .with_count(installed),
     )
 }
 

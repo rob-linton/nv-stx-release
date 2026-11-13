@@ -1826,7 +1826,16 @@
           "node_id": { "type": "string" },
           "providers": { "$ref": "#/components/schemas/RecoveryProvidersSection" },
           "readiness": {
-            "description": "The GET /v1/readiness body, re-evaluated after the resume",
+            "description": "The GET /v1/readiness body, re-evaluated after the resume, except that installed_count is nullable",
+            "properties": {
+              "installed_count": {
+                "description": "the installed plugin and provider count; null when the agent cannot read it, never 0 and never omitted, and providers is then unavailable with the reason (SEAM-17 owner ruling, 13 November 2026)",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["installed_count"],
             "type": "object"
           },
           "reconcile_requested": {
