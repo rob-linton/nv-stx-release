@@ -2616,7 +2616,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// value fits holds its LAST record instead, written with its OBJECT_META v5 once every earlier record is durable
     /// (SEAM-05 ruling (a) of lane nv-stx on #2169). An UploadPart keeps the single-record rule.
     #[cfg(feature = "data-path")]
-    pub(crate) fn defer_for_bench(&mut self, multi_record: bool) -> bool {
+    pub(crate) fn defer_for_bench(&mut self, multi_record: bool, chained: bool) -> bool {
         let raw = self.ctx.bucket().is_some_and(|b| {
             matches!(b.deduplication, nv_stx_types::profile::Selection::None)
                 && matches!(b.compression, nv_stx_types::profile::Selection::None)
@@ -2655,7 +2655,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let planned = earlier.saturating_add(1);
         let chunks = chunk_count(planned);
         if !self.deferring
-            && multi_record
+            && chained
             && self.part.is_none()
             && chunks > 0
             && matches!(self.req.conditional, PutCondition::None)

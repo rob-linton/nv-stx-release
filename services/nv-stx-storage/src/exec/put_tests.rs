@@ -6124,8 +6124,9 @@ mod bed_rerun {
             /// chain and answered one-sync. ALLOW: its final record carries OBJECT_META v6 (chain of 3 chunks, the final
             /// chunk's 7 earlier records listed); the background publication publishes ONE version chunked under the
             /// identities minted at admit (the v6's final chunk manifest is a staged page), with an answered kind-6
-            /// handoff and no kind 4. DENY: with the key off the same body takes two-sync (no mark, published before
-            /// the answer).
+            /// handoff and no kind 4. DENY (review HIGH on C4): with multi-record one-sync on but
+            /// `object_meta_one_sync_chained` off (its default until the replay reads v6, C5) the same body takes
+            /// two-sync (no mark, published before the answer).
             #[test]
             fn q79_c4_a_chained_body_is_answered_one_sync_and_published_chunked() {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
@@ -6201,7 +6202,8 @@ mod bed_rerun {
                     let md = Arc::new(Outbox::default());
                     seed(&md);
                     let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
-                    ack.set_multi_record(on);
+                    ack.set_multi_record(true);
+                    ack.set_chained(on);
                     let b = BenchPut {
                         ack: Arc::clone(&ack),
                         publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
@@ -6291,7 +6293,7 @@ mod bed_rerun {
                             "never kind 4 for an answered PUT"
                         );
                     } else {
-                        assert!(metas.is_empty(), "the key off: no mark");
+                        assert!(metas.is_empty(), "the chained key off: no mark");
                         assert_eq!(ack.counts(), (0, 0), "no background publication");
                     }
                     assert_eq!(
@@ -11153,7 +11155,10 @@ mod bed_rerun {
                 let mut fx = Fx::std();
                 let data = MemStore::default();
                 let mut put = open_part(&mut fx, &data);
-                assert!(put.defer_for_bench(false), "the part's one record is held");
+                assert!(
+                    put.defer_for_bench(false, false),
+                    "the part's one record is held"
+                );
                 send(&fx, &mut put, b"abc");
                 assert!(put.early_eligible());
                 let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
@@ -11200,7 +11205,7 @@ mod bed_rerun {
                     let mut fx = Fx::std();
                     let data = MemStore::default();
                     let mut put = open_part(&mut fx, &data);
-                    assert!(put.defer_for_bench(false));
+                    assert!(put.defer_for_bench(false, false));
                     send(&fx, &mut put, b"abc");
                     let p = part_permit(2);
                     let early = bed_view::block(put.permit_early(
@@ -12811,7 +12816,7 @@ mod part_ready_gate {
         let store = MemStore::default();
         let mut put = open_part(&mut fx, &store);
         assert!(
-            put.defer_for_bench(false),
+            put.defer_for_bench(false, false),
             "harness: the part's one record is held"
         );
         put.set_part_ready(gate.map(|gate| PrePublishGate {

@@ -305,6 +305,9 @@ pub(crate) struct BenchAck {
     /// q79 slice 3: whether a PutObject of 2..=16 records is held one-sync (`object_meta_one_sync_multi_record`, set at
     /// start; the process default before that is off).
     multi_record: std::sync::atomic::AtomicBool,
+    /// q79 C4: whether a PutObject of more than 16 records is held one-sync as a chain (`object_meta_one_sync_chained`,
+    /// set at start; off until the start's replay reads v6 carriers, C5, review HIGH on C4).
+    chained: std::sync::atomic::AtomicBool,
 }
 
 /// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
@@ -713,6 +716,24 @@ impl BenchAck {
     /// q79 slice 3: whether the start turned multi-record one-sync on (with one-sync itself).
     pub(crate) fn multi_record(&self) -> bool {
         self.one_sync() && self.multi_record.load(Ordering::Relaxed)
+    }
+
+    /// q79 C4: turns chained one-sync on or off (`object_meta_one_sync_chained`, read at start; OFF by default until
+    /// the start's replay reads v6 carriers, C5); one WARN when on.
+    pub(crate) fn set_chained(&self, on: bool) {
+        self.chained.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_CHAINED_KEY,
+                "q79: a PutObject of more than 16 records is answered one-sync as a chain (OBJECT_META v6); the start's \
+                 replay of v6 carriers is not built yet (C5): a crash before the background publication loses it"
+            );
+        }
+    }
+
+    /// q79 C4: whether the start turned chained one-sync on (with multi-record one-sync).
+    pub(crate) fn chained(&self) -> bool {
+        self.multi_record() && self.chained.load(Ordering::Relaxed)
     }
 }
 

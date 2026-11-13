@@ -182,6 +182,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_multi_record_default")]
     object_meta_one_sync_multi_record: bool,
+    /// q79 C4 ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]): a PutObject of more than 16 records is answered one-sync as a
+    /// chain (link records, OBJECT_META v6). OFF when absent: the start's replay does not read v6 carriers until C5
+    /// (review HIGH on C4); a bed key until then. Without multi-record one-sync it does nothing.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    object_meta_one_sync_chained: bool,
     /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
@@ -399,6 +405,10 @@ pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_pu
 /// The key of q79's multi-record one-sync (a body of 2..=16 records): on unless the values say `false` (slice 4).
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY: &str = "object_meta_one_sync_multi_record";
+
+/// The key of q79's chained one-sync (a body of more than 16 records): off unless the values say `true` (C4).
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_ONE_SYNC_CHAINED_KEY: &str = "object_meta_one_sync_chained";
 
 /// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
 /// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
@@ -1319,6 +1329,9 @@ pub(crate) struct StorageConfig {
     /// q79's multi-record one-sync ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]); on by default (slice 4).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync_multi_record: bool,
+    /// q79's chained one-sync ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]); off by default (C4).
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_one_sync_chained: bool,
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
@@ -1897,6 +1910,8 @@ fn parse_inner(
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "data-path")]
         object_meta_one_sync_multi_record: v.object_meta_one_sync_multi_record,
+        #[cfg(feature = "data-path")]
+        object_meta_one_sync_chained: v.object_meta_one_sync_chained,
         #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "data-path")]
