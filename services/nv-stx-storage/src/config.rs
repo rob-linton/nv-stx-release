@@ -168,6 +168,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_write_direct: Option<bool>,
+    /// S6.28 P1 DIAGNOSTIC (`data_zero_ahead_off`; XO GO of 13 November 2026, a measurement switch, not a lever):
+    /// `true` turns CP-014's zero-ahead off on every pool for the card's on/off A/B. OFF when absent (zero-ahead on,
+    /// unchanged). `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_zero_ahead_off: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -364,6 +370,7 @@ fn data_io(
     write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
     write_direct: Option<bool>,
+    zero_ahead_off: bool,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -390,6 +397,7 @@ fn data_io(
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
         write_direct: write_direct.unwrap_or(d.write_direct),
+        zero_ahead: !zero_ahead_off,
     })
 }
 
@@ -1949,6 +1957,7 @@ fn parse_inner(
             v.data_write_dontneed,
             v.data_direct_min_bytes,
             v.data_write_direct,
+            v.data_zero_ahead_off,
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
