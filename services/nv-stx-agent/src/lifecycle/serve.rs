@@ -868,15 +868,45 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
-    if kms_relay.is_none() {
-        mgmt::kms_relay::source::warn_unused(&identity);
-    }
+    // WP-D3-17 L1: on every card with an [identity] table, the device attestation loop dials the [identity.feed]
+    // members with MK and holds the card's device decision for L2. Like the relay it never fails the start: an unusable
+    // input closes it with a WARN and a readiness reason (crate::attest)
+    let attester = {
+        let floors = node.floors.clone();
+        let epochs = node.floors.clone();
+        let dev = devmode.clone();
+        crate::attest::open(crate::attest::Inputs {
+            identity: &identity,
+            floor: std::sync::Arc::new(move || {
+                use nv_stx_identity::floors::FloorStore as _;
+                floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            key_epoch: std::sync::Arc::new(move || {
+                use nv_stx_identity::floors::FloorStore as _;
+                epochs.load().ok().map(|f| f.key_epoch.get())
+            }),
+            keys: std::sync::Arc::clone(&node.keys),
+            mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
+            node: node.node_id,
+            development: std::sync::Arc::new(move || {
+                dev.as_deref().is_some_and(|d| {
+                    d.state().mode == nv_stx_config::devmode::NodeMode::Development
+                })
+            }),
+            timing: crate::attest::Timing::PRODUCTION,
+        })
+        .map(std::sync::Arc::new)
+    };
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
-            .with_kms_relay(kms_relay),
+            .with_kms_relay(kms_relay)
+            .with_attester(attester),
     );
     // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)
     let node_tls = match claim_host
