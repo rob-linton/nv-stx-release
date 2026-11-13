@@ -1694,9 +1694,15 @@ trust timestamp is never shipped inside an `.nvx`; the trust route accepts it in
 
 [PROPOSED] (#2158 13c989b41 and #2166 df1ea123f, lane nv-stx3, F3 of #2150; SEAM-19 owner conditions, 13 November
 2026) **Freshness only from a trust-root-signed timestamp** (INV-DEP-11). `TrustPolicy.freshness`, the revocation
-state step 12 judges, changes only through a verified trust timestamp, and its `sequence` never goes back.
-- **Carriage.** Both trust routes, the card's `PUT /v1/system/trust` (SEAM-17 §3.12) and the console's `S/trust`
+state step 12 judges, changes through the two trust PUT routes only with a verified trust timestamp, and on those
+routes its `sequence` never goes back.
+- **Carriage.** Both trust PUT routes, the card's `PUT /v1/system/trust` (SEAM-17 §3.12) and the console's `S/trust`
   (SEAM-23 §3.16.4), take the envelope in the header `X-Nv-Stx-Trust-Timestamp` as unpadded base64url.
+- **Recovery is not covered.** The node-root break-glass verb `POST /local/v1/trust/reprovision` (`nv-stxctl trust
+  reprovision`, `PackageHost::reprovision_trust` in `services/nv-stx-agent/src/mgmt/package.rs`) replaces the whole
+  policy, `freshness` included, with no timestamp and no `sequence` check: only parse, admissibility, an unchanged
+  class and a higher generation. A node root reprovisioning from an older policy file can therefore roll `freshness`
+  and its revocation lists back; it is node-root authorised, the same model as rotation below.
 - **Verification.** `nv_stx_package::trust::verify_trust_timestamp(envelope, roots)` requires:
   - the exact `payloadType`;
   - every signature by a listed root, verifying over PAE (an unknown key or a bad signature refuses the envelope);
