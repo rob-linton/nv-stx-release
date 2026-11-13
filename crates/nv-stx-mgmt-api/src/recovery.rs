@@ -1126,9 +1126,15 @@ pub struct RecoveryResumed {
     pub reconcile_requested: bool,
     /// The installed providers, as [`RecoveryEvidence::providers`] reports them.
     pub providers: EvidenceSection<ProvidersEvidence>,
-    /// The body `GET /v1/readiness` answers.
-    pub readiness: crate::discovery::Readiness,
+    /// The body `GET /v1/readiness` answers, with a nullable `installed_count`.
+    pub readiness: ResumeReadiness,
 }
+
+/// The `readiness` member of [`RecoveryResumed`]: the `GET /v1/readiness` body, except that `installed_count` is JSON
+/// `null` when the agent cannot read the count, never 0 and never omitted, and the same response's `providers` section
+/// is `unavailable` with the reason (SEAM-17 owner ruling, 13 November 2026). The resume's audit record is already
+/// durable when this is built, so the unreadable count cannot refuse the route.
+pub type ResumeReadiness = crate::discovery::Readiness<Option<u32>>;
 
 /// The body of `POST /v1/recovery/bundles` (SEAM-17 §3.19 Import bundle row): a digest the §3.14.2 uploads staged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

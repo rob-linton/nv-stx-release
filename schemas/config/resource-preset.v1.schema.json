@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/resource-preset.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx resource preset share/presets/<name>@<revision>.json (SEAM-19 §3.8)",
+  "description": "The machine-readable budget of a placement profile on one card (SEAM-19 §3.8). schema, id and bom are the binding the agent preflight reads (§3.27). The budget block (card, platform_baseline, reserves, slices) is given whole or not at all; a preset without it is unbudgeted, which only the empty-core profile may be, and its fit is not evaluated (never a pass). Every object is closed (unknown members are refused). Rules a schema cannot express are enforced by nv_stx_config::preset::ResourcePreset::from_json: no duplicate key at any depth, no null, every integer at most 2^53-1, memory_high_bytes <= memory_max_bytes, warm_workers <= max_workers, unique slice names and unit names, a slice-level unit budget sits in its own slice, every CPU list ascending without overlap (each CPU below 1024), and evidence present exactly when status is not proposed. The fit rules 1-7 are nv_stx_config::preset::check_fit (DEP_PRESET_UNFIT).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "bom"],
+  "dependentRequired": {
+    "card": ["platform_baseline", "reserves", "slices"],
+    "platform_baseline": ["card", "reserves", "slices"],
+    "reserves": ["card", "platform_baseline", "slices"],
+    "slices": ["card", "platform_baseline", "reserves"]
+  },
+  "properties": {
+    "schema": { "const": "nv-stx.resource-preset.v1" },
+    "id": { "description": "<name>@<revision>; equal to the file-name stem and the node.toml selection.", "type": "string", "maxLength": 128, "pattern": "^[a-z0-9-]+@[1-9][0-9]*$" },
+    "bom": { "description": "The bom_digest of the platform BOM the preset was measured on (§3.27).", "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "status": { "description": "Every number is proposed until measured (§3.8, MVP §1 L50).", "type": "string", "enum": ["proposed", "measured", "qualified"], "default": "proposed" },
+    "evidence": { "description": "The qualification manifest of a measured or qualified preset (SEAM-17 S/qualification-manifests); absent for proposed.", "$ref": "#/$defs/text" },
+    "profile": { "description": "The §3.3 placement profile id.", "type": "string", "enum": ["empty-core", "dev-combined", "dev-combined-kms", "prod-storage", "prod-ingress", "prod-combined", "prod-embedded-ingress", "kms-dedicated", "mgmt-services", "prod-frontend", "console-host"], "default": "empty-core" },
+    "cpu_separation": { "description": "Rule 3: nv-stx-lb and nv-stx-storage stay off the metadata and administration cores (MVP §18 L1230).", "type": "boolean", "default": false },
+    "card": { "$ref": "#/$defs/card" },
+    "platform_baseline": { "$ref": "#/$defs/platform_baseline" },
+    "reserves": { "$ref": "#/$defs/reserves" },
+    "slices": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "$ref": "#/$defs/slice" } }
+  },
+  "$defs": {
+    "u64": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "u64_pos": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "u32_pos": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "u16": { "type": "integer", "minimum": 0, "maximum": 65535 },
+    "weight": { "type": "integer", "minimum": 1, "maximum": 10000 },
+    "text": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]+$" },
+    "cpu_list": { "description": "a-b,c, ascending, no overlap, each CPU below 1024.", "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$" },
+    "card": {
+      "description": "The card totals the budget is checked against: the BOM's arm_cores, usable_ram_mib, OS memlock limit and hugepages.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpus", "ram_bytes", "registered_memory_ceiling_bytes", "os_memlock_limit_bytes"],
+      "properties": {
+        "cpus": { "$ref": "#/$defs/cpu_list" },
+        "ram_bytes": { "$ref": "#/$defs/u64_pos" },
+        "registered_memory_ceiling_bytes": { "$ref": "#/$defs/u64" },
+        "os_memlock_limit_bytes": { "$ref": "#/$defs/u64" },
+        "hugepages_2m": { "$ref": "#/$defs/u32", "default": 0 },
+        "nic_queues": { "$ref": "#/$defs/u32" }
+      }
+    },
+    "platform_baseline": {
+      "description": "Measured non-nv-stx usage kept untouched (MVP §3 L214; SEAM-26 §3.10 BaselineMeasurement).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["memory_bytes"],
+      "properties": {
+        "memory_bytes": { "$ref": "#/$defs/u64" },
+        "reserved_cpus": { "$ref": "#/$defs/cpu_list" },
+        "services": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[!-~]+$" } },
+        "measurement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpu_millicores_idle", "method", "evidence"],
+          "properties": {
+            "cpu_millicores_idle": { "$ref": "#/$defs/u32" },
+            "method": { "$ref": "#/$defs/text" },
+            "evidence": { "$ref": "#/$defs/text" }
+          }
+        }
+      }
+    },
+    "reserves": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kernel_and_page_cache_bytes", "management_recovery_bytes", "audit_reserve_bytes"],
+      "properties": {
+        "kernel_and_page_cache_bytes": { "$ref": "#/$defs/u64" },
+        "management_recovery_bytes": { "$ref": "#/$defs/u64" },
+        "audit_reserve_bytes": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "slice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slice", "units"],
+      "properties": {
+        "slice": { "type": "string", "maxLength": 128, "pattern": "^nvstx(-[a-z0-9]+)*\\.slice$" },
+        "units": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "$ref": "#/$defs/unit" } }
+      }
+    },
+    "unit": {
+      "description": "One unit's budget, rendered as its 50-nv-stx-preset.conf drop-in (§3.5); unit is a nv-stx service or the slice itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unit", "cpu_weight", "memory_high_bytes", "memory_max_bytes", "memlock_bytes", "tasks_max", "nofile_max", "io_weight"],
+      "properties": {
+        "unit": { "type": "string", "maxLength": 128, "pattern": "^(nv-stx(-[a-z0-9]+)+(@[a-z0-9]+(-[a-z0-9]+)*)?\\.service|nvstx(-[a-z0-9]+)*\\.slice)$" },
+        "allowed_cpus": { "$ref": "#/$defs/cpu_list" },
+        "cpu_weight": { "$ref": "#/$defs/weight" },
+        "cpu_quota_milli": { "$ref": "#/$defs/u32_pos" },
+        "memory_high_bytes": { "$ref": "#/$defs/u64" },
+        "memory_max_bytes": { "$ref": "#/$defs/u64_pos" },
+        "memlock_bytes": { "$ref": "#/$defs/u64" },
+        "hugepages_2m": { "$ref": "#/$defs/u32", "default": 0 },
+        "tasks_max": { "$ref": "#/$defs/u32_pos" },
+        "nofile_max": { "$ref": "#/$defs/u32_pos" },
+        "io_weight": { "$ref": "#/$defs/weight" },
+        "disk_budget_bytes": { "$ref": "#/$defs/u64" },
+        "irq_cpus": { "$ref": "#/$defs/cpu_list" },
+        "nic_queues": { "$ref": "#/$defs/u16" },
+        "accelerators": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/accelerator" } },
+        "registered": { "$ref": "#/$defs/registered" },
+        "worker_pool": { "$ref": "#/$defs/worker_pool" }
+      }
+    },
+    "accelerator": {
+      "description": "A budget only; DEP allocates no device (MVP §3 L212; NVI §4 L144).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "units"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["crypto", "compress", "ec", "dma", "rdma_qp"] },
+        "units": { "$ref": "#/$defs/u32_pos" },
+        "owner_ref": { "$ref": "#/$defs/text" }
+      }
+    },
+    "registered": {
+      "description": "Rule 2: memlock_bytes = pool_bytes + secret_arena_bytes, and pool_bytes >= concurrent_windows x bytes_per_window + transform_scratch_bytes + repair_reserve_bytes (MVP §18 L1221).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pool_bytes", "secret_arena_bytes"],
+      "dependentRequired": {
+        "concurrent_windows": ["bytes_per_window"],
+        "bytes_per_window": ["concurrent_windows"]
+      },
+      "properties": {
+        "pool_bytes": { "$ref": "#/$defs/u64" },
+        "secret_arena_bytes": { "$ref": "#/$defs/u64" },
+        "concurrent_windows": { "$ref": "#/$defs/u32" },
+        "bytes_per_window": { "$ref": "#/$defs/u64" },
+        "transform_scratch_bytes": { "$ref": "#/$defs/u64" },
+        "repair_reserve_bytes": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "worker_pool": {
+      "description": "nvstx-data-workers.slice and the nvstx-worker@ template drop-in (OD-DEP-06, D-9); warm_workers <= max_workers.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_workers", "warm_workers", "aggregate_memory_max_bytes", "per_worker"],
+      "properties": {
+        "max_workers": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "warm_workers": { "$ref": "#/$defs/u16" },
+        "aggregate_memory_max_bytes": { "$ref": "#/$defs/u64" },
+        "per_worker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["memory_max_bytes", "pids_max", "nofile_max"],
+          "properties": {
+            "memory_max_bytes": { "$ref": "#/$defs/u64_pos" },
+            "cpu_quota_milli": { "$ref": "#/$defs/u32_pos" },
+            "pids_max": { "$ref": "#/$defs/u32_pos" },
+            "nofile_max": { "$ref": "#/$defs/u32_pos" },
+            "output_bytes": { "$ref": "#/$defs/u64" },
+            "wall_ms": { "$ref": "#/$defs/u64" }
+          }
+        }
+      }
+    }
+  }
+}
