@@ -579,6 +579,10 @@ pub(crate) fn latch_report(read: &Result<Option<BootstrapLatch>, String>) -> (St
     }
 }
 
+// P9 9b-3: T1's tenant rows over a writable gated in-memory store
+#[cfg(test)]
+mod tenant_rows_tests;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod check_front_tests {
