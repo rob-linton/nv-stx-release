@@ -834,6 +834,8 @@ enum Recheck<'a> {
     /// q79 C7: no part row of the upload names the part's manifest, or the upload is aborted, reclaimed or gone; the
     /// upload and the part row read locked, so a part commit naming the manifest conflicts with the flip.
     PartPages(&'a PartStagedPages),
+    /// q79 C8a: as `PartPages`, for the manifest a re-upload's part row replaced.
+    PartReplaced(&'a PartReplaced),
 }
 
 impl<'a> Recheck<'a> {
@@ -856,6 +858,10 @@ impl<'a> Recheck<'a> {
                 bucket: p.bucket,
                 key: &p.key,
             },
+            Self::PartReplaced(p) => Obj {
+                bucket: p.bucket,
+                key: &p.key,
+            },
         }
     }
 
@@ -873,7 +879,8 @@ impl<'a> Recheck<'a> {
                 })
                 .await?
                 .is_none()),
-            Self::PartPages(p) => Ok(part_names_manifest(txn, p).await? == PartRef::Free),
+            Self::PartPages(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
+            Self::PartReplaced(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
         }
     }
 
@@ -890,6 +897,14 @@ impl<'a> Recheck<'a> {
                 expires_after_ns: 0,
             },
             Self::PartPages(p) => PublicationMarker {
+                commit_id: commit_id.as_bytes().to_vec(),
+                outcome: MarkerOutcome::Committed as i32,
+                bucket_id: p.bucket.as_bytes().to_vec(),
+                key: p.key.as_bytes().to_vec(),
+                generation: p.generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+            Self::PartReplaced(p) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
                 bucket_id: p.bucket.as_bytes().to_vec(),
@@ -1892,7 +1907,7 @@ pub struct PartStagedPages {
 /// settled and may reference any of its parts, so a held upload is live in every state.
 async fn part_names_manifest<T: GuardedTxn>(
     txn: &mut T,
-    p: &PartStagedPages,
+    p: PartAt<'_>,
 ) -> Result<PartRef, NvStxError> {
     let upload = txn
         .get_for_update::<MultipartUpload>(&MultipartUploadKey {
@@ -1924,6 +1939,175 @@ async fn part_names_manifest<T: GuardedTxn>(
             false => PartRef::Free,
         },
     )
+}
+
+/// q79 C7/C8a: the part a handoff names, for [`part_names_manifest`].
+#[derive(Clone, Copy)]
+struct PartAt<'a> {
+    bucket: BucketId,
+    key: &'a ObjectKey,
+    upload: UploadId,
+    part_number: u16,
+    manifest: ManifestId,
+}
+
+impl PartStagedPages {
+    fn at(&self) -> PartAt<'_> {
+        PartAt {
+            bucket: self.bucket,
+            key: &self.key,
+            upload: self.upload,
+            part_number: self.part_number,
+            manifest: self.manifest,
+        }
+    }
+}
+
+/// q79 C8a (review M1): the manifest a re-upload's part row replaced, as its [`Handoff::PartReplaced`] names it, with
+/// the SHA-256 of its root (page 0) read in the replacing transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartReplaced {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+    pub upload: UploadId,
+    pub part_number: u16,
+    pub manifest: ManifestId,
+    pub root_digest: [u8; 32],
+}
+
+impl PartReplaced {
+    fn at(&self) -> PartAt<'_> {
+        PartAt {
+            bucket: self.bucket,
+            key: &self.key,
+            upload: self.upload,
+            part_number: self.part_number,
+            manifest: self.manifest,
+        }
+    }
+}
+
+/// q79 C8a (review M1; nv-stx's ruling of 13 November 2026, conditions 2 and 3): marks every record of the manifest a
+/// re-upload replaced `Retiring` at `now_ms` once no part row of the upload names it, rechecked locked in each flip
+/// transaction. The walk starts at the root (page 0), checked against the digest the handoff carries and as this
+/// manifest's own root in this namespace: a Leaf root gives its records, a level-1 Interior root its leaf pages' (C7);
+/// anything else, or an unreadable or mismatching root or leaf, retires nothing, is warned and counted
+/// ([`PART_LEAVES_UNREADABLE`]) and is `ERR_INTERNAL` (the cursor waits before it, as kind 7's integrity path). `Some(0)`
+/// while a part row still names the manifest (a replay or an idempotent re-commit) and for a held upload (ruling (c):
+/// consumed, left in place, counted in [`PART_PAGES_HELD`]); otherwise the rows flipped.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged root or leaf (`ERR_INTERNAL`).
+pub async fn retire_replaced_part<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartReplaced,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            match part_names_manifest(&mut txn, p.at()).await? {
+                PartRef::Named => Ok(Kept::Named),
+                PartRef::Held => Ok(Kept::Held),
+                PartRef::Free => replaced_records(&mut txn, scope, p).await.map(Kept::Free),
+            }
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Kept::Free(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            Kept::Named => return Ok(Some(0)),
+            Kept::Held => {
+                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    origin = ORIGIN,
+                    upload = ?p.upload.as_bytes(),
+                    part_number = p.part_number,
+                    manifest = ?p.manifest.as_bytes(),
+                    "io.reclaim: a held upload's replaced part is left in place; the handoff is consumed"
+                );
+                return Ok(Some(0));
+            }
+        }
+    };
+    let flipped = flip(
+        md,
+        scope,
+        &records,
+        now_ms,
+        &mut mint,
+        Recheck::PartReplaced(p),
+    )
+    .await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a replaced multipart part's records are retiring"
+        );
+    }
+    Ok(Some(flipped))
+}
+
+/// q79 C8a: the records of the replaced manifest `p` names, walked from its digest-checked root (see
+/// [`retire_replaced_part`]); `ERR_INTERNAL` (warned and counted) for anything that is not a whole part manifest.
+async fn replaced_records<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    p: &PartReplaced,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let obj = Recheck::PartReplaced(p).obj();
+    let unreadable = |why: &'static str| {
+        PART_LEAVES_UNREADABLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            origin = ORIGIN,
+            upload = ?p.upload.as_bytes(),
+            part_number = p.part_number,
+            manifest = ?p.manifest.as_bytes(),
+            why,
+            "io.reclaim: a replaced part's manifest is not whole; nothing retired"
+        );
+        refuse(err::ERR_INTERNAL)
+    };
+    let Some(root) = txn
+        .get::<ManifestPageBody>(&obj.page(p.manifest, 0))
+        .await?
+    else {
+        return Err(unreadable("no root page"));
+    };
+    if sha256(root.record.as_bytes()) != p.root_digest {
+        return Err(unreadable("root digest"));
+    }
+    let Ok(d) = decode_manifest_page(root.record.as_bytes(), AuthTagPolicy::Absent) else {
+        return Err(unreadable("root does not decode"));
+    };
+    let own = (
+        scope.tenant_id().map(|t| *t.as_bytes()),
+        scope.namespace_id().map(|n| *n.as_bytes()),
+    );
+    if !d.root
+        || d.assembly
+        || d.page_number != 0
+        || d.manifest_id != *p.manifest.as_bytes()
+        || own != (Some(d.tenant_id), Some(d.namespace_id))
+    {
+        return Err(unreadable("not this part's root"));
+    }
+    let mut out = Vec::new();
+    match part_leaf_records(txn, obj, p.manifest, d, &mut out).await {
+        Ok(true) => Ok(out),
+        Ok(false) => Err(refuse(err::ERR_INTERNAL)),
+        Err(_) => Err(unreadable("not a leaf or level-1 Interior root")),
+    }
 }
 
 /// q79 C7: what one locked read of [`retire_part_pages`] decided.
@@ -2071,7 +2255,7 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let found = async {
-            match part_names_manifest(&mut txn, p).await? {
+            match part_names_manifest(&mut txn, p.at()).await? {
                 PartRef::Named if referenced_part_is_whole(&mut txn, p).await? => Ok(Kept::Named),
                 PartRef::Named => Err(refuse(err::ERR_INTERNAL)),
                 PartRef::Held => Ok(Kept::Held),
@@ -2312,6 +2496,27 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     leaves,
                 };
                 retire_part_pages(md, scope, &p, live, now_ms, &mut mint).await
+            }
+            // q79 C8a: the manifest a part re-upload replaced
+            Handoff::PartReplaced {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                root_digest,
+            } => {
+                let p = PartReplaced {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    root_digest,
+                };
+                retire_replaced_part(md, scope, &p, now_ms, &mut mint).await
             }
         };
         handoffs += 1;

@@ -2352,6 +2352,214 @@ fn c7_kind_7_keeps_the_leaves_of_an_aborted_upload_that_holds_a_given_up_complet
     }
 }
 
+/// q79 C8a (review M1; nv-stx's ruling, condition 4): a part re-upload hands the manifest its part row replaced to CP-017
+/// (kind 8, in the replacing transaction), and the consumer retires that whole manifest while the new one survives:
+/// - SMALL: a one-page part (Leaf root) replaced by another;
+/// - PAGED: a 40-record part (Interior root over three leaves, its kind 7 already consumed while its row named it)
+///   replaced by a one-page part;
+/// - BY ORDER: an order-ruled (q87 MP1) part replaced by a later stamp.
+///
+/// Before C8a nothing named the replaced manifest once its row moved on: its records stayed `Protected` for good.
+#[test]
+fn c8a_a_replaced_parts_manifest_retires_whole_and_the_new_one_stays() {
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big, leaf_commits};
+    use crate::pipeline::multipart::tests::{E1, E2, create, part_at, part_with, seed_bucket};
+    use crate::pipeline::reclaim::LiveLeases;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    for case in ["small", "paged", "by order"] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let old: Vec<RecordId> = match case {
+            "small" => {
+                part_with(&md, &ctx, 1, (0x21, 0x31), 7, E1).unwrap();
+                vec![record_of(0x21)]
+            }
+            "paged" => {
+                let big = big_case();
+                commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).unwrap();
+                big.receipts.iter().map(|r| r.record_id).collect()
+            }
+            _ => {
+                part_at(&md, &ctx, 1, 0x21, 0x31, 10);
+                vec![record_of(0x21)]
+            }
+        };
+        // every handoff so far is consumed (a paged part's kind 7 while its row named it)
+        let first = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+        assert!(!first.stopped, "{case}");
+        assert_eq!(
+            first.retired_rows, 0,
+            "{case}: the stored part is referenced"
+        );
+        // generation 0x26: its record (0xB0) is clear of part 1's
+        let new = record_of(0x26);
+        if case == "by order" {
+            part_at(&md, &ctx, 1, 0x26, 0x36, 20);
+        } else {
+            part_with(&md, &ctx, 1, (0x26, 0x36), 7, E2).unwrap();
+        }
+        let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+        assert!(!done.stopped, "{case}");
+        assert_eq!(
+            done.retired_rows,
+            old.len(),
+            "{case}: the replaced manifest, whole"
+        );
+        assert!(
+            old.iter()
+                .all(|r| state(&md, &ctx, *r) == ProtectionState::Retiring),
+            "{case}: every record of the replaced manifest retires"
+        );
+        assert_eq!(
+            state(&md, &ctx, new),
+            ProtectionState::Protected,
+            "{case}: the new part stays"
+        );
+    }
+}
+
+/// q79 C8a DENY (nv-stx's ruling, conditions 2 and 3): a kind 8 retires nothing when
+/// - NAMED: the part row still names the manifest (a replay or an idempotent re-commit): `Some(0)`;
+/// - HELD: the upload, aborted, holds a given-up ordered Complete (ruling (c)): consumed (`Some(0)`), counted, left;
+/// - DAMAGED: the root is not the one the handoff's digest names: `ERR_INTERNAL`, counted, nothing flipped.
+#[test]
+fn c8a_a_kind_8_retires_nothing_while_named_held_or_damaged() {
+    use crate::pipeline::multipart::tests::{
+        E1, E2, abort, create, part_with, seed_bucket, upload_id,
+    };
+    use crate::pipeline::publication::tests::read;
+    use crate::pipeline::reclaim::{
+        PART_LEAVES_UNREADABLE, PART_PAGES_HELD, PartReplaced, retire_replaced_part,
+    };
+    use nv_stx_metadata::authority::{MultipartPartKey, MultipartUploadKey, Record};
+    use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadHold};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), 7, E1).unwrap();
+    let pk = MultipartPartKey {
+        bucket: bucket_ctx().bucket,
+        upload: upload_id(),
+        part: 1,
+    };
+    let named = ManifestId::from_bytes(
+        read::<MultipartPart>(&md, &ctx, &pk)
+            .unwrap()
+            .record
+            .staged_manifest_id[..]
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
+    let root = read::<nv_stx_metadata::records::record_directory::ManifestPageBody>(
+        &md,
+        &ctx,
+        &page_key(named, 0),
+    )
+    .unwrap();
+    let digest: [u8; 32] = crate::pipeline::publication::sha256(root.record.as_bytes())
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let p = |manifest: ManifestId, root_digest: [u8; 32]| PartReplaced {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(0x26),
+        upload: upload_id(),
+        part_number: 1,
+        manifest,
+        root_digest,
+    };
+    let run = |p: &PartReplaced| {
+        block_on(retire_replaced_part(
+            &md,
+            &maintenance(&ctx),
+            p,
+            RETIRED_AT,
+            mint(),
+        ))
+    };
+    // NAMED
+    assert_eq!(run(&p(named, digest)).unwrap(), Some(0));
+    assert_eq!(
+        state(&md, &ctx, record_of(0x21)),
+        ProtectionState::Protected
+    );
+    // the part replaced, so the old manifest is no longer named
+    part_with(&md, &ctx, 1, (0x26, 0x36), 7, E2).unwrap();
+    // DAMAGED: another digest
+    let bad_before = PART_LEAVES_UNREADABLE.load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        run(&p(named, [0x5D; 32])).unwrap_err().code(),
+        nv_stx_errors::err::ERR_INTERNAL
+    );
+    assert!(PART_LEAVES_UNREADABLE.load(core::sync::atomic::Ordering::Relaxed) > bad_before);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x21)),
+        ProtectionState::Protected
+    );
+    // HELD: aborted, then a hold from a given-up ordered Complete
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let uk = MultipartUploadKey {
+        bucket: bucket_ctx().bucket,
+        upload: upload_id(),
+    };
+    let mut u = read::<MultipartUpload>(&md, &ctx, &uk).unwrap().record;
+    u.holds = vec![UploadHold {
+        commit_id: vec![0xC9; 16],
+        order_ts: 50,
+    }];
+    let k = uk
+        .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+        .unwrap();
+    let mut body = Vec::new();
+    u.encode_body(&mut body).unwrap();
+    {
+        let mut st = md.0.lock().unwrap();
+        let rev = st.rows.get(&k).map_or(1, |(_, r)| r + 1);
+        st.rows.insert(k, (body, rev));
+    }
+    let held_before = PART_PAGES_HELD.load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(run(&p(named, digest)).unwrap(), Some(0));
+    assert!(PART_PAGES_HELD.load(core::sync::atomic::Ordering::Relaxed) > held_before);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x21)),
+        ProtectionState::Protected
+    );
+}
+
+/// q79 C8a: kind 8 round-trips; a part number outside 1..=10,000 never encodes and never decodes.
+#[test]
+fn c8a_kind_8_part_replaced_round_trips_within_its_bounds() {
+    use crate::pipeline::gc_handoff::Handoff;
+    let h = |part_number: u16| Handoff::PartReplaced {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(0x26),
+        upload: nv_stx_types::id::UploadId::from_bytes([0x55; 16]).unwrap(),
+        part_number,
+        manifest: ManifestId::from_bytes([0x81; 16]).unwrap(),
+        root_digest: [0x3C; 32],
+    };
+    for n in [1u16, 10_000, 7] {
+        let b = h(n).encode().unwrap();
+        assert_eq!(b[1], 8, "kind 8");
+        assert_eq!(Handoff::decode(&b), Some(h(n)));
+        assert_eq!(Handoff::decode(&b[..b.len() - 1]), None, "short");
+    }
+    for n in [0u16, 10_001] {
+        assert!(h(n).encode().is_none(), "{n}");
+        let mut b = h(1).encode().unwrap();
+        let at = b.len() - 32 - 16 - 2;
+        b[at..at + 2].copy_from_slice(&n.to_be_bytes());
+        assert_eq!(Handoff::decode(&b), None, "{n}");
+    }
+}
+
 /// q79 C7: kind 7 round-trips; a part number outside 1..=10,000 or a leaf count of 0 or above 509 never encodes, and
 /// never decodes (a payload edited to carry one is `None`, never a default).
 #[test]
