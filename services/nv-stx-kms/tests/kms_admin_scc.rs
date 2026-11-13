@@ -52,7 +52,7 @@ use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message};
 use nv_stx_identity::decision::SelfApprovalGuard;
 use nv_stx_identity::decision::signer::AdmissionSigner;
 use nv_stx_identity::evidence::{DeploymentProfile, IdentityTypes};
-use nv_stx_identity::revocation::RevocationFeed;
+use nv_stx_identity::revocation::{RevocationEntry, RevocationFeed, Subject};
 use nv_stx_identity::signing;
 use nv_stx_kms_client::lease::{Lease, LeaseRequest};
 use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
@@ -399,6 +399,24 @@ impl Bed {
 
     /// Writes a feed snapshot signed by the verifier member, issued at `issued_at_ms` (rename into place).
     fn write_feed(&self, generation: u64, issued_at_ms: u64) {
+        self.write_feed_revoking(generation, issued_at_ms, &[]);
+    }
+
+    /// As [`Bed::write_feed`], with one `Certificate` entry for each of `serials` (in force from `issued_at_ms`).
+    fn write_feed_revoking(&self, generation: u64, issued_at_ms: u64, serials: &[Vec<u8>]) {
+        let entries: Vec<RevocationEntry> = serials
+            .iter()
+            .map(|serial| RevocationEntry {
+                id: random16(),
+                subject: Subject::Certificate {
+                    serial: serial.clone(),
+                },
+                reason: 1,
+                effective_generation: generation,
+                effective_from_ms: issued_at_ms,
+                issued_by: VERIFIER,
+            })
+            .collect();
         let bytes = self
             .feed
             .sign_feed(&RevocationFeed {
@@ -407,9 +425,9 @@ impl Bed {
                 generation,
                 base_generation: 0,
                 issued_at_ms,
-                entries: Vec::new(),
+                heartbeat: entries.is_empty(),
+                entries,
                 trust_bundle_generation: 1,
-                heartbeat: true,
             })
             .unwrap();
         self.replace_feed(&bytes);
@@ -520,9 +538,14 @@ impl Bed {
     }
 
     fn sign_with(&self, key: &EcdsaKeyPair, a: &KmsAdminAssertion) -> Vec<u8> {
+        self.sign_with_leaf(&self.signer_leaf, key, a)
+    }
+
+    /// As [`Bed::sign_with`], with `leaf` (the leaf of `key`) in the `x5chain`.
+    fn sign_with_leaf(&self, leaf: &[u8], key: &EcdsaKeyPair, a: &KmsAdminAssertion) -> Vec<u8> {
         let mut h = Sign1Header::new(CoseAlg::Es256);
         h.content_type = Some(auz::CONTENT_TYPE.to_owned());
-        h.x5chain = vec![self.signer_leaf.clone(), self.root.certificate().to_vec()];
+        h.x5chain = vec![leaf.to_vec(), self.root.certificate().to_vec()];
         sign1(
             &h,
             &auz::payload_value(a).unwrap(),
@@ -554,6 +577,17 @@ impl Bed {
     /// The valid request for v1 of the genesis key.
     fn request(&self) -> Vec<u8> {
         self.request_with(self.fixture.key_id, 1, self.fixture.scope, |_| {})
+    }
+
+    /// [`Bed::request`], signed by another storage leaf (`leaf`, key `key`) of this bed's root.
+    fn request_by(&self, leaf: &[u8], key: &EcdsaKeyPair) -> Vec<u8> {
+        let op_body = body(self.fixture.key_id, 1);
+        let a = self.assertion(&op_body, self.fixture.scope);
+        encode_request(
+            self.sign_with_leaf(leaf, key, &a),
+            op_body,
+            self.fixture.scope,
+        )
     }
 
     /// A signed op 0x0222 `RevokeKey` request for `key_id` v`n` in `scope` (reason 2 `KeyCompromised`), with `tweak`
@@ -1125,19 +1159,20 @@ fn binary_foreign_key_and_unknown_key_answer_identical_bytes() {
 // ---------------------------------------------------------------------------------------------------------------
 // the feed
 
-/// DENY (real binary): `ID_REVOCATION_FEED_STALE` with no feed file, with a snapshot older than 120 s, and with a
-/// fresh snapshot signed by a key that is no verifier member's; none reaches the handler. PRESERVE: a fresh member
-/// snapshot written into the same file is picked up by the running serve and the request reaches the handler.
+/// DENY (real binary): `ID_REVOCATION_FEED_STALE` with no feed file and with a fresh snapshot signed by a key that is
+/// no verifier member's (no verified view is held); neither reaches the handler. ALLOW (SEAM-13 INV-ID-10, operator
+/// ruling q122): a member snapshot older than 120 s is a verified view, so the request is served on it (it reaches
+/// the handler) with the `revocation_feed_stale` advisory (asserted in `src/admin.rs`'s unit test: this binary installs
+/// no subscriber). PRESERVE: a fresh member snapshot written into the same file is picked up by the running serve and
+/// the request reaches the handler.
 #[test]
-fn binary_feed_missing_stale_or_unsigned_refuses_id_revocation_feed_stale() {
+fn binary_feed_missing_or_unsigned_refuses_and_a_stale_verified_view_is_served() {
     let mut b = bed("scc-feed");
     b.start(launch());
     let a = b.scc();
     refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
 
-    b.write_feed(1, now_ms() - FEED_STALE_MS - 5_000);
-    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
-
+    // the unsigned snapshot first, while no verified view is held (once one is, a refused message keeps it)
     let (stranger, _) = feed_signer();
     let bytes = stranger
         .sign_feed(&RevocationFeed {
@@ -1154,13 +1189,57 @@ fn binary_feed_missing_stale_or_unsigned_refuses_id_revocation_feed_stale() {
     b.replace_feed(&bytes);
     refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
 
+    // q122: stale alerts, never refuses
+    b.write_feed(1, now_ms() - FEED_STALE_MS - 5_000);
+    refused(&a.admin(&b.request()).1, "KMS_RETENTION_BLOCKED");
+
     // PRESERVE
     b.write_feed(3, now_ms());
     refused(&a.admin(&b.request()).1, "KMS_RETENTION_BLOCKED");
     drop(a);
     b.assert_state(
+        GENESIS_ENTRIES + 2,
+        "the stale-view and the PRESERVE requests reached the handler",
+    );
+}
+
+/// SEAM-13 INV-ID-10 under operator ruling q122 (real binary), on one member snapshot older than 120 s that revokes
+/// the bed's storage signer leaf by serial:
+/// - DENY: a request that leaf signs is refused `ID_ADMISSION_REVOKED` (the answer a current view gives) and never
+///   reaches the handler.
+/// - ALLOW: a request another storage leaf of the same root signs is served on that stale view (it reaches the handler:
+///   `KMS_RETENTION_BLOCKED`, guard 2).
+/// - PRESERVE (deny): before any snapshot, the same valid leaf is refused `ID_REVOCATION_FEED_STALE`.
+#[test]
+fn binary_stale_feed_view_refuses_a_revoked_signer_and_serves_a_valid_one() {
+    let mut b = bed("scc-feed-q122");
+    let (valid_leaf, valid_key, _) = leaf(&b.root, &b.node(), ServiceRole::Storage);
+    let revoked_serial = nv_stx_identity::cert::leaf_serial(&b.signer_leaf).unwrap();
+    assert_ne!(
+        nv_stx_identity::cert::leaf_serial(&valid_leaf).unwrap(),
+        revoked_serial,
+        "harness: two leaves, two serials"
+    );
+    b.start(launch());
+    let a = b.scc();
+    // PRESERVE (deny): no view yet
+    refused(
+        &a.admin(&b.request_by(&valid_leaf, &valid_key)).1,
+        "ID_REVOCATION_FEED_STALE",
+    );
+
+    b.write_feed_revoking(1, now_ms() - FEED_STALE_MS - 5_000, &[revoked_serial]);
+    // DENY
+    refused(&a.admin(&b.request()).1, "ID_ADMISSION_REVOKED");
+    // ALLOW
+    refused(
+        &a.admin(&b.request_by(&valid_leaf, &valid_key)).1,
+        "KMS_RETENTION_BLOCKED",
+    );
+    drop(a);
+    b.assert_state(
         GENESIS_ENTRIES + 1,
-        "only the PRESERVE request reached the handler",
+        "only the valid signer's request reached the handler",
     );
 }
 

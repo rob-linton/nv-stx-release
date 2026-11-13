@@ -2,7 +2,8 @@
 //! `serve` does with the bytes of one SCC `KmsAdmin` packet ([`crate::supervisor`] owns the socket and the session).
 //!
 //! 1. A sealed member answers `KMS_SEALED`; a member without its signer-check inputs answers
-//!    `ID_REVOCATION_FEED_STALE` (below). Either way nothing is decoded.
+//!    `ID_REVOCATION_FEED_STALE` (below). Either way nothing is decoded. (A verified feed view that is only old is not
+//!    refused: it alerts, operator ruling q122, and a signer it revokes is refused; "The feed source" below.)
 //! 2. Under one lock (one admin request at a time): the replay cache is seeded from the store the first time
 //!    (`nv_stx_kms_core::admin::open_admin_replay`: the persisted nonces and their high-water time, so a restart opens
 //!    no replay window); the revocation feed file is re-read and verified; the next entry is taken (one above the
@@ -27,8 +28,8 @@
 //! IDs (32 lowercase hex digits each), the verifier members' feed-signing keys (a text file, one
 //! `<member id: 32 hex> <SEC 1 P-256 point: 130 hex>` per line) and where the revocation feed comes from. Any of them
 //! absent does not stop the start: unseal still works, one warn line at start names the absent keys, and every
-//! `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE` (fail closed). A present but malformed one refuses the start (exit
-//! 78).
+//! `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE` (fail closed: no feed configured is never "stale", which only
+//! alerts, q122). A present but malformed one refuses the start (exit 78).
 //!
 //! **The feed source** is exactly one of (both is a start refusal, exit 78):
 //! - **`verifier.api`** (`--verifier-api ADDR --verifier-node HEX`, `values.admin.verifier_api` and `verifier_node`;
@@ -45,9 +46,14 @@
 //!   SEAM-13 §3.16 revocation-feed snapshot, re-read on every `KmsAdmin` and applied with `RevocationView::apply_at`.
 //!   A read or verification that fails keeps the last verified view.
 //!
-//! Either way the view is verified under the verifier members' keys, and a view older than [`FEED_MAX_STALENESS_MS`],
-//! or none, refuses `ID_REVOCATION_FEED_STALE`. Nothing in this binary bypasses the check (no development or test
-//! switch).
+//! Either way the view is verified under the verifier members' keys. No verified view (none configured, none read
+//! yet, the restart read still open, every message so far malformed, unverifiable or dated beyond
+//! `FEED_MAX_SKEW_MS`) refuses `ID_REVOCATION_FEED_STALE` (fail closed). A verified view older than
+//! [`FEED_MAX_STALENESS_MS`] is stale: it alerts and never refuses (SEAM-13 INV-ID-10, operator ruling q122), one warn
+//! line naming the advisory [`STALE_ADVISORY`] and the age in seconds each time the view crosses the bound
+//! (`stale_alert`), and the signer check still runs against that last-known view, so a signer it revokes is refused
+//! (`ID_ADMISSION_REVOKED`) exactly as with a current one. Nothing in this binary bypasses the check (no development
+//! or test switch).
 //!
 //! **Guard 2 has no source here** (owed, SEAM-06/SEAM-22): the kernel's `KeyRetentionClearance` reaches no `KmsAdmin`
 //! yet, so the stand-in facts carry none and every destruction request or approval is refused `KMS_RETENTION_BLOCKED`
@@ -188,8 +194,13 @@ fn software_successor(
     None
 }
 
-/// SEAM-13 §3.16 rule 3: a feed older than this refuses every `KmsAdmin` (`ID_REVOCATION_FEED_STALE`).
+/// SEAM-13 §3.16 rule 3: a verified feed view older than this is stale. Stale alerts (q122): `KmsAdmin` is served on
+/// the last-known view with the [`STALE_ADVISORY`] warn, and a signer that view revokes is refused. It is also the
+/// restart read's answer bound (an older answer does not count, so the read stays open and `KmsAdmin` stays refused,
+/// fail closed).
 pub(crate) const FEED_MAX_STALENESS_MS: u64 = 120_000;
+/// The advisory a verified but stale feed view raises (SEAM-13 INV-ID-10, q122), the name L2b's services use.
+pub(crate) const STALE_ADVISORY: &str = "revocation_feed_stale";
 /// How far past this member's trusted time a feed snapshot's `issued_at_ms` may lie (the stand-in clock's width and
 /// more); a later one is refused and never refreshes the view.
 const FEED_MAX_SKEW_MS: u64 = 5_000;
@@ -243,7 +254,8 @@ pub(crate) struct SignerInputs {
 pub(crate) enum Signer {
     /// Every input is present and well formed.
     Ready(SignerInputs),
-    /// These configuration keys are absent: every `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE`.
+    /// These configuration keys are absent: every `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE` (no feed configured
+    /// fails closed; only a verified but stale view alerts instead, q122).
     Missing(Vec<&'static str>),
 }
 
@@ -507,6 +519,60 @@ pub(crate) struct AdminState {
     view: Option<RevocationView>,
     /// The replay cache, seeded from the store at the first `KmsAdmin` after unseal.
     replay: Option<ReplayCache>,
+    /// Whether the [`STALE_ADVISORY`] warn has fired for the current crossing of [`FEED_MAX_STALENESS_MS`].
+    stale_alerted: bool,
+}
+
+/// The signer check's revocation knowledge: the last-known verified feed view (module docs "The feed source").
+struct LastKnown<'a>(&'a RevocationView);
+
+impl LeafRevocation for LastKnown<'_> {
+    // SEAM-13 INV-ID-10: (q122) a stale view alerts, never refuses; a revoked signer is refused
+    fn is_fresh(&self, now_ms: u64, _max_staleness_ms: u64) -> bool {
+        verified(self.0, now_ms)
+    }
+    fn revokes_leaf(&self, serial: &[u8], node: &[u8; 16], lineage: &[[u8; 16]]) -> bool {
+        self.0.revokes_leaf(serial, node, lineage)
+    }
+}
+
+/// Whether `view` holds verified revocation knowledge: a snapshot installed (a verified file, or the completed restart
+/// read) and the date of its last applied message. A view only ever holds verified, never future-dated messages
+/// (`RevocationView::apply_at`); before its snapshot (restart read open, nothing verified yet) it holds none, so the
+/// signer check refuses `ID_REVOCATION_FEED_STALE` (fail closed). Its age is not judged here ([`stale_alert`]).
+fn verified(view: &RevocationView, now_ms: u64) -> bool {
+    view.generation().is_some() && view.age_ms(now_ms).is_some()
+}
+
+/// SEAM-13 INV-ID-10 (q122): one warn line each time a verified view crosses [`FEED_MAX_STALENESS_MS`] (the advisory
+/// [`STALE_ADVISORY`] and the age in seconds, never a key byte or request field), re-armed when the view is current
+/// again. Returns the age in seconds when it warned.
+fn stale_alert(alerted: &mut bool, view: &RevocationView, now_ms: u64) -> Option<u64> {
+    if !verified(view, now_ms) {
+        return None;
+    }
+    let age_ms = view.age_ms(now_ms)?;
+    let age_s = age_ms / 1000;
+    if age_ms <= FEED_MAX_STALENESS_MS {
+        if std::mem::take(alerted) {
+            tracing::info!(
+                advisory = STALE_ADVISORY,
+                age_s,
+                "the revocation feed view is current again"
+            );
+        }
+        return None;
+    }
+    if std::mem::replace(alerted, true) {
+        return None;
+    }
+    tracing::warn!(
+        advisory = STALE_ADVISORY,
+        age_s,
+        max_staleness_s = FEED_MAX_STALENESS_MS / 1000,
+        "the revocation feed view is stale: KmsAdmin is served on the last-known view, a signer it revokes is refused"
+    );
+    Some(age_s)
 }
 
 /// Re-reads and applies the feed file; on any failure the held view is kept (and ages out).
@@ -621,7 +687,11 @@ fn run(svc: &Service, request: &[u8]) -> Result<(AdminOutcome, u64), &'static st
         return Err("ID_REVOCATION_FEED_STALE");
     };
     let mut state = svc.admin.lock().map_err(|_| "ERR_INTERNAL")?;
-    let AdminState { view, replay } = &mut *state;
+    let AdminState {
+        view,
+        replay,
+        stale_alerted,
+    } = &mut *state;
     if replay.is_none() {
         // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) never an empty cache over a store that holds
         // live nonces
@@ -656,18 +726,27 @@ fn run(svc: &Service, request: &[u8]) -> Result<(AdminOutcome, u64), &'static st
             cluster: inputs.cluster,
             own_node: inputs.node,
             feed,
+            // passed through, never the refusal: `LastKnown` judges only that a verified view is held
             max_feed_staleness_ms: FEED_MAX_STALENESS_MS,
             facts: &facts,
         };
         verify_admin_request(request, &env, replay)
     };
+    // SEAM-13 INV-ID-10: (q122) a stale view alerts, never refuses; a revoked signer is refused
     let verified = match &inputs.feed {
-        FeedSource::File(_) => verify(view.as_ref().map(|v| v as &dyn LeafRevocation), replay),
-        // SEAM-13 INV-ID-10: the client's view holds only verified feed messages; freshness is judged by the verify
-        // step on this request's own trusted time
-        FeedSource::Verifier(client) => {
-            client.with_view(|v| verify(Some(v as &dyn LeafRevocation), replay))
+        FeedSource::File(_) => {
+            let known = view.as_ref().map(|v| {
+                stale_alert(stale_alerted, v, now_ms);
+                LastKnown(v)
+            });
+            verify(known.as_ref().map(|k| k as &dyn LeafRevocation), replay)
         }
+        // SEAM-13 INV-ID-10: the client's view holds only verified feed messages; its age is judged on this request's
+        // own trusted time
+        FeedSource::Verifier(client) => client.with_view(|v| {
+            stale_alert(stale_alerted, v, now_ms);
+            verify(Some(&LastKnown(v) as &dyn LeafRevocation), replay)
+        }),
     }
     .map_err(|e| refusal_code(&e))?;
     let mut store = auth.store_mut().map_err(|_| "ERR_INTERNAL")?;
@@ -747,6 +826,178 @@ mod tests {
         };
         let s = successor(&none, &rec(decision_only.clone(), None), &next).unwrap();
         assert_eq!(s.material, decision_only);
+    }
+
+    /// SEAM-13 INV-ID-10 under operator ruling q122, on a real member-signed view (the dev-only `verifier` edge signs
+    /// it), at the age bound and past it:
+    /// - DENY: a signer the stale view revokes (its serial or its node) is still revoked for the signer check.
+    /// - ALLOW: the same stale view counts as held (`is_fresh` true, so the check goes on to the revocation step), and
+    ///   the [`STALE_ADVISORY`] warn fires once per crossing with the age in seconds, re-armed once current again.
+    /// - PRESERVE (deny): a view with no snapshot (nothing verified yet, the restart read open), and one whose only
+    ///   message was signed by no configured member or dated beyond the skew, holds nothing: refused, no advisory.
+    #[test]
+    fn q122_a_stale_view_alerts_and_still_revokes_a_view_without_a_snapshot_refuses() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+        use nv_stx_identity::decision::SelfApprovalGuard;
+        use nv_stx_identity::decision::signer::AdmissionSigner;
+        use nv_stx_identity::evidence::{DeploymentProfile, IdentityTypes};
+        use nv_stx_identity::revocation::{RevocationEntry, RevocationFeed, Subject};
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct Ty;
+        impl IdentityTypes for Ty {
+            type NodeId = [u8; 16];
+            type ChallengeId = u64;
+            type EvidenceId = u64;
+            type VerifierMemberId = [u8; 16];
+            type KeyEpoch = u32;
+            type PolicyGeneration = u64;
+            type HardwareClass = String;
+            type Requester = ([u8; 16], &'static str);
+            fn is_verifier_on(requester: &Self::Requester, node: &[u8; 16]) -> bool {
+                requester.0 == *node && requester.1 == "verifier"
+            }
+            fn class_profile(_: &String) -> DeploymentProfile {
+                DeploymentProfile::Bluefield
+            }
+        }
+        const TD: &str = "dev-q122";
+        const CLUSTER: [u8; 16] = [0x0c; 16];
+        const MEMBER: [u8; 16] = [0xa7; 16];
+        const HOST: [u8; 16] = [0x51; 16];
+        const REVOKED_NODE: [u8; 16] = [0x0d; 16];
+        const VALID_NODE: [u8; 16] = [0x0e; 16];
+        const SERIAL: &[u8] = &[0x01, 0x23, 0x45];
+        let signer_of = || {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+                &ECDSA_P256_SHA256_FIXED_SIGNING,
+                &SystemRandom::new(),
+            )
+            .unwrap();
+            let key =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+            let public = key.public_key().as_ref().to_vec();
+            let s: AdmissionSigner<Ty> = AdmissionSigner::new(
+                SelfApprovalGuard::new(HOST, (HOST, "verifier"), (HOST, "worker")),
+                MEMBER,
+                key,
+            );
+            (s, public)
+        };
+        let (signer, public) = signer_of();
+        let keys = [MemberKey {
+            member_id: MEMBER,
+            public_key: &public,
+        }];
+        let t0 = 1_793_577_600_000u64;
+        let entry = |id: u8, subject: Subject| RevocationEntry {
+            id: [id; 16],
+            subject,
+            reason: 1,
+            effective_generation: 1,
+            effective_from_ms: t0,
+            issued_by: MEMBER,
+        };
+        let snapshot = RevocationFeed {
+            cluster_id: CLUSTER,
+            trust_domain: TD.to_owned(),
+            generation: 1,
+            base_generation: 0,
+            issued_at_ms: t0,
+            entries: vec![
+                entry(
+                    1,
+                    Subject::Node {
+                        node_id: REVOKED_NODE,
+                        below_key_epoch: None,
+                    },
+                ),
+                entry(
+                    2,
+                    Subject::Certificate {
+                        serial: SERIAL.to_vec(),
+                    },
+                ),
+            ],
+            trust_bundle_generation: 1,
+            heartbeat: false,
+        };
+        let bytes = signer.sign_feed(&snapshot).unwrap();
+
+        // PRESERVE (deny): no snapshot held, or only refused messages: nothing to judge with, no advisory
+        let mut alerted = false;
+        let empty = RevocationView::new(TD, CLUSTER);
+        assert!(!LastKnown(&empty).is_fresh(t0, FEED_MAX_STALENESS_MS));
+        assert_eq!(stale_alert(&mut alerted, &empty, t0 + 600_000), None);
+        let (stranger, _) = signer_of();
+        let mut foreign = RevocationView::new(TD, CLUSTER);
+        assert!(
+            foreign
+                .apply_at(
+                    &stranger.sign_feed(&snapshot).unwrap(),
+                    &keys,
+                    t0,
+                    FEED_MAX_SKEW_MS
+                )
+                .is_err()
+        );
+        let mut future = RevocationView::new(TD, CLUSTER);
+        assert!(
+            future
+                .apply_at(&bytes, &keys, t0 - FEED_MAX_SKEW_MS - 1, FEED_MAX_SKEW_MS)
+                .is_err()
+        );
+        for v in [&foreign, &future] {
+            assert!(!LastKnown(v).is_fresh(t0, FEED_MAX_STALENESS_MS));
+            assert_eq!(stale_alert(&mut alerted, v, t0 + 600_000), None);
+        }
+        assert!(!alerted);
+
+        let mut view = RevocationView::new(TD, CLUSTER);
+        assert_eq!(
+            view.apply_at(&bytes, &keys, t0, FEED_MAX_SKEW_MS).unwrap(),
+            1
+        );
+        // at the bound: current, no advisory (the old rule's last fresh instant, unchanged)
+        let at_bound = t0 + FEED_MAX_STALENESS_MS;
+        assert!(view.is_fresh(at_bound, FEED_MAX_STALENESS_MS));
+        assert_eq!(stale_alert(&mut alerted, &view, at_bound), None);
+        // past it: the old rule refused here; q122 judges with the last-known view
+        let stale = at_bound + 5_000;
+        assert!(
+            !view.is_fresh(stale, FEED_MAX_STALENESS_MS),
+            "harness: the view is stale"
+        );
+        let known = LastKnown(&view);
+        assert!(
+            known.is_fresh(stale, FEED_MAX_STALENESS_MS),
+            "ALLOW: served"
+        );
+        // DENY: a revoked signer is refused on the stale view, by serial and by node
+        assert!(known.revokes_leaf(SERIAL, &VALID_NODE, &[]));
+        assert!(known.revokes_leaf(&[0x09], &REVOKED_NODE, &[]));
+        // ALLOW: a valid signer is not revoked by it
+        assert!(!known.revokes_leaf(&[0x09], &VALID_NODE, &[]));
+        // the advisory: once per crossing, the age in seconds
+        assert_eq!(stale_alert(&mut alerted, &view, stale), Some(125));
+        assert!(alerted);
+        assert_eq!(stale_alert(&mut alerted, &view, stale + 60_000), None);
+        // a fresh snapshot re-arms it; the next crossing warns again
+        let mut next = snapshot.clone();
+        next.generation = 2;
+        next.issued_at_ms = stale;
+        view.apply_at(
+            &signer.sign_feed(&next).unwrap(),
+            &keys,
+            stale,
+            FEED_MAX_SKEW_MS,
+        )
+        .unwrap();
+        assert_eq!(stale_alert(&mut alerted, &view, stale + 1_000), None);
+        assert!(!alerted);
+        let again = stale + FEED_MAX_STALENESS_MS + 30_000;
+        assert_eq!(stale_alert(&mut alerted, &view, again), Some(150));
     }
 
     /// ALLOW: the members file and the IDs in their one form. DENY: every other form, refused rather than guessed.
