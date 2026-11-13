@@ -457,6 +457,7 @@ impl AuditSealer {
     /// for the next tick (nothing else queues a partition no `committed` call named), so the reserve drains; the reading
     /// is unchanged.
     pub(crate) fn kick(&self, ctx: &RequestContext, bucket: BucketId) {
+        super::reserve_prof::kicked();
         for p in 0..PARTITIONS {
             self.queue(ctx, bucket, p);
         }
@@ -510,6 +511,20 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        // measurement-only: the pass's time and partitions (`reserve_prof`; off: nothing recorded)
+        let t = super::reserve_prof::stamp();
+        let mut pass = super::reserve_prof::Pass::default();
+        let run = self.run_pass(md, &mut pass).await;
+        super::reserve_prof::pass(t, run.batches, &pass);
+        run
+    }
+
+    /// [`Self::run_once`]'s pass, counting its partitions into `pass` (measurement-only).
+    async fn run_pass<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        pass: &mut super::reserve_prof::Pass,
+    ) -> SealRun {
         // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
         if !self.stamp.ready() {
             return SealRun::default();
@@ -531,12 +546,14 @@ impl AuditSealer {
                 let Some(epoch) = self.reserve.begin_load(ns) else {
                     continue;
                 };
+                let t = super::reserve_prof::stamp();
                 let scope = MetadataScope::for_maintenance(
                     &ctx,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
                 );
                 let read = super::audit_reserve::read_parts(md, &scope).await;
-                self.reserve.end_load(ns, epoch, read, Instant::now());
+                let known = self.reserve.end_load(ns, epoch, read, Instant::now());
+                super::reserve_prof::loaded(t, known);
             }
         }
         let work: Vec<Work> = match self.spaces.lock() {
@@ -564,13 +581,31 @@ impl AuditSealer {
         {
             for p in partitions {
                 let mut hint = skip.get(&p).copied();
+                pass.parts = pass.parts.saturating_add(1);
+                let mut sealed_here = false;
                 loop {
                     let scope = MetadataScope::for_maintenance(
                         &ctx,
                         Deadline::after(Instant::now(), STEP_DEADLINE),
                     );
-                    match self.seal_partition(md, &scope, ns, bucket, p, hint).await {
+                    let t = super::reserve_prof::stamp();
+                    let sealed = self.seal_partition(md, &scope, ns, bucket, p, hint).await;
+                    super::reserve_prof::seal(
+                        t,
+                        match &sealed {
+                            Ok(Sealed::Batch(n, _)) => super::reserve_prof::Seal::Batch(*n),
+                            Ok(Sealed::Nothing | Sealed::Paused(..)) => {
+                                super::reserve_prof::Seal::Empty
+                            }
+                            Err(_) => super::reserve_prof::Seal::Failed,
+                        },
+                    );
+                    match sealed {
                         Ok(Sealed::Batch(n, last_order)) => {
+                            if !sealed_here {
+                                sealed_here = true;
+                                pass.sealed = pass.sealed.saturating_add(1);
+                            }
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
                             // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this committed cursor, nothing else

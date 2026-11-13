@@ -8570,6 +8570,103 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
+            #[cfg(feature = "bed-config-source")]
+            /// The reserve under a sustained arrival against a drain this harness controls, tick by tick (no sleep, no
+            /// sealer thread): each tick `arrive` T1 events reach the reserve through the sealer's own `committed` hook
+            /// (one per publication, partition 0, the PUT's namespace), one real one-sync PUT is offered, then the drain
+            /// acks at most `drain` events through the hook a committed seal calls (`AuditReserve::sealed`). Budget 100
+            /// (mutation-floor from 90 `used`), no pending place at any verdict (each acked PUT's background publication
+            /// is waited for). Answers the tick of the first refusal, if any, and the reading then.
+            fn drain_vs_arrival(arrive: u64, drain: u64, ticks: u64) -> Option<(u64, u64)> {
+                use crate::exec::audit_reserve::ns_key;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let (ack, sealer) = reserved(Some(0));
+                sealer.reserve().set_budget(100);
+                let sync = Pub::new(Then::Commit);
+                let put = || {
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                };
+                // harness: one PUT at an empty reserve, acked one-sync, gives the namespace's kernel-minted context
+                let c = put().expect("harness: an empty reserve acks");
+                assert!(c.audit.clone().unwrap().required, "harness: one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let ctx = held.ctxs.lock().unwrap()[0].clone();
+                let ns = ns_key(&ctx);
+                assert_eq!(
+                    sealer.reserve().unsealed(ns),
+                    Some(0),
+                    "harness: known, empty"
+                );
+                let (mut arrived, mut acked) = (0u64, 0u64);
+                for tick in 0..ticks {
+                    for _ in 0..arrive {
+                        sealer.committed(&ctx, tid(BUCKET), 0);
+                    }
+                    arrived += arrive;
+                    let used = sealer.reserve().unsealed(ns).expect("known");
+                    assert_eq!(used, arrived - acked, "the reading is the unsealed count");
+                    match put() {
+                        Ok(c) => {
+                            assert!(c.audit.clone().unwrap().required, "acked one-sync");
+                            assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        }
+                        Err(f) => {
+                            assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                            assert_eq!(f.error.effect(), Effect::None);
+                            assert_eq!(ack.pending(tid(BUCKET)), 0, "no place left");
+                            // the refusal's kick queues partitions; it moves nothing (nothing drains faster)
+                            assert_eq!(sealer.reserve().unsealed(ns), Some(used));
+                            return Some((tick, used));
+                        }
+                    }
+                    acked = (acked + drain).min(arrived);
+                    sealer.reserve().sealed(ns, 0, acked);
+                    assert_eq!(sealer.reserve().unsealed(ns), Some(arrived - acked));
+                }
+                None
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// Reproduction (measurement-first, the c32 one-sync finding: offered 3,116 PUT/s, the reserve drained at
+            /// about 2.7k events/s, PUTs refused `TEL_AUDIT_RESERVE_FULL`). DOCUMENTS THE CURRENT BEHAVIOUR: a drain
+            /// below the arrival (32 events a tick in, 28 out: 0.875, the finding's 2,728 / 3,116) grows the reading by
+            /// 4 a tick until a one-sync PUT meets mutation-floor and is refused (`Effect::None`). The fix will change
+            /// this expectation (a drain that keeps up, or another answer at the floor); until then this test passes.
+            /// Exact: the reading at tick k's PUT is 32 + 4k, first at or above 90 at k = 15 (92); every PUT before it
+            /// is acked one-sync.
+            #[test]
+            fn e3b3_one_sync_put_reproduces_reserve_full_under_drain_below_arrival() {
+                use nv_stx_telemetry::audit::proto::ReserveTier;
+                use nv_stx_telemetry::audit::reserve::tier_of;
+                let refused = drain_vs_arrival(32, 28, 40);
+                assert_eq!(
+                    refused,
+                    Some((15, 92)),
+                    "the reserve did not reach mutation-floor where arrival − drain says"
+                );
+                assert_eq!(tier_of(92, 100), ReserveTier::MutationFloor);
+                assert_eq!(tier_of(88, 100), ReserveTier::Warn);
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// The pair: with the drain at or above the arrival (32 in, 32 out; and 32 in, 40 out) the reading never
+            /// passes one tick's arrival, and no one-sync PUT is refused over the same 40 ticks.
+            #[test]
+            fn e3b3_one_sync_put_is_never_refused_when_the_drain_keeps_up_with_arrival() {
+                assert_eq!(drain_vs_arrival(32, 32, 40), None);
+                assert_eq!(drain_vs_arrival(32, 40, 40), None);
+            }
+
             /// S6.20 E3b-3: a restarted node's live view of `ctx`'s namespace and bucket (its own admission), as the
             /// E3a crash tests build it.
             fn live_of(ctx: &RequestContext) -> crate::exec::bench_replay::RecoveryLive {

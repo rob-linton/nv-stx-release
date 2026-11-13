@@ -143,6 +143,8 @@ struct Reading {
     peak: u64,
     /// The pending sum the last verdict read (the tier reported between verdicts).
     last_pending: u64,
+    /// measurement-only: `used` over the profile's interval (`reserve_prof`; off: never recorded).
+    prof: super::reserve_prof::Used,
 }
 
 impl Reading {
@@ -158,6 +160,7 @@ impl Reading {
             tier: None,
             peak: 0,
             last_pending: 0,
+            prof: super::reserve_prof::Used::default(),
         }
     }
 
@@ -181,6 +184,7 @@ impl Reading {
     fn observe(&mut self, used: u64, budget: u64) -> ReserveTier {
         let tier = tier_of(used, budget);
         self.peak = self.peak.max(used);
+        self.prof.record(used);
         if self.tier != Some(tier) {
             if self.tier.is_some() || tier != ReserveTier::Normal {
                 tracing::warn!(
@@ -282,6 +286,7 @@ impl AuditReserve {
 
     /// The sealer's `committed` hook: one `audit.required` event committed in `partition`.
     pub(crate) fn committed(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
+        super::reserve_prof::arrived();
         let budget = self.budget();
         self.with(|m| {
             let Some(r) = self.entry(m, ctx) else { return };
@@ -300,6 +305,7 @@ impl AuditReserve {
 
     /// A commit of `ctx`'s namespace landed, or may have, at a position nobody knows: Unknown until a reload lands.
     pub(crate) fn ambiguous(&self, ctx: &RequestContext, bucket: BucketId) {
+        super::reserve_prof::ambiguous();
         self.with(|m| {
             let Some(r) = self.entry(m, ctx) else { return };
             r.note_bucket(bucket);
@@ -370,24 +376,33 @@ impl AuditReserve {
     }
 
     /// Ends the load of `ns` begun at `epoch` with what it read. Known only when it read and no commit at an unknown
-    /// position was noted since it began; else Unknown (a failure says so once).
+    /// position was noted since it began; else Unknown (a failure says so once). Whether it landed known.
     pub(crate) fn end_load(
         &self,
         ns: NsKey,
         epoch: u64,
         read: Result<Vec<Part>, NvStxError>,
         now: Instant,
-    ) {
+    ) -> bool {
         let budget = self.budget();
         self.with(|m| {
-            let Some(r) = m.get_mut(&ns) else { return };
-            let Some(load) = r.loading.take() else { return };
+            let Some(r) = m.get_mut(&ns) else {
+                return false;
+            };
+            let Some(load) = r.loading.take() else {
+                return false;
+            };
             match read {
                 Ok(mut parts) if load.epoch == epoch && r.epoch == epoch => {
                     for (p, a) in parts.iter_mut().zip(load.added) {
                         p.next = p.next.saturating_add(a);
                     }
+                    // measurement-only: how far the load moved a known reading (suspect C: a reload raising it)
+                    let before = r.unsealed();
                     r.parts = Some(parts);
+                    if let (Some(b), Some(a)) = (before, r.unsealed()) {
+                        super::reserve_prof::load_moved(b, a);
+                    }
                     r.loaded_at = Some(now);
                     tracing::debug!(
                         namespace = %r.namespace,
@@ -395,8 +410,12 @@ impl AuditReserve {
                         "audit reserve: the namespace's T1 reading loaded"
                     );
                     r.report(budget);
+                    true
                 }
-                Ok(_) => r.parts = None,
+                Ok(_) => {
+                    r.parts = None;
+                    false
+                }
                 Err(e) => {
                     r.parts = None;
                     // SEAM-18 INV-TEL-02: an unreadable reserve never lets a PUT be answered before its audit row
@@ -405,9 +424,11 @@ impl AuditReserve {
                         code = %e.code(),
                         "audit reserve: the namespace's T1 reading did not load; Unknown (its PUTs take two-sync)"
                     );
+                    false
                 }
             }
-        });
+        })
+        .unwrap_or(false)
     }
 
     /// The verdict for a PUT of `bucket` in `ctx`'s namespace. `pending` sums the unfinished one-sync places of every
@@ -431,9 +452,11 @@ impl AuditReserve {
             }
         });
         let Some(Some(unsealed)) = snapshot else {
+            super::reserve_prof::verdict(false, true);
             return Verdict::Unknown;
         };
         let pending = pending();
+        super::reserve_prof::pending_seen(pending);
         let used = unsealed.saturating_add(pending).saturating_sub(own);
         let budget = self.budget();
         let tier = self
@@ -445,10 +468,27 @@ impl AuditReserve {
             })
             .flatten()
             .unwrap_or_else(|| tier_of(used, budget));
-        match tier {
+        let verdict = match tier {
             ReserveTier::MutationFloor | ReserveTier::RecoveryFloor => Verdict::Floor(tier),
             _ => Verdict::Below(tier),
-        }
+        };
+        super::reserve_prof::verdict(verdict.is_floor(), false);
+        verdict
+    }
+
+    /// measurement-only (`reserve_prof`): each namespace's `used` over the interval `(namespace, min, max, last)`, for
+    /// the namespaces observed in it, and a reset.
+    pub(crate) fn prof_take(&self) -> Vec<(NamespaceId, u64, u64, u64)> {
+        self.with(|m| {
+            m.values_mut()
+                .filter_map(|r| {
+                    r.prof
+                        .take()
+                        .map(|(min, max, last)| (r.namespace, min, max, last))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// TEST ONLY: `r` known at once when a preload is set ([`Self::preload`]).
