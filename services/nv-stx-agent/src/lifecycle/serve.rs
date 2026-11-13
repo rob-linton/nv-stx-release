@@ -528,7 +528,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )),
         _ => None,
     };
+    // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its
+    // session watches and `GET /v1/readiness` `data` reads; its sampler re-reads the units every SAMPLE_EVERY on the
+    // agent's runtime, for the agent's life
+    let data_stack = mgmt::data_stack::DataStack::host();
+    drop(tokio::spawn(
+        std::sync::Arc::clone(&data_stack).sample_every(mgmt::data_stack::SAMPLE_EVERY),
+    ));
     let claim_host = claim_host
+        .with_data_stack(Some(std::sync::Arc::clone(&data_stack)))
         // G2-R3: the startup inventory facts, served at GET /v1/system/nodes/{node_id}/inventory
         .with_inventory(inventory_facts)
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
@@ -576,7 +584,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 std::sync::Arc::new(
                     h.with_devmode(devmode.clone())
                         .with_packages(packages.clone())
-                        .with_retention(retention.clone()),
+                        .with_retention(retention.clone())
+                        .with_data_stack(std::sync::Arc::clone(&data_stack)),
                 )
             }),
         )
