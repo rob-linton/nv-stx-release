@@ -113,6 +113,7 @@ fn delete_full(
             now_ns: 1_762_000_000_000_000_000,
             withdraw,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             versioning,
             marker_generation: marker.map(generation),
         },
@@ -535,6 +536,7 @@ fn withdraw_only(
             key: &key,
             withdraw,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -759,6 +761,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             key: &key,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             now_ns: 1,
         },
     ));
@@ -775,6 +778,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             now_ns: 1,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
             removed_event_id: None,
@@ -1252,6 +1256,7 @@ fn delete_named(
             marker_generation: Some(generation(MARKER)),
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
         },
     ))
 }

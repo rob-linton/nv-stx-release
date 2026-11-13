@@ -2802,6 +2802,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         outbox_event_id: job.outbox_event_id,
         handoff_event_id: job.handoff_event_id,
         staged_event_id: None,
+        answered: true,
         // the publisher with an object.committed feed names it (`MdPublisher`)
         committed_event_id: None,
         // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`, which `MdBackground` is)

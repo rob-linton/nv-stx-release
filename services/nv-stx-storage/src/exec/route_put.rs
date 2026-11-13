@@ -586,6 +586,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             bucket: put.bucket,
             key: &put.key,
             generation: put.generation,
+            chunks: None,
         };
         Ok(
             match reconcile::reconcile_commit(self.0, ctx, commit_id, &target).await? {
@@ -630,6 +631,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             bucket: put.bucket,
             key: &put.key,
             generation: put.generation,
+            chunks: None,
         };
         reconcile::marker_state(self.0, ctx, commit_id, &target).await
     }
@@ -653,6 +655,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             bucket: put.bucket,
             key: &put.key,
             generation: put.generation,
+            chunks: None,
         };
         // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed
         let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(ctx, deadline);

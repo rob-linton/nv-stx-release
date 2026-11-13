@@ -528,6 +528,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,

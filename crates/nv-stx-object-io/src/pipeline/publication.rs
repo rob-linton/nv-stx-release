@@ -129,6 +129,11 @@ pub struct PublishRequest<'a> {
     /// S6.23 A2: `committed_at_ns` is this write's raw PD TSO stamp (option (A)'s order stamp). It becomes the head's
     /// `HeadSummary.tso_ordered`; `false` for any other time source (a wall clock), never copied from an earlier head.
     pub tso_ordered: bool,
+    /// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) The PUT was answered before this publication (a
+    /// one-sync or background publication, or its replay). A chunked PUT's first chunk transaction then emits
+    /// [`Handoff::AnsweredStagedChunks`] (its chunks retire only under its own `Abandoned` marker) instead of
+    /// [`Handoff::StagedChunks`] (retired once its lease is gone and no version exists). Read by chunked PUTs only.
+    pub answered: bool,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
     /// (SEAM-21 slice 2) What the PUT's W1 decided for a bucket with a finite `logical_total_bytes` ceiling, converted
@@ -1122,12 +1127,26 @@ async fn stage_chunks<Md: MetadataAuthority>(
             .first()
             .map(|r| r.staging_lease_id)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let h = Handoff::StagedChunks {
-            bucket,
-            key: req.put.key.clone(),
-            generation: req.put.generation,
-            lease,
-            chunks: req.chunks.iter().map(|c| c.manifest_id).collect(),
+        let chunks = req.chunks.iter().map(|c| c.manifest_id).collect();
+        // q79 C3b: an answered PUT may still publish after its lease is gone (a replay), so its chunks wait for its
+        // own Abandoned marker, never for the lease alone
+        let h = if req.answered {
+            Handoff::AnsweredStagedChunks {
+                bucket,
+                key: req.put.key.clone(),
+                generation: req.put.generation,
+                lease,
+                chunks,
+                commit: req.commit_id,
+            }
+        } else {
+            Handoff::StagedChunks {
+                bucket,
+                key: req.put.key.clone(),
+                generation: req.put.generation,
+                lease,
+                chunks,
+            }
         };
         let event_id = req
             .staged_event_id

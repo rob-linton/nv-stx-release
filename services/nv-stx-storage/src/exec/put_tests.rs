@@ -7111,6 +7111,7 @@ mod bed_rerun {
                             removed_event_id: None,
                             withdraw: &[],
                             withdraw_ids: &[],
+                            withdraw_chunks: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
@@ -7236,6 +7237,7 @@ mod bed_rerun {
                         marker_generation: None,
                         withdraw: &[],
                         withdraw_ids: &[],
+                        withdraw_chunks: &[],
                     },
                 )
                 .expect("the DELETE commits");
@@ -7314,6 +7316,7 @@ mod bed_rerun {
                         key: &key,
                         withdraw: &withdraw,
                         withdraw_ids: &ids,
+                        withdraw_chunks: &[],
                         // the audit record's time (an all-zero time is refused)
                         now_ns: 1_762_000_000_000_000_000,
                     },
@@ -7429,6 +7432,7 @@ mod bed_rerun {
                         marker_generation: None,
                         withdraw: &[],
                         withdraw_ids: &[],
+                        withdraw_chunks: &[],
                     },
                 )
                 .expect("the DELETE commits");
@@ -7664,6 +7668,7 @@ mod bed_rerun {
                         marker_generation: None,
                         withdraw: &[],
                         withdraw_ids: &[],
+                        withdraw_chunks: &[],
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");

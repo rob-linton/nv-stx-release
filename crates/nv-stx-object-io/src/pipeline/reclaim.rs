@@ -38,8 +38,9 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey,
-    RecordOwnerKey, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
+    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, TxnOptions, VersionReleaseRowKey,
+    Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
@@ -757,6 +758,10 @@ enum Recheck<'a> {
     /// (PR-2) No version of the chunked PUT's generation exists, read locked, so a version commit of that generation
     /// conflicts with the flip instead of publishing over `Retiring` rows.
     Staged(&'a StagedChunks),
+    /// (q79 C3b, lane nv-stx's ruling, condition 3) The answered chunked PUT's own marker reads `Abandoned` and no
+    /// version of its generation exists, both read locked in the flip's own transaction: a marker that is absent or
+    /// `Committed`, or a version, retires nothing.
+    Answered(&'a StagedChunks, CommitId),
 }
 
 impl<'a> Recheck<'a> {
@@ -771,7 +776,7 @@ impl<'a> Recheck<'a> {
                 bucket: u.bucket,
                 key: &u.key,
             },
-            Self::Staged(c) => Obj {
+            Self::Staged(c) | Self::Answered(c, _) => Obj {
                 bucket: c.bucket,
                 key: &c.key,
             },
@@ -784,14 +789,20 @@ impl<'a> Recheck<'a> {
             Self::Upload(u, check) => Ok(upload_of(txn, u, true)
                 .await?
                 .is_some_and(|r| check.holds_for(&r.record))),
-            Self::Staged(c) => Ok(txn
-                .get_for_update::<ObjectVersion>(&ObjectVersionKey {
-                    bucket: c.bucket,
-                    key: c.key.clone(),
-                    generation: c.generation,
-                })
-                .await?
-                .is_none()),
+            Self::Staged(c) => no_version(txn, c).await,
+            Self::Answered(c, commit) => {
+                let marker = txn
+                    .get_for_update::<PublicationMarker>(&PublicationMarkerKey::Object {
+                        bucket: c.bucket,
+                        key: c.key.clone(),
+                        commit,
+                    })
+                    .await?;
+                if !marker.is_some_and(|m| m.record.outcome == MarkerOutcome::Abandoned as i32) {
+                    return Ok(false);
+                }
+                no_version(txn, c).await
+            }
         }
     }
 
@@ -799,7 +810,7 @@ impl<'a> Recheck<'a> {
         match self {
             Self::Version(s) => marker(s, commit_id),
             Self::Upload(u, _) => upload_marker(u, commit_id),
-            Self::Staged(c) => PublicationMarker {
+            Self::Staged(c) | Self::Answered(c, _) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
                 bucket_id: c.bucket.as_bytes().to_vec(),
@@ -809,6 +820,18 @@ impl<'a> Recheck<'a> {
             },
         }
     }
+}
+
+/// No version of the chunked PUT's generation exists, read locked (a version commit of that generation conflicts).
+async fn no_version<T: GuardedTxn>(txn: &mut T, c: &StagedChunks) -> Result<bool, NvStxError> {
+    Ok(txn
+        .get_for_update::<ObjectVersion>(&ObjectVersionKey {
+            bucket: c.bucket,
+            key: c.key.clone(),
+            generation: c.generation,
+        })
+        .await?
+        .is_none())
 }
 
 /// Flips every `Protected` row of `records` to `Retiring` at `now_ms`, in batches of [`ROWS_PER_TXN`], each its own
@@ -1778,6 +1801,73 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
     Ok(Some(flipped))
 }
 
+/// (q79 C3b) The kind-6 handoffs [`retire_answered_chunks`] skipped (the PUT's marker not `Abandoned`, or a version
+/// exists): each consumed, its chunks left to the version or to the withdrawal's own handoff (lane nv-stx's ruling,
+/// condition 4).
+pub static ANSWERED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) Marks the records of the chunks `c` names `Retiring` at
+/// `now_ms` when the ANSWERED chunked PUT `commit` that staged them was withdrawn: its own marker reads `Abandoned` and
+/// no version of its generation exists, both read locked in each flip transaction ([`Recheck::Answered`]). Never waits
+/// on the lease (a replay may publish an answered PUT after its lease is gone) and never blocks the cursor: otherwise
+/// the handoff is consumed as a skip ([`ANSWERED_SKIPS`], a debug line with the commit), and the writer of a later
+/// `Abandoned` marker emits its own handoff. A second handoff over chunks already retired flips nothing (idempotent).
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged chunk page (`ERR_INTERNAL`).
+pub async fn retire_answered_chunks<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    c: &StagedChunks,
+    commit: CommitId,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
+    let check = Recheck::Answered(c, commit);
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !check.holds(&mut txn).await? {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for m in &c.chunks {
+                out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
+            }
+            Ok::<_, NvStxError>(Some(out))
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Some(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            None => {
+                ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    commit_id = %commit.to_text(),
+                    origin = ORIGIN,
+                    "io.reclaim: an answered chunked PUT is not withdrawn; its chunks stay (handoff skipped)"
+                );
+                return Ok(0);
+            }
+        }
+    };
+    let flipped = flip(md, scope, &records, now_ms, &mut mint, check).await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a withdrawn answered chunked PUT's staged records are retiring"
+        );
+    }
+    Ok(flipped)
+}
+
 /// (PR-2) The consumer ID of CP-017's persisted outbox cursor rows (OutboxConsumer `0x72`, one per partition).
 pub const RECLAIM_CONSUMER: &str = "cp017.reclaim";
 /// The key part of the publication marker a cursor advance commits under (SEAM-20 INV-ERR-13).
@@ -1947,6 +2037,26 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     chunks,
                 };
                 retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
+            }
+            // q79 C3b: never `None` (never stops the cursor): retired under the Abandoned marker, or skipped
+            Handoff::AnsweredStagedChunks {
+                bucket,
+                key,
+                generation,
+                lease,
+                chunks,
+                commit,
+            } => {
+                let c = StagedChunks {
+                    bucket,
+                    key,
+                    generation,
+                    lease,
+                    chunks,
+                };
+                retire_answered_chunks(md, scope, &c, commit, now_ms, &mut mint)
+                    .await
+                    .map(Some)
             }
         };
         handoffs += 1;

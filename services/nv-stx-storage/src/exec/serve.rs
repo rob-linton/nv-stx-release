@@ -4620,6 +4620,7 @@ impl<S: ExecSource> SessionExec<S> {
             now_ns,
             withdraw: &withdraw,
             withdraw_ids: &withdraw_ids,
+            withdraw_chunks: &[],
             versioning,
             marker_generation,
         };
@@ -4730,6 +4731,7 @@ impl<S: ExecSource> SessionExec<S> {
             key: &key,
             withdraw: &withdraw,
             withdraw_ids: &withdraw_ids,
+            withdraw_chunks: &[],
             now_ns,
         };
         let done = withdraw_commit(
@@ -5421,6 +5423,7 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
                     bucket,
                     key,
                     generation,
+                    chunks: None,
                 };
                 match reconcile_commit(meta, ctx, commit_id, &target).await {
                     // the lost transaction's own read of the root is gone: CP-017 gets the one read before it

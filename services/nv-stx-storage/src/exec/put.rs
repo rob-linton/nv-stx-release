@@ -1947,6 +1947,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 outbox_event_id,
                 handoff_event_id,
                 staged_event_id: None,
+                answered: false,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
                 // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field
@@ -2070,6 +2071,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             outbox_event_id,
             handoff_event_id,
             staged_event_id,
+            // the foreground PUT publishes before its answer (q79 C3b)
+            answered: false,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
             // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`)
