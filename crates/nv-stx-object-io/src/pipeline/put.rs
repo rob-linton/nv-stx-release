@@ -110,9 +110,9 @@ use super::drive_io::{DriveFuture, DriveId, DynDriveIo, OwnedRecord, WriteDone, 
 #[cfg(feature = "object-meta")]
 use super::engine::MAX_INLINE_RECORDS;
 use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_store_scope};
-use super::seal::{RecordSealer, check_sealed};
 #[cfg(feature = "object-meta")]
 use super::publication::{ChunkIds, chunk_count};
+use super::seal::{RecordSealer, check_sealed};
 #[cfg(feature = "object-meta")]
 use nv_stx_format::object_meta::MetaEarlierRecord;
 

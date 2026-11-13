@@ -4971,6 +4971,8 @@ async fn deny_a_tampered_sealed_record_releases_no_byte() {
     assert!(matches!(e.cause(), GetError::Key(_)), "{e:?}");
     assert_eq!(e.into_error().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
     assert_eq!(w.pool.stats().in_use, 0);
+}
+
 // ---- q79 C7: a part over 16 records (leaf pages of its own manifest under an Interior root)
 
 /// q79 C7: a paged part's manifest, root page bytes, leaf pages' bytes and records ([`paged_part_manifest`]).
