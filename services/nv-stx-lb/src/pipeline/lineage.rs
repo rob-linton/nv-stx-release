@@ -29,7 +29,7 @@ use super::authn::GrantFacts;
 use super::authz;
 use super::relay::Relay;
 
-// SEAM-03 owner's condition 3: CP-019 refuses a plan encoded past its restated bound (`LB_READ_PLAN_ENCODED_MAX`, as
+// (SEAM-03 owner's condition 3) CP-019 refuses a plan encoded past its restated bound (`LB_READ_PLAN_ENCODED_MAX`, as
 // nv-stx-metadata has no nv-stx-rpc edge); this crate links both, so the two numbers are held equal at compile time
 const _: () = assert!(
     nv_stx_metadata::lb_adapter::LB_READ_PLAN_ENCODED_MAX == nv_stx_rpc::meta::MAX_LB_READ_PLAN
@@ -148,7 +148,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             evidence: r.ev,
             grant: caller.grant,
             restriction: caller.restriction,
-            // SEAM-07 owner's condition 6: a version other than the current one is s3:GetObjectVersion
+            // (SEAM-07 owner's condition 6) a version other than the current one is s3:GetObjectVersion
             version_selected: source.version_id.is_some(),
             bypass_requested: false,
             windows: Some(authz::WindowsInputs {
