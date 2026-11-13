@@ -1941,13 +1941,13 @@ fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
     );
 }
 
-/// q79 slice 3 (lane nv-stx's condition on #2180): `object_meta_one_sync_multi_record` is a product key, OFF when
-/// absent (until the v5 replay is on main) and on only for an explicit `true`; one-sync itself is unchanged.
+/// q79 slice 4 (the default flip, after lane nv-stx's two conditions on #2180): `object_meta_one_sync_multi_record` is a
+/// product key, ON when absent and off only for an explicit `false`; one-sync itself is unchanged.
 #[cfg(feature = "data-path")]
 #[test]
-fn multi_record_one_sync_key_is_off_when_absent_and_on_only_when_true() {
+fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
     let absent = parse_t(&file(values("multi-absent"), ROLE)).expect("valid");
-    assert!(!absent.object_meta_one_sync_multi_record, "off by default");
+    assert!(absent.object_meta_one_sync_multi_record, "on by default");
     assert!(absent.object_meta_one_sync, "one-sync itself unchanged");
     for (tag, v) in [("multi-on", true), ("multi-off", false)] {
         let mut x = values(tag);

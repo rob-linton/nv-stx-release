@@ -3528,17 +3528,17 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
-            /// q79 slice 3, DENY (lane nv-stx's condition on #2180): with `object_meta_one_sync_multi_record` absent
-            /// (its default), the same three-record PUT holds nothing and takes the synchronous publication: no
-            /// record carries a mark and nothing is answered early.
+            /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same
+            /// three-record PUT holds nothing and takes the synchronous publication: no record carries a mark and
+            /// nothing is answered early.
             #[cfg(feature = "data-path")]
             #[test]
-            fn q79_multi_record_one_sync_is_off_by_default() {
+            fn q79_with_the_key_off_a_multi_record_put_takes_two_sync() {
                 let rt = runtime();
                 let held = Arc::new(Held::default());
                 held.release();
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
-                assert!(!ack.multi_record(), "off unless the start turns it on");
+                assert!(!ack.multi_record(), "off until the start turns it on");
                 let sync = Pub::new(Then::Commit);
                 let store = MemStore::default();
                 let mut s = Script::default();

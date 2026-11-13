@@ -966,13 +966,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         false
     }
 
-    /// Whether the body's last record is held for the caller (q79 slice 2; always `false` without `object-meta`).
+    /// q79 slice 4: drops a last-record hold taken before any byte (an erasure-coded plan supersedes it).
     #[cfg(feature = "ec-provisional")]
-    fn holds_last(&self) -> bool {
+    fn release_last(&mut self) {
         #[cfg(feature = "object-meta")]
-        return self.defer_last;
-        #[cfg(not(feature = "object-meta"))]
-        false
+        {
+            self.defer_last = false;
+            self.record_sha256.clear();
+        }
     }
 
     /// The records written or in flight: every record cut so far that is no longer gathered.
@@ -1743,14 +1744,32 @@ impl PutReady {
         sha256: [u8; 32],
         receipt: DurabilityReceipt,
     ) -> Result<(Self, PermitVerdict), NvStxError> {
-        if receipt.logical_length != logical_length {
+        Self::recovered_records(commit_id, logical_length, sha256, vec![receipt])
+    }
+
+    /// q79 slice 4: [`Self::recovered`] for a body of several records (an OBJECT_META v5 carrier and the earlier records
+    /// it lists, each checked against its own digest by the replay), in object order: their lengths must add up to the
+    /// body's.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for no receipt, or lengths that do not add up to `logical_length`.
+    pub fn recovered_records(
+        commit_id: CommitId,
+        logical_length: u64,
+        sha256: [u8; 32],
+        receipts: Vec<DurabilityReceipt>,
+    ) -> Result<(Self, PermitVerdict), NvStxError> {
+        let total = receipts
+            .iter()
+            .try_fold(0u64, |n, r| n.checked_add(r.logical_length));
+        if receipts.is_empty() || total != Some(logical_length) {
             return Err(refuse(err::ERR_INTERNAL));
         }
         Ok((
             Self {
                 logical_length,
                 sha256,
-                receipts: vec![receipt],
+                receipts,
                 inline: None,
                 ec: None,
             },

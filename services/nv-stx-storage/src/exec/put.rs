@@ -973,6 +973,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             None => false,
         };
         self.coded |= on;
+        // q79 slice 4 (review MED on #2182): the ingest dropped a last-record hold taken at admit, so this PUT is
+        // erasure-coded with its parity and never held one-sync
+        if on && self.deferring_last {
+            self.deferring = false;
+            self.deferring_last = false;
+        }
         Ok(on)
     }
 
