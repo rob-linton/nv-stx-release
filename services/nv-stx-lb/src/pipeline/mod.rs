@@ -69,6 +69,7 @@ mod delete_objects;
 pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
+mod folder_security;
 pub(crate) mod holder_hint;
 mod identity_mapping;
 mod legal_hold;
@@ -166,11 +167,15 @@ pub(crate) use md5x::configure_workers as configure_md5_workers;
 /// The four identity-mapping operations likewise (S4.7, XO ruling (d)): their oracle is CP-021's
 /// `identity::identity_mapping_args`; each is authorized on the namespace target for its owner alone and dispatched as an
 /// `IdentityMapping` target (`identity_mapping`), never normalized.
+/// The three folder-security operations likewise (S4.7, WP-D3-07): their oracle is CP-021's
+/// `folder::folder_security_args`; each is authorized on the namespace target for its owner alone and dispatched as a
+/// `FolderSecurity` target (`folder_security`), never normalized; a PUT's descriptor is read after the decision and
+/// parsed by SEAM-14's codec before anything is minted.
 /// PutObjectLockConfiguration and GetObjectLockConfiguration likewise (S4.6 Object Lock slice 2): their oracles are
 /// CP-021's `put_object_lock_configuration_args` with `parse_object_lock_configuration`, and `bucket_policy_args`;
 /// both are authorized on the bucket target for its owner and dispatched as `Bucket` targets, storage's provider
 /// deciding and reading the bucket record's field 64 (the lb only relays; it never reads it).
-pub(crate) const SERVED: [S3OperationId; 49] = [
+pub(crate) const SERVED: [S3OperationId; 52] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -220,6 +225,9 @@ pub(crate) const SERVED: [S3OperationId; 49] = [
     S3OperationId::ListIdentityMappings,
     S3OperationId::PutObjectLockConfiguration,
     S3OperationId::GetObjectLockConfiguration,
+    S3OperationId::PutFolderSecurity,
+    S3OperationId::GetFolderSecurity,
+    S3OperationId::DeleteFolderSecurity,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -831,6 +839,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // S4.7 (WP-D3-07): a folder-security operation's bucket name, exact prefix and (a put's) body head, each
+        // malformed one 400 before any lookup (a declared length past 60 KiB is AUZ_DESCRIPTOR_UNSUPPORTED)
+        let folder_args = if folder_security::is_folder_op(p.op()) {
+            match nv_stx_cp_021_s3::folder::folder_security_args(&p) {
+                Ok(a) => Some(a),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // per SEAM-07 §3.8 row 3, DeleteBucket has a valid name, no body and no refused header, before any lookup
         if p.op() == S3OperationId::DeleteBucket
             && let Err(e) = nv_stx_cp_021_s3::bucket::delete_bucket_args(&p)
@@ -977,7 +995,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 header: &header,
                 args,
             };
-            return match self.delete_objects(b, body).await {
+            // boxed: with the bed features this future measured 16,400 bytes once LbReadPlan gained field 17 (S3.5
+            // slice 3a), over clippy::large_futures' 16 KiB
+            return match Box::pin(self.delete_objects(b, body)).await {
                 Ok(response) => Answer {
                     response,
                     head_only: target.head_only,
@@ -1001,6 +1021,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 | S3OperationId::GetIdentityMapping
                 | S3OperationId::DeleteIdentityMapping
                 | S3OperationId::ListIdentityMappings
+                | S3OperationId::PutFolderSecurity
+                | S3OperationId::GetFolderSecurity
+                | S3OperationId::DeleteFolderSecurity
         ) {
             let parts = authz::DecideParts {
                 endpoint: &ep.binding,
@@ -1012,6 +1035,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 version_selected: false,
                 bypass_requested: false,
+                windows: None,
             };
             let decided = match authz::read_namespace_policy_state(&self.meta, &header, ev).await {
                 Ok(answer) => authz::decide_namespace(&parts, &answer),
@@ -1021,6 +1045,56 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(d) => d,
                 Err(code) => return fail(S3Error::code(code), Stage::Authz),
             };
+            if let Some(args) = folder_args.as_ref() {
+                // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+                // (decided and accepted before the body is read or anything is dispatched, so a refusal mints, reads
+                // and writes nothing)
+                let accepted = match decided.accept_folder_security(p.op()) {
+                    Ok(a) => a,
+                    Err(code) => return fail(S3Error::code(code), Stage::Authz),
+                };
+                let Some(pool) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                // SEAM-07 INV-S3-02: (§3.9 "Body") a put's grant is fetched again after the decision for the body
+                // validator, never the grant cache's synchronous path
+                let body_key = if relay::takes_body(p.op()) {
+                    let timer = crate::spans::Timer::start();
+                    let grant = authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await;
+                    timer.end("lb.body_grant", grant.is_ok());
+                    match grant {
+                        Ok(k) => Some(k),
+                        Err(e) => return fail(e, Stage::Relay),
+                    }
+                } else {
+                    None
+                };
+                let exec = pool.pick();
+                let c = folder_security::FolderSecurity {
+                    p: &p,
+                    ev,
+                    args,
+                    decided: &decided,
+                    accepted: &accepted,
+                    header: &header,
+                    key: body_key
+                        .as_ref()
+                        .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider),
+                };
+                return match Box::pin(self.folder_security(&exec, c, body)).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                        streamed: None,
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                };
+            }
             if let Some(args) = identity_args.as_ref() {
                 // interim: owner; namespace.security-admin replaces it when namespace role bindings land
                 // (decided and accepted before any dispatch, so a refusal mints, reads and writes nothing)
@@ -1205,7 +1279,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::Authz,
             );
         }
+        // S4.7 (SEAM-14 §3.10 L3, XO ruling of 13 November 2026): a GetObject or HeadObject sends its key's candidate
+        // folder chain on read #2. A key with more than FOLDER_PREFIXES_MAX of them sends none and is refused only if
+        // the answered bucket has folders (`authz::windows_layer`), never decided on a truncated chain; in a bucket that
+        // never had a folder it is served exactly as before (pilot M1)
+        let windows_op = matches!(p.op(), S3OperationId::GetObject | S3OperationId::HeadObject);
+        let (folder_chain, too_long) = match key {
+            Some(k) if windows_op => authz::folder_chain_of(k),
+            _ => (nv_stx_metadata::lb_adapter::FolderChain::default(), false),
+        };
         let parts = authz::DecideParts {
+            windows: windows_op.then_some(authz::WindowsInputs {
+                chain: &folder_chain,
+                too_long,
+                // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
+                lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
+                upper_ms: u64::try_from(now.upper().as_millis()).unwrap_or(0),
+            }),
             endpoint: &ep.binding,
             cluster: self.cluster,
             op: p.op(),
@@ -1229,7 +1319,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         let hints = (p.op() == S3OperationId::PutObject).then_some(&self.bucket_hints);
         let mut from_cache = false;
         let authz_timer = crate::spans::Timer::start();
-        let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
+        let read = authz::read_policy_state_via(
+            cache,
+            hints,
+            &self.meta,
+            &header,
+            ev,
+            bucket,
+            key,
+            &folder_chain,
+        );
         // R4 (bed_spans): the policy-state read alone, named by where it was answered from (the cache or C2)
         let read_timer = crate::spans::Timer::start();
         let decided = match read.await {
@@ -1249,8 +1348,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             (Err(_), Some(c)) if from_cache => {
                 c.forget(&authz::slot_key(ev, bucket));
                 from_cache = false;
-                let read =
-                    authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
+                let read = authz::read_policy_state_via(
+                    cache,
+                    None,
+                    &self.meta,
+                    &header,
+                    ev,
+                    bucket,
+                    key,
+                    &folder_chain,
+                );
                 let read_timer = crate::spans::Timer::start();
                 match read.await {
                     Ok((answer, cached)) => {
@@ -1265,7 +1372,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
-        authz_timer.end("lb.authz", decided.is_ok());
+        // S2.10 c: an allowed decision names the namespace policy generation it was made at
+        authz_timer.end_with(
+            "lb.authz",
+            decided.is_ok(),
+            decided.as_ref().ok().map(|d| {
+                nv_stx_telemetry::explain::SpanAttr::PolicyGeneration(
+                    d.view.policy_generation.get(),
+                )
+            }),
+        );
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
@@ -1727,6 +1843,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                     | S3OperationId::WriterLockRelease
                     | S3OperationId::WriterLockReconcile
                     | S3OperationId::WriterLockBreak => false,
+                    // S4.7: a GetObject's ResolveRead answers a moved guard AUZ_POLICY_CHANGED, and storage step 6 the
+                    // same move AUZ_STALE_GENERATION (a cached no-folder decision after a bucket's first folder create
+                    // bumped NsPolicy and BucketPolicy); either is refused before any byte is relayed (a relay that wrote
+                    // a head answers `Streamed`, never `Err`), so it is decided again, on a fresh read
+                    S3OperationId::GetObject => {
+                        let c = e.error().code();
+                        c == auz::AUZ_POLICY_CHANGED
+                            || c == auz::AUZ_STALE_GENERATION
+                            || c == dm::DM_STALE_GENERATION
+                    }
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {
@@ -1796,10 +1922,13 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<relay::Relayed, (S3Error, Stage)> {
         let ev = a.ev;
         let authz_fail = |code| (S3Error::code(code), Stage::Authz);
-        // never through the cache: this is the fresh read
-        let answer = authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key())
-            .await
-            .map_err(authz_fail)?;
+        // never through the cache: this is the fresh read (S4.7: with the same folder prefixes the decision names)
+        let none = nv_stx_metadata::lb_adapter::FolderChain::default();
+        let folders = a.parts.windows.map_or(&none, |w| w.chain);
+        let answer =
+            authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key(), folders)
+                .await
+                .map_err(authz_fail)?;
         let decided = authz::decide(a.parts, &answer).map_err(authz_fail)?;
         let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
             .map_err(|refusal| authz_fail(authz::authority_code(refusal)))?;

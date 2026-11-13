@@ -20,11 +20,62 @@ const fn ids(euid: u32, overflow: u32) -> ProcessIds {
 #[test]
 fn only_this_process_uid_is_the_agent() {
     // ALLOW: the bed's one account
-    assert_eq!(admit(1000, ids(1000, 65534)), Some(ServiceRole::Agent));
+    assert_eq!(
+        admit(1000, ids(1000, 65534), None),
+        Some(ServiceRole::Agent)
+    );
     // DENY: another uid, root included, and every uid under an unmapped view
-    assert_eq!(admit(1001, ids(1000, 65534)), None);
-    assert_eq!(admit(0, ids(1000, 65534)), None);
-    assert_eq!(admit(65534, ids(65534, 65534)), None);
+    assert_eq!(admit(1001, ids(1000, 65534), None), None);
+    assert_eq!(admit(0, ids(1000, 65534), None), None);
+    assert_eq!(admit(65534, ids(65534, 65534), None), None);
+}
+
+/// The card's split accounts (q115: storage as `nvstx-storage` 997, the agent as `nvstx-agent` 998).
+/// ALLOW: the agent account's uid, and still this process's own. DENY: another service account (the lb's), root,
+/// an unmapped peer, and the agent's uid itself under an unmapped view of uids.
+#[test]
+fn the_split_agent_account_is_the_agent_and_no_other_uid_is() {
+    let storage = ids(997, 65534);
+    assert_eq!(admit(998, storage, Some(998)), Some(ServiceRole::Agent));
+    assert_eq!(admit(997, storage, Some(998)), Some(ServiceRole::Agent));
+    for other in [996, 0, 65534, 1000] {
+        assert_eq!(admit(other, storage, Some(998)), None, "uid {other}");
+    }
+    assert_eq!(
+        admit(998, ids(65534, 65534), Some(998)),
+        None,
+        "unmapped view"
+    );
+}
+
+/// `agent_account_uid` reads the `nvstx-agent` uid from `/etc/passwd` text: the split account's uid; `None` when it
+/// is this process's own (the bed's one account) or absent; `None` too, failing closed, for a malformed file, a name
+/// listed twice, a uid two accounts share, or uid 0.
+#[test]
+fn the_agent_account_uid_comes_from_passwd_and_fails_closed() {
+    let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                  nvstx-storage:x:997:997::/var/lib/nv-stx:/usr/sbin/nologin\n\
+                  nvstx-agent:x:998:998::/var/lib/nv-stx:/usr/sbin/nologin\n\
+                  nvstx-lb:x:996:996::/var/lib/nv-stx:/usr/sbin/nologin\n";
+    assert_eq!(agent_account_uid(passwd, 997), Some(998));
+    assert_eq!(
+        agent_account_uid(passwd, 998),
+        None,
+        "this process is the agent account"
+    );
+    assert_eq!(
+        agent_account_uid("ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n", 1000),
+        None,
+        "the bed: no nvstx-agent account"
+    );
+    for bad in [
+        "nvstx-agent:x:998\n",
+        "nvstx-agent:x:998:998::/:/x\nnvstx-agent:x:999:999::/:/x\n",
+        "nvstx-agent:x:998:998::/:/x\nnvstx-lb:x:998:998::/:/x\n",
+        "nvstx-agent:x:0:0::/:/x\n",
+    ] {
+        assert_eq!(agent_account_uid(bad, 997), None, "{bad:?}");
+    }
 }
 
 /// Records each call's role and body, and answers a fixed refusal.
@@ -107,4 +158,40 @@ fn a_frame_over_its_bound_closes_the_connection_unread() {
     assert!(rec.0.lock().unwrap().is_empty());
     l.stop();
     let _ = std::fs::remove_dir_all(&rt);
+}
+
+/// S4.2 C2: a version count runs under the long bound, every other call (and an undecodable body) under the short one,
+/// and the bounds nest: the broker's count deadline < this host's count bound < the agent's wait.
+#[test]
+fn a_version_count_gets_the_long_bound_and_nothing_else_does() {
+    use nv_stx_metadata::broker::{
+        BrokerOp, BrokerRequest, CountVersions, ListIndexes, encode_request,
+    };
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
+    let req = |op| {
+        encode_request(&BrokerRequest {
+            principal: PrincipalId::from_bytes([0x41; 16]).unwrap(),
+            scope: NamespaceScope {
+                tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+                namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+            },
+            trace: None,
+            op,
+        })
+        .unwrap()
+    };
+    let bucket = BucketId::from_bytes([0x42; 16]).unwrap();
+    assert_eq!(
+        bound_for(&req(BrokerOp::CountVersions(CountVersions { bucket }))),
+        COUNT_CALL_BOUND
+    );
+    assert_eq!(
+        bound_for(&req(BrokerOp::ListIndexes(ListIndexes { bucket }))),
+        CALL_BOUND
+    );
+    assert_eq!(bound_for(b"\x0a\x01"), CALL_BOUND);
+    assert!(CALL_BOUND < COUNT_CALL_BOUND);
+    // the agent's COUNT_CALL_TIMEOUT (9 s, checked there against its own HEAD_TIMEOUT)
+    assert!(COUNT_CALL_BOUND < std::time::Duration::from_secs(9));
 }

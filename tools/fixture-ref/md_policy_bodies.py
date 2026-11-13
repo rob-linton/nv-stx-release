@@ -88,7 +88,7 @@ def record(r):
             + f_varint(4, r.get("created", 0)) + f_varint(5, r.get("versioning", 0))
             + f_bytes(6, r.get("profile", b"")) + f_varint(7, r.get("pipeline", 0))
             + f_varint(8, r.get("policy_gen", 0)) + f_varint(9, r.get("state", 0)) + f_bytes(10, r.get("ctx", b""))
-            + f_bytes(64, r.get("att", b"")))
+            + f_varint(11, r.get("folders", 0)) + f_bytes(64, r.get("att", b"")))
 
 
 # ---- S4.6 Object Lock slice 2: BucketRecord field 64, a SEAM-02 §3.13d ProviderAttachment (DM-CBE/1), written out as
@@ -150,6 +150,8 @@ OK = {
     "policy-document": (PD, policy_doc(POLICY)),
     "credential-by-id": (SCI, cred_index(AKID)),
     "record-lock-enabled": (BR, record(d(RECORD, att=ATT_LOCK))),
+    # S4.7: field 11 `folders_ever`, true (absent is false: record-plain)
+    "record-folders-ever": (BR, record(d(RECORD, folders=1))),
 }
 
 BAD = {
@@ -194,6 +196,8 @@ BAD = {
     "credential-by-id-del": (SCI, cred_index(b"NX\x7fAAAA"), "R16 access_key_id has 0x7F"),
     "noncanonical-unknown-field": (BR, record(RECORD) + f_varint(99, 1), "R4 unknown field"),
     "noncanonical-explicit-default": (BR, record_explicit_created_zero(), "R4 created_at_ns 0 explicitly encoded"),
+    "noncanonical-folders-ever-false": (BR, record(RECORD) + key(11, 0) + b"\x00",
+                                        "R4 folders_ever false explicitly encoded (S4.7)"),
     "noncanonical-out-of-order": (BNE, f_varint(3, 5) + f_bytes(1, BUCKET) + f_bytes(2, OWNER) + f_bytes(4, PROFILE),
                                   "R4 fields out of tag order"),
     "truncated": (BR, record(RECORD)[:-1], "wire: truncated"),

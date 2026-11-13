@@ -56,6 +56,7 @@ use nv_stx_types::repr::ReprTag;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
+use nv_stx_object_io::pipeline::publication::ChunkIds;
 use nv_stx_object_io::pipeline::reconcile::MarkerState;
 
 use super::bench_ack::Job;
@@ -181,6 +182,8 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
         }),
         part: None,
         complete: None,
+        earlier: Vec::new(),
+        chain: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -275,7 +278,24 @@ struct Md {
     audits: RefCell<Vec<(NamespaceScope, PrincipalContext, OutboxEventDraft)>>,
     /// Quarantine audit writes still to fail (a TiKV blip).
     audit_fails: Cell<u32>,
+    /// q79 slice 4: each v5 carrier's checked earlier receipts, by the carrier's record ID, as `serve` reads them.
+    earlier: RefCell<HashMap<[u8; 16], Vec<DurabilityReceipt>>>,
+    /// q79 slice 4: every publication's receipts, in object order.
+    bodies: RefCell<Vec<Vec<DurabilityReceipt>>>,
+    /// q79 (#2186): the v5 carriers whose earlier records the replay asked for.
+    earlier_reads: Cell<u32>,
+    /// q79 C5: each v6 carrier's walked chain (receipts in object order, chunk IDs), by the carrier's record ID.
+    chains: RefCell<HashMap<[u8; 16], ChainWalk>>,
+    /// q79 C5: the v6 carriers whose chain the replay asked for.
+    chain_reads: Cell<u32>,
+    /// q79 C5: every publication's chunk IDs and whether it carried a staged handoff event ID.
+    chunk_jobs: RefCell<Vec<(Vec<ChunkIds>, bool)>>,
+    /// q79 C5: the quarantined v6 carriers the replay handed over for their DELETE's chunk withdrawal.
+    given_up_chains: Cell<u32>,
 }
+
+/// A v6 carrier's walked chain, as `walk_chain` returns it.
+type ChainWalk = (Vec<DurabilityReceipt>, Vec<ChunkIds>);
 
 impl ReplayPort for Md {
     fn given_up(
@@ -284,8 +304,9 @@ impl ReplayPort for Md {
         key: &ObjectKey,
         commit: nv_stx_types::id::CommitId,
         generation: nv_stx_types::id::InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
     ) {
-        self.given_up.note(bucket, key, commit, generation);
+        self.given_up.note(bucket, key, commit, generation, upload);
     }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         assert_eq!(*scope, ns(NS));
@@ -345,6 +366,40 @@ impl ReplayPort for Md {
             .copied())
     }
 
+    fn earlier(
+        &self,
+        _earlier: &[nv_stx_format::object_meta::MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        self.earlier_reads.set(self.earlier_reads.get() + 1);
+        self.earlier
+            .borrow()
+            .get(carrier.record_id.as_bytes())
+            .cloned()
+            // as `MdReplay` answers a carrier whose records were not all read and checked
+            .ok_or_else(|| NvStxError::builder(io::IO_INTEGRITY_FAILURE).build())
+    }
+
+    fn chain(
+        &self,
+        _chain: &nv_stx_format::object_meta::MetaChain,
+        _earlier: &[nv_stx_format::object_meta::MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<ChainWalk, NvStxError> {
+        self.chain_reads.set(self.chain_reads.get() + 1);
+        self.chains
+            .borrow()
+            .get(carrier.record_id.as_bytes())
+            .cloned()
+            // as `MdReplay` answers a carrier whose chain does not check
+            .ok_or_else(|| NvStxError::builder(io::IO_INTEGRITY_FAILURE).build())
+    }
+
+    fn given_up_chain(&self, m: &ObjectMetaV1, _carrier: &DurabilityReceipt) {
+        assert!(m.chain.is_some());
+        self.given_up_chains.set(self.given_up_chains.get() + 1);
+    }
+
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
         self.carriers
             .borrow()
@@ -363,6 +418,10 @@ impl ReplayPort for Md {
         if let Some(c) = &job.complete {
             self.completes.borrow_mut().push(c.root_page.clone());
         }
+        self.bodies.borrow_mut().push(job.ready.receipts().to_vec());
+        self.chunk_jobs
+            .borrow_mut()
+            .push((job.chunks.clone(), job.staged_event_id.is_some()));
         if self.publish_fails.get() > 0 {
             self.publish_fails.set(self.publish_fails.get() - 1);
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
@@ -1099,6 +1158,8 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
+                chunks: job.chunks.clone(),
+                staged_event_id: job.staged_event_id,
                 part: job.part.clone(),
                 complete: job.complete.clone(),
             }));
@@ -2080,7 +2141,13 @@ fn a_quarantined_record_is_given_up_for_its_keys_delete() {
         "a published record is never given up"
     );
     let later = (CommitId::from_bytes([0xC9; 16]).unwrap(), generation);
-    md.given_up.note(b, &key, later.0, later.1);
+    // q79 C8c: a given-up Complete keeps its upload for the DELETE's wake; a PUT's has none
+    let upload = nv_stx_types::id::UploadId::from_bytes([0x5E; 16]).unwrap();
+    md.given_up.note(b, &key, later.0, later.1, Some(upload));
+    assert_eq!(
+        md.given_up.uploads_of(b, &key, &md.given_up.of(b, &key)),
+        vec![None, Some(upload)]
+    );
     md.given_up.withdrawn(b, &key, &[(commit, generation)]);
     assert_eq!(md.given_up.of(b, &key), vec![later]);
     md.given_up.withdrawn(b, &key, &[later]);
@@ -2371,6 +2438,7 @@ fn own_decision(s: &OwnSigner, issued_at_ms: u64, not_after_ms: u64) -> Vec<u8> 
             },
             config_generation: 1,
             development_epoch: 1,
+            instance_id: None,
         }),
     };
     let rng = SystemRandom::new();
@@ -2847,6 +2915,8 @@ struct PartsMd {
     fate: nv_stx_object_io::pipeline::multipart::PartFate,
     /// (part number, checksum, unguarded) of each part commit.
     seen: std::sync::Mutex<Vec<SeenPart>>,
+    /// (leaf commits, chunks named, answered) of each part commit.
+    leaves: std::sync::Mutex<Vec<(Vec<nv_stx_types::id::CommitId>, usize, bool)>>,
 }
 
 type SeenPart = (u16, Option<Vec<u8>>, bool);
@@ -2874,6 +2944,11 @@ impl super::put::Publish for PartsMd {
             req.part_number,
             req.checksum.map(<[u8]>::to_vec),
             matches!(req.staged.put.conditional, PutCondition::None),
+        ));
+        self.leaves.lock().unwrap().push((
+            req.leaves.to_vec(),
+            req.staged.chunks.len(),
+            req.staged.answered,
         ));
         Ok((
             nv_stx_object_io::pipeline::multipart::PartOutcome {
@@ -2934,6 +3009,7 @@ fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
     let orphan = PartsMd {
         fate: PartFate::Orphaned,
         seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
     };
     let before = ORPHANED_PARTS.load(Ordering::Relaxed);
     publish_settled(&orphan, rt.handle(), &job).expect("an orphan settles");
@@ -2946,6 +3022,7 @@ fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
     let stored = PartsMd {
         fate: PartFate::Stored,
         seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
     };
     publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
     assert_eq!(stored.seen.lock().unwrap().len(), 1);
@@ -3026,6 +3103,31 @@ fn a_striped_carrier_holds_the_segments_of_its_records_on_every_pool() {
     assert!(held.contains(&[0x33; 16]), "the carrier's own segment");
     assert!(held.contains(&[0x44; 16]), "its record's segment on pool B");
     assert_eq!(held.len(), 2);
+}
+
+/// q79 slice 2 (#2172 review MED): a v5 carrier (the body's last record) whose earlier records sit in two segments on
+/// other pools. The start holds every one of them with the carrier's own, so the orphan sweep never takes an earlier
+/// record of an answered PUT before a later start publishes it. Without the `earlier` chain only `[0x33; 16]` is held.
+#[test]
+fn a_v5_carrier_holds_the_segments_of_its_earlier_records() {
+    let (mut m, r) = meta(1, b"multi", 1, 100);
+    for (pool, seg) in [(0x41, 0x46), (0x42, 0x47)] {
+        let mut loc = r.locator;
+        loc.pool_id = [pool; 16];
+        loc.segment_id = [seg; 16];
+        m.earlier
+            .push(nv_stx_format::object_meta::MetaEarlierRecord {
+                record_id: [seg; 16],
+                locator: loc,
+                sha256: [0x5A; 32],
+            });
+    }
+    let held = super::bench_replay::carrier_segments(&[(m, r)]);
+    assert_eq!(
+        held,
+        [[0x33; 16], [0x46; 16], [0x47; 16]].into_iter().collect(),
+        "the carrier's segment and both earlier records' segments"
+    );
 }
 
 // ---------------------------------------------------------------- S6.28 L1: the group publication's leader and followers
@@ -3285,5 +3387,504 @@ fn group_publication_is_off_by_default_and_the_key_turns_it_on() {
     assert!(
         !super::bench_ack::Grouper::eligible(&ack, &jobs[0]),
         "off again"
+    );
+}
+
+// ---------------------------------------------------------------- q79 slice 4: the replay of an OBJECT_META v5 carrier
+
+/// `hashlib.sha256(bytes([b]) * 65536)` for b = 1, 2: the earlier records' own digests.
+const SHA_ONES: &str = "916b144867c340614f515c7b0e5415c74832d899c05264ded2a277a6e81d81ff";
+const SHA_TWOS: &str = "da1acff5c9defdd68bfa1435c4b43e8d43ed10fcc7cbcb77a85c4482d5f5bda3";
+
+fn unhex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+/// A v5 meta of `key` (generation `g`): its carrier (the third record, 64 KiB) and two earlier 64 KiB records, of bytes
+/// 0x01 and 0x02, on another pool's segments; with each earlier record's rebuilt receipt and payload as a store returns
+/// them.
+/// An earlier record as a store returns it: its rebuilt receipt and its payload.
+type Stored = (DurabilityReceipt, Vec<u8>);
+
+fn v5_meta(key: &[u8], g: u8) -> ((ObjectMetaV1, DurabilityReceipt), Vec<Stored>) {
+    let (mut m, r) = meta(BUCKET, key, g, 100);
+    m.carrier_is_object = false;
+    m.logical_length = 3 * 65_536;
+    let mut stored = Vec::new();
+    for (k, (fill, sha)) in [(1u8, SHA_ONES), (2, SHA_TWOS)].into_iter().enumerate() {
+        let mut e = r.clone();
+        e.record_id = tid(0x70 + k as u8);
+        e.locator.pool_id = [0x41; 16];
+        e.locator.segment_id = [0x46 + k as u8; 16];
+        m.earlier
+            .push(nv_stx_format::object_meta::MetaEarlierRecord {
+                record_id: *e.record_id.as_bytes(),
+                locator: e.locator,
+                sha256: unhex32(sha),
+            });
+        stored.push((e, vec![fill; 65_536]));
+    }
+    ((m, r), stored)
+}
+
+/// The reader `serve` hands `check_earlier`: entry `k`'s stored record, matched by record ID and locator.
+fn reader(
+    stored: &[Stored],
+) -> impl FnMut(&nv_stx_format::object_meta::MetaEarlierRecord) -> Result<Stored, NvStxError> + '_ {
+    |e| {
+        stored
+            .iter()
+            .find(|(r, _)| *r.record_id.as_bytes() == e.record_id && r.locator == e.locator)
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_NOT_AVAILABLE).build())
+    }
+}
+
+/// q79 slice 4 ALLOW (SEAM-05 ruling (a) condition 3, lane nv-stx's test (2b)): a clean v5 carrier left unpublished by
+/// a crash replays to the whole object: each earlier record read back hashes to its entry (hashlib literals), and the
+/// publication carries the earlier records' receipts then the carrier's, in object order.
+#[test]
+fn q79_a_clean_v5_carrier_replays_to_the_whole_object() {
+    let md = Md::default();
+    let ((m, r), stored) = v5_meta(b"multi", 1);
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    assert_eq!(checked, vec![stored[0].0.clone(), stored[1].0.clone()]);
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked);
+    let n = run(&md, vec![(m, r.clone())]).unwrap();
+    assert_eq!(n.published, 1);
+    let bodies = md.bodies.borrow();
+    let ids: Vec<nv_stx_types::id::RecordId> = bodies[0].iter().map(|x| x.record_id).collect();
+    assert_eq!(
+        ids,
+        vec![tid(0x70), tid(0x71), r.record_id],
+        "earlier records, then the carrier"
+    );
+    assert_eq!(
+        bodies[0].iter().map(|x| x.logical_length).sum::<u64>(),
+        3 * 65_536
+    );
+}
+
+/// q79 slice 4 DENY (condition 3, lane nv-stx's test (2a)): an earlier record whose bytes do not hash to its entry (one
+/// byte flipped), or that the store cannot return, refuses the body, so the carrier is held: the replay fails as the
+/// record's own fault, nothing is published (no short or absent object: the key's earlier version stays its head),
+/// and once quarantined the start holds every segment the carrier names, its earlier records' included.
+#[test]
+fn q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_object() {
+    for case in ["flipped", "missing"] {
+        let md = Md::default();
+        let ((m, r), mut stored) = v5_meta(b"multi", 2);
+        match case {
+            "flipped" => stored[1].1[100] ^= 1,
+            _ => {
+                stored.remove(0);
+            }
+        }
+        let e = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap_err();
+        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
+        // the earlier version of the key, which the replay must leave as its head
+        let b: BucketId = tid(BUCKET);
+        let old = Head {
+            generation: [0x0E; 16],
+            committed_at_ns: Some(50),
+        };
+        md.heads.borrow_mut().insert((b, b"multi".to_vec()), old);
+        // serve leaves a carrier whose records failed out of the port's map
+        let e = run(&md, vec![(m.clone(), r.clone())]).unwrap_err();
+        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
+        assert!(
+            md.published.borrow().is_empty(),
+            "{case}: nothing published"
+        );
+        assert_eq!(
+            md.heads.borrow()[&(b, b"multi".to_vec())],
+            old,
+            "{case}: the old head stays"
+        );
+        let at = (r.locator.segment_id, r.locator.offset);
+        let n = run_quarantining(
+            &md,
+            vec![(m.clone(), r.clone())],
+            &super::bench_replay::Quarantine::from([(at, io::IO_INTEGRITY_FAILURE)]),
+        )
+        .unwrap();
+        assert_eq!((n.quarantined, n.published), (1, 0), "{case}");
+        assert!(
+            !super::bench_replay::floor_may_advance(&n),
+            "{case}: the floor stays"
+        );
+        let held = super::bench_replay::carrier_segments(&[(m, r)]);
+        assert!(
+            held.contains(&[0x46; 16]) && held.contains(&[0x47; 16]),
+            "{case}: the earlier records' segments are held with the carrier's"
+        );
+    }
+}
+
+/// q79 (SEAM-05 condition of lane nv-stx on #2186): a start re-reads a v5 carrier's earlier records only for a carrier
+/// whose publication is not settled. A carrier its key's head names (Current), one a later version replaced
+/// (Superseded) and one whose marker is Committed (published, then deleted) are passed with no read of any earlier
+/// record (the port answers none, so a read would also fail the start); only the unsettled one is read, once.
+#[test]
+fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
+    let b: BucketId = tid(BUCKET);
+    for case in ["current", "superseded", "committed"] {
+        let md = Md::default();
+        let ((m, r), _) = v5_meta(b"multi", 3);
+        match case {
+            "current" => {
+                md.heads.borrow_mut().insert(
+                    (b, b"multi".to_vec()),
+                    Head {
+                        generation: m.generation,
+                        committed_at_ns: Some(m.committed_at_ns),
+                    },
+                );
+            }
+            "superseded" => {
+                md.heads.borrow_mut().insert(
+                    (b, b"multi".to_vec()),
+                    Head {
+                        generation: [0x0F; 16],
+                        committed_at_ns: Some(m.committed_at_ns + 1),
+                    },
+                );
+            }
+            _ => {
+                md.markers.borrow_mut().insert(m.commit_id);
+            }
+        }
+        let n = run(&md, vec![(m, r)]).unwrap();
+        assert_eq!(md.earlier_reads.get(), 0, "{case}: no earlier record read");
+        assert_eq!(n.published, 0, "{case}");
+        assert_eq!(
+            (n.current, n.superseded, n.settled),
+            match case {
+                "current" => (1, 0, 0),
+                "superseded" => (0, 1, 0),
+                _ => (0, 0, 1),
+            },
+            "{case}"
+        );
+    }
+    // CONTRAST: the unsettled carrier (no head, marker absent) is the only one read
+    let md = Md::default();
+    let ((m, r), stored) = v5_meta(b"multi", 3);
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked);
+    let n = run(&md, vec![(m, r)]).unwrap();
+    assert_eq!((md.earlier_reads.get(), n.published), (1, 1));
+}
+
+// ---------------------------------------------------------------- q79 C5: the replay of an OBJECT_META v6 carrier
+
+use nv_stx_format::object_meta::{ChunkLink, MetaChain, MetaEarlierRecord};
+
+/// Record `n` of a chained body as a store returns it (16 bytes of `n`, on segment `seg` of another pool) and its entry.
+fn chained_record(r: &DurabilityReceipt, n: u8, seg: u8) -> (MetaEarlierRecord, Stored) {
+    let mut e = r.clone();
+    let mut id = [0xA0u8; 16];
+    id[15] = n;
+    e.record_id = nv_stx_types::id::RecordId::from_bytes(id).unwrap();
+    e.locator.pool_id = [0x41; 16];
+    e.locator.segment_id = [seg; 16];
+    e.locator.offset = 8192 + 4096 * u64::from(n);
+    e.logical_length = 16;
+    let payload = vec![n; 16];
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
+    let entry = MetaEarlierRecord {
+        record_id: id,
+        locator: e.locator,
+        sha256: d.as_ref().try_into().unwrap(),
+    };
+    (entry, (e, payload))
+}
+
+fn chunk_ids(k: u8) -> ChunkIds {
+    ChunkIds {
+        commit_id: nv_stx_types::id::CommitId::from_bytes([0xD0 + k; 16]).unwrap(),
+        manifest_id: nv_stx_types::id::ManifestId::from_bytes([0xE0 + k; 16]).unwrap(),
+    }
+}
+
+/// A chained body of three chunks as C4 writes it: chunks 0 and 1 are 15 earlier records and a link record each (its
+/// CHUNK_LINK naming the chunk's IDs, its 15 earlier records and the previous link), the final chunk two earlier
+/// records and the v6 carrier. Every record before the carrier, in object order, with its entry; and each link's
+/// CHUNK_LINK value by record ID.
+struct Chained {
+    m: ObjectMetaV1,
+    r: DurabilityReceipt,
+    stored: Vec<Stored>,
+    links: HashMap<[u8; 16], Vec<u8>>,
+}
+
+fn v6_meta(key: &[u8], g: u8) -> Chained {
+    let (mut m, r) = meta(BUCKET, key, g, 100);
+    m.carrier_is_object = false;
+    let mut stored = Vec::new();
+    let mut links = HashMap::new();
+    let mut prev: Option<MetaEarlierRecord> = None;
+    let mut n = 0u8;
+    for k in 0..2u8 {
+        let mut earlier = Vec::new();
+        for _ in 0..15 {
+            let (e, st) = chained_record(&r, n, 0x50 + k);
+            earlier.push(e);
+            stored.push(st);
+            n += 1;
+        }
+        let (e, st) = chained_record(&r, n, 0x50 + k);
+        n += 1;
+        let ids = chunk_ids(k);
+        let link = ChunkLink {
+            chunk_index: u32::from(k),
+            commit_id: *ids.commit_id.as_bytes(),
+            manifest_id: *ids.manifest_id.as_bytes(),
+            prev: prev.take(),
+            earlier,
+        };
+        links.insert(e.record_id, link.encode().unwrap());
+        stored.push(st);
+        prev = Some(e);
+    }
+    for _ in 0..2 {
+        let (e, st) = chained_record(&r, n, 0x52);
+        m.earlier.push(e);
+        stored.push(st);
+        n += 1;
+    }
+    let f = chunk_ids(2);
+    m.chain = Some(MetaChain {
+        chunks: 3,
+        final_commit_id: *f.commit_id.as_bytes(),
+        final_manifest_id: *f.manifest_id.as_bytes(),
+        prev: prev.unwrap(),
+    });
+    m.logical_length = 16 * u64::from(n) + r.logical_length;
+    Chained {
+        m,
+        r,
+        stored,
+        links,
+    }
+}
+
+impl Chained {
+    /// The walk over this chain's store: `serve`'s `read_link` and `read_earlier`, matched by record ID and locator.
+    fn walk(&self) -> Result<ChainWalk, NvStxError> {
+        let chain = self.m.chain.as_ref().unwrap();
+        super::bench_replay::walk_chain(
+            chain,
+            &self.m.earlier,
+            |e| {
+                let (r, p) = reader(&self.stored)(e)?;
+                Ok((r, p, self.links.get(&e.record_id).cloned()))
+            },
+            |es| super::bench_replay::check_earlier(es, reader(&self.stored)),
+        )
+    }
+}
+
+/// q79 C5 ALLOW (design note 2, E1 "clean chain"): a clean three-chunk chain walks to every record before the carrier,
+/// in object order (chunk 0's 16, chunk 1's 16, the final chunk's 2), and to the admit IDs of each chunk, the final
+/// chunk's from the v6 value.
+#[test]
+fn q79_c5_a_clean_chain_walks_to_every_record_and_the_admit_ids() {
+    let c = v6_meta(b"chained", 1);
+    let (receipts, ids) = c.walk().unwrap();
+    let want: Vec<DurabilityReceipt> = c.stored.iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(receipts.len(), 34);
+    assert_eq!(receipts, want, "object order");
+    assert_eq!(ids, vec![chunk_ids(0), chunk_ids(1), chunk_ids(2)]);
+}
+
+/// q79 C5 DENY (E1 "torn link", "corrupt middle record", "index gap"): every way a chain can fail its check holds the
+/// carrier (`IO_INTEGRITY_FAILURE`, the record's own fault), never a short object: an unreadable link record, a link
+/// whose bytes do not hash to its entry, a link with no CHUNK_LINK, an earlier record of a middle chunk flipped, a
+/// link index that skips one, a link listing fewer than 15 records and a count the chain does not match.
+#[test]
+fn q79_c5_a_chain_that_does_not_check_holds_the_carrier() {
+    let link1 = |c: &Chained| c.m.chain.as_ref().unwrap().prev.record_id;
+    let relink = |c: &mut Chained, id: [u8; 16], f: &dyn Fn(&mut ChunkLink)| {
+        let mut l = ChunkLink::decode(&c.links[&id]).unwrap();
+        f(&mut l);
+        c.links.insert(id, l.encode().unwrap());
+    };
+    for case in [
+        "torn link",
+        "link bytes",
+        "no CHUNK_LINK",
+        "middle record",
+        "index gap",
+        "short chunk",
+        "count high",
+        "count low",
+    ] {
+        let mut c = v6_meta(b"chained", 2);
+        let l1 = link1(&c);
+        match case {
+            "torn link" => c.stored.retain(|(r, _)| *r.record_id.as_bytes() != l1),
+            "link bytes" => {
+                let at = c
+                    .stored
+                    .iter()
+                    .position(|(r, _)| *r.record_id.as_bytes() == l1)
+                    .unwrap();
+                c.stored[at].1[3] ^= 1;
+            }
+            "no CHUNK_LINK" => {
+                c.links.remove(&l1);
+            }
+            // chunk 0's 8th record: read only through link 0's list, two steps back from the carrier
+            "middle record" => c.stored[7].1[0] ^= 1,
+            "index gap" => relink(&mut c, l1, &|l| l.chunk_index = 2),
+            "short chunk" => relink(&mut c, l1, &|l| {
+                l.earlier.pop();
+            }),
+            "count high" => c.m.chain.as_mut().unwrap().chunks = 4,
+            _ => c.m.chain.as_mut().unwrap().chunks = 2,
+        }
+        let e = c.walk().unwrap_err();
+        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
+    }
+}
+
+/// q79 C5 ALLOW (E1 "published whole with the admit IDs"; a crash after chunk staging resumes under the same IDs):
+/// a v6 carrier a crash left unpublished (no head, marker Absent) is published whole: every record its chain names,
+/// then the carrier, with lengths summing to its logical length, chunked under the chain's admit IDs with a staged
+/// handoff event ID, so C3's resume skips any chunk an earlier attempt committed instead of re-staging it.
+#[test]
+fn q79_c5_an_unpublished_v6_carrier_is_published_whole_under_its_admit_ids() {
+    let md = Md::default();
+    let c = v6_meta(b"chained", 3);
+    let walked = c.walk().unwrap();
+    md.chains
+        .borrow_mut()
+        .insert(*c.r.record_id.as_bytes(), walked.clone());
+    let n = run(&md, vec![(c.m.clone(), c.r.clone())]).unwrap();
+    assert_eq!((n.published, md.chain_reads.get()), (1, 1));
+    let bodies = md.bodies.borrow();
+    let mut want = walked.0.clone();
+    want.push(c.r.clone());
+    assert_eq!(bodies[0], want, "the chain's records, then the carrier");
+    assert_eq!(
+        bodies[0].iter().map(|x| x.logical_length).sum::<u64>(),
+        c.m.logical_length
+    );
+    assert_eq!(md.chunk_jobs.borrow()[0], (walked.1, true));
+}
+
+/// q79 C5 DENY: a v6 carrier whose chain does not check is never published (the key's old head stays), and once
+/// quarantined the start holds its last link record's segment with the carrier's, floors stay, and its chunks are
+/// handed over for the key's DELETE; a settled v6 carrier (its marker Committed) is passed with no chain read.
+#[test]
+fn q79_c5_a_v6_carrier_whose_chain_fails_is_held_and_a_settled_one_is_not_walked() {
+    let md = Md::default();
+    let c = v6_meta(b"chained", 4);
+    let b: BucketId = tid(BUCKET);
+    let old = Head {
+        generation: [0x0E; 16],
+        committed_at_ns: Some(50),
+    };
+    md.heads.borrow_mut().insert((b, b"chained".to_vec()), old);
+    let e = run(&md, vec![(c.m.clone(), c.r.clone())]).unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    assert!(md.published.borrow().is_empty());
+    assert_eq!(md.heads.borrow()[&(b, b"chained".to_vec())], old);
+    let at = (c.r.locator.segment_id, c.r.locator.offset);
+    let n = run_quarantining(
+        &md,
+        vec![(c.m.clone(), c.r.clone())],
+        &super::bench_replay::Quarantine::from([(at, io::IO_INTEGRITY_FAILURE)]),
+    )
+    .unwrap();
+    assert_eq!((n.quarantined, n.published), (1, 0));
+    assert!(!super::bench_replay::floor_may_advance(&n));
+    assert_eq!(md.given_up_chains.get(), 1, "its chunks go to the DELETE");
+    let held = super::bench_replay::carrier_segments(&[(c.m.clone(), c.r.clone())]);
+    assert!(
+        held.contains(&[0x33; 16]) && held.contains(&[0x51; 16]) && held.contains(&[0x52; 16]),
+        "the carrier's, the final chunk's and the last link's segments"
+    );
+    // CONTRAST: settled, never walked
+    let md = Md::default();
+    let c = v6_meta(b"chained", 5);
+    md.markers.borrow_mut().insert(c.m.commit_id);
+    let n = run(&md, vec![(c.m, c.r)]).unwrap();
+    assert_eq!((md.chain_reads.get(), n.published, n.settled), (0, 0, 1));
+}
+
+/// q79 C8b ALLOW (nv-stx ruling: the part's leaves are its chain's chunk commits): a replayed chained part (a v6
+/// part carrier, more than 16 records) commits once as its part, its leaves the chain's chunk commit IDs in chunk
+/// order, its request naming no chunk (the chunk manifests are unused) and answered (so its staging hands over kind 9);
+/// CONTRAST: a one-page part names no leaf.
+#[test]
+fn c8b_a_replayed_chained_part_commits_its_chains_chunk_commits_as_its_leaves() {
+    use super::bench_ack::publish_settled;
+    use nv_stx_format::object_meta::MetaPart;
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (mut m, r) = meta(BUCKET, b"k", 6, 100);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 4,
+        checksum_alg: 0,
+        checksum: Vec::new(),
+    });
+    let ids = vec![chunk_ids(0), chunk_ids(1), chunk_ids(2)];
+    let one_page = job_of((m.clone(), r.clone()));
+    let chained = Job {
+        chunks: ids.clone(),
+        ..job_of((m, r))
+    };
+    let md = PartsMd {
+        fate: PartFate::Stored,
+        seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
+    };
+    publish_settled(&md, rt.handle(), &chained).expect("a stored part settles");
+    publish_settled(&md, rt.handle(), &one_page).expect("a stored part settles");
+    let want: Vec<_> = ids.iter().map(|i| i.commit_id).collect();
+    assert_eq!(
+        *md.leaves.lock().unwrap(),
+        vec![(want, 0, true), (Vec::new(), 0, true)],
+        "the chain's chunk commits as leaves, no chunk named; a one-page part names none"
+    );
+}
+
+/// q79 C5 (C3b condition 2): the chunks noted for a given-up chained PUT are what its DELETE's withdrawal hands over,
+/// only for the commits it withdraws.
+#[test]
+fn q79_c5_given_up_chunks_are_returned_only_for_the_withdrawn_commits() {
+    let g = super::bench_replay::GivenUp::default();
+    let c1 = chunk_ids(0).commit_id;
+    let c2 = chunk_ids(1).commit_id;
+    let generation: nv_stx_types::id::InternalGenerationId = tid(9);
+    g.note_chunks(c1, tid(0x70), vec![chunk_ids(0).manifest_id], None);
+    assert_eq!(
+        g.chunks_of(&[(c1, generation), (c2, generation)]),
+        vec![(c1, tid(0x70), vec![chunk_ids(0).manifest_id], None)]
+    );
+    assert!(g.chunks_of(&[(c2, generation)]).is_empty());
+    // q79 C8b: a given-up chained part keeps its part, so its DELETE emits kind 9 for its one manifest
+    let part = nv_stx_object_io::pipeline::gc_handoff::AnsweredPart {
+        upload: tid(0x5E),
+        part_number: 3,
+        leaves: 2,
+    };
+    g.note_chunks(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part));
+    assert_eq!(
+        g.chunks_of(&[(c2, generation)]),
+        vec![(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part))]
     );
 }

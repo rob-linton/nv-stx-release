@@ -27,12 +27,15 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_svc_uri, pop_message};
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::kms_server_config;
-use nv_stx_kms_client::KeyError;
+use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_kms_client::filter::FilterError;
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
-use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
+use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
 use nv_stx_kms_proto::frame::{
     DEFAULT_MAX_BODY, FrameHeader, HEADER_LEN, decode_body, decode_frame, encode_frame,
 };
@@ -106,7 +109,7 @@ fn golden_grant() -> wire::LeaseGrant {
     match golden("response-grant-object-record") {
         Message::Response(r) => match r.body {
             Some(wire::response::Body::LeaseGrant(g)) => g,
-            None => panic!("no grant"),
+            _ => panic!("no grant"),
         },
         other => panic!("{other:?}"),
     }
@@ -232,7 +235,7 @@ impl Bed {
             expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &node_a(), ServiceRole::Kms)
                 .unwrap(),
             chain: self.client_chain.clone(),
-            key: self.client_key.clone_key(),
+            key: self.client_key.clone_key().into(),
             io_timeout: Duration::from_secs(10),
             call_deadline_ms: 5_000,
         }
@@ -958,4 +961,132 @@ fn allow_lb_with_audit_seal_configured_reaches_the_kms() {
     assert_eq!(lease.ops(), KeyOps::SEAL);
     assert_eq!(lease.key().domain().purpose(), KeyPurpose::AuditSeal);
     assert!(lease.is_live(c.now()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// KeyProviderHandle::Present (WP-M0-20 task 4c slice 1)
+
+/// The provider's service-wide HELLO inputs: [`hello`]'s, without the scope.
+fn provider_hello() -> ProviderHello {
+    let h = hello();
+    ProviderHello {
+        role: h.role,
+        node_id: h.node_id,
+        instance_id: h.instance_id,
+        instance_generation: h.instance_generation,
+        admission_result: h.admission_result,
+        node_mode: h.node_mode,
+        development_epoch: h.development_epoch,
+        software_digest: h.software_digest,
+        purposes: h.purposes,
+    }
+}
+
+/// A storage leaf of `bed`'s root whose key lives in a fresh `FileKeyStore` (the product's role key store): the leaf and
+/// the store-backed signer. The proof of possession is signed by the store, so the key never leaves it.
+fn store_leaf(bed: &Bed) -> (CertificateDer<'static>, ClientKey) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let store = FileKeyStore::create(
+        bed.dir
+            .join(format!("keystore-{}", N.fetch_add(1, Ordering::Relaxed))),
+    )
+    .unwrap();
+    let spki = store.generate("svc").unwrap();
+    let node = node_a();
+    let nonce = bed.root.nonce().unwrap();
+    let pop = store
+        .sign(
+            "svc",
+            &pop_message(bed.root.trust_domain(), &node, ServiceRole::Storage, &nonce),
+        )
+        .unwrap();
+    // the store returns the DER SubjectPublicKeyInfo; the root takes the SEC1 point, its last 65 bytes for P-256
+    let point = &spki[spki.len() - 65..];
+    let leaf = bed
+        .root
+        .issue(
+            point,
+            &pop,
+            &node,
+            ServiceRole::Storage,
+            &nonce,
+            IssueTime(now_s()),
+        )
+        .unwrap();
+    let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(store);
+    let signer = KeyStoreTlsKey::new(store, "svc").unwrap();
+    (leaf.cert_der, ClientKey::Signer(Arc::new(signer)))
+}
+
+/// SEAM-15 §3.9 `Present`, INV-KEY-03. DENY: a provider whose socket nothing listens on reports `acquiring` before its
+/// probe, then `unavailable`/`unreachable`; the probe and a lease fail closed with `AuthorityUnavailable`, and so does a
+/// selected (encrypted) request, while an unselected one still proceeds with no key call (INV-KEY-01). ALLOW: the same
+/// provider configuration, its leaf's key in a role key store, against the stub KMS probes `ready` (the stub completed
+/// the handshake and read the HELLO), acquires a lease on the probed scope's one session (no second HELLO), and still
+/// refuses a selected request with `PurposeNotImplemented`: no key-using consumer exists yet.
+#[test]
+fn provider_fails_closed_when_unreachable_and_is_ready_against_a_kms() {
+    let bed = Bed::new("provider");
+    let c = clock();
+    let scope = *domain().scope();
+    // DENY
+    let p = Arc::new(KmsProvider::new(
+        bed.client(bed.socket("nobody-listens.sock")),
+        provider_hello(),
+    ));
+    let handle = KeyProviderHandle::Present(Arc::clone(&p));
+    assert_eq!(handle.status(), DataKmsStatus::Acquiring);
+    assert_eq!(p.probe(&scope), Err(KeyError::AuthorityUnavailable));
+    let status = handle.status();
+    assert_eq!(status, DataKmsStatus::Unavailable(Unavailable::Unreachable));
+    assert_eq!(
+        (status.as_str(), status.reason()),
+        ("unavailable", Some("unreachable"))
+    );
+    assert!(matches!(
+        p.acquire(&scope, &mut request(600_000), [1u8; 32], &c),
+        Err(ClientError::Key(KeyError::AuthorityUnavailable))
+    ));
+    assert_eq!(handle.admit(true), Err(KeyError::AuthorityUnavailable));
+    assert_eq!(handle.admit(false), Ok(()));
+    // ALLOW
+    let lease_id = random16();
+    let answers = [Answer::Grant {
+        lease_id,
+        ttl_ms: 600_000,
+        delay_ms: 0,
+    }];
+    let (leaf, key) = store_leaf(&bed);
+    let (seen, (probed, status, lease, admitted)) = with_stub(
+        &bed,
+        bed.server(&node_a(), ServiceRole::Kms),
+        &answers,
+        &c,
+        |mut cfg| {
+            cfg.chain = vec![leaf];
+            cfg.key = key;
+            let handle =
+                KeyProviderHandle::Present(Arc::new(KmsProvider::new(cfg, provider_hello())));
+            let KeyProviderHandle::Present(p) = &handle else {
+                unreachable!()
+            };
+            let probed = p.probe(&scope);
+            let status = handle.status();
+            let lease = p.acquire(&scope, &mut request(600_000), [1u8; 32], &c);
+            (probed, status, lease, handle.admit(true))
+        },
+    );
+    assert_eq!(probed, Ok(()));
+    assert_eq!(status, DataKmsStatus::Ready);
+    assert_eq!(status.as_str(), "ready");
+    assert!(seen.handshake_ok);
+    assert_eq!(
+        seen.frames_read, 2,
+        "one HELLO, then one AcquireLease on the same session"
+    );
+    assert_eq!(
+        lease.unwrap().lease_id(),
+        LeaseId::from_bytes(lease_id).unwrap()
+    );
+    assert_eq!(admitted, Err(KeyError::PurposeNotImplemented));
 }

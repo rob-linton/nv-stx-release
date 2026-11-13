@@ -8,23 +8,24 @@
 
 use nv_stx_mgmt_api::operation::{self as mop, OperationKind};
 use nv_stx_mgmt_api::package::STAGED_PATH;
-use nv_stx_mgmt_api::service_upgrade::SERVICE_UPGRADES_PATH;
+use nv_stx_mgmt_api::service_upgrade::{SERVICE_UPGRADES_PATH, ServiceUpgradeView};
 use nv_stx_package::manifest::FileMode;
 use nv_stx_package::{ArtifactManifest, ArtifactWriter, WriterFile};
 
 use super::*;
 use crate::mgmt::package::service_upgrades::resume;
 
-const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
+// `pub(super)`: the channel half (`super::channel::service_upgrades`) stages and drives the same fixtures
+pub(super) const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
 const NATIVE2: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libother"}"#;
-const SU_KEY: &str = "ik_service_upgrade_plan_01";
-const START_KEY: &str = "ik_service_upgrade_start_1";
+pub(super) const SU_KEY: &str = "ik_service_upgrade_plan_01";
+pub(super) const START_KEY: &str = "ik_service_upgrade_start_1";
 
-fn native() -> ArtifactDigest {
+pub(super) fn native() -> ArtifactDigest {
     ArtifactDigest(sha256(NATIVE))
 }
 
-fn plan_body(kind: &str, digest: &str) -> Vec<u8> {
+pub(super) fn plan_body(kind: &str, digest: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "artifact_kind": kind,
         "staged_artifact_digest": digest,
@@ -37,7 +38,12 @@ fn key_header(key: Option<&str>) -> String {
 }
 
 /// `POST /v1/system/service-upgrades`.
-fn plan(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, body: &[u8]) -> (u16, String, String) {
+pub(super) fn plan(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: &str,
+    body: &[u8],
+) -> (u16, String, String) {
     ask(
         h,
         request(
@@ -51,7 +57,12 @@ fn plan(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, body: &[u8]) -> (u16
 }
 
 /// `POST /v1/system/service-upgrades/{id}/start` with no body.
-fn start(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, id: &str) -> (u16, String, String) {
+pub(super) fn start(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: &str,
+    id: &str,
+) -> (u16, String, String) {
     ask(
         h,
         request(
@@ -65,7 +76,7 @@ fn start(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, id: &str) -> (u16, 
 }
 
 /// `GET /v1/system/service-upgrades/{id}`.
-fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, String) {
+pub(super) fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, String) {
     ask(
         h,
         request(
@@ -79,7 +90,7 @@ fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, Stri
 }
 
 /// The view once it has left `installing` (or after 10 s, whatever it is then).
-fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Value {
+pub(super) fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let (s, _, b) = show(h, Some(token), id);
@@ -93,7 +104,7 @@ fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Val
 }
 
 /// The journal's service-upgrade `0x0040` records with their seqs, in order.
-fn su_ops(h: &Arc<ClaimHost>) -> Vec<(u64, OperationRecord)> {
+pub(super) fn su_ops(h: &Arc<ClaimHost>) -> Vec<(u64, OperationRecord)> {
     journal_frames(h)
         .iter()
         .filter(|f| f.record_type == mop::RECORD_TYPE)
@@ -139,12 +150,12 @@ fn su_audits(h: &Arc<ClaimHost>) -> Vec<SuAudit> {
 }
 
 /// The upgrade ID of a plan's 201 body.
-fn upgrade_id(body: &str) -> String {
+pub(super) fn upgrade_id(body: &str) -> String {
     json(body)["upgrade_id"].as_str().unwrap().to_owned()
 }
 
 /// The stored records of the upgrade `id`'s operation, by rev.
-fn revs(h: &Arc<ClaimHost>, id: &str) -> Vec<(u64, OperationState)> {
+pub(super) fn revs(h: &Arc<ClaimHost>, id: &str) -> Vec<(u64, OperationState)> {
     let id = OperationId::parse_text(id).unwrap();
     su_ops(h)
         .into_iter()
@@ -581,6 +592,63 @@ fn a_replay_answers_again_after_a_restart_and_a_reused_key_conflicts() {
     );
     std::thread::sleep(Duration::from_millis(50));
     assert!(helper.verbs().is_empty(), "no second InstallRelease");
+}
+
+/// SEAM-17 INV-MGT-21 (owner ruling of 13 November 2026: a service upgrade is a plugin/provider change, MVP §20
+/// "Plugin changes"). ALLOW: the plan's 201 and the start's 202 each carry exactly one warning, equal to the
+/// plugin-installation routes' own `plugin_change_warning()` (code `plugin_change_compatibility`, the MVP §20 L1456 text
+/// byte for byte, nothing to confirm) and pass the card's `ServiceUpgradeView::check_served`, and their replays are the
+/// same bodies, warning included. DENY: the view (`GET`) is no change and has no `warnings` member, planned and
+/// installed.
+#[test]
+fn the_plan_and_the_start_carry_the_plugin_change_warning_and_the_view_none() {
+    let d = tmp("su-warning");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let want =
+        serde_json::to_value(vec![nv_stx_mgmt_api::installation::plugin_change_warning()]).unwrap();
+    let carries_the_warning = |route: &str, b: &str| {
+        let v = json(b);
+        assert_eq!(v["warnings"], want, "{route}: {v}");
+        assert_eq!(
+            v["warnings"][0]["code"], PLUGIN_CHANGE_WARNING_CODE,
+            "{route}"
+        );
+        // the text on the wire is the constant's bytes, once
+        assert_eq!(
+            b.matches(PLUGIN_CHANGE_WARNING_TEXT).count(),
+            1,
+            "{route}: {b}"
+        );
+        // the card's own rule on what it serves, the warning rule included
+        let typed: ServiceUpgradeView = serde_json::from_str(b).unwrap();
+        assert_eq!(typed.check_served(), Ok(()), "{route}: {b}");
+    };
+    let body = plan_body("native-dependency", &native().to_string());
+    let (s, _, planned) = plan(&h, Some(&admin), SU_KEY, &body);
+    assert_eq!(s, 201, "{planned}");
+    carries_the_warning("plan", &planned);
+    let id = upgrade_id(&planned);
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["state"], "planned");
+    assert!(json(&b).get("warnings").is_none(), "the view: {b}");
+    assert!(!b.contains(PLUGIN_CHANGE_WARNING_TEXT), "{b}");
+    let (s, _, started) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{started}");
+    carries_the_warning("start", &started);
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "installed", "{v}");
+    assert!(v.get("warnings").is_none(), "the view: {v}");
+    // the replays: the first answers, warning and all
+    let (s, head, again) = plan(&h, Some(&admin), SU_KEY, &body);
+    assert_eq!((s, &again), (201, &planned));
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+    let (s, head, again) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!((s, &again), (202, &started));
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
 }
 
 fn refuses_with_mismatch(_: &HelperRequest) -> (Outcome, Option<&'static str>) {

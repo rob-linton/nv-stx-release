@@ -16,8 +16,8 @@ use nv_stx_types::generation::{
     ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId, PrincipalId,
-    ProducerId, UploadId,
+    BucketId, DerivedArtifactId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId,
+    PrincipalId, ProducerId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
@@ -35,6 +35,13 @@ use crate::error::MdCodecError;
 
 /// The wire form v1 of `md-lb-adapter.v1.proto` (SEAM-03 0.14).
 pub mod wire;
+
+/// S4.7: the folder half of `ReadPolicyState` (request fields 6 and 7, answer fields 8, 9 and 10).
+pub mod folders;
+pub use folders::{
+    CallerSidMapping, ChainTooLong, FOLDER_KEY_MAX, FOLDER_PREFIXES_MAX, FolderAnswer, FolderChain,
+    FolderDescriptor, FolderRead, SidRowState,
+};
 
 /// SEAM-07 §3.6.4 `AccessKeyId`: ASCII, at most 128 bytes, as received.
 pub const ACCESS_KEY_ID_MAX: usize = 128;
@@ -442,6 +449,9 @@ pub struct ResolveRead {
     pub range: Option<ByteRange>,
     /// 1..=16.
     pub window_pages: u16,
+    /// S3.5 slice 3a (field 7): the caller guards a lineage version's GET, HEAD and COPY source itself. `false` (a
+    /// caller from before the field) has CP-019 refuse such a version with `EXT_LINEAGE_DENIED` instead of planning it.
+    pub lineage_aware: bool,
 }
 
 impl core::fmt::Debug for ResolveRead {
@@ -454,6 +464,7 @@ impl core::fmt::Debug for ResolveRead {
             .field("version", &self.version)
             .field("range", &self.range)
             .field("window_pages", &self.window_pages)
+            .field("lineage_aware", &self.lineage_aware)
             .finish()
     }
 }
@@ -1220,6 +1231,10 @@ pub struct LbReadPlan {
     /// The version's ObjectTags `0x15` set (S4.6, field 16), as stored: empty for none, else 1..=10 tags ascending by key
     /// ([`crate::records::object_tags::tag_set_rule`]).
     pub tags: Vec<TagEntry>,
+    /// S3.5 slice 3a (field 17): ObjectVersion field 24, the `DerivedArtifactId` of a derived output's lineage row;
+    /// `None` for an ordinary version and always for a delete marker. A reader never serves a version with `Some`
+    /// (GET, HEAD, COPY source) until its lineage check passes (SEAM-16 INV-EXT-27); a DELETE is not a read.
+    pub lineage_ref: Option<DerivedArtifactId>,
 }
 
 /// One S3 tag of an `LbReadPlan` (field 16). Customer data: `Debug` shows only the two lengths.
@@ -1260,6 +1275,7 @@ impl core::fmt::Debug for LbReadPlan {
             .field("content_type_len", &self.content_type.len())
             .field("user_metadata", &self.user_metadata)
             .field("tags", &self.tags)
+            .field("lineage_ref", &self.lineage_ref)
             .finish()
     }
 }
@@ -1318,6 +1334,10 @@ impl LbReadPlan {
                 }
                 if !self.tags.is_empty() {
                     return Err(ShapeReject::shape(OP, "a delete marker with tags"));
+                }
+                // SEAM-03 INV-MD-38: S3.5 slice 3a, only an object has a lineage link (ObjectVersion's own rule)
+                if self.lineage_ref.is_some() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with lineage_ref"));
                 }
             }
         }
@@ -1415,10 +1435,14 @@ pub struct ReadPolicyState {
     pub guard_keys: Vec<PolicyGuardKey>,
     /// The bucket name from the request, at most 63 bytes; its name rules are SEAM-02's `BucketName`.
     pub bucket: Option<Vec<u8>>,
+    /// (S4.7, wire fields 6 and 7) One object key's candidate ancestors under `bucket` ([`FolderChain::of`]), at most
+    /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a read #2 under the folder layer (a GetObject's,
+    /// HeadObject's or copy source's).
+    pub folder_chain: FolderChain,
 }
 
 impl core::fmt::Debug for ReadPolicyState {
-    // SEAM-18 INV-TEL-10: a bucket name is customer data; only its length is rendered
+    // SEAM-18 INV-TEL-10: a bucket name and a folder prefix are customer data; only their lengths are rendered
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReadPolicyState")
             .field("endpoint", &self.endpoint)
@@ -1426,6 +1450,7 @@ impl core::fmt::Debug for ReadPolicyState {
             .field("credential", &self.credential)
             .field("guard_keys", &self.guard_keys)
             .field("bucket_len", &self.bucket.as_ref().map(Vec::len))
+            .field("folder_chain", &self.folder_chain)
             .finish()
     }
 }
@@ -1450,6 +1475,12 @@ impl ReadPolicyState {
             .is_some_and(|b| b.len() > BUCKET_NAME_MAX)
         {
             return Err(ShapeReject::shape(OP, "bucket name above 63 bytes"));
+        }
+        // SEAM-03 INV-MD-04: (S4.7) folder prefixes are read under the named bucket only, inside the endpoint's
+        // namespace; a chain without a bucket would name no folder. The chain's own rules hold by construction
+        // (`FolderChain::from_wire`)
+        if !self.folder_chain.is_empty() && self.bucket.is_none() {
+            return Err(ShapeReject::shape(OP, "folder prefixes without a bucket"));
         }
         Ok(())
     }
@@ -1697,6 +1728,15 @@ pub struct PolicyStateAnswer {
     /// `Some` exactly when `bucket` is (S4.6 slice 2, wire field 7, nv-stx5's approval): the answered bucket's stored
     /// versioning state from the BucketRecord the read already holds, Unversioned, Enabled or Suspended only.
     pub bucket_versioning: Option<crate::records::policy_state::Versioning>,
+    /// (S4.7, wire field 8) The answered bucket's `BucketRecord.folders_ever`: false for no answered bucket. Only
+    /// when true does the answer read and carry folders and the caller's mapping.
+    pub bucket_has_folders: bool,
+    /// (S4.7, wire field 9) With `bucket_has_folders`, one answer per requested folder prefix, in request order; else
+    /// empty.
+    pub folders: Vec<FolderAnswer>,
+    /// (S4.7, wire field 10) The verified caller's IdentityMapping subject row, read only when a folder is `Present`;
+    /// `None`: no mapping (or no folder present).
+    pub caller_mapping: Option<CallerSidMapping>,
 }
 
 impl PolicyStateAnswer {
@@ -1744,7 +1784,15 @@ impl PolicyStateAnswer {
             ));
         }
         self.check_namespace_authority()?;
-        self.check_bucket_policy()
+        self.check_bucket_policy()?;
+        // SEAM-03 INV-MD-34: (S4.7) the folder gate, one answer per requested prefix, the nearest descriptor only
+        folders::check_folders(
+            self.bucket.is_some(),
+            self.bucket_has_folders,
+            &self.folders,
+            self.caller_mapping.as_ref(),
+            request.folder_chain.len(),
+        )
     }
 
     /// The 0.25 view rules (§3.16 "Namespace authority view"): the view passes its own shape check, and every answered

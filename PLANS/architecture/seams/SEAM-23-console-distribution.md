@@ -1871,6 +1871,17 @@ administered on the console authority, `/v1/system/trust`) and records a `Consol
 selects compatible artifacts and filters targets; it is never authority: every card re-verifies under its own
 mode-bound policy [ARCH] (MVP §15 L1033; ADMIN §1.3 L72; DIST §4 L121; COV §5 L148).
 
+[PROPOSED] (as built, #2124, lane nv-stx, S4.26 slice 1) **The trust a production console prechecks with.**
+- **Source.** Uploads and imports use the console's stored `S/trust` policy, through `precheck_trust`
+  (`services/nv-stx-console/src/api/packages.rs` L546-559, shared by `import.rs`), with the console's clock read
+  once per precheck.
+- **Freshness.** The policy counts only while its freshness holds at that time (INV-CON-53, `verify` L589-593).
+- **Fail closed.** Stale or absent trust is no trust, and the precheck refuses at SEAM-19 step 10 with
+  `CON_UNSIGNED_REJECTED`. A store that cannot be read refuses the precheck with `ERR_DEPENDENCY_UNAVAILABLE`, never
+  "no policy".
+- **PDK role.** A PDK console prechecks in `Development` mode with no trust.
+- **Not authority.** The precheck stays non-authoritative (INV-CON-20).
+
 #### 3.16.4 Cache entries
 
 | Field | Type | Meaning |
@@ -1897,6 +1908,33 @@ revive a revoked release (MKT §13 L667). [PROPOSED] The console records `trust_
 `trust.max_age_s` (equal to SEAM-19 `freshness_max_age_s`, an M0 value; proposed starting point 7 d) on `S/trust`; a job whose production artifact
 has trust evidence older than that age does not start new `Downloading` steps (`DEP_REVOCATION_STALE` carried in the
 job item), while the card still applies its own freshness check (SEAM-19 verification step 12).
+
+[PROPOSED] (#2158 13c989b41, lane nv-stx3, F3 of #2150; SEAM-23 owner ruling, 13 November 2026; INV-CON-53)
+**`S/trust` freshness comes only from a trust-root-signed timestamp.** Before #2158, the console's `PUT
+/v1/system/trust` accepted a hand-edited `freshness` block and set `trust_synced_at` from its own clock.
+- **Carriage.** The DSSE envelope `application/vnd.nv-stx.trust-timestamp.v1+json` travels in the header
+  `X-Nv-Stx-Trust-Timestamp` as unpadded base64url of its JSON bytes. The body stays the bare policy, so `GET`, the
+  record and `policy_sha256` do not see it.
+- **When it is required.** For a first policy, and whenever `freshness` differs from the stored one.
+- **What must hold.**
+  - The envelope verifies against the STORED policy's roots; for the first policy, the new policy's own roots (the
+    operator anchor).
+  - The verified block equals the body's `freshness` exactly.
+  - Its `sequence` is above the stored one, else `DEP_ROLLBACK_REFUSED`.
+  - Its `issued_at_s` is at most 300 s ahead of the console clock (`MAX_ISSUED_AHEAD_S`).
+- **Refusals.** A missing, repeated, undecodable or unverifiable header, or a mismatch, is the field problem
+  `freshness`, with nothing written.
+- **Unchanged freshness.** It needs no header (a publisher-only edit, say). One sent anyway must still verify and
+  match.
+- **The sync time.** `trust_synced_at` is the verified timestamp's `issued_at_s`, never the console's clock. It is
+  kept as stored when `freshness` did not change.
+- **CLI.** `nv-stxctl console trust set --file <policy> --if-match <generation> --timestamp <envelope>` sends the
+  header (`services/nv-stx-console/src/api/trust.rs` module notes; `tools/nv-stxctl/src/console.rs`).
+
+The trust model of SEAM-19 §3.15 (operator ruling M1, 13 November 2026) applies to `S/trust` too. Root rotation is
+authorised by whoever holds `console:trust.admin`. The timestamp guards against replay and rollback of an older trust
+snapshot, not against a hostile trust administrator. Cross-signed rotation is a recorded future hardening item with no
+code today.
 
 Offline bundles [PROPOSED] (OD-CON-08): the exported directory holds one `profile` artifact (SEAM-19 kind pinning
 exact digests), the referenced `.nvx` artifacts and a trust timestamp envelope; `nv-stxctl console packages
@@ -2527,8 +2565,12 @@ SEAM-23 owner, 9-10 November 2026) **The console's C1 records as built.** The ki
 - **Registry and jobs.** The registered-device `PATCH` writes `con.device.updated` (changed fields 1 labels, 2 groups,
   3 delegated_actions). A recorded deployment job writes `con.job.created` (job kind 1 stage, 2 core_upgrade).
 - **Development sessions.** The create writes `con.dev_session.created`. Stop, OS actions, builds, build cancels,
-  artifacts, bundles and core bootstraps write `con.dev_session.operation`. `D/runs` (#1601, family `0xC017`) writes
-  no C1 record on main yet.
+  artifacts, bundles and core bootstraps write `con.dev_session.operation`. Run submits and cancels write the same kind
+  (ops 8 and 9, audit codes 71 and 72). Workspace resets and reseeds (`POST /dev/v1/sessions/{ds}/reset` and
+  `…/reseed`, WP-D1-04 task 5) write it too, as ops 10 `workspace_reset` and 11 `workspace_reseed` with audit codes 89
+  and 90 (SEAM-17 §3.2). Each raises the session's workspace generation by one and changes nothing else. The card side
+  stays `pending` until `dev.workspace.reset|reseed` is carried (console `api/dev.rs` module notes;
+  `schemas/telemetry/audit-event.v1.proto` `ConDevSessionOperation`).
 - **Recovery.** The store's open after a reboot under an earlier boot's `POISONED` marker writes `con.store.recovered`
   first, in its own batch, before the marker is removed.
 - **Common rules.** Every record is in the batch of the state it records, before the answer. None carries a user code,
@@ -3107,4 +3149,6 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | 1.0 | 10 November 2026 | §3.12 checks 6 and 8 as the card runs them for `dev.*` operations (#1313 T6c: `channel.dev` plus the binding's own `pdk` role from `0x8021` key 16; `DevBinding` target, generation, mode/epoch read per request, and deadline), with the node-route dev gate of #1648. §3.20.1: `D/start` session admission and the HELLO epoch fence as built (#1303 T6b, #1313); a mode change is fenced at the next HELLO, because no `ModeChanged` EVENT exists yet. Via combined B 6685fa674, lane nv-stx4. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | #1416 (WP-D3-29 task 5, lane nv-stx3, owner rulings D329g-R1..R8): the `S/device-groups` route row (create, rename and delete need `console:devices.admin`; list and get need `console:devices.read`; rename and delete take `If-Match`). §3.24 `device_group`: family `0xC011`, the record `{id (gp), name, revision, created_unix_ms, deleted}` (the view renders `created_at`), and `members` derived from the devices' `groups` and never stored. §3.15.1 `groups`: a device may name only a live group, and deleting a group that a device names is 409 `CON_TARGET_INELIGIBLE`. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | Daily docs 20261110, rows for merged code (owner nv-stx3). §3.7.3: the card's unregister as built (#1664, f65aba775): `Active`/`Revoked → Removed` in one teardown-class batch with `con.binding.removed`; `Pending`/`Transferring → Removed` not served yet (409, so INV-CON-55's `Transferring` exit is still owed); `con.binding.released` (reason `removed`), then `GOAWAY(CON_BINDING_STALE)` and a bounded close-wait, with the request racing the release refused; §3.25 the unregister form of `ConBindingRemoved` (fields 5-8, `cause` 0; the PR body's `consumed` stand-in is not what main writes; a named cause stays owed). §3.16: the card-direct `nv-stxctl plugins import-dir` (#1613, c7baa7276): bundle naming, the pre-connection refusals, pins then profile, the trust envelope not sent (`trust.applied=false`), exits 0/15/the upload's own. §3.12: `system.trust.get` is `channel_delegable` in `observe` and answered with the local route's body (#1678, f94ffd474). Clarified in place at 1.0 [PROPOSED] |
+| 1.0 | 11 November 2026 | §3.25 "The console's C1 records as built" (#1710 folding #1709/#1721/#1727/#1734; nv-stx3's rulings as SEAM-23 owner, 9-10 November 2026): which enrollment, registry, job, development-session and store-recovery writes produce which SEAM-18 `con.*` C1 record; the enrollment refusals that write state (counted mismatch, the transition to Expired from the observing route); polls write no record and are counted by `nvstx_console_enrollment_polls_total{answer}`; `D/runs` writes no C1 record on main yet. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 11 November 2026 | §3.24 `0xC00C` payload v1: the `change_admin` exception is closed. Since #1710 (folding #1709) the console-administrator create and role change write `con.admin.role_changed` 0x000B000E as a C1 record in the administrator record's batch, so privilege changes are chained; the only v1 writers left are the interim `Rec::InterimAudit` frames of kinds not yet on C1 (trust-policy `PUT`, cache eviction, import). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

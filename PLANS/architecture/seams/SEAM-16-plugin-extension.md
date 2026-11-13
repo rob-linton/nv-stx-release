@@ -2055,7 +2055,7 @@ frames, §3.19.5). Known entries:
 |---|---|---|---|---|---|
 | `nv-stx.recovery.v1` | `protobuf` | `schemas/rpc/bak/recovery.v1.proto` (SEAM-24 §3.6) | the `RecoveryHost`, `RestoreHost` and `ImportHost` methods (SEAM-24 OD-BAK-20) | `true` (SEAM-24 §3.9.3 receipt keys) | `max_body` unless SEAM-24 declares more |
 | `nv-stx.platform.*.v1` | `cbor-deterministic` | `schemas/rpc/nvp/platform-families.v1.cddl` (SEAM-26 §3.15) | none | `false` | `max_body` |
-| `nv-stx.mgmt-handler.v1` | `protobuf` | `schemas/rpc/mgmt/v1/dispatch.proto` (SEAM-17 §3.2.1) | none | `false` | 1 MiB / 4 MiB (SEAM-17 §3.3 route bound, §3.2.1 response cap) |
+| `nv-stx.mgmt-handler.v1` | `protobuf` | `schemas/rpc/mgmt/v1/dispatch.proto` (SEAM-17 §3.2.1) | `0x0101` `metadata.dispatch`, on the agent's CP-023 session only (1.0, KMS 2e (ii); §3.19.5 "Host method `metadata.dispatch`") | `false` (the binding is the admitted session and the open `DISPATCH`, §3.19.5) | `DISPATCH` 1 MiB / 4 MiB (SEAM-17 §3.3 route bound, §3.2.1 response cap); `REQUEST` `0x0101` `max_body` / `max_body` |
 | `nv-stx.attest.v1` (0.18; family version 1.0 in `HELLO`) | `cbor-deterministic` (SEAM-02 §3.16b) | `schemas/rpc/id/attest-collect.v1.cddl` (SEAM-13, created with the attestation move); method 1 `Collect`, unary; methods 2 and up reserved (OD-EXT-38) | none | `false` | `max_body` |
 | others (`authn`, `telemetry`) | declared by their semantics owner before M0 freeze | - | none | `false` | `max_body` |
 
@@ -2247,6 +2247,61 @@ offered one, because `HELLO_ACK` names no host minor, so a provider offering min
 output, and an output it sends anyway, an output the request did not allow, or one out of bounds is
 `EXT_PROVIDER_UNAVAILABLE`, with nothing published (`nv-stx-extension-api` `provider_channel/dev_gate.rs` L24-32,
 L417-422, `decode_committed_reply`; `providers/dev-gate/src/lib.rs` L202).
+
+**Host method `metadata.dispatch`** [PROPOSED] (1.0, KMS 2e (ii); the SEAM-17 owners' ruling (nv-stx, nv-stx3) that
+CP-023 owns `PATCH /v1/namespaces/{id}/security-profile` end to end, with its authorization, `If-Match`, the KMS
+`0x0201` call and the metadata write; XO, 13 November 2026; OD-EXT-29 (a)). CP-023 reaches CP-019 in nv-stx-storage
+through one host method of `nv-stx.mgmt-handler.v1`, `0x0101` `metadata.dispatch`, which nv-stx-agent relays as the
+SEAM-17 §3.21.1 supervisor-channel `ProductDispatch` to the storage role's metadata handler. Host-method numbers of this
+family start at `0x0100`, so a number never names both a `DISPATCH` method and a host method. The rules:
+
+1. **Who.** Only the agent's session with `nv-stx-provider@cp-023` lists `0x0101` in its `host_methods`, and only
+   after that session's `HELLO` passed INV-EXT-80: the account, the admitted release digest and the negotiated
+   `nv-stx.mgmt-handler.v1`. No other session lists it, including CP-005's or CP-020's `mgmt.sock` session and any
+   authentication provider. There it is answered `ERR_UNSUPPORTED` as the `REQUEST` row below says, audited, and
+   never forwarded.
+2. **Binding** (instead of a `session_secret`). A `metadata.dispatch` `REQUEST` is accepted only while an agent →
+   CP-023 `DISPATCH` of the same family is open on that session (sent, with no `DISPATCH_RESULT` yet), and its
+   `correlation` must equal that `DISPATCH`'s `correlation`. The agent caps its `deadline_ms` at the open
+   `DISPATCH`'s remaining budget. A `REQUEST` with no open `DISPATCH`, or under another `correlation`, is
+   `ERR_UNSUPPORTED`, audited and not forwarded. `session_secret` stays `false`. The session is authenticated at
+   `HELLO`, and the binding ties every call to a route request the agent itself dispatched. No third party verifies a
+   receipt, which is what `session_secret` exists for (SEAM-24 §3.9.3).
+3. **Credit.** At most one `metadata.dispatch` is outstanding per open `DISPATCH`, and so per session, since a session
+   carries one `DISPATCH` at a time (0.17). A second `REQUEST` before the first one's `RESPONSE` is `SESSION_ERROR`
+   (`protocol_violation`) and the session closes; the open `DISPATCH` then fails with effect `unknown` (0.23). The
+   method uses no `CREDIT` frames and no `BODY_FOLLOWS`/`DATA`.
+4. **Body bound.** The request body is the SEAM-17 §3.2.1 dispatch body for the metadata handler, and it is at most
+   `max_body` (default 256 KiB) in both directions. A larger `body_total` is answered `ERR_LIMIT_EXCEEDED` and not
+   forwarded. The route's 1 MiB bound applies to the client's `PATCH`, not to this forward. A larger forward waits for
+   the `DATA` path and a new row here.
+5. **What the agent checks and adds.** It checks rules 1-4 and that the target is the storage role's metadata
+   handler, and nothing else. It forwards the body byte for byte with the same `correlation` and `trace`. It adds no
+   authority, assertion, principal or capability, and it never rewrites the body. Its only read of the body is field
+   1 (`request_id`) of the forwarded `DispatchRequest`: a partial decode with no interpretation, which the agent
+   copies to the SCC `ProductDispatch.request_id`. CP-019 checks that this equals the `request_id` it decodes from the
+   body and refuses on a mismatch.
+   The body is a SEAM-17 `DispatchRequest` written by CP-023, including its `operation` and `principal`. CP-023 owns
+   the route's authorization (the owners' ruling), so the principal is CP-023's to state. The body alone would let
+   CP-023 name any Metadata-role operation, so the agent marks every forward's **origin**: host method `0x0101`,
+   instance `cp-023`, outside the body, in the SCC `ProductDispatch` carrier that SEAM-17 §3.21.1 defines with KMS
+   2e (ii-a1) as `ProductDispatch.origin` (field 6, `DispatchOrigin`, a `oneof from`; the SEAM-17 owners' shape,
+   FINAL 13 November 2026). The agent sets `provider` (`ProviderOrigin {provider_code: 0x0101, provider: "cp-023",
+   release_digest}`) only from the admission of the `nvpv/1` session that sent the `REQUEST`, with that session's
+   32-byte admitted release digest. It sets `host` (`HostOrigin`) only on its own dispatches. `DispatchRequest`
+   carries no origin. An absent origin or an unset `from` is `protocol_violation`, refused before any handler runs,
+   so a relayed dispatch never travels unmarked and is never taken for a router-authorised one. CP-019 accepts from
+   a `provider` origin only the operations on its allowlist, keyed by (`provider_code`, `provider`) and never by the
+   digest, which goes to the log or audit record. Today the allowlist holds only
+   `metadata.namespace_security_profile.update` (the `PATCH /v1/namespaces/{id}/security-profile` metadata write).
+   Every other operation is refused before anything is read or written. The mark narrows what the forward may do and grants nothing, so a provider cannot widen its
+   authority through the method (the `REQUEST` row below).
+6. **Failure.** Every failure of the forward is the `RESPONSE` status (a SEAM-20 code) to CP-023, never a silent
+   success: the role is not connected, the supervisor channel fails, the deadline passes, or storage refuses. CP-023
+   treats any non-success `RESPONSE` as a failed route and commits nothing. A session that closes while the `REQUEST`
+   is outstanding is effect `unknown`, reconciled by `correlation` (SEAM-20).
+7. **State on main.** No session lists `0x0101` yet. The agent's CP-023 session serves no host method, so until the
+   KMS 2e (ii-a2) code lands, `0x0101` is answered `ERR_UNSUPPORTED`. CT-EXT-101 is the test that code lands with.
 
 | Rule | Tag |
 |---|---|
@@ -3716,6 +3771,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-98 | The provider's peer-credential read happens only in the initial pid namespace (0.23, §3.19.5; INV-EXT-85; the tests of `crates/nv-stx-provider-sdk/src/nvpv.rs`). (a) `pid_ns_is_initial`: PRESERVE `0xEFFFFFFC` (= 4026531836); DENY `0xEFFFFFFB`, `0xEFFFFFFD`, 0, a child-namespace inode (4026532500) and `u64::MAX`. (b) DENY, injected probe: a child-namespace inode and a failing probe each return `ServeError::PidNamespace` and write nothing. The expected uid is wrong on purpose, so a credential read placed before the guard would show as `WrongHost`; paired, the initial inode with the same uid is `WrongHost`. (c) PRESERVE, injected: the initial inode and the right euid complete the handshake to `ServeEnd::Shutdown`, and `host_uid: None` never runs the probe. (d) The real probe: `serve` in the test's own namespace. In the initial namespace the right euid completes the handshake. In a child namespace (a containerised builder) that half is **NO DATA**, never a pass, and the test checks that the real probe refuses instead | unit | DEV-0 |
 | CT-EXT-99 | Socket activation adopts only this process's one named listening `AF_UNIX` stream socket (1.0, §3.19.5; OD-EXT-36 (a); INV-EXT-39; `crates/nv-stx-provider-sdk/src/activation.rs` and `tests/ct_ext_87_socket_activation.rs`). (a) DENY, one per rule, each with its exact refusal: no `LISTEN_PID`/`LISTEN_FDS`, a foreign or non-numeric `LISTEN_PID`, `LISTEN_FDS` of 0 or 2, a wrong, listed or absent `LISTEN_FDNAMES`; a connected socket, a `SOCK_DGRAM` socket, an `AF_INET` stream listener and an `AF_INET` datagram socket; PRESERVE: the right variables and a listening `UnixListener`. (b) Across a process boundary (the test binary re-executed with the listener on fd 3 and `LISTEN_PID` set to its own pid): PRESERVE, the provider adopts fd 3, which is close-on-exec, with the variables consumed and a second call finding nothing, and serves a `HELLO`, a dispatch and a `SHUTDOWN` to a `HostSession`; DENY, a `LISTEN_PID` naming another process adopts nothing | unit | DEV-0 |
 | CT-EXT-100 | `binding.changed` payload v1 and its emission (1.0, §3.18.4; `crates/nv-stx-metadata/src/records/plugin_binding.rs` `binding_changed_tests`, `providers/cp-019-tikv-metadata/tests/bed_seed_binding_tool.rs`). (a) PRESERVE: a payload round-trips with every field at its fixed offset, both `Enabled` and `Disabled`/`Cancel`; DENY, each refused on decode: one byte short or long, version 2, an all-zero bucket or binding, either generation 0, `desired_state` 0 or 3, `disable_mode` 3, `Disabled` without a mode, `Enabled` with one; and on encode: `Unspecified` desired, an unpaired mode, generation 0. (b) Every binding write (create, then disable, a disable of another mode, enable) commits exactly one event in its own transaction, read back at its (partition 0, order, event ID) key with type `nvstx.binding.changed.v1`, the namespace's policy generation and the payload of the state it wrote; the partition head names the last event at `next_order` = events + 1. A run that changes nothing writes no event | unit | DEV-1 |
+| CT-EXT-101 | Host method `metadata.dispatch` (1.0, §3.19.5 "Host method `metadata.dispatch`"; OD-EXT-29 (a); lands with the KMS 2e (ii-a2) code). PRESERVE: inside an open `DISPATCH` on the admitted CP-023 session, one `REQUEST` `0x0101` with the same `correlation` reaches the metadata role as a byte-identical body with the same `request_id` and `origin.provider` = (`0x0101`, `"cp-023"`, the session's admitted release digest), and its `RESPONSE` carries storage's status. DENY at CP-019, each before any read or write: a `provider`-origin dispatch whose `operation` is not on that (`provider_code`, `provider`) allowlist (another Metadata-role mutation); an absent origin or an unset `from` (`protocol_violation`); an SCC `request_id` that differs from the body's field 1. DENY, each never forwarded: the method on another provider's session; with no open `DISPATCH`; under another `correlation`; a second `REQUEST` before the first one's `RESPONSE` (`SESSION_ERROR`); `body_total` above `max_body` (`ERR_LIMIT_EXCEEDED`); and a forward that fails, which reaches CP-023 as a failed `RESPONSE` while CP-023 commits nothing | unit + integration | DEV-2 |
 
 ## 11 Related seams
 
@@ -4078,4 +4134,6 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 1.0 | 8 November 2026 | OD-EXT-36 closed (a) (XO ruling (i), 8 November 2026): §3.19.5 "Socket activation" states `nv-stx-provider-sdk::activation::listener` over `listenfd` 1.0.2, with `LISTEN_PID`, exactly one fd named by `LISTEN_FDNAMES` and a listening `AF_UNIX` `SOCK_STREAM` socket checked in safe code, close-on-exec, called first in `main`, and two-socket units refused for now (#1364); CT-EXT-99 added. §3.19.5 "Fail closed" adds that an all-zero expected release digest is refused before any connection as `EXT_PROVIDER_MISSING` (INV-EXT-42; #1360). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | WP-M0-07 task 8 Gate A confirmation: §12 OD-EXT-08, the mirror of SEAM-19 OD-DEP-07/-08, closes at (a) with its owner's rows (SEAM-19 1.0-14). Clarified in place at 1.0. No section, ID, code or default changed |
 | 1.0 | 8 November 2026 | #1387 (S1.18-1 follow-ups, lane nv-stx3): §3.19.5 "Socket activation" states OD-EXT-36 (a) as built (`nv-stx-provider-sdk::activation::listener`, #1364). The CP-023 provider's `main` adopts the `nvpv` listener first and exits 69 with `EXT_PROVIDER_UNAVAILABLE` when activation is refused, then exits 78 on a bad environment value (the variable named, never the value). Exit 69 here means a refused activation, not SEAM-19 §3.5's "platform unsupported"; the provider takes only its never-restarted class (INV-DEP-30). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 11 November 2026 | OD-EXT-04 closed (a) with the SEAM-19 lb worker route (`nvstx-lbworker@` template, `nvstx-data-workers-lb.slice`, uid range [1 065 536, 1 069 631], nv-stx-lb's polkit clause), built by #1889 (S2.7 slices A+B, lane nv-stx6; SEAM-19 owner's and XO pilot rulings, 10 November 2026); P-03 done; README §9 and the schedule follow. §3.21: `put.admit` at nv-stx-lb as built (before Dispatch, `100 Continue` and the first body byte; veto or an unappliable outcome `EXT_HOOK_DENIED`, provider failures keep their code, an incomplete gate `ERR_INTERNAL`; storage still re-verifies; on main only on a `dev-worker` bed), and the bed holders that may forward `local-launch` (`LOCAL_LAUNCH_BED_HOLDERS`). OD-EXT-36: the two-socket form (`nvpv` + `mgmt`) is adopted by `activation::listeners` (#1591). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 12 November 2026 | Daily docs 20261112, rows for merged code (as built, [PROPOSED]). §3.3 `RevocationFloor` is the floor as built by #1909 (4259febd2): node scope per package; the revoked release's manifest `security_version` + 1, raised to the highest floor in scope and never lowered, kept in the revoked `0x8032` record's key 7 and in its removal record; the scope is the fail-closed union of the same instance and the same staged package name; a create below the floor is `DEP_ROLLBACK_REFUSED` (equal admitted), the revoked digest stays `DEP_ARTIFACT_REVOKED`, and a revoked current installation never starts at boot. §3.7.1: the staged-artifact DELETE and its references (#1908, 5c). §3.7.2 "As built for system provider installations": PATCH records the desired state and the provider unit follows the journal (#1908 5b, #1931); revoke and its `drain`/`cancel` mode, held in process and in the audit details only (#1909, #1940); removal of `failed`/`revoked` without a live provider and of `active` installations, whose `drain` (`SHUTDOWN`, at most 10 s, then Stop) ends the operation `failed` `EXT_PROVIDER_STOP_FORCED` when forced, recorded in the operation only while `ext.installation.removed` stays the request-time event (#1908 5d-a, #1969; XO ruling R1); a re-install preempts a pending drain, waiting at most 5 s, else `EXT_REVOKE_STOP_PENDING`. §6.1 rows `EXT_PACKAGE_REFERENCED` (ordinal 12), `EXT_INSTALLATION_ACTIVE` (13), `EXT_REVOKE_STOP_PENDING` (16), `EXT_PROVIDER_STOP_FORCED` (17). §3.12.5 and §3.22.5: configuration callbacks as built by #1933 (73fb8b65f): codes `0x0100`/`0x0101`, `HookInput.config_callback` and `HookResult.config_callback` field 6, the `#[callback]` signatures, the interim SDK and broker bounds, fail closed as `EXT_HOOK_ERROR`; no management route calls them yet. §3.19.5: `nv-stx.dev-gate.v1` minor 5, one derived output on a committed reply, request tag 6 `output_allowed` decoded only at minor ≥ 5 (#1763, 2833d3c07). |
 <!-- nv-stx:seam-changelog end -->

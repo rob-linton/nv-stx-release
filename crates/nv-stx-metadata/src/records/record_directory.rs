@@ -344,6 +344,74 @@ impl Body for RecordOwner {
     }
 }
 
+/// `schema_id` of RecordPin v1 (S4.2 task 4; 0x032A/0x032B are FolderSecurity's, S4.7).
+pub const RECORD_PIN_SCHEMA_ID: u16 = 0x032C;
+/// `schema_version` of RecordPin.
+pub const RECORD_PIN_SCHEMA_VERSION: u16 = 1;
+
+/// RecordPin `0x23` `pin_kind` (SEAM-03 §3.6.3 L841): what holds the pin, and so what its `holder` ID names. The key
+/// carries the code as one byte; 0 and any other code are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum PinKind {
+    /// A published version reuses the record; holder = its `InternalGenerationId`.
+    Version = 1,
+    /// A multipart upload's part reuses it; holder = the `UploadId`.
+    Upload = 2,
+    /// A staging attempt reuses it before publication; holder = the `StagingLeaseId`.
+    Staging = 3,
+    /// A backup checkpoint holds it; holder = the checkpoint ID.
+    Backup = 4,
+    /// A snapshot reader holds it; holder = the `MvccLeaseId`.
+    Snapshot = 5,
+}
+
+impl TryFrom<u8> for PinKind {
+    type Error = MdCodecError;
+    fn try_from(v: u8) -> Result<Self, MdCodecError> {
+        Ok(match v {
+            1 => Self::Version,
+            2 => Self::Upload,
+            3 => Self::Staging,
+            4 => Self::Backup,
+            5 => Self::Snapshot,
+            _ => return Err(bad("pin_kind unspecified or unknown")),
+        })
+    }
+}
+
+/// RecordPin `0x23` v1 (SEAM-03 §3.15): one holder's reuse pin on a record, key `0x23 ‖ record_id ‖ pin_kind ‖
+/// holder`. Written beside the RecordDirectory entry's `pin_count_hint + 1` under `Guard::RecordLive`, in the pin
+/// transaction, so it never outlives a retire it lost to. Reclamation waits for every pin of the record.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RecordPin {
+    /// The entry's `live_generation` the pin was admitted against (≥ 1).
+    #[prost(uint64, tag = "1")]
+    pub live_generation_at_pin: u64,
+    /// When the pin was taken, ns since the Unix epoch, from the writer's clock (informational; never ordering).
+    #[prost(int64, tag = "2")]
+    pub created_ns: i64,
+    /// When an abandoned pin may be swept, ns; absent = held until its holder releases it.
+    #[prost(int64, optional, tag = "3")]
+    pub expires_ns: Option<i64>,
+}
+
+impl Body for RecordPin {
+    const SCHEMA_ID: u16 = RECORD_PIN_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        if self.live_generation_at_pin == 0 {
+            return Err(bad("live_generation_at_pin is 0"));
+        }
+        if self.created_ns < 0 {
+            return Err(bad("created_ns is negative"));
+        }
+        match self.expires_ns {
+            Some(e) if e <= self.created_ns => Err(bad("expires_ns is not after created_ns")),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The ManifestPage `0x20` inline body: the SEAM-04 §3.13 page bytes, stored and returned verbatim (R12). MD checks
 /// only the bound; the reader decodes the page with SEAM-04 and checks its owner and digest.
 #[derive(Clone, Debug, PartialEq, Eq)]

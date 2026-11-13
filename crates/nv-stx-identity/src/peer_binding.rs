@@ -235,10 +235,39 @@ pub fn leaf_spki_sha256(leaf_cert_der: &[u8]) -> Option<[u8; 32]> {
     digest(&SHA256, &spki).as_ref().try_into().ok()
 }
 
+/// The RFC 8446 §7.5 exporter label of an mTLS session's `transport_binding` (§3.14): empty context, 32 bytes. Never
+/// the capability exporter (SEAM-14's `EXPORTER-nv-stx-capability-v1`, whose context is the two HELLO nonces).
+pub const PEER_BINDING_EXPORTER_LABEL: &[u8] = b"EXPORTER-nv-stx-peer-binding-v1";
+
+/// The `transport_binding` of an mTLS session (§3.14): the TLS exporter under [`PEER_BINDING_EXPORTER_LABEL`] with an
+/// empty context, 32 bytes. Both ends of one TLS session compute the same value and no other session's does, so a
+/// proof signed over it never verifies on another connection.
+///
+/// # Errors
+/// [`ProofError::KeyPossessionFailed`] while the handshake is still in progress (rustls exports nothing then).
+pub fn mtls_transport_binding<D>(
+    conn: &rustls::ConnectionCommon<D>,
+) -> Result<[u8; 32], ProofError> {
+    conn.export_keying_material([0u8; 32], PEER_BINDING_EXPORTER_LABEL, Some(&[]))
+        .map_err(|_| ProofError::KeyPossessionFailed)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_peer_binding_label_is_not_the_capability_label() {
+        assert_eq!(
+            PEER_BINDING_EXPORTER_LABEL,
+            b"EXPORTER-nv-stx-peer-binding-v1"
+        );
+        assert_ne!(
+            PEER_BINDING_EXPORTER_LABEL,
+            b"EXPORTER-nv-stx-capability-v1"
+        );
+    }
 
     #[test]
     fn the_parts_fill_the_transcript_exactly() {

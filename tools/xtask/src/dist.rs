@@ -68,6 +68,21 @@ pub fn check_elf(f: &ElfFacts, target: &str, findings: &mut Findings) {
     }
 }
 
+/// SEAM-01 INV-WS-59 on one dist build's resolved graph: no test-tier crate (the AWS SDK of the DEV-0 S3 test driver),
+/// no feature only it enables, and no first-party test hook (`nv-stx-secret-mem/test-hooks`, SEAM-15 OD-KEY-07 (b)) in a
+/// binary's graph. `example` builds are exempt: `--example` builds a cargo example target (test tooling such as
+/// `kms-feasibility`), whose graph is `normal,dev` and so legitimately holds dev-only features; its build record says
+/// `artifact_kind = "example"`, which `package-core` and `package-console` refuse, so it is never shipped (INV-WS-50).
+pub fn shipped_graph_findings(package: &str, example: bool, nodes: &[Node]) -> Vec<String> {
+    if example {
+        return Vec::new();
+    }
+    nv_stx_build::graph::test_tier_findings(nodes)
+        .into_iter()
+        .map(|e| format!("INV-WS-59: the artifact graph of {package}: {e}"))
+        .collect()
+}
+
 /// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
     // since SEAM-01 0.49 every `[mint.dev-only]` key is refused too, so a new seal needs no second hand-kept list
@@ -449,6 +464,13 @@ pub fn audit_default_provider(
 }
 
 /// First-party crate names referenced by symbols of a binary (legacy and v0 mangling carry the crate name).
+///
+/// A v0 symbol of a generic instance ends with its instantiating crate: the crate whose object file carries that copy
+/// of the instance, not a crate the code comes from. `alloc`'s `RawVec<u64>::grow_one` is the same code whichever crate
+/// instantiated it, and the helper may call the copy of any crate in its graph (the x86_64 helper reached
+/// nv-stx-telemetry's copy after #2000, num-bigint's before), so only the symbol's own path and generic arguments count.
+/// A generic of a first-party crate, or one over a first-party type, still names that crate there. A symbol that does
+/// not parse as v0 is read whole, as before.
 pub fn symbol_crates(data: &[u8]) -> BTreeSet<String> {
     use object::{Object, ObjectSymbol};
     let mut out = BTreeSet::new();
@@ -460,7 +482,8 @@ pub fn symbol_crates(data: &[u8]) -> BTreeSet<String> {
     };
     for s in file.symbols() {
         let Ok(name) = s.name() else { continue };
-        for c in re.captures_iter(name) {
+        let own = v0_path_end(name).map_or(name, |end| &name[..end]);
+        for c in re.captures_iter(own) {
             if let Ok(len) = c[1].parse::<usize>()
                 && let Some(n) = c[2].get(..len)
             {
@@ -469,6 +492,260 @@ pub fn symbol_crates(data: &[u8]) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// The end of a v0 symbol's own path (`_R <path> [<instantiating-crate>] [<vendor-suffix>]`), where its instantiating
+/// crate begins. `None` (read the whole name) for anything else: a legacy or C symbol, an encoding version, or a v0
+/// name this reader does not parse completely, so an unparsed symbol is never read narrower than before.
+fn v0_path_end(sym: &str) -> Option<usize> {
+    let body = sym.strip_prefix("_R")?;
+    // the vendor suffix (`.llvm.<n>`, `$...`) starts at the first byte outside the v0 alphabet
+    let stop = body
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or(body.len());
+    let mut p = V0 {
+        s: body.as_bytes().get(..stop)?,
+        i: 0,
+        depth: 0,
+    };
+    p.path()?;
+    let end = p.i;
+    if p.i < p.s.len() {
+        p.path()?;
+    }
+    (p.i == p.s.len()).then_some(end + 2)
+}
+
+/// A reader of the v0 mangling grammar (rustc's `symbol-mangling-version=v0`) that only finds where productions end.
+struct V0<'a> {
+    s: &'a [u8],
+    i: usize,
+    depth: u32,
+}
+
+impl V0<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.i += 1;
+        Some(b)
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        let hit = self.peek() == Some(b);
+        if hit {
+            self.i += 1;
+        }
+        hit
+    }
+
+    fn nest(&mut self) -> Option<()> {
+        self.depth += 1;
+        (self.depth <= 200).then_some(())
+    }
+
+    /// `<base-62-number>`: `_`, or base-62 digits then `_`.
+    fn base62(&mut self) -> Option<()> {
+        while !self.eat(b'_') {
+            if !self.next()?.is_ascii_alphanumeric() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn disambiguator(&mut self) -> Option<()> {
+        if self.eat(b's') {
+            self.base62()?;
+        }
+        Some(())
+    }
+
+    /// `<undisambiguated-identifier>`: `[u] <decimal> [_] <bytes>`.
+    fn name(&mut self) -> Option<()> {
+        self.eat(b'u');
+        let start = self.i;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.i += 1;
+        }
+        let len: usize = std::str::from_utf8(self.s.get(start..self.i)?)
+            .ok()?
+            .parse()
+            .ok()?;
+        self.eat(b'_');
+        self.i = self.i.checked_add(len)?;
+        (self.i <= self.s.len()).then_some(())
+    }
+
+    fn ident(&mut self) -> Option<()> {
+        self.disambiguator()?;
+        self.name()
+    }
+
+    fn path(&mut self) -> Option<()> {
+        self.nest()?;
+        match self.next()? {
+            b'C' => self.ident()?,
+            b'M' => {
+                self.disambiguator()?;
+                self.path()?;
+                self.ty()?;
+            }
+            b'X' => {
+                self.disambiguator()?;
+                self.path()?;
+                self.ty()?;
+                self.path()?;
+            }
+            b'Y' => {
+                self.ty()?;
+                self.path()?;
+            }
+            b'N' => {
+                if !self.next()?.is_ascii_alphabetic() {
+                    return None;
+                }
+                self.path()?;
+                self.ident()?;
+            }
+            b'I' => {
+                self.path()?;
+                while !self.eat(b'E') {
+                    self.generic_arg()?;
+                }
+            }
+            b'B' => self.base62()?,
+            _ => return None,
+        }
+        self.depth -= 1;
+        Some(())
+    }
+
+    fn generic_arg(&mut self) -> Option<()> {
+        if self.eat(b'L') {
+            self.base62()
+        } else if self.eat(b'K') {
+            self.konst()
+        } else {
+            self.ty()
+        }
+    }
+
+    fn ty(&mut self) -> Option<()> {
+        self.nest()?;
+        match self.peek()? {
+            b'a'..=b'f'
+            | b'h'
+            | b'i'
+            | b'j'
+            | b'l'
+            | b'm'
+            | b'n'
+            | b'o'
+            | b'p'
+            | b's'
+            | b't'
+            | b'u'
+            | b'v'
+            | b'x'
+            | b'y'
+            | b'z' => self.i += 1,
+            b'A' => {
+                self.i += 1;
+                self.ty()?;
+                self.konst()?;
+            }
+            b'S' | b'P' | b'O' => {
+                self.i += 1;
+                self.ty()?;
+            }
+            b'T' => {
+                self.i += 1;
+                while !self.eat(b'E') {
+                    self.ty()?;
+                }
+            }
+            b'R' | b'Q' => {
+                self.i += 1;
+                if self.eat(b'L') {
+                    self.base62()?;
+                }
+                self.ty()?;
+            }
+            b'F' => {
+                self.i += 1;
+                self.fn_sig()?;
+            }
+            b'D' => {
+                self.i += 1;
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                while !self.eat(b'E') {
+                    self.path()?;
+                    while self.eat(b'p') {
+                        self.name()?;
+                        self.ty()?;
+                    }
+                }
+                if !self.eat(b'L') {
+                    return None;
+                }
+                self.base62()?;
+            }
+            _ => self.path()?,
+        }
+        self.depth -= 1;
+        Some(())
+    }
+
+    fn fn_sig(&mut self) -> Option<()> {
+        if self.eat(b'G') {
+            self.base62()?;
+        }
+        self.eat(b'U');
+        if self.eat(b'K') && !self.eat(b'C') {
+            self.name()?;
+        }
+        while !self.eat(b'E') {
+            self.ty()?;
+        }
+        self.ty()
+    }
+
+    /// `<const>`: a placeholder, a back reference, or an integer, `bool` or `char` value; any other const value is
+    /// not parsed (the caller reads the whole name).
+    fn konst(&mut self) -> Option<()> {
+        match self.next()? {
+            b'p' => Some(()),
+            b'B' => self.base62(),
+            b'a'..=b'c'
+            | b'h'
+            | b'i'
+            | b'j'
+            | b'l'
+            | b'm'
+            | b'n'
+            | b'o'
+            | b's'
+            | b't'
+            | b'x'
+            | b'y' => {
+                self.eat(b'n');
+                while !self.eat(b'_') {
+                    if !self.next()?.is_ascii_hexdigit() {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// INV-WS-09 at the linked-artifact level: crates whose code a core-only binary may contain.
@@ -802,14 +1079,9 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
                 &self.layers,
                 &mut audit,
             );
-            // SEAM-01 INV-WS-59: no test-tier crate (the AWS SDK of the DEV-0 S3 test driver) and no feature only it
-            // enables is in an artifact's graph; an example is test tooling and may hold them (INV-WS-50)
-            for e in nv_stx_build::graph::test_tier_findings(nodes) {
-                audit.err(format!(
-                    "INV-WS-59: the artifact graph of {}: {e}",
-                    o.package
-                ));
-            }
+        }
+        for e in shipped_graph_findings(&o.package, o.example.is_some(), nodes) {
+            audit.err(e);
         }
         if self.class == "card" {
             audit_profile(
@@ -1740,6 +2012,40 @@ mod tests {
         assert!(verifier(&["generic", "provider-attest-tpm"]).ok());
     }
 
+    /// SEAM-15 OD-KEY-07 (b), INV-WS-59: dist's binary gate. DENY: a binary build (nv-stx-kms, nv-stx-storage) whose
+    /// resolved graph enables `nv-stx-secret-mem/test-hooks` is refused. ALLOW: the same graph built as an example
+    /// (`--example kms-feasibility`, test tooling recorded `artifact_kind = "example"`, never packaged) passes, and a
+    /// binary graph with the KMS's `inherited-fd` alone or no feature passes.
+    #[test]
+    fn secret_mem_test_hooks_refused_in_binaries_not_examples() {
+        let hooked = [
+            n("nv-stx-kms-core", &[]),
+            n("nv-stx-secret-mem", &["inherited-fd", "test-hooks"]),
+        ];
+        for pkg in ["nv-stx-kms", "nv-stx-storage"] {
+            let f = shipped_graph_findings(pkg, false, &hooked);
+            assert_eq!(f.len(), 1, "DENY {pkg}: {f:?}");
+            assert!(
+                f[0].starts_with(&format!("INV-WS-59: the artifact graph of {pkg}:"))
+                    && f[0].contains("nv-stx-secret-mem/test-hooks"),
+                "{f:?}"
+            );
+        }
+        assert!(shipped_graph_findings("nv-stx-kms-core", true, &hooked).is_empty());
+        assert!(
+            shipped_graph_findings(
+                "nv-stx-kms",
+                false,
+                &[n("nv-stx-secret-mem", &["inherited-fd"])]
+            )
+            .is_empty()
+        );
+        assert!(
+            shipped_graph_findings("nv-stx-storage", false, &[n("nv-stx-secret-mem", &[])])
+                .is_empty()
+        );
+    }
+
     /// CT-WS-06 (SEAM-01 0.49, D36 D9-1 plan §10b): `audit_graph` refuses every `[mint.dev-only]` key resolved in an
     /// artifact graph, read from layers.toml, not from `forbidden_feature`'s name list. DENY: `bed-test-pki` on
     /// nv-stx-identity, and a synthetic seal with a name no list carries; PRESERVE: the same names on another package,
@@ -1942,6 +2248,113 @@ mod tests {
             f.has("nv-stx-kernel"),
             "the helper may link only runtime, config, package, types, errors"
         );
+    }
+
+    /// A relocatable ELF64 x86-64 file whose `.symtab` holds `names` (global functions, absolute), for
+    /// [`symbol_crates`], which reads the symbol table exactly as dist reads a linked artifact's.
+    fn elf_with_symbols(names: &[&str]) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 24];
+        for n in names {
+            symtab.extend_from_slice(&u32::try_from(strtab.len()).unwrap().to_le_bytes());
+            symtab.push(0x12); // STB_GLOBAL, STT_FUNC
+            symtab.push(0);
+            symtab.extend_from_slice(&0xfff1u16.to_le_bytes()); // SHN_ABS
+            symtab.extend_from_slice(&[0u8; 16]);
+            strtab.extend_from_slice(n.as_bytes());
+            strtab.push(0);
+        }
+        let shstrtab = b"\0.strtab\0.symtab\0.shstrtab\0".to_vec();
+        let mut out = vec![0u8; 64];
+        let place = |out: &mut Vec<u8>, data: &[u8]| {
+            while !out.len().is_multiple_of(8) {
+                out.push(0);
+            }
+            let off = out.len() as u64;
+            out.extend_from_slice(data);
+            off
+        };
+        let str_off = place(&mut out, &strtab);
+        let sym_off = place(&mut out, &symtab);
+        let shs_off = place(&mut out, &shstrtab);
+        let sh_off = place(&mut out, &[]);
+        // ([name, type, link, info], [offset, size, align, entsize])
+        let shdrs: [([u32; 4], [u64; 4]); 4] = [
+            ([0; 4], [0; 4]),
+            ([1, 3, 0, 0], [str_off, strtab.len() as u64, 1, 0]),
+            ([9, 2, 1, 1], [sym_off, symtab.len() as u64, 8, 24]),
+            ([17, 3, 0, 0], [shs_off, shstrtab.len() as u64, 1, 0]),
+        ];
+        for ([name, ty, link, info], [off, size, align, entsize]) in shdrs {
+            out.extend_from_slice(&name.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes()); // flags
+            out.extend_from_slice(&0u64.to_le_bytes()); // addr
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&link.to_le_bytes());
+            out.extend_from_slice(&info.to_le_bytes());
+            out.extend_from_slice(&align.to_le_bytes());
+            out.extend_from_slice(&entsize.to_le_bytes());
+        }
+        out[..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2; // ELFCLASS64
+        out[5] = 1; // little endian
+        out[6] = 1; // EV_CURRENT
+        out[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        out[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[40..48].copy_from_slice(&sh_off.to_le_bytes());
+        out[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        out[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+        out[62..64].copy_from_slice(&3u16.to_le_bytes()); // e_shstrndx
+        out
+    }
+
+    /// INV-WS-09 regression (x86_64-native generic-host card `dist -p nv-stx-agent --bin nv-stx-helper`, red on main
+    /// from #2000 to the fix): the helper's own code calls `alloc`'s `RawVec<u64>::grow_one`, and the linker took the
+    /// copy whose v0 instantiating crate is nv-stx-telemetry (num-bigint's before #2000). The first two names are the
+    /// two telemetry-tagged symbols of that artifact, verbatim; the third, nv-stx-package's, also from it, ends in a
+    /// back reference; the fourth, from the c870c33df helper, has an LLVM suffix. PRESERVE: they name no crate outside
+    /// the helper's `[artifacts]` list. DENY: telemetry code,
+    /// a telemetry generic instantiated by the helper, a std generic over a telemetry type, a legacy name, and v0 names
+    /// this reader does not parse completely are all still telemetry code.
+    #[test]
+    fn inv_ws_09_helper_std_generic_instantiated_in_telemetry_is_not_telemetry_code() {
+        let artifact = [
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecyE8grow_oneCsek4ffCnlDwu_16nv_stx_telemetry",
+            "_RNvMs5_NtCs6i54tJFfzR_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsek4ffCnlDwu_16nv_stx_telemetry",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecNtNtCs1ChcxudNPeI_14nv_stx_package8core_deb8TarEntryE8grow_oneBP_",
+            "_RNvMs5_NtCs6i54tJFfzR_5alloc7raw_vecNtB5_11RawVecInner11finish_growCs3tNVtVQWXdG_6rustix.llvm.8684673619860700476",
+        ];
+        let crates = symbol_crates(&elf_with_symbols(&artifact));
+        assert_eq!(
+            crates.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["nv_stx_package"]
+        );
+        let mut f = Findings::default();
+        check_linked("nv-stx-helper", &crates, &layers(), &mut f);
+        assert!(
+            f.ok(),
+            "an instantiating-crate tag is not code of that crate"
+        );
+
+        for sym in [
+            "_RNvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emit",
+            "_RNvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emit.llvm.42",
+            "_RINvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emityECsem34LoJlxTf_13nv_stx_helper",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecNtNtCsek4ffCnlDwu_16nv_stx_telemetry5audit5DraftE8grow_oneCsem34LoJlxTf_13nv_stx_helper",
+            "_ZN16nv_stx_telemetry6export4emit17h0123456789abcdefE",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecyE8grow_oneCsek4ffCnlDwu_16nv_stx_telemetryZZ",
+            "_R0NvCsek4ffCnlDwu_16nv_stx_telemetry4emit",
+        ] {
+            let crates = symbol_crates(&elf_with_symbols(&[sym]));
+            assert!(crates.contains("nv_stx_telemetry"), "{sym}: {crates:?}");
+            let mut f = Findings::default();
+            check_linked("nv-stx-helper", &crates, &layers(), &mut f);
+            assert!(f.has("code of nv-stx-telemetry"), "{sym}");
+        }
     }
 
     #[test]

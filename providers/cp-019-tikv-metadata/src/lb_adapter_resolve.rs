@@ -8,8 +8,8 @@
 //! 3. the selector: S4.6 slice 3a resolves every one. `Current` reads the head's current version, `Null` the head's
 //!    null version (on a never-versioned bucket that is the current version: the warp-mixed fix of 10 November 2026,
 //!    which #1705 first gated on an Unversioned BucketRecord), and `Id` the named version under this exact key;
-//! 4. the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED`, an administrative kind or an `NsPolicy` stripe ≥ 16
-//!    `ERR_MALFORMED_MESSAGE`;
+//! 4. the context guard kinds: an administrative kind or an `NsPolicy` stripe ≥ 16 is `ERR_MALFORMED_MESSAGE` (S4.7: a
+//!    `Folder` guard is re-read like the others);
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
 //! 6. one snapshot: the context check, the head, the version, the release row and, for an object, the one inline
 //!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders;
@@ -18,7 +18,7 @@
 use core::num::NonZeroU64;
 
 use aws_lc_rs::digest;
-use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_errors::{NvStxError, auz, err, ext, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
     BucketRecordKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey,
@@ -200,17 +200,17 @@ pub(super) fn sha256(b: &[u8]) -> [u8; 32] {
 /// `ListObjects`).
 ///
 /// # Errors
-/// `ERR_FEATURE_DISABLED` for a `Folder` guard; `ERR_MALFORMED_MESSAGE` for an `NsPolicy` stripe ≥ 16 or an
-/// administrative kind.
+/// `ERR_MALFORMED_MESSAGE` for an `NsPolicy` stripe ≥ 16 or an administrative kind. (S4.7) A `Folder` guard is a
+/// data-plane kind: its FolderSecurity `0x40` row is re-read like every other pair (`check_context`).
 pub(super) fn screen_guards(ctx: &LbVerifiedContext) -> Result<(), NvStxError> {
     for (k, _) in ctx.guards.pairs() {
         match k {
-            // SEAM-03 INV-MD-61 OD-MD-29: FolderSecurity 0x40 has no body yet; refused, never answered
-            PolicyGuardKey::Folder { .. } => return Err(disabled()),
             PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
                 return Err(error(err::ERR_MALFORMED_MESSAGE));
             }
-            PolicyGuardKey::NsPolicy { .. }
+            // (SEAM-14 §3.12, S4.7) a GET's or HEAD's bound explicit ancestors
+            PolicyGuardKey::Folder { .. }
+            | PolicyGuardKey::NsPolicy { .. }
             | PolicyGuardKey::BucketPolicy { .. }
             | PolicyGuardKey::Credential { .. }
             | PolicyGuardKey::PrincipalMirror { .. }
@@ -240,7 +240,7 @@ where
     ///   stripe ≥ 16 (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard (before any read); a
+    /// - `ERR_FEATURE_DISABLED`: a
     ///   manifest of more than one page, an assembly's parts included (OD-MD-29). A one-page assembly (multipart) root
     ///   resolves, its holders those of its parts' records, each part root verified through its entry (SEAM-04
     ///   `verify_part`); a part root that fails that check is `MD_VALUE_MALFORMED`.
@@ -249,6 +249,9 @@ where
     ///   draft on SEAM-14 §3.11); the LB refreshes and re-evaluates once.
     /// - `ERR_CONCEALED_NOT_FOUND`: no head, no current version, or no version record, the same for a key of another
     ///   namespace and a key that exists nowhere (INV-MD-34: the GET's lookup answers alike).
+    /// - `EXT_LINEAGE_DENIED` (S3.5 slice 3a): a version carrying lineage (ObjectVersion field 24) asked for by a
+    ///   request that is not `lineage_aware`. The request names no purpose, so a lineage-unaware caller's DELETE is
+    ///   refused too: an lb that sends the field guards GET, HEAD and COPY itself and gets the plan for its DELETE.
     /// - the store's failure class; `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for malformed or foreign stored state.
     /// - `ERR_INTERNAL`: a token that cannot be sealed, an answer that cannot be encoded, or a holder directory that
     ///   answers one `InstanceId` at two generations (the generation is only the instance's fence).
@@ -399,6 +402,18 @@ where
             Ok(PublicVersionKind::Null) => None,
             _ => return Err(malformed()),
         };
+        // SEAM-16 INV-EXT-27: S3.5 slice 3a, field 24 read strictly (a present link that is not one non-zero id is
+        // malformed, never an ordinary version). A caller that does not guard lineage itself never gets a derived
+        // version's plan: its HEAD, zero-length GET and COPY source would be answered from the plan alone. The refusal
+        // follows the concealment above, so it says nothing about a version the caller could not see
+        let lineage_ref = match (version.lineage_ref.is_empty(), version.lineage()) {
+            (true, _) => None,
+            (false, Some(l)) => Some(l),
+            (false, None) => return Err(malformed()),
+        };
+        if lineage_ref.is_some() && !req.lineage_aware {
+            return Err(error(ext::EXT_LINEAGE_DENIED));
+        }
         let last_modified_ms = u64::try_from(version.committed_at_ns / 1_000_000)
             .ok()
             .and_then(NonZeroU64::new)
@@ -430,6 +445,7 @@ where
                 content_type,
                 user_metadata,
                 tags,
+                lineage_ref,
             }
         };
         match EntryKind::try_from(version.kind) {
@@ -562,13 +578,7 @@ where
         // the whole object with no candidates and confidence 0 (a hint, never authority; the LB uses the head fields and
         // selects any eligible worker). The root page is verified above; storage's GET reads the full manifest under
         // its own snapshot (SEAM-05 §3.21), and the token seals the real page count
-        if root.page_count > 1 {
-            // SEAM-04 INV-PF-33: the root's shape agrees with the page count: a multi-page manifest has an Interior
-            // root (page_level ≥ 1, which the page decoder ties to the Interior form); a Leaf or Part root naming more
-            // pages is malformed state (the converse, an Interior root of a one-page manifest, is refused below)
-            if !matches!(p.entries, Entries::Interior(_)) {
-                return Err(malformed());
-            }
+        let hint_only = || -> Result<_, MdError> {
             let summary = PageSummary {
                 page: 0,
                 logical_start: 0,
@@ -576,7 +586,16 @@ where
                 candidates: Vec::new(),
                 layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
             };
-            return Ok((vec![summary], 0, root.page_count));
+            Ok((vec![summary], 0, root.page_count))
+        };
+        if root.page_count > 1 {
+            // SEAM-04 INV-PF-33: the root's shape agrees with the page count: a multi-page manifest has an Interior
+            // root (page_level ≥ 1, which the page decoder ties to the Interior form); a Leaf or Part root naming more
+            // pages is malformed state (the converse, an Interior root of a one-page manifest, is refused below)
+            if !matches!(p.entries, Entries::Interior(_)) {
+                return Err(malformed());
+            }
+            return hint_only();
         }
         let entries = match (&p.entries, p.assembly) {
             (Entries::Leaf(entries), false) => entries.clone(),
@@ -605,6 +624,7 @@ where
                 )
                 .await?;
                 let mut leaves = Vec::new();
+                let mut paged = false;
                 for (index, page) in pages.into_iter().enumerate() {
                     let bytes = page.ok_or_else(malformed)?;
                     // SEAM-04 INV-PF-33: a part root is reached only through its assembly entry, and is checked against
@@ -614,9 +634,18 @@ where
                             .map_err(|_| malformed())?;
                     match part_page.entries {
                         Entries::Leaf(es) => leaves.extend(es),
-                        // a part of more than one page is outside the skeleton subset, as is the object's own
+                        // q79 C7 (nv-stx's SEAM-05 ruling Q1, one level only): a part over 16 records has an Interior
+                        // root over leaf pages of its own manifest; its holders are not read here (a hint, never
+                        // authority), and storage's GET descends it under its own snapshot
+                        Entries::Interior(_) if part_page.page_level == 1 => paged = true,
+                        // any other part root form is outside the skeleton subset
                         _ => return Err(disabled()),
                     }
+                }
+                // SEAM-03 INV-MD-33 OD-MD-29: an assembly with a paged part is served as a multi-page manifest is,
+                // page-0 hints only (one summary, no candidates, confidence 0)
+                if paged {
+                    return hint_only();
                 }
                 leaves
             }
@@ -821,6 +850,10 @@ where
                 }
                 Ok(GuardRead::Present(now_g)) if now_g == g => {}
                 Ok(GuardRead::Present(_)) => return Err(policy_changed()),
+                // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision
+                Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
+                    return Err(policy_changed());
+                }
                 // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
                 // ReadPolicyState answers it (M9)
                 Ok(GuardRead::Absent) => return Err(malformed()),

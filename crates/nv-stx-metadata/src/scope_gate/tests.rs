@@ -54,6 +54,25 @@ const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x86, Put),
 ];
 
+/// MeteringReconcile (S4.2 task 8a; SEAM-03 §3.3, CT-MD-61): UsageCounterShard 0x61 and UsageReconciliation 0x63, get
+/// and range read only. No write, and no ObjectVersion 0x11 or ObjectVersionOrder 0x19 read by key or range.
+const METERING_RECONCILE_ALLOWS: &[(u8, FamilyOp)] =
+    &[(0x61, Get), (0x61, Scan), (0x63, Get), (0x63, Scan)];
+/// NamespaceProfileAdmin (KMS 2e, nv-stx5 condition 5): NamespaceSecurityProfile 0xC0 get, range read and put (the put
+/// narrowed to insert-if-absent by `ScopeGate::put`); (ii-a2, XO ruling of 13 November 2026) Idempotency 0x0B get and
+/// put (own actor, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and OutboxPartitionHead 0x71 get and put
+/// (compare-and-set), both partition 0 only. No delete, no other range read, nothing else.
+const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+    (0xC0, Get),
+    (0xC0, Scan),
+    (0xC0, Put),
+];
+
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
     DomainClass::Administrative,
@@ -63,8 +82,9 @@ const DOMAINS: [DomainClass; 5] = [
 ];
 const OPS: [FamilyOp; 4] = [Get, Scan, Put, Delete];
 
-/// Every purpose that existed before S6.25 (F): none of them is restricted by the gate.
-const UNRESTRICTED: [ScopePurpose; 11] = [
+/// Every purpose that existed before S6.25 (F) except MeteringReconcile (restricted since S4.2 task 8a): none of them
+/// is restricted by the gate.
+const UNRESTRICTED: [ScopePurpose; 10] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -73,7 +93,6 @@ const UNRESTRICTED: [ScopePurpose; 11] = [
     ScopePurpose::Export,
     ScopePurpose::Restore,
     ScopePurpose::GcPlanning,
-    ScopePurpose::MeteringReconcile,
     ScopePurpose::BucketAdmin,
     ScopePurpose::PrincipalAdmin,
 ];
@@ -131,6 +150,11 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 for (purpose, allows) in [
                     (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
+                    (
+                        ScopePurpose::NamespaceProfileAdmin,
+                        NAMESPACE_PROFILE_ALLOWS,
+                    ),
                 ] {
                     let want = domain == DomainClass::Namespace && allows.contains(&(family, op));
                     assert_eq!(
@@ -152,7 +176,10 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        OUTBOX_SCAN_ALLOWS.len() + FEED_DELIVERY_ALLOWS.len()
+        OUTBOX_SCAN_ALLOWS.len()
+            + FEED_DELIVERY_ALLOWS.len()
+            + METERING_RECONCILE_ALLOWS.len()
+            + NAMESPACE_PROFILE_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -628,4 +655,300 @@ fn s625f_k_the_typed_scan_is_gated_by_its_records_family() {
     let io = ScopeGate::new(&scope(ScopePurpose::ObjectIo, 2)).unwrap();
     io.scan_of::<ObjectHead>().unwrap();
     io.scan_of::<PluginBinding>().unwrap();
+}
+
+/// S4.2 task 8a (SEAM-03 §3.3, CT-MD-61), at the gate's typed entries.
+/// DENY: a MeteringReconcile scope gets `MD_SCOPE_VIOLATION` for an ObjectHead 0x10 read, for range reads of
+/// ObjectVersion 0x11, ObjectVersionOrder 0x19 and BucketRecord 0x03, for a put or delete of its own UsageCounterShard,
+/// for another namespace's UsageCounterShard key, for the unchecked operations, for a commit marker, and for `resolve`
+/// and read snapshots.
+/// ALLOW: the same scope gets and range-reads UsageCounterShard 0x61 of its own namespace and range-reads
+/// UsageReconciliation 0x63.
+#[test]
+fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
+    use crate::authority::UsageCounterShardKey;
+    use crate::records::quota::UsageCounterShard;
+    let s = scope(ScopePurpose::MeteringReconcile, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let shard = UsageCounterShardKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        dimension: 1,
+        shard: 0,
+    };
+    let own = shard.encode(&s).unwrap();
+    // ALLOW
+    g.get::<UsageCounterShard>(&own).unwrap();
+    g.scan_of::<UsageCounterShard>().unwrap();
+    g.scan(0x61).unwrap();
+    g.scan(0x63).unwrap();
+    // DENY: object metadata by key and by range
+    let head = ObjectHeadKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(g.get::<ObjectHead>(&head), "ObjectHead get");
+    scope_violation(g.scan_of::<ObjectVersion>(), "0x11 scan");
+    for family in [0x03, 0x10, 0x11, 0x19] {
+        scope_violation(g.scan(family), "range read");
+    }
+    // DENY: no write, not even of its own usage families
+    scope_violation(
+        g.put::<UsageCounterShard>(&own, &UsageCounterShard::default(), None),
+        "0x61 put",
+    );
+    scope_violation(g.delete::<UsageCounterShard>(&own), "0x61 delete");
+    // DENY: another namespace's shard key, though the family is admitted
+    let foreign = shard
+        .encode(&scope(ScopePurpose::MeteringReconcile, 3))
+        .unwrap();
+    scope_violation(
+        g.get::<UsageCounterShard>(&foreign),
+        "another namespace's 0x61",
+    );
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
+/// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
+const EVERY_PURPOSE: [ScopePurpose; 17] = [
+    ScopePurpose::ObjectIo,
+    ScopePurpose::LbAdapter,
+    ScopePurpose::Catalog,
+    ScopePurpose::Management,
+    ScopePurpose::BackupRead,
+    ScopePurpose::Export,
+    ScopePurpose::Restore,
+    ScopePurpose::GcPlanning,
+    ScopePurpose::MeteringReconcile,
+    ScopePurpose::BucketAdmin,
+    ScopePurpose::PrincipalAdmin,
+    ScopePurpose::OutboxScan,
+    ScopePurpose::FeedDelivery,
+    ScopePurpose::ClusterBootstrap,
+    ScopePurpose::IdentityAdmin,
+    ScopePurpose::FolderSecurityAdmin,
+    ScopePurpose::NamespaceProfileAdmin,
+];
+const fn listed(p: ScopePurpose) -> bool {
+    match p {
+        ScopePurpose::ObjectIo
+        | ScopePurpose::LbAdapter
+        | ScopePurpose::Catalog
+        | ScopePurpose::Management
+        | ScopePurpose::BackupRead
+        | ScopePurpose::Export
+        | ScopePurpose::Restore
+        | ScopePurpose::GcPlanning
+        | ScopePurpose::MeteringReconcile
+        | ScopePurpose::BucketAdmin
+        | ScopePurpose::PrincipalAdmin
+        | ScopePurpose::OutboxScan
+        | ScopePurpose::FeedDelivery
+        | ScopePurpose::ClusterBootstrap
+        | ScopePurpose::IdentityAdmin
+        | ScopePurpose::FolderSecurityAdmin
+        | ScopePurpose::NamespaceProfileAdmin => true,
+    }
+}
+
+/// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
+/// under BucketAdmin) moved from `gate.unchecked()` to `gate.scan(0xC0)`. For every purpose that existed before
+/// NamespaceProfileAdmin the two answer alike, so no existing caller's profile read changes (BucketAdmin's, the
+/// production caller, is admitted by both); NamespaceProfileAdmin is the one that differs: the range read is admitted
+/// and `unchecked` stays refused.
+#[test]
+fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
+    let fam = crate::authority::FAMILY_NAMESPACE_SECURITY_PROFILE;
+    let mut same = 0usize;
+    for p in EVERY_PURPOSE {
+        assert!(listed(p));
+        let s = scope(p, 2);
+        let g = ScopeGate::new(&s).unwrap();
+        let (old, new) = (g.unchecked().is_ok(), g.scan(fam).is_ok());
+        if p == ScopePurpose::NamespaceProfileAdmin {
+            assert!(!old && new, "{p:?}: unchecked {old}, scan {new}");
+        } else {
+            assert_eq!(old, new, "{p:?}: unchecked {old}, scan {new}");
+            same += 1;
+        }
+    }
+    // harness: both answers occur, so the comparison is not vacuous
+    assert_eq!(same, 16);
+    let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
+    assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
+    let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
+    scope_violation(outbox.unchecked(), "OutboxScan unchecked");
+    scope_violation(outbox.scan(fam), "OutboxScan 0xC0 range read");
+}
+
+/// KMS 2e (ii-a1), nv-stx5's condition 5: a NamespaceProfileAdmin scope reads its own namespace's 0xC0 rows by key and
+/// range and appends one only as insert-if-absent. DENY: an overwrite (plain put or compare-and-set on a revision),
+/// a delete, another family read or written, another namespace's 0xC0, any marker and the unchecked operations.
+#[test]
+fn kms2e_namespace_profile_admin_appends_only_its_own_0xc0() {
+    use crate::authority::NamespaceSecurityProfileKey;
+    use crate::records::namespace_security_profile::NamespaceSecurityProfile;
+    let s = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let key = NamespaceSecurityProfileKey { profile_version: 2 }
+        .encode(&s)
+        .unwrap();
+    let row = NamespaceSecurityProfile::default();
+    // ALLOW: point read, range read, and the v+1 insert expecting absent
+    g.get::<NamespaceSecurityProfile>(&key).unwrap();
+    g.scan_of::<NamespaceSecurityProfile>().unwrap();
+    g.scan(0xC0).unwrap();
+    g.put::<NamespaceSecurityProfile>(&key, &row, Some(None))
+        .unwrap();
+    // DENY: an overwrite of an existing version, as a plain put or a compare-and-set, and a delete
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&key, &row, None),
+        "plain put (overwrite)",
+    );
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&key, &row, Some(Some(7))),
+        "compare-and-set overwrite",
+    );
+    scope_violation(g.delete::<NamespaceSecurityProfile>(&key), "0xC0 delete");
+    // DENY: another family, read or written
+    let bucket = bucket_key().encode(&s).unwrap();
+    scope_violation(g.get::<BucketRecord>(&bucket), "BucketRecord get");
+    scope_violation(
+        g.put::<BucketRecord>(&bucket, &BucketRecord::default(), Some(None)),
+        "BucketRecord insert",
+    );
+    for family in [0x03, 0x0B, 0x10, 0x11, 0x61, 0x70, 0x71] {
+        scope_violation(g.scan(family), "range read of another family");
+    }
+    // DENY: another namespace's 0xC0, read or inserted
+    let foreign = NamespaceSecurityProfileKey { profile_version: 2 }
+        .encode(&scope(ScopePurpose::NamespaceProfileAdmin, 3))
+        .unwrap();
+    scope_violation(
+        g.get::<NamespaceSecurityProfile>(&foreign),
+        "another namespace's 0xC0 get",
+    );
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&foreign, &row, Some(None)),
+        "another namespace's 0xC0 insert",
+    );
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(
+        g.marker(&standalone()),
+        "commit marker (the commit is self-marked)",
+    );
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
+/// KMS 2e (ii-a2), XO ruling of 13 November 2026 (SEAM-17 §3.6 "Storage"): the profile scope also reaches the
+/// mutation's own idempotency record and its outbox emit, nothing more. ALLOW: its actor's 0x0B get and insert;
+/// partition 0's head get and compare-and-set (absent or at a revision) and an event insert there. DENY: another
+/// actor's 0x0B, a 0x0B overwrite or delete, a scope with no actor reaching any 0x0B, another partition's head or
+/// events, a plain head put, an event overwrite, an outbox consumer cursor, and another namespace's rows.
+#[test]
+fn kms2e_ii_a2_profile_scope_reaches_its_own_idempotency_record_and_outbox_partition_0_only() {
+    use crate::authority::IdempotencyRecordKey;
+    use crate::records::idempotency::IdempotencyRecord;
+    use nv_stx_types::id::{CommitId, PrincipalId};
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let commit = CommitId::from_bytes([0x77; 16]).unwrap();
+    let s =
+        MetadataScope::for_test_namespace_profile_as(tenant(), ns(2), commit, deadline(), actor);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let idem = |a: u8, sc: &MetadataScope| {
+        IdempotencyRecordKey {
+            actor_id: [a; 16],
+            idem_key: "a1b2c3d401020304".into(),
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let rec = IdempotencyRecord::default();
+    // ALLOW: the own actor's record, read and inserted
+    g.get::<IdempotencyRecord>(&idem(0x5A, &s)).unwrap();
+    g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, Some(None))
+        .unwrap();
+    // DENY: another actor's record; an overwrite (plain or compare-and-set); a delete
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B, &s)),
+        "another actor's 0x0B get",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5B, &s), &rec, Some(None)),
+        "another actor's 0x0B insert",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, None),
+        "0x0B plain put",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, Some(Some(3))),
+        "0x0B compare-and-set overwrite",
+    );
+    scope_violation(
+        g.delete::<IdempotencyRecord>(&idem(0x5A, &s)),
+        "0x0B delete",
+    );
+    // DENY: another namespace's record of the same actor
+    let other_ns =
+        MetadataScope::for_test_namespace_profile_as(tenant(), ns(3), commit, deadline(), actor);
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5A, &other_ns)),
+        "another namespace's 0x0B",
+    );
+    // DENY: a profile scope that names no actor reaches no 0x0B row at all
+    let no_actor = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let g0 = ScopeGate::new(&no_actor).unwrap();
+    scope_violation(
+        g0.get::<IdempotencyRecord>(&idem(0x5A, &s)),
+        "0x0B with no actor",
+    );
+
+    // ALLOW: outbox partition 0, as `emit` writes it
+    let head = |p: u16| OutboxPartitionHeadKey { partition: p }.encode(&s).unwrap();
+    let event = |p: u16| {
+        OutboxEventKey {
+            partition: p,
+            commit_order: 1,
+            event: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    let h = OutboxPartitionHead::default();
+    let ev = OutboxEvent::default();
+    g.get::<OutboxPartitionHead>(&head(0)).unwrap();
+    g.put::<OutboxPartitionHead>(&head(0), &h, Some(None))
+        .unwrap();
+    g.put::<OutboxPartitionHead>(&head(0), &h, Some(Some(4)))
+        .unwrap();
+    g.put::<OutboxEvent>(&event(0), &ev, Some(None)).unwrap();
+    // DENY: a plain head put, an event overwrite, another partition, a read of events, a cursor
+    scope_violation(
+        g.put::<OutboxPartitionHead>(&head(0), &h, None),
+        "plain head put",
+    );
+    scope_violation(
+        g.put::<OutboxEvent>(&event(0), &ev, Some(Some(1))),
+        "event overwrite",
+    );
+    scope_violation(g.get::<OutboxPartitionHead>(&head(1)), "partition 1 head");
+    scope_violation(
+        g.put::<OutboxPartitionHead>(&head(1), &h, Some(None)),
+        "partition 1 head write",
+    );
+    scope_violation(
+        g.put::<OutboxEvent>(&event(7), &ev, Some(None)),
+        "partition 7 event",
+    );
+    scope_violation(g.get::<OutboxEvent>(&event(0)), "an outbox event read");
+    scope_violation(g.delete::<OutboxEvent>(&event(0)), "an outbox event delete");
+    let cur = cursor_key(OTHER, 0).encode(&s).unwrap();
+    scope_violation(g.get::<OutboxConsumer>(&cur), "an outbox consumer cursor");
+    // still: no marker, no unchecked operation
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
 }

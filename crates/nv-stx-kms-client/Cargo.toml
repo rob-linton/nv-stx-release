@@ -17,9 +17,25 @@ nv-stx-locks = { workspace = true }
 nv-stx-types = { workspace = true }
 # the kms-mtls-v1 client connection over the kms.local stream (rustls on aws-lc-rs, configured by nv-stx-identity)
 rustls = { workspace = true }
+# the provider's refused or unreachable session (`src/provider.rs`): one warn line with the cause, never key bytes
+tracing = { workspace = true }
 # SEAM-15 INV-KEY-07: LeaseRequest mints its request_id from the OS-backed CSPRNG (never caller-supplied); the tests'
 # P-256 keys too
 aws-lc-rs = { workspace = true }
+# SEAM-15 INV-KEY-12, OD-KEY-07 interim ruling (b): the locked, non-dumpable arena shared with nv-stx-kms-core (module
+# secret); all its unsafe stays there, so this crate stays forbid(unsafe_code). L2 -> L1, downward; no `inherited-fd`
+nv-stx-secret-mem = { workspace = true }
+
+[dev-dependencies]
+# the arena's test hooks (dev-dependency only, never a normal edge): the smaps check of the client arena's address range
+nv-stx-secret-mem = { workspace = true, features = ["test-hooks"] }
+
+# CT-KEY / CT-KMS-30 card-run tooling (method of tools/kms-card-run/ct-kms-30.sh): holds a canary in a DekArena slot and
+# one in ordinary heap while the process is dumped. Built off card with `xtask dist --example`, never packaged (SEAM-01
+# INV-WS-50); `test = true` so `cargo test -p nv-stx-kms-client` and the build train run its tests.
+[[example]]
+name = "kms-client-canary"
+test = true
 
 [lints]
 workspace = true

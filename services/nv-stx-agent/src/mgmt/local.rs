@@ -164,9 +164,21 @@ pub(crate) struct ClaimHost {
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
     pub(crate) console: Option<Arc<super::console::ConsoleHost>>,
+    /// WP-D1-04 task 3 (M3): the agent's data-stack state, the one the console channel's HELLO reports, so
+    /// `GET /v1/readiness` `data` gives the same verdict; none (unwired) keeps the empty-host answer.
+    pub(crate) data_stack: Option<Arc<super::data_stack::DataStack>>,
     /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
     /// attached, and the route answers 503.
     pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
+    /// The KMS relay behind `POST /v1/system/kms/admin-requests` (SEAM-17 §3.21.3); `None` off a KMS card, where the
+    /// route is absent.
+    pub(crate) kms_relay: Option<Arc<super::kms_relay::KmsRelay>>,
+    /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
+    /// `node.toml` has no `[identity]`.
+    pub(crate) attester: Option<Arc<crate::attest::Attester>>,
+    /// The hosted roles' service decisions (WP-D3-17 L2a), behind readiness's `service_admission_*` reasons; `None`
+    /// without a usable `[identity]`.
+    pub(crate) service_decisions: Option<Arc<crate::attest::service::ServiceDecisions>>,
     /// The node realm's provider-mechanism login broker behind `POST /v1/auth/challenges` (WP-D3-07 slice 4b); `None`
     /// when node.toml does not host `authn-reference`, and the routes then offer no mechanism.
     pub(crate) authn: Option<Arc<super::authn::AuthnBroker>>,
@@ -309,7 +321,11 @@ impl ClaimHost {
                 cp006_export: super::observability_store::ExportStatus::default(),
                 devmode: None,
                 console: None,
+                data_stack: None,
                 broker: None,
+                kms_relay: None,
+                attester: None,
+                service_decisions: None,
                 authn: None,
                 log_dir: None,
                 event_streams: super::events::EventStreams::new(
@@ -364,6 +380,15 @@ impl ClaimHost {
         console: Option<Arc<super::console::ConsoleHost>>,
     ) -> Self {
         self.console = console;
+        self
+    }
+
+    /// The host with the agent's data-stack state (WP-D1-04 task 3, M3), shared with its console channel.
+    pub(crate) fn with_data_stack(
+        mut self,
+        data_stack: Option<Arc<super::data_stack::DataStack>>,
+    ) -> Self {
+        self.data_stack = data_stack;
         self
     }
 
@@ -510,6 +535,27 @@ impl ClaimHost {
         broker: Option<Arc<dyn super::search::BrokerClient>>,
     ) -> Self {
         self.broker = broker;
+        self
+    }
+
+    /// The KMS relay (SEAM-17 §3.21.3): `Some` only on a KMS card.
+    pub(crate) fn with_kms_relay(mut self, relay: Option<Arc<super::kms_relay::KmsRelay>>) -> Self {
+        self.kms_relay = relay;
+        self
+    }
+
+    /// The device attestation loop (WP-D3-17 L1): `Some` when `node.toml` has an `[identity]` table.
+    pub(crate) fn with_attester(mut self, attester: Option<Arc<crate::attest::Attester>>) -> Self {
+        self.attester = attester;
+        self
+    }
+
+    /// The hosted roles' service decisions (WP-D3-17 L2a).
+    pub(crate) fn with_service_decisions(
+        mut self,
+        d: Option<Arc<crate::attest::service::ServiceDecisions>>,
+    ) -> Self {
+        self.service_decisions = d;
         self
     }
 

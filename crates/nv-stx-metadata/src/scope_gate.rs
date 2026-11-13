@@ -27,13 +27,31 @@
 //! of the system-scope administrative ClusterBootstrap `0x2B` latch only, its key under the system administrative header
 //! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
 //! scope's CommitId), and the unchecked operations are refused.
+//!
+//! (S4.2 task 8a; SEAM-03 §3.3, CT-MD-61) [`ScopePurpose::MeteringReconcile`] is restricted too. A CP-023 usage
+//! reconciliation scope may get and range-read only UsageCounterShard `0x61` and UsageReconciliation `0x63` of its
+//! one namespace. It may not read any other family, ObjectVersion `0x11` and ObjectVersionOrder `0x19` included, by
+//! key or by range. It may not write or delete anything and writes no marker, and the unchecked operations, `resolve`
+//! and read snapshots are refused. Its one other read, `count_bucket_versions` (OD-MD-26), is a broker operation of
+//! its own, not a `GuardedTxn` read through this gate.
+//!
+//! (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026, condition 5) [`ScopePurpose::NamespaceProfileAdmin`]
+//! is restricted to its own namespace's NamespaceSecurityProfile `0xC0` rows: point gets, range reads (the reverse scan
+//! for the highest version), and writes only as insert-if-absent (`put_if_revision` expecting absent). (KMS 2e (ii-a2);
+//! XO ruling of 13 November 2026, SEAM-17 §3.6 "Storage") it also reaches the mutation's own idempotency record and T1
+//! audit row, nothing more: the scope's own actor's Idempotency `0x0B` rows (get, insert-if-absent; a scope with no
+//! actor reaches none), and outbox partition 0 as `emit` writes it (OutboxEvent `0x70` insert-if-absent, its
+//! OutboxPartitionHead `0x71` get and compare-and-set). Every other family, actor or partition, every range read but
+//! `0xC0`'s, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
-    FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_PLUGIN_BINDING, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
+    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_IDEMPOTENCY, FAMILY_JOB,
+    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
+    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
+    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD,
+    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
     PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
@@ -53,11 +71,16 @@ pub enum FamilyOp {
     Delete,
 }
 
-/// Whether `purpose` restricts families at all: only the two outbox-grant purposes do.
+/// Whether `purpose` restricts families at all: the two outbox-grant purposes, the bootstrap latch and the metering
+/// reconciliation do.
 pub fn restricts(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery | ScopePurpose::ClusterBootstrap
+        ScopePurpose::OutboxScan
+            | ScopePurpose::FeedDelivery
+            | ScopePurpose::ClusterBootstrap
+            | ScopePurpose::MeteringReconcile
+            | ScopePurpose::NamespaceProfileAdmin
     )
 }
 
@@ -104,6 +127,25 @@ pub fn family_admitted(
                 // under a live context (SEAM-16 INV-EXT-18)
                 | (FAMILY_PLUGIN_BINDING, Get | Scan)
         ),
+        // SEAM-03 INV-MD-02: §3.3 (CT-MD-61), a MeteringReconcile scope reads 0x61 and 0x63 only and writes nothing
+        ScopePurpose::MeteringReconcile => matches!(
+            (family, op),
+            (
+                FAMILY_USAGE_COUNTER_SHARD | FAMILY_USAGE_RECONCILIATION,
+                Get | Scan
+            )
+        ),
+        // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) the namespace's own 0xC0 rows; a write is admitted here and
+        // narrowed to insert-if-absent by `ScopeGate::put`; no delete
+        // (KMS 2e (ii-a2)) plus the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each to
+        // the scope's actor and partition 0
+        ScopePurpose::NamespaceProfileAdmin => matches!(
+            (family, op),
+            (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -126,7 +168,13 @@ pub struct ScopeGate {
     /// Whether this transaction wrote (put or deleted) a row the gate admitted: a `FeedDelivery` commit writes its
     /// marker only then.
     wrote: bool,
+    /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
+    /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
+    profile_idem: Option<Vec<u8>>,
 }
+
+/// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
+const PROFILE_PARTITION: [u8; 2] = 0u16.to_be_bytes();
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
 type CursorSeen = Option<(u64, u64)>;
@@ -169,13 +217,47 @@ impl ScopeGate {
             }
             _ => Vec::new(),
         };
+        let profile_idem = match (scope.purpose(), scope.profile_actor()) {
+            (ScopePurpose::NamespaceProfileAdmin, Some(actor)) if !header.is_empty() => {
+                let mut p = header.clone();
+                p.push(FAMILY_IDEMPOTENCY);
+                p.extend_from_slice(actor.as_bytes());
+                Some(p)
+            }
+            _ => None,
+        };
         Ok(Self {
             purpose: scope.purpose(),
             header,
             own_cursor,
             cursors: Vec::new(),
             wrote: false,
+            profile_idem,
         })
+    }
+
+    /// Under `NamespaceProfileAdmin`: `key` (of `family`, already checked to be this namespace's) is one the profile
+    /// scope may name: any `0xC0` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::NamespaceProfileAdmin {
+            return Ok(());
+        }
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            FAMILY_NAMESPACE_SECURITY_PROFILE => true,
+            // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: (KMS 2e (ii-a2)) the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
     }
 
     /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
@@ -221,6 +303,7 @@ impl ScopeGate {
     pub fn get<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
         self.own_key(R::FAMILY, key)?;
+        self.profile_key(R::FAMILY, key)?;
         if self.purpose == ScopePurpose::FeedDelivery
             && R::FAMILY == FAMILY_OUTBOX_CONSUMER
             && !self.own_cursor(key)
@@ -274,6 +357,20 @@ impl ScopeGate {
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
+        self.profile_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
+        // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
+        // (INV-MD-31), never by a plain put
+        if self.purpose == ScopePurpose::NamespaceProfileAdmin {
+            let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
+                expected.is_some()
+            } else {
+                expected == Some(None)
+            };
+            if !cas {
+                return Err(violation());
+            }
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
@@ -329,8 +426,12 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
     pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
         match self.purpose {
-            // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row
-            ScopePurpose::OutboxScan | ScopePurpose::ClusterBootstrap => Err(violation()),
+            // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row; a metering
+            // reconciliation (S4.2 task 8a) is read-only
+            ScopePurpose::OutboxScan
+            | ScopePurpose::ClusterBootstrap
+            | ScopePurpose::MeteringReconcile
+            | ScopePurpose::NamespaceProfileAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

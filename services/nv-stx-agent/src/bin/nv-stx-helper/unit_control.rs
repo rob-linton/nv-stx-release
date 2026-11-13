@@ -38,7 +38,8 @@
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. Steps 1-3 and 6 are shared.
+//! `install.rs`; `install_unit` (S1.4 (a)) checks the epoch the same way and then writes the unit's preset drop-in
+//! (`preset_dropin.rs`). Steps 1-3 and 6 are shared.
 //!
 //! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
 //! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
@@ -108,6 +109,8 @@ pub(crate) enum Call {
     StartSocket(&'static InterimProviderUnit),
     StopSocket(&'static InterimProviderUnit),
     StopService(&'static InterimProviderUnit),
+    /// Restarts the service only if it runs (systemd's `try-restart`): a Start whose service drop-in changed.
+    TryRestartService(&'static InterimProviderUnit),
 }
 
 impl Call {
@@ -118,6 +121,7 @@ impl Call {
             Self::StartSocket(u) => vec![SYSTEMCTL, "start", u.socket],
             Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
             Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
+            Self::TryRestartService(u) => vec![SYSTEMCTL, "try-restart", u.service],
         }
     }
 }
@@ -883,10 +887,20 @@ fn unit_dir(h: &Host) -> Result<OwnedFd, Refusal> {
     dir.ok_or_else(|| Refusal::refused("the unit directory path is empty"))
 }
 
-/// Writes `<unit>.d/50-nv-stx.conf` beside the units: every component of the unit directory ([`unit_dir`]) and the
-/// `.d/` directory must be root-owned and not group- or other-writable; the file is root 0644, written through a
-/// temporary name and renamed.
+/// Writes `<unit>.d/50-nv-stx.conf` beside the units ([`write_dropin_named`]).
 fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
+    write_dropin_named(h, unit, DROPIN, text)
+}
+
+/// Writes `<unit>.d/<file>` beside the units: every component of the unit directory ([`unit_dir`]) and the `.d/`
+/// directory must be root-owned and not group- or other-writable; the file is root 0644, written through a temporary
+/// name, `fsync`ed, renamed, and the directory `fsync`ed. `unit` and `file` are compiled names, never request text.
+pub(crate) fn write_dropin_named(
+    h: &Host,
+    unit: &str,
+    file: &str,
+    text: &str,
+) -> Result<(), Refusal> {
     let trusted = |fd: &OwnedFd, what: &str| trusted_dir(h, fd, what);
     let units = unit_dir(h)?;
     let d = format!("{unit}.d");
@@ -896,10 +910,27 @@ fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
     }
     let dir = fsview::open_dir(&units, &d).map_err(|e| errno(&d, e))?;
     trusted(&dir, &d)?;
-    queue::write_atomic(&dir, DROPIN, text.as_bytes(), 0o644, None)
+    queue::write_atomic(&dir, file, text.as_bytes(), 0o644, None)
 }
 
-fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
+/// Reads the current `<unit>.d/50-nv-stx.conf`, or `None` when there is none yet.
+fn read_dropin(h: &Host, unit: &str) -> Result<Option<Vec<u8>>, Refusal> {
+    const MAX: u64 = 64 * 1024;
+    let units = unit_dir(h)?;
+    let rel = format!("{unit}.d/{DROPIN}");
+    let fd = match fsview::open_file(&units, &rel) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(errno(&rel, e)),
+    };
+    let bytes = fsview::read_bounded(fd, MAX).map_err(|e| errno(&rel, e))?;
+    if bytes.len() as u64 > MAX {
+        return Err(Refusal::refused(format!("{rel} is over {MAX} bytes")));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
     match s? {
         ChildStatus::Exited(0) => Ok(()),
         other => Err(Refusal::transient(format!(
@@ -920,14 +951,31 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             group,
         } => {
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
+            let service = service_dropin(unit, release, *host_uid, user, group);
+            // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
+            // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
+            // drop-in unchanged (a socket repair) never bounces a running provider.
+            let changed = match read_dropin(h, unit.service) {
+                Ok(Some(old)) => old != service.as_bytes(),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = unit.service,
+                        f.detail = %e.detail, "drain-queue: the service drop-in cannot be read; Start treats it as changed");
+                    true
+                }
+            };
             write_dropin(h, unit.socket, &socket_dropin(unit))?;
-            write_dropin(
-                h,
-                unit.service,
-                &service_dropin(unit, release, *host_uid, user, group),
-            )?;
+            write_dropin(h, unit.service, &service)?;
             ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
             ran(sys.run(Call::StartSocket(unit)), Call::StartSocket(unit))?;
+            if changed {
+                let call = Call::TryRestartService(unit);
+                ran(sys.run(call), call)?;
+                return Ok(format!(
+                    "{} started for release {release}; {} restarted if it was running (its drop-in changed)",
+                    unit.socket, unit.service
+                ));
+            }
             Ok(format!("{} started for release {release}", unit.socket))
         }
         Plan::Stop(unit) => {
@@ -985,6 +1033,8 @@ fn act(
         } => epoch_current(req, journal).and_then(|()| {
             install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
         }),
+        HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
+            .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
     }
 }
 

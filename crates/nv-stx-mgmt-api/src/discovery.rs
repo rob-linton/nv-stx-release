@@ -12,7 +12,8 @@
 //! `owner.provider` names a [`ProviderRole`]. It is `unavailable` when its role is not installed
 //! (`feature_not_installed`) or not available (`provider_unavailable`), or a served row needs a host dependency that
 //! is missing ([`row_dependency`], `dependency_unavailable`); otherwise `implemented-unqualified` when one of its rows
-//! is served (not `Reserved`), and `planned` when none is (INV-MGT-34). The served document is the committed generated
+//! is served (not `Reserved`, and not `ProductDispatch` while the agent has no dispatch), and `planned` when none is
+//! (INV-MGT-34). The served document is the committed generated
 //! one without the operations whose row is `Reserved` or whose feature is `planned` by its rows (§3.25 "Served
 //! document"); an `unavailable` feature's operations stay in it.
 
@@ -355,9 +356,14 @@ pub struct DevelopmentSummary {
 }
 
 /// `GET /v1/readiness` (§3.11 `Readiness`, trimmed v1).
+///
+/// `C` is the type of `installed_count`: `u32` for `GET /v1/readiness`, the node view and the support bundle (an
+/// unreadable count refuses those), and `Option<u32>` for the readiness member of `POST /v1/recovery/resume`
+/// ([`crate::recovery::ResumeReadiness`]), where an unreadable count is JSON `null` (SEAM-17 owner ruling,
+/// 13 November 2026). The member is required on decode for every `C`, so `null` is never confused with an omission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Readiness {
+pub struct Readiness<C = u32> {
     /// The authority that answered.
     pub authority_scope: AuthorityScopeWire,
     /// The node ID text.
@@ -370,10 +376,52 @@ pub struct Readiness {
     pub data: DataReadiness,
     /// Per-role readiness.
     pub roles: Vec<RoleReadiness>,
-    /// Installed plugin and provider count.
-    pub installed_count: u32,
+    /// Installed plugin and provider count. Always present on the wire: `deserialize_with` makes a missing member a
+    /// decode error even when `C` is an `Option` (serde would otherwise read the omission as `None`).
+    #[serde(
+        deserialize_with = "required_member",
+        bound(deserialize = "C: Deserialize<'de>")
+    )]
+    pub installed_count: C,
     /// The development-mode projection.
     pub development: DevelopmentSummary,
+}
+
+/// Decodes a member as `C` itself; used through `deserialize_with` only so that serde refuses the member's absence.
+fn required_member<'de, D, C>(d: D) -> Result<C, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    C: Deserialize<'de>,
+{
+    C::deserialize(d)
+}
+
+impl<C> Readiness<C> {
+    /// This answer with its `installed_count` member replaced by `installed_count`, of count type `D`: the resume
+    /// route's nullable count is built from the same answer `GET /v1/readiness` gives.
+    #[must_use]
+    pub fn with_count<D>(self, installed_count: D) -> Readiness<D> {
+        let Self {
+            authority_scope,
+            node_id,
+            as_of,
+            management,
+            data,
+            roles,
+            installed_count: _,
+            development,
+        } = self;
+        Readiness {
+            authority_scope,
+            node_id,
+            as_of,
+            management,
+            data,
+            roles,
+            installed_count,
+            development,
+        }
+    }
 }
 
 impl Readiness {
@@ -403,6 +451,14 @@ impl Readiness {
             installed_count: 0,
             development,
         }
+    }
+
+    /// This answer with `installed_count` set to `n`, the count the serving host read from its own installation
+    /// state (§3.11 "installed count", ADMIN §1.1 L26). This crate does no I/O: the caller supplies the number.
+    #[must_use]
+    pub fn with_installed_count(mut self, n: u32) -> Self {
+        self.installed_count = n;
+        self
     }
 }
 
@@ -566,9 +622,16 @@ pub fn features_of(
         if rows.is_empty() && role.is_none() {
             continue;
         }
+        // SEAM-17 INV-MGT-34: a ProductDispatch row is not served until the agent's dispatch exists (KMS 2e (ii-a2): it
+        // answers ERR_FEATURE_PLANNED), so like a Reserved row it never makes its feature implemented
         let served: Vec<_> = rows
             .iter()
-            .filter(|r| !matches!(r.class, RouteClass::Reserved { .. }))
+            .filter(|r| {
+                !matches!(
+                    r.class,
+                    RouteClass::Reserved { .. } | RouteClass::ProductDispatch { .. }
+                )
+            })
             .collect();
         // S4-R5: the code is the first cause; `missing` lists every cause, roles first, then dependencies
         let mut code = None;
@@ -666,9 +729,11 @@ pub fn served_document_of(
             if !METHODS.contains(&k.as_str()) {
                 return true;
             }
-            let reserved = op.get("x-nv-stx-route-class").and_then(Value::as_str)
-                == Some("Reserved")
-                || op.get("x-nv-stx-stage").is_some();
+            // a ProductDispatch operation is planned on this host until the agent's dispatch exists (INV-MGT-34)
+            let reserved = matches!(
+                op.get("x-nv-stx-route-class").and_then(Value::as_str),
+                Some("Reserved" | "ProductDispatch")
+            ) || op.get("x-nv-stx-stage").is_some();
             let feature_planned = op
                 .get("x-nv-stx-feature")
                 .and_then(Value::as_str)
@@ -978,6 +1043,9 @@ mod tests {
             let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
             if matches!(r.class, RouteClass::Reserved { .. }) {
                 assert!(op.is_null(), "{} is Reserved", r.operation.0);
+            } else if matches!(r.class, RouteClass::ProductDispatch { .. }) {
+                // KMS 2e (ii-a2): planned on this host until the agent's dispatch exists (INV-MGT-34)
+                assert!(op.is_null(), "{} is ProductDispatch", r.operation.0);
             } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
                 // served on agent.mgmt.local or agent.recovery.local only: the network document has no operation for
                 // it (its path may still carry a network row of another method, as the console-binding item's GET
@@ -1011,6 +1079,32 @@ mod tests {
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"
         );
+        // the first ProductDispatch row's path is gone with it, and the row never makes its feature implemented: API-B14
+        // with only its ProductDispatch row is planned; its served row (the KMS relay, #2233) makes it
+        // implemented-unqualified
+        assert!(
+            doc["paths"]
+                .get("/v1/namespaces/{namespace_id}/security-profile")
+                .is_none()
+        );
+        let b14 = |routes: &[crate::route::RouteSpec]| {
+            features_of(COVERAGE_MANIFEST, routes, &HostFacts::complete())
+                .unwrap()
+                .into_iter()
+                .find(|f| f.feature_id == "API-B14")
+                .expect("API-B14 has a registry row, so it is reported")
+                .state
+        };
+        let without_served_b14: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| {
+                r.feature != "API-B14" || matches!(r.class, RouteClass::ProductDispatch { .. })
+            })
+            .copied()
+            .collect();
+        assert!(without_served_b14.iter().any(|r| r.feature == "API-B14"));
+        assert_eq!(b14(&without_served_b14), FeatureState::Planned);
+        assert_eq!(b14(ROUTES), FeatureState::ImplementedUnqualified);
         assert_eq!(doc["openapi"], "3.1.0");
     }
 
@@ -1045,7 +1139,50 @@ mod tests {
         assert_eq!(v["as_of"], "1970-01-01T00:00:00.000Z");
         // S6-R11: readiness's role list is the node routes' one source
         assert_eq!(r.roles, crate::node::empty_host_roles());
+        assert_eq!(v["installed_count"], 0);
+        let counted = r.clone().with_installed_count(1);
+        assert_eq!(
+            serde_json::to_value(&counted).unwrap()["installed_count"],
+            1
+        );
         assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
+    }
+
+    /// The resume route's readiness (`ResumeReadiness`, owner ruling 13 November 2026): an unknown count is JSON
+    /// `null` with the key present, a known one a number, and both round-trip. DENY: a body without the member is
+    /// refused for the nullable form as for the `u32` one, and `null` is refused by the `u32` form.
+    #[test]
+    fn the_resume_readiness_count_is_nullable_and_required() {
+        use crate::recovery::ResumeReadiness;
+        let r = Readiness::empty_host(
+            "nd_x".to_owned(),
+            Rfc3339Millis::from_unix_millis(0).unwrap(),
+            vec!["agent.mgmt".to_owned()],
+            DevelopmentSummary {
+                mode: "production".to_owned(),
+                development_epoch: "1".to_owned(),
+            },
+        );
+        let unknown: ResumeReadiness = r.clone().with_installed_count(3).with_count(None);
+        let v = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(v.get("installed_count"), Some(&Value::Null));
+        assert_eq!(v["node_id"], "nd_x");
+        assert_eq!(
+            serde_json::from_value::<ResumeReadiness>(v.clone()).unwrap(),
+            unknown
+        );
+        let known: ResumeReadiness = r.clone().with_count(Some(2));
+        let k = serde_json::to_value(&known).unwrap();
+        assert_eq!(k["installed_count"], 2);
+        assert_eq!(serde_json::from_value::<ResumeReadiness>(k).unwrap(), known);
+        // DENY: the member is required in both forms, and only the resume form takes null
+        let mut missing = v.clone();
+        missing.as_object_mut().unwrap().remove("installed_count");
+        assert!(serde_json::from_value::<ResumeReadiness>(missing.clone()).is_err());
+        assert!(serde_json::from_value::<Readiness>(missing).is_err());
+        assert!(serde_json::from_value::<Readiness>(v).is_err());
+        // the u32 form is unchanged
+        assert_eq!(serde_json::to_value(&r).unwrap()["installed_count"], 0);
     }
 
     /// S6-R10: the empty host passes (the agent service passes; the unassigned roles and the unassociated cluster are

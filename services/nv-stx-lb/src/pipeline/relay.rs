@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, ext, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -172,6 +172,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutObjectRetention
             | S3OperationId::PutBucketLimits
             | S3OperationId::PutObjectLockConfiguration
+            | S3OperationId::PutFolderSecurity
     )
 }
 
@@ -189,6 +190,18 @@ pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvid
 
 pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
+}
+
+/// S3.5 slice 3a (SEAM-16 INV-EXT-27): a derived version (its plan carries `lineage_ref`, ObjectVersion field 24) is
+/// never read through this lb until slice 3b's LineageGuard checks its sources: its GET, HEAD and COPY source are
+/// refused `EXT_LINEAGE_DENIED` (403 `AccessDenied`) before any capability, byte or answer from the plan alone (a HEAD,
+/// a zero-length GET or COPY source). A DELETE is not a read and never comes here.
+pub(super) fn refuse_lineage(plan: &LbReadPlan) -> Result<(), S3Error> {
+    if plan.lineage_ref.is_some() {
+        tracing::debug!("a lineage version's read refused (no LineageGuard yet)");
+        return Err(code(ext::EXT_LINEAGE_DENIED));
+    }
+    Ok(())
 }
 
 /// B3 (SEAM-20 INV-ERR-06): the code an unresolved GET's refusal renders with. The worker answers an absent key, a
@@ -219,7 +232,28 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
         rule = e.rule,
         "a relayed S3 operation failed"
     );
+    // D503: a GET lost before storage answered anything keeps that fact (operator-only origin, never rendered), so
+    // `relay_pooled` may run it once more elsewhere
+    if e.lost_before_answer() {
+        return S3Error::new(
+            NvStxError::builder(e.code)
+                .origin(LOST_BEFORE_ANSWER_ORIGIN)
+                .build(),
+        );
+    }
     code(e.code)
+}
+
+/// D503: the origin of the `ERR_TRANSPORT_LOST` a GET answers when its storage session was lost before storage
+/// answered anything of it ([`super::exec::GET_LOST_BEFORE_ANSWER`]). No response renders it; only
+/// [`lost_before_answer`] reads it.
+pub(crate) const LOST_BEFORE_ANSWER_ORIGIN: &str = "nv-stx-lb/relay.lost-before-answer";
+
+/// D503: whether `e` is a GET lost before storage answered anything (nothing reached the client, no answer byte
+/// arrived): the only failure `relay_pooled` runs once more, on another session.
+pub(super) fn lost_before_answer(e: &S3Error) -> bool {
+    e.error().code() == err::ERR_TRANSPORT_LOST
+        && e.error().origin() == Some(LOST_BEFORE_ANSWER_ORIGIN)
 }
 
 /// A refused mint: `ScopeMismatch` is the concealed `403` (SEAM-02 INV-DM-18), anything else an internal error.
@@ -578,8 +612,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             // the request's own selector (main's `versionId=null`, SEAM-07 INV-S3-32): the relay reuses this plan, so it
             // is resolved exactly as the relay would resolve it
             let selector = self.adapter.normalize(r.p, r.ev)?.version;
-            self.resolve_version(r, &eh, scope, key_bytes, selector)
-                .await?
+            let plan = self
+                .resolve_version(r, &eh, scope, key_bytes, selector)
+                .await?;
+            // S3.5 slice 3a: a GET's refusal is its answer, before any session is picked for it
+            refuse_lineage(&plan)?;
+            plan
         } else {
             match self
                 .meta
@@ -627,6 +665,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             version,
             range: None,
             window_pages: 1,
+            // S3.5 slice 3a: this lb guards a lineage version's GET, HEAD and COPY source itself ([`refuse_lineage`]),
+            // and its DELETE needs the plan, so CP-019 plans the version instead of refusing it
+            lineage_aware: true,
         }
     }
 
@@ -704,6 +745,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let plan = self
             .resolve_version(&r, &eh, scope, key_bytes, normalized.version)
             .await?;
+        // S3.5 slice 3a: a HEAD is answered from the plan alone, so storage's refusal never sees it
+        refuse_lineage(&plan)?;
         precondition(&normalized.conditions, &plan)?;
         let version = version_header(&plan, normalized.version);
         // LbReadPlan 15: the resolved version's stored user metadata
@@ -804,21 +847,48 @@ impl<C: MonotonicClock> Pipeline<C> {
         let hint = (pool.targets() > 1 && r.p.op() == S3OperationId::GetObject).then(|| {
             super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes)
         });
+        // D503 (XO bound: one transport-loss retry per request): set when the hinted node's session was lost and the
+        // GET fell back to ResolveRead, so that fallback is this request's one retry and the re-pick below never runs
+        let mut lost_retry_spent = false;
         if let Some(slot) = &hint
             && let Some(holder) = self.holder_hints.get(slot)
         {
-            match pool.pick_holder(Some(holder)) {
-                Some(exec) => match self.relay(&exec, r, body).await {
-                    Err(e) if e.error().code() == err::ERR_NOT_AVAILABLE => {
-                        tracing::debug!(
-                            "E4: the key's holder hint did not hold; routed by ResolveRead"
-                        );
-                        self.holder_hints.forget(slot);
-                    }
-                    done => return done,
-                },
+            match pool.holder_places(&holder) {
                 // the hinted node is no session of this lb any more
-                None => self.holder_hints.forget(slot),
+                (_, 0) => self.holder_hints.forget(slot),
+                // D503: the hinted node has no live session (it is down, or being re-established): the hint is skipped
+                // and the GET routed by ResolveRead, never sent to a dead session
+                (0, _) => tracing::warn!(
+                    storage.instance = %holder.id,
+                    reason = "the hinted node has no live session",
+                    route_attempt = 1u32,
+                    "D503: a GET's holder hint was skipped; routed by ResolveRead"
+                ),
+                _ => match pool.pick_holder(Some(holder)) {
+                    Some(exec) => match self.relay(&exec, r, body).await {
+                        Err(e) if e.error().code() == err::ERR_NOT_AVAILABLE => {
+                            tracing::debug!(
+                                "E4: the key's holder hint did not hold; routed by ResolveRead"
+                            );
+                            self.holder_hints.forget(slot);
+                        }
+                        // D503: the hinted node's session was lost before storage answered anything of the GET:
+                        // as a hint that did not hold (nothing reached the client, so it may be routed once more)
+                        Err(e) if lost_before_answer(&e) => {
+                            tracing::warn!(
+                                storage.instance = %holder.id,
+                                reason = "transport lost before any answer",
+                                route_attempt = 1u32,
+                                "D503: the holder hint's node was lost; the hint is dropped and the GET routed by \
+                                 ResolveRead"
+                            );
+                            self.holder_hints.forget(slot);
+                            lost_retry_spent = true;
+                        }
+                        done => return done,
+                    },
+                    None => self.holder_hints.forget(slot),
+                },
             }
         }
         let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
@@ -838,7 +908,37 @@ impl<C: MonotonicClock> Pipeline<C> {
             resolved: plan.as_ref(),
             ..r
         };
-        let answered = self.relay(&exec, r, body).await;
+        let answered = match self.relay(&exec, r, body).await {
+            // D503: a GET whose session was lost before storage answered anything runs once more, on another live
+            // session (the plan's holder's, or for a plan with no holder any node's), never twice and never after an
+            // answer byte; with none, the first failure is the answer
+            Err(e)
+                if r.p.op() == S3OperationId::GetObject
+                    && !lost_retry_spent
+                    && lost_before_answer(&e) =>
+            {
+                let holder = plan
+                    .as_ref()
+                    .and_then(|p| p.as_ref().ok())
+                    .and_then(plan_holder);
+                match pool.repick_get(holder, &exec) {
+                    Some(again) => {
+                        tracing::warn!(
+                            storage.instance = %exec.peer().storage.instance.id,
+                            retry.instance = %again.peer().storage.instance.id,
+                            holder_named = holder.is_some(),
+                            reason = "transport lost before any answer",
+                            route_attempt = 2u32,
+                            "D503: a GET's session was lost before any answer; it runs once on another live session"
+                        );
+                        drop(exec);
+                        self.relay(&again, r, body).await
+                    }
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
         if let Some((slot, holder)) = seed {
             self.holder_hints.seed_put(slot, holder, &answered);
         }
@@ -1132,7 +1232,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             .bucket_versioning
             .is_some_and(|v| v != nv_stx_metadata::records::policy_state::Versioning::Unversioned);
         if get && versioned_bucket && unresolved_if_match.is_some() && r.resolved.is_none() {
-            self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let current = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            // S3.5 slice 3a: refused here as on every other GET path (storage would refuse its read too)
+            refuse_lineage(&current)?;
         }
         // E4b: a GET routed by its holder's plan (a multi-target pool) takes the resolved path with that plan
         let unresolved_if_match = unresolved_if_match.filter(|_| r.resolved.is_none());
@@ -1316,6 +1418,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .await?
                 }
             };
+            // S3.5 slice 3a: before the conditions, the zero-length answer and any capability
+            refuse_lineage(&plan)?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =

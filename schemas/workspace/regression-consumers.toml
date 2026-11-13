@@ -1,0 +1,51 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 1.0
+#
+# Regression consumers (SEAM-01 §3.20 "Regression consumers" [ARCH], MVP §18 L1270; WP-D3-01 task 1): the real
+# consumers a change must rerun. `cargo xtask consumers <symbol>` lists an entry under `regression_consumers` when the
+# first-party dependency closure of one of its `packages` contains a package that defines the symbol, or when one of
+# those packages' sources uses it. Each entry names the command that reruns it.
+#
+# Fields: `id` (unique), `kind` ("plugin", "scenario" or "suite"), `packages` (first-party cargo packages, root or
+# `plugins/` workspace, whose closure the consumer exercises), `path` (repository path; required for a scenario),
+# `rerun` (the command). The load fails closed on a duplicate id, an unknown kind or package, or a missing path.
+# Unversioned append-only registry (SEAM-01 §3.18 case (c)): add a consumer when its suite exists; retire one by
+# deleting it in the change that removes the suite.
+
+[[consumer]]
+id       = "cp-007-validator"
+kind     = "plugin"
+packages = ["nv-stx-cp-007-validator"]
+path     = "plugins/cp-007-validator"
+rerun    = "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-cp-007-validator"
+
+[[consumer]]
+id       = "cp-008-derived-output"
+kind     = "plugin"
+packages = ["nv-stx-cp-008-derived-output"]
+path     = "plugins/cp-008-derived-output"
+rerun    = "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-cp-008-derived-output"
+
+[[consumer]]
+id       = "pdk-probe"
+kind     = "plugin"
+packages = ["nv-stx-pdk-probe"]
+path     = "plugins/pdk-probe"
+rerun    = "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-pdk-probe"
+
+# The raw S3 object life on a running lb and storage (WP-D1-09 task 1); it needs a bed or the card.
+[[consumer]]
+id       = "s3-put-get-head-delete"
+kind     = "scenario"
+packages = ["nv-stx-lb", "nv-stx-storage"]
+path     = "tests/scenarios/s3/put-get-head-delete/scenario.toml"
+rerun    = "nv-stx-scenarios scenario run tests/scenarios/s3/put-get-head-delete/scenario.toml --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir>"
+
+# Two tenants x two namespaces, the same bucket and key: each reads only its own bytes, a credential on the other
+# namespace's endpoint is refused, a delete in one leaves the other (WP-D3-01 task 3); it needs a bed or the card.
+[[consumer]]
+id       = "s3-two-namespace-isolation"
+kind     = "scenario"
+packages = ["nv-stx-lb", "nv-stx-storage"]
+path     = "tests/scenarios/s3/two-namespace-isolation/scenario.toml"
+rerun    = "nv-stx-scenarios scenario run tests/scenarios/s3/two-namespace-isolation/scenario.toml --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket> --ca <ca.pem> --out <dir>"

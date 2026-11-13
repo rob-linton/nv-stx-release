@@ -24,6 +24,10 @@ const DS: &str = "ds_00000000000000000000000001";
 const VIEW: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"created","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
 const ITEMS: &str = r#"{"items":[{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"created","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}]}"#;
 const STOPPED: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"stopped","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
+/// A `D/readiness` answer: one card with a live development channel.
+const READINESS: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":[{"node_id":"nd_00000000000000000000000001","core_installed":"ready","card_registered":"ready","development_enabled":"ready","development_channel_authenticated":"ready","data_stack_ready":"not_ready","loaded_core":null}]}"#;
+/// A `D/reset` answer: the next workspace generation, the card side pending.
+const RESET: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","workspace_generation":"2","workspace_reset":{"kind":"reset","requested_at":"2026-11-09T01:00:00.000Z","card_state":"pending"},"permitted_operations":["builds"],"external_test_endpoints":[],"state":"active","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
 /// `ERR_CONCEALED_NOT_FOUND` as the console renders it: no `detail_code` (SEAM-20 INV-ERR-06).
 const CONCEALED: &str = "{\"type\":\"urn:nv-stx:problem:not_found\",\"title\":\"Not found\",\"status\":404,\
 \"code\":\"not_found\",\"detail\":\"The resource does not exist.\",\
@@ -181,6 +185,24 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
             "{}",
             STOPPED,
         ),
+        (
+            vec!["console", "dev", "sessions", "readiness", DS],
+            format!("GET /dev/v1/sessions/{DS}/readiness HTTP/1.1"),
+            "",
+            READINESS,
+        ),
+        (
+            vec!["console", "dev", "sessions", "reset", DS],
+            format!("POST /dev/v1/sessions/{DS}/reset HTTP/1.1"),
+            "{}",
+            RESET,
+        ),
+        (
+            vec!["console", "dev", "sessions", "reseed", DS],
+            format!("POST /dev/v1/sessions/{DS}/reseed HTTP/1.1"),
+            "{}",
+            RESET,
+        ),
     ] {
         let got = serve_script(&f.l, &f.cfg, vec![(200, answer)]);
         let (code, out, err) = f.call(&f.pin, &verb);
@@ -241,6 +263,16 @@ fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
             &["console", "dev", "sessions", "stop", DS][..],
             12,
             Some("may have stopped the session"),
+        ),
+        (
+            &["console", "dev", "sessions", "reset", DS][..],
+            12,
+            Some("may have recorded a workspace reset"),
+        ),
+        (
+            &["console", "dev", "sessions", "reseed", DS][..],
+            12,
+            Some("may have recorded a workspace reseed"),
         ),
         (&["console", "dev", "sessions", "list"][..], 13, None),
     ] {
@@ -358,6 +390,22 @@ fn dev_session_arguments_are_checked_before_any_connection() {
             "stop",
             "ds_00000000000000000000000001?x=1",
         ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "reset",
+            "ds_00000000000000000000000001/stop",
+        ],
+        vec!["console", "dev", "sessions", "reseed", ND1],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "readiness",
+            "ds_00000000000000000000000001/stop",
+        ],
+        vec!["console", "dev", "sessions", "reset"],
         vec!["console", "dev", "sessions", "show", ND1],
         // the create options on another verb
         vec!["console", "dev", "sessions", "list", "--card", ND1],
@@ -378,7 +426,7 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         with(&["--reason", "x"]),
         vec!["console", "dev", "sessions", "list", "--user-code", "ABCD"],
         vec!["console", "dev", "sessions"],
-        vec!["console", "dev", "sessions", "reset", DS],
+        vec!["console", "dev", "sessions", "rewind", DS],
         vec!["console", "dev", "sessions", "show"],
     ];
     for verb in bad {

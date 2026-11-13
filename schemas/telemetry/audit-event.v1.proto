@@ -298,6 +298,7 @@ message AuditDetails {
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     MgtRecoveryResumed mgt_recovery_resumed = 458767;                 // 0x0007000F, SEAM-17
     MgtRecoveryJournalRebuilt mgt_recovery_journal_rebuilt = 458768;  // 0x00070010, SEAM-17
+    MgtNamespaceSecurityProfileUpdated mgt_namespace_security_profile_updated = 458769;  // 0x00070011, SEAM-17 (KMS 2e)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -333,6 +334,7 @@ message AuditDetails {
     ConStoreRecovered con_store_recovered = 720927;                   // 0x000B001F, SEAM-23
     ConEnrollmentMismatch con_enrollment_mismatch = 720928;           // 0x000B0020, SEAM-23
     ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
+    ConDevSessionFault con_dev_session_fault = 720930;                // 0x000B0022, SEAM-23 (S2.13)
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
@@ -373,6 +375,10 @@ message MgtTrustUpdated {
   uint64 to_generation = 3;                     // > from_generation
   string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
   string policy_class = 5;                      // "production", "pre-release" or "fixture"
+  optional uint64 freshness_sequence = 6;       // >= 1 when present: the new policy's freshness.sequence (F3 of #2150)
+  optional string timestamp_sha256 = 7;         // 64 lowercase hex when present: SHA-256 of the verified trust
+                                                // timestamp envelope's exact bytes, never the envelope; absent when
+                                                // the PUT sent none (an unchanged freshness)
 }
 
 // mgt.trust.reprovisioned (S1.6 S6-R27, C4): node-root replaced the trust policy over agent.admin.local; never key bytes.
@@ -412,6 +418,17 @@ message MgtRecoveryJournalRebuilt {
   uint64 unacknowledged_frames = 3;             // the whole frames that tail held (none was ever acknowledged)
   string key_id = 4;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
                                                 // recovery public key
+}
+
+// mgt.namespace.security_profile_updated (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
+// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings, provider,
+// key authority or security domain; the Idempotency-Key's fingerprint, never the key.
+message MgtNamespaceSecurityProfileUpdated {
+  MgtCommon common = 1;                         // required
+  uint64 from_version = 2;                      // the replaced version (0: the namespace had none)
+  uint64 to_version = 3;                        // from_version + 1
+  uint32 encryption_kind = 4;                   // 1 explicit none, 2 selected
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
@@ -625,7 +642,7 @@ message ConDeviceUpdated {
 // con.job.created: an administrator created a deployment job (§3.18).
 message ConJobCreated {
   bytes job_id = 1;                             // 16 B, the DeploymentJobId (dj)
-  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade, 3 install, 4 update, 5 set_state (the job's action; later actions append codes)
+  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade, 3 install, 4 update, 5 set_state, 6 service_upgrade (the job's action; later actions append codes)
   uint32 device_count = 3;                      // >= 1, the job's target cards
 }
 
@@ -639,7 +656,8 @@ message ConDevSessionCreated {
 message ConDevSessionOperation {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle,
-                                                // 7 core_bootstrap, 8 run, 9 run_cancel
+                                                // 7 core_bootstrap, 8 run, 9 run_cancel, 10 workspace_reset,
+                                                // 11 workspace_reseed
   optional uint64 seq = 3;                      // >= 1 when present, the record's seq in the session
   bytes digest = 4;                             // 0 or 32 B, the SHA-256 artifact digest the record names
 }
@@ -667,6 +685,16 @@ message ConEnrollmentExpired {
   bytes authorization_id = 1;                   // 16 B (dz)
   bytes node_id = 2;                            // 16 B
   uint32 observed_by = 3;                       // the route that observed it: 1 approve, 2 deny, 3 redeem
+}
+
+// con.dev_session.fault: a D/faults arm or disarm the PDK console relays to the card (S2.13), recorded before the card
+// is asked. Never the action's arguments or a payload.
+message ConDevSessionFault {
+  bytes session_id = 1;                         // 16 B (ds)
+  uint32 op = 2;                                // 1 arm, 2 disarm
+  uint64 seq = 3;                               // >= 1, the fault's seq in the session
+  string failpoint = 4;                         // 1-128 B, <domain>.<step>.<point>
+  bytes node_id = 5;                            // 16 B, the target card
 }
 
 // --- SEAM-06 members ---

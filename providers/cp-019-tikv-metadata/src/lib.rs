@@ -36,15 +36,23 @@ pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
+/// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
+/// OD-MD-26).
+pub mod count_versions;
 /// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
+
+/// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
+pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
+/// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
+pub mod namespace_profile;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;
 /// S6 B1 (q40 B): storage's version-head cache with lease invalidation; every writer revokes in its commit.

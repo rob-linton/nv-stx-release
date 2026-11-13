@@ -8,16 +8,26 @@
 //! current epoch, within the shorter of the two TTLs. Reads are exempt from check 9 (`operation_key`): a key a read
 //! carries is ignored and no idempotency record is written. No dev read is audited (nv-stx3's ruling).
 //!
-//! `dev.faults.arm` (WP-D1-11) is the one write: check 9 applies, and its handler is [`super::faults::arm`].
+//! `dev.faults.arm` (WP-D1-11) is a write: check 9 applies, and its handler is [`super::faults::arm`]. So is
+//! `dev.faults.disarm` (S2.13 WP-D1-13), handled by [`super::faults::disarm`].
+//!
+//! `dev.workspace.reset` and `dev.workspace.reseed` (WP-D1-04 task 5; SEAM-17 §3.18.4, PDE §2 L37) are writes too
+//! ([`workspace`]): they replace the development session's disposable workspace on this card. Today that workspace is
+//! the failpoints the session armed (the card holds no other per-session state), so the card drops them, re-checking
+//! `Development` at the request's epoch under the development-mode state's read lock, and answers what it replaced.
+//! No synthetic fixture set exists yet, so `reseed` reseeds none and says so (`fixtures_reseeded` 0). Nothing is
+//! journalled: the card's identity, its binding (generations, delegation) and its revocation floors are untouched.
 
 use std::num::NonZeroU64;
 
+use nv_stx_config::devmode::NodeMode;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_FAULTS_ARM_OP,
-    DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+    DEV_FAULTS_DISARM_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
+    DevCapabilities, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
 };
 use nv_stx_console_proto::hello::ModeCode;
-use nv_stx_errors::err;
+use nv_stx_errors::{ErrorCode, con, err};
 use tokio::time::Instant;
 
 use super::delegation::refusal;
@@ -34,6 +44,10 @@ pub(crate) enum Handler {
     Snapshot,
     /// [`faults::arm`] (WP-D1-11).
     FaultsArm,
+    /// [`faults::disarm`] (S2.13 WP-D1-13).
+    FaultsDisarm,
+    /// [`workspace`] (WP-D1-04 task 5): `reseed` for `dev.workspace.reseed`.
+    Workspace { reseed: bool },
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
@@ -72,6 +86,21 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         read: false,
         handler: Handler::FaultsArm,
     },
+    DevOp {
+        name: DEV_FAULTS_DISARM_OP,
+        read: false,
+        handler: Handler::FaultsDisarm,
+    },
+    DevOp {
+        name: DEV_WORKSPACE_RESET_OP,
+        read: false,
+        handler: Handler::Workspace { reseed: false },
+    },
+    DevOp {
+        name: DEV_WORKSPACE_RESEED_OP,
+        read: false,
+        handler: Handler::Workspace { reseed: true },
+    },
 ];
 
 /// The listed op named `name`.
@@ -79,9 +108,9 @@ pub(crate) fn lookup(name: &str) -> Option<&'static DevOp> {
     DEV_OPS.iter().find(|o| o.name == name)
 }
 
-/// The `dev.capabilities.get` answer: the listed ops, sorted (`dev.faults.arm` on every build: without
-/// `dev-failpoints` it answers `unsupported_feature`); no debug capability is served yet, and no failpoint is named
-/// (no service hooks a failpoint site yet, and the failpoint registry of SEAM-17 §3.18.6 does not exist).
+/// The `dev.capabilities.get` answer: the listed ops, sorted (`dev.faults.arm` and `dev.faults.disarm` on every
+/// build: without `dev-failpoints` they answer `unsupported_feature`); no debug capability is served yet, and no
+/// failpoint is named here yet (a `dev-failpoints` build's points are `schemas/records/mgmt/failpoints.v1.json`'s).
 pub(crate) fn capabilities() -> DevCapabilities {
     let mut ops: Vec<String> = DEV_OPS.iter().map(|o| o.name.to_owned()).collect();
     ops.sort();
@@ -126,6 +155,14 @@ pub(crate) fn answer(
                 Err(code) => return refusal(request_id, code),
             }
         }
+        Handler::FaultsDisarm => match faults::disarm(req, now, ctx.devmode) {
+            Ok(d) => d.encode(),
+            Err(code) => return refusal(request_id, code),
+        },
+        Handler::Workspace { reseed } => match workspace(req, ctx.devmode, reseed) {
+            Ok(r) => r.encode(),
+            Err(code) => return refusal(request_id, code),
+        },
     };
     match body {
         Ok(b) => ChannelResponse {
@@ -139,4 +176,40 @@ pub(crate) fn answer(
         },
         Err(_) => refusal(request_id, err::ERR_INTERNAL),
     }
+}
+
+/// `dev.workspace.reset|reseed` of `req` after the §3.12 checks (module doc): the body decodes, else
+/// `ERR_MALFORMED_MESSAGE`; under the development-mode state's read lock the node is in `Development` at the request's
+/// epoch, else `CON_MODE_EPOCH_STALE` (a card without that state answers the same); then the session's armed
+/// failpoints are dropped. Nothing is written before a refusal, and nothing is journalled at all.
+fn workspace(
+    req: &ChannelRequest,
+    devmode: Option<&DevMode>,
+    reseed: bool,
+) -> Result<DevWorkspaceResult, ErrorCode> {
+    let dev = req.dev.as_ref().ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let BodyDescriptor::Inline(body) = &req.body else {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    };
+    let w = DevWorkspaceReset::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let dm = devmode.ok_or(con::CON_MODE_EPOCH_STALE)?;
+    let cell = dm.read();
+    if cell.mode != NodeMode::Development || cell.epoch.get() != dev.development_epoch.get() {
+        return Err(con::CON_MODE_EPOCH_STALE);
+    }
+    let cleared = dm.clear_session_faults(*dev.dev_session_id.as_bytes());
+    drop(cell);
+    tracing::info!(
+        f.dev_session_id = %dev.dev_session_id.to_text(),
+        f.workspace_generation = w.generation.get(),
+        f.reseed = reseed,
+        f.faults_cleared = cleared,
+        "dev.workspace: the session's disposable workspace replaced"
+    );
+    Ok(DevWorkspaceResult {
+        generation: w.generation,
+        faults_cleared: u64::try_from(cleared).unwrap_or(u64::MAX),
+        fixtures_reseeded: 0,
+        critical_keys: Vec::new(),
+    })
 }

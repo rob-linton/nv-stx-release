@@ -459,6 +459,10 @@ impl XfsStore {
         lane.set_write_load(Arc::clone(&self.load));
         // S6.27 c): the pool's `data_write_direct` (off: the lane writes buffered as before)
         lane.with_io(Arc::clone(&self.io), Arc::clone(&self.root));
+        // S6.28 P1 DIAGNOSTIC: the pool's zero-ahead switch (on by default; off only for the card A/B)
+        if !self.io.cfg.zero_ahead {
+            lane.disable_zero_ahead();
+        }
         Ok(lane)
     }
 
@@ -895,6 +899,96 @@ impl XfsStore {
         })
     }
 
+    /// q79 slice 4 (option (A) crash replay): one record of the scope read whole, verified as [`Self::read_blocking`]
+    /// verifies it, with its receipt rebuilt from the verified record and its segment's header exactly as the write
+    /// issued it, except `sync_seq` (a lane counter, never on disk: 0), as [`Self::scan_object_meta_blocking`] rebuilds a
+    /// carrier's. The replay of an OBJECT_META v5 carrier publishes the earlier records it lists with these receipts.
+    /// Returns the receipt and the payload's length in `buf`.
+    ///
+    /// # Errors
+    /// As [`Self::read_blocking`]; `PF_OWNERSHIP_MISMATCH` also when the verified record names another record or domain.
+    #[cfg(feature = "object-meta")]
+    pub fn read_with_receipt_blocking(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+    ) -> Result<(DurabilityReceipt, usize), PfError> {
+        self.read_receipt_tlv(scope, req, buf, None)
+            .map(|(r, n, _)| (r, n))
+    }
+
+    /// q79 C5 (OBJECT_META v6 crash replay): [`Self::read_with_receipt_blocking`] of a chain's link record, also
+    /// returning the verified header's `CHUNK_LINK` TLV value (`None` when the record carries none). The replay decodes
+    /// and checks it (`nv_stx_format::object_meta::ChunkLink`); nothing here interprets it.
+    ///
+    /// # Errors
+    /// As [`Self::read_with_receipt_blocking`].
+    #[cfg(feature = "object-meta")]
+    pub fn read_link_blocking(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+    ) -> Result<(DurabilityReceipt, usize, Option<Vec<u8>>), PfError> {
+        self.read_receipt_tlv(
+            scope,
+            req,
+            buf,
+            Some(nv_stx_format::object_meta::TLV_CHUNK_LINK),
+        )
+    }
+
+    /// The body of [`Self::read_with_receipt_blocking`], with the value of the verified header's TLV of type `tlv`.
+    #[cfg(feature = "object-meta")]
+    fn read_receipt_tlv(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+        tlv: Option<u16>,
+    ) -> Result<(DurabilityReceipt, usize, Option<Vec<u8>>), PfError> {
+        // the writer epoch is the segment header's (checked against the scope's owner when the segment is opened)
+        let writer_epoch = self.open_for_read(scope, &req)?.header().writer_epoch;
+        let (record_id, security_domain, locator) =
+            (req.record_id, req.security_domain, req.locator);
+        let rec = self.read_blocking(scope, req, buf)?;
+        let h = &rec.header;
+        // SEAM-04 INV-PF-09: the verified record is the one the locator was asked for, in the scope's domain
+        if h.record_id != *record_id.as_bytes() || h.security_domain != *security_domain.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        let staging_lease_id =
+            StagingLeaseId::from_bytes(h.staging_lease_id).map_err(|_| mismatch())?;
+        // SEAM-04 INV-PF-11: the record verified whole; these are the values its receipt carried
+        let receipt = DurabilityReceipt {
+            receipt_version: RECEIPT_VERSION,
+            record_id,
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            security_domain,
+            node: self.cfg.node,
+            locator,
+            allocation_generation: scope.allocation_generation,
+            logical_length: h.logical_length,
+            stored_length: h.stored_length,
+            prefix_crc32c: locator.prefix_crc,
+            // the whole stored payload's CRC-32C, which the whole read just checked against the record's trailer
+            payload_crc32c: nv_stx_format::crc32c::crc32c(rec.payload),
+            representation: nv_stx_encoded_store::store::Representation::of(h),
+            flush_profile: self.cfg.flush_profile,
+            qualification: self.cfg.qualification,
+            sync_seq: 0,
+            writer_epoch,
+            staging_lease_id,
+            provider_digest: self.cfg.provider_digest,
+            scope_capability: scope.capability,
+        };
+        let value = tlv.and_then(|t| h.tlvs.iter().find(|x| x.typ == t).map(|x| x.value.clone()));
+        Ok((receipt, rec.payload.len(), value))
+    }
+
     /// The segment reader for `req`, after the checks every read makes before it opens a segment.
     fn open_for_read(
         &self,
@@ -965,8 +1059,18 @@ fn header_for(
     r: &nv_stx_encoded_store::store::RecordWrite<'_>,
 ) -> Result<RecordHeaderV1, PfError> {
     let rep: Representation = r.representation;
+    // SEAM-04 INV-PF-25: q79 C10, a chained body's record carries REQ_CHAINED, derived from its own TLVs (the
+    // codec refuses any disagreement), so a reader that does not know it refuses the record rather than misread it
+    #[cfg(feature = "object-meta")]
+    let required_features = if nv_stx_format::object_meta::chained_tlvs(r.tlvs) {
+        nv_stx_format::record::REQ_CHAINED
+    } else {
+        0
+    };
+    #[cfg(not(feature = "object-meta"))]
+    let required_features = 0;
     Ok(RecordHeaderV1 {
-        required_features: 0,
+        required_features,
         optional_features: 0,
         kind: r.kind,
         representation_version: rep.representation_version,

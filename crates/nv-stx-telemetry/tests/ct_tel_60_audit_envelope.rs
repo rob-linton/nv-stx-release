@@ -560,6 +560,14 @@ impl Flat {
                     f.b(&format!("{p}node_id"), &x.node_id);
                     f.u(&format!("{p}observed_by"), u64::from(x.observed_by));
                 }
+                Some(Details::ConDevSessionFault(x)) => {
+                    let p = f.m("details.con_dev_session_fault");
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.u(&format!("{p}op"), u64::from(x.op));
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.s(&format!("{p}failpoint"), &x.failpoint);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -602,6 +610,12 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.s(&format!("{p}policy_sha256"), &x.policy_sha256);
                     f.s(&format!("{p}policy_class"), &x.policy_class);
+                    if let Some(s) = x.freshness_sequence {
+                        f.u(&format!("{p}freshness_sequence"), s);
+                    }
+                    if let Some(h) = &x.timestamp_sha256 {
+                        f.s(&format!("{p}timestamp_sha256"), h);
+                    }
                 }
                 Some(Details::MgtTrustReprovisioned(x)) => {
                     let p = f.m("details.mgt_trust_reprovisioned");
@@ -678,6 +692,16 @@ impl Flat {
                         x.unacknowledged_frames,
                     );
                     f.s(&format!("{p}key_id"), &x.key_id);
+                }
+                Some(Details::MgtNamespaceSecurityProfileUpdated(x)) => {
+                    let p = f.m("details.mgt_namespace_security_profile_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_version"), x.from_version);
+                    f.u(&format!("{p}to_version"), x.to_version);
+                    f.u(&format!("{p}encryption_kind"), u64::from(x.encryption_kind));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");

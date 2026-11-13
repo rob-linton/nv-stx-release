@@ -16,7 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
+    RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -273,6 +274,15 @@ pub enum ScopePurpose {
     /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
     /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
     IdentityAdmin = 15,
+    /// (S4.7, WP-D3-07) CP-019's folder-security administration: the FolderSecurity `0x40` and SecurityDescriptor
+    /// `0x41` reads and writes, the (b2) guard bump of the nearest explicit ancestor's `0x40` record or of
+    /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
+    FolderSecurityAdmin = 16,
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026) One forwarded NamespaceSecurityProfile
+    /// update under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_namespace_profile`]): its own
+    /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
+    /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceProfileAdmin = 17,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -332,6 +342,22 @@ pub const IDENTITY_ADMIN_OPS: [OperationCode; 4] = [
     OP_DELETE_IDENTITY_MAPPING,
     OP_LIST_IDENTITY_MAPPINGS,
 ];
+/// (S4.7, WP-D3-07, pilot allocation; 65-68 are the identity-mapping operations) SEAM-07 §3.9 `PutFolderSecurity`
+/// (69; `PUT /{bucket}?x-nv-stx-folder-security=<prefix>`): an nv-stx extension of the S3 surface, served by nv-stx-lb
+/// to the namespace owner only, the operation a `FolderSecurityAdmin` scope carries for a folder-security create or
+/// replace. Equal to the kernel's `op::PUT_FOLDER_SECURITY`; the SEAM-07 §3.9 row is owed in the daily docs PR.
+pub const OP_PUT_FOLDER_SECURITY: OperationCode = OperationCode(69);
+/// (S4.7) `GetFolderSecurity` (70; `GET /{bucket}?x-nv-stx-folder-security=<prefix>`): likewise, one exact prefix's
+/// record and descriptor.
+pub const OP_GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
+/// (S4.7) `DeleteFolderSecurity` (71; `DELETE /{bucket}?x-nv-stx-folder-security=<prefix>`): likewise, for its delete.
+pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
+/// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
+pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
+    OP_PUT_FOLDER_SECURITY,
+    OP_GET_FOLDER_SECURITY,
+    OP_DELETE_FOLDER_SECURITY,
+];
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -383,6 +409,9 @@ pub struct MetadataScope {
     /// (P9 9b-1) A `ClusterBootstrap` scope's CommitId, recorded in the row it writes (that row is its marker); `None`
     /// for every other scope.
     self_marked: Option<CommitId>,
+    /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor: the only actor whose Idempotency `0x0B` rows it may
+    /// read and insert (`None`: no `0x0B` row at all). `None` for every other scope.
+    profile_actor: Option<PrincipalId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -502,6 +531,28 @@ impl MetadataScope {
         ))
     }
 
+    /// (S4.7, WP-D3-07) The `FolderSecurityAdmin` scope of a folder-security operation: every field from the
+    /// kernel-minted `ctx`, as [`MetadataScope::for_identity_admin`] takes them. The kernel mints such a context only
+    /// after the namespace decision allowed the caller to administer the namespace (lb, owner-only; interim: owner;
+    /// `namespace.security-admin` replaces it when namespace role bindings land). The bucket and the exact prefix are
+    /// the request's, resolved by CP-019 inside this scope's namespace only.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is one of [`FOLDER_SECURITY_OPS`].
+    pub fn for_folder_security_admin(ctx: &RequestContext) -> Result<Self, MdError> {
+        let op = ctx.operation();
+        // SEAM-03 INV-MD-02: a FolderSecurityAdmin scope exists only for the three folder-security operations of a
+        // kernel-minted context; any other operation's context never opens one
+        if !FOLDER_SECURITY_OPS.contains(&op) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::build(
+            Self::parts_of(ctx),
+            ScopePurpose::FolderSecurityAdmin,
+            Some(op),
+        ))
+    }
+
     /// (WP-D0-13 task 6, basic CP-017) The `GcPlanning` scope of the reclamation that follows a committed overwrite or
     /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
@@ -607,6 +658,7 @@ impl MetadataScope {
             None => ScopePurpose::ObjectIo,
             Some(OP_CREATE_PRINCIPAL) => ScopePurpose::PrincipalAdmin,
             Some(op) if IDENTITY_ADMIN_OPS.contains(&op) => ScopePurpose::IdentityAdmin,
+            Some(op) if FOLDER_SECURITY_OPS.contains(&op) => ScopePurpose::FolderSecurityAdmin,
             Some(_) => ScopePurpose::BucketAdmin,
         };
         Self::build(
@@ -676,7 +728,52 @@ impl MetadataScope {
             deadline,
             operation: None,
             self_marked: Some(commit),
+            profile_actor: None,
         }
+    }
+
+    /// (KMS 2e (ii-a1)) A test `NamespaceProfileAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_namespace_profile`] builds one from a grant: `tenant`/`namespace`, no principal, the first
+    /// epoch, `commit` its reconcile identity. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_profile(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::NamespaceProfileAdmin,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s
+    }
+
+    /// (KMS 2e (ii-a2)) [`MetadataScope::for_test_namespace_profile`] with `actor` as its profile actor, as
+    /// [`MetadataScope::for_namespace_profile`] builds one: it may also read and insert `actor`'s Idempotency `0x0B`
+    /// rows and emit into the outbox ([`crate::scope_gate`]). `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_profile_as(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile(tenant, namespace, commit, deadline);
+        s.profile_actor = Some(actor);
+        s
     }
 
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
@@ -699,7 +796,41 @@ impl MetadataScope {
             deadline: deadline.earliest(grant.deadline()),
             operation: None,
             self_marked: Some(grant.commit()),
+            profile_actor: None,
         }
+    }
+
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling, conditions 1-3 and 5) The `NamespaceProfileAdmin` scope of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope): the grant's tenant, namespace and
+    /// epoch, no principal (the actor is the grant's storage instance), the grant's deadline (the dispatch's own, never
+    /// later), and `commit` as its reconcile identity (the commit is self-marked, as the bootstrap scope's). The store
+    /// admits under it only the namespace's own `0xC0` rows (point gets, range reads and insert-if-absent writes), and
+    /// (KMS 2e (ii-a2)) the mutation's own idempotency record and T1 audit row: `actor`'s Idempotency `0x0B` rows (get,
+    /// insert-if-absent) and the outbox partition 0 an `emit` writes ([`crate::scope_gate`]). `actor` is the
+    /// dispatch's principal, which the agent derived from the authenticated session (SEAM-17 §3.2.1 field 4); it only
+    /// narrows which `0x0B` rows the scope reaches, never what the grant admits.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_namespace_profile(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::NamespaceProfileAdmin,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
+        scope
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -724,6 +855,7 @@ impl MetadataScope {
             deadline: p.deadline,
             operation,
             self_marked: None,
+            profile_actor: None,
         }
     }
 
@@ -744,6 +876,11 @@ impl MetadataScope {
     /// (P9 9b-1) A `ClusterBootstrap` scope's CommitId, which the row it writes records; `None` for every other scope.
     pub fn self_marked_commit(&self) -> Option<&CommitId> {
         self.self_marked.as_ref()
+    }
+    /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor, whose Idempotency `0x0B` rows alone it reaches; `None`
+    /// for every other scope.
+    pub fn profile_actor(&self) -> Option<&PrincipalId> {
+        self.profile_actor.as_ref()
     }
 
     /// The `(tenant, namespace)` header of a namespace scope.
@@ -1176,6 +1313,7 @@ read_set_key!(
     ManifestPageKey,
     RecordDirectoryKey,
     RecordOwnerKey,
+    RecordPinKey,
 );
 
 impl ReadSetKey for VersionReleaseRowKey {
@@ -1310,6 +1448,48 @@ impl Record for RecordOwner {
             }
             .encode_in(ns)?,
         ))
+    }
+}
+
+/// RecordPin family tag (§3.4.4 `0x23`).
+pub const FAMILY_RECORD_PIN: u8 = 0x23;
+
+/// RecordPin `0x23` key (§3.4.4, §3.15; S4.2 task 4): `0x23 ‖ record_id ‖ pin_kind ‖ holder`, plain (not grouped), so a
+/// sweep holding only the record ID finds every pin of the record under one prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordPinKey {
+    pub record: RecordId,
+    pub kind: crate::records::record_directory::PinKind,
+    /// The holder's 16-byte ID, of the kind `kind` names (never all zero).
+    pub holder: [u8; 16],
+}
+
+impl ReadSetKey for RecordPinKey {
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.record.as_bytes())?;
+        k.u8(self.kind as u8);
+        k.id(&self.holder)?;
+        Ok(())
+    }
+}
+
+impl Record for crate::records::record_directory::RecordPin {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    const SCHEMA_ID: u16 = crate::records::record_directory::RECORD_PIN_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION;
+    type Key = RecordPinKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::RECORD_PIN_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
     }
 }
 
@@ -1470,7 +1650,27 @@ macro_rules! publication_record {
 }
 
 publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
-publication_record!(ObjectVersion, ObjectVersionKey, FAMILY_OBJECT_VERSION);
+impl Record for ObjectVersion {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_VERSION;
+    const SCHEMA_ID: u16 = <ObjectVersion as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = ObjectVersionKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage travels with field 24, so a reader that predates the field refuses
+        // a derived version instead of serving it as an ordinary one; an ordinary version's header is unchanged
+        ObjectVersion::required_caps(self)
+    }
+}
+
 publication_record!(
     ObjectVersionOrder,
     ObjectVersionOrderKey,
@@ -2073,6 +2273,193 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The DerivedArtifact family tag (§3.4.4 `0x17`; SEAM-16 §3.17; S3.5 slice 2).
+pub const FAMILY_DERIVED_ARTIFACT: u8 = 0x17;
+
+/// DerivedArtifact `0x17` key (§3.4.4): `(bucket_id, key:esc, generation, artifact_id)`, the derived output version's
+/// own object and generation and the `DerivedArtifactId` its ObjectVersion field 24 names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedArtifactKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+    pub artifact: nv_stx_types::id::DerivedArtifactId,
+}
+
+impl ReadSetKey for DerivedArtifactKey {
+    const FAMILY: u8 = FAMILY_DERIVED_ARTIFACT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?
+            .id(self.artifact.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(DerivedArtifactKey);
+
+impl Record for crate::records::derived_artifact::DerivedArtifact {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DERIVED_ARTIFACT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::derived_artifact::DERIVED_ARTIFACT_SCHEMA_VERSION;
+    type Key = DerivedArtifactKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::derived_artifact::DERIVED_ARTIFACT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9's rule, the body names the artifact it is stored under (the key's last 16 bytes), so a
+        // version's lineage_ref never finds another output's lineage row
+        let id: [u8; 16] = self
+            .artifact_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("artifact_id is not 16 bytes"))?;
+        Ok(key.ends_with(&id))
+    }
+}
+
+/// The NamespaceSecurityProfile family tag (§3.4.4 `0xC0`; SEAM-02 §3.9).
+pub const FAMILY_NAMESPACE_SECURITY_PROFILE: u8 = 0xC0;
+
+/// NamespaceSecurityProfile `0xC0` key (§3.4.4): `(profile_version)`. Every version is retained (§3.6 L688).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceSecurityProfileKey {
+    pub profile_version: u64,
+}
+
+impl ReadSetKey for NamespaceSecurityProfileKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u64(self.profile_version);
+        Ok(())
+    }
+}
+
+read_set_key!(NamespaceSecurityProfileKey);
+
+impl ScanKey for NamespaceSecurityProfileKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Ok(Self {
+            profile_version: r.u64()?,
+        })
+    }
+}
+
+impl Record for crate::records::namespace_security_profile::NamespaceSecurityProfile {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::namespace_security_profile::NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION;
+    type Key = NamespaceSecurityProfileKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::namespace_security_profile::NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<NamespaceSecurityProfileKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body's profile_version is its key's (nv-stx5 condition 2), so a row stored under
+        // another version is refused, never read as the current profile
+        Ok(Some(NamespaceSecurityProfileKey {
+            profile_version: self.profile_version,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(
+            NamespaceSecurityProfileKey {
+                profile_version: self.profile_version,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
+/// The whole NamespaceSecurityProfile `0xC0` range of `scope`'s namespace: every version, in version order, so a
+/// reverse scan of limit 1 reads the current one (nv-stx5 condition 4).
+///
+/// # Errors
+/// The codec's error for a scope with no namespace.
+pub fn namespace_security_profile_range(
+    scope: &MetadataScope,
+) -> Result<crate::key::KeyRange, MdError> {
+    let start = scope.key(FAMILY_NAMESPACE_SECURITY_PROFILE)?.finish()?;
+    let end = crate::key::strinc(&start)?;
+    Ok(crate::key::KeyRange { start, end })
+}
+
+/// The namespace-domain Idempotency family tag (§3.4.4 `0x0B`; SEAM-17 §3.6, SEAM-20 §3.16).
+pub const FAMILY_IDEMPOTENCY: u8 = 0x0B;
+
+/// Idempotency `0x0B` key (§3.4.4): `(actor_id:id128, idem_key:esc)`. KMS 2e (ii-a2) writes `idem_key` as the lowercase
+/// hex of the SEAM-20 key fingerprint ([`crate::records::idempotency::idem_key_of`]), never the key itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdempotencyRecordKey {
+    pub actor_id: [u8; 16],
+    pub idem_key: String,
+}
+
+impl ReadSetKey for IdempotencyRecordKey {
+    const FAMILY: u8 = FAMILY_IDEMPOTENCY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // the key is 16-128 bytes of [A-Za-z0-9._~-] (SEAM-17 §3.6, SEAM-20 §3.16), and a fingerprint's hex is 16
+        if !(16..=128).contains(&self.idem_key.len())
+            || !self
+                .idem_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        {
+            return Err(MdCodecError::KeyMalformed("idempotency idem_key is malformed").into());
+        }
+        k.id(&self.actor_id)?.esc(self.idem_key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(IdempotencyRecordKey);
+
+impl Record for crate::records::idempotency::IdempotencyRecord {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_IDEMPOTENCY;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION;
+    type Key = IdempotencyRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<IdempotencyRecordKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body's actor and fingerprint are its key's, so a record stored under another actor or
+        // key is refused, never replayed for this one
+        let (actor_id, idem_key) = self.key_fields()?;
+        Ok(Some(IdempotencyRecordKey { actor_id, idem_key }))
+    }
+}
+
 /// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
 pub const FAMILY_BUCKET_CONFIG_DOCUMENT: u8 = 0x0A;
 
@@ -2138,6 +2525,8 @@ impl crate::records::bucket_limits::BucketLimitsDocument {
 pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
 /// The UsageCounterShard family tag (§3.4.4 `0x61`; SEAM-21 §3.7.2).
 pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
+/// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
+pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
 
 /// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
 /// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
@@ -2395,6 +2784,113 @@ impl Record for crate::records::identity_mapping::SidLookup {
             crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION,
         )?;
         Ok(bodies::decode_body(body)?)
+    }
+}
+
+/// The FolderSecurity family tag (§3.4.4, §3.6.10; SEAM-14 §3.14; S4.7, WP-D3-07).
+pub const FAMILY_FOLDER_SECURITY: u8 = 0x40;
+/// The SecurityDescriptor family tag (§3.4.4, §3.6.10; SEAM-14 §3.14; S4.7, WP-D3-07).
+pub const FAMILY_SECURITY_DESCRIPTOR: u8 = 0x41;
+
+/// FolderSecurity `0x40` key (§3.4.4): `(bucket_id, exact_prefix:esc)`. `a`, `a/` and `a/b` are three keys (MVP §13
+/// L985). `Debug` shows the prefix's length only (a prefix is tenant data).
+#[derive(Clone, PartialEq, Eq)]
+pub struct FolderSecurityKey {
+    pub bucket: BucketId,
+    pub prefix: Vec<u8>,
+}
+
+impl core::fmt::Debug for FolderSecurityKey {
+    // SEAM-18 INV-TEL-10: a folder prefix is tenant data; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderSecurityKey")
+            .field("bucket", &self.bucket)
+            .field("prefix_len", &self.prefix.len())
+            .finish()
+    }
+}
+
+impl ReadSetKey for FolderSecurityKey {
+    const FAMILY: u8 = FAMILY_FOLDER_SECURITY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: an empty or over-long exact prefix never forms a key (the bucket root is BucketPolicy's)
+        if !crate::records::folder_security::is_exact_prefix(&self.prefix) {
+            return Err(MdCodecError::KeyMalformed("folder prefix is not 1..=1024 bytes").into());
+        }
+        k.id(self.bucket.as_bytes())?.esc(&self.prefix);
+        Ok(())
+    }
+}
+
+read_set_key!(FolderSecurityKey);
+
+/// SecurityDescriptor `0x41` key (§3.4.4): `(descriptor_id)`, a SEAM-02 `DescriptorId` (0x00D7) storage minted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecurityDescriptorKey {
+    pub descriptor: nv_stx_types::id::DescriptorId,
+}
+
+impl ReadSetKey for SecurityDescriptorKey {
+    const FAMILY: u8 = FAMILY_SECURITY_DESCRIPTOR;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.descriptor.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(SecurityDescriptorKey);
+
+impl Record for crate::records::folder_security::FolderSecurity {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_FOLDER_SECURITY;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION;
+    type Key = FolderSecurityKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
+impl Record for crate::records::folder_security::SecurityDescriptorBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_SECURITY_DESCRIPTOR;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION;
+    type Key = SecurityDescriptorKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::folder_security::FOLDER_SECURITY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<SecurityDescriptorKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the descriptor it is stored under; a row naming another is refused
+        let id: [u8; 16] = self.descriptor_id.as_slice().try_into().map_err(|_| {
+            MdCodecError::ValueMalformed("descriptor descriptor_id is not 16 bytes")
+        })?;
+        let descriptor = nv_stx_types::id::DescriptorId::from_bytes(id).map_err(|_| {
+            MdCodecError::ValueMalformed("descriptor descriptor_id is not a DescriptorId")
+        })?;
+        Ok(Some(SecurityDescriptorKey { descriptor }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        match self.self_key()? {
+            Some(k) => Ok(Some(k.encode_in(ns)?)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -3963,6 +4459,9 @@ pub struct VersionRecordView {
     /// B4: the object's whole bytes when the version carries them inline (ObjectVersion field 22; then
     /// `manifest_root` is `None` and `payload_sha256` is `Some`), else `None`.
     pub inline_payload: Option<Vec<u8>>,
+    /// S3.5 slice 2: ObjectVersion field 24, the `DerivedArtifactId` of a derived output's lineage row; `None` for an
+    /// ordinary version. A reader serves a version with `Some` only through its lineage check (SEAM-16 INV-EXT-27).
+    pub lineage: Option<nv_stx_types::id::DerivedArtifactId>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
@@ -4617,6 +5116,8 @@ snapshot_record!(
     ManifestPageBody,
     RecordDirectoryEntry,
     object_tags::ObjectTags,
+    // S3.5 slice 2: a GET of a derived version reads its lineage row in the version's snapshot (SEAM-16 INV-EXT-27)
+    crate::records::derived_artifact::DerivedArtifact,
 );
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
@@ -4834,6 +5335,7 @@ fn version_view(
         content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
         committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
         user_metadata: metadata_pairs(kind, &v.user_metadata),
+        lineage: v.lineage(),
         inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
         manifest_root: v.manifest_root,
         owner_tenant: *owner_tenant,

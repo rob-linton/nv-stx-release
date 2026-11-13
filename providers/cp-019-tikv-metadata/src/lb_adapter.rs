@@ -34,11 +34,11 @@ use nv_stx_auth::s3cred::{
     RecordCredentialAuthority, RecordLookup, S3CredentialRecord, SECRET_LEN, SealedSecret,
     SecretOpener, is_record_access_key_id,
 };
-use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_errors::{Deadline, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
-    PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES,
-    StripeScope, Versioned,
+    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, FolderSecurityKey, MdError,
+    NamespaceKey, PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey,
+    S3CredentialKey, STRIPES, StripeScope, Versioned,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -47,6 +47,7 @@ use nv_stx_metadata::lb_adapter::{
 use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
+use nv_stx_metadata::records::folder_security::FolderSecurity;
 use nv_stx_metadata::records::policy_state::{
     AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
@@ -63,6 +64,10 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_counts.rs"]
+mod counts;
+#[path = "lb_adapter_folders.rs"]
+mod folders;
 #[path = "lb_adapter_indexes.rs"]
 mod indexes;
 #[path = "lb_adapter_limits.rs"]
@@ -272,6 +277,26 @@ pub trait PolicyStateStore: Send + Sync {
     /// # Errors
     /// The store's failure class.
     fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, MdError>> + Send;
+
+    /// (S4.2 C1) The whole-bucket version counts of namespace `ns`'s `bucket` at one fresh timestamp, under a
+    /// namespace snapshot lease the store registers and releases (`count_versions.rs`). Called only by the broker's
+    /// `CountVersions`, after its own admission. A store with no GC coordination (every store but `TikvAuthority`)
+    /// cannot protect the read, so the default refuses.
+    ///
+    /// # Errors
+    /// `MD_AUTHORITY_UNAVAILABLE` by default; `TikvAuthority`'s as its `count_bucket_versions_now`.
+    fn count_versions_now(
+        &self,
+        ns: &NamespaceScope,
+        bucket: BucketId,
+        deadline: Deadline,
+    ) -> impl Future<Output = Result<crate::count_versions::BucketVersionCount, MdError>> + Send
+    {
+        let _ = (ns, bucket, deadline);
+        core::future::ready(Err(
+            NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()
+        ))
+    }
 }
 
 /// The seal of [`GuardStandIns`] (lane nv-stx's #618 owner follow-up 1). The module is not `pub`, so no crate outside
@@ -1299,9 +1324,17 @@ where
                 keys.push(k.clone());
             }
         }
+        // S4.7: one key's candidate ancestors (`key[..len]` per length), owned for the same reason; at most 128 (the
+        // decode held the chain's rules, so every one is a FolderPrefix; one that is not is malformed, never skipped)
+        let prefixes: Vec<nv_stx_types::FolderPrefix> = req.folder_chain.prefixes();
+        if prefixes.len() != req.folder_chain.len() {
+            return Err(error(err::ERR_MALFORMED_MESSAGE));
+        }
+        let credential = req.credential.id;
         for k in &keys {
             match k {
-                // SEAM-03 INV-MD-61 OD-MD-29: FolderSecurity 0x40 has no body yet; refused, never answered Absent
+                // SEAM-03 INV-MD-61: (S4.7) folders are asked for by prefix (field 6) and answered in `folders`, never
+                // as a guard key, so a Folder guard key stays refused here, before any read
                 PolicyGuardKey::Folder { .. } => return Err(error(err::ERR_FEATURE_DISABLED)),
                 PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
                     return Err(error(err::ERR_MALFORMED_MESSAGE));
@@ -1367,16 +1400,29 @@ where
                 let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
                 guards.push((k, read));
             }
-            let (bucket, bucket_policy, bucket_owner, bucket_versioning) =
+            let (bucket, bucket_policy, bucket_owner, bucket_versioning, folders_ever) =
                 match (&req.bucket, name_key) {
                     (Some(name), Some(key)) => {
                         match read_bucket(&mut snap, &scope, name, key).await? {
-                            Some((a, p, v)) => (Some(a.context), Some(p), Some(a.owner), Some(v)),
-                            None => (None, None, None, None),
+                            Some((a, p, v, f)) => {
+                                (Some(a.context), Some(p), Some(a.owner), Some(v), f)
+                            }
+                            None => (None, None, None, None, false),
                         }
                     }
-                    _ => (None, None, None, None),
+                    _ => (None, None, None, None, false),
                 };
+            // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
+            // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
+            // exactly the one before S4.7
+            let (folders, caller_mapping) = match (&bucket, folders_ever) {
+                (Some(ctx), true) if !prefixes.is_empty() => {
+                    folders::read_folders(&mut snap, &scope, ctx.bucket, &prefixes, credential)
+                        .await?
+                }
+                _ => (Vec::new(), None),
+            };
+            let bucket_has_folders = bucket.is_some() && folders_ever;
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1389,6 +1435,9 @@ where
                 namespace_authority: authority
                     .view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?),
                 bucket_versioning,
+                bucket_has_folders,
+                folders,
+                caller_mapping,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1701,6 +1750,13 @@ pub(crate) fn guard_first_keys(scope: &NamespaceScope, keys: &[PolicyGuardKey]) 
             }
             .encode_in(scope)
             .ok(),
+            // S4.7: a bound folder's 0x40 row, re-read at a GET's or HEAD's step 6 and ResolveRead
+            PolicyGuardKey::Folder { bucket, prefix } => FolderSecurityKey {
+                bucket: *bucket,
+                prefix: prefix.as_bytes().to_vec(),
+            }
+            .encode_in(scope)
+            .ok(),
             _ => None,
         })
         .collect()
@@ -1865,6 +1921,21 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
             }
         }
         PolicyGuardKey::TenantMirror => present(stand_ins.tenant_mirror(scope)),
+        // (SEAM-14 §3.12, S4.7) a folder's own guard, the FolderSecurity 0x40 row's guard_generation; no record is
+        // `Absent` (the folder was deleted, or never existed), which a re-read of a bound pair takes as moved, never as
+        // a generation
+        PolicyGuardKey::Folder { bucket, prefix } => {
+            let key = FolderSecurityKey {
+                bucket: *bucket,
+                prefix: prefix.as_bytes().to_vec(),
+            }
+            .encode_in(scope)?;
+            let found = read_record::<FolderSecurity, _>(snap, key).await?;
+            present(match found {
+                Some(f) => Some(NonZeroU64::new(f.guard_generation).ok_or_else(malformed)?),
+                None => None,
+            })
+        }
         // refused by the shape check before any read; never answered
         _ => return Err(error(err::ERR_MALFORMED_MESSAGE)),
     })
@@ -1902,7 +1973,7 @@ async fn read_bucket<P: PolicySnapshot>(
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning, bool)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
         return Ok(None);
@@ -1952,6 +2023,8 @@ async fn read_bucket<P: PolicySnapshot>(
             document,
         },
         versioning,
+        // S4.7: the folder gate, from this same record read (no extra read)
+        record.folders_ever,
     )))
 }
 
@@ -1977,8 +2050,8 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     .encode_in(scope)?;
     let found = read_bucket(snap, scope, &record.name, name_key).await?;
     Ok(found
-        .filter(|(b, _, _)| b.context.bucket == id)
-        .map(|(b, p, _versioning)| (b, p)))
+        .filter(|(b, _, _, _)| b.context.bucket == id)
+        .map(|(b, p, _versioning, _folders)| (b, p)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

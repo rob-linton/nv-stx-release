@@ -30,13 +30,14 @@ use core::fmt;
 use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::{
-    AdmissionId, InstanceId, KeyAuthorityId, KeyRequestId, KmsMemberId, LeaseId, NamespaceId,
-    NodeId, TenantId,
+    AdmissionId, BucketEncryptionProfileId, InstanceId, KeyAuthorityId, KeyRequestId, KmsMemberId,
+    LeaseId, NamespaceId, NodeId, RecordId, TenantId,
 };
 use nv_stx_types::profile::{ProfileId, ProfileRef as DmProfileRef};
 use nv_stx_types::scope::NamespaceScope as DmNamespaceScope;
 use zeroize::Zeroizing;
 
+use crate::envelope::WrappedDek;
 use crate::frame::{DEFAULT_MAX_BODY, Flags, FrameError, FrameType, HARD_MAX_BODY};
 use crate::keyref::{KeyDomain, KeyRef};
 use crate::lease_types::{
@@ -46,6 +47,7 @@ use crate::lease_types::{
 use crate::registry::{
     KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, TransportProfile,
 };
+use crate::wrap_context::{SUITE_INVALID, SUITE_NONE, WrapAlg};
 
 /// `HELLO.version.major` (SEAM-15 §5).
 pub const PROTOCOL_MAJOR: u32 = 1;
@@ -97,6 +99,19 @@ pub const BODY_TAG_BASE: u32 = 16;
 /// `Response.body` field of `LeaseGrant` (the `AcquireLease` answer).
 const LEASE_GRANT_TAG: u32 = 32;
 const LEASE_GRANT_MATERIAL_TAG: u32 = 14;
+/// `Response.body` field of the `IssueDekBatch` answer (a `LeaseGrant` whose material is a `DekBatch`).
+const DEK_BATCH_GRANT_TAG: u32 = 48;
+/// `Response.body` field of the `UnwrapDeks` answer.
+const UNWRAPPED_DEKS_TAG: u32 = 49;
+/// `Material.dek_batch`.
+const MATERIAL_DEK_BATCH_TAG: u32 = 2;
+/// `DekBatch.items` and `UnwrapDeksResult.items` (repeated).
+const ITEMS_TAG: u32 = 1;
+/// A DEK is 32 bytes (SEAM-15 §3.8 "DEK size").
+pub const DEK_LEN: usize = 32;
+/// Longest `wrapped_dek_value` an `UnwrapDeks` item may carry (its fixed prefix, the longest wrap and the sub-TLVs;
+/// the KMS decodes it strictly per item).
+pub const MAX_WRAPPED_DEK_VALUE: usize = 512;
 
 /// A method code (SEAM-15 §3.13 table).
 #[repr(u16)]
@@ -147,9 +162,13 @@ impl Method {
         }
     }
 
-    /// Whether this codec carries the method's request and response bodies (WP-D3-14 slice 1: `AcquireLease`).
+    /// Whether this codec carries the method's request and response bodies (WP-D3-14 slice 1: `AcquireLease`;
+    /// WP-M0-20 task 4c slice 2a: `IssueDekBatch` and `UnwrapDeks`).
     pub const fn is_carried(self) -> bool {
-        matches!(self, Method::AcquireLease)
+        matches!(
+            self,
+            Method::AcquireLease | Method::IssueDekBatch | Method::UnwrapDeks
+        )
     }
 }
 
@@ -305,6 +324,21 @@ fn singular_field(buf: &[u8], tag: u32) -> Result<Option<&[u8]>, FrameError> {
         }
     })?;
     Ok(found)
+}
+
+/// The order scan of a message whose only length-delimited field is the repeated message `items` (field 1), and of
+/// each item (whose fields are singular).
+fn scan_items(buf: &[u8]) -> Result<(), FrameError> {
+    let mut items = Vec::new();
+    walk(buf, &[ITEMS_TAG], |_, p| items.push(p))?;
+    items.into_iter().try_for_each(|item| scan(item, &[]))
+}
+
+/// A `bytes` value whose buffer is wiped when its last view is dropped (a DEK on its way into a frame).
+pub fn wiped_bytes(secret: &[u8]) -> bytes::Bytes {
+    let mut owned = Zeroizing::new(Vec::with_capacity(secret.len()));
+    owned.extend_from_slice(secret);
+    bytes::Bytes::from_owner(WipedOwner(owned))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -856,7 +890,7 @@ pub struct Request {
     #[prost(message, optional, tag = "5")]
     pub scope: Option<SessionScope>,
     /// The method's body, field 16 + method code.
-    #[prost(oneof = "request::Body", tags = "32")]
+    #[prost(oneof = "request::Body", tags = "32, 48, 49")]
     pub body: Option<request::Body>,
 }
 
@@ -868,6 +902,12 @@ pub mod request {
         /// `AcquireLease` (0x0010).
         #[prost(message, tag = "32")]
         AcquireLease(super::AcquireLease),
+        /// `IssueDekBatch` (0x0020).
+        #[prost(message, tag = "48")]
+        IssueDekBatch(super::IssueDekBatch),
+        /// `UnwrapDeks` (0x0021).
+        #[prost(message, tag = "49")]
+        UnwrapDeks(super::UnwrapDeks),
     }
 }
 
@@ -887,15 +927,23 @@ impl Body for Request {
             .as_ref()
             .ok_or(field("scope"))?
             .namespace_scope()?;
-        match (method, &self.body) {
+        // A request names a key domain of the session's own namespace (SEAM-15 §3.12.1; INV-KEY-10).
+        let domain = match (method, &self.body) {
             (Method::AcquireLease, Some(request::Body::AcquireLease(b))) => {
                 b.check()?;
-                // A lease request names a key of the session's own namespace (SEAM-15 §3.12.1; INV-KEY-10).
-                let domain = b.domain()?;
-                ensure(scope.as_ref() == Some(domain.scope()), "scope")
+                b.domain()?
             }
-            _ => Err(field("body")),
-        }
+            (Method::IssueDekBatch, Some(request::Body::IssueDekBatch(b))) => {
+                b.check()?;
+                b.domain()?
+            }
+            (Method::UnwrapDeks, Some(request::Body::UnwrapDeks(b))) => {
+                b.check()?;
+                b.domain()?
+            }
+            _ => return Err(field("body")),
+        };
+        ensure(scope.as_ref() == Some(domain.scope()), "scope")
     }
 }
 
@@ -910,7 +958,7 @@ pub struct Response {
     #[prost(message, optional, tag = "2")]
     pub error: Option<errors::ErrorStatus>,
     /// The method's answer, field 16 + method code.
-    #[prost(oneof = "response::Body", tags = "32")]
+    #[prost(oneof = "response::Body", tags = "32, 48, 49")]
     pub body: Option<response::Body>,
 }
 
@@ -922,15 +970,22 @@ pub mod response {
         /// `LeaseGrant`, the answer to `AcquireLease` (0x0010).
         #[prost(message, tag = "32")]
         LeaseGrant(super::LeaseGrant),
+        /// The answer to `IssueDekBatch` (0x0020): the pool lease, its material the `DekBatch` (SEAM-15 §3.13
+        /// `{lease_id, items[{dek, wrapped_dek_value}]}`).
+        #[prost(message, tag = "48")]
+        DekBatchGrant(super::LeaseGrant),
+        /// The answer to `UnwrapDeks` (0x0021): one outcome per item, in request order.
+        #[prost(message, tag = "49")]
+        UnwrappedDeks(super::UnwrapDeksResult),
     }
 }
 
 impl Response {
-    /// The lease grant, if this is one.
+    /// The lease grant, if this is the answer to `AcquireLease`.
     pub fn lease_grant(&self) -> Option<&LeaseGrant> {
         match &self.body {
             Some(response::Body::LeaseGrant(g)) => Some(g),
-            None => None,
+            _ => None,
         }
     }
 
@@ -938,13 +993,36 @@ impl Response {
     pub fn lease_grant_mut(&mut self) -> Option<&mut LeaseGrant> {
         match &mut self.body {
             Some(response::Body::LeaseGrant(g)) => Some(g),
-            None => None,
+            _ => None,
         }
     }
 
-    /// Whether the body carries lease material (and so travels as a `SECRET_BODY` frame).
+    /// The pool lease of an `IssueDekBatch` answer, mutably (to take its DEKs).
+    pub fn dek_batch_grant_mut(&mut self) -> Option<&mut LeaseGrant> {
+        match &mut self.body {
+            Some(response::Body::DekBatchGrant(g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The outcomes of an `UnwrapDeks` answer, mutably (to take their DEKs).
+    pub fn unwrapped_deks_mut(&mut self) -> Option<&mut UnwrapDeksResult> {
+        match &mut self.body {
+            Some(response::Body::UnwrappedDeks(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Whether the body carries key material (and so travels as a `SECRET_BODY` frame): a grant's material, or at
+    /// least one unwrapped DEK.
     pub fn carries_material(&self) -> bool {
-        self.lease_grant().is_some_and(|g| g.material.is_some())
+        match &self.body {
+            Some(response::Body::LeaseGrant(g) | response::Body::DekBatchGrant(g)) => {
+                g.material.is_some()
+            }
+            Some(response::Body::UnwrappedDeks(r)) => r.items.iter().any(UnwrappedDek::is_dek),
+            None => false,
+        }
     }
 }
 
@@ -969,6 +1047,14 @@ impl Body for Response {
                 ensure(ok, "body")?;
                 g.check()
             }
+            Some(response::Body::DekBatchGrant(g)) => {
+                ensure(ok, "body")?;
+                g.check_dek_batch()
+            }
+            Some(response::Body::UnwrappedDeks(r)) => {
+                ensure(ok, "body")?;
+                r.check()
+            }
         }
     }
 
@@ -979,6 +1065,16 @@ impl Body for Response {
             && let Some(material) = singular_field(grant, LEASE_GRANT_MATERIAL_TAG)?
         {
             scan(material, &[])?;
+        }
+        // the same for a DEK batch (material → batch → each item) and for each unwrapped DEK
+        if let Some(grant) = singular_field(body, DEK_BATCH_GRANT_TAG)?
+            && let Some(material) = singular_field(grant, LEASE_GRANT_MATERIAL_TAG)?
+            && let Some(batch) = singular_field(material, MATERIAL_DEK_BATCH_TAG)?
+        {
+            scan_items(batch)?;
+        }
+        if let Some(result) = singular_field(body, UNWRAPPED_DEKS_TAG)? {
+            scan_items(result)?;
         }
         Ok(())
     }
@@ -1136,6 +1232,180 @@ impl Body for AcquireLease {
     }
 }
 
+/// `IssueDekBatch` (method 0x0020, SEAM-15 §3.13 `{domain, bep, suite, count ≤ 256}`): pool DEKs for one bucket
+/// encryption profile. Not idempotent: a retry yields a new batch. The operations are `WRAP` and the mode is
+/// `prewrapped-pool` by definition; the KMS picks the current version and clamps the pool lease to its policy.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct IssueDekBatch {
+    /// `KeyDomain`, the 50-byte embedded DM-CBE form; a purpose bound to a security domain (`object-record`).
+    #[prost(bytes = "vec", tag = "1")]
+    pub domain: Vec<u8>,
+    /// 16-byte `BucketEncryptionProfileId` every wrap context of the batch binds.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bep: Vec<u8>,
+    /// Record encryption suite code (`ReprTag.code`); never 0x0000 or `none` (0x0201).
+    #[prost(uint32, tag = "3")]
+    pub suite: u32,
+    /// DEKs asked for, 1..=256.
+    #[prost(uint32, tag = "4")]
+    pub count: u32,
+}
+
+impl IssueDekBatch {
+    /// A request from the typed values (checked when encoded).
+    pub fn new(
+        domain: &KeyDomain,
+        bep: BucketEncryptionProfileId,
+        suite: u16,
+        count: u16,
+    ) -> IssueDekBatch {
+        IssueDekBatch {
+            domain: cbe_bytes(domain),
+            bep: bep.as_bytes().to_vec(),
+            suite: u32::from(suite),
+            count: u32::from(count),
+        }
+    }
+
+    /// The key domain.
+    ///
+    /// # Errors
+    /// `Field("domain")`.
+    pub fn domain(&self) -> Result<KeyDomain, FrameError> {
+        cbe_exact(&self.domain).map_err(|_| field("domain"))
+    }
+
+    /// The bucket encryption profile.
+    ///
+    /// # Errors
+    /// `Field("bep")`.
+    pub fn bep(&self) -> Result<BucketEncryptionProfileId, FrameError> {
+        id16(&self.bep, BucketEncryptionProfileId::from_bytes, "bep")
+    }
+
+    /// The suite code.
+    ///
+    /// # Errors
+    /// `Field("suite")`.
+    pub fn suite(&self) -> Result<u16, FrameError> {
+        u16::try_from(self.suite)
+            .ok()
+            .filter(|s| !matches!(*s, SUITE_INVALID | SUITE_NONE))
+            .ok_or(field("suite"))
+    }
+
+    /// The count.
+    ///
+    /// # Errors
+    /// `Field("count")`.
+    pub fn count(&self) -> Result<u16, FrameError> {
+        u16::try_from(self.count)
+            .ok()
+            .filter(|c| *c != 0 && u32::from(*c) <= MAX_BATCH_HARD)
+            .ok_or(field("count"))
+    }
+}
+
+/// A purpose whose envelopes bind a BEP and a security domain and that wraps DEKs (SEAM-15 §3.4; `object-record`):
+/// the only purposes pool batches and remote unwraps serve (SEAM-22 §3.10).
+fn pool_purpose(purpose: KeyPurpose, op: KeyOps) -> bool {
+    !purpose.is_namespace_wide() && purpose.ops().contains(op)
+}
+
+impl Body for IssueDekBatch {
+    fn check(&self) -> Result<(), FrameError> {
+        // SEAM-15 INV-KEY-25: an unknown purpose, a `none` suite or a count out of bounds is refused before any key
+        // is issued; SEAM-15 INV-KEY-01: a `none` bucket never asks for payload keys.
+        ensure(
+            pool_purpose(self.domain()?.purpose(), KeyOps::WRAP),
+            "domain",
+        )?;
+        self.bep()?;
+        self.suite()?;
+        self.count()?;
+        Ok(())
+    }
+}
+
+/// `UnwrapDeks` (method 0x0021, SEAM-15 §3.13 `{domain, items[≤64]{bep, key_context[40], wrapped_dek_value,
+/// record_id}}`). Safe to repeat. The KMS checks each item against its own records (SEAM-22 §3.10 "Remote unwrap");
+/// this codec checks only the fixed sizes, so an item's malformed envelope is that item's refusal, not the request's.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct UnwrapDeks {
+    /// `KeyDomain`, the 50-byte embedded DM-CBE form; a purpose bound to a security domain (`object-record`).
+    #[prost(bytes = "vec", tag = "1")]
+    pub domain: Vec<u8>,
+    /// 1..=64 items, in order.
+    #[prost(message, repeated, tag = "2")]
+    pub items: Vec<UnwrapItem>,
+}
+
+/// One `UnwrapDeks` item: the record's envelope as the client read it.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct UnwrapItem {
+    /// 16-byte `BucketEncryptionProfileId` the client names.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bep: Vec<u8>,
+    /// The record's KEY_CONTEXT value, 40 bytes (SEAM-15 §3.7.1).
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_context: Vec<u8>,
+    /// The record's WRAPPED_DEK value (SEAM-15 §3.7.1, §3.7.4), 1..=512 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub wrapped_dek_value: Vec<u8>,
+    /// 16-byte `RecordId` of the record (carried for the KMS audit record).
+    #[prost(bytes = "vec", tag = "4")]
+    pub record_id: Vec<u8>,
+}
+
+impl UnwrapDeks {
+    /// The key domain.
+    ///
+    /// # Errors
+    /// `Field("domain")`.
+    pub fn domain(&self) -> Result<KeyDomain, FrameError> {
+        cbe_exact(&self.domain).map_err(|_| field("domain"))
+    }
+}
+
+impl UnwrapItem {
+    /// The item's typed values: BEP, KEY_CONTEXT, WRAPPED_DEK value, record ID.
+    ///
+    /// # Errors
+    /// The first field out of bounds.
+    #[allow(clippy::type_complexity)]
+    pub fn parts(
+        &self,
+    ) -> Result<(BucketEncryptionProfileId, [u8; 40], &[u8], RecordId), FrameError> {
+        let bep = id16(&self.bep, BucketEncryptionProfileId::from_bytes, "item.bep")?;
+        let kc = <[u8; 40]>::try_from(self.key_context.as_slice())
+            .map_err(|_| field("item.key_context"))?;
+        ensure(
+            !self.wrapped_dek_value.is_empty()
+                && self.wrapped_dek_value.len() <= MAX_WRAPPED_DEK_VALUE,
+            "item.wrapped_dek_value",
+        )?;
+        let record = id16(&self.record_id, RecordId::from_bytes, "item.record_id")?;
+        Ok((bep, kc, &self.wrapped_dek_value, record))
+    }
+}
+
+impl Body for UnwrapDeks {
+    const REPEATED: &'static [u32] = &[2];
+
+    fn check(&self) -> Result<(), FrameError> {
+        ensure(
+            pool_purpose(self.domain()?.purpose(), KeyOps::UNWRAP),
+            "domain",
+        )?;
+        ensure(
+            !self.items.is_empty()
+                && u32::try_from(self.items.len()).is_ok_and(|n| n <= MAX_UNWRAP_BATCH_HARD),
+            "items",
+        )?;
+        self.items.iter().try_for_each(|i| i.parts().map(|_| ()))
+    }
+}
+
 /// `Recipient`: the recipient evidence a grant is bound to; equal to the session's mTLS identity (SEAM-15 §3.11.1).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Recipient {
@@ -1188,8 +1458,8 @@ impl Recipient {
 #[derive(::prost::Message)]
 #[prost(skip_debug)]
 pub struct Material {
-    /// The material; fields 2 (`DekBatch`) and 3 (`PublicKeySet`) are reserved for their methods.
-    #[prost(oneof = "material::Kind", tags = "1")]
+    /// The material; field 3 (`PublicKeySet`) is reserved for its method.
+    #[prost(oneof = "material::Kind", tags = "1, 2")]
     pub kind: Option<material::Kind>,
     /// [`MATERIAL_CHANNEL_ONLY`]; [`MATERIAL_SEALED_TO_RECIPIENT`] is refused by baseline builds.
     #[prost(uint32, tag = "4")]
@@ -1205,14 +1475,19 @@ pub mod material {
         /// A leased working key: 32 bytes, or 48 for `manifest-auth`.
         #[prost(bytes = "vec", tag = "1")]
         WorkingKey(Vec<u8>),
+        /// The pool DEKs of an `IssueDekBatch` answer.
+        #[prost(message, tag = "2")]
+        DekBatch(super::DekBatch),
     }
 
     impl Drop for Kind {
         fn drop(&mut self) {
             // SEAM-15 INV-KEY-12: every copy of a working key this codec decoded is wiped when it is dropped,
-            // including on a refused body and an error path.
+            // including on a refused body and an error path. A batch's DEKs are views of a buffer wiped when the
+            // last view drops (`DekItem`).
             match self {
                 Kind::WorkingKey(k) => zeroize::Zeroize::zeroize(k),
+                Kind::DekBatch(_) => {}
             }
         }
     }
@@ -1222,8 +1497,130 @@ pub mod material {
             // SEAM-15 INV-KEY-27: key bytes never reach a log; the length only.
             match self {
                 Kind::WorkingKey(k) => write!(f, "WorkingKey({} bytes)", k.len()),
+                Kind::DekBatch(b) => write!(f, "DekBatch({} items)", b.items.len()),
             }
         }
+    }
+}
+
+/// `DekBatch`: the pool DEKs of an `IssueDekBatch` answer, in order (SEAM-15 §3.13).
+#[derive(::prost::Message)]
+#[prost(skip_debug)]
+pub struct DekBatch {
+    /// 1..=256 items.
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<DekItem>,
+}
+
+/// One pool DEK and its WRAPPED_DEK value. Not `Clone`; `dek` is a view of a buffer that is wiped when its last view
+/// is dropped (decoded from the wiped frame source, or built with [`wiped_bytes`]), and `Debug` never prints it.
+#[derive(::prost::Message)]
+#[prost(skip_debug)]
+pub struct DekItem {
+    /// The DEK, 32 bytes.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub dek: bytes::Bytes,
+    /// Its WRAPPED_DEK value (SEAM-15 §3.7.1): `aes256-kwp-ctx-v1` under the pool lease's key, `RELEASE_MODE`
+    /// `prewrapped-pool`. Not secret.
+    #[prost(bytes = "vec", tag = "2")]
+    pub wrapped_dek_value: Vec<u8>,
+}
+
+impl fmt::Debug for DekBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-15 INV-KEY-27: the count only
+        write!(f, "DekBatch({} items)", self.items.len())
+    }
+}
+
+impl fmt::Debug for DekItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-15 INV-KEY-27: never a DEK byte
+        f.debug_struct("DekItem")
+            .field("dek", &format_args!("<{} bytes>", self.dek.len()))
+            .field("wrapped_dek_value", &self.wrapped_dek_value.len())
+            .finish()
+    }
+}
+
+/// The answer to `UnwrapDeks` (SEAM-15 §3.13 `{items[{dek or status}]}`): one outcome per item, in request order.
+#[derive(::prost::Message)]
+#[prost(skip_debug)]
+pub struct UnwrapDeksResult {
+    /// 1..=64 outcomes.
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<UnwrappedDek>,
+}
+
+/// One `UnwrapDeks` outcome: the DEK, or the item's refusal status.
+#[derive(::prost::Message)]
+#[prost(skip_debug)]
+pub struct UnwrappedDek {
+    /// The outcome.
+    #[prost(oneof = "unwrapped_dek::Outcome", tags = "1, 2")]
+    pub outcome: Option<unwrapped_dek::Outcome>,
+}
+
+/// `UnwrappedDek.outcome`.
+pub mod unwrapped_dek {
+    /// The DEK (a view of a wiped buffer, as `DekItem.dek`) or the item's `KeyStatus` (never OK).
+    #[derive(::prost::Oneof)]
+    #[prost(skip_debug)]
+    pub enum Outcome {
+        /// The DEK, 32 bytes.
+        #[prost(bytes = "bytes", tag = "1")]
+        Dek(bytes::Bytes),
+        /// The item's refusal (`KeyStatus` code, not OK).
+        #[prost(uint32, tag = "2")]
+        Status(u32),
+    }
+}
+
+impl UnwrappedDek {
+    /// Whether this outcome is a DEK.
+    pub fn is_dek(&self) -> bool {
+        matches!(self.outcome, Some(unwrapped_dek::Outcome::Dek(_)))
+    }
+}
+
+impl fmt::Debug for UnwrapDeksResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(&self.items).finish()
+    }
+}
+
+impl fmt::Debug for UnwrappedDek {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-15 INV-KEY-27: never a DEK byte
+        match &self.outcome {
+            Some(unwrapped_dek::Outcome::Dek(d)) => write!(f, "Dek(<{} bytes>)", d.len()),
+            Some(unwrapped_dek::Outcome::Status(s)) => write!(f, "Status({s})"),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+impl UnwrapDeksResult {
+    fn check(&self) -> Result<(), FrameError> {
+        ensure(
+            !self.items.is_empty()
+                && u32::try_from(self.items.len()).is_ok_and(|n| n <= MAX_UNWRAP_BATCH_HARD),
+            "items",
+        )?;
+        for item in &self.items {
+            match &item.outcome {
+                Some(unwrapped_dek::Outcome::Dek(d)) => ensure(d.len() == DEK_LEN, "item.dek")?,
+                Some(unwrapped_dek::Outcome::Status(s)) => ensure(
+                    u8::try_from(*s)
+                        .ok()
+                        .and_then(KeyStatus::from_code)
+                        .is_some_and(|st| st != KeyStatus::Ok),
+                    "item.status",
+                )?,
+                None => return Err(field("item.outcome")),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1327,12 +1724,37 @@ impl LeaseGrant {
     pub fn take_working_key(&mut self) -> Option<Zeroizing<Vec<u8>>> {
         match self.material.as_mut()?.kind.as_mut()? {
             material::Kind::WorkingKey(k) => Some(Zeroizing::new(core::mem::take(k))),
+            material::Kind::DekBatch(_) => None,
         }
+    }
+
+    /// Moves a pool batch's items out (the caller copies each DEK into its locked arena and drops the item, whose
+    /// buffer is then wiped), leaving the grant without them.
+    pub fn take_dek_batch(&mut self) -> Option<Vec<DekItem>> {
+        match self.material.as_mut()?.kind.as_mut()? {
+            material::Kind::DekBatch(b) => Some(core::mem::take(&mut b.items)),
+            material::Kind::WorkingKey(_) => None,
+        }
+    }
+
+    /// The rules of an `IssueDekBatch` answer (SEAM-15 §3.13, SEAM-22 §3.10 "Pool batches"): a grant as
+    /// [`Body::check`] accepts it, except that it is `prewrapped-pool` with ops `WRAP` on an `Active` version, a
+    /// purpose bound to a security domain, and its material is a `DekBatch` of 1..=256 items, each a 32-byte DEK and a
+    /// WRAPPED_DEK value that decodes, uses `aes256-kwp-ctx-v1` (the v1 writer's algorithm, SEAM-15 §3.7.3) under the
+    /// grant's own key version, and says `prewrapped-pool`.
+    fn check_dek_batch(&self) -> Result<(), FrameError> {
+        self.check_fields(true)
     }
 }
 
 impl Body for LeaseGrant {
     fn check(&self) -> Result<(), FrameError> {
+        self.check_fields(false)
+    }
+}
+
+impl LeaseGrant {
+    fn check_fields(&self, dek_batch: bool) -> Result<(), FrameError> {
         self.lease_id()?;
         let purpose = self.key_ref()?.domain().purpose();
         let ops = purpose_ops(self.ops, purpose, "ops")?;
@@ -1359,11 +1781,48 @@ impl Body for LeaseGrant {
             }
             _ => return Err(field("version_state")),
         }
+        if dek_batch {
+            let key = self.key_ref()?;
+            ensure(
+                mode == ReleaseMode::PrewrappedPool
+                    && ops == KeyOps::WRAP
+                    && self.version_state == VERSION_STATE_ACTIVE
+                    && pool_purpose(purpose, KeyOps::WRAP),
+                "mode",
+            )?;
+            let m = self.material.as_ref().ok_or(field("material"))?;
+            let Some(material::Kind::DekBatch(batch)) = &m.kind else {
+                return Err(field("material"));
+            };
+            ensure(
+                m.material_protection == MATERIAL_CHANNEL_ONLY,
+                "material_protection",
+            )?;
+            ensure(
+                !batch.items.is_empty()
+                    && u32::try_from(batch.items.len()).is_ok_and(|n| n <= MAX_BATCH_HARD),
+                "material.items",
+            )?;
+            for item in &batch.items {
+                ensure(item.dek.len() == DEK_LEN, "material.item.dek")?;
+                // SEAM-15 INV-KEY-25: every envelope decodes strictly and names the leased key version (INV-KEY-14)
+                let wd = WrappedDek::from_bytes(&item.wrapped_dek_value)
+                    .map_err(|_| field("material.item.wrapped_dek_value"))?;
+                ensure(
+                    wd.wrap_alg == WrapAlg::Aes256KwpCtxV1
+                        && wd.key_id == *key.key_id()
+                        && wd.key_version == key.version()
+                        && wd.release_mode == ReleaseMode::PrewrappedPool,
+                    "material.item.wrapped_dek_value",
+                )?;
+            }
+            return self.check_audit_ref();
+        }
         match (mode, &self.material) {
             (ReleaseMode::LeasedWorkingKey, Some(m)) => {
                 let len = match &m.kind {
                     Some(material::Kind::WorkingKey(k)) => k.len(),
-                    None => return Err(field("material")),
+                    Some(material::Kind::DekBatch(_)) | None => return Err(field("material")),
                 };
                 ensure(working_key_len(purpose) == Some(len), "material")?;
                 // SEAM-15 INV-KEY-25: SEALED_TO_RECIPIENT is a confidential-layer reservation; baseline refuses it.
@@ -1377,6 +1836,10 @@ impl Body for LeaseGrant {
             (_, Some(_)) => return Err(field("material")),
             (_, None) => {}
         }
+        self.check_audit_ref()
+    }
+
+    fn check_audit_ref(&self) -> Result<(), FrameError> {
         id16(
             &self.audit_ref,
             |b| {

@@ -9,6 +9,7 @@
 pub const SEAM_VERSION: &str = "1.0";
 
 pub mod allow_all;
+pub mod audit_codes;
 pub mod audit_kinds;
 pub mod benchmark;
 pub mod ci;
@@ -215,9 +216,11 @@ pub fn run(args: &[String]) -> Result<bool> {
             None => secrets::run_gate(&root, "origin/main"),
         },
         Some("codegen") => codegen::run(&root, has("--check")),
-        Some("consumers") => match args.get(1) {
-            Some(s) => consumers::run(&root, s),
-            None => bail!("consumers needs a SYMBOL"),
+        Some("consumers") => match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("--since"), Some(rev)) => consumers::run_since(&root, rev),
+            (Some("--since"), None) => bail!("consumers --since needs a REV"),
+            (Some(s), _) => consumers::run(&root, s),
+            (None, _) => bail!("consumers needs a SYMBOL or --since REV"),
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
@@ -355,10 +358,21 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("ci") => {
             // CT-WS-67: a step selection; an unknown name or both flags exit 2 with the valid names
             let only = ci::only_args(args)?;
-            let select = ci::without(
-                ci::resolve(&only, has("--preflight"), has("--all"))?,
-                &ci::skip_args(args)?,
-            )?;
+            let mut select = ci::resolve(&only, has("--preflight"), has("--all"))?;
+            if has("--preflight") {
+                // XO ruling (b), 13 Nov 2026: a change to a manifest, the lockfile or the layer table also runs
+                // check-layers, which the static set leaves out for its cost
+                let base = flag(args, "--base").unwrap_or_else(|| "origin/main".into());
+                let touched = ci::layers_touched(&ci::changed_files(&root, &base));
+                if touched {
+                    eprintln!(
+                        "ci: --preflight adds check-layers: the change touches a Cargo.toml, Cargo.lock or \
+                         schemas/workspace/layers.toml"
+                    );
+                }
+                select = ci::with_layers(select, touched);
+            }
+            let select = ci::without(select, &ci::skip_args(args)?)?;
             ci::run(
                 &root,
                 &ci::Opts {

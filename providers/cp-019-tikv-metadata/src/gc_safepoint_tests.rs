@@ -384,3 +384,144 @@ fn g2_deny_a_commit_with_no_timestamp_waits_for_every_writer() {
     assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
     drop(w);
 }
+
+/// (S4.2 C1) A namespace registration's row: Active, owned by the namespace, held by the broker instance, protecting
+/// the start timestamp until physical(t) + ttl with the same hard bound; it round-trips through the lease codec.
+/// DENY: a start timestamp at or below the SafePoint is MD_SNAPSHOT_TOO_OLD; a zero ttl or a broker kind is refused.
+#[test]
+fn s42_c1_namespace_lease_row_protects_its_start_timestamp() {
+    let holder = InstanceRef {
+        instance_id: vec![7; 16],
+        generation: 1,
+    };
+    let t = (5_000u64 << 18) | 3;
+    let row = namespace_lease(
+        [9; 16],
+        &[1; 16],
+        &[2; 16],
+        LeaseKind::SnapshotInventory,
+        t,
+        t - 1,
+        60_000,
+        holder.clone(),
+    )
+    .unwrap();
+    assert_eq!(row.owner_scope, OwnerScopeKind::Namespace as i32);
+    assert_eq!(
+        (row.owner_tenant.as_slice(), row.owner_namespace.as_slice()),
+        (&[1u8; 16][..], &[2u8; 16][..])
+    );
+    assert_eq!((row.protected_ts, row.registered_ts), (t, t));
+    assert_eq!(row.expires_at_tso_ms, 65_000);
+    assert_eq!(row.max_until_tso_ms, 65_000);
+    assert_eq!(row.lease_state().unwrap(), LeaseState::Active);
+    let key = dg::lease_key(&[9; 16]).unwrap();
+    let (back, rev) = dg::decode_lease(&key, &dg::encode_record(&key, &row, 1).unwrap()).unwrap();
+    assert_eq!((back, rev), (row, 1));
+    // DENY
+    for sp in [t, t + 1] {
+        let e = namespace_lease(
+            [9; 16],
+            &[1; 16],
+            &[2; 16],
+            LeaseKind::SnapshotInventory,
+            t,
+            sp,
+            60_000,
+            holder.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), md::MD_SNAPSHOT_TOO_OLD);
+    }
+    for (kind, ttl) in [
+        (LeaseKind::SnapshotInventory, 0),
+        (LeaseKind::BrokerInstance, 60_000),
+    ] {
+        assert!(
+            namespace_lease([9; 16], &[1; 16], &[2; 16], kind, t, 0, ttl, holder.clone()).is_err(),
+            "{kind:?} ttl {ttl}"
+        );
+    }
+}
+
+/// (S4.2 C1) ALLOW: the holder releases its own namespace's lease. DENY: another namespace's, another tenant's,
+/// another holder's, and the deployment-owned broker lease are not releasable.
+#[test]
+fn s42_c1_only_the_holder_releases_its_own_namespace_lease() {
+    let holder = InstanceRef {
+        instance_id: vec![7; 16],
+        generation: 1,
+    };
+    let other = InstanceRef {
+        instance_id: vec![8; 16],
+        generation: 1,
+    };
+    let row = namespace_lease(
+        [9; 16],
+        &[1; 16],
+        &[2; 16],
+        LeaseKind::SnapshotInventory,
+        10 << 18,
+        0,
+        60_000,
+        holder.clone(),
+    )
+    .unwrap();
+    assert!(releasable(&row, &[1; 16], &[2; 16], &holder));
+    assert!(!releasable(&row, &[1; 16], &[3; 16], &holder));
+    assert!(!releasable(&row, &[4; 16], &[2; 16], &holder));
+    assert!(!releasable(&row, &[1; 16], &[2; 16], &other));
+    let broker = ProtectedTimestampLease {
+        owner_scope: OwnerScopeKind::Deployment as i32,
+        owner_tenant: Vec::new(),
+        owner_namespace: Vec::new(),
+        ..row
+    };
+    assert!(!releasable(&broker, &[1; 16], &[2; 16], &holder));
+}
+
+/// A drain of a policy change committed at 400 under a 300 ms deadline, after one writer that read at 300 ended with
+/// `held` undetermined.
+fn drain_after_undetermined(held: &[[u8; 16]]) -> Result<(), MdError> {
+    let l = lease();
+    current(&l);
+    let w = writer(&l, Some(300));
+    for c in held {
+        w.undetermined(*c);
+    }
+    drop(w);
+    rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(300)))
+}
+
+/// KMS 2e (ii-a2), pilot review M1 of #2231: red before the fix (MD_DEADLINE, XO 13 November 2026), green under
+/// nv-stx5's SEAM-03 ruling (a). A self-marked commit with no marker (the NamespaceProfileAdmin 0xC0 append; the
+/// ClusterBootstrap latch) writes no publication marker, so no reconcile ever settles it: the one `commit_settled`
+/// caller is object-io's publication reconcile, which reads markers. DENY: an undetermined self-marked commit does not
+/// hold a later policy change's drain. PRESERVE: a publication's undetermined commit still holds it (G2, OD-IO-05).
+#[test]
+fn kms2e_an_undetermined_self_marked_commit_does_not_hold_a_later_drain() {
+    use nv_stx_metadata::authority::MarkerPut;
+    use nv_stx_metadata::records::publication::PublicationMarker;
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x5C; 16]).unwrap();
+    let held = crate::authority::drain_held(&[], Some(&commit));
+    let r = drain_after_undetermined(&held);
+    assert!(
+        r.is_ok(),
+        "a later policy change's drain is held by an undetermined self-marked commit nothing settles: {:?}",
+        r.map_err(|e| e.code())
+    );
+    // PRESERVE: a publication, marker and all
+    let marker = MarkerPut::standalone(PublicationMarker {
+        commit_id: vec![0x44; 16],
+        outcome: 1,
+        bucket_id: vec![3; 16],
+        key: b"k".to_vec(),
+        generation: vec![0x45; 16],
+        expires_after_ns: 0,
+    })
+    .unwrap();
+    let held = crate::authority::drain_held(&[marker], None);
+    assert_eq!(held, vec![[0x44; 16]]);
+    let e = drain_after_undetermined(&held).unwrap_err();
+    assert_eq!(e.code(), md::MD_DEADLINE);
+}

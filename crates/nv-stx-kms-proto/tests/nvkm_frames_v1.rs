@@ -226,6 +226,69 @@ fn lease_material_is_redacted_moved_out_and_flagged_secret() {
     );
 }
 
+/// Slice 2a, SEAM-15 INV-KEY-12, INV-KEY-27: a DEK batch and an unwrap answer travel as `SECRET_BODY`, print no DEK
+/// byte, and give their DEKs up once (moved out of the grant); an unwrap answer with only refusals carries no
+/// material. The typed request accessors return the golden values.
+#[test]
+fn dek_batches_and_unwrapped_deks_are_redacted_moved_out_and_flagged_secret() {
+    let mut msg = decoded("response-dek-batch-grant");
+    assert!(msg.carries_material());
+    let shown = format!("{msg:?}");
+    assert!(shown.contains("DekBatch(2 items)"), "{shown}");
+    assert!(
+        !shown.contains("77, 77") && !shown.contains("78, 78"),
+        "DEK bytes printed: {shown}"
+    );
+    let Message::Response(r) = &mut msg else {
+        panic!()
+    };
+    let items = r.dek_batch_grant_mut().unwrap().take_dek_batch().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].dek.as_ref(), &[0x4D; 32]);
+    assert_eq!(items[1].dek.as_ref(), &[0x4E; 32]);
+    assert!(!format!("{:?}", items[0]).contains("77, 77"));
+    assert!(
+        r.dek_batch_grant_mut()
+            .unwrap()
+            .take_dek_batch()
+            .unwrap()
+            .is_empty()
+    );
+    // the emptied batch is refused on re-encode
+    assert_eq!(
+        encode_frame(1, &msg, DEFAULT_MAX_BODY).unwrap_err(),
+        FrameError::Field("material.items")
+    );
+
+    let msg = decoded("response-unwrapped-deks");
+    assert!(msg.carries_material());
+    let shown = format!("{msg:?}");
+    assert!(
+        shown.contains("Dek(<32 bytes>)") && shown.contains("Status(15)"),
+        "{shown}"
+    );
+    assert!(!shown.contains("77, 77"), "DEK bytes printed: {shown}");
+    assert!(!decoded("response-unwrapped-deks-all-refused").carries_material());
+
+    let Message::Request(req) = decoded("request-issue-dek-batch") else {
+        panic!()
+    };
+    let Some(request::Body::IssueDekBatch(b)) = &req.body else {
+        panic!()
+    };
+    assert_eq!(b.domain().unwrap().purpose(), KeyPurpose::ObjectRecord);
+    assert_eq!((b.suite().unwrap(), b.count().unwrap()), (0x0202, 2));
+    let Message::Request(req) = decoded("request-unwrap-deks") else {
+        panic!()
+    };
+    let Some(request::Body::UnwrapDeks(u)) = &req.body else {
+        panic!()
+    };
+    assert_eq!(u.items.len(), 2);
+    let (_, kc, wd, _) = u.items[1].parts().unwrap();
+    assert_eq!((kc.len(), wd), (40, &[0u8][..]));
+}
+
 #[test]
 fn acquire_lease_carries_the_existing_typed_values() {
     let scope = NamespaceScope {
