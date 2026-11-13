@@ -216,7 +216,7 @@ impl RecordSealer for Cp011Sealer {
             .map_err(|_| refuse(err::ERR_DEPENDENCY_UNAVAILABLE))?;
         header.encryption_code = SUITE.code;
         header.encryption_version = SUITE.version;
-        // SEAM-04 §3.9: KEY_CONTEXT is critical and in the AAD; the AAD is taken with it, before the unbound TLVs
+        // KEY_CONTEXT is critical and in the AAD; the AAD is taken with it, before the unbound TLVs (SEAM-04 §3.9)
         header.tlvs.push(Tlv {
             typ: TLV_KEY_CONTEXT,
             flags: TLV_CRITICAL | TLV_IN_AAD,
