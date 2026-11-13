@@ -109,6 +109,11 @@ enum PrincipalKind {
 message IdempotencyBinding {
   bytes key_fingerprint = 1;
   bytes binding_digest = 2;
+  // The SEAM-18 idempotency_digest: SHA-256(principal_id (16 bytes) || Idempotency-Key bytes), exactly 32 bytes when
+  // present, else the request is refused. Computed by the agent at intake and filled by the agent on the route dispatch
+  // and the inner hop; a handler setting it is refused. Copied verbatim into the audit event's field 15; never a
+  // deduplication key or an authority input (deduplication stays on binding_digest).
+  bytes actor_key_digest = 3;
 }
 
 // The handler's answer, handler -> host.

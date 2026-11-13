@@ -36,6 +36,7 @@ PRINCIPAL = bytes(range(0xA1, 0xB1))   # a PrincipalId 0xA1..0xB0
 CREDENTIAL = bytes(range(0xC1, 0xD1))  # a CredentialId 0xC1..0xD0
 FP = bytes(range(0xE1, 0xE9))          # an 8-byte key fingerprint 0xE1..0xE8
 DIGEST = bytes(range(0x01, 0x21))      # a 32-byte binding digest 0x01..0x20
+AKD = bytes(range(0x31, 0x52))[:33]    # actor_key_digest bytes 0x31..0x51 (32 of them in the ok case)
 AUTH_NODE, AUTH_CLUSTER, AUTH_CONSOLE = 1, 2, 3
 P_LOCAL_USER, P_SERVICE_ACCOUNT = 1, 2
 
@@ -94,9 +95,9 @@ def principal_body(pid=PRINCIPAL, kind=P_LOCAL_USER, home=TENANT, cred=CREDENTIA
             + (b"" if auth is None else f_msg(6, auth)))
 
 
-def idem_body(fp=FP, digest=DIGEST):
-    """An IdempotencyBinding's fields: 1 key_fingerprint, 2 binding_digest."""
-    return f_bytes(1, fp) + f_bytes(2, digest)
+def idem_body(fp=FP, digest=DIGEST, akd=b""):
+    """An IdempotencyBinding's fields: 1 key_fingerprint, 2 binding_digest, 3 actor_key_digest (empty = absent)."""
+    return f_bytes(1, fp) + f_bytes(2, digest) + f_bytes(3, akd)
 
 
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
@@ -188,6 +189,13 @@ CASES = [
      caller(idem=idem_body(digest=DIGEST[:31]))),
     ("req-idem-digest-zero", "request", "reject", "a binding digest all zero",
      caller(idem=idem_body(digest=bytes(32)))),
+    ("req-idem-actor-key-digest", "request", "ok",
+     "req-caller plus a 32-byte actor_key_digest (SEAM-18 idempotency_digest, agent-filled)",
+     caller(idem=idem_body(akd=AKD[:32]))),
+    ("req-idem-actor-key-digest-31", "request", "reject", "a 31-byte actor_key_digest",
+     caller(idem=idem_body(akd=AKD[:31]))),
+    ("req-idem-actor-key-digest-33", "request", "reject", "a 33-byte actor_key_digest",
+     caller(idem=idem_body(akd=AKD[:33]))),
     ("req-truncated", "request", "reject", "operation's length prefix 42 with 3 bytes left: malformed",
      f_bytes(1, RID) + key(2, 2) + varint(42) + b"a.b"),
     ("resp-200", "response", "ok", "status 200, 7-byte body, revision 3", response()),
