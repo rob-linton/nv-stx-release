@@ -516,7 +516,7 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         }
         // SEAM-17 INV-MGT-12: (WP-D3-19 task 2, agent owner nv-stx8's ruling of 14 November 2026) the agent's cluster
         // relay treats a ProductDispatch row with an audit_code as a mutation (a key, and a 2xx audit_ref) and one
-        // without as a read; the two must agree, so no mutation passes unaudited and no audited row lacks its key
+        // without as a read; the two must agree, so no keyed row goes unaudited and no audited row lacks its key
         if row.class.kind == "product_dispatch"
             && row.audit_code.is_some() != (row.idempotency == "required")
         {
