@@ -224,6 +224,9 @@ pub(crate) struct Reclaimer {
     /// damaged or unverified): never reclaimed by this process, so their bytes are kept (XO follow-up to the
     /// promotion's review M3; review H2 on 78bda90b7). Every start finds them again: they stay off the replay floor.
     held: Mutex<std::collections::HashSet<[u8; 16]>>,
+    /// C0b (XO ruling, 13 November 2026): namespaces whose start scan quarantined a region ([`Self::hold_orphans`]):
+    /// their sweep takes no row-less record for the life of the process.
+    held_orphans: Mutex<std::collections::HashSet<NamespaceKey>>,
     /// q87 MP2b: the process's one-sync window (`bench_ack::BenchAck`), set once when option (A) or the bench is on;
     /// each pass's low-water mark is lowered to its floor ([`Reclaimer::pass_floor`]).
     window: std::sync::OnceLock<Arc<super::bench_ack::BenchAck>>,
@@ -253,6 +256,7 @@ impl Reclaimer {
             }),
             live: LiveLeases::default(),
             held: Mutex::new(std::collections::HashSet::new()),
+            held_orphans: Mutex::new(std::collections::HashSet::new()),
             window: std::sync::OnceLock::new(),
             trimmed: core::sync::atomic::AtomicU64::new(0),
             trim_held: core::sync::atomic::AtomicU64::new(0),
@@ -276,6 +280,27 @@ impl Reclaimer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(segment)
+    }
+
+    /// C0b (XO ruling, 13 November 2026; q79 C0 review MED): the start's scan of a pool quarantined a region of
+    /// `tenant`/`namespace`'s allocation, such as a carrier this build cannot decode (`PF_FORMAT_UNSUPPORTED`: a newer
+    /// build's OBJECT_META after a rollback) or records reached only by resync after damage. Such a carrier may list
+    /// earlier records on other segments and pools that no scanned meta names and that have no row, so the namespace's
+    /// sweep takes no row-less record for the life of the process. Its `Retiring` rows still reclaim. A later start
+    /// that reads the carrier publishes it with its earlier records intact.
+    pub(crate) fn hold_orphans(&self, tenant: [u8; 16], namespace: [u8; 16]) {
+        self.held_orphans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((tenant, namespace));
+    }
+
+    /// Whether `ns`'s row-less records are held ([`Self::hold_orphans`]).
+    fn holds_orphans(&self, ns: &NamespaceKey) -> bool {
+        self.held_orphans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(ns)
     }
 
     /// (PR-2) The leases of the PUTs and UploadParts in flight: each holds its own from before its first record until
@@ -397,8 +422,13 @@ impl Reclaimer {
             clock,
         } in spaces
         {
-            // a row-less record is an orphan after the same delay, counted from this process's first sighting
-            let orphans = Some(Orphans {
+            // a row-less record is an orphan after the same delay, counted from this process's first sighting; C0b: none
+            // in a namespace whose start scan quarantined a region (`hold_orphans`)
+            let ns = (
+                *ctx.scope().tenant.as_bytes(),
+                *ctx.scope().namespace.as_bytes(),
+            );
+            let orphans = (!self.holds_orphans(&ns)).then_some(Orphans {
                 live: &self.live,
                 clock: &clock,
                 grace_ms: self.delay_ms,
