@@ -91,7 +91,7 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     (68, OTHER),
     // SEAM-25 INV-BIL-24: the S4.7 folder-security operations (WP-D3-07) PutFolderSecurity 69, GetFolderSecurity 70
     // and DeleteFolderSecurity 71 are namespace admin requests, `requests.other` like the identity mappings; the
-    // SEAM-25 §3.7 rows are owed in the docs PR
+    // the SEAM-25 §3.7 rows are owed in the docs PR
     (69, OTHER),
     (70, OTHER),
     (71, OTHER),

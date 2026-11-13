@@ -79,7 +79,7 @@ pub fn ancestor_candidates(prefix: &[u8]) -> Result<Vec<&[u8]>, AncestorRefused>
     for (i, b) in prefix.iter().enumerate().rev() {
         // a strict prefix: the separator is not the prefix's own last byte
         if *b == FOLDER_SEPARATOR && i < last {
-            // SEAM-14 §3.14: at most 64 explicit ancestors, refused past it, never truncated
+            // at most 64 explicit ancestors, refused past it, never truncated (SEAM-14 §3.14)
             if out.len() == MAX_EXPLICIT_ANCESTORS {
                 return Err(AncestorRefused::TooDeep);
             }
