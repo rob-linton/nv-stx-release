@@ -63,6 +63,8 @@ mod meta_host;
 mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
+// WP-D3-17 L2: storage's decision fetched from the agent over agent.svcadmit.local
+mod svcadmit_client;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's

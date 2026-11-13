@@ -343,3 +343,66 @@ fn the_recovery_floor_refuses_the_rebuild_before_the_cut() {
     assert_eq!(files(&d), before);
     assert_eq!(s.read_only(), Some(&ReadOnlyReason::AfterIoError));
 }
+
+/// ALLOW (S2.13 review MED): a dev fault armed before the rebuild still fires after it. The rebuild swaps in a freshly
+/// opened store; the node's armed-failpoint registry handle is carried over, so `delay{300}` at
+/// `mgt.journal.after_append_before_fsync` delays the first mutation after the rebuild (asserted fired: the append
+/// takes at least the delay), and the disarm finds the entry live in the same registry with at least that hit.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn a_dev_fault_armed_before_a_journal_rebuild_still_fires_after_it() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nv_stx_console_proto::envelope::{
+        DevFaultArm, FaultAction, FaultCleanup, FaultDisarmState, FaultLifetime, FaultTarget,
+        FaultTrigger,
+    };
+    use tokio::time::Instant;
+
+    use crate::mgmt::console::faults::{
+        ArmKey, FaultRegistry, MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+    };
+
+    const DELAY_MS: u64 = 300;
+    let d = dirs("dev-fault");
+    let mut s = seeded(&d);
+    let reg = Arc::new(FaultRegistry::default());
+    s.set_failpoints(Arc::clone(&reg));
+    fail_append(&mut s, Fault::AppendTorn);
+    let key = ArmKey {
+        dev_session: [0x62; 16],
+        seq: 1,
+    };
+    let fault = DevFaultArm {
+        seq: std::num::NonZeroU32::MIN,
+        failpoint: MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC.to_owned(),
+        target: FaultTarget {
+            node_id: NodeId::from_bytes(NODE).unwrap(),
+            service: "nv-stx-agent".to_owned(),
+            instance: None,
+        },
+        action: FaultAction::Delay { ms: DELAY_MS },
+        trigger: FaultTrigger::Always,
+        lifetime: FaultLifetime {
+            max_hits: 1_000,
+            expires_ms: 60_000,
+        },
+        cleanup: FaultCleanup::Auto,
+        critical_keys: Vec::new(),
+    };
+    let at = Instant::now();
+    reg.arm(key, fault, at, at + Duration::from_secs(60), at)
+        .unwrap();
+    s.rebuild(&ev()).unwrap();
+    assert!(s.read_only().is_none());
+    let t = std::time::Instant::now();
+    s.append_batch(&[(0x0040, 1, vec![8; 3])]).unwrap();
+    assert!(
+        t.elapsed() >= Duration::from_millis(DELAY_MS),
+        "the fault armed before the rebuild did not fire after it"
+    );
+    let (state, hits) = reg.disarm(&key, Instant::now());
+    assert_eq!(state, FaultDisarmState::Disarmed);
+    assert!(hits >= 1, "{hits}");
+}

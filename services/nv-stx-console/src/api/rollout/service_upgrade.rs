@@ -33,12 +33,10 @@
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::envelope::{ChannelResponse, HttpMethod, RequestHeader};
 use nv_stx_errors::{ErrorCode, con, err};
-use nv_stx_mgmt_api::auth::WarningView;
 use nv_stx_mgmt_api::service_upgrade::{
     SERVICE_UPGRADES_PATH, ServiceUpgradePlanRequest, ServiceUpgradeState, ServiceUpgradeView,
 };
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
-use serde::Deserialize;
 
 use super::super::Console;
 use super::super::channel::HttpOp;
@@ -319,27 +317,24 @@ fn settle(c: &Console, s: &Snapshot, node: &str, started: bool, outcome: Call) {
     }
 }
 
-/// The members of a card answer beyond the view that the console copies: its warnings (INV-CON-50).
-#[derive(Deserialize)]
-struct Warnings {
-    #[serde(default)]
-    warnings: Vec<WarningView>,
-}
-
 /// The card's answer as the service-upgrade view of operation `id` (any operation when `None`) for `target`, with its
 /// warning codes: SEAM-17's rules ([`ServiceUpgradeView::check`]), the operation and the target digest. `None` for
-/// anything else (the card's answer is untrusted).
+/// anything else (the card's answer is untrusted). The warnings are not judged: the card owns their text (SEAM-17
+/// INV-MGT-21), and their codes are copied as received, in order, never acknowledged (SEAM-23 INV-CON-50), so a
+/// different or a second warning never stalls the rollout.
 fn answer_view(
     r: &ChannelResponse,
     id: Option<&str>,
     target: ArtifactDigest,
 ) -> Option<(ServiceUpgradeView, Vec<String>)> {
     let v: ServiceUpgradeView = serde_json::from_slice(body(r)).ok()?;
-    let w: Warnings = serde_json::from_slice(body(r)).ok()?;
     (v.check().is_ok()
         && id.is_none_or(|id| v.upgrade_id.to_text() == id)
         && v.request.staged_artifact_digest == target)
-        .then(|| (v, w.warnings.into_iter().map(|w| w.code).collect()))
+        .then(|| {
+            let codes = v.warnings.iter().map(|w| w.code.clone()).collect();
+            (v, codes)
+        })
 }
 
 /// Step 2: the plan. The operation's ID once the card created it (recorded), else `None` with the rollout settled.

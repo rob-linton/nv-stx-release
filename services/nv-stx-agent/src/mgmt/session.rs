@@ -560,6 +560,9 @@ async fn route<S: AsyncRead + Unpin>(
         };
     }
     // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
+    // KMS 2e (ii-a2): the cluster-only ProductDispatch rows too, fail closed. No route answers before authentication
+    // (SEAM-17 OD-MGT-27), so their planned answer waits for a cluster verifier; until then nothing on this listener,
+    // including a route's existence, is told to a caller this host cannot authenticate
     if matches!(authority, Authority::Cluster) {
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
@@ -690,13 +693,19 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // SEAM-17 INV-MGT-03: a Recovery row is agent.recovery.local's (§3.19; recovery_https is not implemented), so a node
     // session asking for it here is misdirected (421), before any handler; a recovery token never reaches this point
-    if matches!(row.class, RouteClass::Recovery { .. }) {
+    // SEAM-17 INV-MGT-03: so is a row not served at node authority (KMS 2e (ii-a2): today the cluster-only
+    // ProductDispatch rows, agent.mgmt.cluster's), before any handler
+    if matches!(row.class, RouteClass::Recovery { .. }) || !row.authorities.node {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
     }
     // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
     // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
-    // a caller without the row's role learns nothing about the family.
-    if matches!(row.class, RouteClass::Reserved { .. }) {
+    // a caller without the row's role learns nothing about the family. A ProductDispatch row at node authority (none
+    // yet) has no handler either until the agent's dispatch exists, so it answers the same way.
+    if matches!(
+        row.class,
+        RouteClass::Reserved { .. } | RouteClass::ProductDispatch { .. }
+    ) {
         if let Err(r) = require_roles(row, &session, host) {
             return Answer::Refused(r);
         }
@@ -977,6 +986,16 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         .and_then(|r| r.closed_reason(in_development(host)))
     {
         body.data.reasons.push(reason.to_owned());
+    }
+    // WP-D3-17 L1, the same rule: a card holding no device decision says why (attestation never stops the agent)
+    if let Some(reason) = host.attester.as_ref().and_then(|a| a.closed_reason()) {
+        body.data.reasons.push(reason.to_owned());
+    }
+    // WP-D3-17 L2a, the same rule per hosted role: a role without a current service decision, or failing to renew it
+    if let Some(d) = &host.service_decisions {
+        body.data
+            .reasons
+            .extend(d.reasons().into_iter().map(str::to_owned));
     }
     Some(body)
 }

@@ -25,8 +25,101 @@ fn span(svc: SpanService, op: &str, id: Option<&str>, parent: &str, start: u64) 
         calls: None,
         failed: None,
         hook: None,
+        policy_generation: None,
+        quota: None,
         inline: Vec::new(),
     }
+}
+
+/// S2.10 c: a storage Dispatch answered `OUTCOME_UNKNOWN` is `ambiguous`, even when its publication line said OK and
+/// when it left none; a Dispatch answered OK with an OK publication stays `confirmed`.
+#[test]
+fn an_outcome_unknown_dispatch_is_ambiguous() {
+    let lines = |status: &str, publish: bool| {
+        let mut d = span(SpanService::Storage, "put", Some("bb"), "aa", 3);
+        d.status = status.into();
+        let mut v = vec![
+            span(SpanService::Lb, "PutObject", Some("aa"), ROOT_PARENT, 1),
+            span(SpanService::Lb, "exec.dispatch", None, "aa", 2),
+            d,
+        ];
+        if publish {
+            v.push(span(SpanService::Storage, "cp019.publish", None, "bb", 4));
+        }
+        v
+    };
+    for publish in [true, false] {
+        let x = explain(RQ, &lines("OUTCOME_UNKNOWN", publish), &READ);
+        assert_eq!(
+            x.publication,
+            Some(Publication::Ambiguous),
+            "publish line {publish}"
+        );
+        assert!(
+            !x.missing
+                .iter()
+                .any(|(_, r)| *r == GapReason::PublicationUnrecorded)
+        );
+    }
+    let x = explain(RQ, &lines("OK", true), &READ);
+    assert_eq!(x.publication, Some(Publication::Confirmed));
+}
+
+/// S2.10 c: a step's policy generation and a quota reservation's outcome reach the explanation and its JSON; the
+/// quota classes are kind `quota`; a step without them writes `null`.
+#[test]
+fn authz_generation_and_quota_outcome_are_explained() {
+    use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr, StepKind, step_kind};
+    let mut authz = span(SpanService::Lb, "lb.authz", None, "aa", 2);
+    authz.policy_generation = Some(7);
+    let mut quota = span(SpanService::Storage, "kernel.quota.reserve", None, "bb", 4);
+    quota.quota = Some(QuotaOutcome::Reserved.name().into());
+    let x = explain(
+        RQ,
+        &[
+            span(SpanService::Lb, "PutObject", Some("aa"), ROOT_PARENT, 1),
+            authz,
+            span(SpanService::Lb, "exec.dispatch", None, "aa", 3),
+            span(SpanService::Storage, "put", Some("bb"), "aa", 3),
+            quota,
+            span(SpanService::Storage, "cp019.publish", None, "bb", 5),
+        ],
+        &READ,
+    );
+    let step = |op: &str| x.steps.iter().find(|s| s.op == op).unwrap();
+    assert_eq!(step("lb.authz").policy_generation, Some(7));
+    assert_eq!(
+        step("kernel.quota.reserve").quota.as_deref(),
+        Some("reserved")
+    );
+    assert_eq!(step("kernel.quota.reserve").kind, Some(StepKind::Quota));
+    for op in [
+        "cp019.quota_ceiling",
+        "cp019.quota_reserve",
+        "cp019.quota_release",
+    ] {
+        assert_eq!(step_kind(op), Some(StepKind::Quota), "{op}");
+    }
+    let j: serde_json::Value = serde_json::from_str(&x.to_json()).unwrap();
+    let js = |op: &str| {
+        j["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["op"] == op)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(js("lb.authz")["policy_generation"], 7);
+    assert_eq!(js("kernel.quota.reserve")["quota"], "reserved");
+    assert_eq!(js("kernel.quota.reserve")["kind"], "quota");
+    assert!(js("PutObject")["policy_generation"].is_null());
+    assert!(js("PutObject")["quota"].is_null());
+    // the writers' form is the keys the reader parses
+    let mut o = String::new();
+    SpanAttr::PolicyGeneration(7).push_json(&mut o);
+    SpanAttr::Quota(QuotaOutcome::AdmittedLocal).push_json(&mut o);
+    assert_eq!(o, ",\"policy_generation\":7,\"quota\":\"admitted_local\"");
 }
 
 /// A write refused at the lb (no dispatch) has no storage gap and is `uncommitted`.

@@ -173,6 +173,12 @@ pub(crate) struct ClaimHost {
     /// The KMS relay behind `POST /v1/system/kms/admin-requests` (SEAM-17 §3.21.3); `None` off a KMS card, where the
     /// route is absent.
     pub(crate) kms_relay: Option<Arc<super::kms_relay::KmsRelay>>,
+    /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
+    /// `node.toml` has no `[identity]`.
+    pub(crate) attester: Option<Arc<crate::attest::Attester>>,
+    /// The hosted roles' service decisions (WP-D3-17 L2a), behind readiness's `service_admission_*` reasons; `None`
+    /// without a usable `[identity]`.
+    pub(crate) service_decisions: Option<Arc<crate::attest::service::ServiceDecisions>>,
     /// The node realm's provider-mechanism login broker behind `POST /v1/auth/challenges` (WP-D3-07 slice 4b); `None`
     /// when node.toml does not host `authn-reference`, and the routes then offer no mechanism.
     pub(crate) authn: Option<Arc<super::authn::AuthnBroker>>,
@@ -318,6 +324,8 @@ impl ClaimHost {
                 data_stack: None,
                 broker: None,
                 kms_relay: None,
+                attester: None,
+                service_decisions: None,
                 authn: None,
                 log_dir: None,
                 event_streams: super::events::EventStreams::new(
@@ -533,6 +541,21 @@ impl ClaimHost {
     /// The KMS relay (SEAM-17 §3.21.3): `Some` only on a KMS card.
     pub(crate) fn with_kms_relay(mut self, relay: Option<Arc<super::kms_relay::KmsRelay>>) -> Self {
         self.kms_relay = relay;
+        self
+    }
+
+    /// The device attestation loop (WP-D3-17 L1): `Some` when `node.toml` has an `[identity]` table.
+    pub(crate) fn with_attester(mut self, attester: Option<Arc<crate::attest::Attester>>) -> Self {
+        self.attester = attester;
+        self
+    }
+
+    /// The hosted roles' service decisions (WP-D3-17 L2a).
+    pub(crate) fn with_service_decisions(
+        mut self,
+        d: Option<Arc<crate::attest::service::ServiceDecisions>>,
+    ) -> Self {
+        self.service_decisions = d;
         self
     }
 

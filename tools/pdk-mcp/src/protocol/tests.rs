@@ -203,7 +203,7 @@ fn notifications_are_not_answered_and_ping_is() {
 }
 
 #[test]
-fn tools_list_is_exactly_the_28_tools_with_closed_schemas() {
+fn tools_list_is_exactly_the_32_tools_with_closed_schemas() {
     let r = drive(&no_child(), req(3, "tools/list", json!({})).as_bytes(), 1);
     let tools = r[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -238,15 +238,19 @@ fn tools_list_is_exactly_the_28_tools_with_closed_schemas() {
             "dev_runs_list",
             "dev_runs_show",
             "dev_runs_cancel",
+            "dev_faults_create",
+            "dev_faults_list",
+            "dev_faults_show",
+            "dev_faults_remove",
         ]
     );
-    assert_eq!(tools.len(), 28);
-    // 18 read-only and ten writes
+    assert_eq!(tools.len(), 32);
+    // 20 read-only and twelve writes
     let read_only = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == json!(true))
         .count();
-    assert_eq!((read_only, tools.len() - read_only), (18, 10));
+    assert_eq!((read_only, tools.len() - read_only), (20, 12));
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -678,11 +682,13 @@ fn tools_list_is_exactly_the_28_tools_with_closed_schemas() {
 /// The initialize instructions name the ten writing tools, say the record tools only record (none builds, captures,
 /// bootstraps, runs or touches a card), that the core-bootstrap record takes no credential, and what no tool does.
 #[test]
-fn initialize_instructions_name_the_ten_writes_and_that_records_only_record() {
+fn initialize_instructions_name_the_twelve_writes_and_that_records_only_record() {
     let r = drive(&no_child(), req(1, "initialize", json!({})).as_bytes(), 1);
     let text = r[0]["result"]["instructions"].as_str().unwrap();
     for needle in [
-        "except ten",
+        "except twelve",
+        "dev_faults_create and dev_faults_remove are the two that reach a card",
+        "ARM and DISARM a failpoint fault",
         "dev_sessions_create",
         "dev_sessions_stop",
         "dev_os_actions_report",
@@ -797,7 +803,7 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
 }
 
 /// DENY: a lost answer to a write (the CLI's exit 12) is an error with kind outcome_unknown, never a success, for
-/// every one of the ten writes, `dev_builds_cancel` and `dev_runs_cancel` included; the CLI's stderr line stays inside the untrusted
+/// every one of the twelve writes, the cancels and `dev_faults_remove` included; the CLI's stderr line stays inside the untrusted
 /// wrapper. Paired with the exit-0 ALLOWs.
 #[test]
 fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
@@ -820,6 +826,9 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
         ("dev_builds_cancel", record_ok("dev_builds_cancel")),
         ("dev_runs_submit", run_ok("dev_runs_submit")),
         ("dev_runs_cancel", run_ok("dev_runs_cancel")),
+        // a lost answer to a create may have armed the fault, and to a remove may have disarmed it
+        ("dev_faults_create", fault_ok("dev_faults_create")),
+        ("dev_faults_remove", fault_ok("dev_faults_remove")),
     ] {
         let d = scratch("lost");
         let p = fake(
@@ -2238,6 +2247,197 @@ fn bad_runs_tool_arguments_are_refused_with_32602_and_never_spawn() {
     assert!(!d.join("argv").exists(), "the child was spawned");
     for t in RUN_TOOLS {
         let good = drive(&c, call_line(1, t, run_ok(t)).as_bytes(), 1);
+        assert_eq!(good[0]["result"]["isError"], json!(false), "{t}");
+    }
+    assert!(d.join("argv").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The four `console dev faults` tools, in `tools/list` order.
+const FAULT_TOOLS: [&str; 4] = [
+    "dev_faults_create",
+    "dev_faults_list",
+    "dev_faults_show",
+    "dev_faults_remove",
+];
+
+/// A request of `tool` that passes every check, every optional member of create set.
+fn fault_ok(tool: &str) -> Value {
+    match tool {
+        "dev_faults_create" => json!({
+            "session_id": DS, "failpoint": "io.put.stage", "card": ND, "service": "nv-stx-storage",
+            "instance": "w0", "action": "error:ERR_INTERNAL", "trigger": "probability:0.25:7", "max_hits": 3,
+            "expires_ms": 60000, "cleanup": "on_session_stop",
+        }),
+        "dev_faults_show" | "dev_faults_remove" => json!({"session_id": DS, "seq": 3}),
+        _ => json!({"session_id": DS}),
+    }
+}
+
+/// `fault_ok(tool)` with `key` set to `v`.
+fn fault_with(tool: &str, key: &str, v: Value) -> Value {
+    let mut a = fault_ok(tool);
+    a.as_object_mut().unwrap().insert(key.to_owned(), v);
+    a
+}
+
+/// The argv `fault_ok(tool)` must reach nv-stxctl as, after `--output json [--profile pdk] console dev faults`: the
+/// CLI's order.
+fn fault_words(tool: &str) -> Vec<&'static str> {
+    match tool {
+        "dev_faults_create" => vec![
+            "create",
+            DS,
+            "--failpoint",
+            "io.put.stage",
+            "--fault-card",
+            ND,
+            "--fault-service",
+            "nv-stx-storage",
+            "--fault-instance",
+            "w0",
+            "--fault-action",
+            "error:ERR_INTERNAL",
+            "--fault-trigger",
+            "probability:0.25:7",
+            "--fault-max-hits",
+            "3",
+            "--fault-expires",
+            "60000",
+            "--fault-cleanup",
+            "on_session_stop",
+        ],
+        "dev_faults_list" => vec!["list", DS],
+        "dev_faults_show" => vec!["show", DS, "3"],
+        "dev_faults_remove" => vec!["remove", DS, "3"],
+        _ => Vec::new(),
+    }
+}
+
+/// ALLOW, through the fake child: each faults tool's exact argv reaches nv-stxctl, and exit 0 is isError false with
+/// the child's JSON stdout passed through as untrusted_stdout_json.
+#[test]
+fn faults_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
+    let _g = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    for name in FAULT_TOOLS {
+        let d = scratch("faults");
+        let p = fake(
+            &d,
+            &format!(
+                "printf '%s' '{{\"session_id\":\"{DS}\",\"seq\":3,\"state\":\"armed\"}}'\nexit 0"
+            ),
+        );
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, name, fault_with(name, "profile", json!("pdk"))).as_bytes(),
+            1,
+        );
+        let argv = std::fs::read_to_string(d.join("argv")).unwrap();
+        let want: Vec<&str> = [
+            "--output",
+            "json",
+            "--profile",
+            "pdk",
+            "console",
+            "dev",
+            "faults",
+        ]
+        .into_iter()
+        .chain(fault_words(name))
+        .collect();
+        assert_eq!(argv.lines().collect::<Vec<_>>(), want, "{name}");
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(false), "{name} {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(0), "{name}");
+        assert_eq!(sc["kind"], json!("ok"), "{name}");
+        assert_eq!(
+            sc["untrusted_stdout_json"],
+            json!({"session_id": DS, "seq": 3, "state": "armed"}),
+            "{name}"
+        );
+        wrapped(res);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// DENY: a leading `-` in every string argument of every faults tool, and every bad value (failpoint, card, service,
+/// instance, action, trigger, the integer bounds as floats, strings or out of range, cleanup, seq, unknown members),
+/// is -32602 and never spawns the child; the error message never echoes the value. Paired with the same fake running
+/// every tool's valid call.
+#[test]
+fn bad_faults_tool_arguments_are_refused_with_32602_and_never_spawn() {
+    let _g = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let d = scratch("faultsinject");
+    let p = fake(&d, "exit 0");
+    let c = cfg(&p, Duration::from_secs(20));
+    let mut bad: Vec<(&str, Value)> = Vec::new();
+    for t in FAULT_TOOLS {
+        bad.push((t, fault_with(t, "session_id", json!("-evil"))));
+        bad.push((t, fault_with(t, "profile", json!("--endpoint=evil"))));
+        bad.push((
+            t,
+            fault_with(t, "session_id", json!(format!("{DS}/../../evil"))),
+        ));
+        bad.push((t, fault_with(t, "evil", json!(true))));
+        bad.push((t, json!({})));
+    }
+    let fc = "dev_faults_create";
+    for (k, v) in [
+        ("failpoint", json!("-evil.a.b")),
+        ("failpoint", json!("evil.a")),
+        ("card", json!("-evil")),
+        ("card", json!(format!("-{ND}"))),
+        ("service", json!("-evil")),
+        ("service", json!("Evil")),
+        ("instance", json!("-evil")),
+        ("instance", json!("--fault-cleanup")),
+        ("action", json!("-evil")),
+        ("action", json!("evil")),
+        ("action", json!("delay:0")),
+        ("trigger", json!("--evil")),
+        ("trigger", json!("probability:0:1")),
+        ("trigger", json!("nth:01")),
+        ("max_hits", json!(0)),
+        ("max_hits", json!(1.5)),
+        ("max_hits", json!("-evil")),
+        ("expires_ms", json!(3_600_001)),
+        ("expires_ms", json!(-1)),
+        ("cleanup", json!("-evil")),
+        ("cleanup", json!("evil")),
+        ("fault_card", json!("evil")),
+        ("target", json!({"node_id": ND})),
+    ] {
+        bad.push((fc, fault_with(fc, k, v)));
+    }
+    for t in ["dev_faults_show", "dev_faults_remove"] {
+        for s in [
+            json!(0),
+            json!(4_294_967_296_u64),
+            json!("3"),
+            json!("-evil"),
+        ] {
+            bad.push((t, fault_with(t, "seq", s)));
+        }
+    }
+    let n = bad.len();
+    let input: String = bad
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, a))| call_line(i as u64, t, a))
+        .collect();
+    let r = drive(&c, input.as_bytes(), n);
+    assert_eq!(r.len(), n);
+    for v in &r {
+        assert_eq!(v["error"]["code"], json!(-32602), "{v}");
+        assert!(
+            !v["error"]["message"].as_str().unwrap().contains("evil"),
+            "{v}"
+        );
+    }
+    assert!(!d.join("argv").exists(), "the child was spawned");
+    for t in FAULT_TOOLS {
+        let good = drive(&c, call_line(1, t, fault_ok(t)).as_bytes(), 1);
         assert_eq!(good[0]["result"]["isError"], json!(false), "{t}");
     }
     assert!(d.join("argv").exists());

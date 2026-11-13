@@ -718,3 +718,297 @@ fn the_listener_row_is_a_local_0660_socket() {
     assert_eq!(meta.gid(), gid);
     assert_eq!(l.path(), run.join(SOCKET));
 }
+
+// ---- L2a review M4: the service-decision exchange's peer authentication, through the real passwd map ----------------
+//
+// Every case runs on the real socket (the kernel's SO_PEERCRED uid, this test process's) through `dispatch`,
+// `admission_unit` and `UnitSource::Passwd` over a passwd file naming that uid as one account, and `admission_exchange`
+// over a real `ServiceDecisions` loop on the verifier double (`attest::service::tests::deciding_loop`), whose signed
+// bytes and request log are the oracle.
+
+use nv_stx_identity::cert::dev_root::svc_pop_message;
+use nv_stx_identity::svcadmit::{AdmissionParams, ParamsGrant};
+
+/// The configuration generation every offer here signs.
+const CFG: u64 = 3;
+
+/// One service-decision exchange's outcome.
+#[derive(Debug, PartialEq, Eq)]
+enum Adm {
+    Decision(Vec<u8>),
+    Refused(String),
+}
+
+/// A refusal frame's code, or the decision of a decision frame.
+fn read_adm(c: &mut StdUnixStream) -> Result<ParamsGrant, Adm> {
+    let (kind, body, _) = read_raw(c);
+    match kind {
+        Kind::AdmissionParams => Ok(decode_canonical::<AdmissionParams>(&body)
+            .unwrap()
+            .grant()
+            .expect("well-formed parameters")),
+        Kind::ServiceDecision => Err(Adm::Decision(
+            decode_canonical::<ServiceDecisionReply>(&body)
+                .unwrap()
+                .decision,
+        )),
+        Kind::Refusal => Err(Adm::Refused(
+            decode_canonical::<RefusalBody>(&body).unwrap().code,
+        )),
+        k => panic!("the agent sent {k:?}"),
+    }
+}
+
+/// The parameters request on a fresh connection to `path`: the parameters, or the refusal (the connection then closed).
+fn adm_params(path: &Path) -> (StdUnixStream, Result<ParamsGrant, Adm>) {
+    let mut c = StdUnixStream::connect(path).unwrap();
+    c.write_all(&encode_frame(Kind::AdmissionParamsRequest, &AdmissionParamsRequest {}).unwrap())
+        .unwrap();
+    let r = read_adm(&mut c);
+    if r.is_err() {
+        assert_closed(&mut c);
+    }
+    (c, r)
+}
+
+/// The offer on `c` (after its parameters): the decision or the refusal, then the connection is closed.
+fn adm_offer(mut c: StdUnixStream, pop: &ServicePop) -> Adm {
+    c.write_all(&encode_frame(Kind::ServicePop, pop).unwrap())
+        .unwrap();
+    let r = read_adm(&mut c).expect_err("a decision or a refusal, never parameters");
+    assert_closed(&mut c);
+    r
+}
+
+/// The whole exchange: the parameters, then the offer `make` builds from them.
+fn adm(path: &Path, make: impl FnOnce(&ParamsGrant) -> ServicePop) -> Adm {
+    let (c, r) = adm_params(path);
+    match r {
+        Ok(g) => adm_offer(c, &make(&g)),
+        Err(e) => e,
+    }
+}
+
+/// `key`'s offer whose proof signs `sign_role` over `g`, naming `role` (0: none).
+fn offer(key: &Svc, g: &ParamsGrant, sign_role: ServiceRole, role: u32) -> ServicePop {
+    let msg = svc_pop_message(
+        &g.trust_domain,
+        &g.node,
+        sign_role,
+        &g.device_admission,
+        CFG,
+    );
+    ServicePop {
+        public_key: key.point(),
+        pop: key
+            .0
+            .sign(&SystemRandom::new(), &msg)
+            .unwrap()
+            .as_ref()
+            .to_vec(),
+        role,
+        config_generation: CFG,
+    }
+}
+
+/// An issuer of `c` whose peers map through a passwd file in `d` naming this process's uid as `account` (the
+/// production `UnitSource::Passwd` and tables), serving `decisions`.
+fn passwd_issuer(
+    d: &TmpDir,
+    c: &DevCard,
+    account: &str,
+    decisions: &Arc<crate::attest::service::ServiceDecisions>,
+) -> Arc<LocalIssuer> {
+    let path = d.0.join(format!("passwd-{account}"));
+    std::fs::write(
+        &path,
+        format!(
+            "root:x:0:0:root:/root:/bin/sh\n{account}:x:{}:{}:svc:/nonexistent:/usr/sbin/nologin\n",
+            my_uid(),
+            my_uid()
+        ),
+    )
+    .unwrap();
+    let units = UnitSource::Passwd(path);
+    Arc::new(
+        LocalIssuer::new(Arc::clone(&c.dev), node(), units.clone())
+            .unwrap()
+            .with_admission(units, Arc::clone(decisions)),
+    )
+}
+
+/// Polls `f` every 5 ms until it holds, at most 5 s.
+fn within(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{what} not within 5 s"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn adm_refused(c: RefusalCode) -> Adm {
+    Adm::Refused(c.as_str().to_owned())
+}
+
+/// L2a review M4, the uid → unit → role path. ALLOW: the uid passwd names `nvstx-storage` gets storage's decision for
+/// its own key (the first offer is `ID_ADMISSION_MISSING` while the loop fetches; the second is the bytes the verifier
+/// double signed, requested with role storage), and the uid named `nvstx-lb` gets the lb's own decision the same way.
+/// DENY: the lb's uid asking as storage (an offer naming role storage) is `ID_ROLE_MISMATCH`; the lb's uid offering
+/// for storage (storage's own key and proof, naming no role) is never served storage's decision: the verifier is asked
+/// for role lb only, which the storage-signed proof fails, and storage's held decision is unchanged.
+#[test]
+fn l2a_m4_svcadmit_serves_each_uid_its_own_unit_s_role_only() {
+    let (d, c) = card("m4-roles", true);
+    let (fake, decisions) = crate::attest::service::tests::deciding_loop(60_000);
+    let decisions = Arc::new(decisions);
+    let storage_code = u64::from(ServiceRole::Storage.code());
+    let lb_code = u64::from(ServiceRole::Lb.code());
+
+    // ALLOW: storage's uid, storage's decision
+    let as_storage = passwd_issuer(&d, &c, "nvstx-storage", &decisions);
+    let (path, server) = serve_n(&d, &as_storage, 2);
+    let skey = Svc::new();
+    let mut spop = None;
+    let first = adm(&path, |g| {
+        let p = offer(&skey, g, ServiceRole::Storage, 0);
+        spop = Some(p.clone());
+        p
+    });
+    let spop = spop.unwrap();
+    assert_eq!(first, adm_refused(RefusalCode::AdmissionMissing));
+    within("storage's decision", || {
+        decisions.held(ServiceRole::Storage).is_some()
+    });
+    let held = decisions.held(ServiceRole::Storage).unwrap().bytes.clone();
+    assert_eq!(
+        adm(&path, |_| spop.clone()),
+        Adm::Decision(held.clone()),
+        "storage's uid is served storage's decision"
+    );
+    assert!(
+        fake.signed().contains(&held),
+        "the bytes the verifier signed"
+    );
+    assert_eq!(
+        fake.requested(),
+        vec![(storage_code, skey.point())],
+        "requested as role storage for storage's key"
+    );
+    assert_eq!(server.join().unwrap(), vec![my_uid(); 2]);
+
+    // DENY: the same uid named nvstx-lb
+    let lb_dir = tmp("svcadmit-m4-lb");
+    let as_lb = passwd_issuer(&lb_dir, &c, "nvstx-lb", &decisions);
+    assert_eq!(
+        as_lb.admission_unit(my_uid()).map(|u| u.role),
+        Some(ServiceRole::Lb)
+    );
+    let (path, server) = serve_n(&lb_dir, &as_lb, 4);
+    // (a) asking as storage
+    assert_eq!(
+        adm(&path, |g| offer(
+            &skey,
+            g,
+            ServiceRole::Storage,
+            u32::from(ServiceRole::Storage.code())
+        )),
+        adm_refused(RefusalCode::RoleMismatch),
+        "the lb's uid naming role storage"
+    );
+    // (b) offering storage's own key and proof, naming no role
+    let r = adm(&path, |_| spop.clone());
+    assert_ne!(r, Adm::Decision(held.clone()), "never storage's decision");
+    assert_eq!(r, adm_refused(RefusalCode::AdmissionMissing));
+    within("the lb-role request", || fake.requested().len() >= 2);
+    let seen = fake.requested();
+    assert_eq!(
+        seen.iter().filter(|(r, _)| *r == storage_code).count(),
+        1,
+        "the verifier was never asked for storage for the lb's offer: {seen:?}"
+    );
+    assert!(
+        seen[1..].iter().all(|(r, _)| *r == lb_code),
+        "the lb's offer is requested as role lb only: {seen:?}"
+    );
+    assert_eq!(
+        decisions.held(ServiceRole::Storage).unwrap().bytes,
+        held,
+        "storage's held decision is untouched"
+    );
+    // ALLOW: the lb's own key, proof over role lb
+    let lkey = Svc::new();
+    let mut lpop = None;
+    let first = adm(&path, |g| {
+        let p = offer(&lkey, g, ServiceRole::Lb, 0);
+        lpop = Some(p.clone());
+        p
+    });
+    let lpop = lpop.unwrap();
+    assert_eq!(first, adm_refused(RefusalCode::AdmissionMissing));
+    within("the lb's decision", || {
+        decisions.held(ServiceRole::Lb).is_some()
+    });
+    let lb_held = decisions.held(ServiceRole::Lb).unwrap().bytes.clone();
+    assert_ne!(lb_held, held);
+    assert_eq!(adm(&path, |_| lpop.clone()), Adm::Decision(lb_held));
+    assert_eq!(server.join().unwrap(), vec![my_uid(); 4]);
+}
+
+/// L2a review M4, the Development gate of the service-decision exchange. DENY: outside `Development` the parameters
+/// request of a mapped uid is `ID_DEVELOPMENT_MODE_FORBIDDEN`, and so is an offer whose parameters were drawn in
+/// `Development` when the node left it before the offer (checked at both requests); neither offer reaches the loop.
+/// PRESERVE: in `Development` the same uid's offer is taken (`ID_ADMISSION_MISSING` while the loop fetches, then the
+/// decision).
+#[test]
+fn l2a_m4_svcadmit_refuses_every_request_outside_development() {
+    let (d, c) = card("m4-dev", false);
+    let (fake, decisions) = crate::attest::service::tests::deciding_loop(60_000);
+    let decisions = Arc::new(decisions);
+    let i = passwd_issuer(&d, &c, "nvstx-storage", &decisions);
+    let (path, server) = serve_n(&d, &i, 4);
+    let key = Svc::new();
+    // DENY: not in Development
+    assert_eq!(
+        adm(&path, |_| unreachable!("no parameters outside development")),
+        adm_refused(RefusalCode::DevelopmentModeForbidden)
+    );
+    // PRESERVE: in Development
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    let mut pop = None;
+    let first = adm(&path, |g| {
+        let p = offer(&key, g, ServiceRole::Storage, 0);
+        pop = Some(p.clone());
+        p
+    });
+    let pop = pop.unwrap();
+    assert_eq!(first, adm_refused(RefusalCode::AdmissionMissing));
+    within("storage's decision", || {
+        decisions.held(ServiceRole::Storage).is_some()
+    });
+    assert!(matches!(adm(&path, |_| pop.clone()), Adm::Decision(_)));
+    let asked = fake.requested().len();
+    // DENY: parameters drawn in Development, the offer after the node left it
+    let (conn, params) = adm_params(&path);
+    let g = params.expect("parameters in development");
+    c.dev.disable(ROOT, "done").unwrap();
+    let other = Svc::new();
+    assert_eq!(
+        adm_offer(conn, &offer(&other, &g, ServiceRole::Storage, 0)),
+        adm_refused(RefusalCode::DevelopmentModeForbidden),
+        "an offer after the exit is refused"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        fake.requested().len(),
+        asked,
+        "the refused offer never reached the loop"
+    );
+    assert!(
+        fake.requested().iter().all(|(_, k)| *k != other.point()),
+        "the refused key was never offered"
+    );
+    assert_eq!(server.join().unwrap(), vec![my_uid(); 4]);
+}

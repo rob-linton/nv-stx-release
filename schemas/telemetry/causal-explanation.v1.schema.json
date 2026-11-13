@@ -4,7 +4,7 @@
   "x-nv-stx-seam": "SEAM-18",
   "x-nv-stx-seam-version": "1.0",
   "title": "nv-stx causal explanation of one request (nv-stx.causal-explanation.v1), SEAM-18 §3.14",
-  "description": "The explanation of one S3 request built from its lb and storage span lines (nv-stx.span.v1) by nv_stx_telemetry::explain (WP-D1-10 task 4). Steps follow the causal edges (each root, then its children depth-first, siblings by start time); a GET root's inline classes are steps with start_unix_ns null; a span whose parent is absent is listed after the tree and reported as an unlinked gap. coverage.complete is true only when missing is empty. publication is confirmed when every publication step answered OK, ambiguous when one failed, uncommitted only for a write whose lb steps were recorded without a dispatch and of which storage's spool holds nothing, else null (a write with no publication span adds a storage publication_unrecorded gap). kind is null for a span SEAM-18 §3.14 gives no kind. No field carries an object key, bucket, principal, credential or payload byte (SEAM-18 INV-TEL-07, INV-TEL-09).",
+  "description": "The explanation of one S3 request built from its lb and storage span lines (nv-stx.span.v1) by nv_stx_telemetry::explain (WP-D1-10 task 4). Steps follow the causal edges (each root, then its children depth-first, siblings by start time); a GET root's inline classes are steps with start_unix_ns null; a span whose parent is absent is listed after the tree and reported as an unlinked gap. coverage.complete is true only when missing is empty. publication is confirmed when every publication step answered OK, ambiguous when one failed or a storage Dispatch answered OUTCOME_UNKNOWN, uncommitted only for a write whose lb steps were recorded without a dispatch and of which storage's spool holds nothing, else null (a write with no publication span adds a storage publication_unrecorded gap). kind is null for a span SEAM-18 §3.14 gives no kind. No field carries an object key, bucket, principal, credential or payload byte (SEAM-18 INV-TEL-07, INV-TEL-09).",
   "type": "object",
   "required": ["schema", "request_id", "trace_id", "coverage", "steps", "publication", "final_response", "instrumentation"],
   "additionalProperties": false,
@@ -26,7 +26,7 @@
             "additionalProperties": false,
             "properties": {
               "svc": { "$ref": "#/$defs/svc" },
-              "reason": { "enum": ["source_missing", "source_unreadable", "no_spans", "unlinked", "publication_unrecorded"] }
+              "reason": { "enum": ["source_missing", "source_unreadable", "no_spans", "unlinked", "publication_unrecorded", "spans_dropped"] }
             }
           }
         }
@@ -70,12 +70,12 @@
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
     "step": {
       "type": "object",
-      "required": ["svc", "op", "kind", "span_id", "parent_span_id", "depth", "start_unix_ns", "duration_ns", "status", "code", "calls", "failed", "hook"],
+      "required": ["svc", "op", "kind", "span_id", "parent_span_id", "depth", "start_unix_ns", "duration_ns", "status", "code", "calls", "failed", "hook", "policy_generation", "quota"],
       "additionalProperties": false,
       "properties": {
         "svc": { "$ref": "#/$defs/svc" },
         "op": { "type": "string" },
-        "kind": { "enum": ["authn", "authz", "hook", "persistence", "publication", "device_completion", null] },
+        "kind": { "enum": ["authn", "authz", "hook", "persistence", "publication", "device_completion", "quota", null] },
         "span_id": { "type": ["string", "null"] },
         "parent_span_id": { "type": "string" },
         "depth": { "type": "integer", "minimum": 0, "maximum": 17 },
@@ -95,7 +95,9 @@
             "mode": { "type": "string" },
             "outcome": { "type": "string" }
           }
-        }
+        },
+        "policy_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "quota": { "enum": ["unlimited", "reserved", "admitted_local", "refused", null] }
       }
     }
   }

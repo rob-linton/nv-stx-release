@@ -18,7 +18,7 @@
 use core::num::NonZeroU64;
 
 use aws_lc_rs::digest;
-use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_errors::{NvStxError, auz, err, ext, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
     BucketRecordKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey,
@@ -249,6 +249,9 @@ where
     ///   draft on SEAM-14 §3.11); the LB refreshes and re-evaluates once.
     /// - `ERR_CONCEALED_NOT_FOUND`: no head, no current version, or no version record, the same for a key of another
     ///   namespace and a key that exists nowhere (INV-MD-34: the GET's lookup answers alike).
+    /// - `EXT_LINEAGE_DENIED` (S3.5 slice 3a): a version carrying lineage (ObjectVersion field 24) asked for by a
+    ///   request that is not `lineage_aware`. The request names no purpose, so a lineage-unaware caller's DELETE is
+    ///   refused too: an lb that sends the field guards GET, HEAD and COPY itself and gets the plan for its DELETE.
     /// - the store's failure class; `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for malformed or foreign stored state.
     /// - `ERR_INTERNAL`: a token that cannot be sealed, an answer that cannot be encoded, or a holder directory that
     ///   answers one `InstanceId` at two generations (the generation is only the instance's fence).
@@ -399,6 +402,18 @@ where
             Ok(PublicVersionKind::Null) => None,
             _ => return Err(malformed()),
         };
+        // SEAM-16 INV-EXT-27: S3.5 slice 3a, field 24 read strictly (a present link that is not one non-zero id is
+        // malformed, never an ordinary version). A caller that does not guard lineage itself never gets a derived
+        // version's plan: its HEAD, zero-length GET and COPY source would be answered from the plan alone. The refusal
+        // follows the concealment above, so it says nothing about a version the caller could not see
+        let lineage_ref = match (version.lineage_ref.is_empty(), version.lineage()) {
+            (true, _) => None,
+            (false, Some(l)) => Some(l),
+            (false, None) => return Err(malformed()),
+        };
+        if lineage_ref.is_some() && !req.lineage_aware {
+            return Err(error(ext::EXT_LINEAGE_DENIED));
+        }
         let last_modified_ms = u64::try_from(version.committed_at_ns / 1_000_000)
             .ok()
             .and_then(NonZeroU64::new)
@@ -430,6 +445,7 @@ where
                 content_type,
                 user_metadata,
                 tags,
+                lineage_ref,
             }
         };
         match EntryKind::try_from(version.kind) {
