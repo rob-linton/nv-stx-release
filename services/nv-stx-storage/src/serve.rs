@@ -757,7 +757,7 @@ pub(crate) async fn product_prestart(
             // (R-GC)
             #[cfg(feature = "data-path")]
             let authority = adapter.ports().store.clone();
-            let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
+            let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
                 crate::scc_metadata::start(&authority, &start.catalog, &own, service); // KMS 2e (ii-a1)

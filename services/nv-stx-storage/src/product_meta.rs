@@ -338,11 +338,21 @@ pub(crate) type ProductMetaHost = MetaHost<
 /// beside it: one renewal every `GcConfig::broker_renew_every` for the life of the process. A renewal that fails leaves
 /// the lease to lapse at its own bound, after which the authority refuses new snapshots (fail closed, SEAM-03 INV-MD-21).
 /// P3b-2 S5: the process's only MVCC lease keeper; the product exec server shares the authority and starts none.
+/// S1.17: the host admits the CP-018 release `cfg` names (`authz.cp018_provider`) exactly as the bed's host does
+/// (`MetaHost::with_configured_cp018`); none configured admits nothing.
 pub(crate) fn serve(
     adapter: ProductAdapter<SharedAuthority>,
+    cfg: &StorageConfig,
     rt: tokio::runtime::Handle,
 ) -> Arc<ProductMetaHost> {
-    let host = Arc::new(MetaHost::from_adapter(adapter, rt));
+    let host = MetaHost::from_adapter(adapter, rt);
+    // SEAM-14 INV-AUZ-62: only the configured CP-018 release decides a namespace that selects it; any other selection,
+    // or none configured, stays 503
+    #[cfg(feature = "provider-cp-018")]
+    let host = host.with_configured_cp018(cfg);
+    #[cfg(not(feature = "provider-cp-018"))]
+    let _ = cfg;
+    let host = Arc::new(host);
     spawn_lease_keeper(Arc::clone(&host));
     host
 }
