@@ -1,0 +1,431 @@
+//! The SCC metadata session, packet by packet (module docs "Session", "Before any handler"): each refusal is a deny test
+//! paired with the allowed case, and the handler is shown never to run for a refused dispatch.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Mutex;
+
+use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef, decode_response};
+use nv_stx_mgmt_api::scc::{
+    DispatchOrigin, Hello, HostOrigin, OriginFrom, ProductDispatch, ProviderOrigin,
+    check_hello_ack, encode_packet, may_product_dispatch, split_dispatch,
+};
+
+use super::*;
+
+const RID: [u8; 16] = [0x41; 16];
+
+/// A request ID not used before in this test binary (a completed or refused ID stays closed on its session).
+fn fresh() -> [u8; 16] {
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x50);
+    [NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); 16]
+}
+
+/// [`send`] under a fresh request ID, the same in the parts and the request.
+fn send_new(
+    s: &mut Session<'_, Recorder>,
+    role: HandlerRole,
+    origin: &DispatchOrigin,
+    op: &str,
+) -> DispatchResponse {
+    let id = fresh();
+    send(s, id, role, origin, &request(op, id))
+}
+
+fn token() -> InstanceToken {
+    InstanceToken::from_wire(&(1u8..=32).collect::<Vec<_>>()).unwrap()
+}
+
+fn launch() -> SccLaunch {
+    SccLaunch::new(token(), [0xd1; 32])
+}
+
+/// Records each call it answers.
+#[derive(Default)]
+struct Recorder {
+    calls: Mutex<Vec<(Origin, String)>>,
+}
+
+impl MetadataHandler for Recorder {
+    fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((origin.clone(), request.operation.clone()));
+        DispatchResponse {
+            status: 200,
+            body: b"{\"ok\":true}".to_vec(),
+            etag_revision: Some(2),
+        }
+    }
+}
+
+impl Recorder {
+    fn count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+fn provider(code: u32, name: &str) -> DispatchOrigin {
+    DispatchOrigin {
+        from: Some(OriginFrom::Provider(ProviderOrigin {
+            provider_code: code,
+            provider: name.into(),
+            release_digest: vec![0xc2; 32],
+        })),
+    }
+}
+
+fn cp023() -> DispatchOrigin {
+    provider(HOST_METHOD_METADATA_DISPATCH, "cp-023")
+}
+
+fn host() -> DispatchOrigin {
+    DispatchOrigin {
+        from: Some(OriginFrom::Host(HostOrigin {})),
+    }
+}
+
+fn request(op: &str, rid: [u8; 16]) -> DispatchRequest {
+    DispatchRequest {
+        request_id: rid.to_vec(),
+        operation: op.into(),
+        target_chain: vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: vec![0x61; 16],
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: vec![0x81; 16],
+            },
+        ],
+        if_match: Some(1),
+        body: b"{}".to_vec(),
+        deadline_unix_ms: 1,
+    }
+}
+
+fn packet(b: ScBody) -> Vec<u8> {
+    encode_packet(b).unwrap()
+}
+
+fn opened<'a>(l: &'a SccLaunch, h: &'a Recorder) -> Session<'a, Recorder> {
+    let mut s = Session::new(l, h);
+    match s.on_packet(&packet(ScBody::Hello(Hello::current()))) {
+        Next::Answer(a) => assert!(matches!(a.as_slice(), [ScBody::HelloAck(_)])),
+        other => panic!("{other:?}"),
+    }
+    s
+}
+
+/// Feeds a whole dispatch and returns the decoded answer (all result parts reassembled).
+fn send(
+    s: &mut Session<'_, Recorder>,
+    rid: [u8; 16],
+    role: HandlerRole,
+    origin: &DispatchOrigin,
+    req: &DispatchRequest,
+) -> DispatchResponse {
+    let mut out = Vec::new();
+    for p in split_dispatch(&rid, role, origin, &req.encode_to_vec()) {
+        match s.on_packet(&packet(p)) {
+            Next::Answer(a) => out.extend(a),
+            other => panic!("{other:?}"),
+        }
+    }
+    answer(&out)
+}
+
+fn answer(out: &[ScBody]) -> DispatchResponse {
+    let mut enc = Vec::new();
+    for (i, b) in out.iter().enumerate() {
+        let ScBody::ProductDispatchResult(r) = b else {
+            panic!("not a result: {b:?}")
+        };
+        assert_eq!(r.part as usize, i);
+        assert_eq!(r.last, i + 1 == out.len());
+        enc.extend_from_slice(&r.fragment);
+    }
+    decode_response(&enc).unwrap()
+}
+
+fn detail_code(r: &DispatchResponse) -> String {
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    p["detail_code"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn hello_ack_offers_the_metadata_handler() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = Session::new(&l, &h);
+    let Next::Answer(a) = s.on_packet(&packet(ScBody::Hello(Hello::current()))) else {
+        panic!("closed")
+    };
+    let [ScBody::HelloAck(ack)] = a.as_slice() else {
+        panic!("{a:?}")
+    };
+    // The agent's own checks accept it as the storage role it launched, offering exactly the metadata handler.
+    let checked = check_hello_ack(&token(), Role::Storage, ack).unwrap();
+    assert!(may_product_dispatch(&checked, HandlerRole::Metadata));
+    assert!(!may_product_dispatch(&checked, HandlerRole::Authorization));
+    assert!(!may_product_dispatch(&checked, HandlerRole::S3Adapter));
+    // Deny: an agent that launched another role, or holds another launch's token, refuses this ack.
+    assert!(check_hello_ack(&token(), Role::Kms, ack).is_err());
+    assert!(check_hello_ack(&InstanceToken::generate().unwrap(), Role::Storage, ack).is_err());
+}
+
+#[test]
+fn session_order_is_enforced() {
+    let (l, h) = (launch(), Recorder::default());
+    // Deny: a dispatch before Hello closes the session unanswered, and nothing runs.
+    let mut s = Session::new(&l, &h);
+    let first = split_dispatch(
+        &RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, RID).encode_to_vec(),
+    );
+    assert!(matches!(
+        s.on_packet(&packet(first[0].clone())),
+        Next::Close(_)
+    ));
+    // Deny: a second Hello, a role-to-agent message and an undecodable packet close it.
+    let mut s = opened(&l, &h);
+    assert!(matches!(
+        s.on_packet(&packet(ScBody::Hello(Hello::current()))),
+        Next::Close(_)
+    ));
+    let mut s = opened(&l, &h);
+    assert!(matches!(
+        s.on_packet(&packet(ScBody::HelloAck(l.hello_ack()))),
+        Next::Close(_)
+    ));
+    let mut s = opened(&l, &h);
+    assert!(matches!(s.on_packet(&[0xff, 0xff]), Next::Close(_)));
+    // Deny: a Hello of another protocol major.
+    let mut s = Session::new(&l, &h);
+    let h2 = Hello {
+        protocol_major: 2,
+        protocol_minor: 0,
+    };
+    assert!(matches!(
+        s.on_packet(&packet(ScBody::Hello(h2))),
+        Next::Close(_)
+    ));
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn allow_cp023_profile_update_reaches_the_handler() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let r = send(
+        &mut s,
+        RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, RID),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.etag_revision, Some(2));
+    let calls = h.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        matches!(&calls[0].0, Origin::Provider { code: 0x0101, provider, .. } if provider == "cp-023")
+    );
+    assert_eq!(calls[0].1, OP_PROFILE_UPDATE);
+}
+
+#[test]
+fn deny_cp023_naming_another_operation() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    for op in [
+        "metadata.namespace.delete",
+        "metadata.bucket.create",
+        "metadata.namespace_security_profile.read",
+    ] {
+        let r = send_new(&mut s, HandlerRole::Metadata, &cp023(), op);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{op}"
+        );
+    }
+    assert_eq!(h.count(), 0);
+    // Allow: the same session still serves the allowlisted operation.
+    let r = send_new(&mut s, HandlerRole::Metadata, &cp023(), OP_PROFILE_UPDATE);
+    assert_eq!(r.status, 200);
+    assert_eq!(h.count(), 1);
+}
+
+#[test]
+fn deny_other_origins_for_the_profile_update() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    // Another provider, cp-023 under another host method, and the agent's own dispatch: none is on the allowlist.
+    for o in [
+        provider(0x0101, "cp-020"),
+        provider(0x0102, "cp-023"),
+        host(),
+    ] {
+        let r = send_new(&mut s, HandlerRole::Metadata, &o, OP_PROFILE_UPDATE);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{o:?}"
+        );
+    }
+    assert_eq!(h.count(), 0);
+    // The digest is never the key: cp-023 with another release digest is still cp-023.
+    let mut other = cp023();
+    if let Some(OriginFrom::Provider(p)) = &mut other.from {
+        p.release_digest = vec![0x07; 32];
+    }
+    assert_eq!(
+        send_new(&mut s, HandlerRole::Metadata, &other, OP_PROFILE_UPDATE).status,
+        200
+    );
+}
+
+#[test]
+fn deny_absent_or_unset_origin_before_any_handler() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    for origin in [None, Some(DispatchOrigin { from: None })] {
+        let id = fresh();
+        let enc = request(OP_PROFILE_UPDATE, id).encode_to_vec();
+        let p = ScBody::ProductDispatch(ProductDispatch {
+            request_id: id.to_vec(),
+            role: "metadata".into(),
+            part: 0,
+            last: true,
+            fragment: enc.clone(),
+            origin,
+        });
+        let Next::Answer(out) = s.on_packet(&packet(p)) else {
+            panic!("closed")
+        };
+        let r = answer(&out);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    }
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn deny_a_request_id_other_than_the_parts() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let r = send(
+        &mut s,
+        RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, [0x42; 16]),
+    );
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn deny_roles_storage_does_not_answer_here() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let r = send_new(
+        &mut s,
+        HandlerRole::Authorization,
+        &cp023(),
+        OP_PROFILE_UPDATE,
+    );
+    assert_eq!(
+        (r.status, detail_code(&r).as_str()),
+        (501, "ERR_UNSUPPORTED")
+    );
+    let r = send_new(&mut s, HandlerRole::S3Adapter, &cp023(), OP_PROFILE_UPDATE);
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn deny_a_malformed_body() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let mut req = request(OP_PROFILE_UPDATE, RID);
+    req.deadline_unix_ms = 0;
+    let r = send(&mut s, RID, HandlerRole::Metadata, &cp023(), &req);
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn a_refused_part_fails_only_its_dispatch() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    // A big request in two parts, its second part repeated as a third: the repeat fails that request alone.
+    let mut big = request(OP_PROFILE_UPDATE, RID);
+    big.body = vec![b' '; scc::MAX_FRAGMENT_BYTES + 10];
+    let parts = split_dispatch(&RID, HandlerRole::Metadata, &cp023(), &big.encode_to_vec());
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        s.on_packet(&packet(parts[0].clone())),
+        Next::Answer(Vec::new())
+    );
+    let ScBody::ProductDispatch(mut wrong) = parts[1].clone() else {
+        panic!()
+    };
+    wrong.part = 5;
+    let Next::Answer(out) = s.on_packet(&packet(ScBody::ProductDispatch(wrong))) else {
+        panic!("closed")
+    };
+    assert_eq!(detail_code(&answer(&out)), "ERR_MALFORMED_MESSAGE");
+    // A header that changes between parts is refused too.
+    let rid2 = [0x43; 16];
+    let mut big2 = big.clone();
+    big2.request_id = rid2.to_vec();
+    let parts = split_dispatch(
+        &rid2,
+        HandlerRole::Metadata,
+        &cp023(),
+        &big2.encode_to_vec(),
+    );
+    assert_eq!(
+        s.on_packet(&packet(parts[0].clone())),
+        Next::Answer(Vec::new())
+    );
+    let ScBody::ProductDispatch(mut changed) = parts[1].clone() else {
+        panic!()
+    };
+    changed.origin = Some(host());
+    let Next::Answer(out) = s.on_packet(&packet(ScBody::ProductDispatch(changed))) else {
+        panic!("closed")
+    };
+    assert_eq!(detail_code(&answer(&out)), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+    // Allow: the session continues, and the same large request under a fresh ID reassembles and is answered.
+    let rid3 = [0x44; 16];
+    big.request_id = rid3.to_vec();
+    let r = send(&mut s, rid3, HandlerRole::Metadata, &cp023(), &big);
+    assert_eq!(r.status, 200);
+    assert_eq!(h.count(), 1);
+}
+
+#[test]
+fn allowlist_is_deny_by_default() {
+    let cp = Origin::Provider {
+        code: HOST_METHOD_METADATA_DISPATCH,
+        provider: "cp-023".into(),
+        release_digest: [0xc2; 32],
+    };
+    assert!(allowed(&cp, OP_PROFILE_UPDATE));
+    assert!(!allowed(&cp, ""));
+    assert!(!allowed(
+        &cp,
+        "metadata.namespace_security_profile.update.x"
+    ));
+    assert!(!allowed(&Origin::Host, OP_PROFILE_UPDATE));
+}

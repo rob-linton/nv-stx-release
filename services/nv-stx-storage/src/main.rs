@@ -47,6 +47,9 @@ mod product_meta;
 // S1.23 P3b-2 S3: the start's delivered rings as the product META host's credential-seal and token-root ports
 #[cfg(feature = "provider-cp-019")]
 mod product_rings;
+// KMS slice 2e (ii-a1): the supervisor channel's ProductDispatch(Metadata) to the linked CP-019 (SEAM-17 §3.2.1)
+#[cfg(feature = "provider-cp-019")]
+mod scc_metadata;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;

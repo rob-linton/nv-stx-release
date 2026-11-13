@@ -12,10 +12,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
     DispatchRefusal, DispatchRequest, DispatchResponse, MAX_REQUEST_BODY_BYTES,
     MAX_REQUEST_ENCODED_BYTES, MAX_RESPONSE_ENCODED_BYTES, ScopeKind, ScopeRef, check_request,
-    decode_request, decode_response, is_operation_name,
+    decode_request, decode_response, is_operation_name, problem_response,
 };
 use prost::Message as _;
 
@@ -306,4 +307,29 @@ fn ct_mgt_80_debug_prints_no_body() {
         etag_revision: None,
     };
     assert!(!format!("{s:?}").contains("SECRET"));
+}
+
+#[test]
+fn ct_mgt_80_problem_response() {
+    let id: [u8; 16] = rid().try_into().unwrap();
+    // Allow: a refusal renders the registered problem document, its status from the registry, for this request.
+    let r = problem_response(err::ERR_MALFORMED_MESSAGE, &id).expect("rendered");
+    assert_eq!(decode_response(&r.encode_to_vec()), Ok(r.clone()));
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["status"].as_u64(), Some(u64::from(r.status)));
+    assert!((400..=599).contains(&r.status));
+    assert_eq!(p["detail_code"], "ERR_MALFORMED_MESSAGE");
+    assert!(p["request_id"].as_str().unwrap().starts_with("rq_"));
+    assert_eq!(p["effect"], "none");
+    assert_eq!(r.etag_revision, None);
+    // A concealed code never names itself.
+    let c = problem_response(err::ERR_CONCEALED_DENIED, &id).expect("rendered");
+    let p: serde_json::Value = serde_json::from_slice(&c.body).unwrap();
+    assert!(
+        p.get("detail_code").is_none_or(serde_json::Value::is_null),
+        "{p}"
+    );
+    // Deny: a code whose effect needs a reconcile reference, and an all-zero request ID, render nothing.
+    assert_eq!(problem_response(err::ERR_OUTCOME_UNKNOWN, &id), None);
+    assert_eq!(problem_response(err::ERR_MALFORMED_MESSAGE, &[0; 16]), None);
 }

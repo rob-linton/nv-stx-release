@@ -221,6 +221,50 @@ pub fn decode_request(encoded: &[u8]) -> Result<DispatchRequest, DispatchRefusal
     Ok(r)
 }
 
+/// The answer refusing one dispatch with `code`: its SEAM-20 §3.21 problem document (`application/problem+json`), status
+/// from the registry (the code's approved override, else its kind's), for request `request_id`, with no revision.
+/// `None` for an unregistered code, or one whose effect needs a reconcile reference (INV-ERR-13): a refusal here never
+/// claims an effect it cannot name.
+#[must_use]
+pub fn problem_response(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+) -> Option<DispatchResponse> {
+    use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
+    let entry = nv_stx_errors::registry::lookup(code)?;
+    let rid = nv_stx_types::id::RequestId::from_bytes(*request_id).ok()?;
+    let kind = entry.kind().public_code();
+    let status = http_status_for(entry);
+    let p = Problem {
+        type_uri: format!("urn:nv-stx:problem:{kind}"),
+        title: entry.kind().title().to_owned(),
+        status,
+        code: kind.to_owned(),
+        // SEAM-20 INV-ERR-06: a concealed rejection never names itself
+        detail_code: (!CONCEALED_CODES.contains(&entry.name())).then(|| entry.name().to_owned()),
+        detail: entry.message().to_owned(),
+        request_id: rid.to_text(),
+        retry: ProblemRetry {
+            class: entry.retry(),
+            after_ms: None,
+        },
+        effect: entry.effect(),
+        reconcile: None,
+        operation_id: None,
+        field_errors: Vec::new(),
+        params: None,
+        guard: None,
+        origin: None,
+        vendor: None,
+    };
+    p.check().ok()?;
+    Some(DispatchResponse {
+        status: u32::from(status),
+        body: serde_json::to_vec(&p).ok()?,
+        etag_revision: None,
+    })
+}
+
 /// Decodes and checks an encoded response; an encoding over [`MAX_RESPONSE_ENCODED_BYTES`] is refused before decoding.
 /// The 2xx-needs-`audit_ref` rule (INV-MGT-12) binds a route's final response, checked where the route answers; it is
 /// not applied here, so an inner hop's answer (CP-019 to the agent forwarding for CP-023) may omit `audit_ref`.
