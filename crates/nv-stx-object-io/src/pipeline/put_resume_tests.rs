@@ -296,6 +296,7 @@ mod answered {
         [WithdrawalIds {
             audit_event_id: AuditEventId::from_bytes([0xA7; 16]).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            wake: None,
         }]
     }
 

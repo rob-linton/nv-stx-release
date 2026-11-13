@@ -2063,6 +2063,7 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
                 versioning: None,
                 withdraw: &[],
                 withdraw_ids: &[],
+                withdraw_chunks: &[],
             },
         ))
         .unwrap();
