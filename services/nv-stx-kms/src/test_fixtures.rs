@@ -593,6 +593,161 @@ fn populate_store(
     }
 }
 
+// ---- SEAM-13 admission decisions (a fixture verifier member)
+
+/// The `IdentityTypes` of the fixture signer's self-approval guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmTy;
+
+impl nv_stx_identity::evidence::IdentityTypes for AdmTy {
+    type NodeId = [u8; 16];
+    type ChallengeId = u64;
+    type EvidenceId = u64;
+    type VerifierMemberId = [u8; 16];
+    type KeyEpoch = u32;
+    type PolicyGeneration = u64;
+    type HardwareClass = String;
+    type Requester = ([u8; 16], &'static str);
+
+    fn is_verifier_on(requester: &Self::Requester, node: &[u8; 16]) -> bool {
+        requester.0 == *node && requester.1 == "verifier"
+    }
+
+    fn class_profile(_: &String) -> nv_stx_identity::evidence::DeploymentProfile {
+        nv_stx_identity::evidence::DeploymentProfile::Bluefield
+    }
+}
+
+/// One fixture admission-signer member of `trust_domain` and `cluster_id`, signing through the identity crate's
+/// `AdmissionSigner` (the guarded signer, on a verifier host node of its own), and the SEAM-13 §3.15a signers file
+/// naming it (`encode_admission_signers`).
+pub(crate) struct AdmissionFixture {
+    signer: nv_stx_identity::decision::signer::AdmissionSigner<AdmTy>,
+    host: [u8; 16],
+    public: [u8; 65],
+    pub(crate) trust_domain: String,
+    pub(crate) cluster_id: [u8; 16],
+}
+
+impl AdmissionFixture {
+    pub(crate) fn new(trust_domain: &str, cluster_id: [u8; 16]) -> AdmissionFixture {
+        use aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+        let public: [u8; 65] = key.public_key().as_ref().try_into().unwrap();
+        let host = random16();
+        let signer = nv_stx_identity::decision::signer::AdmissionSigner::new(
+            nv_stx_identity::decision::SelfApprovalGuard::new(
+                host,
+                (host, "verifier"),
+                (host, "worker"),
+            ),
+            random16(),
+            key,
+        );
+        AdmissionFixture {
+            signer,
+            host,
+            public,
+            trust_domain: trust_domain.to_owned(),
+            cluster_id,
+        }
+    }
+
+    /// This member's ID and public key, as a signers file or the signed trust bundle would name it.
+    pub(crate) fn member_key(&self) -> ([u8; 16], [u8; 65]) {
+        (self.signer.member_id(), self.public)
+    }
+
+    /// The signers file naming this member. Only in builds with the package feature `dev-admission-signers`, the
+    /// only builds whose `nv-stx-identity` edge has `bed-files` (SEAM-13 §3.15a, INV-ID-56).
+    #[cfg(feature = "dev-admission-signers")]
+    pub(crate) fn signers_file(&self) -> Vec<u8> {
+        use nv_stx_identity::decision::signers::{AdmissionSigners, encode_admission_signers};
+        let s = AdmissionSigners::new(
+            &self.trust_domain,
+            self.cluster_id,
+            vec![(self.signer.member_id(), self.public)],
+        )
+        .unwrap();
+        encode_admission_signers(&s).unwrap()
+    }
+
+    /// A current development service decision for `role` on `node`, bound to the key whose SPKI hashes to `spki`,
+    /// for the `kms` audience, in this member's domain and cluster, valid from a minute ago for an hour.
+    pub(crate) fn decision(
+        &self,
+        node: [u8; 16],
+        role: ServiceRole,
+        spki: [u8; 32],
+    ) -> nv_stx_identity::decision::AdmissionDecision {
+        use nv_stx_identity::decision::codec::{
+            NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms,
+        };
+        use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode};
+        let now = u64::try_from(wall_ms()).unwrap();
+        AdmissionDecision {
+            common: DecisionCommon {
+                admission_id: random16(),
+                generation: 1,
+                trust_domain: self.trust_domain.clone(),
+                cluster_id: self.cluster_id,
+                node_id: node,
+                key_epoch: 1,
+                hardware_class: "dev-bed".to_owned(),
+                evidence_digest: [0; 32],
+                challenge_id: random16(),
+                claims: Vec::new(),
+                policy: (random16(), 1),
+                reference_set: (random16(), 1),
+                collateral_generation: 1,
+                verifier: (self.signer.member_id(), "kms-fixture".to_owned()),
+                issued_at_ms: now - 60_000,
+                not_after_ms: now + 3_600_000,
+                audience: vec!["kms".to_owned()],
+                mode: DecisionMode::Development,
+                extensions: Vec::new(),
+                separation: Separation::Dpu,
+                trust_root: None,
+            },
+            service: Some(ServiceTerms {
+                device_decision: (random16(), 1),
+                role: u64::from(role.code()),
+                qualifier: None,
+                service_key_spki_sha256: spki,
+                cert_serial: Vec::new(),
+                software: Vec::new(),
+                scope: ServiceScope {
+                    pools: Vec::new(),
+                    namespaces: DecisionNamespaces::Pool,
+                    scope_generation: 1,
+                },
+                config_generation: 1,
+                development_epoch: 1,
+            }),
+        }
+    }
+
+    /// `d` signed by this member: as a service decision, or (no service terms) as a device decision.
+    pub(crate) fn sign(&self, d: &nv_stx_identity::decision::AdmissionDecision) -> Vec<u8> {
+        // requested by the subject node's agent, never by the member itself; the verdict is the member's own worker's
+        let requester = (d.common.node_id, "agent");
+        let origin = (self.host, "worker");
+        if d.service.is_some() {
+            self.signer.sign_service(d, &requester, &origin).unwrap()
+        } else {
+            self.signer.sign_device(d, &requester, &origin).unwrap()
+        }
+    }
+
+    /// [`Self::decision`], signed.
+    pub(crate) fn service(&self, node: [u8; 16], role: ServiceRole, spki: [u8; 32]) -> Vec<u8> {
+        self.sign(&self.decision(node, role, spki))
+    }
+}
+
 // ---- PEM
 
 pub(crate) fn base64(input: &[u8]) -> String {

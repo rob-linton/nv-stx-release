@@ -9,6 +9,9 @@
 //! - `console dev sessions show <ds>`: `GET /dev/v1/sessions/{ds}`.
 //! - `console dev sessions stop <ds>`: `POST /dev/v1/sessions/{ds}/stop` `{}`. Only the session's creator may stop it;
 //!   a repeat (or an already stopped session) answers the session unchanged.
+//! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
+//!   console records the session's next workspace generation; the card side stays `pending` until the card frame
+//!   exists. Each call is a new generation; a created or active session only.
 //!
 //! Every argument is checked to the console's own bounds and forms before any connection (exit 2, nothing sent):
 //! 1-16 distinct cards, each a node ID; a workspace and each operation 1-64 of `[a-z0-9._-]`; 1-64 operations; at most
@@ -18,8 +21,8 @@
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
 //! card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED` (4); another administrator's session, or
-//! none, is the concealed 404 (5) on show and stop alike. A lost answer to create or stop is `outcome_unknown` (12),
-//! with a stderr line saying the session may have been created or stopped.
+//! none, is the concealed 404 (5) on show, stop, reset and reseed alike. A lost answer to create, stop, reset or reseed
+//! is `outcome_unknown` (12), with a stderr line saying what the console may have done.
 
 use std::io::Write;
 use std::ops::RangeInclusive;
@@ -34,6 +37,9 @@ use crate::remote::EXIT_USAGE;
 const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
 /// The `D/stop` suffix.
 const STOP_SUFFIX: &str = "/stop";
+/// The `D/reset` and `D/reseed` suffixes.
+const RESET_SUFFIX: &str = "/reset";
+const RESEED_SUFFIX: &str = "/reseed";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
 const MAX_CARDS: usize = 16;
 const MAX_OPERATIONS: usize = 64;
@@ -51,7 +57,8 @@ pub(crate) const FLAGS: [&str; 5] = [
 ];
 
 const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
-                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>` and `stop <ds>`";
+                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `stop <ds>`, `reset <ds>` and \
+                     `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,10 @@ pub(crate) enum DevSessionsCommand {
     Show(String),
     /// `stop <ds>`.
     Stop(String),
+    /// `reset <ds>`.
+    Reset(String),
+    /// `reseed <ds>`.
+    Reseed(String),
 }
 
 /// A checked `create` request.
@@ -187,6 +198,8 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["list"] => DevSessionsCommand::List,
         ["show", ds] => DevSessionsCommand::Show(session_id(ds)?),
         ["stop", ds] => DevSessionsCommand::Stop(session_id(ds)?),
+        ["reset", ds] => DevSessionsCommand::Reset(session_id(ds)?),
+        ["reseed", ds] => DevSessionsCommand::Reseed(session_id(ds)?),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -227,6 +240,22 @@ pub(crate) fn run(
             Some("{}".to_owned()),
             Some(
                 "the console may have stopped the session: run `console dev sessions show` to see",
+            ),
+        ),
+        DevSessionsCommand::Reset(ds) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{RESET_SUFFIX}"),
+            Some("{}".to_owned()),
+            Some(
+                "the console may have recorded a workspace reset: run `console dev sessions show` and read \
+                 workspace_generation before resetting again",
+            ),
+        ),
+        DevSessionsCommand::Reseed(ds) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{RESEED_SUFFIX}"),
+            Some("{}".to_owned()),
+            Some(
+                "the console may have recorded a workspace reseed: run `console dev sessions show` and read \
+                 workspace_generation before reseeding again",
             ),
         ),
     };

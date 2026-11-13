@@ -661,3 +661,39 @@ fn deploy_wait_is_bounded_and_belongs_to_deploy() {
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
+
+/// S1.10 slice 2. ALLOW: `console deploy <native-dependency> --action service_upgrade` posts exactly
+/// `{artifact, targets: {devices: [nd]}, action: "service_upgrade"}` (no member of another action), and the replay line
+/// names the action. DENY: a flag of another action beside it, a misspelt action or a second target is a usage error
+/// before any connection, with nothing sent.
+#[test]
+fn deploy_service_upgrade_posts_its_action_and_refuses_foreign_flags() {
+    let f = Fixture::new("jobs-service-upgrade");
+    let (err, v) = deploy_sent(&f, &["--action", "service_upgrade"]);
+    assert_eq!(
+        v,
+        serde_json::json!({"artifact": DIGEST, "targets": {"devices": [ND]}, "action": "service_upgrade"})
+    );
+    assert!(
+        err.contains("--action service_upgrade --idempotency-key "),
+        "{err}"
+    );
+    let two = format!("{ND},nd_00000000000000000000000002");
+    let su = ["--targets", ND, "--action", "service_upgrade"];
+    let bad: Vec<Vec<&str>> = vec![
+        [&su[..], &["--instance", "cp-023"]].concat(),
+        [&su[..], &["--expected-generation", "1"]].concat(),
+        [&su[..], &["--if-match", "r3"]].concat(),
+        vec!["--targets", ND, "--action", "service-upgrade"],
+        vec!["--targets", &two, "--action", "service_upgrade"],
+    ];
+    for extra in &bad {
+        let mut argv = vec!["console", "deploy", DIGEST];
+        argv.extend(extra);
+        let (code, out, err) = f.call(&f.pin, &argv);
+        assert_eq!(code, EXIT_USAGE, "{extra:?}: {err}");
+        assert!(out.is_empty(), "{extra:?}");
+        assert!(no_connection(&f.l), "{extra:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}

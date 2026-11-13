@@ -414,6 +414,28 @@ impl LocalDevWorker {
         self.session.notify(hook, context, input, deadline)
     }
 
+    /// As [`Self::notify`], for an event delivered as a job under `lease` (S3.4): the invocation gets one Job handle and
+    /// may heartbeat and checkpoint through it (`BrokerSession::notify_job`).
+    pub fn notify_job(
+        &mut self,
+        hook: HookId,
+        input: proto::CommittedInput,
+        deadline: Duration,
+        lease: &dyn crate::broker::job::JobLease,
+    ) -> Result<(), ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session
+            .notify_job(hook, context, input, deadline, lease)
+    }
+
     /// Runs the worker's `config.options` callback on `query` within `deadline` (cut to the 2 s callback wall time;
     /// WP-D2-02 task 3), bound to the digest the worker was executed from. `Ok` is a page within the bounds; an `Err`
     /// (an author error, a non-page answer, a page out of bounds, a timeout or a crash) is an unavailable resolver,
@@ -687,6 +709,7 @@ fn serve_committed(
         user_metadata,
         // S3.2: the broker session issues the Source handle when the invocation may call describe
         source_handle: Vec::new(),
+        job_handle: Vec::new(),
     };
     match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),
