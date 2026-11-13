@@ -1105,6 +1105,8 @@ async fn start_and_serve(
             .with_inline_max(cfg.inline_max)
             // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
             .with_stripe(cfg.bed_stripe)
+            // S5.13 spans v2 follow-up: the span file's rotation size (absent: 2 MiB)
+            .with_span_cap(cfg.bed_span_file_cap)
             // S6.27: the per-drive writer path and striping, off unless `drive_writers = true`
             .with_drive_writers(cfg.drive_writers)
             // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -1218,8 +1220,19 @@ async fn start_and_serve(
             // replaces itself (the worker supervisor; SEAM-16 §3.21). The config refuses it beside `[dev_gate]`
             #[cfg(feature = "dev-worker")]
             let host = match &cfg.dev_worker {
-                Some(w) => match crate::exec::put_admit::supervised_gate(w) {
-                    Ok(gate) => host.with_gate(gate, w.release_digest, None),
+                Some(w) => match crate::exec::put_admit::supervised(w) {
+                    Ok(s) => {
+                        let host = host.with_gate(s.gate, w.release_digest, None);
+                        // S3.4 (`[dev_worker] committed`): the same worker observes object.committed, each event a job
+                        // whose lease it heartbeats and checkpoints; no derived output is published (no sink)
+                        match crate::exec::committed_feed::WorkerDeliver::new(
+                            s.observe,
+                            w.release_digest,
+                        ) {
+                            Some(d) if w.committed => host.with_committed(Box::new(d), None),
+                            _ => host,
+                        }
+                    }
                     Err(e) => {
                         rpc.unlink();
                         payload.file.unlink();

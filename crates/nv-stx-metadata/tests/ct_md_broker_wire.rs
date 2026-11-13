@@ -21,10 +21,10 @@ use core::num::NonZeroU64;
 use nv_stx_errors::{err, md};
 
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, FacetResult, FacetValue,
+    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, CountVersions, FacetResult, FacetValue,
     INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus, ListIndexes, SearchHit, SearchKeyPrefix,
-    SearchPage, SizeRange, Watermark, decode_answer, decode_answer_for, decode_answer_for_op,
-    decode_request, encode_answer, encode_request,
+    SearchPage, SizeRange, VersionCounts, Watermark, decode_answer, decode_answer_for,
+    decode_answer_for_op, decode_request, encode_answer, encode_request,
 };
 use nv_stx_metadata::records::index::IndexState;
 use nv_stx_types::NamespaceScope;
@@ -127,6 +127,10 @@ fn expected_request(name: &str) -> BrokerRequest {
             op: list_op(),
             ..request(None, b"", 1, None)
         },
+        "request-count-versions" => BrokerRequest {
+            op: count_op(),
+            ..request(None, b"", 1, None)
+        },
         "request-count-facets" => {
             let mut r = request(None, b"a/", 1000, None);
             let BrokerOp::Search(s) = &mut r.op else {
@@ -174,6 +178,21 @@ fn expected_request(name: &str) -> BrokerRequest {
 fn list_op() -> BrokerOp {
     BrokerOp::ListIndexes(ListIndexes {
         bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+    })
+}
+
+fn count_op() -> BrokerOp {
+    BrokerOp::CountVersions(CountVersions {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+    })
+}
+
+fn counts(versions: u64, delete_markers: u64) -> BrokerAnswer {
+    BrokerAnswer::Counts(VersionCounts {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        snapshot_ts: 9,
+        versions,
+        delete_markers,
     })
 }
 
@@ -279,6 +298,8 @@ fn expected_answer(name: &str) -> BrokerAnswer {
             )],
         }),
         "answer-indexes-empty" => BrokerAnswer::Indexes(IndexList::default()),
+        "answer-counts" => counts(3, 1),
+        "answer-counts-empty-bucket" => counts(0, 0),
         other => panic!("no expected value for {other}"),
     }
 }
@@ -300,7 +321,7 @@ fn md_broker_wire_golden() {
             count("answer-to:", true),
             count("answer-to:", false),
         ),
-        (12, 21, 14, 31, 3, 6),
+        (13, 23, 16, 35, 3, 6),
         "the fixture's case counts"
     );
     // the pairing: a page answers only a search, an index list only a list of indexes; a refusal either
@@ -310,7 +331,17 @@ fn md_broker_wire_golden() {
     assert!(decode_answer_for_op(bytes_of("answer-page"), &list_op()).is_err());
     assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &list_op()).is_ok());
     assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &search_op).is_err());
-    for op in [&search_op, &list_op()] {
+    // S4.2 C1: counts answer only a count of the same bucket
+    assert!(decode_answer_for_op(bytes_of("answer-counts"), &count_op()).is_ok());
+    assert!(decode_answer_for_op(bytes_of("answer-counts"), &search_op).is_err());
+    assert!(decode_answer_for_op(bytes_of("answer-counts"), &list_op()).is_err());
+    assert!(decode_answer_for_op(bytes_of("answer-page"), &count_op()).is_err());
+    assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &count_op()).is_err());
+    let other_bucket = BrokerOp::CountVersions(CountVersions {
+        bucket: BucketId::from_bytes([0x43; 16]).unwrap(),
+    });
+    assert!(decode_answer_for_op(bytes_of("answer-counts"), &other_bucket).is_err());
+    for op in [&search_op, &list_op(), &count_op()] {
         assert!(decode_answer_for_op(bytes_of("answer-refused"), op).is_ok());
     }
     // the search-only form refuses an index list too

@@ -8,7 +8,14 @@
 //! not apply; (8) reports the installed release. The result is `installed`, never `activated`: a dependent provider
 //! binds the release at its own `ActivateGeneration` (nv-stx-helper `install.rs`, step 4 of that verb).
 //!
-//! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13). Not channel-delegable yet.
+//! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13), or a console channel request
+//!   that passed SEAM-23 §3.12 as the binding's console delegate under group `core_upgrade` (SEAM-17 §3.12; the
+//!   plan, the start and the view only: the list and `/cancel` stay non-delegable). Both reach [`serve`]. The
+//!   administrator sees and starts every service upgrade; the delegate (never `admin`) only one its own binding
+//!   planned (the operation's `initiated_by`, [`visible`]): another principal's (a node administrator's or another
+//!   binding's) and an unknown one take the same path to the same concealed 404 (SEAM-17 INV-MGT-09), and a corrupt
+//!   one it may not see is that 404 too. Its plan's operation has origin `console_channel` and its audit records the
+//!   console channel.
 //! - **Record.** One `0x0040` operation of kind `service_upgrade` per upgrade (its ID the `upgrade_id`), whose `target`
 //!   is the staged artifact it installs (`/v1/system/plugin-packages/staged/<digest>`). Its states: `queued` is
 //!   planned, `running` and `awaiting_reconciliation` installing, `succeeded` installed, `failed` failed.
@@ -31,6 +38,11 @@
 //!   an installed tree against the manifest, answers Executed on a match and never overwrites one.
 //! - **View** ([`view`]): the operation's latest rev, the staged record's name, release ID and statuses, and for an
 //!   installed upgrade the path `InstallRelease` wrote. The `ETag` is the operation's revision.
+//! - **Warning** ([`Answered`]): a service upgrade is a plugin/provider change (MVP §20 "Plugin changes"; SEAM-17 owner
+//!   ruling of 13 November 2026), so the plan's 201 and the start's 202, and their replays, carry the
+//!   plugin-installation routes' warning (`installation::plugin_change_warning`, MVP §20 L1456 verbatim) for every
+//!   kind served (today `native-dependency`), with no confirmation step (SEAM-17 INV-MGT-21). The view (`GET`)
+//!   carries none.
 //! - **Pin** ([`pins`]): a service upgrade that has not failed keeps its staged artifact: removing it is
 //!   `EXT_PACKAGE_REFERENCED` (`super::staged_remove`), since a dependent's `ActivateGeneration` reads the
 //!   dependency's staged manifest.
@@ -45,6 +57,7 @@ use nv_stx_config::helper::{self, HelperAction, HelperRequest, Outcome};
 use nv_stx_config::staged_artifact::{CodeTable, StagedArtifactRecord};
 use nv_stx_errors::{ErrorCode, dep, err, registry};
 use nv_stx_journal::frame::Frame;
+use nv_stx_mgmt_api::installation::plugin_change_warning;
 use nv_stx_mgmt_api::meta::{
     AuthorityScopeWire, Link, ParentRef, ResourceKind, ResourceMeta, Revision, Rfc3339Millis,
 };
@@ -57,7 +70,7 @@ use nv_stx_mgmt_api::service_upgrade::{
     ServiceUpgradeState, ServiceUpgradeView, installed_path,
 };
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::{NodeId, OperationId, RequestId};
+use nv_stx_types::id::{NodeId, OperationId, PrincipalId, RequestId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
@@ -122,14 +135,17 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
         origin: AuditOrigin::Node,
         request: *request,
     };
-    serve(s, head, &by, p).await
+    serve(s, head, &by, true, p).await
 }
 
-/// The routes for `by`, once authorized.
-async fn serve<S: AsyncRead + Unpin>(
+/// The routes for `by`, once authorized: the local route's `node.admin` session ([`route`], `admin`) or the console
+/// channel's delegate of a binding that delegates `core_upgrade` (`console::dispatch`; never `admin`: it sees and
+/// starts only an upgrade it planned).
+pub(crate) async fn serve<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
     by: &UpgradeActor,
+    admin: bool,
     p: &Arc<PackageHost>,
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
@@ -163,12 +179,12 @@ async fn serve<S: AsyncRead + Unpin>(
                 Err(r) => return refuse(r),
             };
             match id(u) {
-                Some(u) => start(p, by, &key, u, &body),
+                Some(u) => start(p, by, admin, &key, u, &body),
                 None => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
             }
         }
         ("GET", ["", u]) => match id(u) {
-            Some(u) => get(p, &u, &by.request),
+            Some(u) => get(p, by.principal, admin, &u, &by.request),
             None => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
         },
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found
@@ -245,6 +261,35 @@ fn history(frames: &[Frame], id: &OperationId) -> Vec<(u64, OperationRecord)> {
         .collect()
 }
 
+/// Whether `principal` may see and start service upgrade `r` (SEAM-17 INV-MGT-09): `admin` (the `agent.mgmt`
+/// administrator) sees every one, the console delegate only one it planned. Every rev keeps the plan's
+/// `initiated_by`.
+fn visible(r: &OperationRecord, principal: PrincipalId, admin: bool) -> bool {
+    admin || r.initiated_by == principal
+}
+
+/// The answer to a corrupt operation (S6-R18 amended, `PackageHost::operation`'s rule): the defined error to one who
+/// may see it (its last decodable rev's initiator, or `admin`), else the concealed 404 an absent one gets.
+fn corrupt_answer(
+    initiator: Option<PrincipalId>,
+    principal: PrincipalId,
+    admin: bool,
+) -> ErrorCode {
+    if admin || initiator == Some(principal) {
+        err::ERR_INTERNAL
+    } else {
+        err::ERR_CONCEALED_NOT_FOUND
+    }
+}
+
+/// The operation record's origin of a request from `o`.
+const fn operation_origin(o: AuditOrigin) -> Origin {
+    match o {
+        AuditOrigin::Node => Origin::HttpNode,
+        AuditOrigin::Channel => Origin::ConsoleChannel,
+    }
+}
+
 /// Whether a service upgrade that has not failed (or been cancelled) names `digest`: the staged artifact stays.
 pub(crate) fn pins(frames: &[Frame], digest: &[u8; 32]) -> bool {
     let target = staged_target(&ArtifactDigest(*digest));
@@ -288,13 +333,23 @@ fn problem_of(code: ErrorCode, request: &RequestId) -> Option<nv_stx_mgmt_api::P
     serde_json::from_slice(&body).ok()
 }
 
-/// The view of rev `op` of a service upgrade on `node`, with its staged record `staged` (when still served), checked
-/// by `ServiceUpgradeView::check` before it is served.
+/// What a rendered view answers (module doc, "Warning").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    /// `GET /{upgrade_id}`: no warning.
+    View,
+    /// The plan's 201 or the start's 202, first or replayed: the plugin-change warning.
+    Change,
+}
+
+/// The view of rev `op` of a service upgrade on `node`, with its staged record `staged` (when still served), as the
+/// `answered` route serves it, checked by `ServiceUpgradeView::check` before it is served.
 fn view(
     op: &OperationRecord,
     staged: Option<&StagedArtifactRecord>,
     node: &NodeId,
     request: &RequestId,
+    answered: Answered,
 ) -> Result<ServiceUpgradeView, ErrorCode> {
     let id = op.operation_id.to_text();
     let digest = digest_of_target(&op.target).ok_or(err::ERR_INTERNAL)?;
@@ -363,6 +418,12 @@ fn view(
         failure,
         signature_status,
         provenance_status,
+        // SEAM-17 INV-MGT-21: every plugin/provider change answer carries the MVP §20 L1456 warning, the installation
+        // routes' own value, with nothing to confirm; the view is no change and carries none
+        warnings: match answered {
+            Answered::Change => vec![plugin_change_warning()],
+            Answered::View => Vec::new(),
+        },
     };
     if let Err(e) = v.check() {
         tracing::error!(f.upgrade_id = %id, rule = ?e, "service upgrade: the view breaks a SEAM-17 rule; not served");
@@ -377,13 +438,15 @@ fn rendered(
     staged: Option<&StagedArtifactRecord>,
     node: &NodeId,
     request: &RequestId,
+    answered: Answered,
 ) -> Result<(Vec<u8>, String), ErrorCode> {
-    let v = view(op, staged, node, request)?;
+    let v = view(op, staged, node, request, answered)?;
     let body = serde_json::to_vec(&v).map_err(|_| err::ERR_INTERNAL)?;
     Ok((body, v.meta.revision.etag()))
 }
 
-/// A replay's renderer of a body over 1 KiB: the view of the rev the recorded entity tag names, as it was answered.
+/// A replay's renderer of a body over 1 KiB: the view of the rev the recorded entity tag names, as it was answered
+/// (only the plan and the start replay, so with the plugin-change warning).
 fn replay_body(
     frames: &[Frame],
     staged: &HashMap<[u8; 32], StagedArtifactRecord>,
@@ -402,7 +465,7 @@ fn replay_body(
         .into_iter()
         .find(|(_, r)| r.rev == rev)?;
     let digest = digest_of_target(&op.target)?;
-    rendered(&op, staged.get(&digest.0), node, request)
+    rendered(&op, staged.get(&digest.0), node, request, Answered::Change)
         .ok()
         .map(|(b, _)| b)
 }
@@ -572,7 +635,7 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
             state: OperationState::Queued,
             target: staged_target(&req.staged_artifact_digest),
             initiated_by: by.principal,
-            origin: Origin::HttpNode,
+            origin: operation_origin(by.origin),
             idempotency_key: Some(key.to_owned()),
             development_epoch: t.mode.epoch,
             accepted_unix_ms: t.now_unix_ms,
@@ -581,7 +644,8 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
             rev: 1,
         };
         // the answer is rendered before the batch, so its idempotency record is in the same batch as the change
-        let (view_body, tag) = rendered(&op, Some(rec), &node_id, &by.request).map_err(code)?;
+        let (view_body, tag) =
+            rendered(&op, Some(rec), &node_id, &by.request, Answered::Change).map_err(code)?;
         commit(p, &mut t, node, by, &b, &op, (201, &view_body, &tag), false)?;
         Ok(Decided::Accepted(Answer::Tagged(201, view_body, tag), None))
     });
@@ -593,6 +657,7 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
 fn start(
     p: &Arc<PackageHost>,
     by: &UpgradeActor,
+    admin: bool,
     key: &str,
     id: OperationId,
     body: &[u8],
@@ -628,14 +693,17 @@ fn start(
         if let Some(a) = prior_answer(p, &t, node, &b, &render).map_err(code)? {
             return Ok(Decided::Answer(a));
         }
-        // SEAM-17 INV-MGT-32: a corrupt operation is never appended to
-        if t.ops.corrupt_initiator(&id).is_some() {
-            return Err(code(err::ERR_INTERNAL));
+        // SEAM-17 INV-MGT-32: a corrupt operation is never appended to (and is the concealed 404 to one who may not
+        // see it)
+        if let Some(initiator) = t.ops.corrupt_initiator(&id) {
+            return Err(code(corrupt_answer(initiator, by.principal, admin)));
         }
+        // SEAM-17 INV-MGT-09: the delegate starts only an upgrade it planned; another principal's is the absent one's
+        // concealed 404
         let Some(prev) = t
             .ops
             .get(&id)
-            .filter(|r| r.kind == OperationKind::ServiceUpgrade)
+            .filter(|r| r.kind == OperationKind::ServiceUpgrade && visible(r, by.principal, admin))
             .cloned()
         else {
             return Err(code(err::ERR_CONCEALED_NOT_FOUND));
@@ -655,7 +723,8 @@ fn start(
             return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
         }
         let op = ops::next(&prev, OperationState::Running, None, t.now_unix_ms);
-        let (view_body, tag) = rendered(&op, Some(rec), &node_id, &by.request).map_err(code)?;
+        let (view_body, tag) =
+            rendered(&op, Some(rec), &node_id, &by.request, Answered::Change).map_err(code)?;
         let seq = commit(p, &mut t, node, by, &b, &op, (202, &view_body, &tag), true)?;
         let job = Job {
             upgrade_id: id,
@@ -680,23 +749,38 @@ fn start(
     }
 }
 
-fn get(p: &PackageHost, id: &OperationId, request: &RequestId) -> Answer {
+fn get(
+    p: &PackageHost,
+    principal: PrincipalId,
+    admin: bool,
+    id: &OperationId,
+    request: &RequestId,
+) -> Answer {
     let decided = decide(p, |t| {
         let code = Refusal::problem;
-        if t.ops.unreadable() || t.ops.corrupt_initiator(id).is_some() {
+        if t.ops.unreadable() {
             return Err(code(err::ERR_INTERNAL));
         }
+        if let Some(initiator) = t.ops.corrupt_initiator(id) {
+            return Err(code(corrupt_answer(initiator, principal, admin)));
+        }
         let (_, node_id) = node_of(&t).map_err(code)?;
-        // the journal, not the kept store: a settled upgrade the store has trimmed is still served
-        let Some((_, op)) = history(t.journal.frames(), id)
-            .pop()
-            .filter(|(_, r)| r.kind == OperationKind::ServiceUpgrade)
-        else {
+        // the journal, not the kept store: a settled upgrade the store has trimmed is still served. SEAM-17
+        // INV-MGT-09: the delegate reads only an upgrade it planned; another principal's is the absent one's 404
+        let Some((_, op)) = history(t.journal.frames(), id).pop().filter(|(_, r)| {
+            r.kind == OperationKind::ServiceUpgrade && visible(r, principal, admin)
+        }) else {
             return Err(code(err::ERR_CONCEALED_NOT_FOUND));
         };
         let digest = digest_of_target(&op.target).ok_or_else(|| code(err::ERR_INTERNAL))?;
-        let (body, tag) =
-            rendered(&op, t.staged.get(&digest.0), &node_id, request).map_err(code)?;
+        let (body, tag) = rendered(
+            &op,
+            t.staged.get(&digest.0),
+            &node_id,
+            request,
+            Answered::View,
+        )
+        .map_err(code)?;
         Ok(Decided::Answer(Answer::Tagged(200, body, tag)))
     });
     match decided {

@@ -950,6 +950,41 @@ fn s627_the_bed_build_takes_bed_stripe_record_or_batch() {
     assert!(e.to_string().contains(BED_STRIPE_KEY), "{e}");
 }
 
+/// S5.13 spans v2 follow-up, DENY half: a build without `bed-config-source` refuses `[metadata] bed_span_spool_mib`
+/// as an unknown key (exit 78), so a product config can never size the span spool.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s513_bed_span_spool_mib_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-span-spool");
+    v["metadata"]["bed_span_spool_mib"] = json!(8);
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S5.13 spans v2 follow-up, bed build: `bed_span_spool_mib = 8` makes the span file rotate at 8 MiB; absent is the
+/// compiled 2 MiB; 0 and 33 are refused, never clamped.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s513_the_bed_build_sizes_the_span_spool_in_mib() {
+    let mut v = values("span-spool");
+    v["metadata"]["bed_span_spool_mib"] = json!(8);
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").bed_span_file_cap,
+        8 << 20
+    );
+    assert_eq!(
+        parse_t(&file(values("span-spool-absent"), ROLE))
+            .expect("valid")
+            .bed_span_file_cap,
+        crate::exec::spans::SPAN_FILE_CAP
+    );
+    for bad in [0, 33] {
+        let mut v = values("span-spool-bad");
+        v["metadata"]["bed_span_spool_mib"] = json!(bad);
+        let e = parse_t(&file(v, ROLE)).expect_err("out of range");
+        assert!(e.to_string().contains(BED_SPAN_SPOOL_KEY), "{e}");
+    }
+}
+
 /// PILOT per-namespace GET digest switch, outside a bed build: `[namespace_profiles]` is an unknown key (exit 78), so a
 /// product config can never turn the digest off.
 #[cfg(not(feature = "bed-config-source"))]
