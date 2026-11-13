@@ -430,7 +430,7 @@ fn core_cache(c: &Console, tag: u8) -> CacheEntry {
     e
 }
 
-fn action_body(artifact: &str, nd: &str, action: &str) -> Vec<u8> {
+pub(super) fn action_body(artifact: &str, nd: &str, action: &str) -> Vec<u8> {
     serde_json::to_vec(
         &serde_json::json!({"artifact": artifact, "targets": {"devices": [nd]}, "action": action}),
     )
@@ -468,17 +468,17 @@ fn core_job(c: &Console, admin: &str, artifact: &str, nd: &str, key: &str) -> St
     v["deployment_job_id"].as_str().unwrap().to_owned()
 }
 
-fn pass(c: &Arc<Console>, card: &Card) {
+pub(super) fn pass(c: &Arc<Console>, card: &Card) {
     rt().block_on(step(c, card));
 }
 
 /// The rollout's state, wait reason and code.
-fn where_is(c: &Console, dj: &str) -> (String, Option<String>, Option<String>) {
+pub(super) fn where_is(c: &Console, dj: &str) -> (String, Option<String>, Option<String>) {
     let r = rollout(c, dj);
     (r.state, r.wait_reason, r.error_code)
 }
 
-fn st(
+pub(super) fn st(
     state: &str,
     wait: Option<&str>,
     code: Option<&str>,

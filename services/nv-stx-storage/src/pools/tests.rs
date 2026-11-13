@@ -373,25 +373,30 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
     assert_ne!(a, b, "two draws are distinct");
 }
 
-/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; 192 slots of it (D9-4c: 32 streams, each
-/// reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB; 4 read runtime
-/// workers; 16 store reads in flight.
+/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; on the card 192 slots of it (D9-4c: 32
+/// streams, each reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB;
+/// on a generic host (q114) 288 slots for 48 streams, 1152 MiB; 4 read runtime workers; 16 store reads in flight.
 #[test]
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
     assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
     assert_eq!(GET_READAHEAD, 4);
     assert_eq!(GET_READ.readahead, GET_READAHEAD);
-    assert_eq!(GET_POOL.slots, 192);
-    assert_eq!(GET_POOL_BYTES, 768 << 20);
-    assert_eq!(GET_READ.max_streams, 32);
+    let (slots, bytes, streams) = if cfg!(feature = "generic") {
+        (288, 1152 << 20, 48)
+    } else {
+        (192, 768 << 20, 32)
+    };
+    assert_eq!(GET_POOL.slots, slots);
+    assert_eq!(GET_POOL_BYTES, bytes);
+    assert_eq!(GET_READ.max_streams, streams);
     assert_eq!(READ_WORKERS.get(), 4);
     assert_eq!(GET_READ.read_workers, 16);
 }
 
 /// Rule (SEAM-18 §3.12.1, the SEAM-18 owner's ruling of 8 November 2026): the GET read path's
-/// exported stages declare their most work at once, the workers plus the 32 streams whose one-window
-/// GETs read in place: read 16 + 32 = 48.
+/// exported stages declare their most work at once, the workers plus the streams whose one-window
+/// GETs read in place: on the card read 16 + 32 = 48; on a generic host (q114) 16 + 48 = 64.
 #[test]
 fn the_get_read_stages_declare_workers_plus_streams() {
     use nv_stx_object_io::pipeline::read::ReadMeters;
@@ -407,7 +412,11 @@ fn the_get_read_stages_declare_workers_plus_streams() {
         .iter()
         .map(|s| s.concurrency.get())
         .collect();
-    assert_eq!(declared, vec![48, 2 + 32, 1 + 32, 1 + 32]);
+    let streams = if cfg!(feature = "generic") { 48 } else { 32 };
+    assert_eq!(
+        declared,
+        vec![16 + streams, 2 + streams, 1 + streams, 1 + streams]
+    );
 }
 
 // ---- logging --------------------------------------------------------------------------------------------------
@@ -1347,4 +1356,19 @@ fn no_write_path_reaches_an_opened_pool() {
             );
         }
     }
+}
+
+/// q114 (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature)
+/// streams 48 concurrent GETs from a 288-slot (1152 MiB) pool and accepts 56 sessions, for the lb's 48 exec sessions and
+/// its 4 META-only ones; the BlueField card stays at 32 streams, 192 slots (768 MiB) and 40 sessions until a card A/B.
+/// Both profiles are pinned in every build, and this build to its own.
+#[test]
+fn the_generic_host_profile_streams_48_gets_and_the_card_32() {
+    assert_eq!((get_streams(true), get_streams(false)), (48, 32));
+    let generic = cfg!(feature = "generic");
+    assert_eq!(GET_STREAMS, if generic { 48 } else { 32 });
+    assert_eq!(GET_READ.max_streams, GET_STREAMS);
+    assert_eq!(GET_POOL.slots, if generic { 288 } else { 192 });
+    assert_eq!(GET_POOL_BYTES, if generic { 1152 << 20 } else { 768 << 20 });
+    assert_eq!(crate::acceptor::MAX_SESSIONS, if generic { 56 } else { 40 });
 }

@@ -20,7 +20,7 @@
 
 use nv_stx_errors::md;
 use nv_stx_metadata::authority::{
-    FAMILY_RECORD_DIRECTORY, FAMILY_RECORD_OWNER, ManifestPageKey, Record,
+    FAMILY_RECORD_DIRECTORY, FAMILY_RECORD_OWNER, ManifestPageKey, NamespaceKey, Record,
 };
 use nv_stx_metadata::records::publication::{Body, decode_body, encode_body};
 use nv_stx_metadata::records::record_directory::{
@@ -268,6 +268,86 @@ fn record_owner_intent_round_trips_and_names_its_record() {
     refused(&|b| b.key.clear());
     refused(&|b| b.generation = vec![0x47; 15]);
     refused(&|b| b.staging_lease = vec![0; 16]);
+}
+
+/// S4.2 task 4 (SEAM-03 §3.15, L841): the RecordPin `0x23` body and key.
+#[test]
+fn record_pin_round_trips_and_its_key_is_record_kind_holder() {
+    use nv_stx_metadata::authority::{FAMILY_RECORD_PIN, RecordPinKey};
+    use nv_stx_metadata::key::read_header;
+    use nv_stx_metadata::records::record_directory::{PinKind, RECORD_PIN_SCHEMA_ID, RecordPin};
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{NamespaceId, RecordId, TenantId};
+    // ALLOW: a held pin and an expiring one write and read back equal
+    let held = RecordPin {
+        live_generation_at_pin: 3,
+        created_ns: 1_700_000_000_000_000_000,
+        expires_ns: None,
+    };
+    for p in [
+        held.clone(),
+        RecordPin {
+            expires_ns: Some(held.created_ns + 1),
+            ..held.clone()
+        },
+    ] {
+        assert_eq!(
+            decode_body::<RecordPin>(&encode_body(&p).unwrap()).unwrap(),
+            p
+        );
+    }
+    assert_eq!(<RecordPin as Record>::SCHEMA_ID, RECORD_PIN_SCHEMA_ID);
+    assert_eq!(
+        <RecordPin as Record>::SCHEMA_ID,
+        <RecordPin as Body>::SCHEMA_ID
+    );
+    assert_eq!(<RecordPin as Record>::FAMILY, FAMILY_RECORD_PIN);
+    // DENY: generation 0, a negative creation time, an expiry not after creation
+    for bad in [
+        RecordPin {
+            live_generation_at_pin: 0,
+            ..held.clone()
+        },
+        RecordPin {
+            created_ns: -1,
+            ..held.clone()
+        },
+        RecordPin {
+            expires_ns: Some(held.created_ns),
+            ..held.clone()
+        },
+    ] {
+        assert!(encode_body(&bad).is_err(), "{bad:?}");
+    }
+    // the key: 0x23 ‖ record_id ‖ pin_kind ‖ holder, in the namespace's header, and the kind codes are closed
+    let ns = NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let k = RecordPinKey {
+        record: RecordId::from_bytes([0x52; 16]).unwrap(),
+        kind: PinKind::Upload,
+        holder: [0x55; 16],
+    }
+    .encode_in(&ns)
+    .unwrap();
+    let (h, tail) = read_header(&k).unwrap();
+    assert_eq!(h.record_family, FAMILY_RECORD_PIN);
+    let mut want = vec![0x52; 16];
+    want.push(2);
+    want.extend_from_slice(&[0x55; 16]);
+    assert!(k.ends_with(&want), "{k:02x?} / {tail:?}");
+    for (code, kind) in [
+        (1, PinKind::Version),
+        (2, PinKind::Upload),
+        (3, PinKind::Staging),
+        (4, PinKind::Backup),
+        (5, PinKind::Snapshot),
+    ] {
+        assert_eq!(PinKind::try_from(code).unwrap(), kind);
+    }
+    assert!(PinKind::try_from(0).is_err());
+    assert!(PinKind::try_from(6).is_err());
 }
 
 fn pf_fixture(name: &str) -> Vec<u8> {
