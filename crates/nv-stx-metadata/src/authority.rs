@@ -825,12 +825,15 @@ impl MetadataScope {
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
     /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
     /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
-    /// the ClusterBootstrap `0x2B` latch only ([`crate::scope_gate`]).
-    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    /// the ClusterBootstrap `0x2B` latch, and (P9 9b-3) under a grant that carries the latched tenant that tenant's
+    /// TenantRecord `0x01` and root Principal `0x04` and the system TenantNameIndex `0x02`, read and insert-if-absent
+    /// only ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field; the
+    // tenant is the grant's (nv-stx5's ruling of 13 November 2026: from the scope, never from a row)
     pub fn for_cluster_bootstrap(grant: ClusterBootstrapGrant, deadline: Deadline) -> Self {
         Self {
             domain: DomainClass::Administrative,
-            tenant: None,
+            tenant: grant.tenant(),
             namespace: None,
             principal: None,
             delivery_consumer: None,
@@ -2190,15 +2193,29 @@ pub const FAMILY_CLUSTER_BOOTSTRAP: u8 = 0x2B;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClusterBootstrapKey;
 
+/// Whether `scope` is a `ClusterBootstrap` scope: administrative, no namespace (P9 9b-1), with or without the
+/// latched tenant its grant carries (9b-3).
+fn bootstrap_scope(scope: &MetadataScope) -> bool {
+    scope.purpose == ScopePurpose::ClusterBootstrap
+        && scope.domain == DomainClass::Administrative
+        && scope.namespace.is_none()
+}
+
+/// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The latched tenant of a `ClusterBootstrap` scope whose
+/// grant carries one: the one tenant whose rows T1 may write. The key encoders build from it, never from a row.
+pub(crate) fn bootstrap_tenant(scope: &MetadataScope) -> Option<&TenantId> {
+    if bootstrap_scope(scope) {
+        scope.tenant.as_ref()
+    } else {
+        None
+    }
+}
+
 impl RecordKey for ClusterBootstrapKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: only the system-scope bootstrap scope reaches the latch; a namespace scope never builds
-        // a system administrative key (nv-stx5, Q1)
-        if scope.purpose != ScopePurpose::ClusterBootstrap
-            || scope.domain != DomainClass::Administrative
-            || scope.tenant.is_some()
-            || scope.namespace.is_some()
-        {
+        // a system administrative key (nv-stx5, Q1); (9b-3) the tenant-rows scope reads it as T1's second guard
+        if !bootstrap_scope(scope) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(
@@ -2257,8 +2274,9 @@ pub struct TenantRecordKey {
 
 impl RecordKey for TenantRecordKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row
-        if !profile_admin_of(scope, &self.tenant) {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row;
+        // (P9 9b-3) or the bootstrap scope's latched tenant's, the tenant taken from the scope
+        if !profile_admin_of(scope, &self.tenant) && bootstrap_tenant(scope) != Some(&self.tenant) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(KeyBuf::administrative(
@@ -2288,6 +2306,50 @@ impl Record for crate::records::tenant_record::TenantRecord {
         let tenant = TenantId::from_bytes(body_id16(&self.tenant_id)?)
             .map_err(|_| MdCodecError::ValueMalformed("tenant_id"))?;
         Ok(Some(TenantRecordKey { tenant }))
+    }
+}
+
+/// (P9 9b-3) The administrative TenantNameIndex family tag (§3.4.6 row `0x02`, tuple `name:esc`, system scope).
+pub const FAMILY_TENANT_NAME_INDEX: u8 = 0x02;
+
+/// TenantNameIndex `0x02` key: system scope, family `0x02`, the canonical SEAM-02 `TenantName` escaped,
+/// `01 20 00 02 ‖ esc(name)`. The name is the type, so an unchecked or folded spelling cannot reach a key. Only a
+/// `ClusterBootstrap` scope that carries its latched tenant builds it (nv-stx5's ruling of 13 November 2026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantNameIndexKey {
+    pub name: nv_stx_types::name::TenantName,
+}
+
+impl RecordKey for TenantNameIndexKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope alone names a tenant-name row
+        if bootstrap_tenant(scope).is_none() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut k =
+            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_TENANT_NAME_INDEX)?;
+        k.esc(self.name.as_str().as_bytes());
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::tenant_name_index::TenantNameIndex {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_TENANT_NAME_INDEX;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::tenant_name_index::TENANT_NAME_INDEX_SCHEMA_VERSION;
+    type Key = TenantNameIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // the key's name is not in the body: no self-key check (the TenantRecord's field 5 is the other half)
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        Ok(None)
     }
 }
 
@@ -2362,7 +2424,10 @@ impl RecordKey for PrincipalKey {
             .as_ref()
             .is_some_and(|t| profile_admin_of(scope, t))
             && scope.profile_actor() == Some(&self.principal);
-        if !own_actor {
+        // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
+        // is homed Tenant(t), nv-stx8, 13 November 2026)
+        let bootstrap_root = self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref();
+        if !own_actor && !bootstrap_root {
             cluster_session_scope(scope)?;
         }
         let admin = match self.home {

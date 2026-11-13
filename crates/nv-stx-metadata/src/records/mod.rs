@@ -57,6 +57,8 @@ pub mod tenant_record;
 // P9 9b-3: SEAM-03 §3.4.6 TenantNameIndex 0x02 (pilot schema 0x0339), the system-scope tenant-name uniqueness row,
 // written with TenantRecord 0x01 in one transaction.
 pub mod tenant_name_index;
+// P9 9b-3: the shared pure builder of a new tenant's 0x01, 0x02 and root 0x04 rows (bootstrap T1 and S1.18).
+pub mod tenant_create;
 // Every body's schema_id is unique, SEAM-03 §3.6 (the central list and its completeness check).
 #[cfg(test)]
 #[path = "schema_ids_tests.rs"]

@@ -223,8 +223,10 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
-        // CP-019's header_of: a system-scope administrative value's owner is all-zero
-        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
+        // system rows too, whatever tenant the scope carries
+        let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY);
+        let owner = |id: Option<[u8; 16]>| id.filter(|_| !system).unwrap_or([0; 16]);
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();
