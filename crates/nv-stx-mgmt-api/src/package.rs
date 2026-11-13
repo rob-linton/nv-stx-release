@@ -306,6 +306,29 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/console-bindings` (`system.console_bindings.create`, WP-D1-16 task 1) with a JSON
+    /// body (a [`crate::console::RegisterConsoleRequest`]) of `len` bytes, under `idempotency_key`; the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn console_register_head(
+        &self,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::console::CONSOLE_BINDINGS_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
     /// `POST /v1/system/service-upgrades/{upgrade_id}/start` (`system.service_upgrades.start`, S2.2 task 7b) under
     /// `idempotency_key`, no body.
     ///
