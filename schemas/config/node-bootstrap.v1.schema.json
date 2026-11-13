@@ -75,6 +75,49 @@
       "properties": {
         "hosted": { "type": "array", "items": { "enum": ["cp-023", "cp-020", "cp-006", "authn-reference"] }, "uniqueItems": true, "default": [] }
       }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "S4.17 (WP-D3-17): the SEAM-13 trust inputs of the KMS card's KmsAdmin relay on agent.mgmt. Never fatal: a missing, invalid or unverifiable table only closes the relay (a WARN naming the key and a readiness reason); the agent always starts.",
+      "properties": {
+        "store": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["root_spki_sha256", "trust_bundle"],
+          "description": "The signed SEAM-13 §3.4 trust bundle and the SHA-256 of its cluster identity root's DER SubjectPublicKeyInfo (storage's identity.store names; only these two keys here).",
+          "properties": {
+            "root_spki_sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+            "trust_bundle": { "type": "string", "pattern": "^/" }
+          }
+        },
+        "feed": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["voters", "cluster_id"],
+          "description": "The verifier's revocation feed over verifier.api (storage's identity.feed names).",
+          "properties": {
+            "voters": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["member_id", "node", "addr"],
+                "properties": {
+                  "member_id": { "type": "string", "pattern": "^[0-9a-fA-F]{32}$" },
+                  "node": { "type": "string" },
+                  "addr": { "type": "string" }
+                }
+              }
+            },
+            "cluster_id": { "type": "string", "pattern": "^[0-9a-fA-F]{32}$" },
+            "max_staleness_s": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 120 }
+          }
+        },
+        "max_clock_skew_s": { "type": "integer", "minimum": 0, "maximum": 3600, "default": 300 }
+      }
     }
   },
   "$defs": {
