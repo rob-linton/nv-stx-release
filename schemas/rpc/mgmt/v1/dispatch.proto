@@ -1,3 +1,6 @@
+// x-nv-stx-seam: SEAM-17
+// x-nv-stx-seam-version: 1.0
+//
 // SEAM-17 §3.2.1: the bodies of contract family `nv-stx.mgmt-handler.v1`, DispatchRequest and DispatchResponse. The same
 // encoding travels in nvpv/1 DISPATCH / DISPATCH_RESULT (provider processes) and, in ordered fragments, in the SCC
 // pair ProductDispatch / ProductDispatchResult (handlers linked into a role service; service-control.proto).
