@@ -560,6 +560,14 @@ impl Flat {
                     f.b(&format!("{p}node_id"), &x.node_id);
                     f.u(&format!("{p}observed_by"), u64::from(x.observed_by));
                 }
+                Some(Details::ConDevSessionFault(x)) => {
+                    let p = f.m("details.con_dev_session_fault");
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.u(&format!("{p}op"), u64::from(x.op));
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.s(&format!("{p}failpoint"), &x.failpoint);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
