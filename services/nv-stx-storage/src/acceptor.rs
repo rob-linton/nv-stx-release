@@ -569,8 +569,9 @@ impl FeedState {
 
 /// WP-D3-17 L2b: the `STATUS=` part naming the revocation feed's advisories (`revocation_feed_stale`, the lifetime
 /// check's, `revocation_feed_unconfigured`), empty when there are none. An advisory never makes storage not ready (the
-/// SEAM-19 key owner's condition (a)); display only, like the rest of storage's `STATUS=` until the supervisor channel
-/// carries role readiness (WP-M0-08 task 5).
+/// SEAM-19 key owner's condition (a)); display only until S4.17's q122 follow-up (owner nv-stx7, XO ruling of 14
+/// November 2026) carries them into the agent's `data.advisories`, so a stale feed on storage shows in
+/// `GET /v1/readiness`.
 pub(crate) fn feed_status(state: &FeedState) -> String {
     let r = state.advisories();
     if r.is_empty() {

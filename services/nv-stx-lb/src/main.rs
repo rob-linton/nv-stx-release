@@ -1171,8 +1171,9 @@ fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
 }
 
 /// The running lb's `STATUS=` line: "serving" or (q81) degraded, then (WP-D3-17 L2b) the revocation feed's advisories
-/// (never readiness reasons: the SEAM-19 key owner's condition (a)). Display only, as on nv-stx-storage, until roles
-/// report readiness to the agent (WP-M0-08 task 5); the feed watch's WARN carries the same alert in the log.
+/// (never readiness reasons: the SEAM-19 key owner's condition (a)). Display only, as on nv-stx-storage, until S4.17's
+/// q122 follow-up (owner nv-stx7, XO ruling of 14 November 2026) carries them into the agent's `data.advisories`, so a
+/// stale feed on this lb shows in `GET /v1/readiness`; the feed watch's WARN carries the same alert in the log.
 struct StatusLine<'a> {
     note: &'a nv_stx_runtime::notify::Notifier,
     degraded: std::cell::Cell<bool>,
