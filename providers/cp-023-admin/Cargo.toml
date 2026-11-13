@@ -25,11 +25,23 @@ nv-stx-types = { workspace = true }
 # S1.18 slice 1: the accept loop logs refused and ended nvpv/1 sessions (SEAM-18 owns the fields; CLAUDE.md: log with
 # tracing::). Already in this crate's graph through nv-stx-runtime; no crate or feature enters the lock file
 tracing = { workspace = true }
+# KMS 2e (ii-a2): the namespace security-profile route's handler. SEAM-17 §3.2.1 dispatch bodies and problem documents
+# (pure code, no `client`); SEAM-20 codes; SEAM-03's 0xC0 EncryptionDefault codec only (pure, no I/O: CP-023 never
+# talks to TiKV, the write goes through the agent to CP-019). The public JSON body via serde.
+nv-stx-mgmt-api = { workspace = true }
+nv-stx-errors = { workspace = true }
+nv-stx-metadata = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
 # L2 crate already in this crate's normal graph through nv-stx-provider-sdk; no crate enters the lock file
 nv-stx-extension-api = { workspace = true }
+# KMS 2e (ii-a2): the security-profile tests build SEAM-18 `AuditRef`s for the INV-MGT-12 check. L1, already in this
+# crate's normal graph through nv-stx-mgmt-api; no crate enters the lock file
+nv-stx-telemetry = { workspace = true }
 
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
 # --deployment-profile generic-host; S1.7 `package-provider` for the x86 beds). CP-023 links no NVIDIA crate in any
@@ -42,7 +54,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16", "SEAM-17", "SEAM-19", "SEAM-25"]
+seams-consumed = ["SEAM-03", "SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20", "SEAM-25"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"

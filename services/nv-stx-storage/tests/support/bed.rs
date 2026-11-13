@@ -150,6 +150,7 @@ impl Bed {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         };
         edit(&mut d);
