@@ -242,3 +242,117 @@ fn c7_complete_over_a_part_with_an_interior_root_publishes_its_assembly() {
         sha256(&page_bytes(&md, &ctx, &case, 0).unwrap())
     );
 }
+
+/// q79 C7 (nv-stx's ruling 1 on 2b44cd238: pin the premise kind 7 rests on): once the upload is Completed, an UploadPart
+/// of an existing part number (a paged one or a small one) is refused and the part row is byte-for-byte unchanged. Kind
+/// 7 reads the part row instead of the ASSEMBLY entry; the two agree only while this holds.
+#[test]
+fn c7_a_completed_uploads_part_rows_never_change() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let big = big_case();
+    commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD0)).unwrap();
+    // generation 0x26: its record numbers start past part 1's 40
+    part_with(&md, &ctx, 2, (0x26, 0x36), 7, E2).unwrap();
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    let row = |n| {
+        let mut b = Vec::new();
+        read::<MultipartPart>(&md, &ctx, &part_key(n))
+            .unwrap()
+            .record
+            .encode_body(&mut b)
+            .unwrap();
+        b
+    };
+    let before = (row(1), row(2));
+    // a small re-upload of either part (generation 0x27: fresh record numbers), and a paged re-upload of part 1
+    assert!(part_with(&md, &ctx, 1, (0x27, 0x37), 7, E2).is_err());
+    assert!(part_with(&md, &ctx, 2, (0x27, 0x37), 7, E2).is_err());
+    let again = Case::new(0x20, 0x3B, &[REC; RECORDS]);
+    assert!(commit_big(&md, &ctx, &again, 1, &leaf_commits(3, 0xE0)).is_err());
+    assert_eq!(
+        (row(1), row(2)),
+        before,
+        "a Completed upload's part rows are frozen"
+    );
+}
+
+/// q79 C7 (nv-stx's ruling 1: confirm the Complete-drop path): a paged part a Complete does not list keeps its part row
+/// (so kind 7 leaves it alone), and the upload gate (Q3, walking the part's root) retires all 40 of its leaf records
+/// once the low-water mark passes `completed_ts`, while the listed part stays.
+#[test]
+fn c7_a_paged_part_a_complete_drops_retires_through_the_upload_gate() {
+    use crate::pipeline::reclaim::{AbortedUpload, reclaim_upload};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    use std::time::{Duration, Instant};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let big = big_case();
+    commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD0)).unwrap();
+    part_with(&md, &ctx, 2, (0x26, 0x36), 7, E2).unwrap();
+    complete(&md, &ctx, KEY, &[(2, E2)], 0xC5).unwrap();
+    let scope = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let u = AbortedUpload {
+        bucket: bucket_ctx().bucket,
+        key: key(KEY),
+        upload: upload_id(),
+        generation: InternalGenerationId::from_bytes([0x5A; 16]).unwrap(),
+    };
+    let mut n = 0u16;
+    let mut gate = |lwm| {
+        block_on(reclaim_upload(&md, &scope, &u, lwm, 1_000, || {
+            n += 1;
+            let [a, b] = n.to_be_bytes();
+            Ok(CommitId::from_bytes([0xE7, a, b, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]).unwrap())
+        }))
+        .unwrap()
+    };
+    let state = |record| {
+        let row = read::<RecordDirectoryEntry>(
+            &md,
+            &ctx,
+            &RecordDirectoryKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                record,
+            },
+        )
+        .unwrap()
+        .record;
+        ProtectionState::try_from(row.protection_state).unwrap()
+    };
+    assert_eq!(gate(0), None, "the first pass stamps completed_ts");
+    let mut u_row = Vec::new();
+    let ts = read::<MultipartUpload>(
+        &md,
+        &ctx,
+        &MultipartUploadKey {
+            bucket: bucket_ctx().bucket,
+            upload: upload_id(),
+        },
+    )
+    .unwrap()
+    .record;
+    u_row.push(ts.completed_ts);
+    assert_eq!(gate(u_row[0] + 1), Some(RECORDS));
+    assert!(
+        big.receipts
+            .iter()
+            .all(|r| state(r.record_id) == ProtectionState::Retiring),
+        "the dropped paged part's leaves retire"
+    );
+    let listed = nv_stx_types::id::RecordId::from_bytes([0x80 + (6 << 3); 16]).unwrap();
+    assert_eq!(
+        state(listed),
+        ProtectionState::Protected,
+        "the listed part stays"
+    );
+}

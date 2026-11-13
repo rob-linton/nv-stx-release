@@ -873,7 +873,7 @@ impl<'a> Recheck<'a> {
                 })
                 .await?
                 .is_none()),
-            Self::PartPages(p) => Ok(!part_names_manifest(txn, p).await?),
+            Self::PartPages(p) => Ok(part_names_manifest(txn, p).await? == PartRef::Free),
         }
     }
 
@@ -1887,24 +1887,28 @@ pub struct PartStagedPages {
 /// are still referenced, read locked: the upload (under this key) is `Initiated` or `Completed` and its part row at
 /// `part_number` names `manifest`. A part row cannot change once the upload leaves `Initiated` (a re-upload is refused
 /// then, and an ordered part over 16 records is refused), so a `Completed` upload's Complete listed exactly the
-/// manifest its part row names; an aborted, reclaimed or absent upload references nothing.
+/// manifest its part row names; an aborted, reclaimed or absent upload references nothing, unless it holds a given-up
+/// ordered Complete (q87 design v2 H3; review M2, nv-stx's ruling of 13 November 2026): that Complete's outcome is not
+/// settled and may reference any of its parts, so a held upload is live in every state.
 async fn part_names_manifest<T: GuardedTxn>(
     txn: &mut T,
     p: &PartStagedPages,
-) -> Result<bool, NvStxError> {
+) -> Result<PartRef, NvStxError> {
     let upload = txn
         .get_for_update::<MultipartUpload>(&MultipartUploadKey {
             bucket: p.bucket,
             upload: p.upload,
         })
         .await?;
-    let live = upload.is_some_and(|u| {
-        u.record.key == p.key.as_bytes()
-            && (u.record.state == UploadState::Initiated as i32
-                || u.record.state == UploadState::Completed as i32)
-    });
+    let Some(u) = upload.filter(|u| u.record.key == p.key.as_bytes()) else {
+        return Ok(PartRef::Free);
+    };
+    let held = !u.record.holds.is_empty();
+    let live = held
+        || u.record.state == UploadState::Initiated as i32
+        || u.record.state == UploadState::Completed as i32;
     if !live {
-        return Ok(false);
+        return Ok(PartRef::Free);
     }
     let row = txn
         .get_for_update::<MultipartPart>(&MultipartPartKey {
@@ -1913,8 +1917,36 @@ async fn part_names_manifest<T: GuardedTxn>(
             part: p.part_number,
         })
         .await?;
-    Ok(row.is_some_and(|r| r.record.staged_manifest_id == p.manifest.as_bytes()))
+    Ok(
+        match row.is_some_and(|r| r.record.staged_manifest_id == p.manifest.as_bytes()) {
+            true => PartRef::Named,
+            false if held => PartRef::Held,
+            false => PartRef::Free,
+        },
+    )
 }
+
+/// q79 C7: what one locked read of [`retire_part_pages`] decided.
+enum Kept {
+    Free(Vec<RecordId>),
+    Named,
+    Held,
+}
+
+/// q79 C7: what [`part_names_manifest`] found for a part's staged leaf pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartRef {
+    /// No live upload's part row names the manifest: the leaves are unreferenced staging.
+    Free,
+    /// A live (or held) upload's part row names it: the upload-level gate decides it, walking its root.
+    Named,
+    /// No part row names it, but the upload holds a given-up ordered Complete that may: nothing retires, the handoff
+    /// stays queued (the cursor waits before it) and is counted ([`PART_PAGES_HELD`]).
+    Held,
+}
+
+/// q79 C7 (review M2): kind 7 handoffs kept queued because their upload holds a given-up ordered Complete. Process-wide.
+pub static PART_PAGES_HELD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// q79 C7: the records of the leaf pages `p` names that are present (a part whose staging stopped part-way staged
 /// fewer), each checked as its own: a level-0 non-root leaf page of this manifest, of that page number and this
@@ -2011,8 +2043,10 @@ async fn referenced_part_is_whole<T: GuardedTxn>(
 /// q79 C7 (nv-stx's SEAM-05 ruling Q2): marks the records of the leaf pages a multipart part over 16 records staged
 /// `Retiring` at `now_ms` once they are unreferenced staging: no request of this process holds the part's lease, and
 /// (rechecked locked in each flip transaction) no part row of a live upload names its manifest. `None` while the lease
-/// is live (the part may still commit: the caller waits); `Some(0)` for a part whose row names the manifest (the
-/// upload-level gate decides it, walking its root); otherwise the rows flipped.
+/// is live (the part may still commit: the caller waits) or while the upload holds a given-up ordered Complete and no
+/// part row names the manifest (review M2: that Complete may reference it); `Some(0)` for a part whose row names the
+/// manifest (the upload-level gate decides it, walking its root, and keeps a held upload's parts); otherwise the rows
+/// flipped.
 ///
 /// # Errors
 /// Store errors, an undetermined commit (a flip is idempotent), a damaged leaf page, and a part row naming leaves its
@@ -2033,24 +2067,32 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let found = async {
-            if part_names_manifest(&mut txn, p).await? {
-                return if referenced_part_is_whole(&mut txn, p).await? {
-                    Ok(None)
-                } else {
-                    Err(refuse(err::ERR_INTERNAL))
-                };
+            match part_names_manifest(&mut txn, p).await? {
+                PartRef::Named if referenced_part_is_whole(&mut txn, p).await? => Ok(Kept::Named),
+                PartRef::Named => Err(refuse(err::ERR_INTERNAL)),
+                PartRef::Held => Ok(Kept::Held),
+                PartRef::Free => part_page_records(&mut txn, scope, p).await.map(Kept::Free),
             }
-            part_page_records(&mut txn, scope, p).await.map(Some)
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
+            Kept::Free(mut r) => {
                 r.sort_unstable();
                 r.dedup();
                 r
             }
-            None => return Ok(Some(0)),
+            Kept::Named => return Ok(Some(0)),
+            Kept::Held => {
+                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    origin = ORIGIN,
+                    upload = ?p.upload.as_bytes(),
+                    part_number = p.part_number,
+                    "io.reclaim: a held upload's staged part leaves are kept; the handoff waits"
+                );
+                return Ok(None);
+            }
         }
     };
     let flipped = flip(

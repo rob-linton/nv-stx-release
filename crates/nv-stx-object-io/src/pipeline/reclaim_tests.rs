@@ -2212,6 +2212,130 @@ fn c7_a_parts_staged_leaf_pages_retire_only_once_no_part_row_names_them() {
     }
 }
 
+/// q79 C7 (review M2; the XO's and nv-stx's rulings of 13 November 2026: fixed in C7): an Aborted upload that holds a
+/// given-up ordered Complete (q87 design v2 H3: its outcome is unsettled and it may reference any part) keeps its paged
+/// part's leaf records: kind 7 counts an upload with any hold as live.
+/// - NAMED: the part row names the manifest: kind 7 retires nothing and moves on (the upload gate keeps a held
+///   upload's parts and walks the root once the hold is gone).
+/// - UNNAMED: the part commit failed after its leaves were staged, so no row names them: kind 7 retires nothing, is
+///   counted, and the handoff stays queued (the cursor waits before it).
+/// - ALLOW: once the hold is gone, the leaves retire (UNNAMED: the same queued handoff on the next pass).
+///
+/// Without the hold check both cases retired all 40 records the held Complete may reference (the red run in the PR
+/// body).
+#[test]
+fn c7_kind_7_keeps_the_leaves_of_an_aborted_upload_that_holds_a_given_up_complete() {
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big, leaf_commits};
+    use crate::pipeline::multipart::tests::{abort, create, page_key_in, seed_bucket, upload_id};
+    use crate::pipeline::publication::tests::read;
+    use crate::pipeline::reclaim::{LiveLeases, PART_PAGES_HELD};
+    use nv_stx_metadata::authority::{MultipartUploadKey, Record};
+    use nv_stx_metadata::records::multipart::{MultipartUpload, UploadHold, UploadState};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    for named in [true, false] {
+        let case = if named { "named" } else { "unnamed" };
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let big = big_case();
+        if named {
+            commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).unwrap();
+        } else {
+            let stray = crate::pipeline::publication::staged_manifest(
+                &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+            )
+            .unwrap()
+            .page;
+            let k = page_key_in(KEY, big.manifest, 4)
+                .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                .unwrap();
+            let mut body = Vec::new();
+            stray.encode_body(&mut body).unwrap();
+            md.0.lock().unwrap().rows.insert(k, (body, 1));
+            assert!(
+                commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).is_err(),
+                "harness: the part commit fails after its leaves"
+            );
+        }
+        abort(&md, &ctx, KEY, 0xA1).unwrap();
+        let uk = MultipartUploadKey {
+            bucket: bucket_ctx().bucket,
+            upload: upload_id(),
+        };
+        let set_holds = |holds: Vec<UploadHold>| {
+            let mut u = read::<MultipartUpload>(&md, &ctx, &uk).unwrap().record;
+            assert_eq!(u.state, UploadState::Aborted as i32, "harness: aborted");
+            u.holds = holds;
+            let k = uk
+                .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                .unwrap();
+            let mut body = Vec::new();
+            u.encode_body(&mut body).unwrap();
+            let mut st = md.0.lock().unwrap();
+            let rev = st.rows.get(&k).map_or(1, |(_, r)| r + 1);
+            st.rows.insert(k, (body, rev));
+        };
+        set_holds(vec![UploadHold {
+            commit_id: vec![0xC9; 16],
+            order_ts: 50,
+        }]);
+        let states = |md: &Mem| -> Vec<ProtectionState> {
+            big.receipts
+                .iter()
+                .map(|r| state(md, &ctx, r.record_id))
+                .collect()
+        };
+        let held_before = PART_PAGES_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+        assert_eq!(done.retired_rows, 0, "{case}");
+        assert!(
+            states(&md).iter().all(|s| *s == ProtectionState::Protected),
+            "{case}: a held upload's paged part keeps its leaf records"
+        );
+        assert_eq!(
+            done.stopped, !named,
+            "{case}: only an unnamed held part waits"
+        );
+        if !named {
+            assert!(PART_PAGES_HELD.load(core::sync::atomic::Ordering::Relaxed) > held_before);
+        }
+        // ALLOW: the hold gone, the leaves retire
+        set_holds(Vec::new());
+        let retired = if named {
+            let p = crate::pipeline::reclaim::PartStagedPages {
+                bucket: bucket_ctx().bucket,
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                generation: big.put.generation,
+                upload: upload_id(),
+                part_number: 1,
+                manifest: big.manifest,
+                lease: big.receipts[0].staging_lease_id,
+                leaves: 3,
+            };
+            block_on(crate::pipeline::reclaim::retire_part_pages(
+                &md,
+                &maintenance(&ctx),
+                &p,
+                &LiveLeases::default(),
+                RETIRED_AT,
+                mint(),
+            ))
+            .unwrap()
+            .unwrap()
+        } else {
+            let again = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+            assert!(!again.stopped, "{case}");
+            again.retired_rows
+        };
+        assert_eq!(retired, 40, "{case}");
+        assert!(
+            states(&md).iter().all(|s| *s == ProtectionState::Retiring),
+            "{case}"
+        );
+    }
+}
+
 /// q79 C7: kind 7 round-trips; a part number outside 1..=10,000 or a leaf count of 0 or above 509 never encodes, and
 /// never decodes (a payload edited to carry one is `None`, never a default).
 #[test]
