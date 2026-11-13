@@ -150,6 +150,7 @@ impl World {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         }
     }

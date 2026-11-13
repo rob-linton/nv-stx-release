@@ -590,7 +590,7 @@ impl Bed {
             expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
                 .unwrap(),
             chain: vec![self.signer_leaf.clone().into()],
-            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())).into(),
             io_timeout: Duration::from_secs(10),
             call_deadline_ms: 5_000,
         }

@@ -1328,9 +1328,142 @@ fn a_run_record_is_family_0xc017_and_round_trips() {
     assert_eq!(version, 1);
     assert_eq!(Rec::decode(0xC017, version, &payload), Some(Rec::Run(r)));
     assert_eq!(Rec::decode(0xC016, version, &payload), None);
+    // 0xC018 is dev_fault since S2.13 (nv-stx3 condition (a)): a run's payload is not a fault record
     assert_eq!(Rec::decode(0xC018, version, &payload), None);
+    assert_eq!(Rec::decode(0xC019, version, &payload), None);
     let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(v["outcome"], "HarnessFailure");
+}
+
+/// A `D/faults` record of `seq` in session `ds`, in `state`.
+fn fault_record(ds: &str, seq: u32, state: crate::store::FaultState) -> crate::store::DevFault {
+    use crate::store::{
+        DevFault, FaultAction, FaultCleanup, FaultLifetime, FaultProbability, FaultTarget,
+        FaultTrigger,
+    };
+    DevFault {
+        session: ds.to_owned(),
+        seq,
+        failpoint: "mgt.journal.after_append_before_fsync".to_owned(),
+        target: FaultTarget {
+            node_id: NodeId::from_bytes([0x71; 16]).unwrap().to_text(),
+            service: "nv-stx-agent".to_owned(),
+            instance: None,
+        },
+        action: FaultAction::Delay { ms: 40 },
+        trigger: FaultTrigger::Probability(FaultProbability {
+            p: "0.5".to_owned(),
+            seed: u64::MAX.to_string(),
+        }),
+        lifetime: FaultLifetime {
+            max_hits: 2,
+            expires_ms: 60_000,
+        },
+        cleanup: FaultCleanup::Auto,
+        state,
+        requested_by: "pr_".to_owned() + &"b".repeat(26),
+        created_unix_ms: 1,
+        armed_id: Some(7),
+        expires_unix_ms: Some(60_001),
+        detail_code: None,
+        hits: None,
+        card_disarm: None,
+        removed_unix_ms: None,
+        evicted: false,
+    }
+}
+
+/// S2.13 condition (a): `0xC018` is the console's `dev_fault` family. A fault record encodes under that type (JSON,
+/// payload v1) and decodes back unchanged; `0xC019` stays skipped; the tombstone member is left out of a live record's
+/// JSON. Applying records upserts by (`ds`, `seq`), a tombstone removes the record, and the session's high-water `seq`
+/// survives the removal (a seq is never reused).
+#[test]
+fn a_fault_record_is_family_0xc018_round_trips_and_a_tombstone_removes_it() {
+    use crate::store::{Enrollment, FaultState};
+    let ds = "ds_".to_owned() + &"a".repeat(26);
+    let r = fault_record(&ds, 3, FaultState::Armed);
+    let (ty, version, payload) = Rec::Fault(r.clone()).encode().unwrap();
+    assert_eq!((ty, version), (0xC018, 1));
+    assert_eq!(
+        Rec::decode(0xC018, version, &payload),
+        Some(Rec::Fault(r.clone()))
+    );
+    assert_eq!(Rec::decode(0xC019, version, &payload), None);
+    assert_eq!(Rec::decode(0xC017, version, &payload), None);
+    let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert!(v.get("evicted").is_none(), "{v}");
+    assert_eq!(v["action"], serde_json::json!({"delay": {"ms": 40}}));
+    assert_eq!(v["trigger"]["probability"]["seed"], u64::MAX.to_string());
+
+    let mut e = Enrollment::default();
+    e.apply(Rec::Fault(r.clone()));
+    e.apply(Rec::Fault(fault_record(&ds, 4, FaultState::Refused)));
+    let removed = crate::store::DevFault {
+        state: FaultState::Removed,
+        hits: Some(2),
+        ..r.clone()
+    };
+    e.apply(Rec::Fault(removed.clone()));
+    assert_eq!(
+        e.faults,
+        vec![removed.clone(), fault_record(&ds, 4, FaultState::Refused)]
+    );
+    // the tombstone of seq 4, the session's highest: the record goes, its seq stays used
+    let tomb = crate::store::DevFault {
+        evicted: true,
+        ..fault_record(&ds, 4, FaultState::Refused)
+    };
+    let (_, _, tp) = Rec::Fault(tomb.clone()).encode().unwrap();
+    assert_eq!(Rec::decode(0xC018, 1, &tp), Some(Rec::Fault(tomb.clone())));
+    e.apply(Rec::Fault(tomb));
+    assert_eq!(e.faults, vec![removed]);
+    assert_eq!(e.fault_seqs.get(&ds), Some(&4));
+}
+
+/// S2.13 condition (4): the per-session bound is fixed. At 256 records the next create evicts the session's oldest
+/// terminal (refused or removed) record with a tombstone; with none terminal it is `ERR_LIMIT_EXCEEDED` (the card may
+/// still hold every entry, so none is dropped). Another session's records never count.
+#[test]
+fn the_fault_bound_evicts_the_oldest_terminal_record_with_a_tombstone() {
+    use crate::api::dev::MAX_FAULTS;
+    use crate::store::{Enrollment, FaultState};
+    assert_eq!(MAX_FAULTS, 256);
+    let ds = "ds_".to_owned() + &"a".repeat(26);
+    let other = "ds_".to_owned() + &"c".repeat(26);
+    let mut e = Enrollment::default();
+    for seq in 1..=10 {
+        e.apply(Rec::Fault(fault_record(&other, seq, FaultState::Armed)));
+    }
+    let max = u32::try_from(MAX_FAULTS).unwrap();
+    for seq in 1..=max {
+        e.apply(Rec::Fault(fault_record(&ds, seq, FaultState::Armed)));
+    }
+    // DENY: none terminal
+    assert_eq!(
+        crate::api::dev::fault_evictions(&e, &ds),
+        Err(nv_stx_errors::err::ERR_LIMIT_EXCEEDED)
+    );
+    // ALLOW: seq 9 and 5 terminal: the oldest (5) goes, as a tombstone of the record
+    e.apply(Rec::Fault(fault_record(&ds, 9, FaultState::Removed)));
+    e.apply(Rec::Fault(fault_record(&ds, 5, FaultState::Refused)));
+    let recs = crate::api::dev::fault_evictions(&e, &ds).unwrap();
+    assert_eq!(
+        recs,
+        vec![Rec::Fault(crate::store::DevFault {
+            evicted: true,
+            ..fault_record(&ds, 5, FaultState::Refused)
+        })]
+    );
+    // below the bound: nothing
+    for r in recs {
+        e.apply(r);
+    }
+    assert_eq!(crate::api::dev::fault_evictions(&e, &ds), Ok(Vec::new()));
+    assert_eq!(
+        e.faults.iter().filter(|f| f.session == ds).count(),
+        MAX_FAULTS - 1
+    );
+    assert_eq!(e.fault_seqs.get(&ds), Some(&max));
 }
 
 #[test]
@@ -2285,5 +2418,246 @@ fn readiness_projects_the_registry_and_the_channel_for_the_creator_only() {
         );
         server.abort();
     });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The `con.dev_session.fault` C1 records of `e`: (action, op, seq, failpoint, node ID text).
+fn fault_audits(e: &crate::store::Enrollment) -> Vec<(u32, u32, u64, String, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let views = crate::store::tests::c1_view(e);
+    e.c1.iter()
+        .zip(views)
+        .filter_map(|(r, v)| {
+            let d = nv_stx_telemetry::audit::decode(&r.event).expect("a C1 event decodes");
+            let ev = d.event();
+            if ev.kind_code != nv_stx_telemetry::audit::kinds::CON_DEV_SESSION_FAULT {
+                return None;
+            }
+            let Some(Details::ConDevSessionFault(x)) =
+                ev.details.as_ref().and_then(|x| x.details.clone())
+            else {
+                panic!("con.dev_session.fault without its details");
+            };
+            let node = NodeId::from_bytes(<[u8; 16]>::try_from(&x.node_id[..]).unwrap()).unwrap();
+            Some((v.action, x.op, x.seq, x.failpoint, node.to_text()))
+        })
+        .collect()
+}
+
+/// S2.13 WP-D1-13, `D/faults` through the real router with no live channel to the card (the card end is the agent's
+/// real-console e2e). The console only relays, so with no session to the card nothing is armed:
+/// - DENY (nothing written): no credential 401; another principal's or an unknown session the concealed 404; a session
+///   without the `faults` operation `CON_ACTION_NOT_DELEGATED`; a card the session did not pin `CON_TARGET_MISMATCH`;
+///   an unknown member, a lifetime out of the card wire type's bounds, a seed that is a JSON number and a two-part
+///   failpoint 400; a DELETE with a body 400; an unknown seq the concealed 404.
+/// - The relay: the create writes its `requested` record and its `con.dev_session.fault` record (action 91, op 1, seq
+///   1, the failpoint, the card) before the request goes out; with no live session the send fails, so the record is
+///   `refused` with `CON_CHANNEL_DISCONNECTED` and that code is the answer. Its remove (never armed) is `removed` with
+///   its op-2 record (action 92), and a repeat remove answers it unchanged and writes nothing. All survive a reopen.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
+    let d = scratch("dev-faults");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x45; 16]).unwrap().to_text();
+    let other_card = NodeId::from_bytes([0x46; 16]).unwrap().to_text();
+    let theirs = "ds_".to_owned() + &"e".repeat(26);
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&card, &["dev"])),
+                    Rec::Session(crate::store::DevSession {
+                        id: theirs.clone(),
+                        cards: vec![card.clone()],
+                        development_epochs: vec![(card.clone(), 7)],
+                        workspace: "ws-other".to_owned(),
+                        permitted_operations: vec!["faults".to_owned()],
+                        external_test_endpoints: Vec::new(),
+                        state: DevSessionState::Active,
+                        created_by: "pr_".to_owned() + &"c".repeat(26),
+                        created_unix_ms: 1,
+                        expires_unix_ms: u64::MAX,
+                        workspace_reset: None,
+                    }),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mine, admin_pr) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let delete = |path: &str, body: &str| {
+            format!(
+                "DELETE {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {admin}\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let mut ids = Vec::new();
+        for ops in [vec!["faults"], vec!["runs"]] {
+            let (st, body) = ask(post(
+                "/dev/v1/sessions",
+                Some(&admin),
+                &serde_json::json!({"cards": [card], "workspace": "ws-faults", "permitted_operations": ops}),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(st, 201, "{body}");
+            ids.push(val(&body)["session_id"].as_str().unwrap().to_owned());
+        }
+        let (mine, no_faults) = (ids[0].clone(), ids[1].clone());
+        // both as D/start leaves them: active, the card's epoch pinned (start itself needs a live channel)
+        for ds in [&mine, &no_faults] {
+            let started: Result<(), TxnError<()>> = held.store().transact(|e| {
+                let x = e.session(ds).unwrap().clone();
+                Ok((
+                    vec![Rec::Session(crate::store::DevSession {
+                        state: DevSessionState::Active,
+                        development_epochs: vec![(card.clone(), 7)],
+                        ..x
+                    })],
+                    (),
+                ))
+            });
+            assert!(started.is_ok());
+        }
+        let admin_pr = held
+            .store()
+            .read(|e| e.session(&mine).unwrap().created_by.clone())
+            .unwrap();
+        let faults = |ds: &str| format!("/dev/v1/sessions/{ds}/faults");
+        let good = serde_json::json!({
+            "failpoint": "mgt.journal.after_persist_before_reply",
+            "target": {"node_id": card, "service": "nv-stx-agent"},
+            "action": {"error": {"code": "IO_COMMIT_AMBIGUOUS"}},
+            "trigger": {"probability": {"p": "0.25", "seed": "18446744073709551615"}},
+            "lifetime": {"max_hits": 3, "expires_ms": 60000},
+        });
+
+        // DENY: nothing written by any of these
+        let before = journal();
+        let (st, body) = ask(post(&faults(&mine), None, &good)).await.unwrap();
+        assert_eq!(st, 401, "{body}");
+        let unknown = "ds_".to_owned() + &"d".repeat(26);
+        for ds in [&theirs, &unknown] {
+            let (st, body) = ask(post(&faults(ds), Some(&admin), &good)).await.unwrap();
+            assert_eq!((st, val(&body)["code"].clone()), (404, "not_found".into()), "{body}");
+        }
+        let (st, body) = ask(post(&faults(&no_faults), Some(&admin), &good))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_ACTION_NOT_DELEGATED"), "{body}");
+        let mut elsewhere = good.clone();
+        elsewhere["target"]["node_id"] = other_card.clone().into();
+        let (st, body) = ask(post(&faults(&mine), Some(&admin), &elsewhere))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_TARGET_MISMATCH"), "{body}");
+        let mut bad = Vec::new();
+        for (ptr, v) in [
+            ("/extra", serde_json::json!(1)),
+            ("/lifetime/max_hits", serde_json::json!(0)),
+            ("/lifetime/expires_ms", serde_json::json!(3_600_001)),
+            ("/trigger/probability/seed", serde_json::json!(7)),
+            ("/failpoint", serde_json::json!("mgt.journal")),
+        ] {
+            let mut b = good.clone();
+            if ptr == "/extra" {
+                b["extra"] = v;
+            } else {
+                *b.pointer_mut(ptr).unwrap() = v;
+            }
+            bad.push(b);
+        }
+        for b in &bad {
+            let (st, body) = ask(post(&faults(&mine), Some(&admin), b)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{b}: {body}");
+        }
+        let (st, body) = ask(delete(&format!("{}/1", faults(&mine)), "{}")).await.unwrap();
+        assert_eq!(st, 400, "a DELETE body is refused: {body}");
+        let (st, body) = ask(delete(&format!("{}/9", faults(&mine)), "")).await.unwrap();
+        assert_eq!(st, 404, "{body}");
+        assert_eq!(journal(), before, "a refused D/faults request writes nothing");
+
+        // the relay: recorded and audited, then refused by the missing channel (nothing armed anywhere)
+        let (st, body) = ask(post(&faults(&mine), Some(&admin), &good)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (504, "CON_CHANNEL_DISCONNECTED"), "{body}");
+        let (st, body) = ask(get(&format!("{}/1", faults(&mine)), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v = val(&body);
+        assert_eq!(
+            (
+                v["state"].clone(),
+                v["detail_code"].clone(),
+                v["armed_id"].clone(),
+                v["seq"].clone(),
+                v["trigger"].clone()
+            ),
+            (
+                "refused".into(),
+                "CON_CHANNEL_DISCONNECTED".into(),
+                serde_json::Value::Null,
+                1.into(),
+                good["trigger"].clone()
+            ),
+            "{body}"
+        );
+        let after_create = journal();
+        // its remove: never armed, so removed here with its op-2 record; a repeat writes nothing
+        let (st, body) = ask(delete(&format!("{}/1", faults(&mine)), "")).await.unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (200, "removed".into()), "{body}");
+        let after_remove = journal();
+        assert!(after_remove > after_create);
+        let (st, again) = ask(delete(&format!("{}/1", faults(&mine)), "")).await.unwrap();
+        assert_eq!((st, val(&again)), (200, val(&body)));
+        assert_eq!(journal(), after_remove, "a repeat remove writes nothing");
+        let (st, body) = ask(get(&faults(&mine), Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["items"].as_array().map(Vec::len), Some(1), "{body}");
+        server.abort();
+        (mine, admin_pr)
+    });
+    // the records and the two audit records survive a reopen
+    let s = ConsoleStore::open(&d).unwrap();
+    s.read(|e| {
+        let f: Vec<_> = e.faults.iter().filter(|f| f.session == mine).collect();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].state, crate::store::FaultState::Removed);
+        assert_eq!(f[0].requested_by, admin_pr);
+        let fp = "mgt.journal.after_persist_before_reply".to_owned();
+        assert_eq!(
+            fault_audits(e),
+            vec![
+                (91, 1, 1, fp.clone(), card.clone()),
+                (92, 2, 1, fp, card.clone())
+            ]
+        );
+    })
+    .unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

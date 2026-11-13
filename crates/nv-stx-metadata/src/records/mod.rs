@@ -45,6 +45,9 @@ pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
 // 0x032D).
 pub mod namespace_security_profile;
+// KMS slice 2e (ii-a2): a cluster-authority management mutation's idempotency record, Idempotency 0x0B (pilot schema
+// 0x032E), written in the mutation's own transaction (SEAM-17 §3.6).
+pub mod idempotency;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).

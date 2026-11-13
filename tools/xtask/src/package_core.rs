@@ -165,6 +165,18 @@ pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
                 r.artifact_class
             ));
         }
+        // S2.13 condition (2), SEAM-17 §3.18.6: the release core is built with dev-failpoints (and every other fault
+        // point feature) OFF; the record's resolved root features are checked here, at the package step, as well as
+        // dist's graph audit, so a record from any build path is refused
+        for feat in r
+            .features
+            .iter()
+            .filter(|x| nv_stx_build::graph::failpoint_feature(x))
+        {
+            f.err(format!(
+                "{bin}: feature {feat} is resolved; the core package never carries a fault point build"
+            ));
+        }
         // SEAM-19 INV-DEP-51: the record binds exactly these bytes
         if r.binary.sha256 != sha256_hex(&o.binary) {
             f.err(format!(
@@ -687,6 +699,58 @@ pub(crate) mod tests {
         }
     }
 
+    /// S2.13 condition (2), an oracle independent of the build records: the manifests of the core package's three
+    /// binaries. No feature set a release core build takes (`default`, and `generic`, the generic-host set) enables a
+    /// fault point feature on the agent or `nv-stxctl`, directly or through another of their features; and the agent
+    /// declares `dev-failpoints` (so the check is not vacuous: the feature exists and stays off).
+    #[test]
+    fn the_release_core_feature_sets_leave_dev_failpoints_off() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (manifest, must_declare) in [
+            ("services/nv-stx-agent/Cargo.toml", true),
+            ("tools/nv-stxctl/Cargo.toml", false),
+        ] {
+            let text = std::fs::read_to_string(root.join(manifest)).unwrap();
+            let t: toml::Table = toml::from_str(&text).unwrap();
+            let features = t
+                .get("features")
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(
+                features.contains_key("dev-failpoints"),
+                must_declare,
+                "{manifest}"
+            );
+            for set in ["default", "generic"] {
+                // the closure of `set` over this package's own features
+                let mut seen = std::collections::BTreeSet::new();
+                let mut todo = vec![set.to_owned()];
+                while let Some(f) = todo.pop() {
+                    if !seen.insert(f.clone()) {
+                        continue;
+                    }
+                    for v in features
+                        .get(&f)
+                        .and_then(toml::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(toml::Value::as_str)
+                    {
+                        todo.push(v.to_owned());
+                    }
+                }
+                for f in &seen {
+                    let name = f.rsplit('/').next().unwrap_or(f);
+                    assert!(
+                        !nv_stx_build::graph::failpoint_feature(name),
+                        "{manifest}: `{set}` enables {f}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn three_matching_clean_records_pass() {
         let f = check_dists(&three());
@@ -728,6 +792,15 @@ pub(crate) mod tests {
         refuse(
             &|d| d[2].record.artifact_class = "ws".into(),
             "nv-stxctl: artifact_class ws",
+        );
+        // S2.13 condition (2): a fault point build is never packaged (DENY; the clean three above are the ALLOW)
+        refuse(
+            &|d| d[0].record.features.push("dev-failpoints".into()),
+            "nv-stx-agent: feature dev-failpoints is resolved",
+        );
+        refuse(
+            &|d| d[2].record.features.push("failpoints".into()),
+            "nv-stxctl: feature failpoints is resolved",
         );
         refuse(&|d| d[0].binary.push(0), "nv-stx-agent: binary.sha256");
         refuse(&|d| d[1].sbom.push(b' '), "nv-stx-helper: sbom.sha256");

@@ -326,6 +326,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_JOURNAL_REBUILT, &MGT_MEMBER),
+        (kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -346,6 +347,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_STORE_RECOVERED, &LEAF),
         (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
+        (kinds::CON_DEV_SESSION_FAULT, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
@@ -428,6 +430,9 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::MgtRecoveryResumed(_) => kinds::MGT_RECOVERY_RESUMED,
         Details::MgtRecoveryJournalRebuilt(_) => kinds::MGT_RECOVERY_JOURNAL_REBUILT,
+        Details::MgtNamespaceSecurityProfileUpdated(_) => {
+            kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED
+        }
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -448,6 +453,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConStoreRecovered(_) => kinds::CON_STORE_RECOVERED,
         Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
+        Details::ConDevSessionFault(_) => kinds::CON_DEV_SESSION_FAULT,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
@@ -557,6 +563,19 @@ fn key_id_text(k: &str) -> bool {
 
 fn opt_len(b: &[u8], n: usize) -> bool {
     b.is_empty() || b.len() == n
+}
+
+/// A SEAM-17 §3.18.6 failpoint name: 1-128 bytes, `<domain>.<step>.<point>`, each part 1-64 bytes of `[a-z0-9_]`
+/// starting with a letter.
+fn failpoint_name(s: &str) -> bool {
+    let part = |p: &str| {
+        (1..=64).contains(&p.len())
+            && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let parts: Vec<&str> = s.split('.').collect();
+    (1..=128).contains(&s.len()) && parts.len() == 3 && parts.into_iter().all(part)
 }
 
 fn scope_ok(s: Option<&TelemetryScope>, path: &'static str) -> Result<(), AuditCodecError> {
@@ -1050,6 +1069,21 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // value (an I/O error may have left nothing to cut)
             ensure(key_id_text(&m.key_id), "details.key_id")
         }
+        Details::MgtNamespaceSecurityProfileUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: the old and new revisions; a profile version is appended, never skipped
+            ensure(
+                m.from_version.checked_add(1) == Some(m.to_version),
+                "details.to_version",
+            )?;
+            // the mode only (1 none, 2 selected); the default's settings and references are never recorded
+            ensure(
+                matches!(m.encryption_kind, 1 | 2),
+                "details.encryption_kind",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.principal_id), "details.principal_id")?;
@@ -1258,6 +1292,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&c.authorization_id), "details.authorization_id")?;
             ensure(id16(&c.node_id), "details.node_id")?;
             ensure((1..=3).contains(&c.observed_by), "details.observed_by")
+        }
+        Details::ConDevSessionFault(c) => {
+            ensure(id16(&c.session_id), "details.session_id")?;
+            ensure((1..=2).contains(&c.op), "details.op")?;
+            ensure(c.seq >= 1, "details.seq")?;
+            ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
+            ensure(id16(&c.node_id), "details.node_id")
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;
