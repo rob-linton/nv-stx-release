@@ -467,6 +467,11 @@ impl LocalIssuer {
             Err(ReadError::Malformed) => return refuse(RefusalCode::Malformed),
             Err(ReadError::Closed) => return None,
         };
+        // SEAM-13 INV-ID-17: checked at both requests, as the leaf exchange is (L2a review M4): a disable between the
+        // parameters and the offer refuses the offer, which never reaches the loop
+        if let Err(r) = self.dev.dev_root() {
+            return refuse(Refusal::of_root(r).wire());
+        }
         // SEAM-13 INV-ID-14: only the role's public key and proof reach the agent; its private key never does
         match decisions.offer(unit.role, &pop) {
             Ok(decision) => encode_frame(Kind::ServiceDecision, &ServiceDecisionReply { decision }),

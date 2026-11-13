@@ -131,7 +131,15 @@ struct Inner {
 
 /// The scripted verifier: each session takes the next step, or the default when none is queued.
 #[derive(Clone)]
-struct Fake(Arc<Inner>);
+pub(crate) struct Fake(Arc<Inner>);
+
+/// For `service_admission`'s tests (L2a review M4, the svcadmit peer path end to end): a loop on a double that decides
+/// every request with a `ttl_ms` lifetime, over a held device decision; the double's [`Fake::signed`] is the oracle.
+pub(crate) fn deciding_loop(ttl_ms: u64) -> (Fake, ServiceDecisions) {
+    let fake = Fake::new(decide(ttl_ms));
+    let d = spawn(&fake, held_device(), epoch1());
+    (fake, d)
+}
 
 impl Fake {
     fn new(default: Step) -> Fake {
@@ -176,6 +184,14 @@ impl Fake {
         self.0.seen.lock().unwrap().clone()
     }
 
+    /// Every request that reached the double, as `(role code, service key)`.
+    pub(crate) fn requested(&self) -> Vec<(u64, Vec<u8>)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|s| Some((s.role?, s.service_key)))
+            .collect()
+    }
+
     fn requests(&self) -> Vec<Seen> {
         self.seen()
             .into_iter()
@@ -183,7 +199,7 @@ impl Fake {
             .collect()
     }
 
-    fn signed(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn signed(&self) -> Vec<Vec<u8>> {
         self.0.signed.lock().unwrap().clone()
     }
 

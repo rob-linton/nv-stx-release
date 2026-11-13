@@ -1861,6 +1861,42 @@ fn l2_bound_the_per_dispatch_check_refuses_an_expired_own_decision() {
     assert_eq!(exec_admitted_at(own, u64::MAX), Err(ExecExpired::Own));
 }
 
+/// L2a review M2 (fail closed), the per-Dispatch check on the identity's clock (`ExecAdmission::check`, the call
+/// `answer_exec` makes) over storage's real verified own decision (valid from `NOW_MS` for a day). DENY: the product
+/// clock's unsynchronised answer (0, `product_start::synced_clock`) is no trusted time and refuses, though the
+/// decision is otherwise valid, with `ID_TIME_UNTRUSTED`; the same for a decision that never expires. ALLOW: a synced
+/// clock before `not_after` is accepted. A check that ever passed at 0 (`0 < not_after`) fails the DENY half.
+#[test]
+fn l2_m2_the_per_dispatch_check_refuses_an_unsynchronised_clock() {
+    use super::{ExecAdmission, ExecExpired, exec_admitted_at};
+    let w = World::new("l2-m2-unsynced");
+    let s = w.storage(&w.content());
+    let ident = Identity::load_product(&s, at_now, "test").unwrap();
+    assert!(
+        ident.held.not_after_ms() > NOW_MS,
+        "an otherwise valid decision"
+    );
+    let with = |clock: super::Clock| ExecAdmission {
+        own: Arc::clone(&ident.held),
+        clock,
+    };
+    // DENY
+    assert_eq!(with(unsynced).check(), Err(ExecExpired::NoTrustedTime));
+    assert_eq!(
+        ExecExpired::NoTrustedTime.code(),
+        IdCode::TimeUntrusted,
+        "the registered retryable code, never a pass"
+    );
+    assert_eq!(
+        exec_admitted_at(u64::MAX, 0),
+        Err(ExecExpired::NoTrustedTime)
+    );
+    // ALLOW
+    assert_eq!(with(at_now).check(), Ok(()));
+    assert_eq!(exec_admitted_at(u64::MAX, 1), Ok(()));
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
 /// WP-D3-17 L2, the bound's lb-storage.rpc piece end to end on the product acceptor (TTL scaled): the lb's session is
 /// established on a storage whose last agent-served decision lasts [`L2_TTL_MS`]. DENY: once that decision passed its
 /// `not_after` (the identity's clock three seconds on), the Dispatch on the established session is refused `FAILED`

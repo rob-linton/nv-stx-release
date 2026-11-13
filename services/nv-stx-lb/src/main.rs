@@ -123,16 +123,24 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
     }
 }
 
-/// WP-D3-17 L2: how long a session replaced by one on a refreshed decision keeps serving the streams it already carries
-/// before its GOAWAY (never past the old decision's `not_after`, after which storage refuses its dispatches anyway).
+/// WP-D3-17 L2a review M1: a session's drain signal (`session::serve_exec`'s `drain`): the deadline its sender gives
+/// (the replaced session's decision's `not_after`); a sender dropped unsent never starts a drain.
 #[cfg(feature = "provider-cp-021")]
-const ROTATE_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+async fn drain_on(
+    own: tokio::sync::oneshot::Receiver<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    match own.await {
+        Ok(at) => at,
+        Err(_) => std::future::pending().await,
+    }
+}
 
 /// WP-D3-17 L2: the supervise loop's sessions, as [`reform`] reads and replaces them (index `i` is session `i` in each).
 #[cfg(feature = "provider-cp-021")]
 struct ReformState<'a> {
     tasks: &'a mut Vec<tokio::task::JoinHandle<session::Held>>,
-    stoppers: &'a mut Vec<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Each session's drain signal (`drain_on`), by session index.
+    stoppers: &'a mut Vec<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>>,
     /// Formed on an identity older than the current one.
     stale: &'a mut Vec<bool>,
     /// The `not_after_ms` of the decision each session was formed on.
@@ -150,10 +158,12 @@ struct ReformState<'a> {
 
 /// WP-D3-17 L2, make-before-break (XO ruling 1, no SEAM-08 wire change): every stale session of `s` is re-formed on
 /// `cur`, the lb's refreshed identity. For each: a new session on `cur` (HELLO with the refreshed decision), its exec
-/// and META places replaced (new dispatches go to it at once), then the old session's own stop after
-/// [`ROTATE_DRAIN`] or at its decision's `not_after`, whichever is first (its open streams end on their own meanwhile;
-/// its stop sends GOAWAY). A re-form that fails keeps the old session (it serves until its decision's `not_after`,
-/// then storage refuses its dispatches) and sets `retry_at` for another try.
+/// and META places replaced (new dispatches go to it at once), then the old session drains (L2a review M1,
+/// `streams::serve_draining`): it takes no new request, its open streams run to their own ends however long they take
+/// (a long GET or PUT, a multipart Complete in flight), and once none is open and no request holds it, it sends GOAWAY
+/// and closes; only its decision's `not_after` bounds the drain (then GOAWAY, and what is still open ends lost). A
+/// re-form that fails keeps the old session (it serves until its decision's `not_after`, then storage refuses its
+/// dispatches) and sets `retry_at` for another try.
 #[cfg(feature = "provider-cp-021")]
 async fn reform<F, Fut>(
     cur: &admission::Identity,
@@ -161,7 +171,7 @@ async fn reform<F, Fut>(
     stop_one: F,
     retry_at: &mut Option<tokio::time::Instant>,
 ) where
-    F: Fn(tokio::sync::watch::Receiver<bool>, tokio::sync::oneshot::Receiver<()>) -> Fut,
+    F: Fn(tokio::sync::watch::Receiver<bool>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     for i in 0..s.tasks.len() {
@@ -187,7 +197,8 @@ async fn reform<F, Fut>(
         {
             Ok(Ok(r)) => {
                 let (own_tx, own_rx) = tokio::sync::oneshot::channel();
-                let (c, e, t) = session::serve_exec(r, stop_one(s.stop_rx.clone(), own_rx));
+                let (c, e, t) =
+                    session::serve_exec(r, stop_one(s.stop_rx.clone()), drain_on(own_rx));
                 // SEAM-13 INV-ID-09: make-before-break: every new dispatch goes to the session on the refreshed
                 // decision; the old one takes none from here on
                 if let Some(x) = exec_at {
@@ -203,16 +214,14 @@ async fn reform<F, Fut>(
                 let old = std::mem::replace(slot, tokio::spawn(t));
                 let old_stop = s.stoppers.get_mut(i).and_then(|o| o.replace(own_tx));
                 let old_after = s.formed_after.get(i).copied().unwrap_or(0);
-                let grace = (cur.clock)()
-                    .map_or(std::time::Duration::ZERO, |(now, _)| {
-                        std::time::Duration::from_millis(old_after.saturating_sub(now))
-                    })
-                    .min(ROTATE_DRAIN);
+                // SEAM-13 INV-ID-09: the drain's only bound is the old decision's not_after (no trusted time: none)
+                let bound = (cur.clock)().map_or(std::time::Duration::ZERO, |(now, _)| {
+                    std::time::Duration::from_millis(old_after.saturating_sub(now))
+                });
+                if let Some(tx) = old_stop {
+                    let _ = tx.send(tokio::time::Instant::now() + bound);
+                }
                 tokio::spawn(async move {
-                    tokio::time::sleep(grace).await;
-                    if let Some(tx) = old_stop {
-                        let _ = tx.send(());
-                    }
                     let _ = old.await;
                 });
                 if let Some(st) = s.stale.get_mut(i) {
@@ -224,9 +233,9 @@ async fn reform<F, Fut>(
                 tracing::info!(
                     session = i,
                     admission_generation = cur.admission_ref.generation.get(),
-                    drain_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
+                    drain_bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
                     "storage session re-formed on the refreshed service decision (make-before-break); the old one \
-                     drains, then GOAWAY"
+                     drains until its streams end (bounded by its decision's not_after), then GOAWAY"
                 );
             }
             Ok(Err(e)) => {
@@ -862,29 +871,25 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // stop reaches every session, META is spread over all of them, and a session lost after READY is
             // re-established in its place (below)
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-            // WP-D3-17 L2: each session also has its own stop (`own`), so a session re-formed on a refreshed decision
-            // can end its predecessor alone; an `own` whose sender is dropped never fires
-            let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>,
-                            own: tokio::sync::oneshot::Receiver<()>| async move {
-                let own = async move {
-                    if own.await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
+            // the lb's stop, for every session
+            let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+                let _ = rx.wait_for(|s| *s).await;
+            };
+            // WP-D3-17 L2 (L2a review M1): each session also has its own drain signal (`drain_on`), so a session
+            // re-formed on a refreshed decision drains its predecessor alone; one whose sender is dropped never fires
+            let mut stoppers: Vec<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>> =
+                Vec::new();
+            let own_stop =
+                |stoppers: &mut Vec<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>>| {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    stoppers.push(Some(tx));
+                    drain_on(rx)
                 };
-                tokio::select! {
-                    _ = rx.wait_for(|s| *s) => {}
-                    () = own => {}
-                }
-            };
-            // each session's own stop sender, by session index
-            let mut stoppers: Vec<Option<tokio::sync::oneshot::Sender<()>>> = Vec::new();
-            let own_stop = |stoppers: &mut Vec<Option<tokio::sync::oneshot::Sender<()>>>| {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                stoppers.push(Some(tx));
-                rx
-            };
-            let (client, exec, task) =
-                session::serve_exec(ready, stop_one(stop_rx.clone(), own_stop(&mut stoppers)));
+            let (client, exec, task) = session::serve_exec(
+                ready,
+                stop_one(stop_rx.clone()),
+                own_stop(&mut stoppers),
+            );
             let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
             let mut metas = vec![client];
             // E4b: each session task's target, so a lost session is re-established on its own node
@@ -894,7 +899,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let mut tasks = vec![tokio::spawn(task)];
             for (target, r) in more {
                 let (c, e, t) =
-                    session::serve_exec(r, stop_one(stop_rx.clone(), own_stop(&mut stoppers)));
+                    session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
                 members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
                 metas.push(c);
                 tasks.push(tokio::spawn(t));
@@ -916,7 +921,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
                     let (c, _exec, t) =
-                        session::serve_exec(r, stop_one(stop_rx.clone(), own_stop(&mut stoppers)));
+                        session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
                     metas.push(c);
                     tasks.push(tokio::spawn(t));
                     task_target.push(target);
@@ -1127,7 +1132,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         break session::Held::Stopped;
                     };
                     let (own_tx, own_rx) = tokio::sync::oneshot::channel();
-                    let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone(), own_rx));
+                    let (c, e, t) =
+                        session::serve_exec(r, stop_one(stop_rx.clone()), drain_on(own_rx));
                     if let Some(x) = exec_at {
                         pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
                     }

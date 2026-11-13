@@ -58,7 +58,7 @@ use super::{
 use crate::mgmt::kms_relay::{FloorRead, source};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The roles whose service decision the agent obtains and serves. kms has no consumer of its own decision yet (a named
 /// residual: whoever builds the kms client adds it here and to `service_admission::ADMISSION_UNITS`).

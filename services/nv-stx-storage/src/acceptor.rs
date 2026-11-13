@@ -143,6 +143,32 @@ fn refused(what: &str, why: impl core::fmt::Display) -> IdentityRefused {
     IdentityRefused(format!("{what}: {why}"))
 }
 
+/// A product identity load's refusal ([`Identity::load_product_classified`]), and whether it was the admission decision
+/// itself that refused (WP-D3-17 L2a review M3: a refused agent-served decision is retryable, or in a `dev-*` domain
+/// falls back to the provisioned file; a refusal of any other input stays a configuration error).
+#[derive(Debug)]
+pub(crate) struct LoadRefused {
+    pub(crate) refused: IdentityRefused,
+    /// The decision (`identity.store.admission_result` or the agent-served bytes in its place) refused.
+    pub(crate) decision: bool,
+}
+
+impl LoadRefused {
+    fn other(refused: IdentityRefused) -> Self {
+        Self {
+            refused,
+            decision: false,
+        }
+    }
+
+    fn decision(refused: IdentityRefused) -> Self {
+        Self {
+            refused,
+            decision: true,
+        }
+    }
+}
+
 /// WP-D3-17 L2: `bytes`, verified as `v`, as storage's own decision: role `Storage`, and an agent-served one carries a
 /// `not_after` at most `SERVICE_TTL_MAX_MS` + `SERVICE_TTL_SKEW_SLACK_MS` ahead of `now_ms` (the XO's skew ruling; never
 /// applied to a provisioned file).
@@ -812,6 +838,18 @@ impl Identity {
         clock_label: &'static str,
         served: Option<&[u8]>,
     ) -> Result<(Self, service_identity::ServiceIdentity), IdentityRefused> {
+        Self::load_product_classified(store, clock, clock_label, served).map_err(|e| e.refused)
+    }
+
+    /// [`Identity::load_product_from`], its refusal marked when the decision itself refused (the service-identity
+    /// loader's `admission_result` input, `verify_decision` or the own-decision checks), so a product start can tell a
+    /// refused agent-served decision from a configuration error (WP-D3-17 L2a review M3).
+    pub(crate) fn load_product_classified(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+        served: Option<&[u8]>,
+    ) -> Result<(Self, service_identity::ServiceIdentity), LoadRefused> {
         let (now_ms, _) = clock();
         let src = ServiceIdentitySource {
             root_spki_sha256: store.root_spki_sha256,
@@ -834,14 +872,19 @@ impl Identity {
             } else {
                 ""
             };
-            IdentityRefused(format!("identity.store.{}{source}: {}", e.input, e.reason))
+            let r = IdentityRefused(format!("identity.store.{}{source}: {}", e.input, e.reason));
+            if e.input == "admission_result" {
+                LoadRefused::decision(r)
+            } else {
+                LoadRefused::other(r)
+            }
         })?;
         let bundle = si.bundle();
         let content = bundle.content();
         // SEAM-13 INV-ID-12: a retired CA anchors no peer (plane_anchors drops it)
         let anchors = bundle
             .plane_anchors(Plane::Svc)
-            .map_err(|c| refused("identity.store.trust_bundle", c.as_str()))?;
+            .map_err(|c| LoadRefused::other(refused("identity.store.trust_bundle", c.as_str())))?;
         let live = |plane: Plane| -> Vec<Vec<u8>> {
             bundle
                 .plane(plane)
@@ -851,21 +894,24 @@ impl Identity {
                 .collect()
         };
         let chain = si.chain().to_vec();
-        let leaf = chain
-            .first()
-            .ok_or_else(|| refused("identity.store.service_cert_chain", "no certificate"))?;
+        let leaf = chain.first().ok_or_else(|| {
+            LoadRefused::other(refused(
+                "identity.store.service_cert_chain",
+                "no certificate",
+            ))
+        })?;
         // the store is reopened to share its key with the audit sealer; A4 is checked again on the reopened store
         let keystore = FileKeyStore::open(&store.key_store)
-            .map_err(|e| refused("identity.store.key_store", e))?;
+            .map_err(|e| LoadRefused::other(refused("identity.store.key_store", e)))?;
         let key_spki = keystore
             .public_key_spki(KEY_NAME)
-            .map_err(|e| refused("identity.store.key_store", e))?;
+            .map_err(|e| LoadRefused::other(refused("identity.store.key_store", e)))?;
         // SEAM-13 INV-ID-57: A4 on the store storage signs with
         if peer_binding::leaf_spki(leaf).as_deref() != Some(key_spki.as_slice()) {
-            return Err(refused(
+            return Err(LoadRefused::other(refused(
                 "identity.store.key_store",
                 "its public key is not the service certificate's",
-            ));
+            )));
         }
         let peers = PeerTrust {
             trust_domain: bundle.trust_domain().to_owned(),
@@ -900,10 +946,11 @@ impl Identity {
                 is_revoked: &never,
                 presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf),
             };
-            let v = verify_decision(si.admission_result(), &ctx)
-                .map_err(|e| refused("identity.store.admission_result", e))?;
+            let v = verify_decision(si.admission_result(), &ctx).map_err(|e| {
+                LoadRefused::decision(refused("identity.store.admission_result", e))
+            })?;
             own_decision(si.admission_result().to_vec(), &v, served.is_some(), now_ms)
-                .map_err(|e| refused("identity.store.admission_result", e))?
+                .map_err(|e| LoadRefused::decision(refused("identity.store.admission_result", e)))?
         };
         let ident = Self {
             anchors,
@@ -2622,19 +2669,38 @@ pub(crate) struct ExecAdmission {
 pub(crate) enum ExecExpired {
     /// Storage's own current decision passed its `not_after`.
     Own,
+    /// The identity's clock gave no trusted time (`product_start::synced_clock`'s 0: the kernel clock unsynchronised,
+    /// its error over the bound, or the read failed), so no decision can be shown unexpired.
+    NoTrustedTime,
 }
 
 impl ExecExpired {
     fn reason(self) -> &'static str {
         match self {
             Self::Own => "storage's own admission decision expired",
+            Self::NoTrustedTime => "no trusted time: the identity's clock is unsynchronised",
+        }
+    }
+
+    /// The registered SEAM-13 code the refusal carries: `ID_ADMISSION_EXPIRED` for an expired decision,
+    /// `ID_TIME_UNTRUSTED` (retry with backoff) when there is no trusted time to judge it by.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    fn code(self) -> IdCode {
+        match self {
+            Self::Own => IdCode::AdmissionExpired,
+            Self::NoTrustedTime => IdCode::TimeUntrusted,
         }
     }
 }
 
 /// SEAM-13 §3.10 rule 2's expiry half for one exec request at `now_ms`: storage's own decision strictly before its
-/// `not_after_ms`, the same edge `verify_decision` refuses at.
+/// `not_after_ms`, the same edge `verify_decision` refuses at. A `now_ms` of 0 is no trusted time (the product clock's
+/// unsynchronised answer) and refuses, whatever the decision says, as the product start does.
 pub(crate) fn exec_admitted_at(own_not_after_ms: u64, now_ms: u64) -> Result<(), ExecExpired> {
+    // SEAM-13 INV-ID-09: no trusted time never extends a decision's validity (fail closed, as product_start::check_with)
+    if now_ms == 0 {
+        return Err(ExecExpired::NoTrustedTime);
+    }
     if now_ms >= own_not_after_ms {
         return Err(ExecExpired::Own);
     }
@@ -3493,15 +3559,17 @@ fn answer_exec(
 }
 
 /// WP-D3-17 L2: the terminal answer of an exec request refused by [`ExecAdmission::check`]: `FAILED` with SEAM-13's
-/// registered `ID_ADMISSION_EXPIRED`, logged at warn with which decision expired.
+/// registered `ID_ADMISSION_EXPIRED` (or `ID_TIME_UNTRUSTED` when the clock gave no trusted time), logged at warn with
+/// the reason.
 #[cfg(feature = "data-path")]
 fn exec_expired_answer(why: Option<ExecExpired>) -> proto::ResponseEnvelope {
+    let code = why.map_or(IdCode::AdmissionExpired, ExecExpired::code);
     tracing::warn!(
         reason = why.map_or("expired", ExecExpired::reason),
-        code = IdCode::AdmissionExpired.as_str(),
-        "exec: request refused, an admission decision of this session is past its not_after"
+        code = code.as_str(),
+        "exec: request refused, an admission decision of this session is past its not_after or there is no trusted time"
     );
-    let (status, error) = id_refusal(IdCode::AdmissionExpired);
+    let (status, error) = id_refusal(code);
     proto::ResponseEnvelope {
         status: status.to_wire(),
         error: Some(error.to_status().into()),
@@ -5014,7 +5082,8 @@ mod tests {
             },
             negotiated: FeatureSet::EMPTY.with(Feature::CORE_V1),
             lb_node: node,
-            // WP-D3-17 L2: neither decision expires in these session-rule tests
+            // WP-D3-17 L2: neither decision expires in these session-rule tests, on a synced (non-zero) clock (a 0 is
+            // no trusted time and refuses every Dispatch, L2a review M2)
             admitted: ExecAdmission {
                 own: Arc::new(HeldDecision::new(OwnDecision {
                     bytes: Vec::new(),
@@ -5027,7 +5096,7 @@ mod tests {
                     not_after_ms: u64::MAX,
                     served: false,
                 })),
-                clock: || (0, UnixTime::since_unix_epoch(Duration::ZERO)),
+                clock: || (1, UnixTime::since_unix_epoch(Duration::from_millis(1))),
             },
             #[cfg(feature = "data-path")]
             own_local: None,

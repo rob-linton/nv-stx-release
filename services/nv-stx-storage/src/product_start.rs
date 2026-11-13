@@ -160,13 +160,17 @@ pub(crate) enum Refused {
     Unsynced(String),
     /// Steps 2-6: exit 78, never restarted.
     Config(String),
+    /// Step 2 (WP-D3-17 L2a review M3): the decision the agent served was refused (every other input loaded). Never 78:
+    /// `serve::product_prestart` falls back to the provisioned file in a `dev-*` domain and otherwise exits 75 (the agent
+    /// may serve a usable one after a restart).
+    Served(String),
 }
 
 impl core::ops::Deref for Refused {
     type Target = str;
     fn deref(&self) -> &str {
         match self {
-            Refused::Unsynced(s) | Refused::Config(s) => s,
+            Refused::Unsynced(s) | Refused::Config(s) | Refused::Served(s) => s,
         }
     }
 }
@@ -204,19 +208,27 @@ pub(crate) fn check_with(
                 .into(),
         ));
     }
-    check_at(store, catalog, clock, now_ms, served).map_err(Refused::Config)
+    // step 2: a refusal of the agent-served decision itself is told apart from a configuration error
+    let (identity, si) = Identity::load_product_classified(store, clock, "kernel-synced", served)
+        .map_err(|e| {
+        let why = format!("product identity refused: {}", e.refused);
+        if served.is_some() && e.decision {
+            Refused::Served(why)
+        } else {
+            Refused::Config(why)
+        }
+    })?;
+    check_at(store, catalog, identity, si, now_ms).map_err(Refused::Config)
 }
 
-/// Steps 2-6 at a synchronised `now_ms`.
+/// Steps 3-6 at a synchronised `now_ms`, over step 2's identity.
 fn check_at(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
-    clock: Clock,
+    identity: Identity,
+    si: nv_stx_identity::service_identity::ServiceIdentity,
     now_ms: u64,
-    served: Option<&[u8]>,
 ) -> Result<ProductStart, String> {
-    let (identity, si) = Identity::load_product_from(store, clock, "kernel-synced", served)
-        .map_err(|e| format!("product identity refused: {e}"))?;
     let Some(paths) = &store.secret_rings else {
         return Err(
             "identity.store.secret_rings: required with a product identity (P9 ring delivery)"

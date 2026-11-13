@@ -657,12 +657,7 @@ pub(crate) fn product_served(
     if served.is_some() {
         return Ok(served);
     }
-    let domain = std::fs::read(&store.trust_bundle).ok().and_then(|b| {
-        nv_stx_identity::trust::verify_trust_bundle(&b, &store.root_spki_sha256)
-            .ok()
-            .map(|v| v.trust_domain().to_owned())
-    });
-    match domain {
+    match bundle_domain(store) {
         // SEAM-13 INV-ID-17: outside a dev-* domain the role's decision comes from the agent only
         Some(td) if !nv_stx_identity::names::is_dev_trust_domain(&td) => {
             tracing::warn!(
@@ -680,9 +675,77 @@ pub(crate) fn product_served(
     }
 }
 
+/// The trust domain of `store`'s signed bundle under its pinned root, or `None` when it does not verify (the identity
+/// check then refuses it, 78).
+fn bundle_domain(store: &crate::config::IdentityStore) -> Option<String> {
+    std::fs::read(&store.trust_bundle).ok().and_then(|b| {
+        nv_stx_identity::trust::verify_trust_bundle(&b, &store.root_spki_sha256)
+            .ok()
+            .map(|v| v.trust_domain().to_owned())
+    })
+}
+
+/// A product start's refusal (`product_start::check_with`) as its exit: no synchronised clock is 75, a configuration
+/// refusal 78 (SEAM-19 INV-DEP-30: never restarted and never looks ready), and a refused agent-served decision that
+/// reaches here (the provisioned-file fallback's own check never has one) 75 with the readiness reason.
+fn start_refused(e: crate::product_start::Refused) -> StartError {
+    match e {
+        crate::product_start::Refused::Unsynced(e) => {
+            tracing::error!(
+                od = "OD-LK-25",
+                reason = %e,
+                "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
+            );
+            StartError::Temporary(e)
+        }
+        crate::product_start::Refused::Config(e) => product_refused(e),
+        crate::product_start::Refused::Served(e) => served_missing(None, &e),
+    }
+}
+
+/// WP-D3-17 L2a review M3: the agent served a decision that product start refused (`Refused::Served`; every other
+/// identity input loaded). In a `dev-*` domain the provisioned file is the fallback, as the bed path and the lb take it
+/// (its own refusals map as any start's); in any other domain the start is refused 75 (restarted: the agent may serve a
+/// usable decision later) with a WARN and the readiness reason [`ADMISSION_MISSING_REASON`], never 78.
+fn served_refused(
+    store: &crate::config::IdentityStore,
+    catalog: Option<&crate::config::CatalogConfig>,
+    clock: crate::acceptor::Clock,
+    why: &str,
+) -> Result<crate::product_start::ProductStart, StartError> {
+    match bundle_domain(store) {
+        // SEAM-13 INV-ID-56: the provisioned file bypasses the agent's revocation-checked renewal, a dev-* source only
+        Some(td) if nv_stx_identity::names::is_dev_trust_domain(&td) => {
+            tracing::warn!(
+                reason = %why,
+                trust_domain = %td,
+                "the agent's service decision is refused; the provisioned file is the fallback (dev-* only)"
+            );
+            crate::product_start::check_with(store, catalog, clock, None).map_err(start_refused)
+        }
+        td => Err(served_missing(td.as_deref(), why)),
+    }
+}
+
+/// The 75 of a refused agent-served decision outside a `dev-*` domain: one WARN naming [`ADMISSION_MISSING_REASON`]
+/// (the caller sends it in `STATUS=` for [`StartError::AdmissionMissing`]).
+fn served_missing(trust_domain: Option<&str>, why: &str) -> StartError {
+    tracing::warn!(
+        readiness_reason = ADMISSION_MISSING_REASON,
+        trust_domain = trust_domain.unwrap_or("unverified"),
+        reason = %why,
+        "identity.store: the agent's service decision is refused, and the provisioned admission_result is accepted \
+         only in a dev-* domain; storage is not started (75, restarted)"
+    );
+    StartError::AdmissionMissing(format!(
+        "{ADMISSION_MISSING_REASON}: the agent-served decision is refused ({why})"
+    ))
+}
+
 /// S1.23 P3b, a product start's steps before anything is written, in order; each refusal returns before the next step,
 /// so a refused start never binds, writes a socket file or reports READY:
-/// 1. `product_start::check` at `clock` (an unsynchronised clock is 75, every other refusal 78);
+/// 1. `product_start::check` at `clock` (an unsynchronised clock is 75; a refused agent-served decision falls back to
+///    the provisioned file in a `dev-*` domain and is otherwise 75 ([`served_refused`]); every other refusal 78);
 /// 2. `[topology]` present (78): the acceptor's HELLO_ACK carries it;
 /// 3. the `nvstx-lb` account's uid through `lb_account` (`/etc/passwd`; a missing, malformed or ambiguous account, or
 ///    one whose uid is storage's own, is 78);
@@ -703,21 +766,18 @@ pub(crate) async fn product_prestart(
 ) -> Result<ProductReady, StartError> {
     // WP-D3-17 L2 (step 0): storage's decision from the agent, or the provisioned file in a dev-* domain only
     let served = product_served(store, agent)?;
-    let start = crate::product_start::check_with(store, cfg.catalog.as_ref(), clock, served.as_deref())
-        .map_err(|e| {
-        match e {
-            crate::product_start::Refused::Unsynced(e) => {
-                tracing::error!(
-                    od = "OD-LK-25",
-                    reason = %e,
-                    "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
-                );
-                StartError::Temporary(e)
-            }
-            // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
-            crate::product_start::Refused::Config(e) => product_refused(e),
+    let start = match crate::product_start::check_with(
+        store,
+        cfg.catalog.as_ref(),
+        clock,
+        served.as_deref(),
+    ) {
+        // L2a review M3: a refused agent-served decision is never 78
+        Err(crate::product_start::Refused::Served(why)) => {
+            served_refused(store, cfg.catalog.as_ref(), clock, &why)?
         }
-    })?;
+        r => r.map_err(start_refused)?,
+    };
     tracing::info!(
         rings = start.rings.len(),
         bootstrap = start.bootstrap.is_some(),
