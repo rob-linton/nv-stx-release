@@ -70,6 +70,9 @@
 //!
 //! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
 //!   in one batch.
+//! - `GET /dev/v1/sessions/{ds}/readiness` ([`readiness`], WP-D1-04 task 3): each session card's five PDE readiness
+//!   states (core installed, card registered, development enabled, development channel authenticated, data stack
+//!   ready) from the registry and the card's live HELLO.
 //! - `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` ([`reset_workspace`], WP-D1-04 task 5): the creator asks for
 //!   a new disposable workspace; the session's workspace generation goes up by one and nothing else changes (pins,
 //!   binding, floors, registry). The card side is `pending` until `dev.workspace.reset|reseed` is carried.
@@ -98,7 +101,9 @@ use nv_stx_types::id::{DevSessionId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
-    DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+    DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
+    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevStateSnapshot, DevWorkspaceReset,
+    DevWorkspaceResult,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{
@@ -110,10 +115,10 @@ use nv_stx_telemetry::audit::proto::{ConDevSessionCreated, ConDevSessionInvalida
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, audit, entropy};
 use crate::store::{
-    BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap, DevArtifact,
-    DevBuild, DevBundle, DevRun, DevSession, DevSessionState, Enrollment, HeartbeatSource,
-    OsAction, OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, TxnError,
-    WorkspaceReset, WorkspaceResetKind,
+    BootstrapVerification, BuildProfile, BuildState, BundleState, CardWorkspace,
+    CardWorkspaceOutcome, CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevRun, DevSession,
+    DevSessionState, Enrollment, HeartbeatSource, OsAction, OsActionKind, ROLE_PDK, Rec,
+    RunHeartbeat, RunOutcome, RunState, TxnError, WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The session collection.
@@ -194,13 +199,64 @@ struct SessionView {
     expires_at: Option<Rfc3339Millis>,
 }
 
-/// The last workspace replacement asked for. `card_state` is `pending` until the cards apply it: the console does not
-/// carry `dev.workspace.reset|reseed` yet, so it never reports the card's workspace as replaced.
+/// The last workspace replacement asked for, and each session card's answer to its `dev.workspace.reset|reseed`.
+/// `card_state` sums them up: `refused` when any card refused, else `unknown` when any answer was lost, else `pending`
+/// when any card has not answered, else `applied`.
 #[derive(Debug, Serialize)]
 struct WorkspaceResetView {
     kind: WorkspaceResetKind,
     requested_at: Option<Rfc3339Millis>,
     card_state: &'static str,
+    cards: Vec<CardWorkspaceView>,
+}
+
+/// One session card's answer: `state` `applied`, `refused`, `unknown` or `pending`; the counts (decimal strings) only
+/// when applied, `detail_code` only when refused.
+#[derive(Debug, Serialize)]
+struct CardWorkspaceView {
+    node_id: String,
+    state: &'static str,
+    detail_code: Option<String>,
+    faults_cleared: Option<String>,
+    fixtures_reseeded: Option<String>,
+}
+
+fn workspace_view(x: &DevSession, r: &WorkspaceReset) -> WorkspaceResetView {
+    let cards: Vec<CardWorkspaceView> = x
+        .cards
+        .iter()
+        .map(|n| match r.cards.iter().find(|c| &c.node_id == n) {
+            Some(c) => CardWorkspaceView {
+                node_id: n.clone(),
+                state: match c.outcome {
+                    CardWorkspaceOutcome::Applied => "applied",
+                    CardWorkspaceOutcome::Refused => "refused",
+                    CardWorkspaceOutcome::Unknown => "unknown",
+                },
+                detail_code: c.detail_code.clone(),
+                faults_cleared: c.faults_cleared.map(|v| v.to_string()),
+                fixtures_reseeded: c.fixtures_reseeded.map(|v| v.to_string()),
+            },
+            None => CardWorkspaceView {
+                node_id: n.clone(),
+                state: CARD_STATE_PENDING,
+                detail_code: None,
+                faults_cleared: None,
+                fixtures_reseeded: None,
+            },
+        })
+        .collect();
+    let any = |s: &str| cards.iter().any(|c| c.state == s);
+    let card_state = ["refused", "unknown", CARD_STATE_PENDING]
+        .into_iter()
+        .find(|s| any(s))
+        .unwrap_or("applied");
+    WorkspaceResetView {
+        kind: r.kind,
+        requested_at: Rfc3339Millis::from_unix_millis(r.at_unix_ms),
+        card_state,
+        cards,
+    }
 }
 
 /// One card's pinned epoch. `development_epoch` is a generation, so it travels as its canonical decimal string (SEAM-17
@@ -226,11 +282,7 @@ fn view(x: &DevSession) -> SessionView {
             .collect(),
         workspace: x.workspace.clone(),
         workspace_generation: x.workspace_generation().to_string(),
-        workspace_reset: x.workspace_reset.map(|r| WorkspaceResetView {
-            kind: r.kind,
-            requested_at: Rfc3339Millis::from_unix_millis(r.at_unix_ms),
-            card_state: CARD_STATE_PENDING,
-        }),
+        workspace_reset: x.workspace_reset.as_ref().map(|r| workspace_view(x, r)),
         permitted_operations: x.permitted_operations.clone(),
         external_test_endpoints: x.external_test_endpoints.clone(),
         state: x.state,
@@ -644,8 +696,10 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
 /// The `D/reset` and `D/reseed` suffixes.
 pub(crate) const RESET_SUFFIX: &str = "/reset";
 pub(crate) const RESEED_SUFFIX: &str = "/reseed";
-/// A workspace reset's card side before the card frame exists.
+/// A card that has not answered a workspace replacement yet.
 const CARD_STATE_PENDING: &str = "pending";
+/// The TTL of a `dev.workspace.*` call, both keys (the card refuses it once passed).
+const DEV_WORKSPACE_TTL_MS: u64 = 10_000;
 
 /// The request of `D/reset` and `D/reseed`: no body, or an object with no members.
 #[derive(Debug, Deserialize)]
@@ -653,15 +707,22 @@ const CARD_STATE_PENDING: &str = "pending";
 struct NoFields {}
 
 /// `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` (WP-D1-04 task 5; PDE §2 L37): the session's creator asks for a
-/// new disposable workspace (`reseed` also reseeds its synthetic fixtures). A `created` or `active` session gets the
-/// next workspace generation and the request's kind, with its `con.dev_session.operation` record (audit code 89 or
-/// 90, op 10 or 11) in the same batch. Nothing else changes: the epoch pins, the cards, the card's binding and its
-/// credential and revocation floors and the registry record are untouched (SEAM-23 §3.20.1 "Workspace reset").
+/// new disposable workspace (`reseed` also reseeds its synthetic fixtures).
 ///
-/// The card applies a reset with `dev.workspace.reset|reseed`, which the console does not carry yet, so the answer's
-/// `workspace_reset.card_state` is `pending` and nothing claims the card's workspace was replaced. Each request is a
-/// new generation (no `Idempotency-Key` yet, as for every `D/…` write). Another principal's session, an unknown,
-/// expired, stopping, stopped or invalidated one is the concealed 404 with nothing written.
+/// 1. A `created` or `active` session gets the next workspace generation and the request's kind, with its
+///    `con.dev_session.operation` record (audit code 89 or 90, op 10 or 11), in one batch. Another principal's
+///    session, an unknown, expired, stopping, stopped or invalidated one is the concealed 404 with nothing written.
+/// 2. Each card the session pinned (an `active` session's) is sent `dev.workspace.reset|reseed` over its live
+///    `nvcc/1` session, with the generation, the pinned epoch and an operation key per (session, generation). The card
+///    runs its §3.12 checks (its own binding, delegation and mode decide) and replaces the session's disposable
+///    workspace there.
+/// 3. The answers are stored with the generation, unless a later request replaced it: `applied` with what the card
+///    replaced, `refused` with the card's code, `unknown` when the request went out and no answer came back. A card
+///    with no live channel (or a `created` session's, which has no pins) has no entry: still `pending`.
+///
+/// Nothing else changes on either side: the epoch pins, the cards, the card's binding and its credential and
+/// revocation floors and the registry record are untouched (SEAM-23 §3.20.1 "Workspace reset"). Each request is a new
+/// generation (no `Idempotency-Key` yet, as for every `D/…` write).
 pub(crate) async fn reset_workspace(
     ds: &str,
     kind: WorkspaceResetKind,
@@ -675,9 +736,12 @@ pub(crate) async fn reset_workspace(
     if !body.is_empty() && parse::<NoFields>(body).is_none() {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
-    let op = match kind {
-        WorkspaceResetKind::Reset => OP_WORKSPACE_RESET,
-        WorkspaceResetKind::Reseed => OP_WORKSPACE_RESEED,
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let (op, card_op) = match kind {
+        WorkspaceResetKind::Reset => (OP_WORKSPACE_RESET, DEV_WORKSPACE_RESET_OP),
+        WorkspaceResetKind::Reseed => (OP_WORKSPACE_RESEED, DEV_WORKSPACE_RESEED_OP),
     };
     let (c, ds, by, now) = (
         Arc::clone(console),
@@ -686,10 +750,11 @@ pub(crate) async fn reset_workspace(
         now_ms(),
     );
     let who = audit::admin(session);
+    let ds1 = ds.clone();
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e
-                .session(&ds)
+                .session(&ds1)
                 .filter(|x| live(x, now) && x.created_by == by)
                 .filter(|x| matches!(x.state, DevSessionState::Created | DevSessionState::Active))
             else {
@@ -704,27 +769,140 @@ pub(crate) async fn reset_workspace(
                     generation,
                     kind,
                     at_unix_ms: now,
+                    cards: Vec::new(),
                 }),
                 ..x.clone()
             };
-            let record = op_record(e, &c, now, who, &ds, op, None, None)?;
+            let record = op_record(e, &c, now, who, &ds1, op, None, None)?;
             Ok((vec![Rec::Session(next.clone()), record], next))
         })
     })
     .await;
-    match done {
+    let x = match done {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let generation = x.workspace_generation();
+    let Some(g) = std::num::NonZeroU64::new(generation) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let Ok(body) = (DevWorkspaceReset {
+        generation: g,
+        critical_keys: Vec::new(),
+    })
+    .encode() else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    // 2. every pinned card at once (each over its own session), then each answer
+    let mut sent = Vec::new();
+    for (node, epoch) in &x.development_epochs {
+        let Some(epoch) = std::num::NonZeroU64::new(*epoch) else {
+            continue;
+        };
+        let call = super::channel::DevCall {
+            op: card_op,
+            principal: session.principal_id,
+            dev_session_id: id,
+            development_epoch: epoch,
+            ttl_ms: DEV_WORKSPACE_TTL_MS,
+            body: Some(body.clone()),
+            operation_key: Some(format!("con-dev-workspace-{ds}-g{generation}")),
+        };
+        match console.channels.send_dev(node, call) {
+            Ok(rx) => sent.push((node.clone(), rx)),
+            Err(code) => tracing::info!(
+                f.node_id = %node,
+                f.code = code.get(),
+                "console: workspace replacement not sent, the card's stays pending"
+            ),
+        }
+    }
+    let wait = std::time::Duration::from_millis(DEV_WORKSPACE_TTL_MS + 1_000);
+    let mut cards = Vec::with_capacity(sent.len());
+    for (node, rx) in sent {
+        let answer = match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(a)) => Some(a),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        cards.push(card_outcome(node, g, answer));
+    }
+    if cards.is_empty() {
+        return json(200, &view(&x));
+    }
+    // 3. the answers, kept only while this request's generation is the session's
+    let (c, ds2) = (Arc::clone(console), ds.clone());
+    let stored = super::audit::blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(cur) = e.session(&ds2) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            match &cur.workspace_reset {
+                Some(r) if r.generation == generation => {
+                    let next = DevSession {
+                        workspace_reset: Some(WorkspaceReset { cards, ..r.clone() }),
+                        ..cur.clone()
+                    };
+                    Ok((vec![Rec::Session(next.clone())], next))
+                }
+                _ => Ok((Vec::new(), cur.clone())),
+            }
+        })
+    })
+    .await;
+    match stored {
         Ok(Ok(x)) => {
             tracing::info!(
                 f.dev_session_id = %x.id,
-                f.workspace_generation = x.workspace_generation(),
+                f.workspace_generation = generation,
                 f.kind = ?kind,
                 f.principal_id = %session.principal_id.to_text(),
-                "console: development session workspace replacement recorded, card side pending"
+                "console: development session workspace replacement recorded with the cards' answers"
             );
             json(200, &view(&x))
         }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// A card's answer to `dev.workspace.*` at generation `g`: the card's 200 body (it must name `g`), its refusal, or
+/// `None` when the answer was lost (the session ended or the wait passed). The session's own TTL expiry is lost too:
+/// the request went out, so the card may have applied it.
+fn card_outcome(
+    node: String,
+    g: std::num::NonZeroU64,
+    answer: Option<super::channel::DevAnswer>,
+) -> CardWorkspace {
+    let unknown = |node: String| CardWorkspace {
+        node_id: node,
+        outcome: CardWorkspaceOutcome::Unknown,
+        detail_code: None,
+        faults_cleared: None,
+        fixtures_reseeded: None,
+    };
+    match answer {
+        Some(Ok(b)) => match DevWorkspaceResult::decode(&b) {
+            Ok(r) if r.generation == g => CardWorkspace {
+                node_id: node,
+                outcome: CardWorkspaceOutcome::Applied,
+                detail_code: None,
+                faults_cleared: Some(r.faults_cleared),
+                fixtures_reseeded: Some(r.fixtures_reseeded),
+            },
+            _ => {
+                tracing::warn!(f.node_id = %node, "console: the card's workspace answer does not decode or names another generation");
+                unknown(node)
+            }
+        },
+        Some(Err(code)) if code != con::CON_REQUEST_EXPIRED => CardWorkspace {
+            detail_code: code.name().map(str::to_owned),
+            node_id: node,
+            outcome: CardWorkspaceOutcome::Refused,
+            faults_cleared: None,
+            fixtures_reseeded: None,
+        },
+        _ => unknown(node),
     }
 }
 
@@ -930,6 +1108,96 @@ pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Con
     }
 }
 
+/// The `D/readiness` suffix.
+pub(crate) const READINESS_SUFFIX: &str = "/readiness";
+const READY: &str = "ready";
+const NOT_READY: &str = "not_ready";
+const UNKNOWN: &str = "unknown";
+
+/// `GET /dev/v1/sessions/{ds}/readiness`.
+#[derive(Debug, Serialize)]
+struct ReadinessView {
+    session_id: String,
+    cards: Vec<CardReadinessView>,
+}
+
+/// One session card's five PDE §2 L31 states, each `ready`, `not_ready` or `unknown`, and the running core's digest
+/// when the card reports one.
+#[derive(Debug, Serialize)]
+struct CardReadinessView {
+    node_id: String,
+    core_installed: &'static str,
+    card_registered: &'static str,
+    development_enabled: &'static str,
+    development_channel_authenticated: &'static str,
+    data_stack_ready: &'static str,
+    loaded_core: Option<String>,
+}
+
+/// `GET /dev/v1/sessions/{ds}/readiness` (WP-D1-04 task 3; PDE §2 L31 and §4 L82): the readiness projection of each
+/// card of the caller's session, from what the console holds now, never a call to the card:
+/// - `card_registered`: the card's registry record on this console (`ready`), or none (`not_ready`);
+/// - `development_channel_authenticated`: a live `nvcc/1` session from the card with `channel.dev` negotiated
+///   (`ready`), a live one without it or none at all (`not_ready`);
+/// - from that live session's HELLO only (`unknown` without one): `core_installed` (a HELLO comes from a running core:
+///   `ready`, with `loaded_core` when key 15 names it), `development_enabled` (mode `Development`, else `not_ready`)
+///   and `data_stack_ready` (key 20.2).
+///
+/// Another principal's session or none is the concealed 404 (the router's owner rule; checked here too). A read: not
+/// audited, nothing written.
+pub(crate) fn readiness(ds: &str, session: &VerifiedSession, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let by = session.principal_id.to_text();
+    let read = console.store.read(|e| {
+        e.session(ds).filter(|x| x.created_by == by).map(|x| {
+            x.cards
+                .iter()
+                // a removed or revoked record stays in the registry but is not a registered card (no channel, no
+                // renewal: channel::not_revoked)
+                .map(|n| {
+                    let registered = e.device(n).is_some_and(|d| {
+                        d.state != super::channel::REMOVED && d.state != super::channel::REVOKED
+                    });
+                    (n.clone(), registered)
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let cards = match read {
+        Ok(Some(c)) => c,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let state = |b: bool| if b { READY } else { NOT_READY };
+    let cards = cards
+        .into_iter()
+        .map(|(node_id, registered)| {
+            let o = console.channels.observed(&node_id);
+            let core = o.as_ref().map(|o| o.loaded_core).filter(|d| d.0 != [0; 32]);
+            CardReadinessView {
+                core_installed: if o.is_some() { READY } else { UNKNOWN },
+                card_registered: state(registered),
+                development_enabled: o
+                    .as_ref()
+                    .map_or(UNKNOWN, |o| state(o.mode == ModeCode::Development)),
+                development_channel_authenticated: state(o.as_ref().is_some_and(|o| o.dev)),
+                data_stack_ready: o.as_ref().map_or(UNKNOWN, |o| state(o.data_ready)),
+                loaded_core: core.map(|d| d.to_string()),
+                node_id,
+            }
+        })
+        .collect();
+    json(
+        200,
+        &ReadinessView {
+            session_id: ds.to_owned(),
+            cards,
+        },
+    )
+}
+
 /// A card read of a development session (WP-D1-01 T6c, T6d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardRead {
@@ -1078,6 +1346,8 @@ pub(crate) async fn card_read(
         dev_session_id: id,
         development_epoch: epoch,
         ttl_ms: DEV_READ_TTL_MS,
+        body: None,
+        operation_key: None,
     };
     let rx = match console.channels.send_dev(node, call) {
         Ok(rx) => rx,

@@ -229,6 +229,7 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         true,
     ),
     row("GET", "/dev/v1/sessions/*/cards/*/state", DEV_SESSION, true),
+    row("GET", "/dev/v1/sessions/*/readiness", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/builds", DEV_SESSION, false),
