@@ -348,6 +348,10 @@ nv-stx-mint-seal = ["nv-stx-types", "nv-stx-kernel"]
 # only through the kernel feature `buffers` and its re-export (the XO's Q1 condition (a); INV-WS-09 [kernel-features]).
 nv-stx-buffer-seal    = ["nv-stx-transport", "nv-stx-kernel-buffers"]
 nv-stx-kernel-buffers = ["nv-stx-kernel"]
+# SEAM-15 OD-KEY-07 interim ruling (b): the shared locked arena is named only by its two reviewed users. Everything
+# else (nv-stx-lb, nv-stx-storage, CP-022) reaches it through nv-stx-kms-client or nv-stx-kms-core's re-exports, so a new
+# user of locked secret memory is a reviewed change here
+nv-stx-secret-mem     = ["nv-stx-kms-core", "nv-stx-kms-client"]
 # SEAM-01 0.63 (nv-stx ruling P1, 4 November 2026; WP-D0-05 S4c): the bounded first-party HTTP/1.1 head reader of
 # agent.mgmt.local (SEAM-17 §3.10.5) and its client in nv-stxctl. Only these three may name it; it arrives elsewhere only
 # transitively (CP-019's hyper). Its class is [library] above.

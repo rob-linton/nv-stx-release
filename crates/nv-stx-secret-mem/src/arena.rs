@@ -1,6 +1,6 @@
-//! Locked, non-dumpable secret arena (SEAM-22 §3.1 `secret_memory.rs`, INV-KMS-31; SEAM-15 INV-KEY-12, §3.16).
+//! Locked, non-dumpable secret arena (SEAM-15 OD-KEY-07 (b), INV-KEY-12, §3.16; SEAM-22 §3.1, INV-KMS-31).
 //!
-//! The only module of `nv-stx-kms-core` allowed to use `unsafe` (`schemas/workspace/unsafe-allowlist.toml`). Every
+//! The only module of `nv-stx-secret-mem` allowed to use `unsafe` (`schemas/workspace/unsafe-allowlist.toml`). Every
 //! `unsafe` block states its ownership, bounds, aliasing and lifetime argument (SEAM-01 §3.10).
 //!
 //! * One anonymous private mapping per arena, `mlock`ed and marked `MADV_DONTDUMP`. Either call failing makes
@@ -10,9 +10,9 @@
 //! * Slots are zeroized (volatile, `zeroize`) when a handle drops and again before reuse; the whole region is
 //!   zeroized, unlocked and unmapped when the arena and its last slot are gone.
 //!
-//! SEAM-15 OD-KEY-07 (open, default (b)) would move this module into a shared restricted `nv-stx-secret-mem` crate used
-//! by `nv-stx-kms-core` and `nv-stx-kms-client`; until that SEAM-01 change lands, the arena lives here, the home SEAM-01
-//! allowlists today. Linux only: on other targets [`SecretArena::new`] returns [`ArenaError::Unsupported`].
+//! Moved verbatim in behaviour from `nv-stx-kms-core::secret_memory` by SEAM-15 OD-KEY-07 interim ruling (b) (M0
+//! freeze, 6 November 2026), so that `nv-stx-kms-core` and `nv-stx-kms-client` share one reviewed implementation. Linux
+//! only: on other targets [`SecretArena::new`] returns [`ArenaError::Unsupported`].
 
 use core::fmt;
 use std::sync::{Arc, Mutex};
@@ -205,7 +205,7 @@ mod region {
         }
 
         /// Address range `[start, end)` of the mapping (tests read `/proc/self/smaps` for it).
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         pub(super) fn range(&self) -> (usize, usize) {
             let start = self.base.as_ptr() as usize;
             (start, start.saturating_add(self.len))
@@ -352,16 +352,17 @@ impl SecretArena {
             .len())
     }
 
-    /// Test hook: the address range `[start, end)` of the arena's mapping (the crate's memory scans skip it and
-    /// attribute what they find inside it to the arena).
-    #[cfg(test)]
-    pub(crate) fn range(&self) -> (usize, usize) {
+    /// Test hook: the address range `[start, end)` of the arena's mapping (the dependents' memory scans skip it and
+    /// attribute what they find inside it to the arena). Feature `test-hooks`, which only the dependents'
+    /// `[dev-dependencies]` enable.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn range(&self) -> (usize, usize) {
         self.inner.region.range()
     }
 
-    /// Test hook: the raw bytes of slot `index` (only meaningful for a free slot).
-    #[cfg(test)]
-    pub(crate) fn raw_slot(&self, index: usize) -> Vec<u8> {
+    /// Test hook: the raw bytes of slot `index` (only meaningful for a free slot). Feature `test-hooks`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn raw_slot(&self, index: usize) -> Vec<u8> {
         let off = index.saturating_mul(self.inner.slot_len);
         self.inner
             .region
@@ -388,15 +389,16 @@ impl SecretSlot {
         self.index.saturating_mul(self.inner.slot_len)
     }
 
-    /// Test hook: the slot's index in its arena (for [`SecretArena::raw_slot`] after the slot is dropped).
-    #[cfg(test)]
-    pub(crate) fn index(&self) -> usize {
+    /// Test hook: the slot's index in its arena (for [`SecretArena::raw_slot`] after the slot is dropped). Feature
+    /// `test-hooks`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn index(&self) -> usize {
         self.index
     }
 
-    /// Test hook: a handle to the slot's arena (keeps the mapping alive after the slot drops).
-    #[cfg(test)]
-    pub(crate) fn arena(&self) -> SecretArena {
+    /// Test hook: a handle to the slot's arena (keeps the mapping alive after the slot drops). Feature `test-hooks`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn arena(&self) -> SecretArena {
         SecretArena {
             inner: Arc::clone(&self.inner),
         }
@@ -437,8 +439,10 @@ impl Drop for SecretSlot {
 }
 
 /// Why [`read_inherited_fd_into`] refused. None carries a secret byte.
+#[cfg(feature = "inherited-fd")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FdReadError {
+#[non_exhaustive]
+pub enum FdReadError {
     /// A negative descriptor, or 0, 1 or 2 (stdin, stdout, stderr): never a secret source.
     Reserved,
     /// The descriptor is not open in this process.
@@ -453,6 +457,7 @@ pub(crate) enum FdReadError {
     Slot,
 }
 
+#[cfg(feature = "inherited-fd")]
 impl fmt::Display for FdReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -466,10 +471,11 @@ impl fmt::Display for FdReadError {
     }
 }
 
+#[cfg(feature = "inherited-fd")]
 impl std::error::Error for FdReadError {}
 
 /// The descriptor numbers [`read_inherited_fd_into`] has claimed in this process: each is borrowed at most once.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "inherited-fd", target_os = "linux"))]
 static CLAIMED_FDS: Mutex<std::collections::BTreeSet<i32>> =
     Mutex::new(std::collections::BTreeSet::new());
 
@@ -482,17 +488,19 @@ static CLAIMED_FDS: Mutex<std::collections::BTreeSet<i32>> =
 /// 0600 share file or pipe created under an officer's uid would be refused to the service uid (EACCES), and a socket
 /// would not open at all (ENXIO).
 ///
-/// Crate-private: the exec protocol (see the SAFETY comment) is owned by the one public wrapper,
-/// `backup::export::read_share_fds`. Each descriptor number is claimed once per process ([`CLAIMED_FDS`]) before it
-/// is borrowed, so a number is never borrowed twice, whatever the callers do.
+/// Compiled only under this crate's feature `inherited-fd`, which only `nv-stx-kms-core` enables (the workspace
+/// dependency turns default features off). There the exec protocol (see the SAFETY comment) is owned by the one public
+/// wrapper, `nv_stx_kms_core::backup::export::read_share_fds`, and this function stays crate-private
+/// (`pub(crate) use`). Each descriptor number is claimed once per process ([`CLAIMED_FDS`]) before it is borrowed, so a
+/// number is never borrowed twice, whatever the callers do.
 ///
 /// # Errors
 /// [`FdReadError::Reserved`] for `fd < 3`; [`FdReadError::Slot`] for a slot shorter than `max + 1`;
 /// [`FdReadError::NotOpen`] when `fd` is not open (checked in `/proc/self/fd` before the borrow, and again with
 /// `F_GETFD` on it); [`FdReadError::AlreadyClaimed`] for a number claimed before; [`FdReadError::TooLarge`] for more
 /// than `max` bytes and [`FdReadError::Io`] for a failed read (the slot is zeroized for both).
-#[cfg(target_os = "linux")]
-pub(crate) fn read_inherited_fd_into(
+#[cfg(all(feature = "inherited-fd", target_os = "linux"))]
+pub fn read_inherited_fd_into(
     fd: i32,
     slot: &mut SecretSlot,
     max: usize,
@@ -528,7 +536,7 @@ pub(crate) fn read_inherited_fd_into(
     //   aliasing: `CLAIMED_FDS` admits each number once per process, so no second borrow of `fd` is made through this
     //     module; the only callers are the single-threaded `backup` CLI and `serve` start (before its runtime), each
     //     before it holds any descriptor of its own or starts a thread, so no descriptor of its own can have been
-    //     given this number.
+    //     given this number. They reach it through `nv-stx-kms-core`, the one crate that enables `inherited-fd`.
     //   lifetime: the borrow is used only by the `F_GETFD` check and the read loop below and does not leave this
     //     function; `fd` stays open meanwhile because nothing in the process owns or closes it.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
@@ -568,8 +576,8 @@ pub(crate) fn read_inherited_fd_into(
 }
 
 /// Unsupported off Linux.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn read_inherited_fd_into(
+#[cfg(all(feature = "inherited-fd", not(target_os = "linux")))]
+pub fn read_inherited_fd_into(
     _fd: i32,
     _slot: &mut SecretSlot,
     _max: usize,
@@ -782,6 +790,7 @@ mod tests {
     /// The read end of a pipe holding `bytes`, its write end closed (end of input after them), as a bare descriptor
     /// number no `OwnedFd` owns (the exec protocol). It is never closed, so a claimed number is never reused in the
     /// test process.
+    #[cfg(feature = "inherited-fd")]
     fn pipe_with(bytes: &[u8]) -> std::io::Result<i32> {
         use std::io::Write;
         use std::os::fd::IntoRawFd;
@@ -793,6 +802,7 @@ mod tests {
     /// ALLOW (SEAM-22 INV-KMS-13): a pipe descriptor is read to its end straight into the slot, with the exact bytes;
     /// the whole slot is zeroed first, so nothing of an earlier value is left past the input; the slot's `Debug`
     /// shows none of the bytes. A shorter input reads its own length (the caller judges it).
+    #[cfg(feature = "inherited-fd")]
     #[test]
     fn inherited_fd_pipe_reads_into_the_slot_exactly() {
         let arena = SecretArena::new(4096, 64).unwrap();
@@ -825,6 +835,7 @@ mod tests {
 
     /// DENY: a descriptor number is claimed once per process; a second read of the same number is refused before
     /// any borrow and leaves the slot untouched.
+    #[cfg(feature = "inherited-fd")]
     #[test]
     fn inherited_fd_same_number_twice_is_refused() {
         let arena = SecretArena::new(4096, 34).unwrap();
@@ -844,6 +855,7 @@ mod tests {
 
     /// ALLOW: a socket descriptor, which a reopen of `/dev/fd/N` cannot open (checked here as the oracle), is read as
     /// it is, so the helper never reopens.
+    #[cfg(feature = "inherited-fd")]
     #[test]
     fn inherited_fd_socket_reads_where_a_reopen_fails() {
         use std::io::Write;
@@ -863,6 +875,7 @@ mod tests {
     /// DENY: negative descriptors and 0-2 are refused before anything; a descriptor that is not open is refused
     /// before any borrow. (A number above any descriptor limit stands for a closed descriptor: a just-closed number
     /// could be reused by a parallel test.)
+    #[cfg(feature = "inherited-fd")]
     #[test]
     fn inherited_fd_reserved_or_closed_is_refused() {
         let arena = SecretArena::new(4096, 34).unwrap();
@@ -886,6 +899,7 @@ mod tests {
     /// DENY: input longer than `max` is refused (its extra byte read into the slot, never outside locked memory) and
     /// the whole slot is left zeroed. A slot shorter than `max + 1` is refused before the descriptor is claimed, so
     /// the same number then reads into a slot of the right size.
+    #[cfg(feature = "inherited-fd")]
     #[test]
     fn inherited_fd_oversized_input_is_refused_and_nothing_kept() {
         for (slot_len, input) in [(34usize, 34usize), (64, 40)] {
