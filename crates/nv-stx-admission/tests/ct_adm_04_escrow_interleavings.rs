@@ -66,7 +66,11 @@ fn run(seed: u64, steps: usize) {
             0..=3 => {
                 let len = g.upto(ceiling / 3 + 1);
                 let replaced = (g.upto(2) == 0).then(|| g.upto(ceiling / 3 + 1));
-                let pending = if g.upto(4) == 0 { g.upto(ceiling / 8 + 1) } else { 0 };
+                let pending = if g.upto(4) == 0 {
+                    g.upto(ceiling / 8 + 1)
+                } else {
+                    0
+                };
                 let delta = net_delta(len, replaced);
                 let growth = u128::try_from(delta.max(0)).unwrap();
                 match reserve(s, pending, delta, ceiling) {
@@ -107,12 +111,18 @@ fn run(seed: u64, steps: usize) {
                     Ok(next) => {
                         if d > i128::from(o.r) {
                             // the excess over the reservation was rechecked on the same counters
-                            assert!(total(next) <= u128::from(ceiling), "{ctx}: commit excess past the constraint");
+                            assert!(
+                                total(next) <= u128::from(ceiling),
+                                "{ctx}: commit excess past the constraint"
+                            );
                         }
                         s = next;
                     }
                     Err(EscrowRefusal::Exceeded) => {
-                        assert!(d > i128::from(o.r), "{ctx}: a commit within its reservation refused");
+                        assert!(
+                            d > i128::from(o.r),
+                            "{ctx}: a commit within its reservation refused"
+                        );
                         // the request fails at commit and its reservation is released, as the caller does
                         s = release(s, o.r);
                     }
@@ -146,7 +156,10 @@ fn run(seed: u64, steps: usize) {
     for o in open.drain(..) {
         s = release(s, o.r);
     }
-    assert_eq!(s.reserved, 0, "seed {seed}: reserved left after every release");
+    assert_eq!(
+        s.reserved, 0,
+        "seed {seed}: reserved left after every release"
+    );
 }
 
 #[test]
@@ -163,5 +176,8 @@ fn ct_adm_04_a_commit_of_more_than_is_reserved_is_inconsistent() {
         committed: 10,
         reserved: 5,
     };
-    assert_eq!(commit_reserved(s, 6, 6, 100), Err(EscrowRefusal::Inconsistent));
+    assert_eq!(
+        commit_reserved(s, 6, 6, 100),
+        Err(EscrowRefusal::Inconsistent)
+    );
 }
