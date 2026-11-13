@@ -54,6 +54,8 @@ pub mod reclaim;
 pub mod reconcile;
 pub mod removed_event;
 pub mod retention;
+// WP-M0-20 4c slice 2b: the record sealer and opener an encrypted bucket's PUT and GET take (implemented outside the core)
+pub mod seal;
 pub mod stage;
 pub mod tagging;
 // S4.6 slice 2: the publication coupling of a bucket's versioning (SEAM-05 destructive_gate)

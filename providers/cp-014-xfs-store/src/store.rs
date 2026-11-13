@@ -965,8 +965,17 @@ fn header_for(
     r: &nv_stx_encoded_store::store::RecordWrite<'_>,
 ) -> Result<RecordHeaderV1, PfError> {
     let rep: Representation = r.representation;
+    // SEAM-04 INV-PF-25: the required bits follow the applied codes, so a flag and its code never disagree; a raw record
+    // carries neither bit (INV-PF-05), exactly as before
+    let mut required_features = 0;
+    if rep.encryption.code != repr::ENCRYPTION_NONE {
+        required_features |= nv_stx_format::record::REQ_ENCRYPTED;
+    }
+    if rep.compression.code != repr::COMPRESSION_NONE {
+        required_features |= nv_stx_format::record::REQ_COMPRESSED;
+    }
     Ok(RecordHeaderV1 {
-        required_features: 0,
+        required_features,
         optional_features: 0,
         kind: r.kind,
         representation_version: rep.representation_version,
