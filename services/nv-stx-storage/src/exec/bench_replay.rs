@@ -807,7 +807,7 @@ pub(crate) fn walk_chain(
         let entry = next.take().ok_or_else(|| held("missing prev"))?;
         let (r, payload, value) = read_link(&entry).map_err(|_| held("link record unreadable"))?;
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
-        // SEAM-04 INV-PF-13, SEAM-05 condition 3: only the very record the entry names, whole, with its own digest
+        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with its own digest (nv-stx condition 3)
         if *r.record_id.as_bytes() != entry.record_id
             || r.locator != entry.locator
             || u64::try_from(payload.len()).ok() != Some(r.logical_length)
