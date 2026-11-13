@@ -514,6 +514,13 @@ impl Jobs {
     /// worker holds is fenced (the fence moves), so its heartbeat, checkpoint and late `finish` are refused from this
     /// record, whatever the worker saw (owner constraint §1a). Refused (`MD_LEASE_FENCED`, nothing written) for a job
     /// of another binding or with no binding, a generation not later than the job's, or a job that already ended.
+    ///
+    /// Slice 4c (slice 4's review M1): `idempotency` is the job's [`idempotency_key`] under `generation` (the caller
+    /// derives it from the same namespace, source generation, revision and action). The same transaction maps it to
+    /// this job and makes it the job's key, so a re-drive of the event under the new generation resolves to this job
+    /// instead of enqueuing a second one; the old generation's entry stays, so a late re-drive under it resolves here
+    /// too. Refused, nothing written, when another job already holds `idempotency`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn rebind<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -522,8 +529,10 @@ impl Jobs {
         job: JobId,
         binding: &[u8; 16],
         generation: u64,
+        idempotency: [u8; 32],
     ) -> Result<(), NvStxError> {
-        self.step(md, scope, bucket, job, |b, now| {
+        self.step_keyed(md, scope, bucket, job, Some(idempotency), |b, now| {
+            b.idempotency_key = idempotency.to_vec();
             if b.binding_id.as_slice() != binding.as_slice() || generation <= b.binding_generation {
                 return Err(fenced(
                     job,
@@ -700,6 +709,24 @@ impl Jobs {
         M: MetadataAuthority,
         F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
     {
+        self.step_keyed(md, scope, bucket, job, None, f).await
+    }
+
+    /// [`Self::step`], and (slice 4c) in the same transaction the idempotency entry `idem` names `job`: written when
+    /// absent, kept when it already names `job`, and the step refused (nothing written) when it names another job.
+    async fn step_keyed<M, F>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        job: JobId,
+        idem: Option<[u8; 32]>,
+        f: F,
+    ) -> Result<Job, NvStxError>
+    where
+        M: MetadataAuthority,
+        F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
+    {
         let now = self.now()?;
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -711,6 +738,25 @@ impl Jobs {
             };
             let mut b = cur.record.clone();
             f(&mut b, now)?;
+            if let Some(k) = idem {
+                let ik = JobIdempotencyKey { key: k };
+                match t.get_for_update::<JobIdempotencyEntry>(&ik).await? {
+                    Some(h) if h.record.job_id.as_slice() != job.as_bytes().as_slice() => {
+                        return Err(fenced(
+                            job,
+                            "another job holds the idempotency key this step would give the job",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => t.put_if_revision(
+                        &ik,
+                        &JobIdempotencyEntry {
+                            job_id: job.as_bytes().to_vec(),
+                        },
+                        None,
+                    )?,
+                }
+            }
             b.updated_ns = ns(now);
             t.put_if_revision(&key, &b, Some(cur.revision))?;
             let old = index_of(job, &cur.record);
