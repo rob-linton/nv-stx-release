@@ -34,15 +34,20 @@
 //! key or by range. It may not write or delete anything and writes no marker, and the unchecked operations, `resolve`
 //! and read snapshots are refused. Its one other read, `count_bucket_versions` (OD-MD-26), is a broker operation of
 //! its own, not a `GuardedTxn` read through this gate.
+//!
+//! (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026, condition 5) [`ScopePurpose::NamespaceProfileAdmin`]
+//! is restricted to its own namespace's NamespaceSecurityProfile `0xC0` rows: point gets, range reads (the reverse scan
+//! for the highest version), and writes only as insert-if-absent (`put_if_revision` expecting absent). Every other
+//! family, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
     FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
-    FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut,
-    MdError, MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey,
-    ScopePurpose, Versioned,
+    FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
+    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD,
+    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
+    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
@@ -70,6 +75,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::FeedDelivery
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
+            | ScopePurpose::NamespaceProfileAdmin
     )
 }
 
@@ -124,6 +130,11 @@ pub fn family_admitted(
                 Get | Scan
             )
         ),
+        // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) the namespace's own 0xC0 rows; a write is admitted here and
+        // narrowed to insert-if-absent by `ScopeGate::put`; no delete
+        ScopePurpose::NamespaceProfileAdmin => {
+            family == FAMILY_NAMESPACE_SECURITY_PROFILE && matches!(op, Get | Scan | Put)
+        }
         _ => true,
     }
 }
@@ -294,6 +305,10 @@ impl ScopeGate {
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version is appended, never overwritten
+        if self.purpose == ScopePurpose::NamespaceProfileAdmin && expected != Some(None) {
+            return Err(violation());
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
@@ -353,7 +368,8 @@ impl ScopeGate {
             // reconciliation (S4.2 task 8a) is read-only
             ScopePurpose::OutboxScan
             | ScopePurpose::ClusterBootstrap
-            | ScopePurpose::MeteringReconcile => Err(violation()),
+            | ScopePurpose::MeteringReconcile
+            | ScopePurpose::NamespaceProfileAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

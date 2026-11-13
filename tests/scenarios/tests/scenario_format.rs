@@ -2,7 +2,7 @@
 //! what v1 does not define. Each DENY edits the shipped text, so the PRESERVE (it parses) is the same fixture.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use nv_stx_scenarios::scenario::{BodyExpect, Op, Probe, Scenario, object_index};
+use nv_stx_scenarios::scenario::{BodyExpect, Op, Probe, Scenario, object_index, object_index_for};
 use std::path::Path;
 
 const SHIPPED: &str = concat!(
@@ -313,4 +313,181 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         found.contains(&"s3/put-get-head-delete".to_owned()),
         "the shipped scenario was not discovered: {found:?}"
     );
+    assert!(
+        found.contains(&"s3/two-namespace-isolation".to_owned()),
+        "the isolation scenario was not discovered: {found:?}"
+    );
+}
+
+// Actors, `via`, `id` and `negative` (WP-D3-01 task 3). Each DENY edits the shipped isolation scenario, so the PRESERVE
+// (it parses) is the same fixture.
+
+const ISOLATION: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/s3/two-namespace-isolation/scenario.toml"
+);
+const ISO_KEY: &str = "scenarios/s3/two-namespace-isolation/object-1";
+
+/// The isolation scenario's text with `from` replaced once by `to`; the edit must land.
+fn iso_edited(from: &str, to: &str) -> String {
+    let t = std::fs::read_to_string(ISOLATION).unwrap();
+    assert!(
+        t.contains(from),
+        "fixture drift: `{from}` is not in the isolation scenario"
+    );
+    t.replacen(from, to, 1)
+}
+
+#[test]
+fn the_isolation_scenario_parses() {
+    let sc = Scenario::load(Path::new(ISOLATION)).unwrap();
+    let actors: Vec<&str> = sc.actors.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(actors, ["a", "b"]);
+    let who: Vec<(Option<&str>, Option<&str>)> = sc
+        .steps
+        .iter()
+        .map(|s| (s.actor.as_deref(), s.endpoint_actor()))
+        .collect();
+    assert_eq!(
+        who[5],
+        (Some("a"), Some("b")),
+        "a's credential, b's endpoint"
+    );
+    assert_eq!(who[6], (Some("b"), Some("a")));
+    assert_eq!(who[0], (Some("a"), Some("a")), "via defaults to the actor");
+    let negatives: Vec<(usize, &str, &str)> = sc
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            s.negative
+                .as_ref()
+                .map(|n| (i + 1, n.paired_positive.as_str(), n.guard.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        negatives,
+        [
+            (6, "a-own", "InvalidAccessKeyId"),
+            (7, "b-own", "InvalidAccessKeyId"),
+            (10, "b-own", "NoSuchKey")
+        ]
+    );
+    let statuses: Vec<u16> = sc.steps.iter().map(|s| s.expected_status()).collect();
+    assert_eq!(
+        statuses,
+        [200, 200, 200, 200, 200, 403, 403, 204, 200, 404, 204]
+    );
+    // `same-as-put` is the latest earlier put of the key by the same actor
+    assert_eq!(sc.put_size_before(2, ISO_KEY), Some(65536));
+    assert_eq!(sc.steps[2].assertion_id(3), "a-own");
+    assert_eq!(sc.steps[4].assertion_id(5), "step-5-list");
+}
+
+#[test]
+fn actor_via_id_and_negative_rules_are_enforced() {
+    // PRESERVE: the unedited fixture parses
+    Scenario::parse(&std::fs::read_to_string(ISOLATION).unwrap()).unwrap();
+    refused(
+        &iso_edited(
+            "actor  = \"a\"\nid     = \"a-own\"",
+            "actor  = \"c\"\nid     = \"a-own\"",
+        ),
+        "step 3: actor `c` is not a declared [[actor]]",
+    );
+    refused(
+        &iso_edited("via      = \"b\"", "via      = \"z\""),
+        "step 6: via `z` is not a declared [[actor]]",
+    );
+    refused(
+        &iso_edited(
+            "[[step]]\nactor = \"a\"\nop    = \"put\"",
+            "[[step]]\nop    = \"put\"",
+        ),
+        "step 1: [[actor]] is declared, so the step names its `actor`",
+    );
+    refused(
+        &iso_edited("[[actor]]\nname = \"b\"", "[[actor]]\nname = \"a\""),
+        "actor `a` is declared twice",
+    );
+    refused(
+        &iso_edited("id     = \"b-own\"", "id     = \"a-own\""),
+        "step 4: id `a-own` is used twice",
+    );
+    refused(
+        &iso_edited("id     = \"a-own\"", "id     = \"step-3-get\""),
+        "starts with `step-`",
+    );
+    // a negative needs an earlier positive pair
+    refused(
+        &iso_edited(
+            "paired_positive = \"a-own\"",
+            "paired_positive = \"a-after\"",
+        ),
+        "step 6: paired_positive `a-after` is no earlier step's id",
+    );
+    refused(
+        &iso_edited(
+            "paired_positive = \"b-own\", pairing = \"denied-vs-permitted-same-fixture\", guard = \"NoSuchKey\"",
+            "paired_positive = \"a-cred-on-b\", pairing = \"denied-vs-permitted-same-fixture\", guard = \"NoSuchKey\"",
+        ),
+        "step 10: paired_positive `a-cred-on-b` is a negative step, not a positive one",
+    );
+    // a negative step expects a refusal: an explicit non-2xx status
+    refused(
+        &iso_edited(
+            "expect   = { status = 403 }\nnegative = { paired_positive = \"a-own\"",
+            "expect   = { status = 200 }\nnegative = { paired_positive = \"a-own\"",
+        ),
+        "step 6: a negative step needs an explicit expect.status that is not 2xx",
+    );
+    refused(
+        &iso_edited(
+            "expect   = { status = 403 }\nnegative = { paired_positive = \"a-own\"",
+            "negative = { paired_positive = \"a-own\"",
+        ),
+        "step 6: a negative step needs an explicit expect.status that is not 2xx",
+    );
+    refused(
+        &iso_edited("guard = \"InvalidAccessKeyId\"", "guard = \"ACCEPTED\""),
+        "step 6: guard `ACCEPTED` is not an error code",
+    );
+    refused(
+        &iso_edited(
+            "pairing = \"denied-vs-permitted-same-fixture\"",
+            "pairing = \"injected-failure-vs-intact-round-trip\"",
+        ),
+        "unknown variant `injected-failure-vs-intact-round-trip`",
+    );
+    // no [[actor]] declared: a step cannot name one
+    refused(
+        &edited("op   = \"put\"", "actor = \"a\"\nop   = \"put\""),
+        "step 1: `actor` names `a` but no [[actor]] is declared",
+    );
+}
+
+#[test]
+fn object_bytes_differ_per_actor_and_stay_unchanged_without_actors() {
+    let (a, b) = (
+        object_index_for(Some("a"), ISO_KEY),
+        object_index_for(Some("b"), ISO_KEY),
+    );
+    assert_ne!(
+        a, b,
+        "the same key in two actors' namespaces has different bytes"
+    );
+    assert_eq!(
+        a,
+        object_index_for(Some("a"), ISO_KEY),
+        "and is deterministic"
+    );
+    assert_ne!(a, object_index(ISO_KEY));
+    // without actors, the index is the pre-actor one (the shipped scenario's bytes are unchanged)
+    assert_eq!(object_index_for(None, KEY), object_index(KEY));
+    // the documented derivation, recomputed independently of `object_index_for`
+    let d = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        b"a\0scenarios/s3/two-namespace-isolation/object-1",
+    );
+    assert_eq!(a, u64::from_le_bytes(d.as_ref()[..8].try_into().unwrap()));
 }

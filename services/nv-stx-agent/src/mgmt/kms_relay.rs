@@ -8,11 +8,20 @@
 //!   account is installed, the precedent of `agent.svcadmit.local`). Off a KMS card no relay is attached and the
 //!   registry row answers as an absent route: 401 without a session, the concealed 404 with one.
 //! - **Who.** Only CP-023's provider process, by its `svc` leaf `plugin-worker/q/cp-023` over mutual TLS (SEAM-13
-//!   §3.13.1 rule 2). The handshake ([`ServiceClientVerifier`], an optional client certificate) checks the chain to the
-//!   `svc` issuing anchors and the `prod` trust domain and cluster; this route then requires role `plugin-worker` with
-//!   qualifier `cp-023`. Any other role or qualifier (the node's own `agent` leaf included), no certificate, and every
-//!   session or bearer caller is 403 `ID_ROLE_MISMATCH`, before any byte of the body is read. The route is never
-//!   served with a session and never over the console channel (its registry row is not channel-delegable).
+//!   §3.13.1 rule 2). The handshake ([`ServiceClientVerifier`], an optional client certificate) checks only the
+//!   certificate's handshake signature (review L4: a stray certificate never fails the handshake for the other
+//!   `agent.mgmt` routes). This route then checks, in order, before any byte of the body is read: the chain to the
+//!   trust bundle's `svc` issuing CAs (retired ones excluded) at now with clientAuth, the bundle's trust domain and
+//!   cluster, a `dev-*` bundle only while the node is in development (SEAM-13 INV-ID-17), and role `plugin-worker`
+//!   with qualifier `cp-023`; any failure, no certificate, and every session or bearer caller is 403
+//!   `ID_ROLE_MISMATCH`. Then the bundle against the `0x8013` `trust_bundle_generation` floor, read only
+//!   (`ID_FLOOR_ROLLBACK`), and the revocation feed (§3.13.1 rule 1): no feed or a stale one is
+//!   `ID_REVOCATION_FEED_STALE`, a revoked serial, node or lineage `ID_ADMISSION_REVOKED`. The route is never served
+//!   with a session and never over the console channel (its registry row is not channel-delegable).
+//! - **Trust sources** (S4.17, [`source`]): `node.toml`'s `[identity.store]` (the signed bundle under its pinned root)
+//!   and `[identity.feed]` (the verifier members, read with SEAM-13's feed client presenting the node's `MK`
+//!   certificate). Either missing or refused never fails the agent's start: the relay stays closed, with a WARN naming
+//!   the key and a readiness reason ([`KmsRelay::closed_reason`]).
 //! - **Body.** At most `nv_stx_kms_proto::admin::MAX_REQUEST` bytes by `Content-Length`; a larger one is 413
 //!   `ERR_LIMIT_EXCEEDED` before a byte of it is read and before any SCC write. The bytes are never decoded, changed or
 //!   logged.
@@ -22,21 +31,21 @@
 //!   result (`KMS_NOT_LEADER` with its leader hint included) is the KMS's and passes through unchanged. No session, a
 //!   refused or capability-less `HelloAck`, or no answer is 503 `ERR_DEPENDENCY_UNAVAILABLE` (retryable).
 //!
-//! **Interim sources, owed** (each fails closed): the agent holds no `svc` trust bundle yet, so production starts
-//! without anchors and refuses every caller; the revocation-feed check of SEAM-13 §3.13.1 rule 1 (serial and
-//! admission lineage at the server's feed generation) needs that feed in the agent; the instance token is the one the
-//! agent's KMS launch (`super::kms_launch`) holds after the helper ran that launch, so with no release activated, or a
-//! launch the helper did not run, none is held and the relay answers 503; validity is judged on the system clock until
-//! the agent has SEAM-06 trusted time.
+//! **Interim sources, owed** (each fails closed): the instance token is the one the agent's KMS launch
+//! (`super::kms_launch`) holds after the helper ran that launch, so with no release activated, or a launch the helper
+//! did not run, none is held and the relay answers 503; validity and the feed's age are judged on the system clock
+//! until the agent has SEAM-06 trusted time.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nv_stx_config::instance_token::InstanceToken;
-use nv_stx_errors::{err, id};
+use nv_stx_errors::{ErrorCode, err, id};
 use nv_stx_identity::evidence::IdCode;
-use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+use nv_stx_identity::names::{LeafUsage, VerifiedLeaf, is_dev_trust_domain, lineage_of};
+use nv_stx_identity::signing::LeafRevocation;
+use nv_stx_identity::trust::{Plane, VerifiedTrustBundle, cert_spki_sha256};
 use nv_stx_kms_proto::admin::MAX_REQUEST;
 use nv_stx_mgmt_api::scc::{self, RelayError, SccTransport};
 use nv_stx_types::ServiceRole;
@@ -45,7 +54,7 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 use tokio::io::AsyncRead;
 
 use super::local::Refusal;
@@ -55,45 +64,83 @@ use super::session::{Answer, Head, read_body};
 pub(crate) const ADMIN_REQUESTS_PATH: &str = "/v1/system/kms/admin-requests";
 /// The only qualifier accepted: CP-023's provider process (SEAM-13 §3.13.1 rule 2).
 pub(crate) const CP023_QUALIFIER: &str = "cp-023";
-/// The only trust domain accepted (SEAM-13 §3.13.1 rule 1, INV-ID-17).
-const PROD: &str = "prod";
 /// The bound on each SCC send and receive: two exchanges stay inside the request deadline
 /// (`listener::HEAD_TIMEOUT`, 10 s).
 const SCC_TIMEOUT: Duration = Duration::from_secs(4);
 /// The answer's media type: the `KmsAdminResult` protobuf, unchanged.
 const RESULT_TYPE: &str = "application/octet-stream";
 
-/// The `svc` issuing anchors and the cluster a service client's leaf must chain to and name (SEAM-13 §3.13.1).
+/// The `svc` issuing anchors, trust domain, cluster and generation of the verified trust bundle a service client's
+/// leaf must chain to and name (SEAM-13 §3.13.1). Only [`ServiceClientTrust::from_bundle`] makes one: no unsigned CA.
 #[derive(Debug, Clone)]
 pub(crate) struct ServiceClientTrust {
     anchors: Vec<CertificateDer<'static>>,
+    trust_domain: String,
     cluster: ClusterId,
+    generation: u64,
+}
+
+/// What the route's revocation step reads of an admitted CP-023 leaf (§3.13.1 rule 1).
+#[derive(Debug)]
+pub(crate) struct AdmittedLeaf {
+    serial: Vec<u8>,
+    node: [u8; 16],
+    lineage: Vec<[u8; 16]>,
 }
 
 impl ServiceClientTrust {
-    /// The `svc` issuing CAs of the current trust bundle and this cluster; `None` without an anchor. Only tests build
-    /// one until the agent receives the trust bundle (module docs, "Interim sources").
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(anchors: Vec<CertificateDer<'static>>, cluster: ClusterId) -> Option<Self> {
-        (!anchors.is_empty()).then_some(Self { anchors, cluster })
+    /// The bundle's `svc` plane (every CA whose SPKI digest is not `retired`), trust domain, cluster and generation.
+    ///
+    /// # Errors
+    /// The reason, when the plane leaves no CA or the cluster is not a `ClusterId`.
+    pub(crate) fn from_bundle(b: &VerifiedTrustBundle) -> Result<Self, &'static str> {
+        let retired = &b.content().retired;
+        // SEAM-13 INV-ID-12: a retired CA anchors nothing
+        let anchors: Vec<CertificateDer<'static>> = b
+            .plane(Plane::Svc)
+            .iter()
+            .filter(|c| cert_spki_sha256(c).is_some_and(|d| !retired.contains(&d)))
+            .map(|c| CertificateDer::from(c.clone()))
+            .collect();
+        if anchors.is_empty() {
+            return Err("the bundle names no usable svc issuing CA");
+        }
+        let cluster =
+            ClusterId::from_bytes(b.cluster_id()).map_err(|_| "the bundle's cluster_id")?;
+        Ok(Self {
+            anchors,
+            trust_domain: b.trust_domain().to_owned(),
+            cluster,
+            generation: b.generation(),
+        })
     }
 
-    /// §3.15 checks 1-3 for a client: the chain to an anchor at `now` with clientAuth, one identity URI, the `prod`
-    /// trust domain and this cluster.
-    fn verify(&self, chain: &[CertificateDer<'_>], now: UnixTime) -> Result<VerifiedLeaf, IdCode> {
+    /// §3.15 checks 1-3 for a client: the chain to an anchor at `now` with clientAuth, one identity URI, the bundle's
+    /// trust domain and cluster; a `dev-*` bundle only while `development`.
+    fn verify(
+        &self,
+        chain: &[CertificateDer<'_>],
+        now: UnixTime,
+        development: bool,
+    ) -> Result<VerifiedLeaf, IdCode> {
         let leaf = VerifiedLeaf::verify(chain, &self.anchors, now, LeafUsage::ClientAuth)?;
-        // SEAM-13 INV-ID-17: only the prod trust domain is accepted on agent.mgmt (§3.13.1 rule 1)
-        leaf.require_domain(PROD, self.cluster)?;
+        leaf.require_domain(&self.trust_domain, self.cluster)?;
+        // SEAM-13 INV-ID-17: a production node never accepts a dev-* credential (§3.13.1 rule 1)
+        if is_dev_trust_domain(&self.trust_domain) && !development {
+            return Err(IdCode::TrustDomainMismatch);
+        }
         Ok(leaf)
     }
 
-    /// The whole caller check of this route: a verified leaf of role `plugin-worker` with qualifier `cp-023`.
+    /// The whole caller check of this route: a verified leaf of role `plugin-worker` with qualifier `cp-023`, and what
+    /// the revocation step reads of it.
     pub(crate) fn admit_cp023(
         &self,
         chain: &[CertificateDer<'_>],
         now: UnixTime,
-    ) -> Result<(), IdCode> {
-        let leaf = self.verify(chain, now)?;
+        development: bool,
+    ) -> Result<AdmittedLeaf, IdCode> {
+        let leaf = self.verify(chain, now, development)?;
         let uri = leaf.uri();
         // SEAM-17 OD-MGT-08: cluster KmsAdmin comes from CP-023 only, so on agent.mgmt only its leaf reaches the E-23
         // route; any other role or qualifier, the node's own agent leaf included, is ID_ROLE_MISMATCH (SEAM-13
@@ -101,23 +148,29 @@ impl ServiceClientTrust {
         if uri.role() != ServiceRole::PluginWorker || uri.qualifier() != Some(CP023_QUALIFIER) {
             return Err(IdCode::RoleMismatch);
         }
-        Ok(())
+        let der = chain.first().ok_or(IdCode::CertChainInvalid)?;
+        Ok(AdmittedLeaf {
+            serial: nv_stx_identity::cert::leaf_serial(der).ok_or(IdCode::CertChainInvalid)?,
+            node: *uri.node().as_bytes(),
+            lineage: lineage_of(der),
+        })
     }
 }
 
 /// The handshake half of the SEAM-13 §3.13.1 service-client sub-profile on `agent.mgmt`: an OPTIONAL client
-/// certificate (human callers present none), which, when presented, must pass [`ServiceClientTrust`]'s checks 1-3.
-/// The role is the route's check, so a well-chained leaf of another role connects and is answered `ID_ROLE_MISMATCH`.
+/// certificate (human callers present none). Review L4 on #2233: the handshake checks only the certificate's
+/// `CertificateVerify` signature (the caller holds the key), never its chain, so a certificate that does not chain
+/// to the `svc` anchors (a browser's smartcard, a stray client) never fails the handshake for the other routes. The
+/// relay route runs every identity check itself ([`ServiceClientTrust::admit_cp023`]); no other route reads a client
+/// certificate.
 #[derive(Debug)]
 pub(crate) struct ServiceClientVerifier {
-    trust: ServiceClientTrust,
     algs: WebPkiSupportedAlgorithms,
 }
 
 impl ServiceClientVerifier {
-    pub(crate) fn new(trust: ServiceClientTrust) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            trust,
             algs: rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         }
     }
@@ -138,26 +191,13 @@ impl ClientCertVerifier for ServiceClientVerifier {
 
     fn verify_client_cert(
         &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        let chain: Vec<CertificateDer<'_>> = std::iter::once(end_entity.clone())
-            .chain(intermediates.iter().cloned())
-            .collect();
-        match self.trust.verify(&chain, now) {
-            Ok(_) => Ok(ClientCertVerified::assertion()),
-            Err(code) => {
-                tracing::info!(
-                    listener = "agent.mgmt",
-                    refusal = %code,
-                    "service client certificate refused at the handshake"
-                );
-                Err(Error::InvalidCertificate(
-                    CertificateError::ApplicationVerificationFailure,
-                ))
-            }
-        }
+        // review L4: the chain is the relay route's check (admit_cp023), never the handshake's; rustls still verifies
+        // the CertificateVerify signature with this certificate's key (verify_tls13_signature below)
+        Ok(ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -276,24 +316,143 @@ impl KmsScc for SupervisorScc {
     }
 }
 
+/// The revocation knowledge the route reads ([`LeafRevocation`]: `RevocationView` behind the feed client in
+/// production, [`source::HeldFeed`]).
+pub(crate) type RelayFeed = Arc<dyn LeafRevocation + Send + Sync>;
+
+/// The `0x8013` `trust_bundle_generation` floor, read only (the SEAM-19 owner's rule 2): `Some(0)` without a floor,
+/// `None` when the floor store cannot be read.
+pub(crate) type FloorRead = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 /// The relay this KMS card's agent serves: the service-client trust (`None`: no caller can be authenticated, so every
-/// caller is refused) and the SCC end.
+/// caller is refused), the revocation feed and its staleness bound (`None`: every caller is refused, stale), the floor
+/// read and the SCC end.
 pub(crate) struct KmsRelay {
     trust: Option<ServiceClientTrust>,
+    feed: Option<RelayFeed>,
+    max_staleness_ms: u64,
+    floor: FloorRead,
     scc: Arc<dyn KmsScc>,
+    /// The closed cause last logged ([`KmsRelay::closed_reason`] WARNs once per change).
+    warned: Mutex<Option<&'static str>>,
+}
+
+/// The readiness reasons of a closed relay (`data.reasons`, the SEAM-19 owner's rule 1), one per cause.
+pub(crate) mod reason {
+    /// `[identity.store]` absent, refused or unverifiable.
+    pub(crate) const STORE_UNAVAILABLE: &str = "kms_relay_identity_store_unavailable";
+    /// A `dev-*` bundle while the node is not in development (SEAM-13 INV-ID-17).
+    pub(crate) const DEV_BUNDLE_ON_PRODUCTION: &str = "kms_relay_dev_bundle_on_production_node";
+    /// The `0x8013` floor cannot be read.
+    pub(crate) const FLOOR_UNAVAILABLE: &str = "kms_relay_floor_unavailable";
+    /// The `0x8013` floor rose above the loaded bundle's generation after start.
+    pub(crate) const BUNDLE_BELOW_FLOOR: &str = "kms_relay_bundle_below_floor";
+    /// `[identity.feed]` absent, refused or not started.
+    pub(crate) const FEED_UNAVAILABLE: &str = "kms_relay_identity_feed_unavailable";
+    /// The feed holds no snapshot or is older than its bound.
+    pub(crate) const FEED_STALE: &str = "kms_relay_identity_feed_stale";
 }
 
 impl KmsRelay {
+    /// A relay with `trust`, no feed and no floor; [`KmsRelay::with_feed`] and [`KmsRelay::with_floor`] add them.
     pub(crate) fn new(trust: Option<ServiceClientTrust>, scc: Arc<dyn KmsScc>) -> Self {
-        Self { trust, scc }
+        Self {
+            trust,
+            feed: None,
+            max_staleness_ms: 0,
+            floor: Arc::new(|| Some(0)),
+            scc,
+            warned: Mutex::new(None),
+        }
+    }
+
+    /// This relay reading `feed`, fresh while its last message is at most `max_staleness_ms` old (§3.16 rule 3).
+    pub(crate) fn with_feed(mut self, feed: Option<RelayFeed>, max_staleness_ms: u64) -> Self {
+        self.feed = feed;
+        self.max_staleness_ms = max_staleness_ms;
+        self
+    }
+
+    /// This relay holding its bundle to `floor`.
+    pub(crate) fn with_floor(mut self, floor: FloorRead) -> Self {
+        self.floor = floor;
+        self
     }
 
     /// The handshake verifier `agent.mgmt` takes on this card; `None` without anchors (no client certificate is
     /// asked for).
     pub(crate) fn client_verifier(&self) -> Option<Arc<dyn ClientCertVerifier>> {
         self.trust
-            .clone()
-            .map(|t| Arc::new(ServiceClientVerifier::new(t)) as Arc<dyn ClientCertVerifier>)
+            .as_ref()
+            .map(|_| Arc::new(ServiceClientVerifier::new()) as Arc<dyn ClientCertVerifier>)
+    }
+
+    /// Why the relay refuses every caller now, on a node in development or not, as a stable readiness reason
+    /// ([`reason`]; `data.reasons`, the SEAM-19 owner's rule 1); `None` while it can admit CP-023. A change of cause is
+    /// logged once: a WARN naming the new cause, or an INFO when the relay opens.
+    pub(crate) fn closed_reason(&self, development: bool) -> Option<&'static str> {
+        let now = self.cause(development);
+        let mut last = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != now {
+            match now {
+                Some(cause) => tracing::warn!(
+                    cause,
+                    route = ADMIN_REQUESTS_PATH,
+                    "kms relay: closed, every caller is refused"
+                ),
+                None => tracing::info!(route = ADMIN_REQUESTS_PATH, "kms relay: open"),
+            }
+            *last = now;
+        }
+        now
+    }
+
+    /// [`KmsRelay::closed_reason`]'s cause, in the route's check order.
+    fn cause(&self, development: bool) -> Option<&'static str> {
+        let Some(trust) = &self.trust else {
+            return Some(reason::STORE_UNAVAILABLE);
+        };
+        if is_dev_trust_domain(&trust.trust_domain) && !development {
+            return Some(reason::DEV_BUNDLE_ON_PRODUCTION);
+        }
+        match (self.floor)() {
+            None => return Some(reason::FLOOR_UNAVAILABLE),
+            Some(f) if trust.generation < f => return Some(reason::BUNDLE_BELOW_FLOOR),
+            Some(_) => {}
+        }
+        match &self.feed {
+            None => Some(reason::FEED_UNAVAILABLE),
+            Some(f) if !f.is_fresh(source::wall_ms(), self.max_staleness_ms) => {
+                Some(reason::FEED_STALE)
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// The floor and revocation steps on an admitted leaf at `now_ms`, in that order.
+    fn current(
+        &self,
+        trust: &ServiceClientTrust,
+        leaf: &AdmittedLeaf,
+        now_ms: u64,
+    ) -> Result<(), ErrorCode> {
+        // SEAM-13 INV-ID-12: a bundle below the held trust_bundle_generation floor anchors nothing; read, never advanced
+        match (self.floor)() {
+            // the floor store is a dependency that may come back: a retryable 503, never a 500
+            None => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+            Some(f) if trust.generation < f => return Err(id::ID_FLOOR_ROLLBACK),
+            Some(_) => {}
+        }
+        // SEAM-13 INV-ID-10: no feed, or one not caught up, refuses (fail closed), never admits on old knowledge
+        let feed = self.feed.as_ref().ok_or(id::ID_REVOCATION_FEED_STALE)?;
+        if !feed.is_fresh(now_ms, self.max_staleness_ms) {
+            return Err(id::ID_REVOCATION_FEED_STALE);
+        }
+        // SEAM-13 INV-ID-11: a revoked serial, node or admission lineage never reaches the KMS (§3.13.1 rule 1)
+        if feed.revokes_leaf(&leaf.serial, &leaf.node, &leaf.lineage) {
+            return Err(id::ID_ADMISSION_REVOKED);
+        }
+        Ok(())
     }
 }
 
@@ -302,26 +461,45 @@ pub(crate) fn is_route(head: &Head) -> bool {
     head.method == "POST" && head.target == ADMIN_REQUESTS_PATH
 }
 
-/// Serves one request of a caller whose TLS chain is `peer` (module docs).
+/// Serves one request of a caller whose TLS chain is `peer` on a node in development or not (module docs).
 pub(crate) async fn route<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
     peer: Option<&[CertificateDer<'static>]>,
+    development: bool,
     relay: &Arc<KmsRelay>,
 ) -> Answer {
+    // a change of closed cause is logged once, whoever asks first (readiness or a caller)
+    let _ = relay.closed_reason(development);
     // the caller first, before a byte of the body: CP-023's svc leaf only (SEAM-13 §3.13.1 rule 2)
+    let now_ms = source::wall_ms();
+    let now = UnixTime::since_unix_epoch(Duration::from_millis(now_ms));
     let admitted = match (&relay.trust, peer) {
-        (Some(trust), Some(chain)) => trust.admit_cp023(chain, UnixTime::now()),
+        (Some(trust), Some(chain)) => trust
+            .admit_cp023(chain, now, development)
+            .map(|leaf| (trust, leaf)),
         // no anchors, or no client certificate (a session or token caller): never this route's caller
         _ => Err(IdCode::RoleMismatch),
     };
-    if let Err(code) = admitted {
+    let (trust, leaf) = match admitted {
+        Ok(a) => a,
+        Err(code) => {
+            tracing::info!(
+                route = ADMIN_REQUESTS_PATH,
+                refusal = %code,
+                "kms relay: caller refused"
+            );
+            return Answer::Refused(Refusal::problem(id::ID_ROLE_MISMATCH));
+        }
+    };
+    // then the bundle's floor and the revocation feed, still before a byte of the body
+    if let Err(code) = relay.current(trust, &leaf, now_ms) {
         tracing::info!(
             route = ADMIN_REQUESTS_PATH,
             refusal = %code,
             "kms relay: caller refused"
         );
-        return Answer::Refused(Refusal::problem(id::ID_ROLE_MISMATCH));
+        return Answer::Refused(Refusal::problem(code));
     }
     // The KmsAdminRequest bound (SEAM-22 MAX_REQUEST), by Content-Length, before a byte is read or anything is relayed
     let body = match read_body(s, &head, MAX_REQUEST).await {
@@ -346,6 +524,8 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
         Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
     }
 }
+
+pub(crate) mod source;
 
 #[cfg(test)]
 mod tests;

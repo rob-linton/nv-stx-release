@@ -5,6 +5,9 @@
 //! without a restart loop on any error (§3.12 startup step 2). Every table has a closed key set, so an unknown key is
 //! refused with its exact dotted path, and mode, development epoch, `[enrollment]` and console settings can never be
 //! set here (they are simply not keys of this schema).
+//!
+//! The one exception is `[identity]` ([`identity`], S4.17): nothing under it fails the parse. Its refusals are held in
+//! [`NodeBootstrap::identity`] and close only the KMS relay it feeds (the SEAM-19 owner's rule 1, 13 November 2026).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,6 +17,12 @@ use std::num::{NonZeroU32, NonZeroU64};
 use toml::{Table, Value};
 
 use crate::layering::{ConfigValue, KeyPath};
+
+pub mod identity;
+
+pub use identity::{
+    FeedVoter, IDENTITY_KEYS, Identity, IdentityFeed, IdentityInput, IdentityStore,
+};
 
 /// The schema tag every bootstrap file names first.
 pub const SCHEMA: &str = "nv-stx.node-bootstrap.v1";
@@ -52,6 +61,8 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
             "development",
             "time",
             "providers",
+            // S4.17: its own key sets are IDENTITY_KEYS, checked without failing the parse
+            "identity",
         ],
     ),
     // `power-domain` is the MVP §11 example key kept verbatim, the one exception to snake_case (SEAM-19 §3.10)
@@ -265,6 +276,8 @@ pub struct NodeBootstrap {
     pub time: TimeOwnership,
     /// The provider processes the agent hosts (interim; replaced by the system installation record).
     pub providers: Providers,
+    /// `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused; never a parse failure.
+    pub identity: Identity,
 }
 
 /// `[providers]` (interim, S1.18 slice 1, nv-stx-59's ruling Q2; replaced by the system installation record). An
@@ -533,6 +546,9 @@ impl NodeBootstrap {
             },
         };
 
+        // S4.17, the SEAM-19 owner's rule 1: [identity] never fails the parse (identity module docs)
+        let identity = identity::parse(&root);
+
         Ok(Self {
             instance_id,
             topology,
@@ -541,11 +557,13 @@ impl NodeBootstrap {
             development,
             time,
             providers,
+            identity,
         })
     }
 
     /// The L3 layer input (SEAM-19 §3.10): every configuration key this file set or defaulted, at its
     /// [`DECLARED_KEYS`] path (`schema` is the format tag, not a key). Absent topology tags are absent here too.
+    /// `[identity]` is not in it yet: its keys have no layer registry row (owed with their SEAM-19 rows).
     pub fn layer_values(&self) -> BTreeMap<KeyPath, ConfigValue> {
         let mut out = BTreeMap::new();
         let mut put = |path: &str, v: ConfigValue| {

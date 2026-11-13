@@ -284,6 +284,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             restriction: b.restriction,
             version_selected: false,
             bypass_requested: false,
+            windows: None,
         };
         // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe.
         // nv-stx2's card profile (10 November 2026: two serial reads per key, 41.6 ms): the entries share the PutObject
@@ -297,6 +298,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             b.ev,
             bucket,
             Some(key),
+            &nv_stx_metadata::lb_adapter::FolderChain::default(),
         )
         .await
         .map_err(refused)?;

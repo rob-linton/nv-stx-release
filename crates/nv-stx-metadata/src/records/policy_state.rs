@@ -90,6 +90,12 @@ pub struct BucketRecord {
     pub state: i32,
     #[prost(bytes = "vec", tag = "10")]
     pub context: Vec<u8>,
+    /// S4.7 (XO ruling with the SEAM-03 owner, 13 November 2026): the bucket has had a FolderSecurity `0x40` record.
+    /// Absent is false. Set true in the same CP-019 transaction as the bucket's first folder create, never cleared in
+    /// v1 (deleting the last folder leaves it true). `ReadPolicyState` reads folders only when it is true, so a bucket
+    /// that never had a folder pays no folder read. Not a BucketContext input.
+    #[prost(bool, tag = "11")]
+    pub folders_ever: bool,
     /// S4.6 Object Lock slice 2 (owner rulings of nv-stx5 and nv-stx, 10 November 2026): empty (absent), or exactly one
     /// SEAM-02 `ProviderAttachment`, the version-lifecycle provider's Object Lock configuration, which MD never
     /// interprets. Present means the bucket is lock-enabled. Not a BucketContext input (R14's context checks ignore it).
