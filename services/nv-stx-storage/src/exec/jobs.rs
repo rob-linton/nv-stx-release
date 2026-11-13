@@ -5,7 +5,8 @@
 //! - [`Jobs::claim`]: the leaderless conditional claim (OD-EXT-13 default (a)): a `queued` job, a `retryable` one that
 //!   is due, or a leased one whose lease ended more than [`SKEW_MS`] ago (takeover) becomes `leased` to this holder,
 //!   with `fence + 1`, one more attempt and a lease of [`LEASE_MS`]. A live lease held by anyone refuses the claim;
-//! - [`Jobs::heartbeat`] (the worker accepted the invocation: `leased` to `running`), [`Jobs::checkpoint`] (the
+//! - [`Jobs::heartbeat`] (the worker accepted the invocation: `leased` to `running`; slice 5: a running job's lease is
+//!   written at most once per [`RENEW_MIN_MS`], a sooner heartbeat is checked on a read only), [`Jobs::checkpoint`] (the
 //!   holder's progress, at most 4 KiB) and [`Jobs::finish`] (`succeeded`, or `retryable` and due again) each act only
 //!   under the lease they name: the same holder, the same fence, and a lease that has not expired. Anything else is a
 //!   resumed job whose lease is gone, refused explicitly and with nothing written (SEAM-16 §3.18.1, MVP §6 L405).
@@ -40,6 +41,10 @@ use crate::stamp::StampClock;
 pub(crate) const LEASE_MS: u64 = 60_000;
 /// SEAM-16 §3.18.2: a lapsed lease is taken over only 5 s after it ended (clock skew allowance).
 pub(crate) const SKEW_MS: u64 = 5_000;
+/// S3.4 slice 5 (XO Q3: a hostile heartbeat flood stays bounded): a running job's lease is written again at most once
+/// per 5 s. A heartbeat sooner than that is checked on a read of the durable record and writes nothing; the worker's
+/// 15 s cadence (`HEARTBEAT_INTERVAL`) always renews. [DESIGN] interim value, well inside [`LEASE_MS`].
+pub(crate) const RENEW_MIN_MS: u64 = 5_000;
 /// The PublicationMarker key of a job step's commit.
 const MARKER_KEY: &[u8] = b"ext-job";
 
@@ -305,6 +310,11 @@ impl Jobs {
     }
 
     /// The holder is working under `lease`: the job is `running` and its lease runs [`LEASE_MS`] from now.
+    ///
+    /// Slice 5 (XO Q3): a running job renewed less than [`RENEW_MIN_MS`] ago is not written again. The heartbeat is
+    /// checked on a read of the durable record (holder, fence, expiry, state and binding generation, as on every
+    /// step), so a fenced worker is still refused, and a worker heartbeating in a tight loop costs reads only: at most
+    /// one write per job per [`RENEW_MIN_MS`].
     pub(crate) async fn heartbeat<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -313,6 +323,14 @@ impl Jobs {
         lease: &Lease,
     ) -> Result<(), NvStxError> {
         let holder = self.holder;
+        if let Some(b) = self.read(md, scope, lease.job).await? {
+            let now = self.now()?;
+            let renewed_recently =
+                b.lease_expires_ms.saturating_sub(now) > LEASE_MS.saturating_sub(RENEW_MIN_MS);
+            if b.job_state() == Some(JobState::Running) && renewed_recently {
+                return held(&b, &holder, lease, now);
+            }
+        }
         self.step(md, scope, bucket, lease.job, |b, now| {
             held(b, &holder, lease, now)?;
             b.state = u32::from(JobState::Running.code());

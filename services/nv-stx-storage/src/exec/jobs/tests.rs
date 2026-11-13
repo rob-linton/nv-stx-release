@@ -290,6 +290,72 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
     fenced_code(block_on(old.rebind(&mem, &s, bucket(), u, &BD, 1)));
 }
 
+/// Slice 5 (XO Q3, owed since slice 1): DENY a hostile heartbeat flood. A worker heartbeating a running job in a tight
+/// loop gets answers from reads of the durable record: the coordinator writes the job at most once per `RENEW_MIN_MS`,
+/// and a worker whose lease moved on is still refused inside that window. ALLOW: the worker's 15 s cadence renews
+/// the lease every time.
+#[test]
+fn a_heartbeat_flood_writes_the_job_at_most_once_per_renew_interval() {
+    static NOW: AtomicU64 = AtomicU64::new(13_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let w = Jobs::with_holder(A, now);
+    let j = block_on(w.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let lease = block_on(w.claim(&mem, &s, bucket(), j)).unwrap();
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap(); // leased -> running: written
+    assert_eq!(job(&mem, &s, j).job_state(), Some(JobState::Running));
+    let renewed = job(&mem, &s, j);
+    let _ = (mem.counts(), mem.locked_rollbacks());
+
+    // DENY: 10,000 heartbeats inside one interval write nothing
+    for _ in 0..10_000 {
+        block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    }
+    NOW.fetch_add(RENEW_MIN_MS - 1, Ordering::SeqCst);
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    let (_, commits, _) = mem.counts();
+    assert_eq!(
+        commits, 0,
+        "a flood inside the renew interval commits nothing"
+    );
+    assert_eq!(job(&mem, &s, j), renewed, "and the record is unchanged");
+    assert_eq!(mem.locked_rollbacks(), 0, "and takes no lock");
+
+    // ALLOW: the next heartbeat after the interval renews, once; the worker's 15 s cadence renews every time
+    NOW.fetch_add(1, Ordering::SeqCst);
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+    assert_eq!(mem.counts().1, 1, "one write per interval");
+    assert_eq!(job(&mem, &s, j).lease_expires_ms, now() + LEASE_MS);
+    for _ in 0..3 {
+        NOW.fetch_add(15_000, Ordering::SeqCst);
+        block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+        assert_eq!(job(&mem, &s, j).lease_expires_ms, now() + LEASE_MS);
+    }
+    assert_eq!(mem.counts().1, 3);
+
+    // DENY: inside the read-only window (the job running, just renewed), a lease the record does not name is refused
+    // by the read check, with nothing written: another fence, another holder
+    let forged = Lease {
+        fence: lease.fence + 7,
+        ..lease
+    };
+    fenced_code(block_on(w.heartbeat(&mem, &s, bucket(), &forged)));
+    fenced_code(block_on(Jobs::with_holder(B, now).heartbeat(
+        &mem,
+        &s,
+        bucket(),
+        &lease,
+    )));
+    assert_eq!(mem.counts().1, 0, "refused on the read, nothing committed");
+    // and once the job is cancelled (fenced), the worker's own lease is refused too
+    block_on(Jobs::with_holder(B, now).cancel(&mem, &s, bucket(), j)).unwrap();
+    fenced_code(block_on(w.heartbeat(&mem, &s, bucket(), &lease)));
+}
+
 /// Slice 4: a refusal for good ends the job `dead-letter` at once with its code as the recorded outcome (never
 /// retried, off the queue); a retry past `max_attempts` (5) dead-letters too, keeping the last failure's code. DENY: an
 /// outcome that is not a code name is refused before anything is written.
