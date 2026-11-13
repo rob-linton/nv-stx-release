@@ -164,3 +164,49 @@ fn deny_version_zero_or_no_defaults_is_refused() {
     };
     assert!(refused(&no_defaults));
 }
+
+/// KMS 2e (ii-a1), nv-stx5's ask: the forwarded default decodes through this codec. Allow: a selected default and an
+/// explicit none decode to themselves. Deny: garbage, a non-canonical encoding (a trailing unknown field, a repeated
+/// field), and every default the record's own rules refuse (the same edits `check` refuses, unset kind).
+#[test]
+fn a_forwarded_default_decodes_only_through_the_record_rules() {
+    use prost::Message;
+    let sel = selected_default([0x0C; 16]);
+    assert_eq!(
+        decode_encryption_default(&sel.encode_to_vec()).unwrap(),
+        sel
+    );
+    let none = EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..EncryptionDefaultBody::default()
+    };
+    assert_eq!(
+        decode_encryption_default(&none.encode_to_vec()).unwrap(),
+        none
+    );
+    let malformed = |b: &[u8]| {
+        matches!(
+            decode_encryption_default(b),
+            Err(MdCodecError::ValueMalformed(_))
+        )
+    };
+    assert!(malformed(&[0xff, 0xff, 0xff]));
+    // field 99, varint 1: decodes in prost (unknown fields are skipped) but is not canonical
+    let mut unknown = sel.encode_to_vec();
+    unknown.extend_from_slice(&[0x98, 0x06, 0x01]);
+    assert!(malformed(&unknown));
+    // kind written twice: the last wins on decode, so the re-encode differs
+    let mut twice = vec![0x08, 0x02];
+    twice.extend_from_slice(&sel.encode_to_vec());
+    assert!(malformed(&twice));
+    assert!(malformed(&EncryptionDefaultBody::default().encode_to_vec()));
+    let mut no_provider = sel.clone();
+    no_provider.provider = None;
+    assert!(malformed(&no_provider.encode_to_vec()));
+    let mut half_none = none.clone();
+    half_none.suite_code = 0x0202;
+    assert!(malformed(&half_none.encode_to_vec()));
+    let mut no_sd = sel;
+    no_sd.security_domain_id.clear();
+    assert!(malformed(&no_sd.encode_to_vec()));
+}
