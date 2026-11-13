@@ -1,7 +1,8 @@
-//! The package trust policy (SEAM-19 §3.15, host journal record 0x8011; `schemas/formats/trust-policy.v1.schema.json`).
+//! The package trust policy (SEAM-19 §3.15, host journal record 0x8011; `schemas/formats/trust-policy.v1.schema.json`),
+//! and the trust-root-signed timestamp envelope its `freshness` block comes from ([`verify_trust_timestamp`]).
 
 use crate::digest::{ArtifactDigest, parse_artifact_digest, sha256};
-use crate::dsse::b64_decode;
+use crate::dsse::{Envelope, b64_decode, pae, verify_signature};
 use crate::manifest::{ArtifactKind, ExecutionClass, key_id_ok, name_ok, publisher_id_ok};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -63,7 +64,7 @@ pub struct BuilderRule {
     pub allowed_source_repos: Vec<String>,
 }
 
-/// The last accepted trust timestamp (its trust-root signature was checked by the trust route).
+/// The last accepted trust timestamp (its trust-root signature is checked by [`verify_trust_timestamp`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FreshnessState {
     pub sequence: u64,
@@ -287,14 +288,7 @@ impl TrustPolicy {
             });
         }
         let f = raw.freshness;
-        let revoked_digests = f
-            .revoked_digests
-            .iter()
-            .map(|d| {
-                parse_artifact_digest(d)
-                    .ok_or_else(|| PolicyInvalid(format!("revoked digest {d:?}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let revoked_digests = revoked_digests(&f.revoked_digests)?;
         if !f.revoked_keys.iter().all(|k| key_id_ok(k))
             || !raw.anti_rollback.keys().all(|k| name_ok(k))
         {
@@ -328,5 +322,292 @@ impl TrustPolicy {
     /// Whether `key_id` may be admitted under this policy (INV-DEP-52).
     pub(crate) fn admits_key_id(&self, key_id: &str) -> bool {
         self.policy_class == PolicyClass::Fixture || !key_id.starts_with("fixture-")
+    }
+}
+
+/// The parsed `revoked_digests` of a freshness block or a trust timestamp.
+fn revoked_digests(list: &[String]) -> Result<Vec<ArtifactDigest>, PolicyInvalid> {
+    list.iter()
+        .map(|d| {
+            parse_artifact_digest(d).ok_or_else(|| PolicyInvalid(format!("revoked digest {d:?}")))
+        })
+        .collect()
+}
+
+/// The DSSE `payloadType` of a trust timestamp (SEAM-19 §3.15; `tools/signing/nvx-sign.py` `TIMESTAMP_TYPE`).
+pub const TRUST_TIMESTAMP_TYPE: &str = "application/vnd.nv-stx.trust-timestamp.v1+json";
+/// The `schema` of a trust timestamp's signed body.
+pub const TRUST_TIMESTAMP_SCHEMA: &str = "nv-stx.trust-timestamp.v1";
+/// The most signatures a timestamp envelope carries (the DSSE envelope schema's bound).
+const MAX_TIMESTAMP_SIGNATURES: usize = 8;
+/// The largest base64 payload or signature text taken (the DSSE envelope schema's bound).
+const MAX_TIMESTAMP_FIELD: usize = 65_536;
+
+/// Why a trust timestamp envelope was refused. Each variant is a refusal; none is ever skipped into acceptance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimestampError {
+    /// Not one strict I-JSON DSSE envelope `{payloadType, payload, signatures}` with standard base64 fields and
+    /// 1..=8 signatures.
+    Envelope,
+    /// `payloadType` is not [`TRUST_TIMESTAMP_TYPE`].
+    PayloadType,
+    /// A signature names a key that is not one of the roots, uses an algorithm this version never admits, or does not
+    /// verify over the PAE of the payload.
+    Signature,
+    /// The signed body is not a `nv-stx.trust-timestamp.v1` document (unknown members refused).
+    Payload,
+}
+
+impl TimestampError {
+    /// A stable word for logs (never the envelope's bytes).
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Envelope => "envelope",
+            Self::PayloadType => "payload_type",
+            Self::Signature => "signature",
+            Self::Payload => "payload",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimestamp {
+    schema: String,
+    sequence: u64,
+    issued_at_s: u64,
+    expires_at_s: u64,
+    revoked_digests: Vec<String>,
+    revoked_keys: Vec<String>,
+    min_security_version: BTreeMap<String, u32>,
+}
+
+/// Verifies a trust timestamp envelope (`application/vnd.nv-stx.trust-timestamp.v1+json`, SEAM-19 §3.15) against
+/// `roots` and returns the [`FreshnessState`] it signs.
+///
+/// The envelope is strict I-JSON DSSE whose `payloadType` is exactly [`TRUST_TIMESTAMP_TYPE`]. EVERY signature must
+/// name one of `roots` by `keyid` and verify over `PAE(payloadType, payload)`: a signature by an unknown key, an
+/// ML-DSA-65 root (never admitted in this version) or a bad signature refuses the whole envelope, so at least one root
+/// signature verifies and none is skipped. The body is `{schema, sequence, issued_at_s, expires_at_s,
+/// revoked_digests[], revoked_keys[], min_security_version{}}` with unknown members refused, `sequence` ≥ 1, each
+/// digest an artifact digest and each revoked key a key ID, as the policy's own `freshness` block.
+///
+/// # Errors
+/// [`TimestampError`], naming the first rule the envelope breaks.
+pub fn verify_trust_timestamp(
+    envelope: &[u8],
+    roots: &[TrustKeyRef],
+) -> Result<FreshnessState, TimestampError> {
+    let v = crate::json::parse_strict(envelope, false).map_err(|_| TimestampError::Envelope)?;
+    let env: Envelope = serde_json::from_value(v).map_err(|_| TimestampError::Envelope)?;
+    if env.payload_type != TRUST_TIMESTAMP_TYPE {
+        return Err(TimestampError::PayloadType);
+    }
+    if env.payload.len() > MAX_TIMESTAMP_FIELD
+        || env.signatures.is_empty()
+        || env.signatures.len() > MAX_TIMESTAMP_SIGNATURES
+    {
+        return Err(TimestampError::Envelope);
+    }
+    let body = b64_decode(&env.payload).ok_or(TimestampError::Envelope)?;
+    let msg = pae(TRUST_TIMESTAMP_TYPE, &body);
+    for s in &env.signatures {
+        if s.sig.len() > MAX_TIMESTAMP_FIELD {
+            return Err(TimestampError::Envelope);
+        }
+        let sig = b64_decode(&s.sig).ok_or(TimestampError::Envelope)?;
+        let root = roots
+            .iter()
+            .find(|r| r.key_id == s.keyid)
+            .ok_or(TimestampError::Signature)?;
+        if verify_signature(root, &msg, &sig) != Some(true) {
+            return Err(TimestampError::Signature);
+        }
+    }
+    let v = crate::json::parse_strict(&body, false).map_err(|_| TimestampError::Payload)?;
+    let raw: RawTimestamp = serde_json::from_value(v).map_err(|_| TimestampError::Payload)?;
+    if raw.schema != TRUST_TIMESTAMP_SCHEMA
+        || raw.sequence == 0
+        || !raw.revoked_keys.iter().all(|k| key_id_ok(k))
+    {
+        return Err(TimestampError::Payload);
+    }
+    let revoked_digests =
+        revoked_digests(&raw.revoked_digests).map_err(|_| TimestampError::Payload)?;
+    Ok(FreshnessState {
+        sequence: raw.sequence,
+        issued_at_s: raw.issued_at_s,
+        expires_at_s: raw.expires_at_s,
+        revoked_digests,
+        revoked_keys: raw.revoked_keys,
+        min_security_version: raw.min_security_version,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsse::{EnvelopeSignature, RELEASE_STATEMENT_TYPE, b64_encode};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+
+    const POLICY: &[u8] = include_bytes!("../../../packaging/trust/pre-release.trust-policy.json");
+    const TIMESTAMP: &[u8] =
+        include_bytes!("../../../packaging/trust/pre-release-trust-timestamp-1.dsse.json");
+
+    fn shipped() -> (TrustPolicy, Envelope) {
+        let p = TrustPolicy::from_json(POLICY).expect("the shipped pre-release policy");
+        let env = serde_json::from_slice(TIMESTAMP).expect("the shipped envelope");
+        (p, env)
+    }
+
+    /// A test root (no secret: derived from a fixed label) and its key reference under `key_id`.
+    fn test_root(key_id: &str) -> (Ed25519KeyPair, TrustKeyRef) {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&sha256(b"trust timestamp test root"))
+            .expect("seed");
+        let public_key = kp.public_key().as_ref().to_vec();
+        let fingerprint = sha256(&public_key);
+        let k = TrustKeyRef {
+            key_id: key_id.to_owned(),
+            alg: SigAlg::Ed25519,
+            public_key,
+            fingerprint,
+        };
+        (kp, k)
+    }
+
+    /// The envelope of `body` under `payload_type`, signed by `kp` as `keyid`.
+    fn signed(payload_type: &str, body: &[u8], keyid: &str, kp: &Ed25519KeyPair) -> Vec<u8> {
+        let sig = kp.sign(&pae(payload_type, body));
+        serde_json::to_vec(&Envelope {
+            payload_type: payload_type.to_owned(),
+            payload: b64_encode(body),
+            signatures: vec![EnvelopeSignature {
+                keyid: keyid.to_owned(),
+                sig: b64_encode(sig.as_ref()),
+            }],
+        })
+        .expect("envelope JSON")
+    }
+
+    fn body_of(env: &Envelope) -> Vec<u8> {
+        b64_decode(&env.payload).expect("payload")
+    }
+
+    #[test]
+    fn the_shipped_timestamp_verifies_under_its_policy_roots_and_equals_its_freshness() {
+        let (p, _) = shipped();
+        assert_eq!(verify_trust_timestamp(TIMESTAMP, &p.roots), Ok(p.freshness));
+    }
+
+    #[test]
+    fn a_payload_with_one_byte_changed_is_refused() {
+        let (p, mut env) = shipped();
+        let mut body = body_of(&env);
+        // `"sequence":1` -> `"sequence":2`: the last digit of the body
+        let at = body.iter().rposition(|b| *b == b'1').expect("a 1");
+        *body.get_mut(at).unwrap() = b'2';
+        env.payload = b64_encode(&body);
+        let bytes = serde_json::to_vec(&env).unwrap();
+        assert_eq!(
+            verify_trust_timestamp(&bytes, &p.roots),
+            Err(TimestampError::Signature)
+        );
+    }
+
+    #[test]
+    fn a_wrong_payload_type_is_refused() {
+        let (p, mut env) = shipped();
+        env.payload_type = RELEASE_STATEMENT_TYPE.to_owned();
+        let bytes = serde_json::to_vec(&env).unwrap();
+        assert_eq!(
+            verify_trust_timestamp(&bytes, &p.roots),
+            Err(TimestampError::PayloadType)
+        );
+        // the same body re-signed by a root under the wrong type is refused as well
+        let (kp, k) = test_root("test-root-1");
+        let other = signed(RELEASE_STATEMENT_TYPE, &body_of(&env), "test-root-1", &kp);
+        assert_eq!(
+            verify_trust_timestamp(&other, &[k]),
+            Err(TimestampError::PayloadType)
+        );
+    }
+
+    #[test]
+    fn a_signature_by_a_key_not_in_roots_is_refused() {
+        let (p, env) = shipped();
+        let body = body_of(&env);
+        let (kp, k) = test_root("test-root-1");
+        // DENY: an unknown keyid, and a root's keyid over another key's signature
+        for keyid in ["test-root-1", p.roots.first().unwrap().key_id.as_str()] {
+            let forged = signed(TRUST_TIMESTAMP_TYPE, &body, keyid, &kp);
+            assert_eq!(
+                verify_trust_timestamp(&forged, &p.roots),
+                Err(TimestampError::Signature),
+                "{keyid}"
+            );
+        }
+        // DENY: a valid root signature beside an unknown one is not skipped into acceptance
+        let mut both = env.clone();
+        both.signatures.push(EnvelopeSignature {
+            keyid: "test-root-1".to_owned(),
+            sig: b64_encode(kp.sign(&pae(TRUST_TIMESTAMP_TYPE, &body)).as_ref()),
+        });
+        assert_eq!(
+            verify_trust_timestamp(&serde_json::to_vec(&both).unwrap(), &p.roots),
+            Err(TimestampError::Signature)
+        );
+        // ALLOW: the same envelope verifies once that key is a root
+        let ok = signed(TRUST_TIMESTAMP_TYPE, &body, "test-root-1", &kp);
+        assert_eq!(verify_trust_timestamp(&ok, &[k]), Ok(p.freshness));
+    }
+
+    #[test]
+    fn a_root_signed_body_that_is_not_a_timestamp_is_refused() {
+        let (kp, k) = test_root("test-root-1");
+        let roots = [k];
+        let good = br#"{"expires_at_s":20,"issued_at_s":10,"min_security_version":{},"revoked_digests":[],"revoked_keys":[],"schema":"nv-stx.trust-timestamp.v1","sequence":2}"#;
+        let ok = signed(TRUST_TIMESTAMP_TYPE, good, "test-root-1", &kp);
+        assert_eq!(
+            verify_trust_timestamp(&ok, &roots).map(|f| (f.sequence, f.issued_at_s)),
+            Ok((2, 10))
+        );
+        let text = std::str::from_utf8(good).unwrap();
+        for bad in [
+            text.replace("\"sequence\":2", "\"sequence\":2,\"extra\":1"),
+            text.replace("\"sequence\":2", "\"sequence\":0"),
+            text.replace("trust-timestamp.v1", "trust-policy.v1"),
+            text.replace(
+                "\"revoked_digests\":[]",
+                "\"revoked_digests\":[\"sha256:00\"]",
+            ),
+            text.replace(",\"sequence\":2", ""),
+        ] {
+            let env = signed(TRUST_TIMESTAMP_TYPE, bad.as_bytes(), "test-root-1", &kp);
+            assert_eq!(
+                verify_trust_timestamp(&env, &roots),
+                Err(TimestampError::Payload),
+                "{bad}"
+            );
+        }
+        // not an envelope at all, an envelope with no signature, and one with an unknown member
+        let with = |k: &str, v: serde_json::Value| {
+            let mut e: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&ok).unwrap();
+            e.insert(k.to_owned(), v);
+            e
+        };
+        let none = with("signatures", serde_json::json!([]));
+        let extra = with("x", serde_json::json!(1));
+        for bad in [
+            b"not json".to_vec(),
+            serde_json::to_vec(&none).unwrap(),
+            serde_json::to_vec(&extra).unwrap(),
+        ] {
+            assert_eq!(
+                verify_trust_timestamp(&bad, &roots),
+                Err(TimestampError::Envelope)
+            );
+        }
     }
 }
