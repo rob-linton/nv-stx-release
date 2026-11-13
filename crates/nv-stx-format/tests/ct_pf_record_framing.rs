@@ -648,3 +648,125 @@ mod recycling {
         assert!(!recycled.owns_record(&twice));
     }
 }
+
+/// q79 C1: the CHUNK_LINK TLV (0x000A) on a chunked one-sync body's link records.
+mod chunk_link {
+    use super::*;
+
+    fn link_tlv(value: Vec<u8>, flags: u16) -> Tlv {
+        Tlv {
+            typ: 0x000A,
+            flags,
+            value,
+        }
+    }
+
+    /// A chunk-1 link value naming its `prev` and one earlier record, from the codec.
+    #[cfg(feature = "object-meta")]
+    fn link_value() -> Vec<u8> {
+        use nv_stx_format::locator::RecordLocatorV1;
+        use nv_stx_format::object_meta::{ChunkLink, MetaEarlierRecord};
+        let e = |tag: u8| MetaEarlierRecord {
+            record_id: [tag; 16],
+            locator: RecordLocatorV1 {
+                span_len: 4096,
+                offset: 65536,
+                segment_generation: 1,
+                pool_id: [1; 16],
+                allocation_id: [2; 16],
+                segment_id: [3; 16],
+                prefix_crc: 7,
+            },
+            sha256: [tag; 32],
+        };
+        ChunkLink {
+            chunk_index: 1,
+            commit_id: [0x31; 16],
+            manifest_id: [0x32; 16],
+            prev: Some(e(0x50)),
+            earlier: vec![e(0x51)],
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// The same shape built by hand (magic, version 1, one entry, chunk 1, IDs, two entries' worth of bytes): a reader
+    /// without the feature refuses the TLV before it looks at the value.
+    #[cfg(not(feature = "object-meta"))]
+    fn link_value() -> Vec<u8> {
+        let mut v = b"NVXCLINK".to_vec();
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&[0x31; 32]);
+        v.extend_from_slice(&[0x44; 256]);
+        v
+    }
+
+    /// DENY: a reader built without `object-meta` refuses a link record as an unknown critical TLV
+    /// (`PF_FORMAT_UNSUPPORTED`, INV-PF-04), so it never reads one as plain data.
+    #[cfg(not(feature = "object-meta"))]
+    #[test]
+    fn without_the_feature_a_link_record_is_an_unknown_critical_tlv() {
+        let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+            .unwrap();
+        let mut h = d.header.clone();
+        h.tlvs
+            .push(link_tlv(link_value(), TLV_CRITICAL | TLV_IN_AAD));
+        let e = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap_err();
+        assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED");
+    }
+
+    /// ALLOW: a data record with one CHUNK_LINK round-trips, CRC-covered. DENY: a link that is not critical, not in the
+    /// AAD, shorter than its fixed part or over its bound, duplicated, beside OBJECT_META or on a manifest page is
+    /// refused (`PF_FORMAT_UNSUPPORTED`).
+    #[cfg(feature = "object-meta")]
+    #[test]
+    fn a_link_record_round_trips_and_every_misplaced_or_malformed_link_is_refused() {
+        use nv_stx_format::object_meta::{
+            CHUNK_LINK_FIXED, ChunkLink, MAX_CHUNK_LINK_LEN, TLV_OBJECT_META,
+        };
+        let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+            .unwrap();
+        assert_eq!(d.header.kind, RecordKind::DataChunk);
+        let both = TLV_CRITICAL | TLV_IN_AAD;
+        let mut h = d.header.clone();
+        h.tlvs.push(link_tlv(link_value(), both));
+        let (enc, crc) = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap();
+        let back = decode_record_prefix(&enc, &V1Codes, DecodeOptions::default()).unwrap();
+        assert_eq!(back.header, h);
+        let l = ChunkLink::decode(&back.header.tlvs.last().unwrap().value).unwrap();
+        assert_eq!((l.chunk_index, l.earlier.len()), (1, 1));
+        let mut other = h.clone();
+        other.tlvs.last_mut().unwrap().value[12] = 2;
+        let (_, crc2) = encode_record_prefix(&other, &d.block_crcs, &V1Codes).unwrap();
+        assert_ne!(crc, crc2, "the link is inside the CRC-covered prefix");
+        let refused = |b: &RecordHeaderV1, why: &str| {
+            let e = encode_record_prefix(b, &d.block_crcs, &V1Codes).unwrap_err();
+            assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED", "{why}");
+        };
+        for (why, bad) in [
+            ("not critical", link_tlv(link_value(), TLV_IN_AAD)),
+            ("not in the AAD", link_tlv(link_value(), TLV_CRITICAL)),
+            ("short", link_tlv(vec![1; CHUNK_LINK_FIXED - 1], both)),
+            ("over", link_tlv(vec![1; MAX_CHUNK_LINK_LEN + 1], both)),
+        ] {
+            let mut b = d.header.clone();
+            b.tlvs.push(bad);
+            refused(&b, why);
+        }
+        let mut dup = h.clone();
+        dup.tlvs.push(link_tlv(link_value(), both));
+        refused(&dup, "duplicate");
+        let mut beside = h.clone();
+        beside.tlvs.push(Tlv {
+            typ: TLV_OBJECT_META,
+            flags: both,
+            value: vec![1; 200],
+        });
+        refused(&beside, "beside OBJECT_META");
+        let mut page = h;
+        page.kind = RecordKind::ManifestPage;
+        refused(&page, "on a manifest page");
+    }
+}

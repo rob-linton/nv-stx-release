@@ -4,10 +4,11 @@
 //! Under rt=4 PUT/GET load the host reclaimed directly (allocstall, pgscan_direct) while every GET read its segment
 //! through the page cache. Three storage keys select the I/O, per pool ([`DataIo`]):
 //! - `data_read_mode` ([`ReadMode`]):
-//!   - `buffered`: the read as before; the segment is opened `O_NOATIME` (without it on `EPERM`).
+//!   - `buffered` (the default, [`DataIo::default`], since Rob's correction of 13 November 2026: GETs keep the page
+//!     cache): the read as before; the segment is opened `O_NOATIME` (without it on `EPERM`).
 //!   - `dontneed`: the same read, then `posix_fadvise(DONTNEED)` over the span just read. The pages are clean: a
 //!     record is readable only after its `fdatasync`. An advice error is ignored and counted.
-//!   - `direct` (the default, [`DataIo::default`]): a second, lazily opened `O_DIRECT` descriptor of the segment; the
+//!   - `direct` (the default from 12 to 13 November 2026): a second, lazily opened `O_DIRECT` descriptor of the segment; the
 //!     aligned superset of the span is read into a thread-local bounce buffer of 4096-aligned pages, and only the exact
 //!     span is copied out ([`read_direct_exact`]). The CRC checks then run on the caller's bytes exactly as on a buffered read
 //!     (SEAM-04 §3.17: verify before release is unchanged).
@@ -16,7 +17,8 @@
 //! - `data_write_dontneed` (on by default): after a batch's covering `fdatasync` returned OK, and before its receipts,
 //!   the batch's span is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
 //!
-//! - `data_write_direct` (S6.27 c)): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
+//! - `data_write_direct` (S6.27 c); on by default since Rob's correction of 13 November 2026, "bypass page cache"
+//!   meaning PUTs): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
 //!   and ends on a 4096-byte boundary, is written through a second, lazily opened `O_DIRECT` descriptor of the segment
 //!   ([`write_direct_at`]): the span's bytes (prefix, payload, padding, trailer) are copied into the thread's bounce pages
 //!   and written with `pwritev` over whole pages. That copy is one user-space copy in place of the kernel's copy into
@@ -100,18 +102,20 @@ pub struct DataIo {
     /// Only a read of at least this many bytes uses `dontneed` or `direct`.
     pub direct_min_bytes: u64,
     /// S6.27 c) (`data_write_direct`): records of at least `direct_min_bytes` written `O_DIRECT` ([`write_direct_at`]);
-    /// off by default.
+    /// on by default (13 November 2026).
     pub write_direct: bool,
 }
 
 impl Default for DataIo {
     fn default() -> Self {
         DataIo {
-            // S6.29 p1ab (12 Nov 2026): direct reads and write-side DONTNEED held AU at rt=4 where buffered failed
-            read_mode: ReadMode::Direct,
+            // Rob's correction (13 Nov 2026, via the orchestrator): "bypass page cache" was meant for PUTs, not GETs.
+            // So GETs read through the page cache, and large records are written `O_DIRECT`. Write-side DONTNEED
+            // stays on (S6.29 p1ab, 12 Nov 2026), and both directions remain config keys.
+            read_mode: ReadMode::Buffered,
             write_dontneed: true,
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
-            write_direct: false,
+            write_direct: true,
         }
     }
 }
@@ -765,7 +769,9 @@ mod tests {
         for w in ["", "Buffered", "DIRECT", "mmap", "dont-need"] {
             assert_eq!(ReadMode::parse(w), None, "{w}");
         }
-        assert_eq!(DataIo::default().read_mode, ReadMode::Direct);
+        // Rob, 13 Nov 2026: GETs through the page cache, large PUT records O_DIRECT
+        assert_eq!(DataIo::default().read_mode, ReadMode::Buffered);
+        assert!(DataIo::default().write_direct);
         assert!(DataIo::default().write_dontneed);
         assert_eq!(DataIo::default().direct_min_bytes, 1 << 20);
     }

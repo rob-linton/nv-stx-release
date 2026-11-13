@@ -1,0 +1,378 @@
+//! S4.7 (WP-D3-07; SEAM-03 §3.16 `ReadPolicyState` [PROPOSED], agreed with the SEAM-03 owner, XO ruling of 13 November
+//! 2026): the folder half of `ReadPolicyState`, which lets nv-stx-lb apply the Windows ACL layer (SEAM-14 §3.10 L3) to
+//! a GetObject or HeadObject.
+//!
+//! - **Request** (fields 6 `folder_key` and 7 `folder_lengths`, the SEAM-03/SEAM-08 owners' ruling (B) of 13 November
+//!   2026): ONE object key, once, and the lengths of its candidate explicit ancestors ([`FolderChain`]): each
+//!   ancestor is `key[..len]`. The lengths are strictly increasing, each at most the key's length and ending at a `/`
+//!   (`key[len - 1] == b'/'`), at most [`FOLDER_PREFIXES_MAX`]; the key is at most 1,024 bytes of UTF-8, present
+//!   exactly when a length is. Any other pair is malformed, never clamped. Still a point read per prefix: no scan, no
+//!   enumeration. nv-stx-lb sends every strict prefix of the key ending in `/`; a key with more candidates is never
+//!   sent a partial set (the lb refuses it in a bucket that has folders).
+//! - **Gate** (answer field 8, `bucket_has_folders`): the answered bucket's `BucketRecord.folders_ever`. The broker
+//!   reads folders and identity rows only when it is true; otherwise the answer carries no folder and no mapping, even
+//!   for a non-empty request (the hot path reads exactly what it read before).
+//! - **Answer** (field 9, `folders`): with the gate open, one [`FolderAnswer`] per requested prefix, positionally, in
+//!   request order: `Present` with the FolderSecurity `0x40` row's descriptor and guard generations, or `Absent`
+//!   (discovery only, never bound, SEAM-14 OD-AUZ-28 (b)). Only the nearest `Present` ancestor (the last in request
+//!   order) carries its SecurityDescriptor `0x41` `{generation, canonical}`, at most 60 KiB, at the folder's
+//!   `descriptor_generation`.
+//! - **Caller** (field 10, `caller_mapping`): the verified principal's IdentityMapping subject row (`0x07`) and its SID
+//!   lookup row (`0xFF`), read only when at least one prefix is `Present`; no request field names a principal or SID.
+//!   Groups are not held.
+use core::num::NonZeroU64;
+
+use nv_stx_types::FolderPrefix;
+use nv_stx_types::id::DescriptorId;
+
+use super::ShapeReject;
+use crate::records::folder_security::{FOLDER_SEPARATOR, MAX_DESCRIPTOR_BYTES, MAX_PREFIX_BYTES};
+use crate::records::identity_mapping::is_binary_sid;
+
+/// §3.16 `ReadPolicyState.folder_lengths`: at most 128 candidate ancestors of one key (S4.7, XO ruling).
+pub const FOLDER_PREFIXES_MAX: usize = 128;
+/// §3.16 `ReadPolicyState.folder_key`: an object key, at most 1,024 bytes (the longest FolderSecurity prefix).
+pub const FOLDER_KEY_MAX: usize = MAX_PREFIX_BYTES;
+
+const OP: &str = "ReadPolicyState";
+
+fn reject(why: &'static str) -> ShapeReject {
+    ShapeReject::shape(OP, why)
+}
+
+/// Why a key's candidate ancestors cannot be sent: it has more than [`FOLDER_PREFIXES_MAX`] of them (or it is no
+/// object key at all: over 1,024 bytes or not UTF-8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainTooLong;
+
+/// One object key's candidate explicit ancestors as `ReadPolicyState` carries them (fields 6 and 7): the key once and
+/// the length of each ancestor, shortest first; ancestor `i` is `key[..lengths[i]]`. The fields are private, so every
+/// value holds the module's request rules: it is built only by [`FolderChain::of`] (nv-stx-lb) or
+/// [`FolderChain::from_wire`] (the broker's decode). The default is the empty chain (nothing asked).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FolderChain {
+    key: Vec<u8>,
+    lengths: Vec<u16>,
+}
+
+impl core::fmt::Debug for FolderChain {
+    // SEAM-18 INV-TEL-10: an object key is customer data; only its length and the count show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderChain")
+            .field("key_len", &self.key.len())
+            .field("count", &self.lengths.len())
+            .finish()
+    }
+}
+
+impl FolderChain {
+    /// The candidate explicit ancestors of object `key`: every strict prefix of the key that ends in
+    /// [`FOLDER_SEPARATOR`], shortest first (`a/b/c` has `a/` and `a/b/`; `a` has none, and `a/` has none, the key
+    /// itself never being its own ancestor). A key with none is the empty chain (the key is not kept).
+    ///
+    /// # Errors
+    /// [`ChainTooLong`] for a key with more than [`FOLDER_PREFIXES_MAX`] candidates, refused and never truncated, and
+    /// for a key the request cannot carry (over [`FOLDER_KEY_MAX`] bytes, or not UTF-8).
+    pub fn of(key: &[u8]) -> Result<Self, ChainTooLong> {
+        let last = key.len().saturating_sub(1);
+        let mut lengths = Vec::new();
+        for (i, b) in key.iter().enumerate() {
+            // a strict prefix: the separator is not the key's own last byte
+            if *b == FOLDER_SEPARATOR && i < last {
+                // (SEAM-14 §3.14) the decision never rests on a partial ancestor set
+                if lengths.len() == FOLDER_PREFIXES_MAX {
+                    return Err(ChainTooLong);
+                }
+                lengths.push(u16::try_from(i.saturating_add(1)).map_err(|_| ChainTooLong)?);
+            }
+        }
+        if lengths.is_empty() {
+            return Ok(Self::default());
+        }
+        if key.len() > FOLDER_KEY_MAX || core::str::from_utf8(key).is_err() {
+            return Err(ChainTooLong);
+        }
+        Ok(Self {
+            key: key.to_vec(),
+            lengths,
+        })
+    }
+
+    /// The chain a request's fields 6 and 7 carry, under the broker's rules (module docs): at most
+    /// [`FOLDER_PREFIXES_MAX`] lengths, strictly increasing, each at most the key's length with `key[len - 1] == b'/'`;
+    /// a key of at most [`FOLDER_KEY_MAX`] bytes of UTF-8, present exactly when a length is.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for anything else: malformed, never clamped.
+    pub fn from_wire(key: Vec<u8>, lengths: &[u32]) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-34: a fixed-shape point read per prefix; the bounds hold before any prefix is formed
+        if lengths.len() > FOLDER_PREFIXES_MAX {
+            return Err(reject("more than 128 folder lengths"));
+        }
+        if key.len() > FOLDER_KEY_MAX {
+            return Err(reject("folder_key above 1024 bytes"));
+        }
+        if key.is_empty() != lengths.is_empty() {
+            return Err(reject(
+                "a folder_key without folder_lengths, or lengths without a key",
+            ));
+        }
+        // SEAM-02 INV-DM-21: an object key is UTF-8, so every prefix cut after a '/' is a FolderPrefix
+        if core::str::from_utf8(&key).is_err() {
+            return Err(reject("folder_key is not UTF-8"));
+        }
+        let mut out = Vec::with_capacity(lengths.len());
+        let mut previous = 0_u32;
+        for &len in lengths {
+            // SEAM-03 INV-MD-34: ONE key's ancestors, shortest first, each once (so never an enumeration)
+            if len <= previous {
+                return Err(reject("folder_lengths are not strictly increasing"));
+            }
+            let end = usize::try_from(len).map_err(|_| reject("a folder length past the key"))?;
+            match key.get(end.saturating_sub(1)) {
+                Some(&FOLDER_SEPARATOR) if end <= key.len() => {}
+                Some(_) => return Err(reject("a folder length does not end at a '/'")),
+                None => return Err(reject("a folder length past the key")),
+            }
+            out.push(u16::try_from(len).map_err(|_| reject("a folder length past the key"))?);
+            previous = len;
+        }
+        Ok(Self { key, lengths: out })
+    }
+
+    /// The number of ancestors.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Whether no ancestor is asked for.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lengths.is_empty()
+    }
+
+    /// Field 6: the key (empty when no ancestor is asked for).
+    #[must_use]
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// Field 7: each ancestor's length, shortest first.
+    #[must_use]
+    pub fn lengths(&self) -> &[u16] {
+        &self.lengths
+    }
+
+    /// Ancestor `i`'s bytes, `key[..lengths[i]]`.
+    #[must_use]
+    pub fn prefix_bytes(&self, i: usize) -> Option<&[u8]> {
+        let len = usize::from(*self.lengths.get(i)?);
+        self.key.get(..len)
+    }
+
+    /// Ancestor `i` as a `FolderPrefix` (every ancestor of a chain is one: 1..=1,024 bytes of UTF-8).
+    #[must_use]
+    pub fn prefix(&self, i: usize) -> Option<FolderPrefix> {
+        FolderPrefix::new(self.prefix_bytes(i)?).ok()
+    }
+
+    /// Every ancestor as a `FolderPrefix`, shortest first, one per length.
+    #[must_use]
+    pub fn prefixes(&self) -> Vec<FolderPrefix> {
+        (0..self.len()).filter_map(|i| self.prefix(i)).collect()
+    }
+}
+
+/// What the FolderSecurity `0x40` row at one requested prefix holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderRead {
+    /// An explicit folder: the descriptor it names and its own `Folder` guard generation.
+    Present {
+        descriptor_id: DescriptorId,
+        descriptor_generation: NonZeroU64,
+        guard_generation: NonZeroU64,
+    },
+    /// No record at that prefix: discovery only, never bound (SEAM-14 OD-AUZ-28 (b)).
+    Absent,
+}
+
+/// The nearest explicit ancestor's SecurityDescriptor `0x41` row: its generation and canonical self-relative bytes.
+/// `Debug` shows the length only (a descriptor's SIDs are tenant data).
+#[derive(Clone, PartialEq, Eq)]
+pub struct FolderDescriptor {
+    pub generation: NonZeroU64,
+    /// 1..=[`MAX_DESCRIPTOR_BYTES`] bytes; MD never parses them.
+    pub canonical: Vec<u8>,
+}
+
+impl core::fmt::Debug for FolderDescriptor {
+    // SEAM-18 INV-TEL-10: a descriptor's SIDs are tenant data; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderDescriptor")
+            .field("generation", &self.generation)
+            .field("canonical_len", &self.canonical.len())
+            .finish()
+    }
+}
+
+/// One requested prefix's answer, in request order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderAnswer {
+    pub read: FolderRead,
+    /// `Some` on the nearest `Present` ancestor only.
+    pub descriptor: Option<FolderDescriptor>,
+}
+
+/// The caller's SID lookup row (`0xFF`, the mapping's SID) as the broker read it beside the subject row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidRowState {
+    /// Wire 1: `Active` and naming the caller.
+    Active,
+    /// Wire 2: `Retired`.
+    Retired,
+    /// Wire 3: naming another subject.
+    OtherSubject,
+    /// Wire 4: no SID lookup row.
+    Absent,
+}
+
+impl SidRowState {
+    /// The wire code.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Active => 1,
+            Self::Retired => 2,
+            Self::OtherSubject => 3,
+            Self::Absent => 4,
+        }
+    }
+
+    /// The state of a wire code.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for 0 and every unlisted code.
+    pub fn from_code(c: u32) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-38: 0 and unknown codes are refused, never read as a default state
+        match c {
+            1 => Ok(Self::Active),
+            2 => Ok(Self::Retired),
+            3 => Ok(Self::OtherSubject),
+            4 => Ok(Self::Absent),
+            _ => Err(reject("sid_row unspecified or unknown")),
+        }
+    }
+}
+
+/// The verified caller's IdentityMapping subject row (`0x07`, subject kind Principal) and its SID row's state, read
+/// at the answer's one timestamp. `Debug` redacts the SID (tenant data).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallerSidMapping {
+    /// The subject row's SID, MS-DTYP binary form.
+    pub sid: Vec<u8>,
+    pub sid_row: SidRowState,
+    pub valid_from_ms: u64,
+    /// 0 = no end.
+    pub valid_until_ms: u64,
+}
+
+impl core::fmt::Debug for CallerSidMapping {
+    // SEAM-18 INV-TEL-10: a SID is tenant data; only its length shows
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CallerSidMapping")
+            .field("sid_len", &self.sid.len())
+            .field("sid_row", &self.sid_row)
+            .field("valid_from_ms", &self.valid_from_ms)
+            .field("valid_until_ms", &self.valid_until_ms)
+            .finish()
+    }
+}
+
+impl CallerSidMapping {
+    /// The subject row's rules (identity-mapping body `check`): a binary SID, `valid_from_ms` ≥ 1 and an end of 0 or
+    /// after it.
+    pub(crate) fn check_shape(&self) -> Result<(), ShapeReject> {
+        if !is_binary_sid(&self.sid) {
+            return Err(reject("caller_mapping sid is not a binary SID"));
+        }
+        if self.valid_from_ms == 0
+            || (self.valid_until_ms != 0 && self.valid_until_ms <= self.valid_from_ms)
+        {
+            return Err(reject("caller_mapping validity is not an interval"));
+        }
+        Ok(())
+    }
+}
+
+/// The folder rules of an answer against its request (module docs): the gate, one answer per requested prefix in
+/// order, the descriptor on the nearest `Present` only and at its generation, and a caller mapping only beside a
+/// `Present` folder.
+pub(crate) fn check_folders(
+    has_bucket: bool,
+    bucket_has_folders: bool,
+    folders: &[FolderAnswer],
+    caller: Option<&CallerSidMapping>,
+    requested: usize,
+) -> Result<(), ShapeReject> {
+    // SEAM-03 INV-MD-34: the flag travels with an answered bucket only, and a closed gate answers nothing
+    if bucket_has_folders && !has_bucket {
+        return Err(reject("bucket_has_folders without an answered bucket"));
+    }
+    if !bucket_has_folders {
+        if !folders.is_empty() || caller.is_some() {
+            return Err(reject("folder state behind a closed gate"));
+        }
+        return Ok(());
+    }
+    // SEAM-03 INV-MD-34: every requested prefix exactly once, in request order, and no other
+    if folders.len() != requested {
+        return Err(reject("a folder answer per requested prefix"));
+    }
+    let nearest = folders
+        .iter()
+        .rposition(|f| matches!(f.read, FolderRead::Present { .. }));
+    for (i, f) in folders.iter().enumerate() {
+        match (Some(i) == nearest, &f.descriptor, f.read) {
+            (false, None, _) => {}
+            (false, Some(_), _) => {
+                return Err(reject(
+                    "a descriptor on a folder that is not the nearest present one",
+                ));
+            }
+            (true, None, _) => {
+                return Err(reject("the nearest present folder without its descriptor"));
+            }
+            (
+                true,
+                Some(d),
+                FolderRead::Present {
+                    descriptor_generation,
+                    ..
+                },
+            ) => {
+                // SEAM-03 INV-MD-38: the §3.6.10 bound (reused from the 0x41 record) holds at decode
+                if d.canonical.is_empty() || d.canonical.len() > MAX_DESCRIPTOR_BYTES {
+                    return Err(reject("folder descriptor canonical is not 1..=61440 bytes"));
+                }
+                // SEAM-14 INV-AUZ-27: a descriptor at another generation than its folder names is stale or torn
+                if d.generation != descriptor_generation {
+                    return Err(reject(
+                        "folder descriptor generation differs from the folder's descriptor_generation",
+                    ));
+                }
+            }
+            (true, Some(_), FolderRead::Absent) => {
+                return Err(reject("a descriptor on an absent folder"));
+            }
+        }
+    }
+    // SEAM-03 INV-MD-34: identity rows are read only when a folder applies
+    if let Some(c) = caller {
+        if nearest.is_none() {
+            return Err(reject("a caller mapping with no present folder"));
+        }
+        c.check_shape()?;
+    }
+    Ok(())
+}

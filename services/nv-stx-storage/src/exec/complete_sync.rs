@@ -218,6 +218,7 @@ pub(crate) fn complete_early(
             upload_id: *req.upload_id.as_bytes(),
         }),
         earlier: Vec::new(),
+        chain: None,
     };
     // a meta the codec refuses (a field past its bound) has written nothing: two-sync, as a PUT whose meta will not fit
     let Ok(meta) = meta.encode() else {
@@ -278,6 +279,8 @@ pub(crate) fn complete_early(
             upload_id: req.upload_id,
             root_page,
             logical_length,
+            // the caller attaches its hold (`SessionExec::complete_one_sync`)
+            pending: None,
         }),
     };
     EarlyComplete::Acked(

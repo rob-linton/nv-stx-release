@@ -323,6 +323,15 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
                 true,
                 (1..=crate::object_meta::MAX_OBJECT_META_LEN).contains(&t.value.len()),
             ),
+            // q79 C1: a chunked one-sync body's link record; without the feature an unknown critical TLV, so an old
+            // reader never reads a link record as plain data
+            #[cfg(feature = "object-meta")]
+            crate::object_meta::TLV_CHUNK_LINK => (
+                true,
+                true,
+                (crate::object_meta::CHUNK_LINK_FIXED..=crate::object_meta::MAX_CHUNK_LINK_LEN)
+                    .contains(&t.value.len()),
+            ),
             0x8000..=0x8FFF if critical => {
                 // SEAM-04 INV-PF-26: confidential-layer context is never stripped or ignored by a baseline reader
                 return Err(FormatError::ProfileUnsupported(
@@ -360,6 +369,17 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
         && (count(h, crate::object_meta::TLV_OBJECT_META) > 1 || h.kind != RecordKind::DataChunk)
     {
         return Err(malformed("OBJECT_META duplicated or on a non-data record"));
+    }
+    // q79 C1: at most one CHUNK_LINK, only on a data record, never beside OBJECT_META (a link record is not an object)
+    #[cfg(feature = "object-meta")]
+    if first(h, crate::object_meta::TLV_CHUNK_LINK).is_some()
+        && (count(h, crate::object_meta::TLV_CHUNK_LINK) > 1
+            || h.kind != RecordKind::DataChunk
+            || first(h, crate::object_meta::TLV_OBJECT_META).is_some())
+    {
+        return Err(malformed(
+            "CHUNK_LINK duplicated, on a non-data record or beside OBJECT_META",
+        ));
     }
     // PROFILE_CONTEXT: every record (OD-PF-11 default)
     let pc = first(h, TLV_PROFILE_CONTEXT).ok_or(malformed("PROFILE_CONTEXT missing"))?;
