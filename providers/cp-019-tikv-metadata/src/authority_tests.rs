@@ -1430,6 +1430,7 @@ fn node_window_rows_scan_one_per_node_and_refuse_a_misplaced_or_foreign_row() {
         buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
         epoch: 3,
         seen: 120,
+        features: 0,
     };
     let at = |s: &MetadataScope, n: u8| NodeWindowKey { node: node(n) }.encode(s).unwrap();
     let row =
@@ -1495,6 +1496,7 @@ fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_boun
             buckets: Vec::new(),
             epoch: 1,
             seen: 0,
+            features: 0,
         };
         let v = stored_record(&a, &key, &w, 0);
         (key, v)
