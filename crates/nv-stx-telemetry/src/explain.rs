@@ -325,7 +325,7 @@ impl CausalExplanation {
     /// The `nv-stx.causal-explanation.v1` JSON (one object, no newline).
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut o = String::with_capacity(256 + 256 * self.steps.len());
+        let mut o = String::with_capacity(self.steps.len().saturating_add(1).saturating_mul(256));
         o.push_str("{\"schema\":");
         json_str(&mut o, EXPLANATION_SCHEMA);
         o.push_str(",\"request_id\":");
