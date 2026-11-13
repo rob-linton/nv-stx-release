@@ -1878,7 +1878,10 @@ fn a_cell_with_no_s3load_file_is_nodata_and_the_rest_is_scored() {
             .contains("s3-load wrote no output file nvstx--put-64m-c32.jsonl")),
         "{gone}"
     );
-    assert!(gone.get("mean").is_none(), "a missing cell has no mean: {gone}");
+    assert!(
+        gone.get("mean").is_none(),
+        "a missing cell has no mean: {gone}"
+    );
     for (arm, mix) in [("minio", "put"), ("nvstx", "get"), ("minio", "get")] {
         let c = conf(&a, arm, mix);
         assert!(c["mean"].is_number(), "{arm} {mix} is still scored: {c}");
