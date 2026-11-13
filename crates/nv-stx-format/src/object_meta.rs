@@ -44,6 +44,15 @@
 //!
 //! A v3 value is an UploadPart's: `key` is the upload's key, and the replay commits the part row, never a head.
 //!
+//! Value layout v5 (q79 slice 1, multi-record one-sync: Rob's ruling of 13 November 2026, plan
+//! `PLANS/implementation/notes/S6.19-q79-design-multirecord.md`): v2 with `version` = 5 and `carrier` = 2, meaning
+//! "the record carrying this TLV is the body's LAST data record". `record_count` (1..=15) counts the earlier records,
+//! and the body is those records' payloads, then the carrier's. Right after `tag_count` comes one `sections` byte: bit 0
+//! means v3's part section follows (an UploadPart over 4 MiB); the other bits are reserved and zero. Each earlier-record
+//! entry, at the end in body order, is `record_id[16] ‖ locator[80] ‖ sha256[32]`, the last being the record's payload
+//! digest that replay checks on read-back. A v5 value never carries a v4 complete section. v1-v4 readers refuse v5 (an
+//! unknown version), and this reader still decodes v1-v4 byte for byte (`golden_v1_to_v4_values_decode_byte_for_byte`).
+//!
 //! A decoder accepts v1 (no audit fields, no tags: an empty tag set), v2 and v3; any other version is
 //! `PF_FORMAT_UNSUPPORTED`, and so is a v2 tag section or a v3 part section out of its bounds. The codec applies no
 //! tag-set dedup or order rule (the lb refuses a duplicate key; the publication applies the tag-set rule). The writer
@@ -60,7 +69,17 @@ const VERSION_V1: u16 = 1;
 const VERSION_V2: u16 = 2;
 const VERSION_V3: u16 = 3;
 const VERSION_V4: u16 = 4;
+const VERSION_V5: u16 = 5;
 const STATE_COMMITTED: u8 = 1;
+/// v5's `carrier` code: the record carrying this TLV is the body's last data record (q79).
+const CARRIER_LAST: u8 = 2;
+/// v5's `sections` bit 0: a part section follows (the other bits are reserved, zero).
+const SECTION_PART: u8 = 1;
+/// The most earlier records a v5 value lists: a body of at most 16 records (object-io's `MAX_INLINE_RECORDS`) less
+/// the carrier.
+pub const MAX_EARLIER_RECORDS: usize = 15;
+/// One v5 earlier-record entry: `record_id[16] ‖ locator[80] ‖ sha256[32]`.
+pub const EARLIER_ENTRY_LEN: usize = 16 + LOCATOR_LEN + 32;
 /// The largest S3 part number.
 pub const MAX_PART_NUMBER: u32 = 10_000;
 /// The longest part checksum value, in bytes (SHA-256's is 32).
@@ -90,6 +109,17 @@ const MAX_CONTENT_TYPE: usize = 1024;
 pub struct MetaRecordRef {
     pub record_id: [u8; 16],
     pub locator: RecordLocatorV1,
+}
+
+/// One earlier data record of a v5 body (q79, carrier code 2), in body order: the carrier is the body's last record,
+/// so the object is these records' payloads, then the carrier's. `sha256` is the record's payload digest, which replay
+/// checks on read-back (nv-stx's SEAM-05 condition 3, 13 November 2026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaEarlierRecord {
+    /// Never all zero.
+    pub record_id: [u8; 16],
+    pub locator: RecordLocatorV1,
+    pub sha256: [u8; 32],
 }
 
 /// The v2 audit fields: the inputs of the PUT's T1 `io.object.published` event that neither the record nor the node
@@ -160,6 +190,10 @@ pub struct ObjectMetaV1 {
     pub part: Option<MetaPart>,
     /// v4 only: the CompleteMultipartUpload this record is (`None`: not a Complete).
     pub complete: Option<MetaComplete>,
+    /// v5 only (q79): the body's earlier data records, 1..=[`MAX_EARLIER_RECORDS`], when the record carrying this TLV
+    /// is the body's LAST record (carrier code 2; then `records` is empty and `carrier_is_object` false). Empty for
+    /// v1-v4.
+    pub earlier: Vec<MetaEarlierRecord>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -173,6 +207,7 @@ impl core::fmt::Debug for ObjectMetaV1 {
             .field("v2", &self.audit.is_some())
             .field("part", &self.part)
             .field("complete", &self.complete)
+            .field("earlier", &self.earlier.len())
             .finish_non_exhaustive()
     }
 }
@@ -210,6 +245,19 @@ impl ObjectMetaV1 {
         {
             return Err(FormatError::LengthOverflow("OBJECT_META complete section"));
         }
+        // q79: a carrier-2 value rides v5 only, with v2's audit fields, never a Complete or a 2-sync record list, and
+        // lists 1..=15 earlier records with non-zero IDs
+        let v5 = !self.earlier.is_empty();
+        if v5
+            && (self.audit.is_none()
+                || self.complete.is_some()
+                || self.carrier_is_object
+                || !self.records.is_empty()
+                || self.earlier.len() > MAX_EARLIER_RECORDS
+                || self.earlier.iter().any(|e| e.record_id == [0; 16]))
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META earlier records"));
+        }
         if self.tags.len() > MAX_TAGS
             || self
                 .tags
@@ -224,7 +272,7 @@ impl ObjectMetaV1 {
             || self.content_type.len() > MAX_CONTENT_TYPE
             || self.principal.is_empty()
             || self.principal.len() > MAX_PRINCIPAL
-            || self.records.is_empty() != self.carrier_is_object
+            || (!v5 && self.records.is_empty() != self.carrier_is_object)
             || self
                 .audit
                 .is_some_and(|a| a.request_id == [0; 16] || a.audit_event_id == [0; 16])
@@ -233,15 +281,20 @@ impl ObjectMetaV1 {
         }
         let mut v = Vec::with_capacity(FIXED + 256);
         v.extend_from_slice(MAGIC);
-        let version = match (&self.part, &self.complete, &self.audit) {
-            (_, Some(_), _) => VERSION_V4,
-            (Some(_), None, _) => VERSION_V3,
-            (None, None, Some(_)) => VERSION_V2,
-            (None, None, None) => VERSION_V1,
+        let version = match (v5, &self.part, &self.complete, &self.audit) {
+            (true, _, _, _) => VERSION_V5,
+            (false, _, Some(_), _) => VERSION_V4,
+            (false, Some(_), None, _) => VERSION_V3,
+            (false, None, None, Some(_)) => VERSION_V2,
+            (false, None, None, None) => VERSION_V1,
         };
         v.extend_from_slice(&version.to_le_bytes());
         v.push(STATE_COMMITTED);
-        v.push(u8::from(self.carrier_is_object));
+        v.push(if v5 {
+            CARRIER_LAST
+        } else {
+            u8::from(self.carrier_is_object)
+        });
         v.extend_from_slice(&[0; 4]);
         for id in [
             &self.bucket,
@@ -260,13 +313,23 @@ impl ObjectMetaV1 {
         v.extend_from_slice(&len16(self.key.len(), "key")?);
         v.extend_from_slice(&len16(self.content_type.len(), "content type")?);
         v.extend_from_slice(&len16(self.user_metadata.len(), "metadata count")?);
-        v.extend_from_slice(&len16(self.records.len(), "record count")?);
+        // v5: `record_count` counts the earlier-record entries
+        let listed = if v5 {
+            self.earlier.len()
+        } else {
+            self.records.len()
+        };
+        v.extend_from_slice(&len16(listed, "record count")?);
         v.extend_from_slice(&len16(self.principal.len(), "principal")?);
         // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync
         if let Some(a) = &self.audit {
             v.extend_from_slice(&a.request_id);
             v.extend_from_slice(&a.audit_event_id);
             v.extend_from_slice(&len16(self.tags.len(), "tag count")?);
+        }
+        // v5: the sections byte says whether a part section follows (no longer implied by the version)
+        if v5 {
+            v.push(if self.part.is_some() { SECTION_PART } else { 0 });
         }
         if let Some(p) = &self.part {
             v.extend_from_slice(&p.upload_id);
@@ -299,6 +362,11 @@ impl ObjectMetaV1 {
             v.extend_from_slice(&r.record_id);
             v.extend_from_slice(&encode_locator(&r.locator)?);
         }
+        for e in &self.earlier {
+            v.extend_from_slice(&e.record_id);
+            v.extend_from_slice(&encode_locator(&e.locator)?);
+            v.extend_from_slice(&e.sha256);
+        }
         if v.len() > MAX_OBJECT_META_LEN {
             return Err(FormatError::LengthOverflow("OBJECT_META over its bound"));
         }
@@ -309,7 +377,9 @@ impl ObjectMetaV1 {
     /// torn; SEAM-04 0.3 §3.9).
     ///
     /// # Errors
-    /// `Unsupported` for a wrong magic, a version other than 1 or 2, a wrong state, reserved bytes set, a bound
+    /// `Unsupported` for a wrong magic, a version other than 1 to 5, a carrier code its version does not allow, a v5
+    /// sections bit that is not defined, a v5 list of 0 or more than 15 earlier records or with a zero ID, a wrong
+    /// state, reserved bytes set, a bound
     /// broken (a v2 tag section's included: more than [`MAX_TAGS`] tags, a key of 0 or more than [`MAX_TAG_KEY`]
     /// bytes, a value of more than [`MAX_TAG_VALUE`]), an all-zero v2 audit ID, a length that does not account for
     /// every byte; the locator codec's errors.
@@ -322,20 +392,24 @@ impl ObjectMetaV1 {
         if r.take(8)? != MAGIC {
             return Err(bad);
         }
-        // SEAM-04 INV-PF-04: v1 to v4 only; an unknown version is never read as any of them
-        let (v2, v3, v4) = match r.u16()? {
-            VERSION_V1 => (false, false, false),
-            VERSION_V2 => (true, false, false),
-            VERSION_V3 => (true, true, false),
-            VERSION_V4 => (true, false, true),
+        // SEAM-04 INV-PF-04: v1 to v5 only; an unknown version is never read as any of them. v1-v4 decode exactly as
+        // before v5 existed (the golden test): their part section is implied by the version, v5's by its sections byte
+        let (v2, v3, v4, v5) = match r.u16()? {
+            VERSION_V1 => (false, false, false, false),
+            VERSION_V2 => (true, false, false, false),
+            VERSION_V3 => (true, true, false, false),
+            VERSION_V4 => (true, false, true, false),
+            VERSION_V5 => (true, false, false, true),
             _ => return Err(bad),
         };
         if r.take(1)? != [STATE_COMMITTED] {
             return Err(bad);
         }
-        let carrier_is_object = match r.take(1)? {
-            [0] => false,
-            [1] => true,
+        // SEAM-04 INV-PF-04: carrier code 2 is v5's only, and v5 carries nothing else; v1-v4 keep 0 and 1
+        let carrier_is_object = match (r.take(1)?, v5) {
+            ([0], false) => false,
+            ([1], false) => true,
+            ([CARRIER_LAST], true) => false,
             _ => return Err(bad),
         };
         if r.take(4)?.iter().any(|&x| x != 0) {
@@ -358,7 +432,8 @@ impl ObjectMetaV1 {
             || key_len == 0
             || usize::from(key_len) > MAX_KEY
             || usize::from(ct_len) > MAX_CONTENT_TYPE
-            || (record_count == 0) != carrier_is_object
+            || (!v5 && (record_count == 0) != carrier_is_object)
+            || (v5 && (record_count == 0 || usize::from(record_count) > MAX_EARLIER_RECORDS))
         {
             return Err(bad);
         }
@@ -379,7 +454,17 @@ impl ObjectMetaV1 {
         } else {
             (None, 0)
         };
-        let part = if v3 {
+        // v5: the sections byte; an undefined bit is unsupported, never ignored
+        let v5_part = if v5 {
+            match r.take(1)? {
+                [0] => false,
+                [SECTION_PART] => true,
+                _ => return Err(bad),
+            }
+        } else {
+            false
+        };
+        let part = if v3 || v5_part {
             let upload_id = r.id()?;
             let part_number = u32::from_le_bytes(r.arr::<4>()?);
             let checksum_alg = u32::from_le_bytes(r.arr::<4>()?);
@@ -432,11 +517,25 @@ impl ObjectMetaV1 {
             let key = r.take(usize::from(k))?.to_vec();
             tags.push((key, r.take(usize::from(v))?.to_vec()));
         }
-        let mut records = Vec::with_capacity(usize::from(record_count));
+        let mut records = Vec::new();
+        let mut earlier = Vec::new();
         for _ in 0..record_count {
             let record_id = r.id()?;
             let locator = decode_locator(r.take(LOCATOR_LEN)?)?;
-            records.push(MetaRecordRef { record_id, locator });
+            if v5 {
+                // SEAM-04 INV-PF-04: a zero earlier-record ID is unsupported
+                if record_id == [0; 16] {
+                    return Err(bad);
+                }
+                let sha256 = r.arr::<32>()?;
+                earlier.push(MetaEarlierRecord {
+                    record_id,
+                    locator,
+                    sha256,
+                });
+            } else {
+                records.push(MetaRecordRef { record_id, locator });
+            }
         }
         if r.at != b.len() {
             return Err(bad);
@@ -462,6 +561,7 @@ impl ObjectMetaV1 {
             audit,
             part,
             complete,
+            earlier,
         })
     }
 }
@@ -545,6 +645,7 @@ mod tests {
             }),
             part: None,
             complete: None,
+            earlier: Vec::new(),
         }
     }
 
@@ -946,13 +1047,15 @@ mod tests {
             no_audit.encode().is_err(),
             "a complete section needs the audit fields"
         );
-        // an unknown version is never read as any known one
-        let mut v5 = v.clone();
-        v5[8..10].copy_from_slice(&5u16.to_le_bytes());
-        assert!(matches!(
-            ObjectMetaV1::decode(&v5),
-            Err(FormatError::Unsupported(_))
-        ));
+        // an unknown version is never read as any known one (5 is v5 since q79, refused here by its carrier byte)
+        for version in [5u16, 6] {
+            let mut other = v.clone();
+            other[8..10].copy_from_slice(&version.to_le_bytes());
+            assert!(matches!(
+                ObjectMetaV1::decode(&other),
+                Err(FormatError::Unsupported(_))
+            ));
+        }
         // PRESERVE: a v2 and a v3 value decode with no complete section
         assert_eq!(
             ObjectMetaV1::decode(&tagged(Vec::new()).encode().unwrap())
@@ -960,5 +1063,187 @@ mod tests {
                 .complete,
             None
         );
+    }
+
+    fn earlier(n: usize) -> Vec<MetaEarlierRecord> {
+        (0..n)
+            .map(|i| MetaEarlierRecord {
+                record_id: [0x40 + u8::try_from(i).expect("small"); 16],
+                locator: loc(),
+                sha256: [0xD0 + u8::try_from(i).expect("small"); 32],
+            })
+            .collect()
+    }
+
+    /// A v5 value: the carrier is the last of `n + 1` records.
+    fn last_of(n: usize) -> ObjectMetaV1 {
+        let mut m = tagged(vec![(b"k".to_vec(), b"v".to_vec())]);
+        m.carrier_is_object = false;
+        m.earlier = earlier(n);
+        m
+    }
+
+    /// q79 slice 1 ALLOW: a v5 value (carrier code 2) round-trips with 1 and 15 earlier records, with and without a
+    /// part section; its version, carrier byte, `record_count`, sections byte and entries sit where the module table
+    /// says (read by offset, not through the decoder), each entry `record_id ‖ locator ‖ sha256` in body order.
+    #[test]
+    fn q79_a_v5_value_lists_its_earlier_records_and_round_trips() {
+        for n in [1, MAX_EARLIER_RECORDS] {
+            let m = last_of(n);
+            let v = m.encode().expect("v5 encodes");
+            assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V5);
+            assert_eq!(v[11], CARRIER_LAST);
+            // record_count is the fifth u16 of the length block, which ends at FIXED_V1
+            assert_eq!(
+                u16::from_le_bytes([v[FIXED_V1 - 4], v[FIXED_V1 - 3]]),
+                u16::try_from(n).expect("small")
+            );
+            assert_eq!(v[FIXED], 0, "sections: no part");
+            let entries = &v[v.len() - n * EARLIER_ENTRY_LEN..];
+            for (i, e) in m.earlier.iter().enumerate() {
+                let at = i * EARLIER_ENTRY_LEN;
+                assert_eq!(&entries[at..at + 16], &e.record_id);
+                assert_eq!(
+                    &entries[at + 16..at + 16 + LOCATOR_LEN],
+                    encode_locator(&e.locator).expect("locator").as_slice()
+                );
+                assert_eq!(
+                    &entries[at + 16 + LOCATOR_LEN..at + EARLIER_ENTRY_LEN],
+                    &e.sha256
+                );
+            }
+            assert_eq!(ObjectMetaV1::decode(&v).expect("v5 decodes"), m);
+        }
+        // a part over 4 MiB: v5 with the sections bit and v3's part section right after it
+        let mut p = last_of(2);
+        p.part = Some(a_part([0x11; 16], 3, 2, vec![0xC5; 4]));
+        let v = p.encode().expect("v5 part encodes");
+        assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V5);
+        assert_eq!(v[FIXED], SECTION_PART);
+        assert_eq!(&v[FIXED + 1..FIXED + 17], &[0x11; 16]);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("v5 part decodes"), p);
+        // PRESERVE: a value with no earlier records is still v1-v4 (the golden test pins their bytes)
+        assert_eq!(
+            u16::from_le_bytes(
+                tagged(Vec::new()).encode().expect("v2")[8..10]
+                    .try_into()
+                    .expect("2")
+            ),
+            VERSION_V2
+        );
+    }
+
+    /// q79 slice 1 DENY: refused at encode (no audit fields, a Complete, a 2-sync record list, the whole-object
+    /// carrier flag, 16 earlier records, a zero record ID) and unsupported at decode (carrier code 2 under v2-v4, carrier
+    /// 0 or 1 under v5, an undefined sections bit, `record_count` 0 or 16, a zero entry ID, a missing or extra byte).
+    #[test]
+    fn q79_a_malformed_v5_value_is_refused_and_unsupported() {
+        let good = last_of(2);
+        let v = good.encode().expect("v5");
+        let mut e = good.clone();
+        e.audit = None;
+        assert!(e.encode().is_err(), "no audit fields");
+        let mut e = good.clone();
+        e.complete = Some(MetaComplete {
+            upload_id: [0x12; 16],
+        });
+        assert!(e.encode().is_err(), "a Complete");
+        let mut e = good.clone();
+        e.records = vec![MetaRecordRef {
+            record_id: [9; 16],
+            locator: loc(),
+        }];
+        assert!(e.encode().is_err(), "a 2-sync record list beside it");
+        let mut e = good.clone();
+        e.carrier_is_object = true;
+        assert!(e.encode().is_err(), "the whole-object flag");
+        let mut e = good.clone();
+        e.earlier = earlier(MAX_EARLIER_RECORDS + 1);
+        assert!(e.encode().is_err(), "16 earlier records");
+        let mut e = good.clone();
+        e.earlier[1].record_id = [0; 16];
+        assert!(e.encode().is_err(), "a zero record ID");
+        let unsupported = |b: &[u8], what: &str| {
+            assert!(
+                matches!(ObjectMetaV1::decode(b), Err(FormatError::Unsupported(_))),
+                "{what}"
+            );
+        };
+        // carrier code 2 under v2, v3 and v4 (old forms never take it)
+        for version in [VERSION_V2, VERSION_V3, VERSION_V4] {
+            let mut w = tagged(Vec::new()).encode().expect("v2");
+            w[8..10].copy_from_slice(&version.to_le_bytes());
+            w[11] = CARRIER_LAST;
+            unsupported(&w, "carrier 2 under an old version");
+        }
+        for carrier in [0u8, 1, 3] {
+            let mut w = v.clone();
+            w[11] = carrier;
+            unsupported(&w, "another carrier under v5");
+        }
+        for sections in [2u8, 0x80, 0xFF] {
+            let mut w = v.clone();
+            w[FIXED] = sections;
+            unsupported(&w, "an undefined sections bit");
+        }
+        for count in [0u16, 16] {
+            let mut w = v.clone();
+            w[FIXED_V1 - 4..FIXED_V1 - 2].copy_from_slice(&count.to_le_bytes());
+            assert!(ObjectMetaV1::decode(&w).is_err(), "record_count {count}");
+        }
+        let mut w = v.clone();
+        let first = w.len() - 2 * EARLIER_ENTRY_LEN;
+        w[first..first + 16].fill(0);
+        unsupported(&w, "a zero entry ID");
+        let mut short = v.clone();
+        short.pop();
+        assert!(ObjectMetaV1::decode(&short).is_err(), "a missing byte");
+        let mut long = v;
+        long.push(0);
+        assert!(ObjectMetaV1::decode(&long).is_err(), "an extra byte");
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// The four forms pools already hold, one each: v1 (a 2-sync list, no audit fields), v2 (the 1-sync carrier, two
+    /// tags), v3 (a part) and v4 (a Complete).
+    fn golden_forms() -> [ObjectMetaV1; 4] {
+        let mut v1 = meta();
+        v1.audit = None;
+        let v2 = tagged(vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k2".to_vec(), Vec::new()),
+        ]);
+        let mut v3 = tagged(Vec::new());
+        v3.part = Some(a_part([0x11; 16], 7, 2, vec![0xC5; 4]));
+        let mut v4 = tagged(Vec::new());
+        v4.complete = Some(MetaComplete {
+            upload_id: [0x12; 16],
+        });
+        [v1, v2, v3, v4]
+    }
+
+    /// q79 slice 1 PRESERVE (nv-stx's SEAM-05 condition, 13 November 2026): the v1-v4 bytes pools already hold, pinned
+    /// here from main's encoder before v5 existed (`cfc45902b`), decode to the same values and re-encode byte for byte.
+    #[test]
+    fn golden_v1_to_v4_values_decode_byte_for_byte() {
+        const GOLDEN: [&str; 4] = [
+            "4e56584f4d4554410100010000000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010001003b0022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0100010061310909090909090909090909090909090901010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b99",
+            "4e56584f4d4554410200010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3020022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131020002006b317631020000006b32",
+            "4e56584f4d4554410300010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300001111111111111111111111111111111107000000020000000400c5c5c5c522303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131",
+            "4e56584f4d4554410400010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300001212121212121212121212121212121222303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131",
+        ];
+        for (m, g) in golden_forms().iter().zip(GOLDEN) {
+            let bytes: Vec<u8> = (0..g.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&g[i..i + 2], 16).expect("hex"))
+                .collect();
+            // the stored bytes decode to the value, which re-encodes to the same bytes
+            let decoded = ObjectMetaV1::decode(&bytes).expect("a stored v1-v4 value decodes");
+            assert_eq!(&decoded, m);
+            assert_eq!(hex(&decoded.encode().expect("re-encodes")), g);
+        }
     }
 }
