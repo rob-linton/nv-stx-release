@@ -1,10 +1,10 @@
-//! SEAM-21 §3.5 "Who may set what" and "PATCH validation" at tenant and namespace scope (WP-D3-19 task 2, slice a;
-//! INV-ADM-17, -18, -19). Security-relevant (who may change a limit): each rule has its deny and its allow case.
+//! SEAM-21 §3.5 "Who may set what" and "PATCH validation" at tenant and namespace scope (WP-D3-19 task 2; INV-ADM-17,
+//! -18, -19). Security-relevant (who may change a limit): each rule has its deny and its allow case.
 
 use std::collections::BTreeMap;
 
 use nv_stx_admission::bucket::LimitsPatch;
-use nv_stx_admission::scope::{AdminRole, LimitsScope, ScopePatchRefusal};
+use nv_stx_admission::scope::{AdminRole, LimitsTarget, ParentCeilings, ScopePatchRefusal};
 use nv_stx_admission::{
     BurstPolicy, Ceiling, DimensionCode, DimensionRegistry, LimitTerms, LimitValue,
 };
@@ -42,17 +42,35 @@ fn unset(d: DimensionCode) -> LimitsPatch {
     }
 }
 
-fn parent(n: u64) -> BTreeMap<DimensionCode, Ceiling> {
-    BTreeMap::from([(TOTAL, Ceiling::At(n))])
+/// A tenant whose document sets `logical_total_bytes` to `v`.
+fn tenant(v: LimitValue) -> ParentCeilings {
+    ParentCeilings::of_tenant(&BTreeMap::from([(TOTAL, terms(v))]))
+}
+
+/// A tenant with no document (every dimension at its registry default).
+fn bare_tenant() -> ParentCeilings {
+    ParentCeilings::of_tenant(&BTreeMap::new())
+}
+
+/// The parent's ceilings come from its whole document: a `Max` is that bound, a default or tri-state value is
+/// unbounded.
+#[test]
+fn a_tenants_ceilings_are_its_documents_values_and_unbounded_elsewhere() {
+    assert_eq!(tenant(LimitValue::Max(7)).get(TOTAL), Ceiling::At(7));
+    assert_eq!(tenant(LimitValue::Max(0)).get(TOTAL), Ceiling::At(0));
+    for v in [LimitValue::Disabled, LimitValue::UnlimitedWithinParent] {
+        assert_eq!(tenant(v).get(TOTAL), Ceiling::Unbounded);
+    }
+    assert_eq!(tenant(LimitValue::Max(7)).get(UPLOADS), Ceiling::Unbounded);
+    assert_eq!(bare_tenant().get(TOTAL), Ceiling::Unbounded);
 }
 
 /// INV-ADM-19. DENY: a tenant administrator changes its own tenant's ceiling (raise, lower or unset alike), before
-/// any dimension is looked at. ALLOW: a super administrator sets the tenant's ceiling in every tri-state form; a
-/// tenant administrator sets a namespace ceiling of its tenant.
+/// any dimension is looked at. ALLOW: a super administrator sets the tenant's ceiling in every tri-state form; either
+/// role sets a namespace ceiling within its tenant.
 #[test]
 fn only_a_super_administrator_sets_a_tenant_ceiling_and_tenant_administrators_set_namespaces() {
     let r = DimensionRegistry::production();
-    let none = BTreeMap::new();
     for p in [
         set(TOTAL, LimitValue::Max(1 << 40)),
         set(TOTAL, LimitValue::Max(0)),
@@ -61,12 +79,7 @@ fn only_a_super_administrator_sets_a_tenant_ceiling_and_tenant_administrators_se
         set(PHYSICAL, LimitValue::Max(1)),
     ] {
         assert_eq!(
-            r.check_scope_patch(
-                LimitsScope::Tenant,
-                AdminRole::TenantAdministrator,
-                &p,
-                &none
-            ),
+            r.check_scope_patch(LimitsTarget::Tenant, AdminRole::TenantAdministrator, &p),
             Err(ScopePatchRefusal::NotPermitted),
             "{p:?}"
         );
@@ -79,22 +92,21 @@ fn only_a_super_administrator_sets_a_tenant_ceiling_and_tenant_administrators_se
     ] {
         assert_eq!(
             r.check_scope_patch(
-                LimitsScope::Tenant,
+                LimitsTarget::Tenant,
                 AdminRole::SuperAdministrator,
-                &set(TOTAL, v),
-                &none
+                &set(TOTAL, v)
             ),
             Ok(()),
             "{v:?}"
         );
     }
+    let parent = tenant(LimitValue::Max(1 << 40));
     for role in ROLES {
         assert_eq!(
             r.check_scope_patch(
-                LimitsScope::Namespace,
+                LimitsTarget::Namespace(&parent),
                 role,
-                &set(TOTAL, LimitValue::Max(1 << 30)),
-                &parent(1 << 40)
+                &set(TOTAL, LimitValue::Max(1 << 30))
             ),
             Ok(()),
             "{role:?}"
@@ -102,44 +114,41 @@ fn only_a_super_administrator_sets_a_tenant_ceiling_and_tenant_administrators_se
     }
 }
 
-/// INV-ADM-18. DENY: a namespace `Max` one above the tenant's effective ceiling, for either role. ALLOW: exactly the
-/// parent's ceiling, `Max(0)`, a value under an unbounded (absent) parent, and `Disabled` / `UnlimitedWithinParent`
-/// under a bounded parent (they stay bounded by it). A lowered value below usage is not this check's concern.
+/// INV-ADM-18. DENY: a namespace `Max` one above the tenant's ceiling, for either role. ALLOW: exactly the parent's
+/// ceiling, `Max(0)`, a value under an unbounded parent (no document, or a tri-state value), and `Disabled` /
+/// `UnlimitedWithinParent` under a bounded parent (they stay bounded by it).
 #[test]
-fn a_namespace_ceiling_above_its_tenants_effective_ceiling_is_parent_limit() {
+fn a_namespace_ceiling_above_its_tenants_ceiling_is_parent_limit() {
     let r = DimensionRegistry::production();
     for role in ROLES {
-        let check = |v, p: &BTreeMap<_, _>| {
-            r.check_scope_patch(LimitsScope::Namespace, role, &set(TOTAL, v), p)
+        let check = |v, p: &ParentCeilings| {
+            r.check_scope_patch(LimitsTarget::Namespace(p), role, &set(TOTAL, v))
         };
         assert_eq!(
-            check(LimitValue::Max(1001), &parent(1000)),
+            check(LimitValue::Max(1001), &tenant(LimitValue::Max(1000))),
             Err(ScopePatchRefusal::ParentLimit(TOTAL))
         );
         assert_eq!(
-            check(LimitValue::Max(1), &parent(0)),
+            check(LimitValue::Max(1), &tenant(LimitValue::Max(0))),
             Err(ScopePatchRefusal::ParentLimit(TOTAL))
         );
         for (v, p) in [
-            (LimitValue::Max(1000), parent(1000)),
-            (LimitValue::Max(0), parent(0)),
-            (LimitValue::Max(u64::MAX), BTreeMap::new()),
-            (LimitValue::Disabled, parent(0)),
-            (LimitValue::UnlimitedWithinParent, parent(0)),
+            (LimitValue::Max(1000), tenant(LimitValue::Max(1000))),
+            (LimitValue::Max(0), tenant(LimitValue::Max(0))),
+            (LimitValue::Max(u64::MAX), bare_tenant()),
+            (
+                LimitValue::Max(u64::MAX),
+                tenant(LimitValue::UnlimitedWithinParent),
+            ),
+            (LimitValue::Disabled, tenant(LimitValue::Max(0))),
+            (
+                LimitValue::UnlimitedWithinParent,
+                tenant(LimitValue::Max(0)),
+            ),
         ] {
             assert_eq!(check(v, &p), Ok(()), "{v:?} under {p:?}");
         }
     }
-    // a tenant has no parent scope: a parent map, if given, is ignored
-    assert_eq!(
-        r.check_scope_patch(
-            LimitsScope::Tenant,
-            AdminRole::SuperAdministrator,
-            &set(TOTAL, LimitValue::Max(5000)),
-            &parent(1)
-        ),
-        Ok(())
-    );
 }
 
 /// INV-ADM-17. DENY: a report-only row, a row of another scope, a settable row this binary does not enforce, and a
@@ -149,35 +158,36 @@ fn only_an_enforced_row_of_the_scope_is_settable_and_no_guarantee_is_offered() {
     let production = DimensionRegistry::production();
     let wider = DimensionRegistry::enforcing(&[TOTAL, UPLOADS, PHYSICAL]);
     let su = AdminRole::SuperAdministrator;
-    let none = BTreeMap::new();
-    for (r, scope, p, want) in [
+    let parent = bare_tenant();
+    let ns = LimitsTarget::Namespace(&parent);
+    for (r, target, p, want) in [
         (
             &wider,
-            LimitsScope::Tenant,
+            LimitsTarget::Tenant,
             set(PHYSICAL, LimitValue::Max(1)),
             ScopePatchRefusal::Unsupported(PHYSICAL),
         ),
         (
             &wider,
-            LimitsScope::Tenant,
+            LimitsTarget::Tenant,
             set(UPLOADS, LimitValue::Max(1)),
             ScopePatchRefusal::Unsupported(UPLOADS),
         ),
         (
             &wider,
-            LimitsScope::Tenant,
+            LimitsTarget::Tenant,
             unset(UPLOADS),
             ScopePatchRefusal::Unsupported(UPLOADS),
         ),
         (
             &production,
-            LimitsScope::Namespace,
+            ns,
             set(UPLOADS, LimitValue::Max(1)),
             ScopePatchRefusal::Unsupported(UPLOADS),
         ),
         (
             &production,
-            LimitsScope::Namespace,
+            ns,
             LimitsPatch {
                 set: vec![(
                     TOTAL,
@@ -191,23 +201,11 @@ fn only_an_enforced_row_of_the_scope_is_settable_and_no_guarantee_is_offered() {
             ScopePatchRefusal::GuaranteeUnsupported(TOTAL),
         ),
     ] {
-        assert_eq!(
-            r.check_scope_patch(scope, su, &p, &none),
-            Err(want),
-            "{p:?}"
-        );
+        assert_eq!(r.check_scope_patch(target, su, &p), Err(want), "{p:?}");
     }
     assert_eq!(
-        wider.check_scope_patch(
-            LimitsScope::Namespace,
-            su,
-            &set(UPLOADS, LimitValue::Max(1)),
-            &none
-        ),
+        wider.check_scope_patch(ns, su, &set(UPLOADS, LimitValue::Max(1))),
         Ok(())
     );
-    assert_eq!(
-        wider.check_scope_patch(LimitsScope::Namespace, su, &unset(UPLOADS), &none),
-        Ok(())
-    );
+    assert_eq!(wider.check_scope_patch(ns, su, &unset(UPLOADS)), Ok(()));
 }
