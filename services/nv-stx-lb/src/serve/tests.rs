@@ -1686,6 +1686,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             server: "lb".into(),
         },
         exec_sessions: 1,
+        put_local_preference: false,
         lbs_per_storage: 1,
         md5_workers: None,
         storage_targets: Vec::new(),
