@@ -61,6 +61,8 @@ pub mod read_lease;
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
+/// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
+pub mod scope_limits;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

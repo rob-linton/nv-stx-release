@@ -1036,6 +1036,12 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace
+        (DomainClass::Administrative, Some(t), None)
+            if R::DOMAIN == DomainClass::Administrative =>
+        {
+            (*t.as_bytes(), [0u8; 16])
+        }
         _ => {
             let (t, n) = owner(scope)?;
             (*t.as_bytes(), *n.as_bytes())

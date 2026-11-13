@@ -110,8 +110,18 @@ pub fn patch_refusal(r: PatchRefusal) -> MdError {
 pub(crate) fn configured_of(
     doc: &BucketLimitsDocument,
 ) -> Result<BTreeMap<DimensionCode, LimitTerms>, MdError> {
+    configured_of_entries(&doc.entries)
+}
+
+/// [`configured_of`] over any limits document's entries (WP-D3-19: the tenant and namespace documents share them).
+///
+/// # Errors
+/// As [`configured_of`].
+pub(crate) fn configured_of_entries(
+    entries: &[BucketLimitEntry],
+) -> Result<BTreeMap<DimensionCode, LimitTerms>, MdError> {
     let mut out = BTreeMap::new();
-    for e in &doc.entries {
+    for e in entries {
         let code =
             u16::try_from(e.dimension).map_err(|_| integrity("a limit dimension above 0xFFFF"))?;
         let d = DimensionCode(code);
@@ -148,16 +158,23 @@ fn document_of(
     BucketLimitsDocument {
         bucket: bucket.as_bytes().to_vec(),
         limits_generation: generation,
-        entries: configured
-            .iter()
-            .map(|(d, t)| BucketLimitEntry {
-                dimension: u32::from(d.0),
-                ceiling: t.ceiling.to_bytes(),
-                guaranteed: t.guaranteed,
-                burst: t.burst.to_bytes(),
-            })
-            .collect(),
+        entries: entries_of(configured),
     }
+}
+
+/// `configured` as document entries, ascending by code (as every limits body requires).
+pub(crate) fn entries_of(
+    configured: &BTreeMap<DimensionCode, LimitTerms>,
+) -> Vec<BucketLimitEntry> {
+    configured
+        .iter()
+        .map(|(d, t)| BucketLimitEntry {
+            dimension: u32::from(d.0),
+            ceiling: t.ceiling.to_bytes(),
+            guaranteed: t.guaranteed,
+            burst: t.burst.to_bytes(),
+        })
+        .collect()
 }
 
 /// The bucket's record must be `Active` in the scope's namespace.
