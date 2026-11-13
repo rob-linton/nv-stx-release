@@ -514,6 +514,18 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         if row.audit_code == Some(0) {
             err("audit_code 0 is not a code".into());
         }
+        // SEAM-17 INV-MGT-12: (WP-D3-19 task 2, agent owner nv-stx8's ruling of 14 November 2026) the agent's cluster
+        // relay treats a ProductDispatch row with an audit_code as a mutation (a key, and a 2xx audit_ref) and one
+        // without as a read; the two must agree, so no mutation passes unaudited and no audited row lacks its key
+        if row.class.kind == "product_dispatch"
+            && row.audit_code.is_some() != (row.idempotency == "required")
+        {
+            err(format!(
+                "product_dispatch: audit_code {:?} with idempotency {}: an audited row needs idempotency required, \
+                 and a required one an audit_code",
+                row.audit_code, row.idempotency
+            ));
+        }
         if !(200..300).contains(&row.openapi.success.status) {
             err(format!(
                 "success status {} is not 2xx",
@@ -1581,6 +1593,60 @@ mod tests {
             rows.push(ok);
             assert_eq!(errs(&rows), "");
         }
+    }
+
+    /// WP-D3-19 task 2 (agent owner nv-stx8's ruling): a `product_dispatch` row is audited exactly when its key is
+    /// required, because the agent's relay reads one as the other. DENY: an audit_code with no required key, and a
+    /// required key with no audit_code. ALLOW: both (a mutation), and neither (a read). Other classes are not bound.
+    #[test]
+    fn s419b_a_product_dispatch_rows_audit_code_and_required_key_agree() {
+        let pd = |audit: &str, idem: &str| {
+            dispatch_row(
+                "ns.a.update",
+                "PATCH",
+                "/v1/a",
+                r#","role":"product_admin""#,
+            )
+            .replacen(
+                r#""audit_code":null"#,
+                &format!(r#""audit_code":{audit}"#),
+                1,
+            )
+            .replacen(
+                r#""idempotency":"not_applicable""#,
+                &format!(r#""idempotency":"{idem}""#),
+                1,
+            )
+        };
+        for (audit, idem) in [
+            ("7", "not_applicable"),
+            ("7", "optional"),
+            ("null", "required"),
+        ] {
+            let mut rows = good();
+            rows.push(pd(audit, idem));
+            assert!(
+                errs(&rows).contains("an audited row needs idempotency required"),
+                "{audit} {idem}: {}",
+                errs(&rows)
+            );
+        }
+        for (audit, idem) in [("7", "required"), ("null", "not_applicable")] {
+            let mut rows = good();
+            rows.push(pd(audit, idem));
+            assert!(
+                !errs(&rows).contains("an audited row needs idempotency required"),
+                "{audit} {idem}"
+            );
+        }
+        // a builtin row keeps any pairing
+        let mut rows = good();
+        rows.push(row("a.b", "GET", "/v1/b").replacen(
+            r#""audit_code":null"#,
+            r#""audit_code":7"#,
+            1,
+        ));
+        assert!(!errs(&rows).contains("an audited row needs idempotency required"));
     }
 
     /// KMS 2e (ii-a2) ALLOW: a `product_dispatch` row with a `ProviderRole` wire name compiles to
