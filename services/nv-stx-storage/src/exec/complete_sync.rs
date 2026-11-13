@@ -36,8 +36,8 @@ pub(crate) static COMPLETE_TWO_SYNC: AtomicU64 = AtomicU64::new(0);
 pub(crate) static COMPLETE_EARLY: AtomicU64 = AtomicU64::new(0);
 
 /// q120 (operator ruling, 13 November 2026: "Interim + make C8d urgent"; nv-stx's SEAM-05 GATE): one-sync Completes a
-/// bed with other than exactly one storage node sent to two-sync (`nvstx_multipart_complete_multi_holder_total` when
-/// SEAM-18 registers it). Process-wide.
+/// bed with other than exactly one storage node sent to two-sync. Process-wide; the metric
+/// `nvstx_multipart_complete_multi_holder_total` once the telemetry seam registers it.
 pub(crate) static COMPLETE_MULTI_HOLDER: AtomicU64 = AtomicU64::new(0);
 
 /// q120 (the interim until q79 C8d, "cross-node pending-Complete visibility"): whether a Complete may take the one-sync
