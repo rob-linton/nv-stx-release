@@ -959,7 +959,17 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     }
     let as_of = host.wall(host.now_ms()).ok()?;
     let mut body =
-        discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development);
+        discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
+            .with_count(installed);
+    // WP-D1-04 task 3 (M3): `data` is the verdict the console channel's HELLO key 20.2 carries, from the agent's one
+    // data-stack sample (the role units up); not ready, or never sampled, keeps the empty host's answer
+    if host.data_stack.as_ref().and_then(|d| d.last()) == Some(true) {
+        body.data = discovery::DataReadiness {
+            ready: true,
+            state: "ready".to_owned(),
+            reasons: Vec::new(),
+        };
+    }
     // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
     if let Some(reason) = host
         .kms_relay
@@ -968,7 +978,7 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     {
         body.data.reasons.push(reason.to_owned());
     }
-    Some(body.with_count(installed))
+    Some(body)
 }
 
 /// Whether the node is in development now (the development state machine's mode; production without one).
