@@ -248,6 +248,7 @@ pub(crate) trait ReplayPort {
         _key: &ObjectKey,
         _commit: CommitId,
         _generation: InternalGenerationId,
+        _upload: Option<nv_stx_types::id::UploadId>,
     ) {
     }
     /// Commits `draft` (one `io.replay.record_quarantined` audit event, [`quarantine_draft`]) in a transaction of its
@@ -577,18 +578,27 @@ pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 #[derive(Default)]
 pub(crate) struct GivenUp(std::sync::Mutex<GivenUpMap>);
 
-/// (bucket, key bytes) → the key's given-up `(CommitId, generation)`s, in the order noted.
-type GivenUpMap =
-    std::collections::BTreeMap<([u8; 16], Vec<u8>), Vec<(CommitId, InternalGenerationId)>>;
+/// (bucket, key bytes) → the key's given-up `(CommitId, generation, upload)`s, in the order noted; `upload` is a
+/// given-up Complete's (q79 C8c), whose withdrawal wakes the upload's reclaim gate.
+type GivenUpMap = std::collections::BTreeMap<
+    ([u8; 16], Vec<u8>),
+    Vec<(
+        CommitId,
+        InternalGenerationId,
+        Option<nv_stx_types::id::UploadId>,
+    )>,
+>;
 
 impl GivenUp {
-    /// Notes `commit` (generation `generation`) of (`bucket`, `key`) as given up; noting it again changes nothing.
+    /// Notes `commit` (generation `generation`, of `upload` for a Complete) of (`bucket`, `key`) as given up; noting it
+    /// again changes nothing.
     pub(crate) fn note(
         &self,
         bucket: BucketId,
         key: &ObjectKey,
         commit: CommitId,
         generation: InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
     ) {
         let mut m = self
             .0
@@ -597,8 +607,8 @@ impl GivenUp {
         let v = m
             .entry((*bucket.as_bytes(), key.as_bytes().to_vec()))
             .or_default();
-        if !v.iter().any(|(c, _)| c == &commit) {
-            v.push((commit, generation));
+        if !v.iter().any(|(c, _, _)| c == &commit) {
+            v.push((commit, generation, upload));
         }
     }
 
@@ -612,8 +622,28 @@ impl GivenUp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(*bucket.as_bytes(), key.as_bytes().to_vec()))
-            .cloned()
+            .map(|v| v.iter().map(|(c, g, _)| (*c, *g)).collect())
             .unwrap_or_default()
+    }
+
+    /// q79 C8c: the upload of each of `list` (given-up commits of (`bucket`, `key`)), in order; `None` for a PUT's.
+    pub(crate) fn uploads_of(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        list: &[(CommitId, InternalGenerationId)],
+    ) -> Vec<Option<nv_stx_types::id::UploadId>> {
+        let m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let v = m.get(&(*bucket.as_bytes(), key.as_bytes().to_vec()));
+        list.iter()
+            .map(|(c, _)| {
+                v.and_then(|v| v.iter().find(|(n, _, _)| n == c))
+                    .and_then(|(_, _, u)| *u)
+            })
+            .collect()
     }
 
     /// Forgets `withdrawn` (a committed DELETE's list) of (`bucket`, `key`); a commit noted since stays.
@@ -629,7 +659,7 @@ impl GivenUp {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let k = (*bucket.as_bytes(), key.as_bytes().to_vec());
         if let Some(v) = m.get_mut(&k) {
-            v.retain(|(c, _)| !withdrawn.iter().any(|(w, _)| w == c));
+            v.retain(|(c, _, _)| !withdrawn.iter().any(|(w, _)| w == c));
             if v.is_empty() {
                 m.remove(&k);
             }
@@ -847,7 +877,12 @@ pub(crate) fn replay_namespace_quarantining(
             }
             // S6.23 slice D2-1: a later DELETE of its key withdraws it (a meta whose IDs do not decode names no key)
             if let Ok(n) = named(&m) {
-                port.given_up(n.bucket, &n.key, n.commit_id, n.generation);
+                // q79 C8c: a given-up Complete's upload, so the DELETE's withdrawal wakes its reclaim gate
+                let upload = m
+                    .complete
+                    .as_ref()
+                    .and_then(|c| nv_stx_types::id::UploadId::from_bytes(c.upload_id).ok());
+                port.given_up(n.bucket, &n.key, n.commit_id, n.generation, upload);
             }
             audits.push(QuarantineAudit {
                 at,
@@ -1275,8 +1310,9 @@ impl ReplayPort for MdReplay {
         key: &ObjectKey,
         commit: CommitId,
         generation: InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
     ) {
-        self.given_up.note(bucket, key, commit, generation);
+        self.given_up.note(bucket, key, commit, generation, upload);
     }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         let Some(upto) = self.upto else {

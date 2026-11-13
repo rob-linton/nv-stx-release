@@ -7320,10 +7320,12 @@ mod bed_rerun {
                     WithdrawalIds {
                         audit_event_id: tid(0x75),
                         outbox_event_id: tid(0x76),
+                        wake: None,
                     },
                     WithdrawalIds {
                         audit_event_id: tid(0x77),
                         outbox_event_id: tid(0x78),
+                        wake: None,
                     },
                 ];
                 let done = withdraw_commit(

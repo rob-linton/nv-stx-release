@@ -329,7 +329,7 @@ impl Body for MultipartUpload {
         }
         for (i, a) in self.held_attempts.iter().enumerate() {
             a.check()?;
-            if self.held_attempts[..i].iter().any(|b| {
+            if self.held_attempts.iter().take(i).any(|b| {
                 (b.kind, b.part_number, &b.manifest_id) == (a.kind, a.part_number, &a.manifest_id)
             }) {
                 return Err(bad("a held attempt is listed twice"));

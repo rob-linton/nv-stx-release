@@ -109,6 +109,33 @@ pub struct WithdrawalIds {
     pub audit_event_id: AuditEventId,
     /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022).
     pub outbox_event_id: OutboxEventId,
+    /// q79 C8c (nv-stx's SEAM-05 ruling (b)): for a given-up Complete, its upload and the ID of the `gc.handoff`
+    /// (`CompletionRemoved`) that wakes the upload's reclaim gate in the withdrawal's own transaction, so the gate drops
+    /// the hold the withdrawal's `Abandoned` marker settled. `None` for a PUT.
+    pub wake: Option<(UploadId, OutboxEventId)>,
+}
+
+/// q79 C8c: the reclaim gate's wake for withdrawal `p` (a given-up Complete of an upload), committed under `commit`.
+fn wake_of(
+    ctx: &RequestContext,
+    commit: CommitId,
+    now_ns: i64,
+    bucket: BucketId,
+    key: &ObjectKey,
+    p: &Pending,
+) -> Result<Option<OutboxEventDraft>, NvStxError> {
+    let Some((upload, id)) = p.ids.wake else {
+        return Ok(None);
+    };
+    let h = Handoff::CompletionRemoved {
+        bucket,
+        key: key.clone(),
+        generation: p.generation,
+        upload,
+    };
+    gc_handoff::draft(ctx, id, commit, now_ns, &h)
+        .map(Some)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))
 }
 
 /// S6.23 D2-2: `ids` must pair one-to-one with `list`; a caller that mints a different number is a wiring fault, refused
@@ -862,6 +889,14 @@ async fn withdraw_given_up<T: GuardedTxn>(
         // S6.23 D2-2 (SEAM-05 E11, SEAM-18 T1): the withdrawal's `io.object.withdrawn` record, in this transaction,
         // so the marker and its audit record commit together or not at all; a skipped (settled) commit has none
         events.push(withdrawn_audit::draft(&by, &p)?);
+        events.extend(wake_of(
+            req.ctx,
+            req.commit_id,
+            req.now_ns,
+            req.bucket,
+            req.key,
+            &p,
+        )?);
         txn.withdraw(p.marker)?;
     }
     Ok(())
@@ -1026,13 +1061,17 @@ async fn withdraw_batch<Md: MetadataAuthority>(
         };
         let mut withdrawn = vec![first.commit];
         let mut events = Vec::new();
-        let mut queued = withdrawn_audit::draft(&by, &first).map(|ev| events.push(ev));
+        let wake = |p: &Pending| wake_of(req.ctx, first.commit, req.now_ns, req.bucket, req.key, p);
+        let mut queued = withdrawn_audit::draft(&by, &first)
+            .map(|ev| events.push(ev))
+            .and_then(|()| wake(&first).map(|w| events.extend(w)));
         let own = first.marker;
         if queued.is_ok() {
             for p in rest {
                 withdrawn.push(p.commit);
                 queued = withdrawn_audit::draft(&by, &p)
                     .map(|ev| events.push(ev))
+                    .and_then(|()| wake(&p).map(|w| events.extend(w)))
                     .and_then(|()| txn.withdraw(p.marker));
                 if queued.is_err() {
                     break;

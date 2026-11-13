@@ -285,8 +285,9 @@ impl ReplayPort for Md {
         key: &ObjectKey,
         commit: nv_stx_types::id::CommitId,
         generation: nv_stx_types::id::InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
     ) {
-        self.given_up.note(bucket, key, commit, generation);
+        self.given_up.note(bucket, key, commit, generation, upload);
     }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         assert_eq!(*scope, ns(NS));
@@ -2081,7 +2082,13 @@ fn a_quarantined_record_is_given_up_for_its_keys_delete() {
         "a published record is never given up"
     );
     let later = (CommitId::from_bytes([0xC9; 16]).unwrap(), generation);
-    md.given_up.note(b, &key, later.0, later.1);
+    // q79 C8c: a given-up Complete keeps its upload for the DELETE's wake; a PUT's has none
+    let upload = nv_stx_types::id::UploadId::from_bytes([0x5E; 16]).unwrap();
+    md.given_up.note(b, &key, later.0, later.1, Some(upload));
+    assert_eq!(
+        md.given_up.uploads_of(b, &key, &md.given_up.of(b, &key)),
+        vec![None, Some(upload)]
+    );
     md.given_up.withdrawn(b, &key, &[(commit, generation)]);
     assert_eq!(md.given_up.of(b, &key), vec![later]);
     md.given_up.withdrawn(b, &key, &[later]);

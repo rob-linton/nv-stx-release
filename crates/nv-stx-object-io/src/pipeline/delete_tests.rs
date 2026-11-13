@@ -219,6 +219,7 @@ fn ids_of(c: CommitId) -> WithdrawalIds {
     WithdrawalIds {
         audit_event_id: AuditEventId::from_bytes(x(0x5A)).unwrap(),
         outbox_event_id: OutboxEventId::from_bytes(x(0xA5)).unwrap(),
+        wake: None,
     }
 }
 
@@ -2211,4 +2212,113 @@ fn governance_retention_weakens_only_with_permission_and_header() {
     seed_bucket(&md, &ctx, Versioning::Suspended);
     let e = set_ret(&md, Some(g), PUT_ONLY, true).unwrap_err();
     assert_eq!(e.code(), lk::LK_OBJECT_LOCK_NOT_ENABLED);
+}
+
+/// q79 C8c (nv-stx's SEAM-05 ruling (b)): a withdrawn given-up Complete wakes its upload's reclaim gate in the
+/// withdrawal's own transaction: one `gc.handoff` `CompletionRemoved` naming the upload and the Complete's generation,
+/// under the ID the caller minted, in both DELETE arms (the key DELETE and the blind withdraw-only DELETE). DENY: a
+/// given-up PUT's withdrawal (no upload) emits no wake, and a settled commit (its marker exists) is not withdrawn and
+/// wakes nothing.
+#[test]
+fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawal_wakes_nothing() {
+    use nv_stx_metadata::outbox::EventClass;
+    let upload = nv_stx_types::id::UploadId::from_bytes([0x5E; 16]).unwrap();
+    let wake_id = OutboxEventId::from_bytes([0x5F; 16]).unwrap();
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let mut ids = ids_for(&w);
+    ids[1].wake = Some((upload, wake_id));
+    let want = Handoff::CompletionRemoved {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: w[1].1,
+        upload,
+    };
+    let wakes = |md: &Mem, ctx: &RequestContext| -> Vec<Handoff> {
+        events_of(md, ctx, EventClass::GcHandoff)
+            .into_iter()
+            .filter_map(|(_, _, b)| Handoff::decode(&b))
+            .filter(|h| matches!(h, Handoff::CompletionRemoved { .. }))
+            .collect()
+    };
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    // the key DELETE
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(GEN_A),
+            commit_id: CommitId::from_bytes(DELETE_COMMIT).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_000,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            versioning: None,
+            marker_generation: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        wakes(&md, &ctx),
+        vec![want.clone()],
+        "key DELETE: one wake, the Complete's"
+    );
+    // a second DELETE re-listing the settled commits withdraws and wakes nothing more
+    put(&md, &ctx, 0x37, 0x42);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(0x37),
+            commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_001,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            versioning: None,
+            marker_generation: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(wakes(&md, &ctx).len(), 1, "a settled commit wakes nothing");
+    // the blind DELETE
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let done = block_on(withdraw_given_up_only(
+        &md,
+        &WithdrawRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            now_ns: 1_762_000_000_000_000_000,
+        },
+    ))
+    .unwrap();
+    assert_eq!(done.withdrawn, vec![w[0].0, w[1].0]);
+    assert_eq!(
+        wakes(&md, &ctx),
+        vec![want],
+        "blind DELETE: one wake, the Complete's"
+    );
+    // DENY: PUT withdrawals only
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert!(
+        wakes(&md, &ctx).is_empty(),
+        "a PUT's withdrawal wakes nothing"
+    );
 }
