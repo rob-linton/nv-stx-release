@@ -1001,6 +1001,46 @@ fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// E5b tail run, DENY half (XO ruling 3, 12 November 2026): a build without `bed-config-source` (default, `generic`)
+/// refuses `[metadata] bench_publication_hold_file` as an unknown key (exit 78), so a product config can never hold a
+/// publication. PRESERVE: the same values without the key load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn e5b_bench_publication_hold_file_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-hold-ok"), ROLE)).is_ok());
+}
+
+/// E5b tail run, ALLOW half: a `bed-config-source` build takes an absolute hold file path; absent is `None` (nothing
+/// held); a relative path is refused, never read as absent.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5b_the_bed_build_takes_an_absolute_bench_publication_hold_file() {
+    let mut v = values("hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        Some(PathBuf::from("/run/nvstx-bed/publication-hold"))
+    );
+    assert_eq!(
+        parse_t(&file(values("hold-absent"), ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        None
+    );
+    let mut v = values("hold-relative");
+    v["metadata"]["bench_publication_hold_file"] = json!("run/publication-hold");
+    let e = parse_t(&file(v, ROLE)).expect_err("a relative path");
+    assert!(
+        e.to_string().contains(BENCH_PUBLICATION_HOLD_FILE_KEY),
+        "{e}"
+    );
+}
+
 /// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
 /// other word is refused rather than read as the default.
 #[cfg(feature = "bed-config-source")]
@@ -1269,13 +1309,14 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
-/// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
-/// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
-/// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
-/// wrongly typed value refuse the start (exit 78), never clamped.
+/// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
+/// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
+/// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
+/// DENY: any other word, a threshold outside 4096..=64 MiB and a wrongly typed value refuse the start (exit 78), never
+/// clamped.
 #[cfg(feature = "data-path")]
 #[test]
-fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
+fn s629_the_data_io_keys_default_to_buffered_reads_and_refuse_anything_else() {
     use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
     let d = parse_t(&file(values("dio-default"), ROLE)).expect("the default config starts");
     assert_eq!(d.data_io, DataIo::default());
@@ -1285,16 +1326,16 @@ fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
             d.data_io.write_dontneed,
             d.data_io.direct_min_bytes
         ),
-        (ReadMode::Direct, true, 1 << 20)
+        (ReadMode::Buffered, true, 1 << 20)
     );
-    // the previous I/O stays one explicit pair of keys away
-    let mut v = values("dio-buffered-off");
-    v[DATA_READ_MODE_KEY] = json!("buffered");
+    // the 12 Nov direct-read default stays one explicit key away, and write advice one more
+    let mut v = values("dio-direct-off");
+    v[DATA_READ_MODE_KEY] = json!("direct");
     v[DATA_WRITE_DONTNEED_KEY] = json!(false);
     let old = parse_t(&file(v, ROLE)).expect("loads").data_io;
     assert_eq!(
         (old.read_mode, old.write_dontneed),
-        (ReadMode::Buffered, false)
+        (ReadMode::Direct, false)
     );
     for (word, mode) in [
         ("buffered", ReadMode::Buffered),
@@ -1361,17 +1402,15 @@ fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
     }
 }
 
-/// S6.27 c): `data_write_direct` is OFF when absent, so a start without it writes every record buffered as today.
-/// ALLOW: `true` and `false` load as given, with the other data I/O keys unchanged. DENY: a wrongly typed value refuses
-/// the start (exit 78), never read as either.
+/// S6.27 c): `data_write_direct` is ON when absent (Rob, 13 November 2026: "bypass page cache" meant PUTs), so a start
+/// without it writes large records `O_DIRECT`. ALLOW: `true` and `false` load as given (`false` is the buffered PUT
+/// path), with the other data I/O keys unchanged. DENY: a wrongly typed value refuses the start (exit 78), never read
+/// as either.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627c_data_write_direct_is_off_by_default() {
+fn s627c_data_write_direct_is_on_by_default() {
     let d = parse_t(&file(values("wd-default"), ROLE)).expect("the default config starts");
-    assert!(
-        !d.data_io.write_direct,
-        "data_write_direct must default off"
-    );
+    assert!(d.data_io.write_direct, "data_write_direct must default on");
     for on in [true, false] {
         let mut v = values("wd-set");
         v[DATA_WRITE_DIRECT_KEY] = json!(on);
@@ -1386,6 +1425,31 @@ fn s627c_data_write_direct_is_off_by_default() {
     for bad in [json!("yes"), json!(1)] {
         let mut v = values("wd-bad");
         v[DATA_WRITE_DIRECT_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.28 P1 DIAGNOSTIC: `data_zero_ahead_off` is OFF when absent, so a start without it keeps zero-ahead on as today.
+/// ALLOW: `true` turns zero-ahead off and `false` keeps it on, with the other data I/O keys unchanged. DENY: a wrongly
+/// typed value refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s628_data_zero_ahead_off_is_off_by_default() {
+    let d = parse_t(&file(values("za-default"), ROLE)).expect("the default config starts");
+    assert!(d.data_io.zero_ahead, "zero-ahead must stay on by default");
+    for off in [true, false] {
+        let mut v = values("za-set");
+        v["data_zero_ahead_off"] = json!(off);
+        let c = parse_t(&file(v, ROLE)).expect("data_zero_ahead_off loads");
+        assert_eq!(c.data_io.zero_ahead, !off);
+        assert_eq!(
+            c.data_io.write_direct, d.data_io.write_direct,
+            "write_direct keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("za-bad");
+        v["data_zero_ahead_off"] = bad;
         let _ = refused(v);
     }
 }
@@ -2050,6 +2114,26 @@ fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
     );
 }
 
+/// q79 slice 4 (the default flip, after lane nv-stx's two conditions on #2180): `object_meta_one_sync_multi_record` is a
+/// product key, ON when absent and off only for an explicit `false`; one-sync itself is unchanged.
+#[cfg(feature = "data-path")]
+#[test]
+fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
+    let absent = parse_t(&file(values("multi-absent"), ROLE)).expect("valid");
+    assert!(absent.object_meta_one_sync_multi_record, "on by default");
+    assert!(absent.object_meta_one_sync, "one-sync itself unchanged");
+    for (tag, v) in [("multi-on", true), ("multi-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_multi_record,
+            v
+        );
+    }
+}
+
 /// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
 /// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
 /// pool roots than k + m.
@@ -2088,4 +2172,210 @@ fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
             other => panic!("case {i}: {other:?}"),
         }
     }
+}
+
+/// S5.6-3a slice 1a, ALLOW: `[net]` with the declared compat profile gives the TCP `storage.rpc` listener (the
+/// registry port unless overridden); a config without `[net]` has none, as before (PRESERVE).
+#[test]
+fn net_with_the_declared_profile_gives_the_storage_rpc_listener() {
+    let none = parse_t(&file(values("tcp-none"), ROLE)).expect("valid");
+    assert_eq!(none.rpc_tcp, None);
+    assert!(!none.compat_profile);
+    let mut v = values("tcp-ok");
+    v["net"] = json!({ "control": { "interface": "eth1", "address": "10.0.0.5" } });
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    let t = c.rpc_tcp.expect("the listener");
+    assert_eq!(t.interface.as_str(), "eth1");
+    assert_eq!(
+        t.address,
+        "10.0.0.5".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert_eq!(t.port, None);
+    assert!(c.compat_profile);
+    v["net"]["listeners"] = json!({ "storage_rpc": { "port": 17450 } });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.rpc_tcp.expect("listener").port, Some(17450));
+}
+
+/// S5.6-3a slice 1a, DENY (XO ruling Q1, SEAM-08 `transport.fallback_profile`): `[net]` without the declared profile,
+/// another profile name, port 0, port 7451 (`storage.xfer.compat`), a host name or wildcard text for the address, and
+/// an unknown key are each refused (exit 78).
+#[test]
+fn net_is_refused_without_the_profile_or_with_a_bad_address_or_port() {
+    let net = json!({ "control": { "interface": "eth1", "address": "10.0.0.5" } });
+    let cases: Vec<(Value, Option<Value>, &str)> = vec![
+        (net.clone(), None, FALLBACK_PROFILE_KEY),
+        (
+            net.clone(),
+            Some(json!({ "fallback_profile": "generic" })),
+            FALLBACK_PROFILE_KEY,
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "10.0.0.5" },
+                    "listeners": { "storage_rpc": { "port": 0 } } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.listeners.storage_rpc.port",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "10.0.0.5" },
+                    "listeners": { "storage_rpc": { "port": 7451 } } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.listeners.storage_rpc.port",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "storage-1.example" } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.control.address",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "*" } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.control.address",
+        ),
+    ];
+    for (i, (n, t, want)) in cases.into_iter().enumerate() {
+        let mut v = values(&format!("tcp-deny-{i}"));
+        v["net"] = n;
+        if let Some(t) = t {
+            v["transport"] = t;
+        }
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => assert_eq!(key, want, "case {i}"),
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+    let mut v = values("tcp-deny-unknown");
+    v["net"] = json!({ "control": { "interface": "eth1", "address": "10.0.0.5", "pin": "x" } });
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// A §3.12 identity URI with `role` for the `[kms]` tests.
+#[cfg(feature = "data-path")]
+fn kms_uri(role: &str) -> String {
+    format!(
+        "nvstx://dev-bed/{}/node/{}/role/{role}",
+        nv_stx_types::id::ClusterId::from_bytes([0x11; 16])
+            .expect("cluster")
+            .to_text(),
+        nv_stx_types::id::NodeId::from_bytes([0x22; 16])
+            .expect("node")
+            .to_text()
+    )
+}
+
+/// A complete `[kms]` table.
+#[cfg(feature = "data-path")]
+fn kms_table() -> Value {
+    json!({
+        "socket": "/run/nv-stx/kms/local.sock",
+        "pinned_root": "/etc/nvstx-bed/kms-root.pem",
+        "expected_kms_uri": kms_uri("kms"),
+        "io_timeout_ms": 5000,
+        "call_deadline_ms": 2000
+    })
+}
+
+/// WP-M0-20 task 4c, `[kms]` (keys: SEAM-15 §3.9). ALLOW: absent is `None` (the provider stays `Absent`, as before);
+/// all five keys load as written. DENY (exit 78): every partial table (each key left out in turn, and an empty
+/// table), a relative or `..` path, a URI outside the §3.12 grammar or naming another role or a qualifier, a timeout or
+/// deadline of 0 or over 60000, and an unknown key.
+#[cfg(feature = "data-path")]
+#[test]
+fn kms_table_is_all_or_none_and_refuses_malformed_values() {
+    let none = parse_t(&file(values("kms-none"), ROLE)).expect("no [kms] starts");
+    assert_eq!(none.kms, None);
+    let mut v = values("kms-ok");
+    v[KMS_KEY] = kms_table();
+    let c = parse_t(&file(v, ROLE)).expect("a complete [kms] loads");
+    assert_eq!(
+        c.kms,
+        Some(KmsConfig {
+            socket: PathBuf::from("/run/nv-stx/kms/local.sock"),
+            pinned_root: PathBuf::from("/etc/nvstx-bed/kms-root.pem"),
+            expected_kms_uri: kms_uri("kms"),
+            io_timeout: std::time::Duration::from_millis(5000),
+            call_deadline_ms: 2000,
+        })
+    );
+    // partial: each key left out in turn, then the empty table
+    let keys = [
+        "socket",
+        "pinned_root",
+        "expected_kms_uri",
+        "io_timeout_ms",
+        "call_deadline_ms",
+    ];
+    let mut partial: Vec<Value> = keys
+        .iter()
+        .map(|k| {
+            let mut t = kms_table();
+            t.as_object_mut().expect("table").remove(*k);
+            t
+        })
+        .collect();
+    partial.push(json!({}));
+    for (i, t) in partial.into_iter().enumerate() {
+        let mut v = values(&format!("kms-partial-{i}"));
+        v[KMS_KEY] = t;
+        match refused(v) {
+            StorageConfigError::Field { key, rule } => {
+                assert_eq!(key, KMS_KEY, "partial case {i}");
+                assert!(rule.contains("set together"), "partial case {i}: {rule}");
+            }
+            other => panic!("partial case {i}: {other:?}"),
+        }
+    }
+    // malformed values, each refused under its own key
+    for (i, (k, value, refused_key)) in [
+        ("socket", json!("run/kms/local.sock"), "kms.socket"),
+        ("socket", json!("/run/nv-stx/../kms.sock"), "kms.socket"),
+        ("pinned_root", json!("kms-root.pem"), "kms.pinned_root"),
+        (
+            "pinned_root",
+            json!("/etc/./kms-root.pem"),
+            "kms.pinned_root",
+        ),
+        (
+            "expected_kms_uri",
+            json!("https://kms.local"),
+            "kms.expected_kms_uri",
+        ),
+        (
+            "expected_kms_uri",
+            json!(kms_uri("storage")),
+            "kms.expected_kms_uri",
+        ),
+        (
+            "expected_kms_uri",
+            json!(format!("{}/q/x1", kms_uri("kms"))),
+            "kms.expected_kms_uri",
+        ),
+        ("io_timeout_ms", json!(0), "kms.io_timeout_ms"),
+        ("io_timeout_ms", json!(60_001), "kms.io_timeout_ms"),
+        ("call_deadline_ms", json!(0), "kms.call_deadline_ms"),
+        ("call_deadline_ms", json!(60_001), "kms.call_deadline_ms"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("kms-bad-{i}"));
+        let mut t = kms_table();
+        t[k] = value;
+        v[KMS_KEY] = t;
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => assert_eq!(key, refused_key, "case {i}"),
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+    // an unknown key in the table: the values shape is refused (SEAM-19 INV-DEP-41)
+    let mut v = values("kms-unknown");
+    let mut t = kms_table();
+    t["client_key"] = json!("/etc/nvstx-bed/storage.key");
+    v[KMS_KEY] = t;
+    assert!(
+        matches!(refused(v), StorageConfigError::Effective(_)),
+        "an unknown [kms] key is refused"
+    );
 }

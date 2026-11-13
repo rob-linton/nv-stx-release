@@ -26,7 +26,7 @@ use nv_stx_types::id::NodeId;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
 use crate::cert::{pem_certificates, verify_chain_to_bundle};
-use crate::decision::{DecisionKind, VerifyContext, verify_decision};
+use crate::decision::{DecisionKind, DecisionMode, VerifyContext, verify_decision};
 use crate::evidence::IdCode;
 use crate::keystore::{FileKeyStore, ServiceKeyStore};
 use crate::names;
@@ -101,6 +101,8 @@ pub struct ServiceIdentity {
     device_admission: [u8; 16],
     service_key_spki_sha256: [u8; 32],
     leaf_serial: Vec<u8>,
+    mode: DecisionMode,
+    development_epoch: u64,
 }
 
 impl core::fmt::Debug for ServiceIdentity {
@@ -159,6 +161,14 @@ impl ServiceIdentity {
     /// The SPKI digest the decision binds.
     pub fn service_key_spki_sha256(&self) -> [u8; 32] {
         self.service_key_spki_sha256
+    }
+    /// The verified decision's mode (key 20): development only in a `dev-*` trust domain (SEAM-13 INV-ID-17).
+    pub fn mode(&self) -> DecisionMode {
+        self.mode
+    }
+    /// The verified decision's `development_epoch` (key 38).
+    pub fn development_epoch(&self) -> u64 {
+        self.development_epoch
     }
 }
 
@@ -345,9 +355,12 @@ fn load_inner(
     let (device_admission, service_key_spki_sha256) =
         (svc.device_decision.0, svc.service_key_spki_sha256);
     let (admission_id, admission_generation) = (c.admission_id, c.generation);
+    let (mode, development_epoch) = (c.mode, svc.development_epoch);
     drop(keys);
     let node_id = uri.node();
     Ok(ServiceIdentity {
+        mode,
+        development_epoch,
         chain: chain.iter().map(|c| c.as_ref().to_vec()).collect(),
         bundle,
         keystore,

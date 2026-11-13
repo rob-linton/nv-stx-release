@@ -47,6 +47,10 @@ mod product_meta;
 // S1.23 P3b-2 S3: the start's delivered rings as the product META host's credential-seal and token-root ports
 #[cfg(feature = "provider-cp-019")]
 mod product_rings;
+// KMS slice 2e (ii-a1): the supervisor channel's ProductDispatch(Metadata) to the linked CP-019 (SEAM-17 §3.2.1),
+// started beside the product exec server
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_metadata;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -86,6 +90,9 @@ mod exec;
 // S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
 #[cfg(feature = "data-path")]
 mod ec;
+// WP-M0-20 task 4c slice 1: `[kms]`, storage's data-KMS key provider over kms.local, built where the exec server is
+#[cfg(feature = "data-path")]
+mod kms;
 mod serve;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
 #[cfg(feature = "bed-config-source")]

@@ -2599,8 +2599,10 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-kms-proto",
  "nv-stx-locks",
+ "nv-stx-secret-mem",
  "nv-stx-types",
  "rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2614,6 +2616,7 @@ dependencies = [
  "nv-stx-kms-proto",
  "nv-stx-locks",
  "nv-stx-net",
+ "nv-stx-secret-mem",
  "nv-stx-telemetry",
  "nv-stx-types",
  "openraft",
@@ -2959,6 +2962,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-secret-mem"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-telemetry",
+ "rustix",
+ "zeroize",
+]
+
+[[package]]
 name = "nv-stx-storage"
 version = "0.1.0"
 dependencies = [
@@ -3111,6 +3123,7 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-mgmt-api",
  "nv-stx-package",
+ "nv-stx-telemetry",
  "nv-stx-testkit",
  "nv-stx-types",
  "rustix",

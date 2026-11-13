@@ -14,6 +14,7 @@ L1  = ["nv-stx-kernel-clock",   # SEAM-06 OD-LK-25 widened: one read-only adjtim
        "nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-md5x",   # S6.27 b1 (XO ruling, 12 Nov 2026): the MD5 block function with run-time AVX2/AVX-512 dispatch, std only; nv-stx-lb only
+       "nv-stx-secret-mem",   # SEAM-15 OD-KEY-07 interim ruling (b) (M0 freeze, 6 Nov 2026): the shared locked arena; named only by nv-stx-kms-core (L4) and nv-stx-kms-client (L2), downward edges (dependency-policy [first-party.confined]); lb/storage reach it only through kms-client
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
@@ -43,8 +44,8 @@ L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp", "nv-stx-build"]   # nv-st
 T   = ["nv-stx-testkit", "nv-stx-alloc-count", "xtask", "nv-stx-scenarios"]
 
 [conditional]             # catalogued crates that exist only when their open decision selects them (SEAM-01 §3.1)
-"nv-stx-secret-mem"   = { layer = "L1", decision = "SEAM-15 OD-KEY-07 (b)" }
 # (0.47) nv-stx-provider-abi moved to [layers] L2 as a provisional crate (SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 open)
+# nv-stx-secret-mem moved to [layers] L1 when SEAM-15 OD-KEY-07 interim ruling (b) selected it (M0 freeze, 6 Nov 2026)
 
 [same-layer]              # complete allowlist [from, to]; check-layers rejects any other edge and any cycle
 L0 = [["nv-stx-types", "nv-stx-errors"],
@@ -53,6 +54,7 @@ L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
       ["nv-stx-kms-proto", "nv-stx-telemetry"],   # NeverEmit on the share-carrying KmsAdmin types (SEAM-18 INV-TEL-07; SEAM-01 §3.3 L1 row)
+      ["nv-stx-secret-mem", "nv-stx-telemetry"],  # NeverEmit on SecretSlot (SEAM-18 INV-TEL-07, CT-TEL-03), moved with the arena from kms-core (SEAM-15 OD-KEY-07 (b))
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
       ["nv-stx-mgmt-api", "nv-stx-dcbor"],        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
@@ -226,7 +228,8 @@ allowed-literals = [
 "nv-stx-verifier" = ["nv-stx-runtime", "nv-stx-identity", "nv-stx-mgmt-api", "nv-stx-net", "nv-stx-telemetry",
                    "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # only under the optional features provider-attest-* (SEAM-01 §3.6)
-"nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
+"nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-telemetry"]   # WP-D1-10 (S2.10 a1): `development explain`'s pure causal-explanation builder (L1, already linked through mgmt-api)
 "nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors",
                    "nv-stx-build",   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
                    "nv-stx-extension"]   # `dev --invoke`: sandbox::local_dev only (SEAM-01 §3.6, 1.0)
@@ -237,8 +240,9 @@ allowed-literals = [
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
 "nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint",
-                    "audit-spool"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
+                    "audit-spool", "namespace-profile-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
 # nv-stx-storage's other kernel features: recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
+# namespace-profile-mint (KMS slice 2e (ii-a1), SEAM-03 owner nv-stx5's ruling of 13 November 2026): the sealed NamespaceProfileGrant one CP-023-forwarded NamespaceSecurityProfile 0xC0 update writes under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

@@ -1082,6 +1082,7 @@ mod tests {
                 },
                 config_generation: 0,
                 development_epoch: 0,
+                instance_id: None,
             }),
         }
     }

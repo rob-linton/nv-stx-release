@@ -730,15 +730,26 @@ fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_
     }
     .encode_in(&scope)
     .unwrap();
+    // KMS slice 2e (SEAM-03 §3.6 L688): the namespace is created with its NamespaceSecurityProfile 0xC0 version 1
+    let profile = nv_stx_metadata::authority::NamespaceSecurityProfileKey { profile_version: 1 }
+        .encode_in(&scope)
+        .unwrap();
     let mut want: Vec<&Vec<u8>> = stripes
         .iter()
-        .chain([&k08, &k45, &fence, &mirror, &coverage])
+        .chain([&k08, &k45, &fence, &mirror, &coverage, &profile])
         .collect();
     want.sort();
     let got: Vec<&Vec<u8>> = store.keys().collect();
     assert_eq!(
         got, want,
-        "exactly the credential pair, the 16 stripes, the fence, the mirror row and the coverage row"
+        "exactly the credential pair, the 16 stripes, the fence, the mirror row, the coverage row and the profile v1"
+    );
+    let v1: nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile =
+        support::decode(&profile, &store[&profile]);
+    assert_eq!(
+        v1,
+        nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile::initial_none(),
+        "created explicit none"
     );
     let c: nv_stx_metadata::records::backup::BackupCoverage =
         support::decode(&coverage, &store[&coverage]);

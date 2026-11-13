@@ -159,8 +159,9 @@ pub(crate) struct Identity {
     pub(crate) clock_label: &'static str,
     /// The trust-bundle generation the lb sends and signs with, and expects of storage (the bed's 1).
     pub(crate) bundle_generation: u64,
-    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof and (WP-D3-17
-    /// L2) the service-admission proof the agent relays. Shared by every refreshed identity ([`Identity::adopt`]).
+    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof, (S5.6-3a)
+    /// the `storage.rpc` TLS client's CertificateVerify and (WP-D3-17 L2) the service-admission proof the agent relays,
+    /// so it is shared, by every refreshed identity too ([`Identity::adopt`]).
     pub(crate) service_key: Arc<dyn ServiceKeyStore + Send + Sync>,
     /// The service certificate chain, leaf first (HELLO `service_cert_chain`).
     pub(crate) service_cert_chain: Vec<CertificateDer<'static>>,

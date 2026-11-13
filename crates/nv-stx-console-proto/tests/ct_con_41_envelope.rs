@@ -1037,3 +1037,179 @@ mod fault_arm {
         }
     }
 }
+
+// ---- WP-D1-04 task 5: dev.workspace.reset|reseed
+
+mod workspace_reset {
+    use std::num::NonZeroU64;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevWorkspaceReset, DevWorkspaceResult,
+        console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+
+    fn map(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&DValue::Map(
+            e.into_iter().map(|(k, v)| (DValue::Uint(k), v)).collect(),
+        ))
+        .unwrap()
+    }
+
+    /// ALLOW: both ops carry group `dev`; each body encodes to the reference map byte for byte (written from the key
+    /// table, never through the encoder) and round trips.
+    #[test]
+    fn workspace_bodies_encode_to_the_reference_and_round_trip() {
+        for op in [DEV_WORKSPACE_RESET_OP, DEV_WORKSPACE_RESEED_OP] {
+            assert_eq!(console_op_group(op), Some(ActionGroup::Dev), "{op}");
+        }
+        let req = DevWorkspaceReset {
+            generation: NonZeroU64::new(2).unwrap(),
+            critical_keys: Vec::new(),
+        };
+        let b = req.encode().unwrap();
+        assert_eq!(b, map(vec![(1, DValue::Uint(2))]));
+        assert_eq!(DevWorkspaceReset::decode(&b).unwrap(), req);
+        let res = DevWorkspaceResult {
+            generation: NonZeroU64::new(u64::MAX).unwrap(),
+            faults_cleared: 3,
+            fixtures_reseeded: 0,
+            critical_keys: Vec::new(),
+        };
+        let b = res.encode().unwrap();
+        assert_eq!(
+            b,
+            map(vec![
+                (1, DValue::Uint(u64::MAX)),
+                (2, DValue::Uint(3)),
+                (3, DValue::Uint(0))
+            ])
+        );
+        assert_eq!(DevWorkspaceResult::decode(&b).unwrap(), res);
+    }
+
+    /// DENY: a generation of 0 or 1, a missing key, an unknown critical key or a text generation is refused by the decoder,
+    /// and generation 1 by the encoder too.
+    #[test]
+    fn a_workspace_body_out_of_its_rules_is_refused() {
+        for bad in [
+            map(vec![(1, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(1))]),
+            map(vec![]),
+            map(vec![
+                (0, DValue::Array(vec![DValue::Uint(2)])),
+                (1, DValue::Uint(2)),
+            ]),
+            map(vec![(1, DValue::Text("2".to_owned()))]),
+        ] {
+            assert!(DevWorkspaceReset::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        assert!(
+            DevWorkspaceReset {
+                generation: NonZeroU64::new(1).unwrap(),
+                critical_keys: Vec::new(),
+            }
+            .encode()
+            .is_err()
+        );
+        for bad in [
+            map(vec![(1, DValue::Uint(2)), (2, DValue::Uint(0))]),
+            map(vec![
+                (1, DValue::Uint(0)),
+                (2, DValue::Uint(0)),
+                (3, DValue::Uint(0)),
+            ]),
+        ] {
+            assert!(DevWorkspaceResult::decode(&bad).is_err(), "{bad:02x?}");
+        }
+    }
+}
+
+// ---- S2.13 WP-D1-13: dev.faults.disarm
+
+mod fault_disarm {
+    use std::num::NonZeroU32;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_FAULTS_DISARM_OP, DevFaultDisarm, DevFaultDisarmed, FaultDisarmState, console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+
+    fn map(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&DValue::Map(
+            e.into_iter().map(|(k, v)| (DValue::Uint(k), v)).collect(),
+        ))
+        .unwrap()
+    }
+
+    /// ALLOW: the op carries group `dev`; both bodies encode to the reference map byte for byte (written from the
+    /// section comment's key table, never through the encoder) and round trip, every state at both `seq` bounds.
+    #[test]
+    fn disarm_bodies_encode_to_the_reference_and_round_trip() {
+        assert_eq!(
+            console_op_group(DEV_FAULTS_DISARM_OP),
+            Some(ActionGroup::Dev)
+        );
+        for seq in [1, u32::MAX] {
+            let d = DevFaultDisarm {
+                seq: NonZeroU32::new(seq).unwrap(),
+                critical_keys: Vec::new(),
+            };
+            let want = map(vec![(1, DValue::Uint(u64::from(seq)))]);
+            assert_eq!(d.encode().unwrap(), want, "seq {seq}");
+            assert_eq!(DevFaultDisarm::decode(&want).unwrap(), d);
+        }
+        for (state, code, hits) in [
+            (FaultDisarmState::Disarmed, 1, 3),
+            (FaultDisarmState::Ended, 2, 1_000_000),
+            (FaultDisarmState::Absent, 3, 0),
+        ] {
+            let a = DevFaultDisarmed {
+                state,
+                hits,
+                critical_keys: Vec::new(),
+            };
+            let want = map(vec![(1, DValue::Uint(code)), (2, DValue::Uint(hits))]);
+            assert_eq!(a.encode().unwrap(), want, "{state:?}");
+            assert_eq!(DevFaultDisarmed::decode(&want).unwrap(), a);
+        }
+    }
+
+    /// DENY: a `seq` of 0 or above `u32::MAX`, a missing or text `seq`, an unknown critical key; an unknown state, a
+    /// missing key, hits on an absent entry (both directions) are refused.
+    #[test]
+    fn disarm_bodies_out_of_form_are_refused() {
+        for bad in [
+            map(vec![(1, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(u64::from(u32::MAX) + 1))]),
+            map(vec![]),
+            map(vec![(1, DValue::Text("1".to_owned()))]),
+            map(vec![
+                (0, DValue::Array(vec![DValue::Uint(2)])),
+                (1, DValue::Uint(1)),
+            ]),
+        ] {
+            assert!(DevFaultDisarm::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        for bad in [
+            map(vec![(1, DValue::Uint(0)), (2, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(4)), (2, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(1))]),
+            map(vec![(2, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(3)), (2, DValue::Uint(1))]),
+        ] {
+            assert!(DevFaultDisarmed::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        assert!(
+            DevFaultDisarmed {
+                state: FaultDisarmState::Absent,
+                hits: 1,
+                critical_keys: Vec::new(),
+            }
+            .encode()
+            .is_err()
+        );
+    }
+}

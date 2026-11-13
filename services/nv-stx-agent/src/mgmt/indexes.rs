@@ -33,14 +33,15 @@ fn malformed() -> Answer {
     Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE))
 }
 
-/// The broker request for the path's `namespace_id` and `bucket_id` and the query string `query` (without `?`) on
-/// behalf of `v`'s principal, or the 400 a malformed one gets. `tenant_id` exactly once; any other word is refused,
-/// never ignored.
-fn request_of(
+/// The broker request `op(bucket)` for the path's `namespace_id` and `bucket_id` and the query string `query`
+/// (without `?`) on behalf of `v`'s principal, or the 400 a malformed one gets. `tenant_id` exactly once; any other
+/// word is refused, never ignored. Shared by every `B/` route of the broker (the index list, the version counts).
+pub(super) fn request_of(
     namespace_id: &str,
     bucket_id: &str,
     query: Option<&str>,
     v: &VerifiedSession,
+    op: impl FnOnce(BucketId) -> BrokerOp,
 ) -> Result<BrokerRequest, Answer> {
     let namespace = NamespaceId::parse_text(namespace_id).map_err(|_| malformed())?;
     let bucket = BucketId::parse_text(bucket_id).map_err(|_| malformed())?;
@@ -61,7 +62,7 @@ fn request_of(
         principal: v.principal_id,
         scope: NamespaceScope { tenant, namespace },
         trace: None,
-        op: BrokerOp::ListIndexes(ListIndexes { bucket }),
+        op: op(bucket),
     })
 }
 
@@ -103,7 +104,9 @@ pub(crate) async fn list(
     if v.restriction == Restriction::HostMaintenance {
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
-    let request = match request_of(namespace_id, bucket_id, query, v) {
+    let request = match request_of(namespace_id, bucket_id, query, v, |bucket| {
+        BrokerOp::ListIndexes(ListIndexes { bucket })
+    }) {
         Ok(r) => r,
         Err(a) => return a,
     };

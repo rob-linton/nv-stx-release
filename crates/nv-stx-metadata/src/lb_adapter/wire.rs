@@ -45,7 +45,10 @@ use super::{
     ShapeReject, SigningKey, TagEntry, USER_METADATA_MAX, UploadEntry, UserMetadataEntry,
     release_state_code, release_state_from_code,
 };
+use super::{CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState};
 use super::{EntryVersion, VersionListing, VersionMarker};
+use crate::records::folder_security::MAX_DESCRIPTOR_BYTES;
+use nv_stx_types::id::DescriptorId;
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
 pub const ETAG_MAX: usize = 64;
@@ -133,6 +136,73 @@ pub mod pb {
         pub guard_keys: Vec<Vec<u8>>,
         #[prost(bytes = "vec", optional, tag = "5")]
         pub bucket: Option<Vec<u8>>,
+        /// S4.7 (ruling (B)): the object key whose candidate ancestors are asked for, once.
+        #[prost(bytes = "vec", tag = "6")]
+        pub folder_key: Vec<u8>,
+        /// S4.7 (ruling (B)): each ancestor's length in `folder_key`, shortest first (packed).
+        #[prost(uint32, repeated, tag = "7")]
+        pub folder_lengths: Vec<u32>,
+    }
+
+    /// `FolderAnswer` (S4.7): one requested prefix's FolderSecurity row, positionally.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FolderAnswer {
+        /// 1 present, 2 absent; 0 and others refused.
+        #[prost(uint32, tag = "1")]
+        pub state: u32,
+        #[prost(bytes = "vec", tag = "2")]
+        pub descriptor_id: Vec<u8>,
+        #[prost(uint64, tag = "3")]
+        pub descriptor_generation: u64,
+        #[prost(uint64, tag = "4")]
+        pub guard_generation: u64,
+        #[prost(message, optional, tag = "5")]
+        pub descriptor: Option<FolderDescriptor>,
+    }
+
+    /// `FolderDescriptor` (S4.7): the nearest present folder's SecurityDescriptor `0x41`. `Debug` shows the length.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct FolderDescriptor {
+        #[prost(uint64, tag = "1")]
+        pub generation: u64,
+        #[prost(bytes = "vec", tag = "2")]
+        pub canonical: Vec<u8>,
+    }
+
+    impl core::fmt::Debug for FolderDescriptor {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            // SEAM-18 INV-TEL-10: a descriptor's SIDs are tenant data
+            f.debug_struct("FolderDescriptor")
+                .field("generation", &self.generation)
+                .field("canonical_len", &self.canonical.len())
+                .finish()
+        }
+    }
+
+    /// `CallerSidMapping` (S4.7): the verified caller's IdentityMapping row. `Debug` shows the SID's length only.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct CallerSidMapping {
+        #[prost(bytes = "vec", tag = "1")]
+        pub sid: Vec<u8>,
+        /// 1 Active, 2 Retired, 3 OtherSubject, 4 Absent; 0 and others refused.
+        #[prost(uint32, tag = "2")]
+        pub sid_row: u32,
+        #[prost(uint64, tag = "3")]
+        pub valid_from_ms: u64,
+        #[prost(uint64, tag = "4")]
+        pub valid_until_ms: u64,
+    }
+
+    impl core::fmt::Debug for CallerSidMapping {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            // SEAM-18 INV-TEL-10: a SID is tenant data
+            f.debug_struct("CallerSidMapping")
+                .field("sid_len", &self.sid.len())
+                .field("sid_row", &self.sid_row)
+                .finish_non_exhaustive()
+        }
     }
 
     /// `GuardAnswer`.
@@ -163,6 +233,15 @@ pub mod pb {
         pub namespace_authority: Option<NamespaceAuthorityView>,
         #[prost(uint32, optional, tag = "7")]
         pub bucket_versioning: Option<u32>,
+        /// S4.7: the answered bucket's `folders_ever`.
+        #[prost(bool, tag = "8")]
+        pub bucket_has_folders: bool,
+        /// S4.7: one per requested prefix, in request order, when `bucket_has_folders`.
+        #[prost(message, repeated, tag = "9")]
+        pub folders: Vec<FolderAnswer>,
+        /// S4.7: the caller's mapping, read only beside a present folder.
+        #[prost(message, optional, tag = "10")]
+        pub caller_mapping: Option<CallerSidMapping>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -913,6 +992,13 @@ pub fn encode_read_policy_state(r: &ReadPolicyState) -> Result<Vec<u8>, ShapeRej
         credential: r.credential.to_cbe_vec(),
         guard_keys: r.guard_keys.iter().map(Cbe::to_cbe_vec).collect(),
         bucket: r.bucket.clone(),
+        folder_key: r.folder_chain.key().to_vec(),
+        folder_lengths: r
+            .folder_chain
+            .lengths()
+            .iter()
+            .map(|l| u32::from(*l))
+            .collect(),
     }))
 }
 
@@ -926,6 +1012,9 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
     if w.guard_keys.len() > super::POLICY_GUARD_KEYS_MAX {
         return Err(reject(OP_POLICY, "more than 32 guard keys"));
     }
+    // SEAM-03 INV-MD-34: (S4.7) the chain's rules hold before any guard key is decoded (`FolderChain::from_wire`:
+    // at most 128 lengths, strictly increasing, each ending at a '/' of a key of at most 1,024 bytes)
+    let folder_chain = super::FolderChain::from_wire(w.folder_key, &w.folder_lengths)?;
     let r = ReadPolicyState {
         endpoint: id(
             &w.endpoint,
@@ -950,9 +1039,103 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
             .map(|k| cbe::<PolicyGuardKey>(k, OP_POLICY, "a guard key is not a PolicyGuardKey"))
             .collect::<Result<_, _>>()?,
         bucket: w.bucket,
+        folder_chain,
     };
     r.check_shape()?;
     Ok(r)
+}
+
+fn folder_to_pb(f: &FolderAnswer) -> pb::FolderAnswer {
+    let descriptor = f.descriptor.as_ref().map(|d| pb::FolderDescriptor {
+        generation: d.generation.get(),
+        canonical: d.canonical.clone(),
+    });
+    match f.read {
+        FolderRead::Present {
+            descriptor_id,
+            descriptor_generation,
+            guard_generation,
+        } => pb::FolderAnswer {
+            state: GUARD_PRESENT,
+            descriptor_id: descriptor_id.as_bytes().to_vec(),
+            descriptor_generation: descriptor_generation.get(),
+            guard_generation: guard_generation.get(),
+            descriptor,
+        },
+        FolderRead::Absent => pb::FolderAnswer {
+            state: GUARD_ABSENT,
+            descriptor_id: Vec::new(),
+            descriptor_generation: 0,
+            guard_generation: 0,
+            descriptor,
+        },
+    }
+}
+
+// SEAM-03 INV-MD-38: (S4.7) the state is explicit; a present folder carries a 16-byte non-zero DescriptorId and two
+// generations ≥ 1, an absent one carries nothing; the canonical bound holds at decode
+fn folder_from_pb(f: &pb::FolderAnswer) -> Result<FolderAnswer, ShapeReject> {
+    let read = match f.state {
+        GUARD_PRESENT => FolderRead::Present {
+            descriptor_id: id(
+                &f.descriptor_id,
+                DescriptorId::from_bytes,
+                OP_POLICY,
+                "a folder descriptor_id is not a 16-byte non-zero id",
+            )?,
+            descriptor_generation: NonZeroU64::new(f.descriptor_generation)
+                .ok_or_else(|| reject(OP_POLICY, "a folder descriptor_generation is 0"))?,
+            guard_generation: NonZeroU64::new(f.guard_generation)
+                .ok_or_else(|| reject(OP_POLICY, "a folder guard_generation is 0"))?,
+        },
+        GUARD_ABSENT
+            if f.descriptor_id.is_empty()
+                && f.descriptor_generation == 0
+                && f.guard_generation == 0 =>
+        {
+            FolderRead::Absent
+        }
+        GUARD_ABSENT => return Err(reject(OP_POLICY, "an absent folder carries state")),
+        _ => return Err(reject(OP_POLICY, "folder state unspecified or unknown")),
+    };
+    let descriptor = f
+        .descriptor
+        .as_ref()
+        .map(|d| {
+            if d.canonical.is_empty() || d.canonical.len() > MAX_DESCRIPTOR_BYTES {
+                return Err(reject(
+                    OP_POLICY,
+                    "folder descriptor canonical is not 1..=61440 bytes",
+                ));
+            }
+            Ok(FolderDescriptor {
+                generation: NonZeroU64::new(d.generation)
+                    .ok_or_else(|| reject(OP_POLICY, "a folder descriptor generation is 0"))?,
+                canonical: d.canonical.clone(),
+            })
+        })
+        .transpose()?;
+    Ok(FolderAnswer { read, descriptor })
+}
+
+fn caller_to_pb(c: &CallerSidMapping) -> pb::CallerSidMapping {
+    pb::CallerSidMapping {
+        sid: c.sid.clone(),
+        sid_row: c.sid_row.code(),
+        valid_from_ms: c.valid_from_ms,
+        valid_until_ms: c.valid_until_ms,
+    }
+}
+
+fn caller_from_pb(c: &pb::CallerSidMapping) -> Result<CallerSidMapping, ShapeReject> {
+    let m = CallerSidMapping {
+        sid: c.sid.clone(),
+        sid_row: SidRowState::from_code(c.sid_row)?,
+        valid_from_ms: c.valid_from_ms,
+        valid_until_ms: c.valid_until_ms,
+    };
+    m.check_shape()?;
+    Ok(m)
 }
 
 fn guard_to_pb((k, g): &(PolicyGuardKey, GuardRead)) -> pb::GuardAnswer {
@@ -1002,6 +1185,9 @@ pub fn encode_policy_state_answer(
         bucket_versioning: a
             .bucket_versioning
             .and_then(|v| u32::try_from(v as i32).ok()),
+        bucket_has_folders: a.bucket_has_folders,
+        folders: a.folders.iter().map(folder_to_pb).collect(),
+        caller_mapping: a.caller_mapping.as_ref().map(caller_to_pb),
     }))
 }
 
@@ -1093,6 +1279,10 @@ pub fn decode_policy_state_answer(
     if w.guards.len() > super::POLICY_GUARD_KEYS_MAX {
         return Err(reject(OP_POLICY, "more than 32 guard answers"));
     }
+    // SEAM-03 INV-MD-34: (S4.7) the folder count bound holds before any folder answer is decoded
+    if w.folders.len() > super::FOLDER_PREFIXES_MAX {
+        return Err(reject(OP_POLICY, "more than 128 folder answers"));
+    }
     let a = PolicyStateAnswer {
         guards: w
             .guards
@@ -1159,6 +1349,13 @@ pub fn decode_policy_state_answer(
                 _ => Err(reject(OP_POLICY, "bucket_versioning is not 1, 2 or 3")),
             })
             .transpose()?,
+        bucket_has_folders: w.bucket_has_folders,
+        folders: w
+            .folders
+            .iter()
+            .map(folder_from_pb)
+            .collect::<Result<_, _>>()?,
+        caller_mapping: w.caller_mapping.as_ref().map(caller_from_pb).transpose()?,
     };
     a.check_against(request)?;
     Ok(a)

@@ -7,24 +7,50 @@
 //!
 //! WP-D3-15 slice 1: [`session::KmsSession`], a blocking `nvkms/1` client of the colocated KMS on `kms.local`
 //! (`kms-mtls-v1`, `HELLO`, `AcquireLease`), and [`lease::Lease`], a grant's identifiers with a `local_deadline` on
-//! the monotonic clock that nothing moves later. No key material, cache, renewal scheduler or storage wiring yet.
+//! the monotonic clock that nothing moves later. No key material, cache or renewal scheduler yet.
+//!
+//! WP-M0-20 task 4c slice 1: [`KeyProviderHandle::Present`] over [`provider::KmsProvider`], a configured `kms.local`
+//! authority with one lazily opened session per namespace scope, whose [`DataKmsStatus`] says whether the last connect
+//! and `HELLO` succeeded. It serves no key-using request yet: [`KeyProviderHandle::admit`] refuses every one.
+//!
+//! SEAM-15 OD-KEY-07 (b), slice 1: [`secret::DekArena`], the client's locked, non-dumpable arena from the shared
+//! `nv-stx-secret-mem` crate, built fail closed and not yet used by the session.
 #![forbid(unsafe_code)]
+
+use std::sync::Arc;
 
 pub mod filter;
 pub mod lease;
+pub mod provider;
+pub mod secret;
 pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
-/// A service's key provider (SEAM-15 §3.9). `Present` arrives with the nv-stx-kms client.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A service's key provider (SEAM-15 §3.9).
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub enum KeyProviderHandle {
     /// No selected consumer for this role: no session, no secret memory, no readiness probe.
     #[default]
     Absent,
+    /// A configured data-KMS ([`provider::KmsProvider`]), shared by every clone of the handle.
+    Present(Arc<provider::KmsProvider>),
 }
+
+impl PartialEq for KeyProviderHandle {
+    /// `Absent` equals `Absent`; two `Present` handles are equal when they share one provider.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Present(a), Self::Present(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KeyProviderHandle {}
 
 /// A refusal of the key path, before any provider call (SEAM-15 client-only `KeyError` values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +69,48 @@ pub enum KeyError {
     ModeNotSupported,
     /// The OS random source could not mint a request ID: no request is made.
     RequestIdUnavailable,
+    /// A data-KMS is configured but unreachable, or it did not admit this service's session: the key-using request
+    /// fails closed, never on the raw path or another authority (SEAM-15 INV-KEY-03).
+    AuthorityUnavailable,
+    /// The data-KMS is configured, but this client serves no key-using purpose yet (no consumer, no locked arena,
+    /// OD-KEY-07): the request fails closed (SEAM-15 §6 client-only `PurposeNotImplemented`).
+    PurposeNotImplemented,
 }
 
-/// The data-KMS status a service reports (SEAM-15 §6 status row).
+/// The data-KMS status a service reports (SEAM-15 §6 status row; the §3.23 values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataKmsStatus {
     /// No key consumer is configured: the data-KMS is not used, which is not unhealthy (INV-KEY-02).
     NotUsed,
+    /// Configured; no session has been opened yet.
+    Acquiring,
+    /// Configured; the last connect and `HELLO` succeeded.
+    Ready,
+    /// Configured; the last connect or `HELLO` failed, and every key-using request fails closed.
+    Unavailable(Unavailable),
+}
+
+/// Why a configured data-KMS is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// No session: the socket, the handshake or the transport check failed before the KMS answered `HELLO`.
+    Unreachable,
+    /// The KMS answered `HELLO` with a refusal (for example `DENIED_ADMISSION`), or the client role filter refused the
+    /// session's purposes.
+    NotAdmitted,
+}
+
+impl Unavailable {
+    /// The reason's report name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::NotAdmitted => "not_admitted",
+        }
+    }
 }
 
 impl DataKmsStatus {
@@ -59,6 +119,18 @@ impl DataKmsStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotUsed => "not_used",
+            Self::Acquiring => "acquiring",
+            Self::Ready => "ready",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+
+    /// The unavailability reason's report name, for [`Self::Unavailable`] only.
+    #[must_use]
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unavailable(u) => Some(u.as_str()),
+            _ => None,
         }
     }
 }
@@ -75,19 +147,27 @@ impl KeyProviderHandle {
     pub fn status(&self) -> DataKmsStatus {
         match self {
             Self::Absent => DataKmsStatus::NotUsed,
+            Self::Present(p) => p.status(),
         }
     }
 
     /// Admits one request on the key path. `selected` says whether the request's bucket selects a key-using feature
     /// (an encrypted profile). An unselected request proceeds with no key call (SEAM-15 INV-KEY-01, the raw-path
-    /// rule); a selected one is refused with [`KeyError::NotConfigured`] when no provider is present.
+    /// rule); a selected one is refused: no provider is present, or the present one cannot serve it yet.
     ///
     /// # Errors
-    /// [`KeyError::NotConfigured`]: `selected` with an [`Self::Absent`] handle.
+    /// For a `selected` request: [`KeyError::NotConfigured`] with an [`Self::Absent`] handle;
+    /// [`KeyError::AuthorityUnavailable`] when the configured KMS's last connect or `HELLO` failed; otherwise
+    /// [`KeyError::PurposeNotImplemented`] (no key-using consumer exists yet).
     pub fn admit(&self, selected: bool) -> Result<(), KeyError> {
         match (self, selected) {
             (_, false) => Ok(()),
             (Self::Absent, true) => Err(KeyError::NotConfigured),
+            // SEAM-15 INV-KEY-03: a selected feature the provider cannot serve fails explicitly, never as plaintext
+            (Self::Present(p), true) => match p.status() {
+                DataKmsStatus::Unavailable(_) => Err(KeyError::AuthorityUnavailable),
+                _ => Err(KeyError::PurposeNotImplemented),
+            },
         }
     }
 }
@@ -109,5 +189,21 @@ mod tests {
         let h = KeyProviderHandle::default();
         assert_eq!(h.admit(false), Ok(()));
         assert_eq!(h.admit(true), Err(KeyError::NotConfigured));
+    }
+
+    #[test]
+    fn data_kms_status_report_names() {
+        assert_eq!(DataKmsStatus::NotUsed.as_str(), "not_used");
+        assert_eq!(DataKmsStatus::NotUsed.reason(), None);
+        assert_eq!(DataKmsStatus::Acquiring.as_str(), "acquiring");
+        assert_eq!(DataKmsStatus::Ready.as_str(), "ready");
+        assert_eq!(DataKmsStatus::Ready.reason(), None);
+        let down = DataKmsStatus::Unavailable(Unavailable::Unreachable);
+        assert_eq!(
+            (down.as_str(), down.reason()),
+            ("unavailable", Some("unreachable"))
+        );
+        let refused = DataKmsStatus::Unavailable(Unavailable::NotAdmitted);
+        assert_eq!(refused.reason(), Some("not_admitted"));
     }
 }

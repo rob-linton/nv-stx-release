@@ -471,6 +471,31 @@ impl Client {
     pub(crate) fn same(&self, other: &Client) -> bool {
         self.commands.same_channel(&other.commands)
     }
+
+    /// D503: a client on a session whose storage node is down, as the lb sees it before anything is marked: every open
+    /// is dropped unanswered, so it fails `Lost` before any answer. The count is the opens it saw. Spawns its drain, so
+    /// it needs a runtime.
+    pub(crate) fn lost(features: FeatureSet) -> (Client, Arc<std::sync::atomic::AtomicUsize>) {
+        let (commands, mut queue) = mpsc::channel::<Command>(COMMAND_QUEUE);
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(c) = queue.recv().await {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(c);
+            }
+        });
+        (
+            Client {
+                commands,
+                features,
+                request_cap: nv_stx_rpc::exec::FRAME_BODY_MAX,
+                credit_batch: 1,
+                gate: None,
+            },
+            seen,
+        )
+    }
 }
 
 /// WP-D3-17 L2b (MED 2): a client held to `gate` on a session task the test plays ([`GatedQueue`]), for the product
@@ -1065,9 +1090,15 @@ async fn open(
     else {
         return Ok(Err(OpenError::TooLarge));
     };
+    // SEAM-08 INV-RPC-28: (S4.7) the stream's RESPONSE bound is chosen from this REQUEST's service and method (only a
+    // META ReadPolicyState answer may pass 64 KiB), so the machine checks each RESPONSE from its header alone. The lb
+    // encodes every envelope itself; one that is not a field sequence is refused unsent, as an oversized one
+    let Some((service, method)) = nv_stx_rpc::exec::request_kind(envelope) else {
+        return Ok(Err(OpenError::TooLarge));
+    };
     // SEAM-08 INV-RPC-16: the machine bounds the lb's open streams by the negotiated max_streams; a full table refuses
     // the call, it never evicts an open stream
-    let id = match conn.session.open_stream() {
+    let id = match conn.session.open_stream_for(service, method) {
         Ok(id) => id,
         Err(e) => return Ok(Err(OpenError::from_machine(e))),
     };
@@ -1113,7 +1144,7 @@ fn route(conn: &mut Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
     // the frame moves to its stream as it is (no copy); the session's buffer is left empty
     let mut frame = std::mem::take(&mut *conn.buf);
     frame.truncate(n);
-    let body = Body::pooled(frame, HEADER_LEN, Arc::clone(&conn.sock.pool));
+    let body = Body::pooled(frame, HEADER_LEN, Arc::clone(conn.sock.pool()));
     match tx.try_send(Item::Frame(make(body, end))) {
         Ok(()) if end => {
             routes.remove(&id);

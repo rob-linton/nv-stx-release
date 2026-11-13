@@ -205,6 +205,7 @@ impl World {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         }
     }
@@ -394,6 +395,7 @@ fn request() -> ReadPolicyState {
         },
         guard_keys: vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
         bucket: None,
+        folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
     }
 }
 
