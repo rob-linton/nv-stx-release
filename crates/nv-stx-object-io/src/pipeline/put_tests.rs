@@ -183,6 +183,10 @@ mod defer_last_tests;
 #[path = "put_chain_tests.rs"]
 mod chain_tests;
 
+// q79 C3: a chunked publication resumed under the same identities (skipped chunks, the Protected backstop)
+#[path = "put_resume_tests.rs"]
+mod resume_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
