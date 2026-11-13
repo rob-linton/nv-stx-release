@@ -1,0 +1,604 @@
+//! Causal explanations of one S3 request from its spans (SEAM-18 §3.14 "Causal explanation"; WP-D1-10 task 4,
+//! S2.10 slice a1). Pure: the caller reads the span lines (`nv-stx.span.v1`, written by the lb's and storage's span
+//! spools, `services/nv-stx-lb/src/bed_spans.rs` and `services/nv-stx-storage/src/exec/spans.rs`), keeps those of
+//! one request, says what it could read of each service's spool, and [`explain`] returns the explanation;
+//! [`CausalExplanation::to_json`] renders `nv-stx.causal-explanation.v1`
+//! (`schemas/telemetry/causal-explanation.v1.schema.json`).
+//!
+//! - **Order** follows the causal edges: each root (an lb request span, `parent_span_id` all zeros) is followed by its
+//!   children, each child by its own, siblings by start time. A GET root's inline `children` (one line per GET, see
+//!   the lb's spans) become steps under it with no start of their own. A span whose parent is not among the lines is
+//!   listed after the tree and reported as an `unlinked` gap.
+//! - **Coverage** is `complete` only when every service the request reached left spans: a spool that is missing or
+//!   unreadable, an lb root that is absent, or an lb that dispatched to storage (`exec.dispatch`) with no storage span
+//!   for the request, is a gap naming the service and the reason. Missing evidence is never reported as success
+//!   (SEAM-18 §6, COV NO DATA).
+//! - **Publication** (PDE §5 L121): `confirmed` when every publication step (`cp019.publish`, `cp019.commit_part`,
+//!   `cp019.delete`) answered OK; `ambiguous` when one failed (a failed commit call does not prove nothing was
+//!   written); `uncommitted` when a write operation has no publication step and storage's coverage is complete; absent
+//!   for a read or when storage's spans are missing.
+//! - **Kinds** come from one closed table ([`step_kind`]) mapping span names to §3.14's `StepKind`s; a span with no
+//!   kind is still listed, with `kind` null, so nothing is hidden.
+//! - Every string comes from a spool and is escaped on output; the spools carry no object key, bucket, principal,
+//!   credential or payload (SEAM-18 INV-TEL-07, INV-TEL-09), and nothing here adds one.
+
+use crate::log::json_str;
+use std::fmt::Write as _;
+
+/// The `schema` of a span line.
+pub const SPAN_SCHEMA: &str = "nv-stx.span.v1";
+/// The `schema` of an explanation.
+pub const EXPLANATION_SCHEMA: &str = "nv-stx.causal-explanation.v1";
+/// The `parent_span_id` of a root span.
+pub const ROOT_PARENT: &str = "0000000000000000";
+
+/// A service that writes span lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpanService {
+    /// `nv-stx-lb`.
+    Lb,
+    /// `nv-stx-storage`.
+    Storage,
+}
+
+impl SpanService {
+    /// Both, in the order an explanation reports them.
+    pub const ALL: [Self; 2] = [Self::Lb, Self::Storage];
+
+    /// The `svc` text.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lb => "lb",
+            Self::Storage => "storage",
+        }
+    }
+
+    /// The service named `s`, if any.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.name() == s)
+    }
+}
+
+/// A provider hook a span records (`ext`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRef {
+    /// The catalogue hook name.
+    pub hook: String,
+    /// The package's release digest (hex).
+    pub package_digest: String,
+    /// The hook mode.
+    pub mode: String,
+    /// The outcome's code name.
+    pub outcome: String,
+}
+
+/// One class folded inside a GET root line (`children`: `[calls, duration_ns]` or `[calls, duration_ns, failed]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineChild {
+    /// The class name.
+    pub op: String,
+    /// The calls folded.
+    pub calls: u64,
+    /// Their summed duration.
+    pub duration_ns: u64,
+    /// The calls that failed.
+    pub failed: u64,
+}
+
+/// One `nv-stx.span.v1` line of the request, as read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanLine {
+    /// The writer.
+    pub svc: SpanService,
+    /// The span name (an S3 operation on an lb root, an RPC operation class on a storage Dispatch, else a class).
+    pub op: String,
+    /// The trace ID (hex).
+    pub trace_id: String,
+    /// The span's own ID (roots and Dispatch spans; child lines have none).
+    pub span_id: Option<String>,
+    /// The parent span's ID ([`ROOT_PARENT`] on a root).
+    pub parent_span_id: String,
+    /// Start (unix ns).
+    pub start_unix_ns: u64,
+    /// Duration (ns; summed over `calls` on a folded child line).
+    pub duration_ns: u64,
+    /// The HTTP status (lb root), the `RpcStatus` name (Dispatch) or `OK`/`FAILED` (child).
+    pub status: String,
+    /// The registered error code name, on a refusal.
+    pub code: Option<String>,
+    /// The calls folded into a child line.
+    pub calls: Option<u64>,
+    /// The folded calls that failed.
+    pub failed: Option<u64>,
+    /// The hook a provider answered (`ext.hook`).
+    pub hook: Option<HookRef>,
+    /// A GET root's inline classes.
+    pub inline: Vec<InlineChild>,
+}
+
+/// What the caller could read of one service's span spool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceRead {
+    /// Read (it may hold no span of this request).
+    Read,
+    /// No span file exists.
+    Missing,
+    /// A span file exists and could not be read.
+    Unreadable,
+}
+
+impl SourceRead {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Missing => "missing",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// Why a service's part of the request is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GapReason {
+    /// Its spool has no span file.
+    SourceMissing,
+    /// Its span file could not be read.
+    SourceUnreadable,
+    /// It was reached (or is the root's writer) and left no span of the request.
+    NoSpans,
+    /// One of its spans names a parent that is not among the lines.
+    Unlinked,
+}
+
+impl GapReason {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SourceMissing => "source_missing",
+            Self::SourceUnreadable => "source_unreadable",
+            Self::NoSpans => "no_spans",
+            Self::Unlinked => "unlinked",
+        }
+    }
+}
+
+/// §3.14's `StepKind`s this builder assigns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    /// Authentication.
+    Authn,
+    /// Authorization (policy state and decision, admission).
+    Authz,
+    /// A provider hook.
+    Hook,
+    /// Pool reads and writes.
+    Persistence,
+    /// The publication commit.
+    Publication,
+    /// A device completion (RDMA writes).
+    DeviceCompletion,
+}
+
+impl StepKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Authn => "authn",
+            Self::Authz => "authz",
+            Self::Hook => "hook",
+            Self::Persistence => "persistence",
+            Self::Publication => "publication",
+            Self::DeviceCompletion => "device_completion",
+        }
+    }
+}
+
+/// The kind of the span named `op` (the one table; `None` for a span §3.14 gives no kind).
+#[must_use]
+pub fn step_kind(op: &str) -> Option<StepKind> {
+    Some(match op {
+        "lb.authn"
+        | "lb.sigv4"
+        | "lb.body_grant"
+        | "lb.grant.cached"
+        | "lb.grant.fetched"
+        | "meta.lookup_credential" => StepKind::Authn,
+        "lb.authz"
+        | "lb.policy.cached"
+        | "lb.policy.fetched"
+        | "meta.read_policy_state"
+        | "exec.admit" => StepKind::Authz,
+        "ext.hook" => StepKind::Hook,
+        "cp014.read" | "cp014.write" | "cp014.release" => StepKind::Persistence,
+        "cp019.publish" | "cp019.commit_part" | "cp019.delete" => StepKind::Publication,
+        "rdma.write" => StepKind::DeviceCompletion,
+        _ => return None,
+    })
+}
+
+/// The lb root operations that publish (a write without a publication step is `uncommitted`).
+const WRITE_OPS: &[&str] = &[
+    "PutObject",
+    "CopyObject",
+    "UploadPart",
+    "UploadPartCopy",
+    "CompleteMultipartUpload",
+    "DeleteObject",
+    "DeleteObjects",
+];
+
+/// §3.14's publication states (PDE §5 L121).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    /// No publication was attempted.
+    Uncommitted,
+    /// A publication call failed: its outcome is not known.
+    Ambiguous,
+    /// Every publication call answered OK.
+    Confirmed,
+}
+
+impl Publication {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Uncommitted => "uncommitted",
+            Self::Ambiguous => "ambiguous",
+            Self::Confirmed => "confirmed",
+        }
+    }
+}
+
+/// One step of an explanation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplainStep {
+    /// The writer.
+    pub svc: SpanService,
+    /// The span name.
+    pub op: String,
+    /// Its kind, if §3.14 gives it one.
+    pub kind: Option<StepKind>,
+    /// The span's own ID.
+    pub span_id: Option<String>,
+    /// Its parent's ID.
+    pub parent_span_id: String,
+    /// Depth in the causal tree (0 = root; an unlinked span is 0).
+    pub depth: u32,
+    /// Start (unix ns); none for a GET's inline class.
+    pub start_unix_ns: Option<u64>,
+    /// Duration (ns).
+    pub duration_ns: u64,
+    /// Status as the span wrote it.
+    pub status: String,
+    /// Error code name.
+    pub code: Option<String>,
+    /// Folded calls.
+    pub calls: Option<u64>,
+    /// Folded calls that failed.
+    pub failed: Option<u64>,
+    /// The hook.
+    pub hook: Option<HookRef>,
+}
+
+impl ExplainStep {
+    fn failed_any(&self) -> bool {
+        self.failed.is_some_and(|f| f > 0) || !matches!(self.status.as_str(), "OK")
+    }
+}
+
+/// The S3 response the lb root recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalResponse {
+    /// The S3 operation.
+    pub op: String,
+    /// The HTTP status.
+    pub http_status: String,
+    /// The error code name.
+    pub code: Option<String>,
+}
+
+/// A causal explanation of one request (SEAM-18 §3.14 `CausalExplanation`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CausalExplanation {
+    /// The request (the canonical `rq_` text).
+    pub request_id: String,
+    /// The trace ID, when a span named it.
+    pub trace_id: Option<String>,
+    /// The gaps (empty = `Complete`), sorted by service then reason.
+    pub missing: Vec<(SpanService, GapReason)>,
+    /// The steps, in causal order.
+    pub steps: Vec<ExplainStep>,
+    /// The publication state.
+    pub publication: Option<Publication>,
+    /// The lb root's answer.
+    pub final_response: Option<FinalResponse>,
+    /// What was read of each spool (the instrumentation the explanation stands on).
+    pub sources: Vec<(SpanService, SourceRead)>,
+}
+
+impl CausalExplanation {
+    /// Whether no gap was found.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    /// The `nv-stx.causal-explanation.v1` JSON (one object, no newline).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut o = String::with_capacity(256 + 256 * self.steps.len());
+        o.push_str("{\"schema\":");
+        json_str(&mut o, EXPLANATION_SCHEMA);
+        o.push_str(",\"request_id\":");
+        json_str(&mut o, &self.request_id);
+        o.push_str(",\"trace_id\":");
+        opt_str(&mut o, self.trace_id.as_deref());
+        let _ = write!(
+            o,
+            ",\"coverage\":{{\"complete\":{},\"missing\":[",
+            self.complete()
+        );
+        for (i, (svc, why)) in self.missing.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            let _ = write!(
+                o,
+                "{{\"svc\":\"{}\",\"reason\":\"{}\"}}",
+                svc.name(),
+                why.name()
+            );
+        }
+        o.push_str("]},\"steps\":[");
+        for (i, s) in self.steps.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            step_json(&mut o, s);
+        }
+        o.push_str("],\"publication\":");
+        opt_str(&mut o, self.publication.map(Publication::name));
+        o.push_str(",\"final_response\":");
+        match &self.final_response {
+            None => o.push_str("null"),
+            Some(r) => {
+                o.push_str("{\"op\":");
+                json_str(&mut o, &r.op);
+                o.push_str(",\"http_status\":");
+                json_str(&mut o, &r.http_status);
+                o.push_str(",\"code\":");
+                opt_str(&mut o, r.code.as_deref());
+                o.push('}');
+            }
+        }
+        o.push_str(",\"instrumentation\":{\"sampling\":\"all\",\"sources\":[");
+        for (i, (svc, read)) in self.sources.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            let _ = write!(
+                o,
+                "{{\"svc\":\"{}\",\"state\":\"{}\"}}",
+                svc.name(),
+                read.name()
+            );
+        }
+        o.push_str("]}}");
+        o
+    }
+}
+
+fn opt_str(o: &mut String, v: Option<&str>) {
+    match v {
+        Some(s) => json_str(o, s),
+        None => o.push_str("null"),
+    }
+}
+
+fn opt_u64(o: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            let _ = write!(o, "{n}");
+        }
+        None => o.push_str("null"),
+    }
+}
+
+fn step_json(o: &mut String, s: &ExplainStep) {
+    let _ = write!(o, "{{\"svc\":\"{}\",\"op\":", s.svc.name());
+    json_str(o, &s.op);
+    o.push_str(",\"kind\":");
+    opt_str(o, s.kind.map(StepKind::name));
+    o.push_str(",\"span_id\":");
+    opt_str(o, s.span_id.as_deref());
+    o.push_str(",\"parent_span_id\":");
+    json_str(o, &s.parent_span_id);
+    let _ = write!(o, ",\"depth\":{},\"start_unix_ns\":", s.depth);
+    opt_u64(o, s.start_unix_ns);
+    let _ = write!(o, ",\"duration_ns\":{},\"status\":", s.duration_ns);
+    json_str(o, &s.status);
+    o.push_str(",\"code\":");
+    opt_str(o, s.code.as_deref());
+    o.push_str(",\"calls\":");
+    opt_u64(o, s.calls);
+    o.push_str(",\"failed\":");
+    opt_u64(o, s.failed);
+    o.push_str(",\"hook\":");
+    match &s.hook {
+        None => o.push_str("null"),
+        Some(h) => {
+            o.push_str("{\"hook\":");
+            json_str(o, &h.hook);
+            o.push_str(",\"package_digest\":");
+            json_str(o, &h.package_digest);
+            o.push_str(",\"mode\":");
+            json_str(o, &h.mode);
+            o.push_str(",\"outcome\":");
+            json_str(o, &h.outcome);
+            o.push('}');
+        }
+    }
+    o.push('}');
+}
+
+fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
+    ExplainStep {
+        svc: l.svc,
+        op: l.op.clone(),
+        kind: step_kind(&l.op),
+        span_id: l.span_id.clone(),
+        parent_span_id: l.parent_span_id.clone(),
+        depth,
+        start_unix_ns: Some(l.start_unix_ns),
+        duration_ns: l.duration_ns,
+        status: l.status.clone(),
+        code: l.code.clone(),
+        calls: l.calls,
+        failed: l.failed,
+        hook: l.hook.clone(),
+    }
+}
+
+/// The explanation of request `request_id` from `lines` (the span lines naming it, any order) and `sources` (what
+/// was read of each service's spool; a service not listed counts as `Missing`).
+#[must_use]
+pub fn explain(
+    request_id: &str,
+    lines: &[SpanLine],
+    sources: &[(SpanService, SourceRead)],
+) -> CausalExplanation {
+    let read_of = |svc: SpanService| {
+        sources
+            .iter()
+            .find(|(s, _)| *s == svc)
+            .map_or(SourceRead::Missing, |(_, r)| *r)
+    };
+    let mut order: Vec<&SpanLine> = lines.iter().collect();
+    order.sort_by(|x, y| (x.start_unix_ns, x.svc, &x.op).cmp(&(y.start_unix_ns, y.svc, &y.op)));
+    // `placed[k]` is whether `order[k]` is already a step
+    let mut placed = vec![false; order.len()];
+    let mut steps = Vec::with_capacity(order.len());
+    // depth-first from every root; a span ID is followed at most once, so a cycle in the input cannot loop
+    let mut seen_ids: Vec<&str> = Vec::new();
+    for k in 0..order.len() {
+        let root = order
+            .get(k)
+            .is_some_and(|l| l.parent_span_id == ROOT_PARENT);
+        if root && placed.get(k) == Some(&false) {
+            place(&order, k, 0, &mut placed, &mut steps, &mut seen_ids);
+        }
+    }
+    let mut missing: Vec<(SpanService, GapReason)> = Vec::new();
+    for (l, p) in order.iter().zip(placed.iter_mut()) {
+        if !*p {
+            *p = true;
+            steps.push(step_of(l, 0));
+            missing.push((l.svc, GapReason::Unlinked));
+        }
+    }
+    let has = |svc: SpanService| lines.iter().any(|l| l.svc == svc);
+    let root = order
+        .iter()
+        .copied()
+        .find(|l| l.svc == SpanService::Lb && l.parent_span_id == ROOT_PARENT);
+    let dispatched = lines.iter().any(|l| {
+        l.svc == SpanService::Lb
+            && (l.op == "exec.dispatch" || l.inline.iter().any(|c| c.op == "exec.dispatch"))
+    });
+    for svc in SpanService::ALL {
+        match read_of(svc) {
+            SourceRead::Missing => missing.push((svc, GapReason::SourceMissing)),
+            SourceRead::Unreadable => missing.push((svc, GapReason::SourceUnreadable)),
+            SourceRead::Read => {
+                let expected = match svc {
+                    SpanService::Lb => true,
+                    SpanService::Storage => dispatched,
+                };
+                if expected && !has(svc) {
+                    missing.push((svc, GapReason::NoSpans));
+                }
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    let storage_whole = !missing.iter().any(|(s, _)| *s == SpanService::Storage);
+    let pubs: Vec<&ExplainStep> = steps
+        .iter()
+        .filter(|s| s.kind == Some(StepKind::Publication))
+        .collect();
+    let publication = if !pubs.is_empty() {
+        Some(if pubs.iter().any(|s| s.failed_any()) {
+            Publication::Ambiguous
+        } else {
+            Publication::Confirmed
+        })
+    } else if root.is_some_and(|r| WRITE_OPS.contains(&r.op.as_str())) && storage_whole {
+        Some(Publication::Uncommitted)
+    } else {
+        None
+    };
+    CausalExplanation {
+        request_id: request_id.to_owned(),
+        trace_id: root
+            .or_else(|| order.first().copied())
+            .map(|l| l.trace_id.clone()),
+        missing,
+        steps,
+        publication,
+        final_response: root.map(|r| FinalResponse {
+            op: r.op.clone(),
+            http_status: r.status.clone(),
+            code: r.code.clone(),
+        }),
+        sources: SpanService::ALL.iter().map(|&s| (s, read_of(s))).collect(),
+    }
+}
+
+/// The deepest step [`place`] descends to; a span below it is listed as unlinked (bounded recursion on a spool's
+/// lines, whatever their parent chain).
+pub const MAX_DEPTH: u32 = 16;
+
+fn place<'a>(
+    order: &[&'a SpanLine],
+    k: usize,
+    depth: u32,
+    placed: &mut [bool],
+    steps: &mut Vec<ExplainStep>,
+    seen_ids: &mut Vec<&'a str>,
+) {
+    let (Some(l), Some(p)) = (order.get(k).copied(), placed.get_mut(k)) else {
+        return;
+    };
+    *p = true;
+    steps.push(step_of(l, depth));
+    let below = depth.saturating_add(1);
+    for c in &l.inline {
+        steps.push(ExplainStep {
+            svc: l.svc,
+            op: c.op.clone(),
+            kind: step_kind(&c.op),
+            span_id: None,
+            parent_span_id: l.span_id.clone().unwrap_or_default(),
+            depth: below,
+            start_unix_ns: None,
+            duration_ns: c.duration_ns,
+            status: if c.failed == 0 { "OK" } else { "FAILED" }.to_owned(),
+            code: None,
+            calls: Some(c.calls),
+            failed: Some(c.failed),
+            hook: None,
+        });
+    }
+    let Some(id) = l.span_id.as_deref() else {
+        return;
+    };
+    if below > MAX_DEPTH || seen_ids.contains(&id) {
+        return;
+    }
+    seen_ids.push(id);
+    for (c, line) in order.iter().enumerate() {
+        if line.parent_span_id == id && placed.get(c) == Some(&false) {
+            place(order, c, below, placed, steps, seen_ids);
+        }
+    }
+}
