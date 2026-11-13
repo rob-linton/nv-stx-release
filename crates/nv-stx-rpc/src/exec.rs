@@ -31,13 +31,84 @@ pub const COMPLETE_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
 /// `StreamEvent` member 3, a `WindowPosted`, may reach the hard cap, so a GET window follows the plan's `window_size`
 /// instead of fitting 64 KiB. The stream's own check (`validate_event` against that `window_size`) bounds it further.
 pub const WINDOW_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
+/// The third exception (S4.7, the folder half of SEAM-03 §3.16 `ReadPolicyState`; XO ruling and the SEAM-03/SEAM-08
+/// owners' ruling (B), 13 November 2026): the `RESPONSE` on a stream whose `REQUEST` was META `ReadPolicyState`, the
+/// `PolicyStateAnswer`, may reach 128 KiB, so an answer carrying a 61,440-byte descriptor and 128 folder answers beside
+/// a 20,480-byte bucket policy fits one frame. The request itself stays within [`FRAME_BODY_MAX`] (it carries the key
+/// once and its ancestors' lengths, `crate::meta::MAX_READ_POLICY_STATE`). The allowance is the stream's, chosen from
+/// the REQUEST's service and method when the stream opens ([`response_body_max`]), so a receiver checks a RESPONSE's
+/// `body_len` from its header alone, before any body byte is read ([`crate::machine::Session::on_frame`]); every other
+/// response kind stays at [`FRAME_BODY_MAX`]. Only a session that agreed `max_frame_body` this large carries one (the
+/// lb's META offer; `crate::meta::MAX_POLICY_STATE_ANSWER` is the body's carriage bound inside it).
+pub const POLICY_STATE_BODY_MAX: u32 = 128 * 1024;
 /// `StreamEvent.window_posted`'s key: field 3, length-delimited.
 const WINDOW_POSTED_KEY: u8 = 3 << 3 | 2;
+
+/// The largest `RESPONSE` body a stream whose `REQUEST` named `service` and `method` may carry: [`POLICY_STATE_BODY_MAX`]
+/// for META `ReadPolicyState`, [`FRAME_BODY_MAX`] for every other kind. The sender checks its response against it and
+/// the receiver checks the response's header against it, per kind.
+#[must_use]
+pub fn response_body_max(service: u32, method: u32) -> u32 {
+    // SEAM-08 INV-RPC-28: (S4.7) the one response exception, by request kind, never by body content
+    if service == service::META && method == crate::meta::method::READ_POLICY_STATE {
+        POLICY_STATE_BODY_MAX
+    } else {
+        FRAME_BODY_MAX
+    }
+}
+
+/// The `service` and `method` of an encoded `Envelope` (fields 1 and 2), read from its top-level field keys without
+/// decoding or allocating any body: the last occurrence of each wins, as on decode, and a missing one is 0. `None` for
+/// bytes that are not a well-formed field sequence.
+#[must_use]
+pub fn request_kind(envelope: &[u8]) -> Option<(u32, u32)> {
+    let (mut service, mut method) = (0_u32, 0_u32);
+    let mut rest = envelope;
+    while !rest.is_empty() {
+        let key = varint(&mut rest)?;
+        match key & 7 {
+            0 => {
+                let v = varint(&mut rest)?;
+                // a uint32 field truncates a wider varint on decode, as prost does
+                let v = u32::try_from(v & u64::from(u32::MAX)).ok()?;
+                match key >> 3 {
+                    1 => service = v,
+                    2 => method = v,
+                    _ => {}
+                }
+            }
+            1 => rest = rest.get(8..)?,
+            2 => {
+                let n = usize::try_from(varint(&mut rest)?).ok()?;
+                rest = rest.get(n..)?;
+            }
+            5 => rest = rest.get(4..)?,
+            _ => return None,
+        }
+    }
+    Some((service, method))
+}
+
+/// One protobuf varint from the front of `b`, advancing it.
+fn varint(b: &mut &[u8]) -> Option<u64> {
+    let mut v: u64 = 0;
+    for i in 0..10_u32 {
+        let (&byte, rest) = b.split_first()?;
+        *b = rest;
+        v |= u64::from(byte & 0x7f).checked_shl(i.saturating_mul(7))?;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
 
 /// Whether a frame of type `t` may carry `body` under §3.3's bound ([`FRAME_BODY_MAX`], [`COMPLETE_BODY_MAX`] for a
 /// CompleteMultipartUpload `Dispatch`, or [`WINDOW_BODY_MAX`] for a `WindowPosted` `EVENT`). Only a `REQUEST` body over
 /// [`FRAME_BODY_MAX`] is decoded; one that does not decode is out of bound. An `EVENT` over it is read only as far as
-/// its first key and length, which must span the whole body. The session's agreed `max_frame_body` still applies on top.
+/// its first key and length, which must span the whole body. A `RESPONSE` over it is out of bound here: its one
+/// exception is its stream's ([`response_body_max`]), which the session machine checks from the header. The session's
+/// agreed `max_frame_body` still applies on top.
 pub fn body_within_bound(t: FrameType, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
