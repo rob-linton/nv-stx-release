@@ -2601,6 +2601,7 @@ dependencies = [
  "nv-stx-locks",
  "nv-stx-types",
  "rustls",
+ "tracing",
 ]
 
 [[package]]

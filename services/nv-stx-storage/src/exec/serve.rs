@@ -631,7 +631,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     put_zero_copy: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
-    /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
+    /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
+    /// configured, then `Present` ([`Self::with_keys`], WP-M0-20 task 4c), which still refuses every key-using request.
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
     put_meters: PutMeters,
@@ -837,6 +838,13 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         self.writer_lock_acquire = enabled;
+        self
+    }
+
+    /// WP-M0-20 task 4c: the key provider every PUT and derived output admits its key path through (`[kms]`'s
+    /// `Present` handle); `Absent` without one. Set before [`Self::derived_sink`], which takes a copy.
+    pub(crate) fn with_keys(mut self, keys: KeyProviderHandle) -> Self {
+        self.keys = keys;
         self
     }
 
@@ -1115,7 +1123,7 @@ impl<S: ExecSource> ExecHost<S> {
             reads: self.reads.clone(),
             data: self.data.clone(),
             service: self.service,
-            keys: self.keys,
+            keys: self.keys.clone(),
             limits: self.limits,
             sealer: self.sealer.clone(),
             index: self.index.clone(),

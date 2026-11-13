@@ -188,6 +188,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_provider: Option<EcProviderValues>,
+    /// WP-M0-20 task 4c ([`KMS_KEY`]): the colocated data-KMS storage's key provider dials. Only a `data-path` build
+    /// accepts it (every other build: unknown key, exit 78); absent, the provider is `Absent` and the data-KMS is
+    /// `not_used`.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    kms: Option<KmsValues>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -430,6 +436,97 @@ fn ec_provider(
         }
     }
     Ok(Some(crate::ec::EcProviderConfig { library, sha256 }))
+}
+
+/// The key of storage's data-KMS client table (WP-M0-20 task 4c; SEAM-15 §3.12, SEAM-19 §3.10).
+#[cfg(feature = "data-path")]
+pub(crate) const KMS_KEY: &str = "kms";
+
+/// `[kms]` as written: every key optional here, so a partial table is refused by [`kms_config`] with its own rule.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KmsValues {
+    #[serde(default)]
+    socket: Option<String>,
+    #[serde(default)]
+    pinned_root: Option<String>,
+    #[serde(default)]
+    expected_kms_uri: Option<String>,
+    #[serde(default)]
+    io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    call_deadline_ms: Option<u64>,
+}
+
+/// The bound of `kms.io_timeout_ms` and `kms.call_deadline_ms`, in milliseconds.
+#[cfg(feature = "data-path")]
+const MAX_KMS_MS: u64 = 60_000;
+
+/// WP-M0-20 task 4c: how storage reaches and authenticates the colocated data-KMS (`kms.local`). Paths only: the client
+/// chain and key are storage's own service identity (the leaf it presents to peers, its key in the role key store) and
+/// the `HELLO` admission result its own decision, never new secrets.
+#[cfg(feature = "data-path")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KmsConfig {
+    /// `kms.socket`: the `kms.local` socket (normally `/run/nv-stx/kms/local.sock`, SEAM-19 §3.9).
+    pub(crate) socket: PathBuf,
+    /// `kms.pinned_root`: the KMS's trust anchor, one PEM certificate.
+    pub(crate) pinned_root: PathBuf,
+    /// `kms.expected_kms_uri`: the KMS's SEAM-13 §3.12 identity URI, role `kms`.
+    pub(crate) expected_kms_uri: String,
+    /// `kms.io_timeout_ms` (1-60000): the bound on the handshake and every read and write.
+    pub(crate) io_timeout: std::time::Duration,
+    /// `kms.call_deadline_ms` (1-60000): each request's `deadline_ms`.
+    pub(crate) call_deadline_ms: u32,
+}
+
+/// `[kms]`: all five keys or none; a partial or malformed table refuses the start (exit 78).
+#[cfg(feature = "data-path")]
+fn kms_config(v: Option<&KmsValues>) -> Result<Option<KmsConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let (Some(socket), Some(root), Some(uri), Some(io), Some(deadline)) = (
+        v.socket.as_deref(),
+        v.pinned_root.as_deref(),
+        v.expected_kms_uri.as_deref(),
+        v.io_timeout_ms,
+        v.call_deadline_ms,
+    ) else {
+        return Err(field(
+            KMS_KEY,
+            "kms.socket, pinned_root, expected_kms_uri, io_timeout_ms and call_deadline_ms are set together or not at \
+             all",
+        ));
+    };
+    let socket = normalized_absolute(socket, "kms.socket")?;
+    let pinned_root = normalized_absolute(root, "kms.pinned_root")?;
+    // SEAM-13 INV-ID-37: an identity URI outside the §3.12 grammar is refused, never repaired
+    let parsed = nv_stx_identity::names::parse_svc_uri(uri).map_err(|_| {
+        field(
+            "kms.expected_kms_uri",
+            "must be a SEAM-13 §3.12 identity URI",
+        )
+    })?;
+    if parsed.role() != nv_stx_types::ServiceRole::Kms || parsed.qualifier().is_some() {
+        return Err(field(
+            "kms.expected_kms_uri",
+            "must name role kms, with no qualifier",
+        ));
+    }
+    if !(1..=MAX_KMS_MS).contains(&io) {
+        return Err(field("kms.io_timeout_ms", "must be 1-60000"));
+    }
+    let call_deadline_ms = u32::try_from(deadline)
+        .ok()
+        .filter(|d| (1..=MAX_KMS_MS).contains(&u64::from(*d)))
+        .ok_or_else(|| field("kms.call_deadline_ms", "must be 1-60000"))?;
+    Ok(Some(KmsConfig {
+        socket,
+        pinned_root,
+        expected_kms_uri: uri.to_owned(),
+        io_timeout: std::time::Duration::from_millis(io),
+        call_deadline_ms,
+    }))
 }
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -1303,6 +1400,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
+    /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
+    #[cfg(feature = "data-path")]
+    pub(crate) kms: Option<KmsConfig>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1877,6 +1977,8 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         ec_provider,
+        #[cfg(feature = "data-path")]
+        kms: kms_config(v.kms.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]

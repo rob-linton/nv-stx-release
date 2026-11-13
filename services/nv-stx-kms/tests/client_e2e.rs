@@ -34,6 +34,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,10 +43,14 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair
 use nv_stx_errors::err;
 use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_cluster, dev_svc_uri, pop_message};
+use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_kms_client::filter::{ClientRoleFilter, FilterError};
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
-use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
+use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
+use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::KeySelector;
 use nv_stx_kms_proto::messages::{NODE_MODE_DEVELOPMENT, VERSION_STATE_ACTIVE};
@@ -352,7 +357,7 @@ impl Bed {
             expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
                 .unwrap(),
             chain: self.client_chain.clone(),
-            key: self.client_key.clone_key(),
+            key: self.client_key.clone_key().into(),
             io_timeout: Duration::from_secs(10),
             call_deadline_ms: 5_000,
         }
@@ -677,4 +682,165 @@ fn e2e_lb_without_ingress_never_reaches_serve() {
         b.applied + 1,
         "no lease was recorded"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// KeyProviderHandle::Present (WP-M0-20 task 4c slice 1): the path storage's `[kms]` builds
+
+impl Bed {
+    /// Storage's provider as `[kms]` builds it: the client leaf with its key behind a role key store's signer (the
+    /// key never leaves the store), and the storage HELLO inputs, presenting `admission`.
+    fn provider(&self, socket: PathBuf, admission: Vec<u8>) -> KeyProviderHandle {
+        let PrivateKeyDer::Pkcs8(pkcs8) = &self.client_key else {
+            panic!("harness: a PKCS#8 client key");
+        };
+        let store = Pkcs8KeyStore::from_pem(
+            "storage-service",
+            pem("PRIVATE KEY", pkcs8.secret_pkcs8_der()).as_bytes(),
+        )
+        .unwrap();
+        let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(store);
+        let mut cfg = self.client();
+        cfg.socket = socket;
+        cfg.key = ClientKey::Signer(Arc::new(
+            KeyStoreTlsKey::new(store, "storage-service").unwrap(),
+        ));
+        let h = self.hello(KmsClientRole::Storage);
+        KeyProviderHandle::Present(Arc::new(KmsProvider::new(
+            cfg,
+            ProviderHello {
+                role: h.role,
+                node_id: h.node_id,
+                instance_id: h.instance_id,
+                instance_generation: h.instance_generation,
+                admission_result: admission,
+                node_mode: h.node_mode,
+                development_epoch: h.development_epoch,
+                software_digest: h.software_digest,
+                purposes: h.purposes,
+            },
+        )))
+    }
+}
+
+fn present(h: &KeyProviderHandle) -> &KmsProvider {
+    match h {
+        KeyProviderHandle::Present(p) => p,
+        other => panic!("expected a Present handle, got {other:?}"),
+    }
+}
+
+/// ALLOW (keys: SEAM-15 §3.9 `Present`, SEAM-22 INV-KMS-39). Storage's key provider, built as `[kms]` builds it (its
+/// leaf's key signing in a role key store, its own signed decision for the `kms` audience in HELLO), is admitted by the
+/// real `serve`: `acquiring` before the probe, `ready` after it, and a lease on the probed scope's session is serve's
+/// first recorded lease (the entry after genesis's). A key-using (selected) request is still refused,
+/// `PurposeNotImplemented`, because no consumer exists in this slice; an unselected one proceeds with no key call.
+#[test]
+fn e2e_storage_key_provider_is_admitted_by_serve() {
+    let b = bed("e2e-provider-allow", DEV);
+    let scope = b.fixture.scope;
+    let keys = b.provider(b.socket.clone(), b.admission.clone());
+    assert_eq!(keys.status(), DataKmsStatus::Acquiring);
+    assert_eq!(present(&keys).probe(&scope), Ok(()));
+    assert_eq!(keys.status(), DataKmsStatus::Ready);
+    assert_eq!(keys.status().as_str(), "ready");
+    let lease = present(&keys)
+        .acquire(
+            &scope,
+            &mut b.request(KeySelector::CurrentForWrite, 600_000),
+            [1u8; 32],
+            &clock(),
+        )
+        .unwrap();
+    assert_eq!(*lease.key().domain(), b.fixture.domain);
+    assert_eq!(
+        lease.stamp().commit_index(),
+        b.applied + 1,
+        "serve's first recorded lease, on the probed session"
+    );
+    assert_eq!(keys.admit(true), Err(KeyError::PurposeNotImplemented));
+    assert_eq!(keys.admit(false), Ok(()));
+}
+
+/// The provider's fail-closed answers once its connect or HELLO failed with `why`.
+fn assert_fails_closed(b: &Bed, keys: &KeyProviderHandle, why: Unavailable, case: &str) {
+    let scope = b.fixture.scope;
+    assert_eq!(
+        present(keys).probe(&scope),
+        Err(KeyError::AuthorityUnavailable),
+        "{case}"
+    );
+    let status = keys.status();
+    assert_eq!(status, DataKmsStatus::Unavailable(why), "{case}");
+    assert_eq!(
+        (status.as_str(), status.reason()),
+        ("unavailable", Some(why.as_str())),
+        "{case}"
+    );
+    // a lease request fails closed with the KeyError, never a raw session error and never another path
+    match present(keys).acquire(
+        &scope,
+        &mut b.request(KeySelector::CurrentForWrite, 600_000),
+        [1u8; 32],
+        &clock(),
+    ) {
+        Err(ClientError::Key(KeyError::AuthorityUnavailable)) => {}
+        other => panic!("{case}: expected AuthorityUnavailable, got {other:?}"),
+    }
+    assert_eq!(
+        keys.admit(true),
+        Err(KeyError::AuthorityUnavailable),
+        "{case}"
+    );
+    assert_eq!(
+        keys.admit(false),
+        Ok(()),
+        "{case}: the raw path needs no key"
+    );
+}
+
+/// DENY (keys). Storage's provider is not admitted, and every lease or key request fails closed with
+/// `AuthorityUnavailable`: a decision bound to another key than its leaf (serve refuses at HELLO: `not_admitted`), a
+/// serve started without admission signers (`not_admitted`), and a socket nothing listens on (`unreachable`). PRESERVE:
+/// the valid provider on the same serve then gets serve's first recorded lease, so the refused sessions recorded none.
+#[test]
+fn e2e_storage_key_provider_fails_closed_when_not_admitted_or_unreachable() {
+    let b = bed("e2e-provider-deny", DEV);
+    let node = b.fixture.node;
+    let other_spki = b.adm.service(node, ServiceRole::Storage, [0x5a; 32]);
+    assert_fails_closed(
+        &b,
+        &b.provider(b.socket.clone(), other_spki),
+        Unavailable::NotAdmitted,
+        "a decision for another SPKI",
+    );
+    let unsigned = bed_with("e2e-provider-deny-no-signers", DEV, false);
+    assert_fails_closed(
+        &unsigned,
+        &unsigned.provider(unsigned.socket.clone(), unsigned.admission.clone()),
+        Unavailable::NotAdmitted,
+        "a serve with no admission signers",
+    );
+    assert_fails_closed(
+        &b,
+        &b.provider(b.scratch.0.join("no-kms.sock"), b.admission.clone()),
+        Unavailable::Unreachable,
+        "an unreachable socket",
+    );
+    // PRESERVE
+    let keys = b.provider(b.socket.clone(), b.admission.clone());
+    let lease = present(&keys)
+        .acquire(
+            &b.fixture.scope,
+            &mut b.request(KeySelector::CurrentForWrite, 600_000),
+            [1u8; 32],
+            &clock(),
+        )
+        .unwrap();
+    assert_eq!(
+        lease.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
+    assert_eq!(keys.status(), DataKmsStatus::Ready);
 }

@@ -300,6 +300,17 @@ pub(crate) struct Identity {
     feed: Option<Arc<BedFeed>>,
 }
 
+/// WP-M0-20 task 4c: what storage's data-KMS client presents ([`Identity::kms_client`]).
+#[cfg(feature = "data-path")]
+pub(crate) struct KmsClientIdentity {
+    /// Storage's own `svc` chain, DER, leaf first.
+    pub(crate) chain: Vec<Vec<u8>>,
+    /// The TLS signer over storage's role key store.
+    pub(crate) signer: nv_stx_identity::tls::mgmt::KeyStoreTlsKey,
+    /// Storage's own signed admission result.
+    pub(crate) admission_result: Vec<u8>,
+}
+
 /// The running feed client and its rule 3 bound.
 struct BedFeed {
     client: FeedClient,
@@ -830,6 +841,24 @@ impl Identity {
             self.chain.first()?.clone(),
             self.service_key_spki_sha256,
         )
+    }
+
+    /// WP-M0-20 task 4c: what storage's data-KMS client presents (SEAM-15 §3.12): its own `svc` chain (DER, leaf
+    /// first; the leaf it presents to peers), a TLS signer over its own role key store, and its own signed admission
+    /// result for the `HELLO`. The private key never leaves the store (SEAM-13 INV-ID-14).
+    ///
+    /// # Errors
+    /// The store's refusal to read the key's public half.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn kms_client(&self) -> Result<KmsClientIdentity, IdentityRefused> {
+        let signer =
+            nv_stx_identity::tls::mgmt::KeyStoreTlsKey::new(Arc::clone(&self.keystore), KEY_NAME)
+                .map_err(|e| refused("kms: the service key", e))?;
+        Ok(KmsClientIdentity {
+            chain: self.chain.clone(),
+            signer,
+            admission_result: self.admission_result.clone(),
+        })
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
