@@ -332,6 +332,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             resources,
             providers,
             inventory,
+            preset_dropins,
         },
         platform,
     ) = match preflight(&a) {
@@ -676,6 +677,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         node.journal.clone();
     provider_set.reconcile(&provider_journal);
     if let Some(p) = &packages {
+        // S1.4 (a): an installation's provider Start sends the service's preset drop-in first
+        p.set_preset_dropins(std::sync::Arc::clone(&preset_dropins));
         p.set_providers(std::sync::Arc::clone(&provider_set));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
@@ -698,7 +701,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
     mgmt::unit_requests::start(
-        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id)
+            .with_dropins(preset_dropins),
         unit_plan,
         &*node.journal,
         devmode.as_deref(),
@@ -1031,6 +1035,8 @@ pub(crate) fn preflight(
     let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
     // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
+    // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
+    let preset_dropins = std::sync::Arc::new(resolved.preset.dropins());
     // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
     // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
     // SEAM-11 INV-TOP-43: nothing is probed at request time
@@ -1061,6 +1067,7 @@ pub(crate) fn preflight(
             resources: loaded.config.resources,
             providers: loaded.config.providers,
             inventory,
+            preset_dropins,
         },
         platform,
     ))
@@ -1113,6 +1120,9 @@ pub(crate) struct Binds {
     pub(crate) providers: nv_stx_config::bootstrap::Providers,
     /// The inventory's startup facts; `None` when MemTotal or the interface names could not be read.
     pub(crate) inventory: Option<StartupInventory>,
+    /// S1.4 (a): the `50-nv-stx-preset.conf` drop-in of each `.service` unit the admitted preset budgets (empty for an
+    /// unbudgeted preset), sent to the helper before the agent starts that unit.
+    pub(crate) preset_dropins: crate::mgmt::unit_requests::PresetDropins,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the
