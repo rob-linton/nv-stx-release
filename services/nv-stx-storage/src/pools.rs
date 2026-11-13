@@ -77,6 +77,15 @@ pub(crate) const GET_READAHEAD: usize = 4;
 /// lifts c32 cold towards MinIO: b1, 6 November 2026, 64 MiB GET at c32 cold, four interleaved rounds, 2 workers 358,
 /// 246, 544 and 511 MiB/s (mean 415), 8 workers mean 598, 16 workers 611, 616, 595 and 573 (mean 599), MinIO 759 and
 /// 735; c1 cold 301 and 302 at 16 against 277 and 267 at 2. Pool memory is unchanged.
+/// The GET engine's concurrent streams per profile (q114, operator decision, 12 November 2026: "48 on big hosts only"):
+/// 48 in a generic-host build (the `generic` feature, SEAM-19 §3.28), 32 on the BlueField card until a card A/B.
+pub(crate) const fn get_streams(generic_host: bool) -> usize {
+    if generic_host { 48 } else { 32 }
+}
+
+/// This build's [`get_streams`].
+pub(crate) const GET_STREAMS: usize = get_streams(cfg!(feature = "generic"));
+
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
     read_workers: 16,
     verify_workers: 2,
@@ -84,27 +93,36 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
     depth: 4,
     // D9-4c PILOT: 32 concurrent GET streams (T1-37's c32 tier; the lb's exec pool of 32 sessions); at 4 a fifth
     // concurrent GET failed with ERR_RESERVE_EXHAUSTED (b1 warp get: c4 0 errors, c5 1, c8 3)
-    max_streams: 32,
+    // q114: 48 on a generic-host build (the lb's 48 exec sessions; LAB ae1a90973 v2 refused none), 32 on the card
+    max_streams: GET_STREAMS,
     readahead: GET_READAHEAD,
     respawn: DEFAULT_RESPAWN,
 };
 
 /// The GET engine's lease pool: `max_streams × (readahead + 2)` slots (each stream's windows in flight, the record at
-/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 192 slots,
-/// [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread). Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
+/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: on the card 192 slots,
+/// [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread); in a generic-host build 288 slots, 1152 MiB. Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
 /// stream and never waits. No ResourcePreset budget exists yet for it.
 pub(crate) const GET_POOL: PoolConfig = PoolConfig {
-    slots: 192,
+    // GET_STREAMS × 6 is at most 288: no truncation
+    #[allow(clippy::cast_possible_truncation)]
+    slots: (GET_STREAMS * (GET_READAHEAD + 2)) as u32,
     slot_bytes: GET_SLOT_BYTES,
     align: 4096,
 };
 
-/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 768 MiB per storage process.
+/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 768 MiB per storage process on
+/// the card, 1152 MiB on a generic host.
 pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_bytes;
 
 const _: () = assert!(
     GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 2)
-        && GET_POOL_BYTES == 768 << 20
+        && GET_POOL_BYTES
+            == if cfg!(feature = "generic") {
+                1152 << 20
+            } else {
+                768 << 20
+            }
 );
 
 // Every read worker can hold a blocking thread of the read runtime at once (each runs its read and verify under
@@ -404,9 +422,10 @@ fn plain_record(mount: &Path) -> StorageDiscovery {
 pub(crate) enum Pass<P> {
     /// Discovery failed: the pass is run again after [`POOL_RETRY_INTERVAL`].
     DiscoveryFailed,
-    /// At least one configured pool was refused: SEAM-04 §3.4 `failed`, not retried before a restart.
+    /// At least one configured pool was refused, or (C0) a pool registered to this node is not configured: SEAM-04
+    /// §3.4 `failed`, not retried before a restart.
     NotOpen,
-    /// Every configured pool is open.
+    /// Every configured pool is open, and every pool registered to this node is configured.
     Opened(Vec<P>),
 }
 
@@ -493,6 +512,24 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
             return Pass::DiscoveryFailed;
         }
     };
+    // C0 (q79 note 2 review M1; lane nv-stx's flip blocker): every pool registered to this node must be a configured
+    // mount. One that is not would never open, yet the pass would read all-open: the replay would not scan it, and the
+    // reclaimer would sweep the other pools' row-less records of its answered, unpublished carriers (an acked loss).
+    // Such a row keeps the role not open (fail closed), as a refused configured pool does
+    let mut unconfigured = false;
+    for r in rows
+        .iter()
+        .filter(|r| r.node_id == inp.own_node && !inp.mounts.contains(&r.mount))
+    {
+        inp.refused(
+            &r.mount,
+            "registered-pool-not-configured",
+            None,
+            Some(r),
+            None,
+        );
+        unconfigured = true;
+    }
     let mut opened = Vec::with_capacity(inp.mounts.len());
     for mount in &inp.mounts {
         let row = match row_for(mount, &rows, inp.own_node) {
@@ -535,7 +572,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
             ),
         }
     }
-    if opened.len() == inp.mounts.len() {
+    if opened.len() == inp.mounts.len() && !unconfigured {
         Pass::Opened(opened)
     } else {
         Pass::NotOpen

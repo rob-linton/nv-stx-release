@@ -70,3 +70,7 @@
 66 = "requests.other"
 67 = "requests.other"
 68 = "requests.other"
+# 69-71 Put/Get/DeleteFolderSecurity (S4.7, WP-D3-07): namespace admin requests like 65-68; SEAM-25 §3.7 rows owed (docs PR)
+69 = "requests.other"
+70 = "requests.other"
+71 = "requests.other"

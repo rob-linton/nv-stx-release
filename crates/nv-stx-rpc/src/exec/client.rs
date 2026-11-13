@@ -168,6 +168,10 @@ enum Kind {
     /// stream event, then `Completed` with `IdentityMappingDone`. Never re-sent once dispatched: a re-sent put or
     /// delete that had committed would answer as though it had not (a delete's second attempt finds no mapping).
     IdentityMapping,
+    /// (S4.7, WP-D3-07, pilot) A unary Put/Get/DeleteFolderSecurity (`TargetIdentity::FolderSecurity`): no `Accepted`, no
+    /// stream event, then `Completed` with `FolderSecurityDone`. Never re-sent once dispatched: a re-sent put or delete
+    /// that had committed would answer as though it had not (a delete's second attempt finds no record).
+    FolderSecurity,
     /// Pilot multipart: a unary Create or Abort of `upload_id`; its `Completed` is `Meta` naming it.
     Upload { upload_id: Vec<u8> },
     /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation`; its `Completed` is `Committed`.
@@ -310,6 +314,11 @@ impl Operation {
         Self::new(scope, Kind::IdentityMapping)
     }
 
+    /// (S4.7, WP-D3-07) A unary Put/Get/DeleteFolderSecurity.
+    pub fn folder_security(scope: proto::EnvelopeScope) -> Self {
+        Self::new(scope, Kind::FolderSecurity)
+    }
+
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
         Self {
             kind,
@@ -380,6 +389,7 @@ impl Operation {
             Kind::Principal => TargetKind::Principal,
             Kind::WriterLock => TargetKind::WriterLock,
             Kind::IdentityMapping => TargetKind::IdentityMapping,
+            Kind::FolderSecurity => TargetKind::FolderSecurity,
             Kind::Upload { .. } => TargetKind::Upload,
             Kind::Complete { .. } => TargetKind::Complete,
         }
@@ -395,6 +405,7 @@ impl Operation {
                 | Kind::Principal
                 | Kind::WriterLock
                 | Kind::IdentityMapping
+                | Kind::FolderSecurity
                 | Kind::Upload { .. }
                 | Kind::Complete { .. }
         )
@@ -567,6 +578,7 @@ impl Operation {
             | Kind::Principal
             | Kind::WriterLock
             | Kind::IdentityMapping
+            | Kind::FolderSecurity
             | Kind::Upload { .. }
             | Kind::Complete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
@@ -802,6 +814,7 @@ impl Operation {
             | Kind::Principal
             | Kind::WriterLock
             | Kind::IdentityMapping
+            | Kind::FolderSecurity
             | Kind::Upload { .. }
             | Kind::Complete { .. } => State::Dispatched,
         };
@@ -976,6 +989,10 @@ impl Operation {
             (Kind::IdentityMapping, State::Dispatched) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
             }
+            // S4.7 (WP-D3-07): likewise a dispatched folder-security operation
+            (Kind::FolderSecurity, State::Dispatched) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
+            }
             // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
             // alternate re-sends the same generation-bound target, which storage commits only while that generation is
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
@@ -996,7 +1013,8 @@ impl Operation {
                 | Kind::Complete { .. }
                 | Kind::Principal
                 | Kind::WriterLock
-                | Kind::IdentityMapping,
+                | Kind::IdentityMapping
+                | Kind::FolderSecurity,
                 s,
             ) => Err(OrderError::NotNow {
                 input: "session_lost (unary)",

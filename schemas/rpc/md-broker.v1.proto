@@ -21,9 +21,10 @@
 //   `facets` holds 0..=4 distinct field names of 1..=64 bytes each (v1 serves `content_type` only; any other name is
 //   refused ERR_FEATURE_DISABLED from the request alone, before any read); a `size_range` names at least one bound,
 //   and `min` <= `max` when it names both.
-// - A request carries exactly one operation: `search` or `list_indexes`.
-// - An answer is exactly one of `page` (a search's), `indexes` (a list_indexes') and `refused` (a registered SEAM-20
-//   code, the other two unset); a page or an index list answering the other operation is refused by its caller.
+// - A request carries exactly one operation: `search`, `list_indexes` or `count_versions` (S4.2 C1).
+// - An answer is exactly one of `page` (a search's), `indexes` (a list_indexes'), `counts` (a count_versions') and
+//   `refused` (a registered SEAM-20 code, the others unset); an answer of another operation's kind, or counts of
+//   another bucket, is refused by its caller. `counts.snapshot_ts` is >= 1 and `counts.bucket_id` a valid ID.
 //   A page holds at most 1,000 hits; a hit `key` is 1..=1,024 bytes and `etag` 0..=64 bytes; `next` is empty (last
 //   page) or 1..=4,096 bytes. A `watermark` has `snapshot_ts` >= 1 and 1..=256 `frontier` entries. `count` is
 //   present exactly when the request set `want_count`; `facets` holds one result per requested field, in the
@@ -50,12 +51,31 @@ message BrokerRequest {
   // The operations, exactly one present. Tags 5-9 are reserved for request-wide fields; operations take 10 and up.
   SearchKeyPrefix search = 10;
   ListIndexes list_indexes = 11;
+  CountVersions count_versions = 12;
 }
 
 // The typed indexes of one bucket, by its 16-byte BucketId, resolved under the admitted namespace; admitted as a search
 // is (s3:ListBucket on the bucket), with the same concealed refusal for a foreign, absent or unlisted bucket.
 message ListIndexes {
   bytes bucket_id = 1;
+}
+
+// S4.2 C1: one bucket's whole ObjectVersionOrder counts (SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a)), by its
+// 16-byte BucketId, at one fresh timestamp under a namespace snapshot lease the broker registers and releases. Admitted
+// as a search is, but for s3:ListBucketVersions on the bucket, with the same concealed refusal.
+message CountVersions {
+  bytes bucket_id = 1;
+}
+
+// The counts only: no key, version ID, generation or resume position.
+message VersionCounts {
+  bytes bucket_id = 1;
+  // The one timestamp every count was read at; never 0.
+  uint64 snapshot_ts = 2;
+  // Rows of kind Object.
+  uint64 versions = 3;
+  // Rows of kind DeleteMarker.
+  uint64 delete_markers = 4;
 }
 
 message SearchKeyPrefix {
@@ -86,6 +106,7 @@ message BrokerAnswer {
   SearchPage page = 1;
   uint32 refused = 2;
   IndexList indexes = 3;
+  VersionCounts counts = 4;
 }
 
 message IndexList {

@@ -184,6 +184,107 @@ pub fn run(root: &Path, symbol: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Maps repository-relative paths to the first-party package that owns each (the deepest package directory that
+/// contains it); paths outside every package are returned apart.
+pub fn packages_of(
+    ws: &Workspace,
+    root: &Path,
+    files: &[String],
+) -> (BTreeSet<String>, Vec<String>) {
+    let dirs: Vec<(String, &str)> = ws
+        .pkgs
+        .values()
+        .map(|p| (rel(root, &p.dir), p.name.as_str()))
+        .collect();
+    let mut pkgs = BTreeSet::new();
+    let mut unowned = Vec::new();
+    for f in files {
+        let owner = dirs
+            .iter()
+            .filter(|(d, _)| {
+                f.strip_prefix(d.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            })
+            .max_by_key(|(d, _)| d.len());
+        match owner {
+            Some((_, name)) => {
+                pkgs.insert((*name).to_owned());
+            }
+            None => unowned.push(f.clone()),
+        }
+    }
+    (pkgs, unowned)
+}
+
+/// The registered regression consumers whose packages' first-party closure contains a changed package.
+pub fn for_packages(
+    ws: &Workspace,
+    registry: &[RegressionConsumer],
+    changed: &BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for c in registry {
+        let mut because = BTreeSet::new();
+        for p in &c.packages {
+            let closure = ws.fp_closure(p);
+            for d in changed.iter().filter(|d| closure.contains(*d)) {
+                because.insert(if d == p {
+                    format!("{p} changed")
+                } else {
+                    format!("{p} depends on {d}, which changed")
+                });
+            }
+        }
+        if !because.is_empty() {
+            out.push(json!({
+                "id": c.id,
+                "kind": c.kind,
+                "path": c.path,
+                "rerun": c.rerun,
+                "because": because,
+            }));
+        }
+    }
+    out
+}
+
+/// `cargo xtask consumers --since REV`: the regression consumers a branch must rerun, from the files changed between
+/// the merge base of `REV` and `HEAD` (committed changes only).
+#[allow(clippy::print_stdout)] // CLI output
+pub fn run_since(root: &Path, rev: &str) -> Result<bool> {
+    if rev.starts_with('-') {
+        bail!("consumers --since: {rev:?} is not a revision");
+    }
+    let out = crate::util::run_capture(
+        std::process::Command::new("git")
+            .current_dir(root)
+            .args(["diff", "--name-only", "--no-renames", "-z"])
+            .arg(format!("{rev}...HEAD"))
+            .arg("--"),
+    )
+    .with_context(|| format!("git diff --name-only {rev}...HEAD"))?;
+    let files: Vec<String> = out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let ws = Workspace::load(root)?;
+    let registry = load_registry(&ws, root)?;
+    let (changed, unowned) = packages_of(&ws, root, &files);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "since": rev,
+            "command": format!("cargo xtask consumers --since {rev}"),
+            "changed_files": files.len(),
+            "changed_packages": changed,
+            "files_outside_packages": unowned,
+            "regression_consumers": for_packages(&ws, &registry, &changed),
+        }))?
+    );
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +359,52 @@ mod tests {
             bad(&one("a", "plugin", "nv-stx-lb", "path = \"no/such/dir\"\n"))
                 .to_string()
                 .contains("does not exist")
+        );
+    }
+
+    // `--since`: changed files map to their deepest owning package, and the consumers follow the dependency graph.
+    #[test]
+    fn changed_files_select_the_consumers_that_import_them() {
+        let root = crate::root();
+        let ws = Workspace::load(&root).expect("workspace metadata loads (harness)");
+        let reg = load_registry(&ws, &root).expect("the committed registry is valid");
+        let pick = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|s| (*s).to_owned()).collect();
+            let (pkgs, unowned) = packages_of(&ws, &root, &files);
+            let ids: Vec<String> = for_packages(&ws, &reg, &pkgs)
+                .iter()
+                .map(|c| c["id"].as_str().expect("id").to_owned())
+                .collect();
+            (pkgs, unowned, ids)
+        };
+
+        // The plugin SDK reaches every registered plugin; a plugin's own file reaches only that plugin.
+        let (pkgs, _, ids) = pick(&["crates/nv-stx-plugin-sdk/src/context.rs"]);
+        assert_eq!(pkgs.iter().collect::<Vec<_>>(), ["nv-stx-plugin-sdk"]);
+        for id in ["cp-007-validator", "cp-008-derived-output", "pdk-probe"] {
+            assert!(ids.contains(&id.to_owned()), "{ids:?}");
+        }
+        let (pkgs, _, ids) = pick(&["plugins/cp-007-validator/src/main.rs"]);
+        assert_eq!(pkgs.iter().collect::<Vec<_>>(), ["nv-stx-cp-007-validator"]);
+        assert_eq!(ids, ["cp-007-validator"]);
+
+        // An S3 contract reaches the raw S3 scenario through nv-stx-lb.
+        let (_, _, ids) = pick(&["crates/nv-stx-s3/src/op.rs"]);
+        assert!(
+            ids.contains(&"s3-put-get-head-delete".to_owned()),
+            "{ids:?}"
+        );
+
+        // xtask and plain documents reach no consumer; a document is reported outside every package, and a
+        // sibling directory sharing a name prefix is not owned by the shorter one.
+        let (pkgs, unowned, ids) = pick(&["tools/xtask/src/lib.rs", "PLANS/README.md"]);
+        assert!(ids.is_empty(), "{ids:?}");
+        assert!(!pkgs.contains("nv-stx-plugin-sdk"));
+        assert_eq!(unowned, ["PLANS/README.md"]);
+        let (pkgs, _, _) = pick(&["crates/nv-stx-plugin-sdk-macros/src/lib.rs"]);
+        assert_eq!(
+            pkgs.iter().collect::<Vec<_>>(),
+            ["nv-stx-plugin-sdk-macros"]
         );
     }
 }
