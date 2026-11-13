@@ -1387,6 +1387,10 @@ pub struct CommitLane<'s, St: EncodedStore> {
     profile_context: Tlv,
     security_domain: SecurityDomainId,
     staging_lease: StagingLeaseId,
+    /// S6.29 q121: the write hint of the record this lane writes: its PUT's ([`PutSession::write_io`]) for a lane kept
+    /// from a session, whose held last record or chained carrier is that PUT's data record (SEAM-04 owner, 13 November
+    /// 2026); [`WriteIo::Pool`] for [`CommitLane::for_record`], whose payload is a Complete's root page
+    io: WriteIo,
 }
 
 #[cfg(feature = "object-meta")]
@@ -1410,6 +1414,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             profile_context: self.profile_context.clone(),
             security_domain: self.security_domain,
             staging_lease: self.staging_lease,
+            io: self.write_io,
         });
         Ok((self.finish()?, lane))
     }
@@ -1532,6 +1537,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 profile_context: self.profile_context,
                 security_domain: self.security_domain,
                 staging_lease: self.staging_lease,
+                io: self.write_io,
             };
             return Ok((
                 PutReady {
@@ -1577,6 +1583,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     profile_context: self.profile_context,
                     security_domain: self.security_domain,
                     staging_lease: self.staging_lease,
+                    io: self.write_io,
                 },
                 payload,
                 earlier_sha256: Vec::new(),
@@ -1631,6 +1638,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     profile_context: self.profile_context,
                     security_domain: self.security_domain,
                     staging_lease: self.staging_lease,
+                    io: self.write_io,
                 },
                 payload,
                 earlier_sha256: self.record_sha256,
@@ -1719,7 +1727,9 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,
-                    io: WriteIo::Pool,
+                    // S6.29 q121: the held last record is its PUT's data record, written under its PUT's hint; its
+                    // receipt still follows its covering fdatasync (SEAM-04 owner's rider (b))
+                    io: self.lane.io,
                 },
             )
             .await
@@ -1841,6 +1851,7 @@ impl<'s, St: EncodedStore> CommitLane<'s, St> {
             profile_context: profile_context(ctx)?,
             security_domain: bucket.encryption.security_domain,
             staging_lease,
+            io: WriteIo::Pool,
         })
     }
 }
@@ -1898,7 +1909,9 @@ impl<St: EncodedStore> CommitLane<'_, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,
-                    io: WriteIo::Pool,
+                    // S6.29 q121: a lane kept from a PUT writes under that PUT's hint (a chained carrier, q79 C2);
+                    // `for_record`'s root-page carrier under Pool
+                    io: self.io,
                 },
             )
             .await?;

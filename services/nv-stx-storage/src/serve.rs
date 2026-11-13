@@ -767,6 +767,8 @@ pub(crate) async fn product_prestart(
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // S6.29 q121: the PUT size gate (`data_direct_min_object_bytes`), as on the bed
+                .with_direct_min_object_bytes(cfg.direct_min_object_bytes)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
