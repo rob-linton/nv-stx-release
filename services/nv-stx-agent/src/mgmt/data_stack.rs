@@ -4,11 +4,17 @@
 //! must be loaded and `active`; `nv-stx-tikv.service` and `nv-stx-pd.service`, when the card has them (`LoadState`
 //! `loaded`), must be `active` too (a card whose metadata store is elsewhere has neither).
 //!
-//! Anything systemd cannot report, or a reply that does not parse, is not ready: the value fails closed. It is read
-//! before every HELLO (`console_channel::run`), off the runtime, so a session reports the stack as it was when it
-//! connected.
+//! Anything systemd cannot report, or a reply that does not parse, is not ready: the value fails closed.
+//!
+//! One [`DataStack`] per agent holds the last sample, which three readers share, so they give one verdict: each HELLO
+//! (sampled again before every attempt), the live session (which reconnects at once when the sample changes from what
+//! its HELLO sent, so the console sees a stack that stops or starts mid-session without a manual reconnect), and the
+//! card's own `GET /v1/readiness` `data`. The agent's sampler re-reads the units every [`SAMPLE_EVERY`].
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
 
 use crate::footprint::FootprintSources;
 
@@ -23,6 +29,70 @@ pub(crate) type DataStackProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The host's probe: [`data_ready`] over `systemctl show`.
 pub(crate) fn host_probe() -> DataStackProbe {
     Arc::new(|| data_ready(&crate::footprint::HostSources))
+}
+
+/// How often the agent's sampler re-reads the units (each read is a few `systemctl show` children).
+pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+
+/// The agent's one data-stack state: its probe and the last sample (`None` until the first).
+pub(crate) struct DataStack {
+    probe: DataStackProbe,
+    seen: watch::Sender<Option<bool>>,
+}
+
+impl DataStack {
+    /// A state sampled with `probe`.
+    pub(crate) fn new(probe: DataStackProbe) -> Arc<Self> {
+        Arc::new(Self {
+            probe,
+            seen: watch::Sender::new(None),
+        })
+    }
+
+    /// The host's state ([`host_probe`]).
+    pub(crate) fn host() -> Arc<Self> {
+        Self::new(host_probe())
+    }
+
+    /// Runs the probe (blocking: `systemctl` children), records the sample, and returns it. A changed sample wakes
+    /// every [`DataStack::subscribe`]r.
+    pub(crate) fn sample(&self) -> bool {
+        let now = (self.probe)();
+        self.seen.send_if_modified(|v| {
+            let changed = *v != Some(now);
+            *v = Some(now);
+            changed
+        });
+        now
+    }
+
+    /// [`DataStack::sample`] off the runtime; a probe that panics is not ready.
+    pub(crate) async fn sample_now(self: &Arc<Self>) -> bool {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || me.sample())
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The last sample, `None` before the first.
+    pub(crate) fn last(&self) -> Option<bool> {
+        *self.seen.borrow()
+    }
+
+    /// A receiver woken when the sample changes.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<bool>> {
+        self.seen.subscribe()
+    }
+
+    /// The agent's sampler: samples now, then every `every`, until the task is aborted.
+    pub(crate) async fn sample_every(self: Arc<Self>, every: Duration) {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.sample_now().await;
+        }
+    }
 }
 
 /// One unit as systemd reports it: `None` when it cannot be read; else whether it is loaded and whether it is active.
@@ -175,6 +245,30 @@ mod tests {
         for (what, units) in cases {
             assert!(!data_ready(&units), "{what}");
         }
+    }
+
+    /// M2/M3: a sample is recorded; only a change wakes a subscriber; `last` is the latest sample.
+    #[test]
+    fn a_changed_sample_wakes_a_subscriber_and_an_unchanged_one_does_not() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let up = Arc::new(AtomicBool::new(true));
+        let probe = {
+            let up = Arc::clone(&up);
+            Arc::new(move || up.load(Ordering::SeqCst))
+        };
+        let ds = DataStack::new(probe);
+        let mut rx = ds.subscribe();
+        assert_eq!(ds.last(), None);
+        assert!(ds.sample());
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), Some(true));
+        assert!(ds.sample());
+        assert!(!rx.has_changed().unwrap(), "the same sample wakes no one");
+        up.store(false, Ordering::SeqCst);
+        assert!(!ds.sample());
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), Some(false));
+        assert_eq!(ds.last(), Some(false));
     }
 
     /// The units are the supervision profile's role units (the profile is what packaging installs; an independent

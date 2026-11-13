@@ -601,6 +601,9 @@ pub(crate) enum Close {
     /// The binding left `active` locally: the card sent `con.binding.released` and `GOAWAY(CON_BINDING_STALE)`, or had
     /// no session to send them in; the task ends (SEAM-23 §3.7.3, §3.13).
     Released,
+    /// WP-D1-04 task 3 (M2): the data stack's sample changed from what this session's HELLO sent; the card closed with
+    /// `GOAWAY` and reconnects at once, so the next HELLO carries the new key 20.2.
+    DataStack,
 }
 
 impl Close {
@@ -620,6 +623,7 @@ impl Close {
             Close::Renewed => "renewed",
             Close::RenewTimeout => "renew_timeout",
             Close::Released => "released",
+            Close::DataStack => "data_stack_changed",
         }
     }
 
@@ -720,7 +724,7 @@ pub(crate) async fn run(
     renew: Arc<RenewStore>,
     devmode: Option<Arc<crate::devmode::DevMode>>,
     packages: Option<Arc<PackageHost>>,
-    data_stack: super::data_stack::DataStackProbe,
+    data_stack: Arc<super::data_stack::DataStack>,
 ) {
     let mut t = t;
     // RN-7: f is drawn once for this binding generation (the task's)
@@ -745,10 +749,7 @@ pub(crate) async fn run(
         t = with_core(t, packages.as_deref());
         // WP-D1-04 task 3: key 20.2 from the data stack's units now (systemctl children: off the runtime; a probe that
         // panics is not ready)
-        let probe = Arc::clone(&data_stack);
-        t.data_ready = tokio::task::spawn_blocking(move || probe())
-            .await
-            .unwrap_or(false);
+        t.data_ready = data_stack.sample_now().await;
         let close = attempt(
             &t,
             &keys,
@@ -756,6 +757,7 @@ pub(crate) async fn run(
             &mut renewal,
             devmode.as_ref(),
             packages.as_ref(),
+            Some(&data_stack),
         )
         .await;
         let was_up = state.is_connected();
@@ -766,6 +768,16 @@ pub(crate) async fn run(
             tracing::info!(
                 binding_generation = t.g.get(),
                 "nvcc/1 channel closed to reconnect with the renewed credential"
+            );
+            failures = 0;
+            continue;
+        }
+        if close == Close::DataStack {
+            // M2: reconnect at once; the next HELLO samples the stack again
+            tracing::info!(
+                binding_generation = t.g.get(),
+                data_ready = !t.data_ready,
+                "nvcc/1 channel closed to report the changed data stack in a new HELLO"
             );
             failures = 0;
             continue;
@@ -803,6 +815,7 @@ async fn attempt(
     renewal: &mut Renewal,
     devmode: Option<&Arc<crate::devmode::DevMode>>,
     packages: Option<&Arc<PackageHost>>,
+    data_stack: Option<&Arc<super::data_stack::DataStack>>,
 ) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
@@ -845,7 +858,7 @@ async fn attempt(
     };
     let close = tokio::select! {
         _ = &mut conn => return Close::Ended,
-        c = exchange(client, t, &origin, state, keys, renewal, devmode, packages) => c,
+        c = exchange(client, t, &origin, state, keys, renewal, devmode, packages, data_stack) => c,
     };
     // the session's handles are gone: let a last SESSION_ERROR leave, bounded
     let _ = tokio::time::timeout(FLUSH, &mut conn).await;
@@ -866,6 +879,7 @@ async fn exchange(
     renewal: &mut Renewal,
     devmode: Option<&Arc<crate::devmode::DevMode>>,
     packages: Option<&Arc<PackageHost>>,
+    data_stack: Option<&Arc<super::data_stack::DataStack>>,
 ) -> Close {
     let Ok(mut client) = client.ready().await else {
         return Close::H2;
@@ -911,6 +925,7 @@ async fn exchange(
         unsent: 0,
         devmode: devmode.cloned(),
         packages: packages.cloned(),
+        data_stack: data_stack.map(|d| (Arc::clone(d), d.subscribe())),
     };
     s.run(t, state, handshake, keys, renewal).await
 }
@@ -952,6 +967,8 @@ pub(crate) async fn exchange_over_state(
         // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
         None,
         packages.as_ref(),
+        // nor a data stack to watch
+        None,
     )
     .await
 }
@@ -1000,6 +1017,11 @@ struct Session {
     devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The packages store behind the channel-delegable upload routes (WP-D1-02 E1).
     packages: Option<Arc<PackageHost>>,
+    /// WP-D1-04 task 3 (M2): the agent's data-stack state (held, so its sender lives) and a receiver of its changes.
+    data_stack: Option<(
+        Arc<super::data_stack::DataStack>,
+        tokio::sync::watch::Receiver<Option<bool>>,
+    )>,
 }
 
 impl Session {
@@ -1196,6 +1218,16 @@ impl Session {
         let mut inflight: Option<InFlight> = None;
         let mut failed_here = false;
         let mut wake = renewal.wake(&tt, failed_here);
+        // M2: the data stack as sampled since this session's HELLO; a sample that differs from it ends the session
+        let mut data = self.data_stack.take();
+        if let Some((_, rx)) = data.as_mut()
+            && rx
+                .borrow_and_update()
+                .is_some_and(|now| now != tt.data_ready)
+        {
+            self.goaway(con::CON_SESSION_SUPERSEDED.get());
+            return Close::DataStack;
+        }
         loop {
             tokio::select! {
                 // the release arm is polled first: a frame that is ready in the same wakeup never wins over it
@@ -1274,6 +1306,21 @@ impl Session {
                         return c;
                     }
                 }
+                // M2 (WP-D1-04 task 3): the stack stopped or started; close and reconnect at once with a new HELLO
+                changed = async {
+                    match data.as_mut() {
+                        Some((_, rx)) => rx.changed().await.map(|()| *rx.borrow_and_update()),
+                        None => std::future::pending().await,
+                    }
+                } => match changed {
+                    Ok(Some(now)) if now != tt.data_ready => {
+                        self.goaway(con::CON_SESSION_SUPERSEDED.get());
+                        return Close::DataStack;
+                    }
+                    Ok(_) => {}
+                    // the sender lives as long as `data` holds the state: never; stop watching rather than spin
+                    Err(_) => data = None,
+                },
                 // R-C7: a console silent for 3 x heartbeat is dead
                 () = tokio::time::sleep_until(last_seen + silence) => {
                     self.send.send_reset(h2::Reason::CANCEL);
@@ -2056,7 +2103,7 @@ mod tests {
 
         let (_d, keys, renew) = renew_store("task-held");
         let held = Arc::new(ChannelState::default());
-        let down: super::super::data_stack::DataStackProbe = Arc::new(|| false);
+        let down = super::super::data_stack::DataStack::new(Arc::new(|| false));
         let task = run(
             t.clone(),
             keys,

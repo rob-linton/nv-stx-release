@@ -597,16 +597,23 @@ fn real_card_with(
     timing: PollTiming,
     devmode: Option<Arc<crate::devmode::DevMode>>,
 ) -> RealCard {
-    real_card_probed(d, last, timing, devmode, Arc::new(|| false))
+    real_card_probed(
+        d,
+        last,
+        timing,
+        devmode,
+        crate::mgmt::data_stack::DataStack::new(Arc::new(|| false)),
+    )
 }
 
-/// [`real_card_with`], its HELLO key 20.2 read from `data_stack` before every attempt (WP-D1-04 task 3).
+/// [`real_card_with`], its HELLO key 20.2, its session's watch and its `GET /v1/readiness` `data` all from
+/// `data_stack` (WP-D1-04 task 3), as the agent wires them.
 fn real_card_probed(
     d: &Path,
     last: u8,
     timing: PollTiming,
     devmode: Option<Arc<crate::devmode::DevMode>>,
-    data_stack: crate::mgmt::data_stack::DataStackProbe,
+    data_stack: Arc<crate::mgmt::data_stack::DataStack>,
 ) -> RealCard {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
@@ -619,12 +626,13 @@ fn real_card_probed(
         .unwrap()
         .with_channel_timing(E2E_CHANNEL)
         .with_devmode(devmode)
-        .with_data_stack(data_stack);
+        .with_data_stack(Arc::clone(&data_stack));
     let host = Arc::new(
         ClaimHost::open(j, node(last), WALL_MS)
             .unwrap()
             .0
-            .with_console(Some(Arc::new(console))),
+            .with_console(Some(Arc::new(console)))
+            .with_data_stack(Some(data_stack)),
     );
     let _restricted = local_claim(&host);
     let admin = format!("Bearer {}", login(&host));
@@ -1917,7 +1925,13 @@ fn readiness_follows_the_real_cards_data_stack_across_a_reconnect() {
         let up = Arc::clone(&up);
         Arc::new(move || up.load(Ordering::SeqCst))
     };
-    let card = real_card_probed(&d.0, 0x3d, E2E, Some(Arc::clone(&dc.dev)), probe);
+    let card = real_card_probed(
+        &d.0,
+        0x3d,
+        E2E,
+        Some(Arc::clone(&dc.dev)),
+        crate::mgmt::data_stack::DataStack::new(probe),
+    );
     let binding_id = activate_with(&card, &console, 0x3d, &["observe", "dev"]);
     let token = console.admin_token();
     wait_for("the card's channel view connected", &console, || {
@@ -1981,4 +1995,117 @@ fn readiness_follows_the_real_cards_data_stack_across_a_reconnect() {
         || console_channel(&console, &token, &node(0x3d)) == "connected",
     );
     assert_eq!(readiness(&console, &token), states("ready"));
+}
+
+/// The card's own `GET /v1/readiness` `data.ready` (as node.admin).
+fn card_data_ready(card: &RealCard) -> bool {
+    let req = format!(
+        "GET /v1/readiness HTTP/1.1\r\nhost: node\r\nauthorization: {}\r\n\r\n",
+        card.admin
+    );
+    let (st, _, body) = ask_on(&card.host, Authority::Node, req.as_bytes());
+    assert_eq!(st, 200, "card readiness: {body}");
+    json(&body)["data"]["ready"].as_bool().unwrap()
+}
+
+/// WP-D1-04 task 3 (M2, M3), both ways with no manual reconnect: the agent's sampler re-reads the data stack while the
+/// session is up. When the stack stops, the card closes the session and reconnects at once, so the console's
+/// `D/readiness` reads `data_stack_ready: not_ready`; when it starts again it reads `ready`. Each time the card's own
+/// `GET /v1/readiness` `data.ready` gives the same verdict as its HELLO.
+#[test]
+fn a_data_stack_that_stops_or_starts_mid_session_reaches_the_console_and_the_cards_readiness_agrees()
+ {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let console = RealConsole::start("chan-devlive");
+    let d = tmp("real-chan-devlive");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let up = Arc::new(AtomicBool::new(true));
+    let ds = crate::mgmt::data_stack::DataStack::new({
+        let up = Arc::clone(&up);
+        Arc::new(move || up.load(Ordering::SeqCst))
+    });
+    // the agent's sampler, at a test's pace
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (ds, stop) = (Arc::clone(&ds), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                ds.sample();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    let card = real_card_probed(&d.0, 0x3e, E2E, Some(Arc::clone(&dc.dev)), Arc::clone(&ds));
+    let binding_id = activate_with(&card, &console, 0x3e, &["observe", "dev"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3e)) == "connected"
+    });
+    let nd = node(0x3e).to_text();
+    let send = |method: &str, path: &str, body: &str| {
+        console.ask(format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ))
+    };
+    let create = serde_json::json!({
+        "cards": [nd],
+        "workspace": "ws-e2e-live",
+        "permitted_operations": ["builds"],
+    })
+    .to_string();
+    let (st, body) = send("POST", "/dev/v1/sessions", &create);
+    assert_eq!(st, 201, "{body}; console log: {}", console.log());
+    let ds_id = json(&body)["session_id"].as_str().unwrap().to_owned();
+    let data_stack_ready = || {
+        let (st, body) = send("GET", &format!("/dev/v1/sessions/{ds_id}/readiness"), "");
+        assert_eq!(st, 200, "{body}; console log: {}", console.log());
+        json(&body)["cards"][0]["data_stack_ready"]
+            .as_str()
+            .unwrap_or("?")
+            .to_owned()
+    };
+    // up at connect: ready on both ends
+    wait_for("the console reads the stack ready", &console, || {
+        data_stack_ready() == "ready"
+    });
+    assert!(
+        card_data_ready(&card),
+        "the card's readiness agrees with its HELLO"
+    );
+
+    // DENY: the stack stops mid-session; nobody reconnects by hand
+    up.store(false, Ordering::SeqCst);
+    wait_for(
+        "the console reads the stopped stack not_ready",
+        &console,
+        || data_stack_ready() == "not_ready",
+    );
+    assert!(
+        !card_data_ready(&card),
+        "the card's readiness agrees: not ready"
+    );
+    wait_for(
+        "the console's channel view connected again",
+        &console,
+        || console_channel(&console, &token, &node(0x3e)) == "connected",
+    );
+
+    // ALLOW: it starts again
+    up.store(true, Ordering::SeqCst);
+    wait_for(
+        "the console reads the restarted stack ready",
+        &console,
+        || data_stack_ready() == "ready",
+    );
+    assert!(card_data_ready(&card), "the card's readiness agrees: ready");
+    stop.store(true, Ordering::SeqCst);
+    sampler.join().unwrap();
 }

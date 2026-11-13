@@ -376,8 +376,9 @@ pub(crate) struct ConsoleHost {
     devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The packages store the channel's delegable upload routes are served from (WP-D1-02 E1).
     packages: Option<Arc<super::package::PackageHost>>,
-    /// What the channel's HELLO key 20.2 reports: the data stack's role units (WP-D1-04 task 3; tests inject one).
-    data_stack: super::data_stack::DataStackProbe,
+    /// What the channel's HELLO key 20.2 reports and its session watches: the agent's data-stack state (WP-D1-04
+    /// task 3), shared with `GET /v1/readiness` and the sampler.
+    data_stack: Arc<super::data_stack::DataStack>,
     /// The boot clock and node the register's `0x0042` records are stamped with and expire by
     /// ([`ConsoleHost::with_retention`]; unwired: never stamped, never expired).
     retention: super::idempotency::Retention,
@@ -468,7 +469,7 @@ impl ConsoleHost {
             channel_timing: ChannelTiming::PRODUCTION,
             devmode: None,
             packages: None,
-            data_stack: super::data_stack::host_probe(),
+            data_stack: super::data_stack::DataStack::host(),
             retention: super::idempotency::Retention::unwired(),
             idem_decoded: super::idempotency::Decoded::default(),
         })
@@ -499,11 +500,11 @@ impl ConsoleHost {
         self
     }
 
-    /// The channel's data-stack probe (the host's role units by default; tests inject one).
-    #[cfg(test)]
+    /// The agent's data-stack state the channel reports and watches (WP-D1-04 task 3; the host's own by default). The
+    /// agent passes the one its `/v1/readiness` and sampler share.
     #[must_use]
-    pub(crate) fn with_data_stack(mut self, probe: super::data_stack::DataStackProbe) -> Self {
-        self.data_stack = probe;
+    pub(crate) fn with_data_stack(mut self, data_stack: Arc<super::data_stack::DataStack>) -> Self {
+        self.data_stack = data_stack;
         self
     }
 
