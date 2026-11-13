@@ -777,7 +777,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
             same += 1;
         }
     }
-    // harness: both answers occur, so the comparison is not vacuous (S1.18: ClusterSessionRead refuses both)
+    // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
+    // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
+    // answer alike for it too (nv-stx5's rider 5)
     assert_eq!(same, 17);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());

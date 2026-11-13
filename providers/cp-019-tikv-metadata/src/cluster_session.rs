@@ -134,7 +134,9 @@ pub async fn resolve<A: MetadataAuthority>(
     if scope.purpose() != ScopePurpose::ClusterSessionRead {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
-    // fail closed: no cluster identity, no session (the session's audience could not be checked)
+    // fail closed: no cluster identity, no session (the session's audience could not be checked), before any snapshot.
+    // The cluster ID is only ever the caller's verified catalog's: never request bytes, never a 0x28 or 0x29 body (the
+    // 0x28 row's cluster_id is the session's claim, which the verifier checks against this one)
     let Some(cluster) = cluster else {
         return Err(NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build());
     };

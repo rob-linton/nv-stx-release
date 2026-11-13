@@ -296,3 +296,43 @@ fn s118_a_scope_without_the_purpose_reaches_no_session_row() {
         "0x04 under ClusterBootstrap",
     );
 }
+
+/// DENY (nv-stx5's rider 3): every other purpose there is (the list the 0xC0 scan test walks) builds none of the three
+/// key types; and every other restricting purpose's gate, handed the read scope's exact keys, refuses all three.
+#[test]
+fn s118_every_other_purpose_is_refused_for_the_three_key_types() {
+    let read = read_scope();
+    let mut others = 0usize;
+    for p in EVERY_PURPOSE {
+        if p == ScopePurpose::ClusterSessionRead {
+            continue;
+        }
+        others += 1;
+        let s = scope(p, 2);
+        let what = format!("{p:?}");
+        let k = CredentialHashIndexKey {
+            credential_kind: 1,
+            token_hash: HASH,
+        };
+        scope_violation(k.encode(&s).map(|_| ()), &what);
+        let k = ClusterSessionKey {
+            session_id: CredentialId::from_bytes([0x28; 16]).unwrap(),
+        };
+        scope_violation(k.encode(&s).map(|_| ()), &what);
+        for home in [None, Some(tenant())] {
+            let k = PrincipalKey {
+                home,
+                principal: PrincipalId::from_bytes([0x04; 16]).unwrap(),
+            };
+            scope_violation(k.encode(&s).map(|_| ()), &what);
+        }
+        if restricts(p) {
+            let g = ScopeGate::new(&s).unwrap();
+            scope_violation(g.get::<CredentialHashIndexRecord>(&index_key(&read)), &what);
+            scope_violation(g.get::<ClusterSessionRecord>(&session_key(&read)), &what);
+            scope_violation(g.get::<PrincipalRecord>(&principal_key(&read, None)), &what);
+        }
+    }
+    // harness: every purpose but the read one was walked
+    assert_eq!(others, EVERY_PURPOSE.len() - 1);
+}

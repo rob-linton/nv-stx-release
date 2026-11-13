@@ -42,8 +42,15 @@ struct Store {
     begins: AtomicUsize,
     gets: AtomicUsize,
     scans: AtomicUsize,
+    /// Locking reads (`get_for_update`): the lookup never takes one.
+    locked: AtomicUsize,
+    /// Commits: the lookup never commits; its transactions end in rollback.
+    commits: AtomicUsize,
+    rollbacks: AtomicUsize,
     /// Every point read fails as the store would when it cannot answer.
     unreachable: AtomicBool,
+    /// Every point read fails with this code instead (nv-stx5's rider 2: each store failure class).
+    fail_with: Mutex<Option<ErrorCode>>,
 }
 
 struct StoreTxn<'a> {
@@ -68,6 +75,9 @@ impl GuardedTxn for StoreTxn<'_> {
         if self.store.unreachable.load(Ordering::SeqCst) {
             return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
         }
+        if let Some(code) = *self.store.fail_with.lock().unwrap() {
+            return Err(NvStxError::builder(code).build());
+        }
         let bytes = self.store.rows.lock().unwrap().get(&key).cloned();
         bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
@@ -89,6 +99,7 @@ impl GuardedTxn for StoreTxn<'_> {
         &mut self,
         _k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
+        self.store.locked.fetch_add(1, Ordering::SeqCst);
         Err(refused())
     }
     fn put<R: Record>(&mut self, _k: &R::Key, _v: &R) -> Result<(), MdError> {
@@ -116,9 +127,11 @@ impl GuardedTxn for StoreTxn<'_> {
         Err(refused())
     }
     async fn commit(self, _marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        self.store.commits.fetch_add(1, Ordering::SeqCst);
         Err(refused())
     }
     async fn rollback(self) -> Result<(), MdError> {
+        self.store.rollbacks.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -313,6 +326,10 @@ fn s118_a_seeded_index_session_and_principal_resolve_with_three_point_reads() {
         (2, 3, 0),
         "two snapshots, three point reads, no range read"
     );
+    // nv-stx5's rider 4: no locking read, no commit; each snapshot ends in rollback
+    assert_eq!(store.locked.load(Ordering::SeqCst), 0, "a locked read");
+    assert_eq!(store.commits.load(Ordering::SeqCst), 0, "a commit");
+    assert_eq!(store.rollbacks.load(Ordering::SeqCst), 2);
 
     let (found, c) = to_cluster_view(&got).unwrap();
     assert_eq!(c, cluster());
@@ -456,6 +473,44 @@ fn s118_a_store_failure_is_an_error_never_a_miss() {
     store.unreachable.store(true, Ordering::SeqCst);
     let e = run(&store).expect_err("a store failure");
     assert_eq!(e.code(), md::MD_QUORUM_UNAVAILABLE);
+    // nv-stx5's rider 2: each store failure class surfaces as its own retryable Err, never a concealed miss
+    for code in [
+        md::MD_QUORUM_UNAVAILABLE,
+        md::MD_AUTHORITY_UNAVAILABLE,
+        md::MD_DEADLINE,
+    ] {
+        let store = Store::seeded(&session(), &index(), &principal());
+        *store.fail_with.lock().unwrap() = Some(code);
+        let e = run(&store).expect_err("a store failure");
+        assert_eq!(e.code(), code);
+        assert_eq!(
+            e.retry(),
+            nv_stx_errors::RetryClass::Backoff,
+            "{code} is retryable"
+        );
+        assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+    }
+    // a scope violation is a code fault: an Err, never a miss, and not retryable
+    let store = Store::seeded(&session(), &index(), &principal());
+    *store.fail_with.lock().unwrap() = Some(md::MD_SCOPE_VIOLATION);
+    let e = run(&store).expect_err("a scope violation");
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    assert_eq!(e.retry(), nv_stx_errors::RetryClass::No);
+}
+
+/// DENY: a host with no verified cluster identity takes ZERO snapshots and ZERO reads (nv-stx5's rider 1). The
+/// cluster ID is only ever the caller's verified catalog's (`resolve`'s `cluster` argument): never request bytes, and
+/// never a `0x28` or `0x29` body (the `0x28` row's own `cluster_id` is the session's claim, checked against it by the
+/// verifier, never its source).
+#[test]
+fn s118_no_cluster_takes_zero_snapshots_and_zero_reads() {
+    let store = Store::seeded(&session(), &index(), &principal());
+    let e = block_on(resolve(&store, &read_scope(), None, &HASH)).expect_err("no cluster");
+    assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(store.begins.load(Ordering::SeqCst), 0, "a snapshot");
+    assert_eq!(store.gets.load(Ordering::SeqCst), 0, "a point read");
+    assert_eq!(store.scans.load(Ordering::SeqCst), 0, "a range read");
+    assert_eq!(store.locked.load(Ordering::SeqCst), 0, "a locked read");
 }
 
 /// DENY: another purpose's scope, or a host with no verified cluster identity, reads nothing.
