@@ -4417,6 +4417,57 @@ mod put_admit_gate {
         );
     }
 
+    /// S3.3 (WP-D2-03): a gated answer the kernel releases hands the publication its release decision for the version
+    /// release row: `Released`, the one clean receipt as a ref on the bed binding's pre-publish hook, at the book's
+    /// binding-set generation. With no receipt book (no decision taken) there is none, and the row stays the ungated one.
+    #[test]
+    fn a_released_gate_answer_carries_its_decision_for_the_release_row() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use nv_stx_types::processing::{EvidenceState, ReleaseState};
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        let c = crate::exec::pre_publish::Candidate {
+            bucket: tid(BUCKET),
+            key: &key,
+            len: 3,
+            metadata: &none,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let gate = |receipts| crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Publish {
+                metadata: vec![],
+            }))),
+            package: PKG,
+            optional: false,
+            receipts,
+        };
+        let book = ReceiptBook::with_clock(node, PKG, 3, None, || 1_000).unwrap();
+        let g = gate(Some(Arc::new(book)));
+        let (md, decided) =
+            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32])))
+                .unwrap();
+        assert_eq!(md, none);
+        let r = decided.expect("a released gated answer carries its decision");
+        assert_eq!(r.state, ReleaseState::Released);
+        assert_eq!(r.binding_set_generation.get(), 3);
+        assert_eq!(r.receipts.len(), 1);
+        assert_eq!(r.receipts[0].evidence, EvidenceState::Clean);
+        assert_eq!(
+            Some(r.receipts[0].hook),
+            nv_stx_extension_api::hooks::HookId::from_name("object.pre-publish").map(|h| h.code())
+        );
+        // no receipt book: no decision, the ungated row
+        let g = gate(None);
+        assert_eq!(
+            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32]))),
+            Ok((none.clone(), None))
+        );
+    }
+
     /// WP-D2-03 task 4, Q3 (c), and the `gated_complete` wiring (task 3 (b) review MED): a Complete bound to a
     /// pre-publish gate hands object-io the answer gate and, in its request, the proposal gate the commit runs inside
     /// its version transaction. ALLOW: the admission's pipeline and policy generations still hold, and the answer's

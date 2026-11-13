@@ -615,6 +615,7 @@ fn publish_req<'a>(
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     }
 }
 
@@ -1340,6 +1341,7 @@ async fn preserve_complete_then_get_round_trip() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         };
         commit_part(
             &md,
@@ -1582,6 +1584,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -1756,6 +1759,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1883,6 +1887,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     ))
     .unwrap();
@@ -2004,6 +2009,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -2261,6 +2267,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {

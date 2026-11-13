@@ -927,6 +927,46 @@ fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// E5b tail run, DENY half (XO ruling 3, 12 November 2026): a build without `bed-config-source` (default, `generic`)
+/// refuses `[metadata] bench_publication_hold_file` as an unknown key (exit 78), so a product config can never hold a
+/// publication. PRESERVE: the same values without the key load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn e5b_bench_publication_hold_file_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-hold-ok"), ROLE)).is_ok());
+}
+
+/// E5b tail run, ALLOW half: a `bed-config-source` build takes an absolute hold file path; absent is `None` (nothing
+/// held); a relative path is refused, never read as absent.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5b_the_bed_build_takes_an_absolute_bench_publication_hold_file() {
+    let mut v = values("hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        Some(PathBuf::from("/run/nvstx-bed/publication-hold"))
+    );
+    assert_eq!(
+        parse_t(&file(values("hold-absent"), ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        None
+    );
+    let mut v = values("hold-relative");
+    v["metadata"]["bench_publication_hold_file"] = json!("run/publication-hold");
+    let e = parse_t(&file(v, ROLE)).expect_err("a relative path");
+    assert!(
+        e.to_string().contains(BENCH_PUBLICATION_HOLD_FILE_KEY),
+        "{e}"
+    );
+}
+
 /// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
 /// other word is refused rather than read as the default.
 #[cfg(feature = "bed-config-source")]
@@ -1311,6 +1351,31 @@ fn s627c_data_write_direct_is_on_by_default() {
     for bad in [json!("yes"), json!(1)] {
         let mut v = values("wd-bad");
         v[DATA_WRITE_DIRECT_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.28 P1 DIAGNOSTIC: `data_zero_ahead_off` is OFF when absent, so a start without it keeps zero-ahead on as today.
+/// ALLOW: `true` turns zero-ahead off and `false` keeps it on, with the other data I/O keys unchanged. DENY: a wrongly
+/// typed value refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s628_data_zero_ahead_off_is_off_by_default() {
+    let d = parse_t(&file(values("za-default"), ROLE)).expect("the default config starts");
+    assert!(d.data_io.zero_ahead, "zero-ahead must stay on by default");
+    for off in [true, false] {
+        let mut v = values("za-set");
+        v["data_zero_ahead_off"] = json!(off);
+        let c = parse_t(&file(v, ROLE)).expect("data_zero_ahead_off loads");
+        assert_eq!(c.data_io.zero_ahead, !off);
+        assert_eq!(
+            c.data_io.write_direct, d.data_io.write_direct,
+            "write_direct keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("za-bad");
+        v["data_zero_ahead_off"] = bad;
         let _ = refused(v);
     }
 }
@@ -2055,4 +2120,133 @@ fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
             other => panic!("case {i}: {other:?}"),
         }
     }
+}
+
+/// A §3.12 identity URI with `role` for the `[kms]` tests.
+#[cfg(feature = "data-path")]
+fn kms_uri(role: &str) -> String {
+    format!(
+        "nvstx://dev-bed/{}/node/{}/role/{role}",
+        nv_stx_types::id::ClusterId::from_bytes([0x11; 16])
+            .expect("cluster")
+            .to_text(),
+        nv_stx_types::id::NodeId::from_bytes([0x22; 16])
+            .expect("node")
+            .to_text()
+    )
+}
+
+/// A complete `[kms]` table.
+#[cfg(feature = "data-path")]
+fn kms_table() -> Value {
+    json!({
+        "socket": "/run/nv-stx/kms/local.sock",
+        "pinned_root": "/etc/nvstx-bed/kms-root.pem",
+        "expected_kms_uri": kms_uri("kms"),
+        "io_timeout_ms": 5000,
+        "call_deadline_ms": 2000
+    })
+}
+
+/// WP-M0-20 task 4c, `[kms]` (keys: SEAM-15 §3.9). ALLOW: absent is `None` (the provider stays `Absent`, as before);
+/// all five keys load as written. DENY (exit 78): every partial table (each key left out in turn, and an empty
+/// table), a relative or `..` path, a URI outside the §3.12 grammar or naming another role or a qualifier, a timeout or
+/// deadline of 0 or over 60000, and an unknown key.
+#[cfg(feature = "data-path")]
+#[test]
+fn kms_table_is_all_or_none_and_refuses_malformed_values() {
+    let none = parse_t(&file(values("kms-none"), ROLE)).expect("no [kms] starts");
+    assert_eq!(none.kms, None);
+    let mut v = values("kms-ok");
+    v[KMS_KEY] = kms_table();
+    let c = parse_t(&file(v, ROLE)).expect("a complete [kms] loads");
+    assert_eq!(
+        c.kms,
+        Some(KmsConfig {
+            socket: PathBuf::from("/run/nv-stx/kms/local.sock"),
+            pinned_root: PathBuf::from("/etc/nvstx-bed/kms-root.pem"),
+            expected_kms_uri: kms_uri("kms"),
+            io_timeout: std::time::Duration::from_millis(5000),
+            call_deadline_ms: 2000,
+        })
+    );
+    // partial: each key left out in turn, then the empty table
+    let keys = [
+        "socket",
+        "pinned_root",
+        "expected_kms_uri",
+        "io_timeout_ms",
+        "call_deadline_ms",
+    ];
+    let mut partial: Vec<Value> = keys
+        .iter()
+        .map(|k| {
+            let mut t = kms_table();
+            t.as_object_mut().expect("table").remove(*k);
+            t
+        })
+        .collect();
+    partial.push(json!({}));
+    for (i, t) in partial.into_iter().enumerate() {
+        let mut v = values(&format!("kms-partial-{i}"));
+        v[KMS_KEY] = t;
+        match refused(v) {
+            StorageConfigError::Field { key, rule } => {
+                assert_eq!(key, KMS_KEY, "partial case {i}");
+                assert!(rule.contains("set together"), "partial case {i}: {rule}");
+            }
+            other => panic!("partial case {i}: {other:?}"),
+        }
+    }
+    // malformed values, each refused under its own key
+    for (i, (k, value, refused_key)) in [
+        ("socket", json!("run/kms/local.sock"), "kms.socket"),
+        ("socket", json!("/run/nv-stx/../kms.sock"), "kms.socket"),
+        ("pinned_root", json!("kms-root.pem"), "kms.pinned_root"),
+        (
+            "pinned_root",
+            json!("/etc/./kms-root.pem"),
+            "kms.pinned_root",
+        ),
+        (
+            "expected_kms_uri",
+            json!("https://kms.local"),
+            "kms.expected_kms_uri",
+        ),
+        (
+            "expected_kms_uri",
+            json!(kms_uri("storage")),
+            "kms.expected_kms_uri",
+        ),
+        (
+            "expected_kms_uri",
+            json!(format!("{}/q/x1", kms_uri("kms"))),
+            "kms.expected_kms_uri",
+        ),
+        ("io_timeout_ms", json!(0), "kms.io_timeout_ms"),
+        ("io_timeout_ms", json!(60_001), "kms.io_timeout_ms"),
+        ("call_deadline_ms", json!(0), "kms.call_deadline_ms"),
+        ("call_deadline_ms", json!(60_001), "kms.call_deadline_ms"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("kms-bad-{i}"));
+        let mut t = kms_table();
+        t[k] = value;
+        v[KMS_KEY] = t;
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => assert_eq!(key, refused_key, "case {i}"),
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+    // an unknown key in the table: the values shape is refused (SEAM-19 INV-DEP-41)
+    let mut v = values("kms-unknown");
+    let mut t = kms_table();
+    t["client_key"] = json!("/etc/nvstx-bed/storage.key");
+    v[KMS_KEY] = t;
+    assert!(
+        matches!(refused(v), StorageConfigError::Effective(_)),
+        "an unknown [kms] key is refused"
+    );
 }

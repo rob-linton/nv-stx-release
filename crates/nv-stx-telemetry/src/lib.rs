@@ -14,6 +14,8 @@ pub mod trace;
 pub use trace::{TraceContext, TraceFlags, TraceScope, W3cTraceparent};
 
 pub mod audit;
+/// Causal explanations of one request from its span lines (SEAM-18 §3.14; WP-D1-10 task 4).
+pub mod explain;
 /// Export sink configuration (SEAM-18 §3.29, §3.32): the configuration-time audit-sink gate.
 pub mod export;
 mod generated;
