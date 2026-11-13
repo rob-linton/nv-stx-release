@@ -16,7 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
+    RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -277,6 +278,11 @@ pub enum ScopePurpose {
     /// `0x41` reads and writes, the (b2) guard bump of the nearest explicit ancestor's `0x40` record or of
     /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
     FolderSecurityAdmin = 16,
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026) One forwarded NamespaceSecurityProfile
+    /// update under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_namespace_profile`]): its own
+    /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
+    /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceProfileAdmin = 17,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -722,6 +728,33 @@ impl MetadataScope {
         }
     }
 
+    /// (KMS 2e (ii-a1)) A test `NamespaceProfileAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_namespace_profile`] builds one from a grant: `tenant`/`namespace`, no principal, the first
+    /// epoch, `commit` its reconcile identity. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_profile(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::NamespaceProfileAdmin,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s
+    }
+
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
     /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
     /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
@@ -743,6 +776,31 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(grant.commit()),
         }
+    }
+
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling, conditions 1-3 and 5) The `NamespaceProfileAdmin` scope of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope): the grant's tenant, namespace and
+    /// epoch, no principal (the actor is the grant's storage instance), the grant's deadline (the dispatch's own, never
+    /// later), and `commit` as its reconcile identity (the commit is self-marked, as the bootstrap scope's). The store
+    /// admits under it only the namespace's own `0xC0` rows: point gets, range reads and insert-if-absent writes
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_namespace_profile(grant: NamespaceProfileGrant, commit: CommitId) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::NamespaceProfileAdmin,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {

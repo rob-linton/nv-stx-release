@@ -253,6 +253,26 @@ impl EncryptionDefaultBody {
     }
 }
 
+/// Decodes a forwarded encryption default, the body of `metadata.namespace_security_profile.update` (KMS slice 2e
+/// (ii-a1); nv-stx5's ruling of 13 November 2026), exactly as [`super::publication::decode_body`] decodes the record
+/// it goes into: wire decode, the canonical re-encode check (R4), then the same rules [`Body::check`] applies to the
+/// record's `defaults.encryption`. The default is not a record of its own (it has no `schema_id`), so it is not a
+/// [`Body`]; the writer's `encode_body` runs `Body::check` on the whole row again before it is stored.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for bytes that do not decode, are not canonical or break a rule.
+pub fn decode_encryption_default(bytes: &[u8]) -> Result<EncryptionDefaultBody, MdCodecError> {
+    // the wire decode, not the inherent rule check of the same name
+    let e = <EncryptionDefaultBody as prost::Message>::decode(bytes)
+        .map_err(|_| bad("encryption default does not decode"))?;
+    // SEAM-03 INV-MD-38: R4, one encoding per body; an unknown field is refused, never stripped
+    if prost::Message::encode_to_vec(&e) != bytes {
+        return Err(bad("encryption default is not in canonical form"));
+    }
+    e.decode()?;
+    Ok(e)
+}
+
 impl NamespaceSecurityProfile {
     /// The namespace's default bucket encryption: the SEAM-02 [`EncryptionDefault`] and, for a selected default, the
     /// security domain new buckets join. An absent `defaults.encryption` is explicit `none`.
