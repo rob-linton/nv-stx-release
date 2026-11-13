@@ -1328,7 +1328,10 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
         v["data_zero_ahead_off"] = json!(off);
         let c = parse_t(&file(v, ROLE)).expect("data_zero_ahead_off loads");
         assert_eq!(c.data_io.zero_ahead, !off);
-        assert!(!c.data_io.write_direct, "write_direct keeps its default");
+        assert_eq!(
+            c.data_io.write_direct, d.data_io.write_direct,
+            "write_direct keeps its default"
+        );
     }
     for bad in [json!("yes"), json!(1)] {
         let mut v = values("za-bad");
