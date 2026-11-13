@@ -2139,6 +2139,11 @@ impl SegmentReader {
         self
     }
 
+    /// The segment's read descriptor (`data_read_advice`, [`PoolIo::advise_reader`]).
+    pub(crate) fn fd(&self) -> BorrowedFd<'_> {
+        self.seg.as_fd()
+    }
+
     /// The verified segment header.
     pub fn header(&self) -> &SegmentHeaderV1 {
         &self.header
