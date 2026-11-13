@@ -455,8 +455,8 @@ impl Session<'_> {
             tracing::error!("HELLO refused: the time is before 1970");
             KeyStatus::KeyUnavailable
         })?;
-        // SEAM-22 INV-KMS-39, SEAM-13 INV-ID-08: the admission result is verified as a service decision bound to this
-        // session's client leaf, before any state is read; a refusal says DENIED_ADMISSION and nothing more
+        // SEAM-22 INV-KMS-39: the admission result is verified as a service decision bound to this session's client
+        // leaf (also SEAM-13 INV-ID-08), before any state is read; a refusal says DENIED_ADMISSION and nothing more
         let verified = client_admission::verify(
             self.admission,
             &Presented {
