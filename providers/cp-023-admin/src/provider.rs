@@ -18,7 +18,9 @@ use nv_stx_provider_sdk::nvpv::{
 use crate::security_profile::{self, Forwarded, MetadataForward, TenantHomePrecheck};
 
 /// The one family CP-023 offers in slice 1: `(id, major, minor)` (nv-stx6's ruling 1; SEAM-16 §3.19.5, CT-EXT-80).
-pub const FAMILY: (&str, u32, u32) = (dispatch::FAMILY_ID, dispatch::FAMILY_MAJOR, 0);
+/// The literal is what `xtask package-provider` reads from this file (`provider_nvx` tests); a test below ties it to
+/// `nv_stx_mgmt_api::dispatch::{FAMILY_ID, FAMILY_MAJOR}`.
+pub const FAMILY: (&str, u32, u32) = ("nv-stx.mgmt-handler.v1", 1, 0);
 
 /// The admitted release digest, 64 lowercase hex characters, which the agent writes through the unit. The provider
 /// echoes it in `HELLO` and never computes it itself (nv-stx6's ruling 2).
