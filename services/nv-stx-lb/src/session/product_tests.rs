@@ -395,6 +395,234 @@ fn l2b_med2_a_revoked_storage_gets_no_request_on_its_established_session() {
     });
 }
 
+// ---- WP-D3-17 L2b coverage (the XO's cells before the PR): a stale feed alerts and never refuses; revoked and expired
+// ---- are refused on every path
+
+/// The lb's own uid as an in-process Unix session sees it: another uid than the kernel reports for this process, so for
+/// the in-process acceptor too (storage's account, SEAM-09 OD-TR-05).
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2b_lb_uids(
+    key: &'static str,
+) -> Result<nv_stx_net::proc_ids::ProcessIds, crate::config::LbConfigError> {
+    let me = crate::config::process_uids(key)?.euid;
+    Ok(nv_stx_net::proc_ids::ProcessIds {
+        euid: me.wrapping_add(1),
+        overflow: u32::MAX,
+    })
+}
+
+/// The lb's product identity in `w`, its refreshed identity (WP-D3-17 L2a: what the supervisor re-forms every session on,
+/// the agent's generation-2 decision through `Identity::adopt`), the svc anchors, and the feed the product start's step
+/// starts over the parsed `[identity.feed]` (its voter never answers: never read, stale), and the lb's store.
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2b_stale_lb(
+    w: &World,
+) -> (
+    crate::admission::Identity,
+    crate::admission::Identity,
+    Vec<nv_stx_identity::cert::TrustAnchor<'static>>,
+    std::sync::Arc<super::LbFeed>,
+    crate::config::IdentityStore,
+) {
+    let cfg = crate::config::tests::l2b_parsed_with_feed(crate::config::tests::l2b_world_feed());
+    let s = w.lb_store(&w.content(), ServiceRole::Lb);
+    let (me, anchors, bundle) = load_product(&s, at_now, "test").unwrap();
+    let mut targets = super::Inputs::product_targets(&cfg, &anchors, 4_243);
+    let Ok(super::FeedSetup::Running(feed)) = super::configure_feed(
+        &me,
+        &mut targets,
+        cfg.identity_feed.as_ref(),
+        &super::FeedKeys::product(&bundle),
+        feed_now,
+    ) else {
+        panic!("harness: the watch starts");
+    };
+    let refreshed = me
+        .adopt(
+            &w.served_with(&s, None, |_| {}),
+            crate::admission::product_tests::NOW_MS,
+        )
+        .expect("harness: a good refresh");
+    assert_ne!(
+        refreshed.admission_ref.generation, me.admission_ref.generation,
+        "harness: the re-formed sessions present another decision"
+    );
+    (me, refreshed, anchors, feed, s)
+}
+
+/// WP-D3-17 L2b coverage, the lb refusing a revoked storage over Unix (`rpc.sock`), end to end through the real
+/// handshake (`establish`, the start's first session; `establish_as`, the supervisor's re-establish after a loss and its
+/// re-form on a refreshed identity, `main.rs`), every session on the target inputs the feed runs on, the feed STALE
+/// throughout (never read: the advisory `revocation_feed_stale`, the age gauge unset).
+/// - ALLOW: the initial session and a re-formed one (the refreshed identity) reach Ready against a valid storage: a
+///   stale feed never refuses; storage verified the lb's HELLO_FINISH.
+/// - DENY, once the running feed applied an entry revoking storage's node (the feed still stale): the initial
+///   session's entry point, a re-established session (same identity, after the previous one was lost) and a re-formed
+///   session are each refused at HELLO_ACK with `ID_ADMISSION_REVOKED` (SESSION_ERROR sent), never Ready.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_stale_feed_a_revoked_storage_is_refused_at_every_unix_session_and_a_valid_one_is_served() {
+    use super::harness::rt;
+    use super::{
+        Inputs, PeerRule, SessionError, SessionKind, StartParams, establish, establish_as,
+    };
+    use nv_stx_config::readiness::AdvisoryCode;
+    use nv_stx_rpc::frame::FrameType;
+    use std::sync::Arc;
+    let w = World::new("l2b-unix-cells");
+    let (me, refreshed, anchors, feed, _) = l2b_stale_lb(&w);
+    let dir = std::env::temp_dir().join(format!("nvstx-l2b-lb-unix-{}", std::process::id()));
+    let path = dir.join("rpc.sock");
+    let inputs = Inputs {
+        path: path.clone(),
+        anchors,
+        topology: crate::config::Topology {
+            site: "s1".into(),
+            rack: "r1".into(),
+            server: "lb-0".into(),
+        },
+        // the in-process acceptor runs as this process's uid: storage's account here
+        peer: PeerRule::Account {
+            uid: nv_stx_net::proc_ids::current().unwrap().euid,
+        },
+        feed: Some(Arc::clone(&feed)),
+        tcp: None,
+        svc_anchors: Vec::new(),
+    };
+    let params = StartParams {
+        budget: std::time::Duration::from_secs(10),
+        uids: l2b_lb_uids,
+        ..StartParams::default()
+    };
+    let storage = product_storage(&w);
+    // one session: storage's stand-in serves one connection; the lb forms it as `who`, through `initial` (`establish`)
+    // or the supervisor's entry point (`establish_as`), and drops it (a lost session)
+    let session = |who: &crate::admission::Identity, initial: bool| {
+        let mut script = acceptor::Script::conformant(&storage);
+        script.trust_bundle_generation = me.bundle_generation;
+        let h = acceptor::spawn(&path, storage.clone(), script);
+        let out = rt().block_on(async {
+            if initial {
+                establish(who, &inputs, &params).await.map(drop)
+            } else {
+                establish_as(who, &inputs, &params, SessionKind::Exec)
+                    .await
+                    .map(drop)
+            }
+        });
+        (out, h.join().expect("harness: the acceptor thread"))
+    };
+    let stale = |when: &str| {
+        assert!(feed.client.is_stale(), "{when}: harness: the feed is stale");
+        assert_eq!(
+            feed.advisories(),
+            vec![AdvisoryCode::RevocationFeedStale],
+            "{when}: the stale alert is an advisory"
+        );
+        assert_eq!(
+            feed.client.age_seconds(),
+            None,
+            "{when}: never applied: no gauge value, never a fake one"
+        );
+    };
+
+    // ALLOW, stale
+    stale("before");
+    for (phase, who, initial) in [("initial", &me, true), ("re-formed", &refreshed, false)] {
+        let (out, r) = session(who, initial);
+        assert_eq!(out, Ok(()), "ALLOW {phase}: {r:?}");
+        assert_eq!(r.finish_verified, Some(true), "ALLOW {phase}: {r:?}");
+    }
+
+    // storage's node revoked by an entry the running feed applied; the feed stays stale
+    feed.client
+        .test_enforce(&[l2b_revoke_node(acceptor::STORAGE_NODE)])
+        .unwrap();
+    stale("after the revocation");
+
+    // DENY
+    for (phase, who, initial) in [
+        ("initial", &me, true),
+        ("re-established", &me, false),
+        ("re-formed", &refreshed, false),
+    ] {
+        let (out, r) = session(who, initial);
+        assert!(
+            matches!(out, Err(SessionError::Identity { code, .. }) if code == registered(IdCode::AdmissionRevoked)),
+            "DENY {phase}: {out:?}"
+        );
+        assert_eq!(
+            r.after_ack,
+            Some(FrameType::SessionError),
+            "DENY {phase}: {r:?}"
+        );
+        assert_eq!(r.finish_verified, None, "DENY {phase}: never Ready");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WP-D3-17 L2b coverage: a stale feed never extends an expired decision on the lb's side, and the lifetime check runs on
+/// each refreshed decision on a stale feed (`LbFeed::check_lifetime`, what `main::on_each_refresh` calls).
+/// - ALLOW: storage's decision inside its lifetime is accepted at HELLO_ACK on the stale feed.
+/// - DENY: the same decision past its `not_after` (leaf still valid) is refused `ID_ADMISSION_EXPIRED`, the feed still
+///   stale; an expired refreshed decision of the lb's own is never adopted.
+/// - ALERT: a refreshed decision whose lifetime is not above `max_staleness_s` (120 s) adds the advisory
+///   `revocation_feed_staleness_not_below_admission_lifetime` beside `revocation_feed_stale`; the next, longer one clears
+///   it while the stale advisory stays.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_stale_feed_never_extends_an_expired_decision_and_checks_each_refreshed_lifetime() {
+    use crate::admission::product_tests::NOW_MS;
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-expired");
+    let (me, refreshed, anchors, feed, s) = l2b_stale_lb(&w);
+    let short = w.storage_with(|d| d.common.not_after_ms = NOW_MS + 2_000);
+    let at = |ms: u64| {
+        (
+            ms,
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_millis(ms)),
+        )
+    };
+    let check = |now| {
+        outcome(verify_storage_credentials(
+            &me,
+            &anchors,
+            Some(&*feed),
+            &short.0,
+            &short.1,
+            now,
+        ))
+    };
+    // ALLOW
+    assert_eq!(check(at(NOW_MS)), "accepted");
+    // DENY
+    let got = check(at(NOW_MS + 3_000));
+    assert!(
+        got.starts_with(&format!("{:?}", registered(IdCode::AdmissionExpired))),
+        "expired: {got}"
+    );
+    assert!(feed.client.is_stale());
+    assert!(
+        me.adopt(
+            &w.served_with(&s, None, |d| d.common.not_after_ms = NOW_MS - 1),
+            NOW_MS
+        )
+        .is_err(),
+        "an expired refresh is never adopted"
+    );
+    // ALERT on each refreshed decision's lifetime
+    feed.check_lifetime(NOW_MS, NOW_MS + 120_000);
+    assert_eq!(
+        feed.advisories(),
+        vec![
+            AdvisoryCode::RevocationFeedStale,
+            AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime
+        ]
+    );
+    feed.check_lifetime(refreshed.issued_at_ms, refreshed.not_after_ms);
+    assert_eq!(feed.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
+}
+
 // ---- S5.6-3a slice 1a: the lb's storage.rpc client (TCP + tls.service mTLS) ------------------------------------------
 
 #[cfg(not(feature = "bed-file-identity"))]
@@ -837,5 +1065,146 @@ mod storage_rpc {
             "{e:?}"
         );
         never_ready(&r);
+    }
+
+    /// WP-D3-17 L2b coverage, the lb refusing a revoked storage over `storage.rpc` (loopback TCP and `tls.service`
+    /// mTLS, S5.6-3a `verify_storage_with`), end to end through the real handshake on the TCP target inputs the feed
+    /// runs on, the feed STALE throughout (never read: the advisory `revocation_feed_stale`).
+    /// - ALLOW: the initial session (`establish`) and a re-formed one (the refreshed identity, `establish_as`) reach
+    ///   Ready against a conformant storage, routed to its decision's instance: a stale feed never refuses.
+    /// - DENY, once the running feed applied an entry revoking storage's node (still stale): the initial session's entry
+    ///   point, a re-established session (same identity) and a re-formed one are each refused at HELLO_ACK with
+    ///   `ID_ADMISSION_REVOKED` (SESSION_ERROR sent), never Ready, nothing routed.
+    #[test]
+    fn l2b_stale_feed_a_revoked_storage_is_refused_at_every_storage_rpc_session_and_a_valid_one_is_served()
+     {
+        use super::super::{SessionKind, establish_as};
+        use nv_stx_config::readiness::AdvisoryCode;
+        let w = World::new("l2b-tls-cells");
+        let (me, refreshed, anchors, feed, _) = super::l2b_stale_lb(&w);
+        let store = fixtures::MemStore::default();
+        let spki = store.generate("svc").unwrap();
+        let point = pki::p256_point(&spki).unwrap().to_vec();
+        let (leaf_der, decision) = w.storage_rpc_session(
+            &w.svc_ca,
+            &w.member,
+            &point,
+            (STORAGE_NODE, "storage"),
+            STORAGE_NODE,
+            STORAGE_ADMISSION,
+            STORAGE_GENERATION,
+            Some(STORAGE_INSTANCE),
+        );
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(store.pkcs8("svc")));
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(AnyClient(provider)))
+            .with_single_cert(vec![CertificateDer::from(leaf_der.clone())], key)
+            .unwrap();
+        server.alpn_protocols = vec![b"nvrpc/1".to_vec()];
+        let server = Arc::new(server);
+        let id = acceptor::StorageId {
+            spki_sha256: nv_stx_identity::peer_binding::leaf_spki_sha256(&leaf_der).unwrap(),
+            ca_pem: fixtures::pem("CERTIFICATE", w.svc_ca.cert_der()),
+            chain: vec![leaf_der],
+            decision,
+            store,
+        };
+        let svc_anchors = vec![
+            CertificateDer::from(w.svc_ca.cert_der().to_vec()),
+            CertificateDer::from(w.next_ca.cert_der().to_vec()),
+        ];
+        let p = StartParams {
+            budget: Duration::from_secs(10),
+            ..StartParams::default()
+        };
+        // one session: storage's stand-in serves one TLS connection on a fresh port; the lb forms it as `who` through
+        // `initial` (`establish`) or the supervisor's entry point (`establish_as`), then drops it (a lost session)
+        let session = |who: &crate::admission::Identity, initial: bool| {
+            let mut script = Script::conformant(&id);
+            script.exec_offer = true;
+            script.instance_id = STORAGE_INSTANCE;
+            script.trust_bundle_generation = me.bundle_generation;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let inputs = Inputs {
+                path: format!("tcp://127.0.0.1:{port}").into(),
+                anchors: anchors.clone(),
+                topology: crate::config::Topology {
+                    site: "s1".into(),
+                    rack: "r1".into(),
+                    server: "lb-0".into(),
+                },
+                peer: PeerRule::Account { uid: u32::MAX - 1 },
+                feed: Some(Arc::clone(&feed)),
+                tcp: Some(tls::TcpTarget {
+                    host: crate::config::TcpHost::Ip(std::net::Ipv4Addr::LOCALHOST.into()),
+                    port,
+                    enabled_by: nv_stx_types::generation::ConfigGeneration::new(1).unwrap(),
+                    policy: Arc::new(LoopbackOnly),
+                }),
+                svc_anchors: svc_anchors.clone(),
+            };
+            let h = acceptor::spawn_tls(listener, Arc::clone(&server), id.clone(), script);
+            let out = rt().block_on(async {
+                let r = if initial {
+                    establish(who, &inputs, &p).await
+                } else {
+                    establish_as(who, &inputs, &p, SessionKind::Exec).await
+                };
+                r.map(|ready| ready.storage_instance())
+            });
+            (out, h.join().expect("harness: the acceptor thread"))
+        };
+        let stale = |when: &str| {
+            assert!(feed.client.is_stale(), "{when}: harness: the feed is stale");
+            assert_eq!(
+                feed.advisories(),
+                vec![AdvisoryCode::RevocationFeedStale],
+                "{when}: the stale alert is an advisory"
+            );
+        };
+
+        // ALLOW, stale
+        stale("before");
+        for (phase, who, initial) in [("initial", &me, true), ("re-formed", &refreshed, false)] {
+            let (out, r) = session(who, initial);
+            let routed = out.unwrap_or_else(|e| panic!("ALLOW {phase}: {e:?}; {r:?}"));
+            assert_eq!(routed.id.as_bytes(), &STORAGE_INSTANCE, "ALLOW {phase}");
+            assert_eq!(r.finish_verified, Some(true), "ALLOW {phase}: {r:?}");
+            assert!(!r.tls_failed, "ALLOW {phase}: {r:?}");
+        }
+
+        // storage's node revoked by an entry the running feed applied; the feed stays stale
+        feed.client
+            .test_enforce(&[super::l2b_revoke_node(STORAGE_NODE)])
+            .unwrap();
+        stale("after the revocation");
+
+        // DENY
+        for (phase, who, initial) in [
+            ("initial", &me, true),
+            ("re-established", &me, false),
+            ("re-formed", &refreshed, false),
+        ] {
+            let (out, r) = session(who, initial);
+            let e = out.err();
+            assert!(
+                matches!(e, Some(SessionError::Identity { code, .. }) if code == registered(IdCode::AdmissionRevoked)),
+                "DENY {phase}: {e:?}"
+            );
+            assert!(
+                r.hello_seen && !r.tls_failed,
+                "DENY {phase}: refused at HELLO_ACK: {r:?}"
+            );
+            assert_eq!(
+                r.after_ack,
+                Some(nv_stx_rpc::frame::FrameType::SessionError),
+                "DENY {phase}: {r:?}"
+            );
+            assert_eq!(r.finish_verified, None, "DENY {phase}: never Ready");
+        }
     }
 }

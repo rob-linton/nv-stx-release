@@ -282,6 +282,34 @@ impl World {
         (vec![leaf], self.sign(signer, &d))
     }
 
+    /// (WP-D3-17 L2b coverage) [`World::storage`]'s member-signed production Storage chain and decision from the svc CA,
+    /// the decision changed by `f` before it is signed (a lifetime shorter than its leaf's, for an expiry case).
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) fn storage_with(
+        &self,
+        f: impl FnOnce(&mut AdmissionDecision),
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let leaf = self
+            .svc_ca
+            .issue_leaf(
+                key.public_key().as_ref(),
+                "storage",
+                Some(&uri(STORAGE_NODE, "storage")),
+                NOW_S - 300,
+                NOW_S + 86_400,
+            )
+            .unwrap();
+        let mut d = self.decision(
+            ServiceRole::Storage,
+            leaf_spki_sha256(&leaf).unwrap(),
+            STORAGE_NODE,
+            DecisionMode::Production,
+        );
+        f(&mut d);
+        (vec![leaf], self.sign(&self.member, &d))
+    }
+
     /// WP-D3-17 L2: a decision as the agent serves it for the lb store `s`'s leaf: by default the member's production
     /// Lb decision for the lb's node, generation 2, issued a second before [`NOW_MS`] and valid ten minutes past it;
     /// `f` changes it before it is signed by `signer` (the member when `None`).

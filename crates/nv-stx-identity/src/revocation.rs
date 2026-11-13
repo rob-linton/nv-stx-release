@@ -1190,4 +1190,120 @@ mod tests {
             assert!(check.revoked(&c), "{i}: revoked after the entry");
         }
     }
+
+    /// A thread-scoped capture of every event: `LEVEL name=value ...` (string values quoted, as `Debug` prints them).
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct Line(String);
+
+    impl tracing::field::Visit for Line {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+            use core::fmt::Write as _;
+            let _ = write!(self.0, " {}={v:?}", f.name());
+        }
+    }
+
+    impl tracing::Subscriber for Captured {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            let mut l = Line(e.metadata().level().to_string());
+            e.record(&mut l);
+            self.0.lock().unwrap().push(l.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The WARN lines the client's watch loop logs over about 1.5 s (its first two ticks), on this thread.
+    fn watch_warns(c: &client::FeedClient) -> Vec<String> {
+        let cap = Captured::default();
+        tracing::subscriber::with_default(cap.clone(), || {
+            // harness: a callsite another test thread hit first with no subscriber keeps a cached "never" interest
+            tracing::callsite::rebuild_interest_cache();
+            c.watch_here_for(std::time::Duration::from_millis(1_500));
+        });
+        let lines = cap.0.lock().unwrap().clone();
+        lines
+            .into_iter()
+            .filter(|l| l.starts_with("WARN"))
+            .collect()
+    }
+
+    /// `name=<u64>` in `line`, if present.
+    fn field_u64(line: &str, name: &str) -> Option<u64> {
+        let at = line.find(&format!(" {name}="))? + name.len() + 2;
+        line[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// WP-D3-17 L2b coverage (operator ruling q122: a stale feed alerts), through the watch thread's own loop
+    /// (`client::watch`, run on the test thread so its WARN is captured): the alert's WARN, the advisory it names and
+    /// the gauge `nvstx_id_revocation_feed_age_seconds` it carries (SEAM-18 condition 5 fields), one WARN per crossing.
+    /// - ALERT, never applied (a fresh start): one WARN naming `advisory="revocation_feed_stale"` and
+    ///   `never_applied=true`, with no age field (never a fake value); the client's gauge reads `None`.
+    /// - ALERT, applied then stale (the verifier gone 10 min on the feed's clock): one WARN with the gauge equal to its
+    ///   `age_s`, the client's `age_seconds()` (whole seconds on the monotonic clock since the apply), the last applied
+    ///   generation and the threshold.
+    /// - ALLOW pair: the same feed applied and fresh logs no WARN.
+    #[test]
+    fn l2b_the_watch_loop_warns_on_a_stale_feed_with_its_advisory_and_gauge_and_never_when_fresh() {
+        let k = Key::new(1);
+        let never = client::FeedClient::detached(TD, CL, 120_000, at_2_500);
+        assert!(never.is_stale());
+        assert_eq!(never.age_seconds(), None);
+        let w = watch_warns(&never);
+        assert_eq!(w.len(), 1, "one WARN per crossing: {w:?}");
+        assert!(
+            w[0].contains("advisory=\"revocation_feed_stale\"")
+                && w[0].contains("never_applied=true")
+                && w[0].contains("max_staleness_s=120"),
+            "{w:?}"
+        );
+        assert!(
+            !w[0].contains("nvstx_id_revocation_feed_age_seconds") && !w[0].contains(" age_s="),
+            "never applied: no fake age: {w:?}"
+        );
+
+        let stale = client::FeedClient::detached(TD, CL, 120_000, ten_minutes_later);
+        stale
+            .apply_for_test(&k.sign(&feed(0, 10, vec![])).unwrap(), &[k.member()])
+            .unwrap();
+        assert!(stale.is_stale(), "10 min past the last message");
+        let before = stale.age_seconds().expect("the gauge is set by the apply");
+        let w = watch_warns(&stale);
+        let after = stale.age_seconds().unwrap();
+        assert_eq!(w.len(), 1, "one WARN per crossing: {w:?}");
+        let gauge = field_u64(&w[0], "nvstx_id_revocation_feed_age_seconds")
+            .unwrap_or_else(|| panic!("the WARN carries the gauge: {w:?}"));
+        assert_eq!(field_u64(&w[0], "age_s"), Some(gauge), "{w:?}");
+        assert!(
+            (before..=after).contains(&gauge),
+            "the gauge is the client's age_seconds ({before}..={after}): {w:?}"
+        );
+        assert_eq!(field_u64(&w[0], "last_applied_seq"), Some(10), "{w:?}");
+        assert_eq!(field_u64(&w[0], "max_staleness_s"), Some(120), "{w:?}");
+        assert!(
+            w[0].contains("advisory=\"revocation_feed_stale\"") && !w[0].contains("never_applied"),
+            "{w:?}"
+        );
+
+        // ALLOW pair: fresh, no alert
+        let fresh = client::FeedClient::detached(TD, CL, 120_000, at_2_500);
+        fresh
+            .apply_for_test(&k.sign(&feed(0, 10, vec![])).unwrap(), &[k.member()])
+            .unwrap();
+        assert!(!fresh.is_stale());
+        assert_eq!(watch_warns(&fresh), Vec::<String>::new());
+    }
 }

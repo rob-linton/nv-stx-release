@@ -302,6 +302,19 @@ impl FeedClient {
         self.shared.health.applied(g);
         Ok(g)
     }
+
+    /// The watch thread's own loop ([`watch`]) run on the calling thread for about `d`, then stopped, so a test's
+    /// thread-scoped subscriber sees exactly what the watch thread logs (WP-D3-17 L2b coverage: the stale WARN).
+    pub(crate) fn watch_here_for(&self, d: std::time::Duration) {
+        self.stop.store(false, Ordering::Relaxed);
+        let stop = Arc::clone(&self.stop);
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(d);
+            stop.store(true, Ordering::Relaxed);
+        });
+        watch(self);
+        let _ = timer.join();
+    }
 }
 
 /// Consumer test support (WP-D3-17 L2b, the SEAM-19 key owner's condition (d): a consumer's unit test holds a revoked
