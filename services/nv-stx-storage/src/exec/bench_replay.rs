@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, io, md};
-use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_format::object_meta::{MetaEarlierRecord, ObjectMetaV1};
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_metadata::authority::OutboxEventDraft;
@@ -228,6 +228,24 @@ pub(crate) trait ReplayPort {
     /// No payload for `receipt`'s record.
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
         let _ = receipt;
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+
+    /// q79 slice 4: the receipts of `earlier`, the earlier records an OBJECT_META v5 carrier (named by its receipt)
+    /// lists, in object order, each read back whole and checked against its entry ([`check_earlier`]). The replay asks
+    /// only for a carrier whose publication is not settled (its head does not decide it and its marker is absent), so
+    /// a start never reads a Current, Superseded or settled carrier's earlier records (SEAM-05 condition of lane nv-stx
+    /// on #2186). A port without them answers an error: the carrier is held (the record's own), never published over a
+    /// short body.
+    ///
+    /// # Errors
+    /// No checked receipts for `carrier`'s earlier records.
+    fn earlier(
+        &self,
+        earlier: &[MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        let _ = (earlier, carrier);
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
     /// q87 MP2b (design v2 H3): holds the upload of `m`, an answered Complete this start quarantined (never published),
@@ -538,7 +556,8 @@ pub(crate) struct Replayed {
 /// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
 /// of every record its `records` list names. With more than one pool a carrier's data records sit in segments on other
 /// pools, and the reclaimer's hold is keyed by segment ID alone, so naming them all keeps an answered PUT's bytes from
-/// the orphan sweep until a later start publishes it (review H1 of lane nv-stx on cd3564762).
+/// the orphan sweep until a later start publishes it (review H1 of lane nv-stx on cd3564762). A v5 carrier (the body's
+/// last record, q79) names its earlier records in `earlier`, and their segments are held the same way.
 pub(crate) fn carrier_segments(
     metas: &[(ObjectMetaV1, DurabilityReceipt)],
 ) -> std::collections::HashSet<[u8; 16]> {
@@ -547,6 +566,8 @@ pub(crate) fn carrier_segments(
         .flat_map(|(m, r)| {
             core::iter::once(r.locator.segment_id)
                 .chain(m.records.iter().map(|x| x.locator.segment_id))
+                // q79 slice 2 (#2172 review MED): a v5 carrier's earlier records, which may sit on other pools
+                .chain(m.earlier.iter().map(|x| x.locator.segment_id))
         })
         .collect()
 }
@@ -635,6 +656,51 @@ impl GivenUp {
             }
         }
     }
+}
+
+/// q79 slice 4 (SEAM-05 ruling (a) of lane nv-stx on #2169, condition 3): `earlier`, an OBJECT_META v5's earlier records,
+/// each read back whole by `read` (its rebuilt receipt and payload) and checked against its entry: the record and
+/// locator the entry names, the receipt's length, and the payload's SHA-256 equal to the entry's digest. The receipts,
+/// in object order, for the replay to publish with the carrier's. A record that cannot be read or does not match
+/// refuses the whole body (`IO_INTEGRITY_FAILURE`), so a carrier is never published over a short or wrong body.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for the first entry that cannot be read or does not match.
+pub(crate) fn check_earlier(
+    earlier: &[MetaEarlierRecord],
+    mut read: impl FnMut(&MetaEarlierRecord) -> Result<(DurabilityReceipt, Vec<u8>), NvStxError>,
+) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+    let mut out = Vec::with_capacity(earlier.len());
+    for (k, e) in earlier.iter().enumerate() {
+        let (r, payload) = read(e).map_err(|err| {
+            tracing::error!(
+                entry = k,
+                segment = %hex16(&e.locator.segment_id),
+                offset = e.locator.offset,
+                code = %err.code(),
+                "BENCH REPLAY: an earlier record a v5 carrier lists could not be read; the carrier is held"
+            );
+            integrity()
+        })?;
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
+        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with its own digest (nv-stx condition 3)
+        if *r.record_id.as_bytes() != e.record_id
+            || r.locator != e.locator
+            || u64::try_from(payload.len()).ok() != Some(r.logical_length)
+            || digest.as_ref() != e.sha256.as_slice()
+        {
+            tracing::error!(
+                entry = k,
+                segment = %hex16(&e.locator.segment_id),
+                offset = e.locator.offset,
+                "BENCH REPLAY: an earlier record a v5 carrier lists does not match its entry (record, locator, length \
+                 or SHA-256); the carrier is held"
+            );
+            return Err(integrity());
+        }
+        out.push(r);
+    }
+    Ok(out)
 }
 
 fn integrity() -> NvStxError {
@@ -1080,7 +1146,10 @@ fn replay_one(
         Decision::Current => out.current = out.current.saturating_add(1),
         Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
         Decision::Publish => {
-            if !m.carrier_is_object {
+            // q79 slice 4: a v5 carrier (the body's last record) is replayed with the earlier records it lists, each
+            // read back and checked against its entry before the replay (`ReplayPort::earlier`); a 2-sync meta never
+            let v5 = !m.carrier_is_object && !m.earlier.is_empty();
+            if !m.carrier_is_object && !v5 {
                 tracing::error!(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
@@ -1109,8 +1178,21 @@ fn replay_one(
             } else {
                 m.logical_length
             };
-            let (ready, verdict) =
-                PutReady::recovered(n.commit_id, carried, m.sha256, receipt).map_err(own)?;
+            // q79 (SEAM-05 condition of lane nv-stx on #2186): a v5 carrier's earlier records are read only once its
+            // marker below reads Absent (an unsettled publication), so a start's cost never scales with the data already
+            // published; until then its job carries the carrier's receipt alone, which only the marker read sees
+            let pending_v5 = v5.then(|| (m.earlier.clone(), receipt.clone()));
+            let (ready, verdict) = if v5 {
+                PutReady::recovered_records(
+                    n.commit_id,
+                    receipt.logical_length,
+                    m.sha256,
+                    vec![receipt],
+                )
+            } else {
+                PutReady::recovered_records(n.commit_id, carried, m.sha256, vec![receipt])
+            }
+            .map_err(own)?;
             // SEAM-05 INV-IO-22: the publication's own tag-set rule (on a set it writes: a non-empty one), first,
             // so a carried set it would refuse is the record's own content, never a failure retried without end
             if !m.tags.is_empty() {
@@ -1183,6 +1265,27 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
+                    let job = match pending_v5 {
+                        None => job,
+                        Some((earlier, carrier)) => {
+                            // nv-stx condition 3: a record unread or unmatched holds the carrier (the record's own:
+                            // quarantined after consecutive starts, its segments kept), never an absent or short object
+                            let mut receipts = port.earlier(&earlier, &carrier).map_err(own)?;
+                            receipts.push(carrier);
+                            let (ready, verdict) = PutReady::recovered_records(
+                                n.commit_id,
+                                carried,
+                                m.sha256,
+                                receipts,
+                            )
+                            .map_err(own)?;
+                            Job {
+                                ready,
+                                verdict,
+                                ..job
+                            }
+                        }
+                    };
                     // SEAM-21 INV-ADM-09: (R6) the answered PUT was admitted in process; its replay commits it as
                     // AdmittedLocal on a limited bucket (never refused), so its bytes count once
                     let job = Job {
@@ -1253,7 +1356,7 @@ pub(crate) fn deadline() -> Deadline {
 
 /// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
 /// through the background arm's own port (`MdBackground`), each run to its end on `rt`.
-pub(crate) struct MdReplay {
+pub(crate) struct MdReplay<'a> {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) publisher: super::route_put::MdBackground,
     pub(crate) rt: tokio::runtime::Handle,
@@ -1262,11 +1365,18 @@ pub(crate) struct MdReplay {
     /// q87 MP2b: the payload of each Complete carrier of this namespace's scan, by record ID, read before the replay
     /// (`serve`'s `read_carriers`); a carrier the store did not return is absent.
     pub(crate) carriers: std::collections::HashMap<[u8; 16], Vec<u8>>,
+    /// q79 slice 4: reads back and checks ([`check_earlier`]) a v5 carrier's earlier records from the node's pools
+    /// (`serve`'s `read_earlier`), called only for a carrier whose publication is not settled ([`ReplayPort::earlier`]).
+    pub(crate) earlier: Box<EarlierReader<'a>>,
     /// S6.23 slice D2-1: where a quarantined meta's commit is noted for its key's DELETE.
     pub(crate) given_up: std::sync::Arc<GivenUp>,
 }
 
-impl ReplayPort for MdReplay {
+/// [`MdReplay::earlier`]: a v5 carrier's earlier records (and the carrier's receipt) to their checked receipts.
+pub(crate) type EarlierReader<'a> = dyn Fn(&[MetaEarlierRecord], &DurabilityReceipt) -> Result<Vec<DurabilityReceipt>, NvStxError>
+    + 'a;
+
+impl ReplayPort for MdReplay<'_> {
     fn given_up(
         &self,
         bucket: BucketId,
@@ -1329,6 +1439,14 @@ impl ReplayPort for MdReplay {
                 &job.ctx,
                 job.put.bucket,
             ))
+    }
+
+    fn earlier(
+        &self,
+        earlier: &[MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        (self.earlier)(earlier, carrier)
     }
 
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {

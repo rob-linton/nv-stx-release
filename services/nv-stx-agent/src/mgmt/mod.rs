@@ -25,6 +25,8 @@ pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
 pub(crate) mod indexes;
+// S4.2 C2: a bucket's version counts through the CP-019 broker (the search's client)
+pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod installations;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
