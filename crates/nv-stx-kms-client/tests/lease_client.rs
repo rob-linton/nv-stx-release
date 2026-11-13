@@ -1023,7 +1023,8 @@ fn store_leaf(bed: &Bed) -> (CertificateDer<'static>, ClientKey) {
 /// selected (encrypted) request, while an unselected one still proceeds with no key call (INV-KEY-01). ALLOW: the same
 /// provider configuration, its leaf's key in a role key store, against the stub KMS probes `ready` (the stub completed
 /// the handshake and read the HELLO), acquires a lease on the probed scope's one session (no second HELLO), and still
-/// refuses a selected request with `PurposeNotImplemented`: no key-using consumer exists yet.
+/// refuses a selected request with `PurposeNotImplemented` for a caller with no record sealer, while
+/// `admit_sealing` (storage's CP-011 path, slice 2b) admits it; unreachable, both refuse.
 #[test]
 fn provider_fails_closed_when_unreachable_and_is_ready_against_a_kms() {
     let bed = Bed::new("provider");
@@ -1049,6 +1050,12 @@ fn provider_fails_closed_when_unreachable_and_is_ready_against_a_kms() {
     ));
     assert_eq!(handle.admit(true), Err(KeyError::AuthorityUnavailable));
     assert_eq!(handle.admit(false), Ok(()));
+    // slice 2b: a record-sealing caller is refused the same way once the KMS is known unreachable
+    assert_eq!(
+        handle.admit_sealing(true),
+        Err(KeyError::AuthorityUnavailable)
+    );
+    assert_eq!(handle.admit_sealing(false), Ok(()));
     // ALLOW
     let lease_id = random16();
     let answers = [Answer::Grant {
@@ -1073,7 +1080,12 @@ fn provider_fails_closed_when_unreachable_and_is_ready_against_a_kms() {
             let probed = p.probe(&scope);
             let status = handle.status();
             let lease = p.acquire(&scope, &mut request(600_000), [1u8; 32], &c);
-            (probed, status, lease, handle.admit(true))
+            (
+                probed,
+                status,
+                lease,
+                (handle.admit(true), handle.admit_sealing(true)),
+            )
         },
     );
     assert_eq!(probed, Ok(()));
@@ -1088,5 +1100,6 @@ fn provider_fails_closed_when_unreachable_and_is_ready_against_a_kms() {
         lease.unwrap().lease_id(),
         LeaseId::from_bytes(lease_id).unwrap()
     );
-    assert_eq!(admitted, Err(KeyError::PurposeNotImplemented));
+    // a caller without a record sealer is still refused; storage's CP-011 sealer (slice 2b) is admitted
+    assert_eq!(admitted, (Err(KeyError::PurposeNotImplemented), Ok(())));
 }

@@ -26,7 +26,8 @@
 #![forbid(unsafe_code)]
 
 // SEAM-01 OD-WS-04: declared link-mode "cdylib" (default (b)); the export shim crate nv-stx-provider-abi is
-// created only when SEAM-16 OD-EXT-03 selects cdylib, so no service depends on this crate yet.
+// created only when SEAM-16 OD-EXT-03 selects cdylib. Until then the one service edge is nv-stx-storage's optional
+// `provider-cp-011` feature (WP-M0-20 4c slice 2b), off in `default` and `generic`, which links this crate as an rlib.
 
 use std::fmt;
 

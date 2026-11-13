@@ -15,8 +15,11 @@ use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{BucketEncryptionProfileId, RecordId};
 
 use crate::KeyError;
+
+// The domain a pool caller names (storage's CP-011 sealer, slice 2b), so it needs no edge to nv-stx-kms-proto.
 use crate::lease::Lease;
 use crate::secret::{Dek, SecretSlot, SingleUseDek};
+pub use nv_stx_kms_proto::keyref::KeyDomain;
 
 /// The SEAM-04 TLV values of one record's envelope (SEAM-15 §3.9 `EnvelopeValues`): KEY_CONTEXT 0x0002 (40 bytes, in
 /// the record AAD) and WRAPPED_DEK 0x0007. Not secret.

@@ -79,6 +79,23 @@ fn ns() -> NamespaceScope {
 
 /// A kernel-minted PUT context (the `windows` tests' builder), whose scope the sealer's maintenance scope copies.
 pub(crate) fn ctx() -> Arc<RequestContext> {
+    ctx_for(
+        ns(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    )
+}
+
+/// [`ctx`] in namespace `scope`, its bucket's encryption summary `encryption` (WP-M0-20 4c slice 2b: an encrypted
+/// bucket of a KMS fixture's namespace).
+pub(crate) fn ctx_for(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+) -> Arc<RequestContext> {
+    let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
         role: ServiceRole::Storage,
@@ -132,11 +149,7 @@ pub(crate) fn ctx() -> Arc<RequestContext> {
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
                 deduplication: Selection::None,
                 compression: Selection::None,
-                encryption: BucketEncryptionSummary {
-                    id: tid(0x0E),
-                    mode: EncryptionSummary::None,
-                    security_domain: tid(0x0F),
-                },
+                encryption,
             },
         }),
         object: Some(ObjectTarget::Unresolved {
