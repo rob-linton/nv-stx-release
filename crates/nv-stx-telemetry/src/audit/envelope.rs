@@ -1203,7 +1203,8 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConJobCreated(c) => {
             ensure(id16(&c.job_id), "details.job_id")?;
-            ensure((1..=5).contains(&c.job_kind), "details.job_kind")?;
+            // 1 stage .. 5 set_state, 6 service_upgrade (S1.10 slice 2); later actions append codes
+            ensure((1..=6).contains(&c.job_kind), "details.job_kind")?;
             ensure(c.device_count >= 1, "details.device_count")
         }
         Details::ConDevSessionCreated(c) => {
@@ -1218,7 +1219,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConDevSessionOperation(c) => {
             ensure(id16(&c.session_id), "details.session_id")?;
-            ensure((1..=9).contains(&c.op), "details.op")?;
+            ensure((1..=11).contains(&c.op), "details.op")?;
             ensure(c.seq.is_none_or(|s| s >= 1), "details.seq")?;
             ensure(opt_len(&c.digest, 32), "details.digest")
         }

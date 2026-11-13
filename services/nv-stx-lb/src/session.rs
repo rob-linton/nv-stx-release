@@ -376,7 +376,11 @@ impl SessionError {
 }
 
 /// The start's log line when storage ends a session before it is Ready with no SESSION_ERROR ([`StartError`]).
-pub(crate) const SESSION_LIMIT_HINT: &str = "storage closed a new session before it was ready: storage's session limit (40) may be exhausted by other lbs on the same storage; set lbs_per_storage to the number of lbs that dial each storage process";
+pub(crate) const SESSION_LIMIT_HINT: &str = if crate::config::GENERIC_HOST {
+    "storage closed a new session before it was ready: storage's session limit (56) may be exhausted by other lbs on the same storage; set lbs_per_storage to the number of lbs that dial each storage process"
+} else {
+    "storage closed a new session before it was ready: storage's session limit (40) may be exhausted by other lbs on the same storage; set lbs_per_storage to the number of lbs that dial each storage process"
+};
 
 /// A storage session at start (the first, an exec-pool one or a META-only one) that did not form, with where it was
 /// going: the start ends with its [`SessionError`]'s exit code.
