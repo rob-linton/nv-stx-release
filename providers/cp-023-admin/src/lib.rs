@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+pub mod limits;
 pub mod provider;
 pub mod security_profile;
 

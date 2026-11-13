@@ -655,10 +655,9 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             for op in OPS {
                 let want = match domain {
                     // the owner check's TenantRecord 0x01 and Principal 0x04 by point get only
-                    DomainClass::Administrative => matches!(
-                        (family, op),
-                        (0x09, Get | Put) | (0x01 | 0x04, Get)
-                    ),
+                    DomainClass::Administrative => {
+                        matches!((family, op), (0x09, Get | Put) | (0x01 | 0x04, Get))
+                    }
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put) | (0x70, Put) | (0x71, Get | Put)

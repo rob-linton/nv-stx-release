@@ -172,6 +172,12 @@ pub fn route(
     let Ok(request) = dispatch::decode_request(body) else {
         return Err("ERR_MALFORMED_MESSAGE");
     };
+    // WP-D3-19 task 2: the tenant and namespace /limits routes
+    if crate::limits::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(&crate::limits::route(
+            &request, forward,
+        )));
+    }
     if request.operation != security_profile::OPERATION {
         return handle(family, method, body);
     }
