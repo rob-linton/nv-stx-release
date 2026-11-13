@@ -8,8 +8,10 @@
 //! their value unchanged.
 //!
 //! It takes no argument: no path and no value reaches a root process from the caller (§3.6 helper rules). The disks
-//! come only from the storage effective config's `pools` ([`STORAGE_CONFIG`]), and only after that file is proved
-//! root's: a regular file, owned by root, writable by no group and no other, opened with no symlink in any component.
+//! come only from the storage effective config's `pools` ([`STORAGE_CONFIG`]), and only after the SEAM-19 §3.9 layout
+//! is proved written by root or `nvstx-agent` alone (XO ruling (a), 13 November 2026): the directory owned by one of
+//! them and not other-writable; `current.json` a regular file or exactly one link to a sibling `effective-<digits>.json`;
+//! that file regular, owned by one of them, writable by no group and no other, opened with no symlink in any component.
 //! Each pool must be exactly a mount point (the mount ID of the opened directory names a mountinfo entry with that
 //! mount point), and its device must be a whole disk: a partition, a stacked device (`slaves/`), a
 //! `devices/virtual` device (except a native-multipath NVMe namespace) and any disk behind an OS mount ([`OS_MOUNTS`]) are refused, the same rules as CP-014's
@@ -25,6 +27,7 @@
 use std::io::Write;
 use std::os::fd::OwnedFd;
 
+use nv_stx_config::core_layout::AGENT_ACCOUNT;
 use nv_stx_config::effective::{EffectiveConfig, MAX_FILE_BYTES};
 use rustix::fs::{
     AtFlags, Dir, Mode, OFlags, ResolveFlags, StatxFlags, openat2, readlinkat, statx,
@@ -36,8 +39,17 @@ use crate::fsview::{self, Kind};
 use crate::prepare::stderr_line;
 use crate::{EX_CONFIG, EX_SOFTWARE};
 
+/// The storage effective config's directory, relative to the root descriptor (SEAM-19 §3.9).
+pub(crate) const STORAGE_CONFIG_DIR: &str = "var/lib/nv-stx/services/storage";
+
+/// The storage unit's `--config` name in that directory (SEAM-19 §3.5): a file, or a link to `effective-<gen>.json`.
+pub(crate) const CURRENT: &str = "current.json";
+
 /// The storage effective config, relative to the root descriptor (SEAM-19 §3.5: the storage unit's `--config`).
 pub(crate) const STORAGE_CONFIG: &str = "var/lib/nv-stx/services/storage/current.json";
+
+/// The most bytes of `/etc/passwd` read.
+const MAX_PASSWD: u64 = 1 << 20;
 
 /// The readahead an x86_64 build sets on every pool disk, in KiB.
 pub(crate) const READ_AHEAD_KB: u32 = 4096;
@@ -63,11 +75,14 @@ struct PoolRows {
     pools: Vec<String>,
 }
 
-/// The host the verb runs on: production is `/`, root uid 0, and writes on x86_64 only.
+/// The host the verb runs on: production is `/`, root uid 0, `nvstx-agent`'s uid from `/etc/passwd`, and writes on
+/// x86_64 only.
 pub(crate) struct Host {
     root: OwnedFd,
     pid: u32,
     root_uid: u32,
+    /// `nvstx-agent`'s uid, the other owner the config may have; `None` trusts root alone.
+    agent_uid: Option<u32>,
     writes: bool,
 }
 
@@ -79,24 +94,50 @@ impl Host {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
+        let agent_uid = agent_uid(&root, 0);
         Ok(Self {
             root,
             pid: std::process::id(),
             root_uid: 0,
+            agent_uid,
             writes: cfg!(target_arch = "x86_64"),
         })
     }
 
-    /// A host beneath `root` (tests): `pid` names its `proc/<pid>/mountinfo`, `root_uid` the owner the config must
-    /// have, `writes` whether the readahead is set.
+    /// A host beneath `root` (tests): `pid` names its `proc/<pid>/mountinfo`, `root_uid` and `agent_uid` the owners
+    /// the config may have, `writes` whether the readahead is set.
     #[cfg(test)]
-    pub(crate) fn at(root: OwnedFd, pid: u32, root_uid: u32, writes: bool) -> Self {
+    pub(crate) fn at(
+        root: OwnedFd,
+        pid: u32,
+        root_uid: u32,
+        agent_uid: Option<u32>,
+        writes: bool,
+    ) -> Self {
         Self {
             root,
             pid,
             root_uid,
+            agent_uid,
             writes,
         }
+    }
+}
+
+/// `nvstx-agent`'s uid from `etc/passwd` beneath `root`, only if that file is root's (owned by `root_uid`, writable by
+/// no group or other) and the account is not uid 0; otherwise `None`, so only a root-owned config is trusted.
+pub(crate) fn agent_uid(root: &OwnedFd, root_uid: u32) -> Option<u32> {
+    let fd = fsview::open_file(root, "etc/passwd").ok()?;
+    let m = fsview::meta(&fd).ok()?;
+    if m.kind != Kind::Regular || m.uid != root_uid || m.group_writable() || m.other_writable() {
+        return None;
+    }
+    let text = String::from_utf8(fsview::read_bounded(fd, MAX_PASSWD).ok()?).ok()?;
+    let entries = crate::accounts::parse_passwd(&text).ok()?;
+    let mut agents = entries.iter().filter(|e| e.name == AGENT_ACCOUNT);
+    match (agents.next(), agents.next()) {
+        (Some(e), None) if e.uid != 0 => Some(e.uid),
+        _ => None,
     }
 }
 
@@ -173,23 +214,62 @@ pub(crate) fn run(host: &Host) -> Result<Vec<PoolResult>, Refusal> {
     Ok(out)
 }
 
-/// The config's `pools`, after proving the file root's.
+/// Whether `name` is an effective config generation's file name, `effective-<digits>.json` (so no `/`).
+fn is_effective_name(name: &str) -> bool {
+    name.strip_prefix("effective-")
+        .and_then(|r| r.strip_suffix(".json"))
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The config's `pools`, after proving the directory and the file are written only by root or `nvstx-agent`.
 fn pool_rows(host: &Host) -> Result<Vec<String>, Refusal> {
-    let fd = fsview::open_file(&host.root, STORAGE_CONFIG).map_err(|e| match e {
-        Errno::NOENT => refusal("config-missing", STORAGE_CONFIG),
-        Errno::LOOP | Errno::NOTDIR | Errno::XDEV => refusal("config-symlink", STORAGE_CONFIG),
-        e => refusal("config-unreadable", format!("{STORAGE_CONFIG}: {e}")),
+    // XO ruling (a), 13 November 2026: the SEAM-19 §3.9 layout (`services/storage/` nvstx-agent:nvstx-storage 0750,
+    // `current.json -> effective-<gen>.json` 0440) is trusted; the agent already drives the helper queue
+    let trusted = |uid: u32| uid == host.root_uid || host.agent_uid == Some(uid);
+    let dir = fsview::open_dir(&host.root, STORAGE_CONFIG_DIR).map_err(|e| match e {
+        Errno::NOENT => refusal("config-missing", STORAGE_CONFIG_DIR),
+        Errno::LOOP | Errno::NOTDIR | Errno::XDEV => refusal("config-symlink", STORAGE_CONFIG_DIR),
+        e => refusal("config-unreadable", format!("{STORAGE_CONFIG_DIR}: {e}")),
+    })?;
+    let dm = fsview::meta(&dir).map_err(|e| refusal("config-unreadable", e.to_string()))?;
+    if !trusted(dm.uid) {
+        return Err(refusal("config-dir-owner", format!("uid {}", dm.uid)));
+    }
+    if dm.other_writable() {
+        return Err(refusal(
+            "config-dir-writable",
+            format!("mode {:o}", dm.perm),
+        ));
+    }
+    // exactly one link is followed: current.json to a sibling effective-<digits>.json; a plain file is read as is
+    let name = match readlinkat(&dir, CURRENT, Vec::new()) {
+        Ok(target) => {
+            let target = target.to_str().unwrap_or_default();
+            if !is_effective_name(target) {
+                return Err(refusal("config-link-target", target.to_owned()));
+            }
+            target.to_owned()
+        }
+        Err(Errno::INVAL) => CURRENT.to_owned(),
+        Err(Errno::NOENT) => return Err(refusal("config-missing", STORAGE_CONFIG)),
+        Err(e) => {
+            return Err(refusal(
+                "config-unreadable",
+                format!("{STORAGE_CONFIG}: {e}"),
+            ));
+        }
+    };
+    let fd = fsview::open_file(&dir, &name).map_err(|e| match e {
+        Errno::NOENT => refusal("config-missing", name.clone()),
+        Errno::LOOP | Errno::NOTDIR | Errno::XDEV => refusal("config-symlink", name.clone()),
+        e => refusal("config-unreadable", format!("{name}: {e}")),
     })?;
     let meta = fsview::meta(&fd).map_err(|e| refusal("config-unreadable", e.to_string()))?;
     if meta.kind != Kind::Regular {
-        return Err(refusal("config-not-a-file", STORAGE_CONFIG));
+        return Err(refusal("config-not-a-file", name));
     }
-    // XO condition (13 November 2026): a root process trusts the file only if no one but root could have written it
-    if meta.uid != host.root_uid {
-        return Err(refusal(
-            "config-not-root-owned",
-            format!("uid {}", meta.uid),
-        ));
+    if !trusted(meta.uid) {
+        return Err(refusal("config-owner", format!("uid {}", meta.uid)));
     }
     if meta.group_writable() || meta.other_writable() {
         return Err(refusal("config-writable", format!("mode {:o}", meta.perm)));

@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, statx};
 use serde_json::{Map, Value, json};
 
-use super::{Host, Outcome, PoolResult, READ_AHEAD_KB, Refusal, STORAGE_CONFIG, exit_of, run};
+use super::{
+    Host, Outcome, PoolResult, READ_AHEAD_KB, Refusal, STORAGE_CONFIG, STORAGE_CONFIG_DIR,
+    agent_uid, exit_of, run,
+};
 use crate::{EX_CONFIG, EX_SOFTWARE};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -168,15 +171,22 @@ impl Fx {
         std::fs::metadata(&self.path).unwrap().uid()
     }
 
-    fn host(&self, root_uid: u32, writes: bool) -> Host {
-        self.mountinfo();
-        let root: OwnedFd = rustix::fs::open(
+    fn root_fd(&self) -> OwnedFd {
+        rustix::fs::open(
             &self.path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .unwrap();
-        Host::at(root, self.pid, root_uid, writes)
+        .unwrap()
+    }
+
+    fn host(&self, root_uid: u32, writes: bool) -> Host {
+        self.host_agent(root_uid, None, writes)
+    }
+
+    fn host_agent(&self, root_uid: u32, agent_uid: Option<u32>, writes: bool) -> Host {
+        self.mountinfo();
+        Host::at(self.root_fd(), self.pid, root_uid, agent_uid, writes)
     }
 
     fn run(&self, writes: bool) -> Result<Vec<PoolResult>, Refusal> {
@@ -368,9 +378,88 @@ fn q121_every_disk_that_is_not_a_whole_configured_pool_disk_is_refused() {
     fx.assert_only(&["nvme1n1"]);
 }
 
-/// DENY (XO condition, 13 November 2026): the storage config is trusted only if it is root's. A file owned by another
-/// uid, a group- or world-writable one, a symlinked one and a missing one each refuse the whole run, and no disk
-/// changes. PRESERVE: the same fixture with a root-owned 0644 file sets the pool.
+/// The SEAM-19 §3.9 layout: `services/storage/` 0750, `effective-7.json` 0440 and `current.json` linked to it.
+fn documented_layout(fx: &Fx) {
+    let cfg = fx.p(STORAGE_CONFIG);
+    std::fs::rename(&cfg, cfg.with_file_name("effective-7.json")).unwrap();
+    std::fs::set_permissions(
+        cfg.with_file_name("effective-7.json"),
+        std::fs::Permissions::from_mode(0o440),
+    )
+    .unwrap();
+    symlink("effective-7.json", &cfg).unwrap();
+    std::fs::set_permissions(
+        fx.p(STORAGE_CONFIG_DIR),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+}
+
+/// ALLOW (XO ruling (a), 13 November 2026): the documented layout, written by `nvstx-agent` (the directory and the
+/// 0440 file owned by the agent's uid, the host's root another uid), is trusted: the readahead applies and reads back.
+/// The same layout owned by root is trusted too.
+#[test]
+fn q121_the_agent_written_layout_with_its_current_link_is_trusted() {
+    let mut fx = Fx::new("layout-agent", &["/srv/pools/p0"]);
+    fx.pool("/srv/pools/p0", "259:2");
+    documented_layout(&fx);
+    let agent = fx.owner();
+    let r = run(&fx.host_agent(agent.wrapping_add(1), Some(agent), true));
+    assert_eq!(
+        r.as_ref().unwrap()[0].outcome,
+        Outcome::Set {
+            disk: "nvme1n1".into(),
+            before: 128,
+            after: READ_AHEAD_KB
+        }
+    );
+    fx.assert_only(&["nvme1n1"]);
+    assert_eq!(exit_of(&r), 0);
+
+    let mut fx = Fx::new("layout-root", &["/srv/pools/p0"]);
+    fx.pool("/srv/pools/p0", "259:2");
+    documented_layout(&fx);
+    assert_eq!(exit_of(&fx.run(true)), 0);
+    fx.assert_only(&["nvme1n1"]);
+}
+
+/// `nvstx-agent`'s uid is read from `etc/passwd` only if that file is root's and names the account once with a
+/// non-zero uid; anything else trusts root alone.
+#[test]
+fn q121_the_agent_uid_comes_only_from_a_roots_passwd() {
+    let fx = Fx::new("passwd", &["/srv/pools/p0"]);
+    let me = fx.owner();
+    let line = "nvstx-agent:x:991:991::/var/lib/nv-stx:/usr/sbin/nologin\n";
+    let root_line = "root:x:0:0:root:/root:/bin/bash\n";
+    write(
+        &fx.p("etc/passwd"),
+        format!("{root_line}{line}").as_bytes(),
+        0o644,
+    );
+    assert_eq!(agent_uid(&fx.root_fd(), me), Some(991));
+    // not root's: another owner, or group- or other-writable
+    assert_eq!(agent_uid(&fx.root_fd(), me.wrapping_add(1)), None);
+    for mode in [0o664, 0o646] {
+        std::fs::set_permissions(fx.p("etc/passwd"), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+        assert_eq!(agent_uid(&fx.root_fd(), me), None, "{mode:o}");
+    }
+    // the account twice, or at uid 0, or absent
+    for text in [
+        format!("{root_line}{line}{line}"),
+        format!("{root_line}nvstx-agent:x:0:0::/var/lib/nv-stx:/usr/sbin/nologin\n"),
+        root_line.to_owned(),
+    ] {
+        write(&fx.p("etc/passwd"), text.as_bytes(), 0o644);
+        assert_eq!(agent_uid(&fx.root_fd(), me), None, "{text}");
+    }
+}
+
+/// DENY (XO conditions, 13 November 2026): the storage config is trusted only if root or `nvstx-agent` alone could
+/// have written it. A foreign owner, a group- or world-writable file, an other-writable directory, a symlinked
+/// directory, a `current.json` link out of the directory or to a name other than `effective-<digits>.json`, a second
+/// link, a missing file and an invalid one each refuse the whole run, and no disk changes. PRESERVE: the same fixture
+/// with a root-owned 0644 file sets the pool.
 #[test]
 fn q121_a_storage_config_that_is_not_roots_refuses_the_run() {
     let fresh = || {
@@ -383,11 +472,18 @@ fn q121_a_storage_config_that_is_not_roots_refuses_the_run() {
         r.unwrap_err().reason
     };
 
-    // not root-owned: the host's root is another uid than the file's owner
-    let fx = fresh();
-    let r = run(&fx.host(fx.owner().wrapping_add(1), true));
-    assert_eq!(reason(r), "config-not-root-owned");
-    fx.assert_only(&[]);
+    // a foreign owner: neither the host's root nor the agent owns the directory or the file
+    for agent in [None, Some(fresh().owner().wrapping_add(2))] {
+        let fx = fresh();
+        let r = run(&fx.host_agent(fx.owner().wrapping_add(1), agent, true));
+        assert_eq!(reason(r), "config-dir-owner", "{agent:?}");
+        fx.assert_only(&[]);
+        // the documented layout owned by a foreign uid is refused the same way
+        documented_layout(&fx);
+        let r = run(&fx.host_agent(fx.owner().wrapping_add(1), agent, true));
+        assert_eq!(reason(r), "config-dir-owner", "{agent:?}");
+        fx.assert_only(&[]);
+    }
 
     for mode in [0o664, 0o646, 0o666] {
         let fx = fresh();
@@ -397,11 +493,51 @@ fn q121_a_storage_config_that_is_not_roots_refuses_the_run() {
         fx.assert_only(&[]);
     }
 
+    // an other-writable directory (a group-writable one is the layout's group, nvstx-storage, and is not refused)
+    let fx = fresh();
+    std::fs::set_permissions(
+        fx.p(STORAGE_CONFIG_DIR),
+        std::fs::Permissions::from_mode(0o757),
+    )
+    .unwrap();
+    assert_eq!(reason(fx.run(true)), "config-dir-writable");
+    fx.assert_only(&[]);
+
+    // a symlinked directory
+    let fx = fresh();
+    let dir = fx.p(STORAGE_CONFIG_DIR);
+    std::fs::rename(&dir, dir.with_file_name("storage-real")).unwrap();
+    symlink("storage-real", &dir).unwrap();
+    assert_eq!(reason(fx.run(true)), "config-symlink");
+    fx.assert_only(&[]);
+
+    // current.json linked to a non-effective name, out of the directory, or to an effective name that is a link
+    for (target, why) in [
+        ("real.json", "config-link-target"),
+        ("../storage-other/effective-7.json", "config-link-target"),
+        (
+            "/var/lib/nv-stx/services/storage/effective-7.json",
+            "config-link-target",
+        ),
+        ("effective-7.json.bak", "config-link-target"),
+        ("effective-.json", "config-link-target"),
+        ("effective-8.json", "config-symlink"),
+    ] {
+        let fx = fresh();
+        let cfg = fx.p(STORAGE_CONFIG);
+        std::fs::rename(&cfg, cfg.with_file_name("effective-7.json")).unwrap();
+        symlink("effective-7.json", cfg.with_file_name("effective-8.json")).unwrap();
+        symlink(target, &cfg).unwrap();
+        assert_eq!(reason(fx.run(true)), why, "{target}");
+        fx.assert_only(&[]);
+    }
+
+    // a link to a missing generation
     let fx = fresh();
     let cfg = fx.p(STORAGE_CONFIG);
-    std::fs::rename(&cfg, cfg.with_file_name("real.json")).unwrap();
-    symlink("real.json", &cfg).unwrap();
-    assert_eq!(reason(fx.run(true)), "config-symlink");
+    std::fs::remove_file(&cfg).unwrap();
+    symlink("effective-9.json", &cfg).unwrap();
+    assert_eq!(reason(fx.run(true)), "config-missing");
     fx.assert_only(&[]);
 
     let fx = fresh();
