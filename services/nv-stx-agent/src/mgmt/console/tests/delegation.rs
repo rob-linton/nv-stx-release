@@ -1062,17 +1062,18 @@ impl FaultsCard {
     }
 }
 
-/// A valid fault on the card `n`: `io.w6.before_commit` on `nv-stx-storage`, `delay{5}`, `always`, 10 hits, 60 s.
+/// A valid fault on the card `n`: `mgt.journal.after_persist_before_reply` (a registered point, S2.13) on
+/// `nv-stx-agent`, `delay{5}`, `always`, 10 hits, 60 s.
 fn fault(n: NodeId, seq: u32) -> nv_stx_console_proto::envelope::DevFaultArm {
     use nv_stx_console_proto::envelope::{
         DevFaultArm, FaultAction, FaultCleanup, FaultLifetime, FaultTarget, FaultTrigger,
     };
     DevFaultArm {
         seq: std::num::NonZeroU32::new(seq).unwrap(),
-        failpoint: "io.w6.before_commit".to_owned(),
+        failpoint: "mgt.journal.after_persist_before_reply".to_owned(),
         target: FaultTarget {
             node_id: n,
-            service: "nv-stx-storage".to_owned(),
+            service: "nv-stx-agent".to_owned(),
             instance: None,
         },
         action: FaultAction::Delay { ms: 5 },
@@ -1132,7 +1133,8 @@ fn assert_valid_arm_answer(resp: &nv_stx_console_proto::envelope::ChannelRespons
 ///   8), are `CON_TARGET_MISMATCH`;
 /// - (c) expires_ms 0 and 3 600 001, max_hits 0 and 1 000 001 are `ERR_MALFORMED_MESSAGE`;
 /// - (d) a failpoint in two parts, in uppercase, with a leading digit, or 129 bytes long is `ERR_MALFORMED_MESSAGE`;
-///   the 128-byte name passes (d).
+///   the 128-byte name passes (d) and reaches the arming step, which refuses it `ERR_UNSUPPORTED` on both builds (no
+///   `dev-failpoints`; or, S2.13, not a point the build's registry compiles).
 #[test]
 fn dev_faults_arm_refusals_arm_nothing_and_write_nothing() {
     let card = FaultsCard::new("faults-deny");
@@ -1217,7 +1219,11 @@ fn dev_faults_arm_refusals_arm_nothing_and_write_nothing() {
     assert_valid_arm_answer(&resp);
     let mut f = fault(me, 2);
     f.failpoint = long(61);
-    assert_valid_arm_answer(&card.run(&mut a, &arm_req(next(), &f), at));
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(next(), &f), at)),
+        Some(err::ERR_UNSUPPORTED),
+        "the 128-byte name passes the form and is refused at arming"
+    );
 }
 
 /// WP-D1-11 ALLOW, default build (per SEAM-17 §3.18.6): a valid arm answers `unsupported_feature`, nothing is armed
@@ -1289,7 +1295,7 @@ fn with_dev_failpoints_an_arm_is_held_until_its_deadline_hits_or_a_mode_change()
     assert_eq!(card.armed(later), 1);
     // the same key, another fault
     let mut other = fault(me, 1);
-    other.failpoint = "io.w6.after_commit".to_owned();
+    other.failpoint = "mgt.journal.after_append_before_fsync".to_owned();
     assert_eq!(
         code_of(&card.run(&mut a, &arm_req(3, &other), later)),
         Some(err::ERR_IDEMPOTENCY_KEY_REUSED)
@@ -1376,6 +1382,227 @@ fn capabilities_list_the_arm_op_on_every_build() {
     assert!(c.faults.is_empty());
     assert_eq!(console_op_group(DEV_FAULTS_ARM_OP), Some(ActionGroup::Dev));
     assert!(!lookup(DEV_FAULTS_ARM_OP).unwrap().read);
+    // S2.13: dev.faults.disarm likewise, a write in group dev
+    use nv_stx_console_proto::envelope::DEV_FAULTS_DISARM_OP;
+    assert!(
+        c.ops.iter().any(|o| o == DEV_FAULTS_DISARM_OP),
+        "{:?}",
+        c.ops
+    );
+    assert_eq!(
+        console_op_group(DEV_FAULTS_DISARM_OP),
+        Some(ActionGroup::Dev)
+    );
+    assert!(!lookup(DEV_FAULTS_DISARM_OP).unwrap().read);
+}
+
+/// `dev.faults.disarm` of `seq` with request ID byte `id`, as [`arm_req`] builds an arm.
+fn disarm_req(id: u8, seq: u32) -> ChannelRequest {
+    use nv_stx_console_proto::envelope::{DEV_FAULTS_DISARM_OP, DevFaultDisarm};
+    let mut r = dev_req(id);
+    r.op = ChannelOp::Named(DEV_FAULTS_DISARM_OP.to_owned());
+    r.operation_key = Some(format!("con-disarm-{id:032x}"));
+    r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+    r.body = BodyDescriptor::Inline(
+        DevFaultDisarm {
+            seq: std::num::NonZeroU32::new(seq).unwrap(),
+            critical_keys: Vec::new(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    r
+}
+
+/// S2.13 DENY (both builds): a disarm whose body does not decode is `ERR_MALFORMED_MESSAGE`, and one without `dev`
+/// delegated `CON_ACTION_NOT_DELEGATED` at check 7; nothing is written.
+#[test]
+fn dev_faults_disarm_refusals_write_nothing() {
+    let card = FaultsCard::new("disarm-deny");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let before = card.written();
+    let at = Instant::now();
+    let mut bad = disarm_req(1, 1);
+    bad.body = BodyDescriptor::Inline(vec![0xa1, 0x01, 0x00]);
+    assert_eq!(
+        code_of(&card.run(&mut a, &bad, at)),
+        Some(err::ERR_MALFORMED_MESSAGE)
+    );
+    let mut no_dev = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    no_dev.effective = vec![ActionGroup::Observe];
+    assert_eq!(
+        code_of(&card.run(&mut no_dev, &disarm_req(2, 1), at)),
+        Some(con::CON_ACTION_NOT_DELEGATED)
+    );
+    assert_eq!(card.written(), before);
+}
+
+/// S2.13 DENY, a build without `dev-failpoints` (the release core build): arm and disarm both answer
+/// `ERR_UNSUPPORTED` (kind `unsupported_feature`), nothing is armed and nothing written.
+#[cfg(not(feature = "dev-failpoints"))]
+#[test]
+fn without_dev_failpoints_arm_and_disarm_are_unsupported() {
+    let card = FaultsCard::new("disarm-default");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let before = card.written();
+    let at = Instant::now();
+    let arm = card.run(&mut a, &arm_req(1, &fault(node(LAST), 1)), at);
+    assert_valid_arm_answer(&arm);
+    let resp = card.run(&mut a, &disarm_req(2, 1), at);
+    assert_eq!(
+        (resp.http_status, code_of(&resp)),
+        (501, Some(err::ERR_UNSUPPORTED))
+    );
+    assert_eq!(card.armed(at), 0);
+    assert_eq!(card.written(), before);
+}
+
+/// S2.13 DENY, `dev-failpoints` build: at the arming step, a failpoint the build does not compile, each action the
+/// journal's sites do not apply, and a target service other than the point's process are refused (`ERR_UNSUPPORTED`,
+/// `CON_TARGET_MISMATCH`) with nothing armed; once the node leaves `Development`, a disarm is `CON_MODE_EPOCH_STALE`
+/// at check 8 and the entry the session armed before is gone with the transition. Paired with the ALLOW below.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_unregistered_points_actions_and_services_are_refused() {
+    use nv_stx_console_proto::envelope::FaultAction;
+    let card = FaultsCard::new("faults-registry");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let at = Instant::now();
+    let mut id = 0u8;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let mut f = fault(me, 1);
+    f.failpoint = "io.w6.before_commit".to_owned();
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(next(), &f), at)),
+        Some(err::ERR_UNSUPPORTED),
+        "a point the build does not compile"
+    );
+    for action in [
+        FaultAction::KillProcess,
+        FaultAction::DropConnection,
+        FaultAction::ExhaustBudget {
+            resource: "journal".to_owned(),
+        },
+        FaultAction::WithholdDestination,
+        FaultAction::Reorder { window: 2 },
+    ] {
+        let mut f = fault(me, 1);
+        f.action = action.clone();
+        assert_eq!(
+            code_of(&card.run(&mut a, &arm_req(next(), &f), at)),
+            Some(err::ERR_UNSUPPORTED),
+            "{action:?}"
+        );
+    }
+    let mut f = fault(me, 1);
+    f.target.service = "nv-stx-storage".to_owned();
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(next(), &f), at)),
+        Some(con::CON_TARGET_MISMATCH),
+        "another service"
+    );
+    assert_eq!(card.armed(at), 0, "nothing armed");
+    // the paired positive at the same step, then the mode leaves Development
+    assert_eq!(
+        card.run(&mut a, &arm_req(next(), &fault(me, 1)), at)
+            .http_status,
+        200
+    );
+    assert_eq!(card.armed(at), 1);
+    card.dev
+        .dev
+        .disable(crate::devmode::tests::ROOT, "done")
+        .unwrap();
+    assert_eq!(
+        code_of(&card.run(&mut a, &disarm_req(next(), 1), at)),
+        Some(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(card.armed(at), 0);
+}
+
+/// S2.13 ALLOW, `dev-failpoints` build: arm `mgt.journal.after_persist_before_reply` (`delay{5}`, `always`, 10 hits),
+/// the journal's site fires it twice ([`FaultRegistry::fire`] as `journal_point` calls it: the action and the count),
+/// a point nobody armed fires nothing, and the disarm answers `disarmed` with 2 hits; the entry is gone, so a second
+/// disarm answers `absent`. An entry of `max_hits` 1 ends at its hit and its disarm answers `ended` with 1. No frame is
+/// journalled by any of it.
+///
+/// [`FaultRegistry::fire`]: crate::mgmt::console::faults::FaultRegistry::fire
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_arm_fire_disarm_reports_the_hits() {
+    use nv_stx_console_proto::envelope::{
+        DevFaultDisarmed, FaultAction, FaultDisarmState, FaultLifetime,
+    };
+
+    use crate::mgmt::console::faults::{
+        MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC, MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+    };
+    let card = FaultsCard::new("faults-fire");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let before = card.written();
+    let at = Instant::now();
+    let disarmed = |resp: &nv_stx_console_proto::envelope::ChannelResponse| {
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer")
+        };
+        let d = DevFaultDisarmed::decode(b).unwrap();
+        (d.state, d.hits)
+    };
+    assert_eq!(
+        card.run(&mut a, &arm_req(1, &fault(me, 1)), at).http_status,
+        200
+    );
+    let reg = card.dev.dev.faults();
+    assert!(
+        reg.fire(MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC, at)
+            .is_none()
+    );
+    for n in 1..=2 {
+        let f = reg
+            .fire(MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY, at)
+            .unwrap();
+        assert_eq!(
+            (f.key.dev_session, f.key.seq, f.action, f.hits),
+            ([0x62; 16], 1, FaultAction::Delay { ms: 5 }, n)
+        );
+    }
+    assert_eq!(
+        disarmed(&card.run(&mut a, &disarm_req(2, 1), at)),
+        (FaultDisarmState::Disarmed, 2)
+    );
+    assert_eq!(card.armed(at), 0);
+    assert!(
+        reg.fire(MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY, at)
+            .is_none()
+    );
+    assert_eq!(
+        disarmed(&card.run(&mut a, &disarm_req(3, 1), at)),
+        (FaultDisarmState::Absent, 0)
+    );
+    // ended at max_hits: the count is kept for the disarm
+    let mut once = fault(me, 2);
+    once.lifetime = FaultLifetime {
+        max_hits: 1,
+        expires_ms: 60_000,
+    };
+    assert_eq!(card.run(&mut a, &arm_req(4, &once), at).http_status, 200);
+    assert_eq!(
+        reg.fire(MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY, at)
+            .map(|f| f.hits),
+        Some(1)
+    );
+    assert_eq!(card.armed(at), 0);
+    assert_eq!(
+        disarmed(&card.run(&mut a, &disarm_req(5, 2), at)),
+        (FaultDisarmState::Ended, 1)
+    );
+    assert_eq!(card.written(), before, "nothing journalled");
 }
 
 /// `op` (`dev.workspace.reset` or `…reseed`) at workspace `generation` with request ID byte `id`: group `dev`, an
