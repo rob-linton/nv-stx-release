@@ -41,6 +41,9 @@ const PAGE_SIZE_DEFAULT: u32 = 100;
 
 /// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
 const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
+/// The routes a service caller reaches by its `svc` leaf over mutual TLS, never with a session (SEAM-13 §3.13.1; SEAM-17
+/// §3.21.3 the KMS relay hop): their OpenAPI `security` is `serviceClient`.
+const SERVICE_CLIENT: [(&str, &str); 1] = [("POST", "/v1/system/kms/admin-requests")];
 /// The recovery family (SEAM-17 §3.19): exactly the `recovery` class's paths.
 const RECOVERY_PREFIX: &str = "/v1/recovery";
 /// The recovery socket's two pre-authentication `POST`s.
@@ -737,6 +740,8 @@ fn openapi_operation(row: &Row) -> Value {
         }
     } else if (row.method.as_str(), row.path_template.as_str()) == AUTH_ENTRY {
         json!([])
+    } else if SERVICE_CLIENT.contains(&(row.method.as_str(), row.path_template.as_str())) {
+        json!([{ "serviceClient": [] }])
     } else {
         json!([{ "session": [] }])
     };
@@ -1709,6 +1714,20 @@ mod tests {
         assert_eq!(
             doc["paths"]["/v1/system/upgrades"]["get"]["x-nv-stx-stage"], "M1",
             "a Reserved row keeps its stage"
+        );
+        // The KMS relay hop is a service caller's route, never a session's (SEAM-13 §3.13.1, SEAM-17 §3.21.3); every
+        // other network row keeps its session or empty security
+        for (method, path) in SERVICE_CLIENT {
+            let op = &doc["paths"][path][method.to_lowercase()];
+            assert_eq!(op["security"], json!([{ "serviceClient": [] }]), "{path}");
+            assert!(
+                doc["components"]["securitySchemes"]["serviceClient"].is_object(),
+                "the scheme is declared"
+            );
+        }
+        assert_eq!(
+            doc["paths"]["/v1/search"]["post"]["security"],
+            json!([{ "session": [] }])
         );
     }
 }

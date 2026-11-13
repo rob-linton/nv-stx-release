@@ -1921,6 +1921,30 @@
       }
     },
     {
+      "operation": "system.kms.admin_requests.create",
+      "method": "POST",
+      "path_template": "/v1/system/kms/admin-requests",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.kms.admin_requests.create" },
+      "roles": [],
+      "body": { "kind": "chunk", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "openapi": {
+        "summary": "The KMS-card relay hop of a cluster key route (SEAM-17 §3.21.3 path 2, OD-MGT-08; SEAM-22 §3.19): the body is a SEAM-22 KmsAdminRequest (protobuf, at most 16384 bytes), relayed unchanged to this card's nv-stx-kms over the supervisor channel as KmsAdmin; the answer is its KmsAdminResult unchanged, a KMS refusal (KMS_NOT_LEADER included) inside it. Served only on a KMS card, and only to CP-023's provider process by its svc leaf plugin-worker/q/cp-023 over mutual TLS (SEAM-13 §3.13.1); any other caller, a session included, is 403 ID_ROLE_MISMATCH before the body is read. The agent adds no authority: nv-stx-kms verifies the request's KmsAdminAssertion. No reachable KMS role is 503. Off a KMS card the route is absent",
+        "success": { "status": 200, "description": "The KmsAdminResult (application/octet-stream), unchanged" },
+        "problems": [400, 401, 403, 404, 413, 500, 503]
+      }
+    },
+    {
       "operation": "search.query",
       "method": "POST",
       "path_template": "/v1/search",

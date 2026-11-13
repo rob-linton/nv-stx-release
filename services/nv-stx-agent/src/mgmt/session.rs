@@ -54,6 +54,7 @@ use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_mgmt_api::recovery::ResumeReadiness;
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, OperationId, RealmId};
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::console;
@@ -267,18 +268,32 @@ pub(crate) enum Answer {
     Stream(super::events::EventStream),
 }
 
-/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
-/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
-/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged.
+/// [`respond_peer`] for a client that presented no certificate (the tests' connections).
+#[cfg(test)]
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
+    respond_peer(s, source, host, authority, None).await;
+}
+
+/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
+/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
+/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged. `peer` is the
+/// certificate chain the TLS client presented (leaf first; SEAM-13 §3.13.1 service callers): only a service caller's
+/// route reads it, and every other route ignores it.
+pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+    authority: Authority,
+    peer: Option<Vec<CertificateDer<'static>>>,
+) {
     let Ok(Some(stream)) = tokio::time::timeout(
         super::listener::HEAD_TIMEOUT,
-        respond_once(s, source, host, authority),
+        respond_once(s, source, host, authority, peer.as_deref()),
     )
     .await
     else {
@@ -296,6 +311,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
+    peer: Option<&[CertificateDer<'static>]>,
 ) -> Option<super::events::EventStream> {
     let src = source.clone();
     // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
@@ -310,7 +326,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
                 .then(|| super::authn::kind(&head.target))
                 .flatten();
             (
-                route(s, head, source, host, authority, &request).await,
+                route(s, head, source, host, authority, &request, peer).await,
                 challenge,
             )
         }
@@ -525,7 +541,16 @@ async fn route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
     request: &nv_stx_types::id::RequestId,
+    peer: Option<&[CertificateDer<'static>]>,
 ) -> Answer {
+    // SEAM-17 OD-MGT-08: the KMS relay hop (§3.21.3) is a service caller's route, served on a KMS card's agent.mgmt
+    // only and never with a session, so it is answered before any bearer is read
+    if authority == Authority::Node
+        && super::kms_relay::is_route(&head)
+        && let Some(relay) = &host.kms_relay
+    {
+        return super::kms_relay::route(s, head, peer, relay).await;
+    }
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
         return match small(s, head).await {
@@ -763,6 +788,9 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
+        // route is absent
+        "system.kms.admin_requests.create" => concealed(),
         // S4.2 C2: a bucket's version counts through the CP-019 broker, admitted as the index list but for
         // s3:ListBucketVersions (SEAM-03 §3.7 count_bucket_versions)
         "namespaces.buckets.version_counts.get" => {

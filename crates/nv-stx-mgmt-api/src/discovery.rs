@@ -1079,18 +1079,30 @@ mod tests {
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"
         );
-        // the first ProductDispatch row's path is gone with it, and its feature is planned, not implemented
+        // the first ProductDispatch row's path is gone with it
         assert!(
             doc["paths"]
                 .get("/v1/namespaces/{namespace_id}/security-profile")
                 .is_none()
         );
-        let b14 = features(&HostFacts::complete())
-            .unwrap()
-            .into_iter()
-            .find(|f| f.feature_id == "API-B14")
-            .expect("API-B14 has a registry row, so it is reported");
-        assert_eq!(b14.state, FeatureState::Planned);
+        // API-B14 also holds the KMS relay (#2233), a served row, so the feature is implemented; without that row the
+        // ProductDispatch row alone leaves it planned, never implemented (INV-MGT-34)
+        let b14 = |routes: &[crate::route::RouteSpec]| {
+            features_of(COVERAGE_MANIFEST, routes, &HostFacts::complete())
+                .unwrap()
+                .into_iter()
+                .find(|f| f.feature_id == "API-B14")
+                .expect("API-B14 has a registry row, so it is reported")
+                .state
+        };
+        assert_eq!(b14(crate::ROUTES), FeatureState::ImplementedUnqualified);
+        let without_relay: Vec<crate::route::RouteSpec> = crate::ROUTES
+            .iter()
+            .filter(|r| r.operation.0 != "system.kms.admin_requests.create")
+            .cloned()
+            .collect();
+        assert!(without_relay.len() < crate::ROUTES.len());
+        assert_eq!(b14(&without_relay), FeatureState::Planned);
         assert_eq!(doc["openapi"], "3.1.0");
     }
 
