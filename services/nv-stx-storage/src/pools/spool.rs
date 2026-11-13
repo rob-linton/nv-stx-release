@@ -665,7 +665,9 @@ mod tests {
         let w = LineWriter::start("nvstx-spool-test", sink, 1, Lines::Log).unwrap();
         assert_eq!(w.send(b"held\n".to_vec()), Sent::Queued);
         inside.recv_timeout(Duration::from_secs(10)).unwrap();
-        let _ = (0..3).map(|_| w.send(b"x\n".to_vec())).count();
+        for _ in 0..3 {
+            let _ = w.send(b"x\n".to_vec());
+        }
         assert!(w.dropped() > 0);
         drop(open);
         w.sync();
