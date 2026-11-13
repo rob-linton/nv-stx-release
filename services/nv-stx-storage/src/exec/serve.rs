@@ -624,6 +624,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stripe: StripeMode,
     /// S6.27: the per-drive writer path and striping (`drive_writers`); on by default.
     drive_writers: bool,
+    /// S5.13 spans v2 follow-up (`[metadata] bed_span_spool_mib`): the size at which the span file rotates.
+    #[cfg(feature = "bed-config-source")]
+    span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
@@ -908,6 +911,8 @@ impl<S: ExecSource> ExecHost<S> {
             pools,
             stripe: DEFAULT_STRIPE,
             drive_writers: false,
+            #[cfg(feature = "bed-config-source")]
+            span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
             put_zero_copy: false,
             data: Arc::new(OnceLock::new()),
@@ -1614,6 +1619,19 @@ impl<S: ExecSource> ExecHost<S> {
         not(feature = "bed-config-source"),
         allow(dead_code, reason = "the knob is the bed's")
     )]
+    /// S5.13 spans v2 follow-up (the bed's `[metadata] bed_span_spool_mib`): the span file rotates at `cap` bytes.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_span_cap(mut self, cap: u64) -> Self {
+        if cap != super::spans::SPAN_FILE_CAP {
+            tracing::warn!(
+                cap,
+                "exec: the span spool size is set (bed measurement setting)"
+            );
+        }
+        self.span_cap = cap;
+        self
+    }
+
     pub(crate) fn with_stripe(mut self, stripe: StripeMode) -> Self {
         if stripe != StripeMode::Batch {
             tracing::warn!(stripe = ?stripe, "exec: the drive write variant is set (bed A/B knob)");
@@ -1882,7 +1900,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
     fn attach_spans(&self, mount: &Path) {
         // the spool is the bed's: a product build writes no span (SEAM-18's product sink is deferred)
         #[cfg(feature = "bed-config-source")]
-        self.spans.attach(mount);
+        self.spans.attach(mount, self.span_cap);
         #[cfg(not(feature = "bed-config-source"))]
         let _ = mount;
     }
