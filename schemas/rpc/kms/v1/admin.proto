@@ -138,10 +138,13 @@ message GetKeyAnswer {
 // Op 0x0201 EnsureKeyDomain / RegisterSecurityDomain (§3.19 op table: namespace scope; the CP-023 service principal
 // under a namespace key-policy grant (OD-KMS-24 interim (a); the assertion names the role
 // `namespace.key-domain-registrar`) or `namespace.key-admin`; WP-M0-20 task 4c slice 2c). One KMS state transaction:
-// the namespace's key domain (idempotent; a run-time domain with local-software roots is refused ERR_UNSUPPORTED until
-// SEAM-22 decides how run-time roots are made), the security domain added if absent, the suite recorded as the
-// security domain's registered default, and with bep_id the BEP projection. Re-registering a security domain with
-// another suite, or a bep_id already held by another profile, is KMS_STATE_CONFLICT and changes nothing. Without
+// the namespace's key domain must exist (no run-time key domain: a namespace without one is ERR_UNSUPPORTED, nothing
+// written), the security domain added if absent together with its object-record key policy (storage, WRAP and
+// UNWRAP, prewrapped-pool) and its first key lineage (version 1 Active, a fresh KEK under the namespace's NRK; a member
+// that cannot make it refuses ERR_UNSUPPORTED, nothing written), the suite recorded as the security domain's registered
+// default, and with bep_id the BEP projection. Idempotent per (namespace, security domain, suite): a replay writes no
+// second policy or lineage, moves no version or generation, and answers all-false. Re-registering a security domain
+// with another suite, or a bep_id already held by another profile, is KMS_STATE_CONFLICT and changes nothing. Without
 // bep_id, the KMS creates each bucket's BEP at its first IssueDekBatch, only for a security domain registered to the
 // session's namespace and only at its registered default suite.
 message RegisterSecurityDomainBody {

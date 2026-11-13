@@ -44,12 +44,11 @@ use crate::destroy::{
 };
 use crate::policy::{KeyVersionState, RevocationSeq};
 use crate::state::records::{
-    DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord,
-    RevocationReason,
+    DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
 };
 use crate::state::store::{
-    AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed, RUNTIME_ROOTS_REFUSAL, Registered,
-    SecurityDomainRegistration, VersionCreate,
+    AdmittedNonce, DestroyRead, DestroyStep, FirstKeyMaterial, NonceWriteFailed,
+    RUNTIME_ROOTS_REFUSAL, Registered, SecurityDomainRegistration, VersionCreate,
 };
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
@@ -408,11 +407,6 @@ impl KeyList {
 /// The §3.19 op code of `EnsureKeyDomain` / `RegisterSecurityDomain`.
 pub const OP_REGISTER_SECURITY_DOMAIN: u16 = 0x0201;
 
-/// The key domain a member creates at run time for a namespace that has none (op 0x0201 step (i)): a decision-only
-/// record with no root material, or `None` when this member creates none (`serve`: a `local-software` domain's roots
-/// need ARR, which only genesis holds, so the request is refused `ERR_UNSUPPORTED` and nothing is written).
-pub type NewKeyDomain<'a> = &'a dyn Fn(&NamespaceScope) -> Option<NamespaceKeyDomainRecord>;
-
 impl Registered {
     /// The wire answer (`KmsAdminResult.body` of op `0x0201`).
     pub fn answer(&self) -> RegisterSecurityDomainResult {
@@ -690,7 +684,8 @@ impl AdminRefusal {
 
 /// Handles one verified request by the op its assertion bound: op `0x0225` by [`handle_destroy`], op `0x0222` by
 /// [`handle_revoke`], op `0x0220` by [`handle_rotate`] with the member's `rotation` rule, op `0x0228` by
-/// [`handle_get_key`], op `0x0201` by [`handle_register_security_domain`] with no run-time key domain.
+/// [`handle_get_key`], op `0x0201` by [`handle_register_security_domain`] with no first-key rule (so a new security
+/// domain is refused `ERR_UNSUPPORTED`; [`handle_admin_with`] passes the member's rule).
 ///
 /// # Errors
 /// The handler's [`AdminRefusal`].
@@ -698,6 +693,20 @@ pub fn handle_admin(
     store: &mut Store,
     verified: VerifiedAdminRequest,
     rotation: RotationMaterial<'_>,
+) -> Result<AdminOutcome, AdminRefusal> {
+    handle_admin_with(store, verified, rotation, &|_, _| None)
+}
+
+/// [`handle_admin`] with the member's `first_key` rule for op `0x0201`'s new security domains (module
+/// `state::store::security_domain`).
+///
+/// # Errors
+/// The handler's [`AdminRefusal`].
+pub fn handle_admin_with(
+    store: &mut Store,
+    verified: VerifiedAdminRequest,
+    rotation: RotationMaterial<'_>,
+    first_key: FirstKeyMaterial<'_>,
 ) -> Result<AdminOutcome, AdminRefusal> {
     match verified.op {
         AdminAction::Destroy(_) => handle_destroy(store, verified).map(AdminOutcome::Destroy),
@@ -707,18 +716,19 @@ pub fn handle_admin(
             .map(|(active, previous)| AdminOutcome::Rotated { active, previous }),
         AdminAction::GetKey(_) => handle_get_key(store, verified).map(AdminOutcome::Key),
         AdminAction::ListKeys(_) => handle_list_keys(store, verified).map(AdminOutcome::Keys),
-        // SEAM-22 INV-KMS-03: no run-time key domain here (a local-software domain's roots need ARR; roots module)
         AdminAction::RegisterSecurityDomain(_) => {
-            handle_register_security_domain(store, verified, &|_| None)
+            handle_register_security_domain(store, verified, first_key)
                 .map(AdminOutcome::Registered)
         }
     }
 }
 
 /// Handles one verified op `0x0201` (`EnsureKeyDomain` / `RegisterSecurityDomain`, SEAM-22 §3.19 row 0x0201) in one
-/// store transaction, consuming it: the namespace's key domain (created from `new_domain` only when absent), the
-/// security domain added if absent, its default suite recorded, and with a BEP ID the BEP projection, with the
-/// admitted nonce ([`Store::register_security_domain_admitted`]).
+/// store transaction, consuming it: the namespace's existing key domain (never created at run time), the security
+/// domain added if absent with its key policy and first key lineage (version 1 from `first_key`), its default suite
+/// recorded, and with a BEP ID the BEP projection, with the admitted nonce
+/// ([`Store::register_security_domain_admitted`]). A replay of the same (namespace, security domain, suite) writes
+/// nothing but its nonce and answers all-false.
 ///
 /// Order: expiry on trusted time, the role (SEAM-22 §3.19: the CP-023 service principal under a namespace key-policy
 /// grant, `namespace.key-domain-registrar`, OD-KMS-24 interim (a); or `namespace.key-admin`), then the transaction,
@@ -728,12 +738,12 @@ pub fn handle_admin(
 /// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without either role; [`AdminRefusal::StateConflict`] for a security
 /// domain registered at another suite, a BEP ID held by another profile (in any namespace), a key domain that is not
 /// `Active`, or a namespace at its security-domain limit; [`AdminRefusal::Unsupported`] for a namespace without a key
-/// domain when `new_domain` makes none. For each refusal nothing of the op is written and only the admitted nonce is,
-/// or nothing with [`AdminRefusal::NonceUnavailable`].
+/// domain, a new security domain `first_key` makes no version for, or one in a `strict` namespace. For each refusal
+/// nothing of the op is written and only the admitted nonce is, or nothing with [`AdminRefusal::NonceUnavailable`].
 pub fn handle_register_security_domain(
     store: &Store,
     verified: VerifiedAdminRequest,
-    new_domain: NewKeyDomain<'_>,
+    first_key: FirstKeyMaterial<'_>,
 ) -> Result<Registered, AdminRefusal> {
     let VerifiedAdminRequest {
         ctx,
@@ -765,14 +775,9 @@ pub fn handle_register_security_domain(
     {
         return Err(refuse(AdminRefusal::Denied));
     }
-    let created = new_domain(&ctx.scope);
     // SEAM-14 INV-AUZ-15: every record read or written is under `ctx.scope`, the verified assertion's namespace
     match store.register_security_domain_admitted::<AdminRefusal>(
-        &ctx.entry,
-        &ctx.scope,
-        &op,
-        created.as_ref(),
-        &nonce,
+        &ctx.entry, &ctx.scope, &op, first_key, &nonce,
     ) {
         Ok(r) => Ok(r),
         Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
@@ -782,6 +787,9 @@ pub fn handle_register_security_domain(
         Err(AdminRefusal::Store(StoreError::Unsupported(RUNTIME_ROOTS_REFUSAL))) => Err(refuse(
             AdminRefusal::Unsupported("a run-time key domain with root material is not made here"),
         )),
+        Err(AdminRefusal::Store(StoreError::Unsupported(d))) => {
+            Err(refuse(AdminRefusal::Unsupported(d)))
+        }
         Err(r) => Err(refuse(r)),
     }
 }

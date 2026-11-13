@@ -2587,3 +2587,166 @@ fn binary_register_deny_role_op_scope_malformed_unknown_and_conflicts_then_prese
     );
     assert_eq!(bep_in(&opened, &f.scope, bep_new), Some(pinned(sd_new)));
 }
+
+/// The record families op 0x0201 can write: policy, lineage, version, security domain, BEP (in this order).
+const PROVISIONED_FAMILIES: [nv_stx_kms_core::state::families::Family; 5] = [
+    nv_stx_kms_core::state::families::Family::Policy,
+    nv_stx_kms_core::state::families::Family::Lineage,
+    nv_stx_kms_core::state::families::Family::Version,
+    nv_stx_kms_core::state::families::Family::SecurityDomain,
+    nv_stx_kms_core::state::families::Family::BucketProfile,
+];
+
+/// Each of [`PROVISIONED_FAMILIES`]' row counts in an opened store, and the key policy generation and current key
+/// (lineage, version) of `key_domain`.
+fn provisioned_in(
+    opened: &UnsealedStore,
+    key_domain: &nv_stx_kms_proto::keyref::KeyDomain,
+) -> (Vec<u64>, Option<u64>, Option<(KeyId, u64)>) {
+    use nv_stx_kms_core::policy::StateView as _;
+    let view = opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap();
+    (
+        PROVISIONED_FAMILIES
+            .iter()
+            .map(|f| view.row_count(*f).unwrap())
+            .collect(),
+        view.policy_record(key_domain)
+            .unwrap()
+            .map(|p| p.policy_generation.get()),
+        view.current_version(key_domain)
+            .map(|v| (*v.key.key_id(), v.key.version().get())),
+    )
+}
+
+/// Integrate-first (real binary; XO rulings of 13 Nov 2026, 2c extension): op 0x0201 for a security domain new to
+/// namespace A writes, in its one transaction, that security domain's key policy and its first key lineage (version 1,
+/// a fresh KEK under the namespace's NRK), so the storage client's first pool batch for it works with no other op.
+///
+/// - DENY: before its registration, no batch for the security domain is granted.
+/// - ALLOW: the registration answers `security_domain_added` and `default_recorded`.
+/// - Idempotent per (namespace, security domain, suite): the same triple again answers all-false (the same empty body)
+///   and writes no second policy or lineage and moves no version or generation (row counts and versions from the
+///   store); the same (namespace, security domain) with another suite is `KMS_STATE_CONFLICT`, nothing written.
+/// - ALLOW: the first batch for a new BEP of it is granted on the new lineage's version 1, and each DEK unwraps.
+/// - DENY: a batch for another suite than its registered default is refused, and creates no BEP.
+///
+/// Oracle: the state store opened after serve stopped, against the pristine genesis copy.
+#[test]
+fn binary_register_new_security_domain_provisions_policy_and_key_then_leases_round_trip() {
+    let mut b = bed_with("scc-register-provision", POOL);
+    let f = b.fixture.clone();
+    let suite = test_fixtures::POOL_SUITE;
+    let sd_new = nv_stx_types::id::SecurityDomainId::from_bytes(random16()).unwrap();
+    let kd =
+        nv_stx_kms_proto::keyref::KeyDomain::new(f.scope, Some(sd_new), KeyPurpose::ObjectRecord)
+            .unwrap();
+    let unseen = || nv_stx_types::id::BucketEncryptionProfileId::from_bytes(random16()).unwrap();
+    let (genesis_rows, genesis_policy, genesis_key) =
+        provisioned_in(&open_state(&b.scratch.0.join("pristine"), &f), &kd);
+    assert_eq!((genesis_policy, genesis_key), (None, None), "harness");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let clock = ManualClock(9_000_000_000);
+    let arena = nv_stx_kms_client::secret::DekArena::new(16).unwrap();
+    let batch = |bep, suite_code: u16| {
+        b.pool_session(f.scope)
+            .issue_dek_batch(kd, bep, suite_code, 2, [1u8; 32], &clock, &arena)
+    };
+
+    // DENY: before its registration (no policy, not in the namespace)
+    let before = unseen();
+    assert_eq!(batch_refused(batch(before, suite.0)), KeyStatus::DeniedRole);
+
+    // ALLOW, then the same triple again, then another suite
+    let body = || register_body(sd_new.as_bytes(), None, suite.0, suite.1);
+    let (_, r) = a.admin(&b.register_request(body(), f.scope, |_| {}));
+    assert_eq!(registered(&r), (false, true, false, true));
+    let (_, again) = a.admin(&b.register_request(body(), f.scope, |_| {}));
+    assert_eq!(registered(&again), (false, false, false, false));
+    let (_, third) = a.admin(&b.register_request(body(), f.scope, |_| {}));
+    assert_eq!(third.body, again.body, "the same answer body");
+    let (_, r) = a.admin(&b.register_request(
+        register_body(sd_new.as_bytes(), None, suite.0 + 1, suite.1),
+        f.scope,
+        |_| {},
+    ));
+    refused(&r, "KMS_STATE_CONFLICT");
+
+    // ALLOW: the first batch on the new lineage, and the round trip
+    let fresh = unseen();
+    let mut s = b.pool_session(f.scope);
+    let mut granted = s
+        .issue_dek_batch(kd, fresh, suite.0, 2, [2u8; 32], &clock, &arena)
+        .unwrap();
+    let new_key = *granted.lease().key().key_id();
+    assert_ne!(new_key, f.key_id, "the security domain's own lineage");
+    assert_eq!(granted.lease().key().version().get(), 1);
+    let issued = drain(&mut granted, &clock);
+    let items: Vec<_> = issued.iter().map(|(_, req)| req.clone()).collect();
+    let digests: Vec<_> = s
+        .unwrap_deks(kd, &items, [3u8; 32], &arena)
+        .unwrap()
+        .into_iter()
+        .map(|u| {
+            let dek = u.expect("unwrapped");
+            let mut sink = DigestSink::default();
+            dek.expose_to(&mut sink).unwrap();
+            sink.0.unwrap()
+        })
+        .collect();
+    assert_eq!(
+        digests,
+        issued.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+        "each envelope unwraps to the DEK issued with it"
+    );
+
+    // DENY: another suite than the registered default
+    let other_suite = unseen();
+    assert_eq!(
+        batch_refused(batch(other_suite, suite.0 + 1)),
+        KeyStatus::NamespaceMismatch
+    );
+    drop((s, a));
+
+    let opened = b.open_state();
+    let (rows, policy, key) = provisioned_in(&opened, &kd);
+    // exactly one policy, one lineage, one version, one default and one BEP more than genesis wrote
+    let want: Vec<u64> = genesis_rows.iter().map(|r| r + 1).collect();
+    assert_eq!(rows, want);
+    assert_eq!(
+        policy,
+        Some(1),
+        "policy generation 1, never bumped by a replay"
+    );
+    assert_eq!(
+        key,
+        Some((new_key, 1)),
+        "version 1, never bumped by a replay"
+    );
+    assert_eq!(default_in(&opened, &f.scope, &sd_new), Some(suite));
+    assert_eq!(
+        bep_in(&opened, &f.scope, fresh),
+        Some(nv_stx_kms_core::policy::BepView {
+            security_domain: sd_new,
+            suite_code: suite.0,
+            suite_version: suite.1,
+        })
+    );
+    for (bep, what) in [
+        (before, "before registration"),
+        (other_suite, "another suite"),
+    ] {
+        assert_eq!(bep_in(&opened, &f.scope, bep), None, "{what}: no BEP");
+    }
+}

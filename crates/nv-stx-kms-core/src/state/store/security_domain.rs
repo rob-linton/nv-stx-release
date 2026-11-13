@@ -2,10 +2,18 @@
 //! pool batch creates at its first lease (WP-M0-20 task 4c slice 2c; XO rulings of 13 Nov 2026, option (B)).
 //!
 //! **Registration** ([`Store::register_security_domain_admitted`], `KmsAdmin` op 0x0201, SEAM-22 §3.19 row 0x0201):
-//! one transaction that (i) ensures the namespace's key domain, (ii) adds the security domain to it if absent,
-//! (iii) records the security domain's default suite (equal = no change; another suite = `Conflict`), and (iv) with a
-//! BEP ID, writes the BEP projection (equal = no change; another profile under that ID, in this namespace or any other,
-//! = `Conflict`). Any refusal writes nothing of the op.
+//! one transaction that (i) requires the namespace's key domain (it is never created here, below), (ii) adds the
+//! security domain to it if absent and then provisions it: the `object-record` key policy of that security domain
+//! ([`registered_pool_policy`]) and its first key lineage with version 1 `Active` (material from the caller's
+//! [`FirstKeyMaterial`] rule), (iii) records the security domain's default suite (equal = no change; another suite =
+//! `Conflict`), and (iv) with a BEP ID, writes the BEP projection (equal = no change; another profile under that ID, in
+//! this namespace or any other, = `Conflict`). Any refusal writes nothing of the op: no security domain, policy,
+//! lineage, version, default or BEP (XO rulings of 13 Nov 2026, 2c extension).
+//!
+//! **Idempotent per (namespace, security domain, suite)** (SEAM-17/SEAM-03 owner condition: CP-023 retries after a
+//! failed metadata write with the same values): a replay finds the security domain already in the namespace, so it
+//! writes no second policy or lineage and moves no version or generation; it answers all-false. The same (namespace,
+//! security domain) with another suite is `Conflict` with nothing written.
 //!
 //! **First use** ([`StoreView::first_use_bep`], [`WithFirstUseBep`], [`Store::record_pool_lease`]): an `IssueDekBatch`
 //! naming a BEP the store does not hold creates it only when the batch's security domain is registered to the
@@ -14,22 +22,28 @@
 //! transaction as the pool lease record that the grant commits, after every rule is checked again inside it. A BEP is
 //! never changed once written (SEAM-02 INV-DM-13); `UnwrapDeks` never creates one.
 //!
-//! **Run-time key domains**: a namespace with no key domain gets one here only from the caller's `new_domain` (a
-//! decision-only record with no root material). A `local-software` domain needs ARR for its roots, which only genesis
-//! holds (`roots` module docs; XO ruling of 10 November 2026), so `serve` passes none and such a request is refused
-//! [`RUNTIME_ROOTS_REFUSAL`] with nothing written.
+//! **Run-time key domains**: none. A `local-software` domain needs ARR for its roots, which only genesis holds (`roots`
+//! module docs; XO rulings of 10 and 13 November 2026), so a namespace with no key domain is refused
+//! [`RUNTIME_ROOTS_REFUSAL`] (`ERR_UNSUPPORTED`) with nothing written.
 //!
 //! **Backups**: family 0x11 is not in `BACKUP_NAMESPACE_FAMILIES` (the bundle's family set is `backup-bundle.v1.md`'s).
 //! After a restore a security domain has no registered default until op 0x0201 records it again; until then no BEP is
 //! created at first use (fail closed). Existing BEPs (family 0x18) travel with the bundle.
 
-use nv_stx_kms_proto::keyref::KeyDomain;
-use nv_stx_types::id::{BucketEncryptionProfileId, SecurityDomainId};
+use aws_lc_rs::rand::SecureRandom as _;
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
+use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KmsClientRole, ReleaseMode};
+use nv_stx_locks::{QualifiedNow, UnixMillis};
+use nv_stx_types::generation::KeyPolicyGeneration;
+use nv_stx_types::id::{BucketEncryptionProfileId, KeyId, SecurityDomainId};
 use nv_stx_types::scope::NamespaceScope;
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction,
+};
 
 use super::{
-    AdmittedNonce, NonceWriteFailed, RUNTIME_ROOTS_REFUSAL, Store, StoreError, StoreView, io, table,
+    AdmittedNonce, LineageCreate, NonceWriteFailed, RUNTIME_ROOTS_REFUSAL, Store, StoreError,
+    StoreView, VersionCreate, io, table,
 };
 use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainState, DomainView, LeaseRecord, PolicyView,
@@ -37,11 +51,67 @@ use crate::policy::{
 };
 use crate::state::codec::Record;
 use crate::state::families::{
-    Family, authority_key, bep_family_prefix, bep_key, bep_of_key, domain_key, security_domain_key,
+    Family, bep_family_prefix, bep_key, bep_of_key, domain_key, policy_key, security_domain_key,
 };
 use crate::state::records::{
-    BepRecord, MAX_SECURITY_DOMAINS, NamespaceKeyDomainRecord, SecurityDomainRecord,
+    BepRecord, KeyClass, KeyPolicyRecord, MAX_SECURITY_DOMAINS, NamespaceKeyDomainRecord,
+    PolicyPool, PolicyRate, RevocationClass, SecurityDomainRecord, WRAP_ALG_KMS_KWP_CTX_V1,
 };
+
+/// The key-material rule for a new security domain's first key version: given the namespace's key domain record and
+/// the new version's reference (the reference its material's wrap context binds), the [`VersionCreate`], or `None`
+/// when this member cannot make one (the registration is then refused [`NO_FIRST_KEY`], nothing written).
+pub type FirstKeyMaterial<'a> =
+    &'a dyn Fn(&NamespaceKeyDomainRecord, &KeyRef) -> Option<VersionCreate>;
+
+/// The refusal (`ERR_UNSUPPORTED`) of a new security domain whose first key version this member cannot make.
+pub const NO_FIRST_KEY: &str = "no first key version for this namespace's custody";
+
+/// The refusal (`ERR_UNSUPPORTED`) of a new security domain in a `strict` revocation-class namespace: its policy needs
+/// a confirmation window this op does not carry.
+pub const STRICT_NAMESPACE_REFUSAL: &str =
+    "a strict revocation-class namespace's security domain policy is not made here";
+
+/// The key policy op 0x0201 writes for a security domain it adds ([PROPOSED], WP-M0-20 task 4c slice 2c extension,
+/// for the SEAM-22 §3.9/§3.19 docs PR): `object-record`, storage only with `WRAP` and `UNWRAP`, `prewrapped-pool` only
+/// (no working key leaves custody, so `export_permitted` is false), the development genesis's lease, rate and pool
+/// parameters, the namespace's transport and revocation class, `aes256-kwp-ctx-v1`, two destroy approvals, generation
+/// 1, valid from `now` with no end (the policy validity window is not read by `decide_lease`; a later policy op
+/// supersedes this one by generation). The suite itself is pinned by the registered default and each BEP, not here.
+#[must_use]
+pub fn registered_pool_policy(
+    domain: &NamespaceKeyDomainRecord,
+    key_domain: KeyDomain,
+    now: &QualifiedNow,
+) -> KeyPolicyRecord {
+    KeyPolicyRecord {
+        domain: key_domain,
+        policy_generation: KeyPolicyGeneration::FIRST,
+        allowed_roles: vec![(KmsClientRole::Storage, KeyOps::WRAP.union(KeyOps::UNWRAP))],
+        modes: vec![ReleaseMode::PrewrappedPool],
+        export_permitted: false,
+        all_secrets_in_hsm: false,
+        max_ttl_ms: 900_000,
+        revocation_class: domain.revocation_class,
+        confirm_within_ms: 0,
+        rate: PolicyRate {
+            leases_per_s: 200,
+            unwraps_per_s: 2000,
+            burst: 800,
+        },
+        pool: PolicyPool {
+            target: 64,
+            refill_at: 16,
+            max_batch: 256,
+        },
+        required_transport: domain.required_transport.clone(),
+        wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
+        destroy_approvals: 2,
+        not_before: now.lower(),
+        not_after: UnixMillis::from_millis(i64::MAX),
+        signatures: Vec::new(),
+    }
+}
 
 /// What op 0x0201 registers: a security domain of the request's namespace, its default suite, and optionally one BEP
 /// at that suite.
@@ -226,15 +296,17 @@ impl Store {
     /// `KmsAdmin` op 0x0201 in one write transaction (module docs, steps (i)-(iv)), with the admitted nonce
     /// (SEAM-14 OD-AUZ-27: the nonce commits with the op, never after it).
     ///
-    /// `new_domain` is the key domain this member creates for a namespace without one (a decision-only record, written
-    /// with the registered security domain added); `None` refuses such a namespace with [`RUNTIME_ROOTS_REFUSAL`].
+    /// `first_key` makes the material of a new security domain's first key version (module docs, step (ii)); it is
+    /// asked only when the security domain is new, inside the transaction.
     ///
     /// # Errors
-    /// `Unsupported(RUNTIME_ROOTS_REFUSAL)` for a namespace without a key domain and no `new_domain`; `Invalid` for a
-    /// `new_domain` of another namespace or authority; `Conflict` for a key domain that is not `Active`, a namespace at
-    /// its security-domain limit, a security domain registered at another suite, or a BEP ID held by another profile
-    /// in this or any other namespace; `NotFound("authority")`; [`NonceWriteFailed`] when the nonce cannot be written.
-    /// On any `Err` nothing is written (the caller writes the nonce alone, [`Store::record_admin_nonce`]).
+    /// `Unsupported(RUNTIME_ROOTS_REFUSAL)` for a namespace without a key domain; `Unsupported(NO_FIRST_KEY)` when
+    /// `first_key` makes no version for a new security domain; `Unsupported(STRICT_NAMESPACE_REFUSAL)` for a new security
+    /// domain of a `strict` namespace; `Conflict` for a key domain that is not `Active`, a namespace at its
+    /// security-domain limit, a new security domain that already has a policy or a lineage, a security domain registered
+    /// at another suite, or a BEP ID held by another profile in this or any other namespace; [`NonceWriteFailed`] when
+    /// the nonce cannot be written. On any `Err` nothing is written (the caller writes the nonce alone,
+    /// [`Store::record_admin_nonce`]).
     pub(crate) fn register_security_domain_admitted<
         E: From<StoreError> + From<NonceWriteFailed>,
     >(
@@ -242,7 +314,7 @@ impl Store {
         e: &super::EntryContext,
         scope: &NamespaceScope,
         reg: &SecurityDomainRegistration,
-        new_domain: Option<&NamespaceKeyDomainRecord>,
+        first_key: FirstKeyMaterial<'_>,
         nonce: &AdmittedNonce,
     ) -> Result<Registered, E> {
         let sd = reg.security_domain;
@@ -253,41 +325,35 @@ impl Store {
         };
         // the record's own rules (no 0x0000, no `none`) before any transaction opens
         default.to_record_bytes().map_err(StoreError::Record)?;
-        if let Some(d) = new_domain {
-            if d.scope != *scope {
-                return Err(StoreError::Invalid("domain scope").into());
-            }
-            self.check_new_domain(d)?;
-        }
+        let key_domain = KeyDomain::new(*scope, Some(sd), KeyPurpose::ObjectRecord)
+            .map_err(|_| StoreError::Invalid("key domain"))?;
         self.write_or(e, |txn: &WriteTransaction| {
-            // (i) EnsureKeyDomain
-            let mut dt = Self::open_table(txn, Family::Domain)?;
+            // (i) the key domain exists (never created at run time) and is Active
             let dkey = domain_key(scope);
-            let (mut domain, domain_created) =
-                match self.get_in::<NamespaceKeyDomainRecord>(&dt, &dkey)? {
-                    Some(d) => (d, false),
-                    None => {
-                        // SEAM-22 INV-KMS-03: never a local-software domain without root material (roots module)
-                        let d = new_domain.ok_or(StoreError::Unsupported(RUNTIME_ROOTS_REFUSAL))?;
-                        let a = Self::open_table(txn, Family::Authority)?;
-                        if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
-                            return Err(StoreError::NotFound("authority").into());
-                        }
-                        (d.clone(), true)
-                    }
-                };
-            if domain.state != DomainState::Active || domain.restore.is_some() {
-                return Err(StoreError::Conflict("key domain not Active").into());
+            let (domain, inserted) = {
+                let mut dt = Self::open_table(txn, Family::Domain)?;
+                // SEAM-22 INV-KMS-03: never a local-software domain without root material (roots module)
+                let mut domain = self
+                    .get_in::<NamespaceKeyDomainRecord>(&dt, &dkey)?
+                    .ok_or(StoreError::Unsupported(RUNTIME_ROOTS_REFUSAL))?;
+                if domain.state != DomainState::Active || domain.restore.is_some() {
+                    return Err(StoreError::Conflict("key domain not Active").into());
+                }
+                // (ii) the security domain joins the namespace if absent
+                let inserted = domain.security_domains.insert(sd);
+                if domain.security_domains.len() > MAX_SECURITY_DOMAINS {
+                    return Err(StoreError::Conflict("security domain limit").into());
+                }
+                if inserted {
+                    self.put_in(&mut dt, &dkey, &domain)?;
+                }
+                (domain, inserted)
+            };
+            if inserted {
+                self.provision_security_domain(txn, e, &domain, key_domain, first_key)?;
             }
-            // (ii) the security domain joins the namespace if absent (a domain created now held none before)
-            let inserted = domain.security_domains.insert(sd);
-            let security_domain_added = domain_created || inserted;
-            if domain.security_domains.len() > MAX_SECURITY_DOMAINS {
-                return Err(StoreError::Conflict("security domain limit").into());
-            }
-            if domain_created || security_domain_added {
-                self.put_in(&mut dt, &dkey, &domain)?;
-            }
+            let security_domain_added = inserted;
+            let domain_created = false;
             // (iii) the registered default: written once, never changed
             let mut st = Self::open_table(txn, Family::SecurityDomain)?;
             let default_recorded = match sd_record_in(self, &st, scope, &sd)? {
@@ -334,6 +400,63 @@ impl Store {
                 default_recorded,
             })
         })
+    }
+
+    /// Step (ii)'s provisioning of a security domain added now, inside `txn`: its `object-record` key policy
+    /// ([`registered_pool_policy`]) and its first key lineage (a fresh `KeyId`, class KEK, the namespace's custody
+    /// provider) with version 1 `Active` from `first_key`.
+    fn provision_security_domain(
+        &self,
+        txn: &WriteTransaction,
+        e: &super::EntryContext,
+        domain: &NamespaceKeyDomainRecord,
+        key_domain: KeyDomain,
+        first_key: FirstKeyMaterial<'_>,
+    ) -> Result<(), StoreError> {
+        if domain.revocation_class == RevocationClass::Strict {
+            return Err(StoreError::Unsupported(STRICT_NAMESPACE_REFUSAL));
+        }
+        {
+            let mut pt = Self::open_table(txn, Family::Policy)?;
+            let pkey = policy_key(&key_domain);
+            if pt.get(pkey.as_slice()).map_err(io)?.is_some() {
+                return Err(StoreError::Conflict("security domain policy"));
+            }
+            self.put_in(
+                &mut pt,
+                &pkey,
+                &registered_pool_policy(domain, key_domain, &e.now),
+            )?;
+        }
+        let mut id = [0u8; 16];
+        self.rng
+            .fill(&mut id)
+            .map_err(|_| StoreError::Io("key id draw".to_owned()))?;
+        let key_id = KeyId::from_bytes(id).map_err(|_| StoreError::Invalid("key_id"))?;
+        // one lineage per key domain: a lineage left for this security domain is a conflict (create_lineage's rule)
+        self.create_lineage_in(
+            txn,
+            e,
+            &LineageCreate {
+                key_id,
+                domain: key_domain,
+                class: KeyClass::Kek,
+                parent: None,
+                provider: domain.provider,
+                rotation: None,
+            },
+        )?;
+        let first = KeyRef::new(
+            self.authority,
+            key_domain,
+            key_id,
+            KeyVersion::new(1).map_err(|_| StoreError::Invalid("version"))?,
+        );
+        let c = first_key(domain, &first).ok_or(StoreError::Unsupported(NO_FIRST_KEY))?;
+        if self.add_version_in(txn, e, &domain.scope, &key_id, &c)? != first {
+            return Err(StoreError::Invalid("first key reference"));
+        }
+        Ok(())
     }
 
     /// Records a granted pool lease ([`Store::record_lease`]) and, with `first_use`, creates its BEP in the same
@@ -449,6 +572,26 @@ impl Store {
 }
 
 impl StoreView<'_> {
+    /// The key policy of `domain` in this snapshot.
+    ///
+    /// # Errors
+    /// `Io`, `Corrupt` or `Quarantine`.
+    pub fn policy_record(&self, domain: &KeyDomain) -> Result<Option<KeyPolicyRecord>, StoreError> {
+        self.get(&policy_key(domain))
+    }
+
+    /// How many records family `family` holds in this snapshot (an oracle of "nothing else was written"; a family
+    /// whose table does not exist yet holds none).
+    ///
+    /// # Errors
+    /// `Io`.
+    pub fn row_count(&self, family: Family) -> Result<u64, StoreError> {
+        match self.rtx.open_table(table(family)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            t => t.map_err(io)?.len().map_err(io),
+        }
+    }
+
     /// The registered default of `(scope, sd)` in this snapshot; a store created before family 0x11 has none.
     fn security_domain_default(
         &self,

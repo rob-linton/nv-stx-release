@@ -2068,15 +2068,37 @@ fn reg(
         suite_version,
     }
 }
-fn no_domain(_: &NamespaceScope) -> Option<NamespaceKeyDomainRecord> {
+/// The first key version's material in these tests: a distinct software blob (the oracle: it is stored as version 1
+/// of the new lineage, never [`BLOB`]).
+const FIRST_BLOB: [u8; 40] = [0x1f; 40];
+/// A first-key rule that makes version 1 from [`FIRST_BLOB`].
+fn first_key(_: &NamespaceKeyDomainRecord, _: &KeyRef) -> Option<VersionCreate> {
+    Some(VersionCreate {
+        material: KeyMaterialRef::Software {
+            blob: FIRST_BLOB.to_vec(),
+        },
+        wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+        wrapped_under: None,
+        export_permitted: false,
+    })
+}
+/// A first-key rule that makes nothing (a member without roots for the namespace).
+fn no_key(_: &NamespaceKeyDomainRecord, _: &KeyRef) -> Option<VersionCreate> {
     None
 }
-/// A decision-only key domain the member makes at run time (no security domain of its own yet).
-fn made_domain(s: &NamespaceScope) -> Option<NamespaceKeyDomainRecord> {
-    let mut d = domain_rec(*s);
-    d.security_domains.clear();
-    Some(d)
+/// The `object-record` key domain of `(scope, sd)`.
+fn pool_domain(scope: NamespaceScope, sd: SecurityDomainId) -> KeyDomain {
+    KeyDomain::new(scope, Some(sd), KeyPurpose::ObjectRecord).unwrap()
 }
+/// The record families op 0x0201 can write, in this order: domain, policy, lineage, version, security domain, BEP.
+const OP_FAMILIES: [crate::state::families::Family; 6] = [
+    crate::state::families::Family::Domain,
+    crate::state::families::Family::Policy,
+    crate::state::families::Family::Lineage,
+    crate::state::families::Family::Version,
+    crate::state::families::Family::SecurityDomain,
+    crate::state::families::Family::BucketProfile,
+];
 const ALL_FALSE: Registered = Registered {
     domain_created: false,
     security_domain_added: false,
@@ -2098,11 +2120,44 @@ impl Bed {
         &self,
         ctx: &AdminContext,
         r: SecurityDomainRegistration,
-        new_domain: NewKeyDomain<'_>,
+        key: FirstKeyMaterial<'_>,
     ) -> Result<Registered, AdminRefusal> {
         let nonce = self.admitted(ctx, u64::MAX);
         let verified = VerifiedAdminRequest::seal(ctx.clone(), r, u64::MAX, nonce);
-        handle_register_security_domain(self.store(), verified, new_domain)
+        handle_register_security_domain(self.store(), verified, key)
+    }
+
+    /// The row count of each of [`OP_FAMILIES`].
+    fn rows(&self) -> Vec<u64> {
+        let view = self.view_now();
+        OP_FAMILIES
+            .iter()
+            .map(|f| view.row_count(*f).unwrap())
+            .collect()
+    }
+
+    /// The key policy of `(scope, sd)`'s `object-record` key domain.
+    fn policy_of(&self, scope: NamespaceScope, sd: SecurityDomainId) -> Option<KeyPolicyRecord> {
+        self.view_now()
+            .policy_record(&pool_domain(scope, sd))
+            .unwrap()
+    }
+
+    /// The current (`Active`) version record of `(scope, sd)`'s `object-record` key domain and its lineage.
+    fn current_of(
+        &self,
+        scope: NamespaceScope,
+        sd: SecurityDomainId,
+    ) -> Option<(crate::state::records::KeyLineageRecord, KeyVersionRecord)> {
+        use crate::policy::StateView as _;
+        let view = self.view_now();
+        let v = view.current_version(&pool_domain(scope, sd))?;
+        let lineage = view.lineage(&scope, v.key.key_id()).unwrap().unwrap();
+        let rec = view
+            .version_record(&scope, v.key.key_id(), v.key.version())
+            .unwrap()
+            .unwrap();
+        Some((lineage, rec))
     }
 
     fn view_now(&self) -> crate::state::store::StoreView<'_> {
@@ -2144,12 +2199,16 @@ impl Bed {
         &self,
         scopes: &[NamespaceScope],
         beps: &[u8],
-    ) -> Vec<(
-        Option<BTreeSet<SecurityDomainId>>,
-        Vec<Option<(u16, u16)>>,
-        Vec<Option<crate::policy::BepView>>,
-    )> {
-        scopes
+    ) -> (
+        Vec<u64>,
+        Vec<(
+            Option<BTreeSet<SecurityDomainId>>,
+            Vec<Option<(u16, u16)>>,
+            Vec<Option<crate::policy::BepView>>,
+            Vec<Option<KeyPolicyRecord>>,
+        )>,
+    ) {
+        let per_scope = scopes
             .iter()
             .map(|s| {
                 (
@@ -2159,9 +2218,14 @@ impl Bed {
                         .map(|d| self.sd_default(*s, *d))
                         .collect(),
                     beps.iter().map(|b| self.bep_of(*s, bep_id(*b))).collect(),
+                    [sd(), sd2()]
+                        .iter()
+                        .map(|d| self.policy_of(*s, *d))
+                        .collect(),
                 )
             })
-            .collect()
+            .collect();
+        (self.rows(), per_scope)
     }
 }
 
@@ -2174,9 +2238,12 @@ fn inproc_register_allow_with_and_without_a_bep_and_an_equal_replay_changes_noth
     let bed = Bed::new("register-allow");
     let c = bed.registrar(scope_a());
     assert_eq!(bed.sd_default(scope_a(), sd()), None);
-    let first = bed
-        .register(&c, reg(sd(), None, SUITE), &no_domain)
-        .unwrap();
+    let rows0 = bed.rows();
+    let first = bed.register(&c, reg(sd(), None, SUITE), &no_key).unwrap();
+    // an existing security domain is not provisioned again: only its default (family 0x11) is written
+    let mut want = rows0.clone();
+    want[4] += 1;
+    assert_eq!(bed.rows(), want);
     assert_eq!(
         first,
         Registered {
@@ -2200,7 +2267,7 @@ fn inproc_register_allow_with_and_without_a_bep_and_an_equal_replay_changes_noth
     let state = bed.registration_state(&[scope_a(), scope_b()], &[0x41]);
     let c = bed.registrar(scope_a());
     assert_eq!(
-        bed.register(&c, reg(sd(), None, SUITE), &no_domain),
+        bed.register(&c, reg(sd(), None, SUITE), &first_key),
         Ok(ALL_FALSE)
     );
     assert_eq!(
@@ -2211,8 +2278,11 @@ fn inproc_register_allow_with_and_without_a_bep_and_an_equal_replay_changes_noth
 
     // a new security domain with a BEP
     let c = bed.registrar(scope_a());
+    let rows1 = bed.rows();
+    assert_eq!(bed.policy_of(scope_a(), sd2()), None);
+    assert!(bed.current_of(scope_a(), sd2()).is_none());
     assert_eq!(
-        bed.register(&c, reg(sd2(), Some(bep_id(0x41)), SUITE), &no_domain),
+        bed.register(&c, reg(sd2(), Some(bep_id(0x41)), SUITE), &first_key),
         Ok(Registered {
             security_domain_added: true,
             bep_created: true,
@@ -2221,6 +2291,39 @@ fn inproc_register_allow_with_and_without_a_bep_and_an_equal_replay_changes_noth
         })
     );
     assert_eq!(bed.sds(scope_a()), Some(BTreeSet::from([sd(), sd2()])));
+    // provisioned in the same transaction: one policy, one lineage, one version, one default, one BEP
+    let want: Vec<u64> = rows1
+        .iter()
+        .zip([0, 1, 1, 1, 1, 1])
+        .map(|(r, d)| r + d)
+        .collect();
+    assert_eq!(bed.rows(), want);
+    let policy = bed.policy_of(scope_a(), sd2()).unwrap();
+    assert_eq!(policy.policy_generation.get(), 1);
+    assert_eq!(policy.domain, pool_domain(scope_a(), sd2()));
+    assert_eq!(
+        policy.allowed_roles,
+        vec![(KmsClientRole::Storage, KeyOps::WRAP.union(KeyOps::UNWRAP))]
+    );
+    assert_eq!(policy.modes, vec![ReleaseMode::PrewrappedPool]);
+    assert!(!policy.export_permitted);
+    let (lineage, v1) = bed.current_of(scope_a(), sd2()).unwrap();
+    assert_eq!(lineage.domain, pool_domain(scope_a(), sd2()));
+    assert_eq!(lineage.next_version.get(), 2);
+    assert_eq!(v1.key.version().get(), 1);
+    assert_eq!(v1.state, KeyVersionState::Active);
+    assert_eq!(v1.state_generation, 1);
+    assert_eq!(
+        v1.material,
+        KeyMaterialRef::Software {
+            blob: FIRST_BLOB.to_vec()
+        }
+    );
+    let provisioned = (
+        bed.rows(),
+        bed.policy_of(scope_a(), sd2()),
+        bed.current_of(scope_a(), sd2()),
+    );
     assert_eq!(bed.sd_default(scope_a(), sd2()), Some(SUITE));
     assert_eq!(
         bed.bep_of(scope_a(), bep_id(0x41)),
@@ -2234,16 +2337,32 @@ fn inproc_register_allow_with_and_without_a_bep_and_an_equal_replay_changes_noth
     assert_eq!(bed.bep_of(scope_b(), bep_id(0x41)), None);
     assert_eq!(bed.sd_default(scope_b(), sd2()), None);
 
-    // its equal replay, and a key admin's equal registration
-    let c = bed.registrar(scope_a());
-    assert_eq!(
-        bed.register(&c, reg(sd2(), Some(bep_id(0x41)), SUITE), &no_domain),
-        Ok(ALL_FALSE)
-    );
+    // its equal replays (with and without the BEP), and a key admin's equal registration: no second policy or
+    // lineage, no version or generation moved, and the first-key rule is never asked (`no_key` would refuse)
+    for bep in [Some(bep_id(0x41)), None] {
+        let c = bed.registrar(scope_a());
+        let answer = bed.register(&c, reg(sd2(), bep, SUITE), &no_key);
+        assert_eq!(answer, Ok(ALL_FALSE));
+        assert_eq!(
+            nv_stx_kms_proto::admin::Body::encode_body(&answer.unwrap().answer())
+                .unwrap()
+                .len(),
+            0,
+            "every replay answers the same (empty) body"
+        );
+    }
     let admin_ctx = bed.ctx(requester(), 3, T0);
     assert_eq!(
-        bed.register(&admin_ctx, reg(sd(), None, SUITE), &no_domain),
+        bed.register(&admin_ctx, reg(sd(), None, SUITE), &first_key),
         Ok(ALL_FALSE)
+    );
+    assert_eq!(
+        (
+            bed.rows(),
+            bed.policy_of(scope_a(), sd2()),
+            bed.current_of(scope_a(), sd2()),
+        ),
+        provisioned
     );
 }
 
@@ -2266,7 +2385,7 @@ fn inproc_register_deny_role_other_suite_altered_bep_and_collision_then_preserve
     let before = bed.registration_state(&scopes, &beps);
     let (_, nonces) = replay_state(&bed);
     assert_eq!(
-        bed.register(&read_only, reg(sd(), Some(bep_id(0x41)), SUITE), &no_domain),
+        bed.register(&read_only, reg(sd(), Some(bep_id(0x41)), SUITE), &first_key),
         Err(AdminRefusal::Denied)
     );
     assert_eq!(bed.registration_state(&scopes, &beps), before);
@@ -2274,14 +2393,14 @@ fn inproc_register_deny_role_other_suite_altered_bep_and_collision_then_preserve
 
     // namespace A: sd() at SUITE with BEP 0x41
     let c = bed.registrar(scope_a());
-    bed.register(&c, reg(sd(), Some(bep_id(0x41)), SUITE), &no_domain)
+    bed.register(&c, reg(sd(), Some(bep_id(0x41)), SUITE), &first_key)
         .unwrap();
     let before = bed.registration_state(&scopes, &beps);
 
     for other in [(0x0203, 1), (0x0202, 2)] {
         let c = bed.registrar(scope_a());
         let err = bed
-            .register(&c, reg(sd(), None, other), &no_domain)
+            .register(&c, reg(sd(), None, other), &first_key)
             .unwrap_err();
         assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{other:?}: {err:?}");
     }
@@ -2290,7 +2409,7 @@ fn inproc_register_deny_role_other_suite_altered_bep_and_collision_then_preserve
     // altering BEP 0x41: another security domain, and another suite under the same one
     let c = bed.registrar(scope_a());
     let err = bed
-        .register(&c, reg(sd2(), Some(bep_id(0x41)), SUITE), &no_domain)
+        .register(&c, reg(sd2(), Some(bep_id(0x41)), SUITE), &first_key)
         .unwrap_err();
     assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
     assert_eq!(bed.registration_state(&scopes, &beps), before);
@@ -2299,7 +2418,7 @@ fn inproc_register_deny_role_other_suite_altered_bep_and_collision_then_preserve
     // the collision: namespace B (which holds sd() too) names namespace A's BEP ID
     let c = bed.registrar(scope_b());
     let err = bed
-        .register(&c, reg(sd(), Some(bep_id(0x41)), SUITE), &no_domain)
+        .register(&c, reg(sd(), Some(bep_id(0x41)), SUITE), &first_key)
         .unwrap_err();
     assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
     assert_eq!(bed.registration_state(&scopes, &beps), before);
@@ -2308,7 +2427,7 @@ fn inproc_register_deny_role_other_suite_altered_bep_and_collision_then_preserve
     // PRESERVE: namespace B registers with a BEP ID of its own
     let c = bed.registrar(scope_b());
     assert_eq!(
-        bed.register(&c, reg(sd(), Some(bep_id(0x42)), SUITE), &no_domain),
+        bed.register(&c, reg(sd(), Some(bep_id(0x42)), SUITE), &first_key),
         Ok(Registered {
             bep_created: true,
             default_recorded: true,
@@ -2322,40 +2441,68 @@ fn inproc_register_deny_role_other_suite_altered_bep_and_collision_then_preserve
     );
 }
 
-/// A namespace with no key domain: `serve`'s rule makes none, so the request is `ERR_UNSUPPORTED` with nothing written
-/// (a `local-software` domain's roots need ARR, genesis only); a member whose rule makes a decision-only domain
-/// creates it with the security domain added and its default recorded. An expired verification is
-/// `AUZ_TOKEN_EXPIRED` before the store is read.
+/// DENY (XO rulings of 13 Nov 2026, 2 and 3): a namespace with no key domain is `ERR_UNSUPPORTED` with nothing written,
+/// whatever the first-key rule (no run-time key domain: a `local-software` domain's roots need ARR, genesis only); a
+/// new security domain whose first key version the member cannot make is `ERR_UNSUPPORTED` with no security domain,
+/// policy, lineage, version, default or BEP written. Each writes its admitted nonce only. An expired verification is
+/// `AUZ_TOKEN_EXPIRED` before the store is read. PRESERVE: with a first key, the same new security domain registers.
 #[test]
-fn inproc_register_without_a_key_domain_and_past_expiry() {
+fn inproc_register_without_a_key_domain_or_a_first_key_and_past_expiry() {
     let bed = Bed::new("register-domain");
+    let scopes = [scope_a(), scope_b(), scope_c()];
+    let before = bed.registration_state(&scopes, &[0x43]);
+    let (_, nonces) = replay_state(&bed);
     let c = bed.registrar(scope_c());
     let err = bed
-        .register(&c, reg(sd(), Some(bep_id(0x43)), SUITE), &no_domain)
+        .register(&c, reg(sd(), Some(bep_id(0x43)), SUITE), &first_key)
         .unwrap_err();
+    assert_eq!(
+        err,
+        AdminRefusal::Unsupported("a run-time key domain with root material is not made here")
+    );
     assert_eq!(err.code(), Some("ERR_UNSUPPORTED"), "{err:?}");
     assert_eq!(bed.sds(scope_c()), None);
     assert_eq!(bed.sd_default(scope_c(), sd()), None);
     assert_eq!(bed.bep_of(scope_c(), bep_id(0x43)), None);
-
-    let c = bed.registrar(scope_c());
+    assert_eq!(bed.registration_state(&scopes, &[0x43]), before);
     assert_eq!(
-        bed.register(&c, reg(sd(), None, SUITE), &made_domain),
+        replay_state(&bed).1.len(),
+        nonces.len() + 1,
+        "its nonce only"
+    );
+
+    // a new security domain with no first key version
+    let c = bed.registrar(scope_a());
+    let err = bed
+        .register(&c, reg(sd2(), Some(bep_id(0x43)), SUITE), &no_key)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        AdminRefusal::Unsupported(crate::state::store::NO_FIRST_KEY)
+    );
+    assert_eq!(err.code(), Some("ERR_UNSUPPORTED"));
+    assert_eq!(bed.registration_state(&scopes, &[0x43]), before);
+    assert_eq!(bed.sds(scope_a()), Some(BTreeSet::from([sd()])));
+    assert!(bed.current_of(scope_a(), sd2()).is_none());
+    // PRESERVE
+    let c = bed.registrar(scope_a());
+    assert_eq!(
+        bed.register(&c, reg(sd2(), Some(bep_id(0x43)), SUITE), &first_key),
         Ok(Registered {
-            domain_created: true,
             security_domain_added: true,
+            bep_created: true,
             default_recorded: true,
             ..ALL_FALSE
         })
     );
-    assert_eq!(bed.sds(scope_c()), Some(BTreeSet::from([sd()])));
+    assert!(bed.current_of(scope_a(), sd2()).is_some());
 
     // expired: the entry's upper bound is past the assertion's expiry
     let c = bed.registrar(scope_a());
     let nonce = bed.admitted(&c, u64::try_from(T0).unwrap());
     let verified =
         VerifiedAdminRequest::seal(c, reg(sd(), None, SUITE), u64::try_from(T0).unwrap(), nonce);
-    let err = handle_register_security_domain(bed.store(), verified, &no_domain).unwrap_err();
+    let err = handle_register_security_domain(bed.store(), verified, &first_key).unwrap_err();
     assert_eq!(err.code(), Some("AUZ_TOKEN_EXPIRED"));
     assert_eq!(bed.sd_default(scope_a(), sd()), None);
 }
@@ -2378,11 +2525,11 @@ fn first_use_bep_only_for_the_sessions_registered_security_domain_at_its_default
         None
     );
     let c = bed.registrar(scope_a());
-    bed.register(&c, reg(sd(), None, SUITE), &no_domain)
+    bed.register(&c, reg(sd(), None, SUITE), &first_key)
         .unwrap();
     // namespace B: sd() registered with its own BEP 0x51
     let c = bed.registrar(scope_b());
-    bed.register(&c, reg(sd(), Some(bep_id(0x51)), SUITE), &no_domain)
+    bed.register(&c, reg(sd(), Some(bep_id(0x51)), SUITE), &first_key)
         .unwrap();
     let view = bed.view_now();
     // (b) another suite
@@ -2456,7 +2603,7 @@ fn first_use_bep_rules_are_checked_again_when_the_lease_commits() {
     let bed = Bed::new("first-use-race");
     let ka = kdomain(scope_a());
     let c = bed.registrar(scope_a());
-    bed.register(&c, reg(sd(), None, SUITE), &no_domain)
+    bed.register(&c, reg(sd(), None, SUITE), &first_key)
         .unwrap();
     let first = bed
         .view_now()
@@ -2465,7 +2612,7 @@ fn first_use_bep_rules_are_checked_again_when_the_lease_commits() {
 
     // namespace B takes the ID first
     let c = bed.registrar(scope_b());
-    bed.register(&c, reg(sd(), Some(bep_id(0x60)), SUITE), &no_domain)
+    bed.register(&c, reg(sd(), Some(bep_id(0x60)), SUITE), &first_key)
         .unwrap();
     let theirs = bed.bep_of(scope_b(), bep_id(0x60));
     let lease = lease_on(kref(scope_a(), kid_a(), 3), 0x33, T0, 60_000);

@@ -24,8 +24,10 @@
 //! WP-M0-20 task 4c slice 2c adds op `0x0201` `EnsureKeyDomain` / `RegisterSecurityDomain`
 //! ([`handle_register_security_domain`]): authorized for the CP-023 service principal under a namespace key-policy
 //! grant ([`KEY_DOMAIN_REGISTRAR_ROLE`], OD-KMS-24 interim (a)) or a key admin, it registers a security domain of the
-//! namespace with its default suite (state family 0x11) and optionally one BEP, in one transaction. The BEP of each
-//! later bucket is created at its first pool lease (`state::store::FirstUseBep`), only at that default.
+//! namespace with its default suite (state family 0x11) and optionally one BEP, in one transaction; a security domain
+//! new to the namespace gets its key policy and first key lineage in that transaction ([`handle_admin_with`]'s
+//! `first_key` rule makes version 1). The BEP of each later bucket is created at its first pool lease
+//! (`state::store::FirstUseBep`), only at that default.
 //!
 //! Not in this slice:
 //! - the general approvals engine (`ApprovalRecord`, family 0x40): the approvals of op 0x0225 live on its
@@ -69,14 +71,15 @@ pub mod approvals;
 pub mod handlers;
 pub mod verify;
 
-pub use crate::state::store::{Registered, SecurityDomainRegistration};
+pub use crate::state::store::{FirstKeyMaterial, Registered, SecurityDomainRegistration};
 pub use handlers::{
     AdminAction, AdminContext, AdminOutcome, AdminRefusal, AdminRole, DestroyOp, DestroyOutcome,
     ErasureState, GET_KEY_MAX_VERSIONS, GetKeyOp, KeyList, KeySummaryView, KeyVersionTarget,
-    KeyView, LIST_KEYS_MAX, ListKeysOp, NewKeyDomain, OP_GET_KEY, OP_KEY_DESTRUCTION,
+    KeyView, LIST_KEYS_MAX, ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION,
     OP_REGISTER_SECURITY_DOMAIN, OP_REVOKE_KEY, OP_ROTATE_KEY, RevokeOp, RotateOp,
-    RotationMaterial, VerifiedAdminRequest, handle_admin, handle_destroy, handle_get_key,
-    handle_list_keys, handle_register_security_domain, handle_revoke, handle_rotate,
+    RotationMaterial, VerifiedAdminRequest, handle_admin, handle_admin_with, handle_destroy,
+    handle_get_key, handle_list_keys, handle_register_security_domain, handle_revoke,
+    handle_rotate,
 };
 pub use nv_stx_auth::assertion::ReplayCache;
 pub use verify::{

@@ -83,7 +83,10 @@ use crate::state::records::{
 mod roots;
 mod security_domain;
 pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
-pub use security_domain::{FirstUseBep, Registered, SecurityDomainRegistration, WithFirstUseBep};
+pub use security_domain::{
+    FirstKeyMaterial, FirstUseBep, NO_FIRST_KEY, Registered, STRICT_NAMESPACE_REFUSAL,
+    SecurityDomainRegistration, WithFirstUseBep, registered_pool_policy,
+};
 
 /// The store file inside the caller's directory.
 pub const STORE_FILE: &str = "kms-state.redb";
@@ -1734,6 +1737,16 @@ impl Store {
     /// `NotFound("domain")` or `NotFound("parent")`; `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the
     /// domain already has a lineage.
     pub fn create_lineage(&self, e: &EntryContext, c: &LineageCreate) -> Result<(), StoreError> {
+        self.write(e, |txn| self.create_lineage_in(txn, e, c))
+    }
+
+    /// The body of [`Store::create_lineage`] inside `txn`.
+    fn create_lineage_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        c: &LineageCreate,
+    ) -> Result<(), StoreError> {
         let rec = KeyLineageRecord {
             key_id: c.key_id,
             domain: c.domain,
@@ -1746,33 +1759,31 @@ impl Store {
             created: e.audit,
         };
         let scope = *c.domain.scope();
-        self.write(e, |txn| {
-            self.require_domain(txn, &scope, c.domain.security_domain())?;
-            let mut t = Self::open_table(txn, Family::Lineage)?;
-            let key = lineage_key(&scope, &c.key_id);
-            if t.get(key.as_slice()).map_err(io)?.is_some() {
-                return Err(StoreError::AlreadyExists("lineage"));
+        self.require_domain(txn, &scope, c.domain.security_domain())?;
+        let mut t = Self::open_table(txn, Family::Lineage)?;
+        let key = lineage_key(&scope, &c.key_id);
+        if t.get(key.as_slice()).map_err(io)?.is_some() {
+            return Err(StoreError::AlreadyExists("lineage"));
+        }
+        let prefix = lineage_prefix(&scope);
+        let mut parent_ok = c.parent.is_none();
+        for item in t.range(prefix.as_slice()..).map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if !k.value().starts_with(&prefix) {
+                break;
             }
-            let prefix = lineage_prefix(&scope);
-            let mut parent_ok = c.parent.is_none();
-            for item in t.range(prefix.as_slice()..).map_err(io)? {
-                let (k, v) = item.map_err(io)?;
-                if !k.value().starts_with(&prefix) {
-                    break;
-                }
-                let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
-                if other.domain == c.domain {
-                    return Err(StoreError::Conflict("one lineage per key domain"));
-                }
-                if Some(other.key_id) == c.parent && other.class == KeyClass::Kek {
-                    parent_ok = true;
-                }
+            let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
+            if other.domain == c.domain {
+                return Err(StoreError::Conflict("one lineage per key domain"));
             }
-            if !parent_ok {
-                return Err(StoreError::NotFound("parent"));
+            if Some(other.key_id) == c.parent && other.class == KeyClass::Kek {
+                parent_ok = true;
             }
-            self.put_in(&mut t, &key, &rec)
-        })
+        }
+        if !parent_ok {
+            return Err(StoreError::NotFound("parent"));
+        }
+        self.put_in(&mut t, &key, &rec)
     }
 
     /// `AddVersion` (generate or rotate): the lineage's next version, `Active`; the previous `Active` version

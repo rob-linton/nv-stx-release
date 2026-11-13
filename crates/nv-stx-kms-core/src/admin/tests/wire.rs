@@ -1063,9 +1063,13 @@ fn a_register_request_verifies_for_the_registrar_or_a_key_admin_and_is_refused_o
         std::collections::BTreeSet::from([AdminRole::KeyDomainRegistrar])
     );
     assert_eq!(verified.ctx().scope, scope_a());
-    let AdminOutcome::Registered(r) =
-        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap()
-    else {
+    let AdminOutcome::Registered(r) = crate::admin::handle_admin_with(
+        bed.store.as_mut().unwrap(),
+        verified,
+        &no_successor,
+        &first_key,
+    )
+    .unwrap() else {
         panic!("not a registration");
     };
     assert_eq!(
@@ -1077,7 +1081,8 @@ fn a_register_request_verifies_for_the_registrar_or_a_key_admin_and_is_refused_o
             default_recorded: true,
         }
     );
-    // ALLOW: a key admin's equal request is a replay of the registration (a fresh assertion, all false)
+    // ALLOW: a key admin's equal request is a replay of the registration (a fresh assertion, all false; `handle_admin`
+    // has no first-key rule, so a replay that asked for one would be refused)
     let a = assertion_for(&body, 0x0201, &[KEY_ADMIN_ROLE]);
     let verified =
         verify_admin_request(&request_for(&a, &body, scope_a(), op), &e, &mut replay).unwrap();
