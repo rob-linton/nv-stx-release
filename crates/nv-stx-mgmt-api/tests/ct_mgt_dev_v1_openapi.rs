@@ -211,9 +211,9 @@ fn planned_operations_carry_the_management_marker_and_no_body() {
             }
         }
     }
-    // 21: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
-    // and the four D/runs operations served since WP-D1-09
-    assert_eq!(planned, 21);
+    // 19: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
+    // the four D/runs operations served since WP-D1-09, and D/reset and D/reseed since WP-D1-04 task 5
+    assert_eq!(planned, 19);
     // the reader drops a planned feature's operations too, the same as the management document's
     let none = nv_stx_mgmt_api::discovery::served_document_of(
         DOC,
