@@ -1372,3 +1372,89 @@ fn the_generic_host_profile_streams_48_gets_and_the_card_32() {
     assert_eq!(GET_POOL_BYTES, if generic { 1152 << 20 } else { 768 << 20 });
     assert_eq!(crate::acceptor::MAX_SESSIONS, if generic { 56 } else { 40 });
 }
+
+// ---- C0 (q79 note 2 review M1): no reclaimer while a configured pool is not open --------------------------------
+
+/// C0: counts the exec server's `hosted` calls: the only caller of `spawn_reclaimer` (`exec/serve.rs`), which it runs
+/// after the start's crash replay has finished.
+#[cfg(feature = "data-path")]
+struct CountingSink(Arc<AtomicUsize>);
+
+#[cfg(feature = "data-path")]
+impl crate::exec::serve::DataSink for CountingSink {
+    fn hosted(
+        &self,
+        _: Arc<dyn std::any::Any + Send + Sync>,
+        _: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// C0 DENY (q79 design note 2, review M1; lane nv-stx's flip blocker on #2186). The feared loss: a node whose
+/// carrier pool stays unopened past `RECLAIM_DELAY` while its reclaimer sweeps the other pools would take a v5
+/// carrier's earlier records there as row-less orphans. It cannot happen. With one of two configured pools refused, the
+/// open pass is `NotOpen` (all or none), so the exec server is never handed the store: its `hosted` (the reclaimer's
+/// only spawn site, after the replay) runs zero times, past the product `RECLAIM_DELAY` on the paused clock, and the
+/// refused pool is not retried in this process. The pool comes back only through a restart, whose start replays every
+/// pool before its reclaimer starts.
+#[cfg(feature = "data-path")]
+#[tokio::test(start_paused = true)]
+async fn c0_a_configured_pool_held_back_past_the_reclaim_delay_never_starts_the_reclaimer() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Refuse)]);
+    let (disc, _) = Disc::new(0, pcie(&[A, B]));
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A, B]),
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+            ],
+            OWN,
+            Handle::current(),
+        ),
+        host: GetHost::new(NoMeta, Handle::current())
+            .with_drive_writers(true)
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    };
+    let past = crate::exec::reclaim::RECLAIM_DELAY + Duration::from_secs(60);
+    let r = run_until(&mut o, 2, past).await;
+    assert!(r.elapsed >= past, "harness: the run outlived the delay");
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert_eq!(
+        hosted.load(Ordering::SeqCst),
+        0,
+        "the exec server, and so its reclaimer, never started"
+    );
+    assert_eq!(
+        (calls.of(A), calls.of(B)),
+        (1, 1),
+        "the refused pool is not retried in-process"
+    );
+}
+
+/// C0 ALLOW: with both configured pools open the exec server is handed the store once, so the reclaimer (spawned there
+/// after the replay) does start on a healthy node.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_with_every_configured_pool_open_the_exec_server_and_its_reclaimer_start() {
+    let hosted = Arc::new(AtomicUsize::new(0));
+    let mut o = get_opening(
+        &[(A, Act::Open), (B, Act::Open)],
+        &[A, B],
+        GetHost::new(NoMeta, Handle::current())
+            .with_drive_writers(true)
+            .with_sink(Some(Arc::new(CountingSink(Arc::clone(&hosted))))),
+    );
+    let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    assert_eq!(hosted.load(Ordering::SeqCst), 1);
+}
