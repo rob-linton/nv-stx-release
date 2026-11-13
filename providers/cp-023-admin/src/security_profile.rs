@@ -127,14 +127,12 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 /// (`ReconcileRef::Idempotency`; never the key itself, which CP-023 never holds), so a replay under the same key
 /// reconciles.
 fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
-    use nv_stx_errors::map::problem::{ProblemReconcile, ProblemReconcileKind};
     dispatch::problem_response_reconciled(
         nv_stx_errors::err::ERR_OUTCOME_UNKNOWN,
         id,
-        Some(ProblemReconcile {
-            kind: ProblemReconcileKind::Idempotency,
-            id: key_fingerprint.iter().map(|b| format!("{b:02x}")).collect(),
-        }),
+        Some(nv_stx_errors::map::problem::ProblemReconcile::idempotency(
+            key_fingerprint,
+        )),
     )
     .unwrap_or_else(|| refuse(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN, id))
 }
