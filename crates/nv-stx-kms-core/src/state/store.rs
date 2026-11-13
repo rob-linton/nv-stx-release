@@ -1391,7 +1391,8 @@ impl Store {
     /// S4.14 slice 4 (SEAM-22 §3.21 R3, layout 2): writes one namespace's records from a verified bundle section, as
     /// exported, re-sealed under this store's SEK in one entry. Every record must be of a
     /// [`BACKUP_NAMESPACE_FAMILIES`] family, keyed under `scope`, decode as its family's record, sit at the key its
-    /// own fields derive (domain, policy, lineage, version) and name this authority in every key reference; exactly
+    /// own fields derive (domain, security-domain default, policy, lineage, version) and name this authority in every
+    /// key reference; exactly
     /// one is the namespace's domain; none may exist already. A version's seal-nonce log starts afresh. Returns the
     /// number of versions written.
     ///
@@ -1420,6 +1421,12 @@ impl Store {
                     domain_key(&d.scope) == r.key
                         && *d.nrk.authority() == self.authority
                         && *d.nrsk.authority() == self.authority
+                }
+                Family::SecurityDomain => {
+                    let s =
+                        crate::state::records::SecurityDomainRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                    crate::state::families::security_domain_key(scope, &s.security_domain) == r.key
                 }
                 Family::Policy => {
                     let p =
@@ -1483,6 +1490,12 @@ impl Store {
                         &mut t,
                         &r.key,
                         &NamespaceKeyDomainRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::SecurityDomain => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &crate::state::records::SecurityDomainRecord::from_record_bytes(&r.value)
                             .map_err(StoreError::Record)?,
                     )?,
                     Family::Policy => self.put_in(
@@ -2761,8 +2774,12 @@ fn scope_prefix(family: Family, scope: &NamespaceScope) -> Vec<u8> {
 /// (`0x1A`) is rebuilt by the restore; leases (`0x20`, `0x23`) are never exported (`backup-bundle.v1.md` §5).
 /// The namespace roots (`0x15`, S4.14 CP-022) travel too: without them a restored `local-software` KEK has no NRK to
 /// open under. Their NSK escrow is re-wrapped for the restored epoch by the restore before it reaches the store.
-pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 7] = [
+/// The security domains' registered default suites (`0x11`, WP-M0-20 task 4c slice 2c) travel too: without them a
+/// restored security domain could be registered again under another suite, and records written under the first would
+/// no longer match it (one suite per security domain; XO, 13 Nov 2026).
+pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 8] = [
     Family::Domain,
+    Family::SecurityDomain,
     Family::Policy,
     Family::Lineage,
     Family::Version,
@@ -2858,6 +2875,17 @@ fn snapshot_in(
         let mut records = Vec::new();
         let scope = domain.scope;
         raw_family::<NamespaceKeyDomainRecord>(&domains, authority, keys, &scope, &mut records)?;
+        // slice 2c: the registered default suites (a store from before family 0x11 has none)
+        match rtx.open_table(table(Family::SecurityDomain)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            t => raw_family::<crate::state::records::SecurityDomainRecord>(
+                &t.map_err(io)?,
+                authority,
+                keys,
+                &scope,
+                &mut records,
+            )?,
+        }
         raw_family::<KeyPolicyRecord>(
             &open(Family::Policy)?,
             authority,

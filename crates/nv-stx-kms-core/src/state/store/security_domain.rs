@@ -26,9 +26,9 @@
 //! module docs; XO rulings of 10 and 13 November 2026), so a namespace with no key domain is refused
 //! [`RUNTIME_ROOTS_REFUSAL`] (`ERR_UNSUPPORTED`) with nothing written.
 //!
-//! **Backups**: family 0x11 is not in `BACKUP_NAMESPACE_FAMILIES` (the bundle's family set is `backup-bundle.v1.md`'s).
-//! After a restore a security domain has no registered default until op 0x0201 records it again; until then no BEP is
-//! created at first use (fail closed). Existing BEPs (family 0x18) travel with the bundle.
+//! **Backups**: family 0x11 is in `BACKUP_NAMESPACE_FAMILIES` (layout 2 of `backup-bundle.v1.md`, beside the BEPs of
+//! family 0x18): a restore brings every registered default back, so a restored security domain keeps its one suite and
+//! another suite is still `Conflict` (XO, 13 Nov 2026, the 2c review's M2).
 
 use aws_lc_rs::rand::SecureRandom as _;
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
