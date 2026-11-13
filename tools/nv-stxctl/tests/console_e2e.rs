@@ -20,6 +20,9 @@
 //! - WP-D1-04 `console dev runs`: DENY `submit`, `list`, `show` and `cancel` on a session the console does not hold
 //!   are its concealed 404 (5), each equal to the console's own answer to the same request. There is no real ALLOW: a
 //!   live session needs an enrolled card that delegates `dev`.
+//! - S2.13 `console dev faults`: DENY `create`, `list`, `show` and `remove` (a DELETE with no body) on a session the
+//!   console does not hold are its concealed 404 (5), each equal to the console's own answer to the same request.
+//!   No real ALLOW, for the same reason.
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -1021,6 +1024,91 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
             (&theirs["code"], &theirs["status"], &theirs["detail"])
         );
     }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // S2.13 `console dev faults`, DENY: create (every option given), list, show and remove on a session the console
+    // does not hold (another administrator's is answered alike) are its concealed 404, exit 5, and nothing is armed
+    // or removed. The body is the shape the console parses (`p` and `seed` strings), so a 404 here is the session
+    // refusal, never ERR_MALFORMED_MESSAGE (the double tests pin the body byte for byte). Each verb's answer equals the console's own answer to
+    // the same request over this test's client, remove's oracle a DELETE with no body as the CLI sends it. No ALLOW, and
+    // no real `CON_TARGET_MISMATCH` for an unpinned card: both need a live session, so a registered card whose binding
+    // delegates `dev`, which this test cannot enroll without a card (the double tests pin the 403's exit, 4)
+    let ds = "ds_00000000000000000000000007";
+    let fault_body = format!(
+        r#"{{"failpoint":"io.put.before_publish","target":{{"node_id":"{nd}","service":"nv-stx-storage","instance":"w1"}},"action":{{"error":{{"code":"ERR_INJECTED"}}}},"trigger":{{"probability":{{"p":"0.5","seed":"7"}}}},"lifetime":{{"max_hits":3,"expires_ms":60000}},"cleanup":"on_session_stop"}}"#
+    );
+    let faults_create = [
+        "console",
+        "dev",
+        "faults",
+        "create",
+        ds,
+        "--failpoint",
+        "io.put.before_publish",
+        "--fault-card",
+        nd,
+        "--fault-service",
+        "nv-stx-storage",
+        "--fault-instance",
+        "w1",
+        "--fault-action",
+        "error:ERR_INJECTED",
+        "--fault-trigger",
+        "probability:0.5:7",
+        "--fault-max-hits",
+        "3",
+        "--fault-expires",
+        "60000",
+        "--fault-cleanup",
+        "on_session_stop",
+    ];
+    let faults_list = ["console", "dev", "faults", "list", ds];
+    let faults_show = ["console", "dev", "faults", "show", ds, "1"];
+    let faults_remove = ["console", "dev", "faults", "remove", ds, "1"];
+    let delete_req = |p: &str| {
+        format!(
+            "DELETE {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        )
+    };
+    let faults_before = get_req(&format!("/dev/v1/sessions/{ds}/faults"));
+    for (verb, oracle_req) in [
+        (
+            &faults_create[..],
+            post(&format!("/dev/v1/sessions/{ds}/faults"), &fault_body),
+        ),
+        (
+            &faults_list[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/faults")),
+        ),
+        (
+            &faults_show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/faults/1")),
+        ),
+        (
+            &faults_remove[..],
+            delete_req(&format!("/dev/v1/sessions/{ds}/faults/1")),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    let (st, _) = console.ask(&faults_before);
+    assert_eq!(st, 404, "still no such session's faults");
     assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
 }
 

@@ -6512,7 +6512,14 @@ impl<S: ExecSource> SessionExec<S> {
         // D37 item C (b) step 2: admission (SEAM-14 §3.15 steps 1-7) timed on its own, for the PUT split
         let t = super::spans::Timer::start();
         let admission = admit(&mut self.session, authority, env, d, kind, received_at);
-        t.end("exec.admit", admission.is_ok());
+        // S2.10 c: the policy generation the admitted context decided at (none on a refusal or a duplicate)
+        let generation = match &admission {
+            Ok(Admission::New(a)) => Some(nv_stx_telemetry::explain::SpanAttr::PolicyGeneration(
+                a.ctx.policy_generation().get(),
+            )),
+            _ => None,
+        };
+        t.end_with("exec.admit", admission.is_ok(), generation);
         let mut admitted = match admission {
             Ok(Admission::New(a)) => *a,
             // PILOT: a duplicate does not attach to the running execution yet

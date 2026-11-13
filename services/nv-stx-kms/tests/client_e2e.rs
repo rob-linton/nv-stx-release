@@ -51,23 +51,30 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_kms_client::filter::{ClientRoleFilter, FilterError};
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
+use nv_stx_kms_client::pool::{DekBatch, UnwrapRequest, WriteKey};
 use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
+use nv_stx_kms_client::secret::KeyImportSink;
 use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
 use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
-use nv_stx_kms_proto::keyref::KeyVersion;
+use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
 use nv_stx_kms_proto::lease_types::KeySelector;
 use nv_stx_kms_proto::messages::{
     NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION, VERSION_STATE_ACTIVE,
 };
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode};
+use nv_stx_kms_proto::wrap_context::WrapAlg;
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::ServiceRole;
-use nv_stx_types::id::{InstanceId, KeyId, NodeId};
+use nv_stx_types::id::{
+    BucketEncryptionProfileId, InstanceId, KeyAuthorityId, KeyId, NodeId, RecordId,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, Error as TlsError};
 
 use test_fixtures::{
-    AdmissionFixture, DEV, Fixture, Genesis, Scratch, genesis, pem, random16, write_file,
+    AdmissionFixture, DEV, Fixture, Genesis, POOL_ENTRIES, POOL_SUITE, PoolFixture, Scratch,
+    genesis, pem, random16, write_file,
 };
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
@@ -79,8 +86,16 @@ const POLICY_MAX_TTL_MS: u32 = 900_000;
 /// The entries the development genesis applies (`src/test_fixtures.rs` `populate_store`: entries 1..=8, then 9 and 10
 /// to add version 2 and revoke version 1).
 fn genesis_entries(g: Genesis) -> u64 {
-    if g.revoke_v1 { 10 } else { 8 }
+    let base = if g.revoke_v1 { 10 } else { 8 };
+    if g.pool { base + POOL_ENTRIES } else { base }
 }
+/// The development genesis in `local-software` custody with pool DEKs: the domain's BEP and a second namespace B
+/// (`src/test_fixtures.rs` `PoolFixture`).
+const POOL: Genesis = Genesis {
+    software: true,
+    pool: true,
+    ..DEV
+};
 /// The store's revocation sequence after genesis: one revocation with `revoke_v1`, none without.
 fn genesis_revocation_seq(g: Genesis) -> u64 {
     u64::from(g.revoke_v1)
@@ -985,5 +1000,318 @@ fn e2e_storage_with_a_production_decision_is_refused_by_the_dev_kms() {
         lease.stamp().commit_index(),
         b.applied + 1,
         "no lease was recorded"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pool-mode DEKs (WP-M0-20 task 4c slice 2a; SEAM-15 §3.13 `IssueDekBatch` / `UnwrapDeks`, SEAM-22 §3.10 "Pool
+// batches" and "Remote unwrap"): storage's real provider against the real `serve` in `local-software` custody.
+
+/// Test hook (SEAM-15 §3.9 `KeyImportSink`): keeps only the SHA-256 of the key bytes it is lent, so the tests compare
+/// DEKs without a copy of one and never print one.
+#[derive(Default)]
+struct DigestSink(Option<[u8; 32]>);
+
+impl KeyImportSink for DigestSink {
+    fn import(&mut self, key: &[u8]) {
+        assert_eq!(key.len(), 32, "a DEK is 32 bytes");
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key);
+        self.0 = Some(d.as_ref().try_into().unwrap());
+    }
+}
+
+impl Bed {
+    fn pool(&self) -> PoolFixture {
+        self.fixture.pool.expect("harness: a pool genesis")
+    }
+
+    fn authority(&self) -> KeyAuthorityId {
+        KeyAuthorityId::from_bytes(self.fixture.authority).unwrap()
+    }
+
+    /// `count` DEKs of the domain's BEP from storage's provider.
+    fn issue(&self, keys: &KeyProviderHandle, count: u16, c: &ManualClock) -> DekBatch {
+        keys.issue_dek_batch(
+            self.fixture.domain,
+            self.pool().bep,
+            POOL_SUITE.0,
+            count,
+            [1u8; 32],
+            c,
+        )
+        .unwrap()
+    }
+}
+
+/// The digest of a write DEK (consumed: it seals once) and its envelope as a record would carry it.
+fn seal(w: WriteKey) -> ([u8; 32], UnwrapRequest) {
+    let mut sink = DigestSink::default();
+    let WriteKey { dek, envelope } = w;
+    dek.expose_once(&mut sink).unwrap();
+    let req = UnwrapRequest {
+        bep: KeyContext::from_bytes(&envelope.key_context).unwrap().bep,
+        key_context: envelope.key_context,
+        wrapped_dek_value: envelope.wrapped_dek,
+        record_id: RecordId::from_bytes(random16()).unwrap(),
+    };
+    (sink.0.unwrap(), req)
+}
+
+/// The digest of each unwrapped DEK, or its refusal.
+fn unwrapped_digests(
+    keys: &KeyProviderHandle,
+    domain: KeyDomain,
+    items: &[UnwrapRequest],
+) -> Vec<Result<[u8; 32], KeyStatus>> {
+    keys.unwrap_deks(domain, items, [1u8; 32])
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            r.map(|dek| {
+                let mut sink = DigestSink::default();
+                dek.expose_to(&mut sink).unwrap();
+                sink.0.unwrap()
+            })
+        })
+        .collect()
+}
+
+/// ALLOW (SEAM-15 §3.13 mode 2, INV-KEY-12, -13, -14; SEAM-22 INV-KMS-05). Storage's provider asks the real `serve` for
+/// three pool DEKs of the domain's BEP: the grant is a pool lease (`WRAP`, `prewrapped-pool`) on the domain's key
+/// version 1, recorded at the entry after genesis's, its deadline the first send plus the policy's 900 s less the drift
+/// margin. Each DEK comes with KEY_CONTEXT (purpose, this authority, the BEP) and a WRAPPED_DEK (`aes256-kwp-ctx-v1`
+/// under that key version, release mode pool); the three DEKs differ, and none is the all-zero key. The batch is used
+/// up after three. `UnwrapDeks` on the three envelopes returns, in order, DEKs with the same bytes as the ones issued
+/// (compared by digest through the test hook only). A second batch is serve's next recorded entry and its DEKs are
+/// fresh (none repeats the first batch's).
+#[test]
+fn e2e_pool_deks_issue_then_unwrap_to_the_same_bytes() {
+    let b = bed("e2e-pool-allow", POOL);
+    let f = &b.fixture;
+    let keys = b.storage_provider();
+    let c = clock();
+    let mut batch = b.issue(&keys, 3, &c);
+    assert_eq!(batch.remaining(), 3);
+    let lease = batch.lease();
+    assert_eq!(*lease.key().domain(), f.domain);
+    assert_eq!(*lease.key().key_id(), f.key_id);
+    assert_eq!(lease.key().version().get(), 1);
+    assert_eq!(lease.ops(), KeyOps::WRAP);
+    assert_eq!(lease.mode(), ReleaseMode::PrewrappedPool);
+    assert_eq!(
+        lease.stamp().commit_index(),
+        b.applied + 1,
+        "serve recorded the pool lease"
+    );
+    assert_eq!(
+        lease.ttl_ms(),
+        POLICY_MAX_TTL_MS,
+        "the policy's longest lease"
+    );
+    let deadline_ns =
+        T0 + (u64::from(POLICY_MAX_TTL_MS) - drift_margin_ms(POLICY_MAX_TTL_MS)) * NS_PER_MS;
+    assert_eq!(lease.deadline(), MonoInstant::from_nanos(deadline_ns));
+
+    let expected_kc = KeyContext {
+        purpose: KeyPurpose::ObjectRecord,
+        key_provider: b.authority(),
+        bep: b.pool().bep,
+    }
+    .to_bytes();
+    let mut issued = Vec::new();
+    let mut items = Vec::new();
+    while let Some(w) = batch.next_write_key(&c).unwrap() {
+        assert_eq!(w.envelope.key_context, expected_kc);
+        let wd = WrappedDek::from_bytes(&w.envelope.wrapped_dek).unwrap();
+        assert_eq!(wd.wrap_alg, WrapAlg::Aes256KwpCtxV1);
+        assert_eq!((wd.key_id, wd.key_version.get()), (f.key_id, 1));
+        assert_eq!(wd.release_mode, ReleaseMode::PrewrappedPool);
+        assert_eq!(wd.wrapped.len(), 40);
+        let (digest, req) = seal(w);
+        issued.push(digest);
+        items.push(req);
+    }
+    assert_eq!(issued.len(), 3, "the batch is used up after its count");
+    assert_eq!(batch.remaining(), 0);
+    let zero: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &[0u8; 32])
+        .as_ref()
+        .try_into()
+        .unwrap();
+    for (i, d) in issued.iter().enumerate() {
+        assert_ne!(*d, zero, "DEK {i} is the zero key");
+        assert!(
+            issued[..i].iter().all(|e| e != d),
+            "DEK {i} repeats an earlier one"
+        );
+    }
+    assert_eq!(
+        unwrapped_digests(&keys, f.domain, &items),
+        issued.iter().map(|d| Ok(*d)).collect::<Vec<_>>(),
+        "each envelope unwraps to the DEK issued with it"
+    );
+
+    let mut again = b.issue(&keys, 2, &c);
+    assert_eq!(
+        again.lease().stamp().commit_index(),
+        b.applied + 2,
+        "a batch is a new entry"
+    );
+    while let Some(w) = again.next_write_key(&c).unwrap() {
+        let (d, _) = seal(w);
+        assert!(!issued.contains(&d), "a second batch repeats a DEK");
+    }
+}
+
+/// DENY (a) (SEAM-15 INV-KEY-10, INV-KEY-38; SEAM-22 §3.10 "Remote unwrap" (e), (g)). Namespace B's session presents
+/// namespace A's envelope: refused per item with `NAMESPACE_MISMATCH` (A's BEP is not a BEP of B), and the same wrapped
+/// DEK under a KEY_CONTEXT forged to name B's own BEP is `KEY_UNAVAILABLE` (A's key does not exist in B). PRESERVE: in
+/// the same provider, A's session unwraps the same envelope to the DEK issued with it, and B's own batch round-trips.
+#[test]
+fn e2e_pool_unwrap_refuses_another_namespaces_envelope() {
+    let b = bed("e2e-pool-deny-ns", POOL);
+    let f = &b.fixture;
+    let pool = b.pool();
+    let keys = b.storage_provider();
+    let c = clock();
+    let mut batch = b.issue(&keys, 1, &c);
+    let (digest, a_item) = seal(batch.next_write_key(&c).unwrap().unwrap());
+
+    let forged = UnwrapRequest {
+        bep: pool.other_bep,
+        key_context: KeyContext {
+            purpose: KeyPurpose::ObjectRecord,
+            key_provider: b.authority(),
+            bep: pool.other_bep,
+        }
+        .to_bytes(),
+        ..a_item.clone()
+    };
+    assert_eq!(
+        unwrapped_digests(&keys, pool.other_domain, &[a_item.clone(), forged]),
+        vec![
+            Err(KeyStatus::NamespaceMismatch),
+            Err(KeyStatus::KeyUnavailable)
+        ],
+        "namespace B unwraps nothing of namespace A"
+    );
+    // PRESERVE
+    assert_eq!(
+        unwrapped_digests(&keys, f.domain, &[a_item]),
+        vec![Ok(digest)]
+    );
+    let mut other = keys
+        .issue_dek_batch(
+            pool.other_domain,
+            pool.other_bep,
+            POOL_SUITE.0,
+            1,
+            [1u8; 32],
+            &c,
+        )
+        .unwrap();
+    assert_eq!(*other.lease().key().key_id(), pool.other_key_id);
+    let (d, b_item) = seal(other.next_write_key(&c).unwrap().unwrap());
+    assert_eq!(
+        unwrapped_digests(&keys, pool.other_domain, &[b_item]),
+        vec![Ok(d)]
+    );
+}
+
+/// DENY (b) (SEAM-15 INV-KEY-06, INV-KEY-07, §3.8 pool rule). No granted lease, no DEK: a batch for namespace B's BEP
+/// on namespace A's domain is refused `NAMESPACE_MISMATCH`, and one for another suite than the BEP's `ENVELOPE_INVALID`;
+/// each is a refusal, so no DEK reaches the client, and serve recorded no lease (the PRESERVE batch is the entry after
+/// genesis's). After the lease deadline: a batch whose pool lease is past its `local_deadline` on the client's
+/// monotonic clock hands out no DEK (`LeaseExpired`), and every DEK left is wiped (`remaining` 0, and it stays
+/// refused). PRESERVE: one nanosecond before the deadline the same batch still hands out a DEK.
+#[test]
+fn e2e_pool_deks_need_a_granted_live_lease() {
+    let b = bed("e2e-pool-deny-lease", POOL);
+    let f = &b.fixture;
+    let pool = b.pool();
+    let keys = b.storage_provider();
+    let c = clock();
+    let refused_batch =
+        |bep, suite| match keys.issue_dek_batch(f.domain, bep, suite, 4, [1u8; 32], &c) {
+            Err(ClientError::Refused { status, .. }) => status,
+            Err(other) => panic!("expected serve's refusal, got {other:?}"),
+            Ok(batch) => panic!("a batch was granted: {batch:?}"),
+        };
+    assert_eq!(
+        refused_batch(pool.other_bep, POOL_SUITE.0),
+        KeyStatus::NamespaceMismatch
+    );
+    assert_eq!(
+        refused_batch(pool.bep, POOL_SUITE.0 + 1),
+        KeyStatus::EnvelopeInvalid
+    );
+
+    let mut batch = b.issue(&keys, 3, &c);
+    assert_eq!(
+        batch.lease().stamp().commit_index(),
+        b.applied + 1,
+        "the refusals recorded no lease"
+    );
+    let deadline = batch.lease().deadline().as_nanos();
+    c.0.store(deadline - 1, Ordering::SeqCst);
+    assert!(
+        batch.next_write_key(&c).unwrap().is_some(),
+        "live one nanosecond before the deadline"
+    );
+    assert_eq!(batch.remaining(), 2);
+    c.0.store(deadline, Ordering::SeqCst);
+    assert_eq!(
+        batch.next_write_key(&c).unwrap_err(),
+        KeyError::LeaseExpired
+    );
+    assert_eq!(
+        batch.remaining(),
+        0,
+        "the unused DEKs are wiped at lease end"
+    );
+    c.0.store(deadline - 1, Ordering::SeqCst);
+    assert!(
+        matches!(batch.next_write_key(&c), Ok(None)),
+        "nothing comes back after the wipe"
+    );
+}
+
+/// DENY (c) (SEAM-15 INV-KEY-14; SEAM-22 §3.10 (f)-(h); OD-KEY-02 C4). A WRAPPED_DEK whose wrapped key is altered
+/// (its first, a middle and its last byte, each alone) does not authenticate: `ENVELOPE_INVALID` for that item, and no
+/// key bytes. A KEY_CONTEXT altered to name another BEP than the item's is `ENVELOPE_INVALID` too. PRESERVE: the
+/// untampered envelope, in the same request, unwraps to the DEK issued with it.
+#[test]
+fn e2e_pool_unwrap_refuses_a_tampered_wrapped_dek() {
+    let b = bed("e2e-pool-deny-tamper", POOL);
+    let f = &b.fixture;
+    let keys = b.storage_provider();
+    let c = clock();
+    let mut batch = b.issue(&keys, 1, &c);
+    let (digest, good) = seal(batch.next_write_key(&c).unwrap().unwrap());
+    let tampered = |pos: usize| {
+        let mut wd = WrappedDek::from_bytes(&good.wrapped_dek_value).unwrap();
+        wd.wrapped[pos] ^= 0x01;
+        UnwrapRequest {
+            wrapped_dek_value: wd.to_bytes().unwrap(),
+            record_id: RecordId::from_bytes(random16()).unwrap(),
+            ..good.clone()
+        }
+    };
+    let mut other_bep = good.clone();
+    other_bep.key_context = KeyContext {
+        purpose: KeyPurpose::ObjectRecord,
+        key_provider: b.authority(),
+        bep: BucketEncryptionProfileId::from_bytes(random16()).unwrap(),
+    }
+    .to_bytes();
+    let items = [tampered(0), tampered(20), tampered(39), other_bep, good];
+    assert_eq!(
+        unwrapped_digests(&keys, f.domain, &items),
+        vec![
+            Err(KeyStatus::EnvelopeInvalid),
+            Err(KeyStatus::EnvelopeInvalid),
+            Err(KeyStatus::EnvelopeInvalid),
+            Err(KeyStatus::EnvelopeInvalid),
+            Ok(digest),
+        ]
     );
 }

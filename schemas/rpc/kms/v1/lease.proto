@@ -2,8 +2,9 @@
 // x-nv-stx-seam-version: 1.0
 //
 // nvkms/1 lease messages (SEAM-15 §3.13 method 0x0010 AcquireLease and its LeaseGrant answer, §3.11.1 grant
-// fields). WP-D3-14 slice 1 (OD-KEY-06 / WP-M0-19 task 2 wire freeze): only AcquireLease and LeaseGrant; the other
-// §3.13 methods add their messages here later. Field numbers are append-only and never reused; a retired number goes
+// fields). WP-D3-14 slice 1 (OD-KEY-06 / WP-M0-19 task 2 wire freeze): AcquireLease and LeaseGrant; WP-M0-20 task 4c
+// slice 2a: IssueDekBatch (0x0020) and UnwrapDeks (0x0021) with their answers; the other §3.13 methods add their
+// messages here later. Field numbers are append-only and never reused; a retired number goes
 // into `reserved` (SEAM-15 §5).
 //
 // AuthorityStamp is declared here rather than in session.proto (same package, name and field numbers, so the wire is
@@ -50,13 +51,66 @@ message Recipient {
 }
 
 // Released key material (§3.13), protected by the admitted TLS channel only. Sent only in a SECRET_BODY frame;
-// received straight into locked memory and wiped (INV-KEY-12).
+// on the client the frame body is read into a locked, non-dumpable buffer and each DEK ends in a locked arena slot
+// (INV-KEY-12). Not locked on the way: the TLS stack's plaintext buffers on both ends (never wiped), the server's
+// encode buffer, and the codec's decode and canonical re-encode copies, which are ordinary heap, wiped on drop and
+// live only until the DEKs are copied into their slots.
 message Material {
   oneof kind {
     bytes working_key = 1;                // 32 bytes, or 48 for manifest-auth (§3.4 Size column)
-    // 2: DekBatch (IssueDekBatch) and 3: PublicKeySet (GetVerificationKeys), added with their methods.
+    DekBatch dek_batch = 2;               // the IssueDekBatch answer's pool DEKs
+    // 3: PublicKeySet (GetVerificationKeys), added with its method.
   }
   uint32 material_protection = 4;         // 1 CHANNEL_ONLY; 2 SEALED_TO_RECIPIENT is reserved and refused by baseline
+}
+
+// Method 0x0020 IssueDekBatch (§3.13 {domain, bep, suite, count <= 256}; SEAM-22 §3.10 "Pool batches"). Not
+// idempotent: a retry yields a new batch. Ops are WRAP and the mode prewrapped-pool by definition; the KMS selects the
+// current version and clamps the pool lease to its policy. Answered in Response field 48 with a LeaseGrant (mode
+// prewrapped-pool, ops WRAP, version_state Active) whose material is a DekBatch, in a SECRET_BODY frame.
+message IssueDekBatch {
+  bytes domain = 1;                       // KeyDomain, 50 bytes; a purpose bound to a security domain (object-record)
+  bytes bep = 2;                          // 16-byte BucketEncryptionProfileId every wrap context binds
+  uint32 suite = 3;                       // record encryption suite code (ReprTag.code); not 0x0000, not none (0x0201)
+  uint32 count = 4;                       // 1 .. 256
+}
+
+// The pool DEKs of an IssueDekBatch answer, in order.
+message DekBatch {
+  repeated DekItem items = 1;             // 1 .. 256
+}
+
+message DekItem {
+  bytes dek = 1;                          // 32 bytes; ends in a locked arena slot; passes through wiped, unlocked
+                                          // copies on the way (see Material)
+  bytes wrapped_dek_value = 2;            // WRAPPED_DEK (§3.7.1): aes256-kwp-ctx-v1 under the grant's key version,
+                                          // RELEASE_MODE prewrapped-pool
+}
+
+// Method 0x0021 UnwrapDeks (§3.13; SEAM-22 §3.10 "Remote unwrap"). Safe. Each item is checked by the KMS against its
+// own records; the codec checks only the sizes, so a malformed envelope is that item's refusal. Answered in Response
+// field 49 with an UnwrapDeksResult, in a SECRET_BODY frame when at least one item carries a DEK.
+message UnwrapDeks {
+  bytes domain = 1;                       // KeyDomain, 50 bytes; a purpose bound to a security domain (object-record)
+  repeated UnwrapItem items = 2;          // 1 .. 64
+}
+
+message UnwrapItem {
+  bytes bep = 1;                          // 16-byte BucketEncryptionProfileId the client names
+  bytes key_context = 2;                  // KEY_CONTEXT value, 40 bytes (§3.7.1)
+  bytes wrapped_dek_value = 3;            // WRAPPED_DEK value, 1 .. 512 bytes
+  bytes record_id = 4;                    // 16-byte RecordId (for the KMS audit record)
+}
+
+message UnwrapDeksResult {
+  repeated UnwrappedDek items = 1;        // one per request item, in order
+}
+
+message UnwrappedDek {
+  oneof outcome {
+    bytes dek = 1;                        // 32 bytes
+    uint32 status = 2;                    // the item's KeyStatus, never OK
+  }
 }
 
 // The answer to AcquireLease and RenewLease (§3.11.1 field table, in order).
@@ -74,6 +128,7 @@ message LeaseGrant {
   uint64 policy_generation = 11;          // SEAM-02 KeyPolicyGeneration, never 0
   uint64 revocation_seq = 12;             // authority-wide, at issue
   uint32 version_state = 13;              // 1 Active, 2 DecryptOnly
-  Material material = 14;                 // present iff mode is leased-working-key
+  Material material = 14;                 // present iff mode is leased-working-key (working_key), or a DekBatch in the
+                                          // IssueDekBatch answer (Response field 48)
   bytes audit_ref = 15;                   // 16-byte opaque ID of the durable KMS audit record, non-zero
 }

@@ -212,13 +212,61 @@ def acquire(**over):
             + f_varint(5, a["ttl"]) + f_str(6, a["reason"]))
 
 
-REQUEST = dict(method=0x0010, request_id=REQ, deadline=2000, trace=TRACE, scope=scope_ns(), body=acquire())
+REQUEST = dict(method=0x0010, request_id=REQ, deadline=2000, trace=TRACE, scope=scope_ns(), body=acquire(), tag=32)
 
 
 def request(**over):
     r = dict(REQUEST, **over)
     return (f_varint(1, r["method"]) + f_bytes(2, r["request_id"]) + f_varint(3, r["deadline"])
-            + f_bytes(4, r["trace"]) + f_msg(5, r["scope"]) + f_msg(32, r["body"]))
+            + f_bytes(4, r["trace"]) + f_msg(5, r["scope"]) + f_msg(r["tag"], r["body"]))
+
+
+# WP-M0-20 task 4c slice 2a: IssueDekBatch (0x0020, body field 48) and UnwrapDeks (0x0021, field 49), lease.proto.
+BEP, RECORD = b16(0x010C), b16(0x010D)
+DEK = bytes([0x4D]) * 32
+ISSUE = dict(domain=key_domain(OBJECT_RECORD, SECDOM), bep=BEP, suite=0x0202, count=2)
+
+
+def issue(**over):
+    a = dict(ISSUE, **over)
+    return f_bytes(1, a["domain"]) + f_bytes(2, a["bep"]) + f_varint(3, a["suite"]) + f_varint(4, a["count"])
+
+
+def key_context(purpose=OBJECT_RECORD, bep=BEP):
+    # SEAM-15 §3.7.1: envelope_version u16 = 1 | purpose u16 | reserved u32 | key_provider_id(16) | BEP(16)
+    return u16(1) + u16(purpose) + bytes(4) + AUTHORITY + bep
+
+
+def wrapped_dek(key_id=KEY_ID, version=1, alg=1, mode=2, wrapped=bytes([0x77]) * 40):
+    # SEAM-15 §3.7.1, §3.7.4: wrap_alg u16 | len u16 | reserved u32 | key_id(16) | key_version u64 | wrapped |
+    # sub-TLV RELEASE_MODE (0x0001, len 4, mode + 3 reserved bytes)
+    return (u16(alg) + u16(len(wrapped)) + bytes(4) + key_id + u64(version) + wrapped
+            + u16(1) + u16(4) + bytes([mode, 0, 0, 0]))
+
+
+def unwrap_item(bep=BEP, kc=None, wd=None, record=RECORD):
+    return (f_bytes(1, bep) + f_bytes(2, key_context() if kc is None else kc)
+            + f_bytes(3, wrapped_dek() if wd is None else wd) + f_bytes(4, record))
+
+
+def unwrap(domain=None, items=None):
+    items = [unwrap_item()] if items is None else items
+    return (f_bytes(1, key_domain(OBJECT_RECORD, SECDOM) if domain is None else domain)
+            + b"".join(f_msg(2, i) for i in items))
+
+
+def dek_item(dek=DEK, wd=None):
+    return f_bytes(1, dek) + f_bytes(2, wrapped_dek() if wd is None else wd)
+
+
+def batch_material(items=None, protection=1):
+    items = [dek_item(), dek_item(dek=bytes([0x4E]) * 32)] if items is None else items
+    return f_msg(2, b"".join(f_msg(1, i) for i in items)) + f_varint(4, protection)
+
+
+def unwrapped(items):
+    # each item: ("dek", bytes) or ("status", code)
+    return b"".join(f_msg(1, f_bytes(1, v) if k == "dek" else f_varint(2, v)) for k, v in items)
 
 
 def recipient(node=NODE, role=1, instance=INSTANCE, generation=4, admission=ADMISSION, spki=bytes([0x5B]) * 32):
@@ -249,8 +297,13 @@ def error_status(code=0x16000004, kind=27, retry=2, effect=1, retry_after_ms=250
             + f_varint(6, retry_after_ms))
 
 
-def response(status=0, error=None, body=None):
-    return f_varint(1, status) + f_msg(2, error) + f_msg(32, body)
+def response(status=0, error=None, body=None, tag=32):
+    return f_varint(1, status) + f_msg(2, error) + f_msg(tag, body)
+
+
+def batch_grant(**over):
+    # the IssueDekBatch answer: a pool lease (mode 2, ops WRAP, Active) whose material is a DekBatch
+    return grant(**dict(dict(mode=2, ops=WRAP, material=batch_material()), **over))
 
 
 def session_error(status=22, detail="frame refused"):
@@ -310,6 +363,14 @@ def cases():
         key=keyref(KEY_RECORD_VERIFY, SECDOM), ops=VERIFY, mode=3, material=None)), flags=END))
     add("response-refusal", resp_f(response(status=9, error=error_status()), flags=END, stream=5))
     add("session-error", err_f(session_error()))
+    # slice 2a: pool batches and remote unwraps
+    add("request-issue-dek-batch", req_f(request(method=0x0020, body=issue(), tag=48)))
+    add("request-unwrap-deks", req_f(request(method=0x0021, body=unwrap(items=[
+        unwrap_item(), unwrap_item(kc=key_context(bep=b16(0x0FFF)), wd=b"\x00", record=b16(0x010E))]), tag=49)))
+    add("response-dek-batch-grant", resp_f(response(body=batch_grant(), tag=48)))
+    add("response-unwrapped-deks", resp_f(response(body=unwrapped([("dek", DEK), ("status", 15)]), tag=49)))
+    add("response-unwrapped-deks-all-refused", resp_f(response(body=unwrapped([("status", 6)]), tag=49),
+                                                      flags=END))
 
     # ---- header refusals (CT-KEY-04) ----
     h = hello()
@@ -444,6 +505,83 @@ def cases():
     add("grant-audit-ref-zero", resp_f(response(body=grant(audit=ZERO))), "err Field(audit_ref)")
     add("session-error-status-ok", err_f(session_error(status=0)), "err Field(status)")
     add("session-error-detail-257", err_f(session_error(detail="x" * 257)), "err Field(detail)")
+
+    # ---- slice 2a: IssueDekBatch, UnwrapDeks and their answers ----
+    def issue_f(**over):
+        return req_f(request(method=0x0020, body=issue(**over), tag=48))
+
+    def unwrap_f(scope=None, **over):
+        return req_f(request(method=0x0021, scope=scope_ns() if scope is None else scope, body=unwrap(**over),
+                             tag=49))
+
+    add("issue-count-0", issue_f(count=0), "err Field(count)")
+    add("issue-count-257", issue_f(count=257), "err Field(count)")
+    add("issue-suite-none", issue_f(suite=0x0201), "err Field(suite)")
+    add("issue-suite-0", issue_f(suite=0), "err Field(suite)")
+    add("issue-suite-above-u16", issue_f(suite=0x10202), "err Field(suite)")
+    add("issue-namespace-wide-purpose", issue_f(domain=key_domain(FINGERPRINT, ZERO)), "err Field(domain)")
+    add("issue-bep-zero", issue_f(bep=ZERO), "err Field(bep)")
+    add("issue-scope-other-namespace", req_f(request(method=0x0020, scope=scope_ns(namespace=b16(0x0202)),
+                                                     body=issue(), tag=48)), "err Field(scope)")
+    add("issue-in-acquire-slot", req_f(request(method=0x0020, body=acquire(), tag=32)), "err Field(body)")
+    add("acquire-in-issue-slot", req_f(request(method=0x0010, body=issue(), tag=48)), "err Field(body)")
+    add("unwrap-no-items", unwrap_f(items=[]), "err Field(items)")
+    add("unwrap-65-items", unwrap_f(items=[unwrap_item()] * 65), "err Field(items)")
+    add("unwrap-namespace-wide-purpose", unwrap_f(domain=key_domain(FINGERPRINT, ZERO)), "err Field(domain)")
+    add("unwrap-scope-other-namespace", unwrap_f(scope=scope_ns(namespace=b16(0x0202))), "err Field(scope)")
+    add("unwrap-bep-zero", unwrap_f(items=[unwrap_item(bep=ZERO)]), "err Field(item.bep)")
+    add("unwrap-key-context-39", unwrap_f(items=[unwrap_item(kc=key_context()[:39])]),
+        "err Field(item.key_context)")
+    add("unwrap-wrapped-dek-513", unwrap_f(items=[unwrap_item(wd=bytes(513))]), "err Field(item.wrapped_dek_value)")
+    add("unwrap-record-zero", unwrap_f(items=[unwrap_item(record=ZERO)]), "err Field(item.record_id)")
+    add("batch-grant-in-lease-grant-slot", resp_f(response(body=batch_grant())), "err Field(material)")
+    add("batch-grant-leased-mode", resp_f(response(body=batch_grant(mode=1), tag=48)), "err Field(mode)")
+    add("batch-grant-unwrap-ops", resp_f(response(body=batch_grant(ops=WRAP | UNWRAP), tag=48)), "err Field(mode)")
+    add("batch-grant-decrypt-only", resp_f(response(body=batch_grant(ops=UNWRAP, version_state=2), tag=48)),
+        "err Field(mode)")
+    add("batch-grant-working-key", resp_f(response(body=batch_grant(material=material()), tag=48)),
+        "err Field(material)")
+    add("batch-grant-material-missing", resp_f(response(body=batch_grant(material=None), tag=48), flags=END),
+        "err Field(material)")
+    add("batch-grant-sealed-to-recipient", resp_f(response(body=batch_grant(
+        material=batch_material(protection=2)), tag=48)), "err Field(material_protection)")
+    add("batch-grant-no-items", resp_f(response(body=batch_grant(material=batch_material(items=[])), tag=48)),
+        "err Field(material.items)")
+    add("batch-grant-dek-31", resp_f(response(body=batch_grant(
+        material=batch_material(items=[dek_item(dek=DEK[:31])])), tag=48)), "err Field(material.item.dek)")
+    add("batch-grant-wrap-other-version", resp_f(response(body=batch_grant(
+        material=batch_material(items=[dek_item(wd=wrapped_dek(version=2))])), tag=48)),
+        "err Field(material.item.wrapped_dek_value)")
+    add("batch-grant-wrap-other-key", resp_f(response(body=batch_grant(
+        material=batch_material(items=[dek_item(wd=wrapped_dek(key_id=b16(0x0999)))])), tag=48)),
+        "err Field(material.item.wrapped_dek_value)")
+    add("batch-grant-wrap-leased-mode", resp_f(response(body=batch_grant(
+        material=batch_material(items=[dek_item(wd=wrapped_dek(mode=1))])), tag=48)),
+        "err Field(material.item.wrapped_dek_value)")
+    add("batch-grant-wrap-gcm", resp_f(response(body=batch_grant(
+        material=batch_material(items=[dek_item(wd=wrapped_dek(alg=2, wrapped=bytes([0x77]) * 60))])), tag=48)),
+        "err Field(material.item.wrapped_dek_value)")
+    add("batch-grant-wrap-undecodable", resp_f(response(body=batch_grant(
+        material=batch_material(items=[dek_item(wd=b"\x00\x01")])), tag=48)),
+        "err Field(material.item.wrapped_dek_value)")
+    add("batch-grant-without-secret-body", resp_f(response(body=batch_grant(), tag=48), flags=END),
+        "err SecretFlag")
+    add("non-canonical-duplicated-batch-dek", resp_f(response(body=batch_grant(material=batch_material(
+        items=[f_bytes(1, DEK) + f_bytes(1, DEK) + f_bytes(2, wrapped_dek())])), tag=48)), "err NotCanonical")
+    add("unwrapped-no-items", resp_f(response(body=b"", tag=49), flags=END), "err Field(items)")
+    add("unwrapped-dek-31", resp_f(response(body=unwrapped([("dek", DEK[:31])]), tag=49)), "err Field(item.dek)")
+    add("unwrapped-status-ok", resp_f(response(body=f_msg(1, key(2, 0) + b"\x00"), tag=49), flags=END),
+        "err Field(item.status)")
+    add("unwrapped-status-unknown", resp_f(response(body=unwrapped([("status", 99)]), tag=49), flags=END),
+        "err Field(item.status)")
+    add("unwrapped-outcome-missing", resp_f(response(body=f_msg(1, b""), tag=49), flags=END),
+        "err Field(item.outcome)")
+    add("unwrapped-dek-without-secret-body", resp_f(response(body=unwrapped([("dek", DEK)]), tag=49), flags=END),
+        "err SecretFlag")
+    add("unwrapped-refusals-with-secret-body", resp_f(response(body=unwrapped([("status", 6)]), tag=49)),
+        "err SecretFlag")
+    add("non-canonical-duplicated-unwrapped-dek", resp_f(response(
+        body=f_msg(1, f_bytes(1, DEK) + f_bytes(1, DEK)), tag=49)), "err NotCanonical")
     return c
 
 
