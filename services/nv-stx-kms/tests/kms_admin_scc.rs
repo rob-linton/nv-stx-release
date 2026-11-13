@@ -85,8 +85,11 @@ use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+
 use test_fixtures::{
-    Fixture, Genesis, Scratch, genesis, kek_ctx, pem, random16, test_now, write_file,
+    AdmissionFixture, Fixture, Genesis, Scratch, genesis, kek_ctx, pem, random16, test_now,
+    write_file,
 };
 
 /// Genesis with version 1 revoked: a destruction request for it passes guard 1.
@@ -259,7 +262,9 @@ struct Bed {
     signer_pkcs8: Vec<u8>,
     feed: AdmissionSigner<Ty>,
     feed_file: PathBuf,
-    /// The fixed serve flags (state, TLS, sockets).
+    /// The storage leaf's valid SEAM-13 service decision (audience `kms`): what its `kms.local` HELLO presents.
+    admission: Vec<u8>,
+    /// The fixed serve flags (state, TLS, sockets, client admission).
     base_args: Vec<OsString>,
     token: Option<InstanceToken>,
     serve: Option<Serve>,
@@ -335,6 +340,19 @@ fn bed_with(tag: &str, g: Genesis) -> Bed {
         "--supervisor-socket",
         &run.join("supervisor/kms/supervisor.sock"),
     );
+    // the kms.local client admission (SEAM-13 §3.15a signers file, this KMS's domain and cluster); before the
+    // signer-check flags, which `start` may truncate
+    let adm = AdmissionFixture::new(root.trust_domain(), *cluster.as_bytes());
+    let signers = dir.join("signers.cbor");
+    write_file(&signers, &adm.signers_file(), 0o644);
+    push("--admission-signers", &signers);
+    push("--admission-trust-domain", &root.trust_domain());
+    push("--admission-cluster-id", &hex(cluster.as_bytes()));
+    let admission = adm.service(
+        fixture.node,
+        ServiceRole::Storage,
+        leaf_spki_sha256(&signer_leaf).unwrap(),
+    );
     push("--svc-ca", &ca);
     push("--trust-domain", &root.trust_domain());
     push("--cluster-id", &hex(cluster.as_bytes()));
@@ -351,6 +369,7 @@ fn bed_with(tag: &str, g: Genesis) -> Bed {
         signer_key,
         signer_pkcs8,
         feed,
+        admission,
         base_args,
         token: None,
         serve: None,
@@ -586,7 +605,7 @@ impl Bed {
             node_id: self.node(),
             instance_id: InstanceId::from_bytes(f.instance).unwrap(),
             instance_generation: 1,
-            admission_result: b"development-admission".to_vec(),
+            admission_result: self.admission.clone(),
             node_mode: NODE_MODE_DEVELOPMENT,
             development_epoch: 1,
             software_digest: [7u8; 32],
