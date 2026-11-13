@@ -94,7 +94,7 @@ pub fn windows_layer(
     let effective =
         object_descriptor(&sd, folder.depth, None, None).map_err(WindowsRefused::Inherit)?;
     let token = token(caller, t)?;
-    // SEAM-14 INV-AUZ-24 (fail closed): a deny ACE that may name one of the caller's groups denies
+    // SEAM-14 INV-AUZ-24: (fail closed) a deny ACE that may name one of the caller's groups denies
     if let Some(dacl) = effective.dacl() {
         let foreign = dacl.aces().iter().any(|ace| {
             ace.ace_type() == ace_type::ACCESS_DENIED

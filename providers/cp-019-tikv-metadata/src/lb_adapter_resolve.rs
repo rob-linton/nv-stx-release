@@ -208,7 +208,7 @@ pub(super) fn screen_guards(ctx: &LbVerifiedContext) -> Result<(), NvStxError> {
             PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
                 return Err(error(err::ERR_MALFORMED_MESSAGE));
             }
-            // SEAM-14 §3.12: (S4.7) a GET's or HEAD's bound explicit ancestors
+            // (SEAM-14 §3.12, S4.7) a GET's or HEAD's bound explicit ancestors
             PolicyGuardKey::Folder { .. }
             | PolicyGuardKey::NsPolicy { .. }
             | PolicyGuardKey::BucketPolicy { .. }

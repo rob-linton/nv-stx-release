@@ -154,7 +154,7 @@ pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, 
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
-            // SEAM-03 §3.16 (S4.7): a new bucket has had no folder; only folder_admin's first create sets it
+            // (SEAM-03 §3.16, S4.7) a new bucket has had no folder; only folder_admin's first create sets it
             folders_ever: false,
         },
         document: PolicyDocument {

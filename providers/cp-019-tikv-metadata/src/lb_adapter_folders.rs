@@ -191,7 +191,7 @@ async fn caller_mapping<P: PolicySnapshot>(
         .encode_in(scope)
         .map_err(|_| malformed())?;
     let row = read_record::<SidLookup, _>(snap, sid_key).await?;
-    // SEAM-14 INV-AUZ-26 / CT-AUZ-24: a SID row naming another subject, or Retired, confers nothing (cp-018 decides)
+    // SEAM-14 INV-AUZ-26: (CT-AUZ-24) a SID row naming another subject, or Retired, confers nothing (cp-018 decides)
     let sid_row = match row {
         None => SidRowState::Absent,
         Some(r) if !r.names(SubjectKind::Principal, &principal) => SidRowState::OtherSubject,

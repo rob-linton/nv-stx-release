@@ -696,7 +696,7 @@ impl PolicyCache {
         let Some(id) = answer.bucket.as_ref().map(|b| b.bucket) else {
             return;
         };
-        // SEAM-14 INV-AUZ-29 (S4.7): only an answer with bucket_has_folders == false is ever cached
+        // SEAM-14 INV-AUZ-29: (S4.7) only an answer with bucket_has_folders == false is ever cached
         if answer.bucket_has_folders {
             return;
         }
@@ -726,7 +726,7 @@ impl PolicyCache {
             self.refresh_failed(r);
             return false;
         }
-        // SEAM-14 INV-AUZ-29 (S4.7): never a folder bucket's answer in the cache, also not by a refresh
+        // SEAM-14 INV-AUZ-29: (S4.7) never a folder bucket's answer in the cache, also not by a refresh
         if answer.bucket_has_folders {
             let mut slots = self.slots();
             if slots
@@ -1159,11 +1159,11 @@ fn windows_layer(
     snapshot: &PolicyGuardSet,
     decision: &nv_stx_auth::decision::AuthzDecision,
 ) -> Result<Option<(PolicyGuardSet, nv_stx_auth::decision::AuthzDecision)>, ErrorCode> {
-    // SEAM-14 §3.10: bucket_has_folders false is WindowsLayer::NotApplicable, with nothing more read
+    // (SEAM-14 §3.10) bucket_has_folders false is WindowsLayer::NotApplicable, with nothing more read
     if !answer.bucket_has_folders {
         return Ok(None);
     }
-    // SEAM-14 §3.14: in a bucket with folders the decision never rests on a partial ancestor set: a key with more
+    // (SEAM-14 §3.14) in a bucket with folders the decision never rests on a partial ancestor set: a key with more
     // candidates than one read names is refused (rendered as the evaluator's deny), never decided without them
     if w.too_long {
         tracing::debug!(
@@ -1258,7 +1258,7 @@ fn windows_layer(
             Ok(Some((s, bound)))
         }
         _ => {
-            // SEAM-14 §3.15: a guard set over its bound (32 pairs) is never cut short: the request is denied
+            // (SEAM-14 §3.15) a guard set over its bound (32 pairs) is never cut short: the request is denied
             tracing::warn!(
                 folders = present.len(),
                 "authz: a read under more Present folders than one guard set binds; denied"

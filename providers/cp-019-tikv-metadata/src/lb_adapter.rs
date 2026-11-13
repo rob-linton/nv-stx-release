@@ -1921,7 +1921,7 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
             }
         }
         PolicyGuardKey::TenantMirror => present(stand_ins.tenant_mirror(scope)),
-        // SEAM-14 §3.12: (S4.7) a folder's own guard, the FolderSecurity 0x40 row's guard_generation; no record is
+        // (SEAM-14 §3.12, S4.7) a folder's own guard, the FolderSecurity 0x40 row's guard_generation; no record is
         // `Absent` (the folder was deleted, or never existed), which a re-read of a bound pair takes as moved, never as
         // a generation
         PolicyGuardKey::Folder { bucket, prefix } => {

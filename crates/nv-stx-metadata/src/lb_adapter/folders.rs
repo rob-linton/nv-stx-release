@@ -79,7 +79,7 @@ impl FolderChain {
         for (i, b) in key.iter().enumerate() {
             // a strict prefix: the separator is not the key's own last byte
             if *b == FOLDER_SEPARATOR && i < last {
-                // SEAM-14 §3.14: the decision never rests on a partial ancestor set
+                // (SEAM-14 §3.14) the decision never rests on a partial ancestor set
                 if lengths.len() == FOLDER_PREFIXES_MAX {
                     return Err(ChainTooLong);
                 }
