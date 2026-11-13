@@ -23,6 +23,8 @@ pub enum NameKind {
     BucketName,
     /// A capability identifier: `[a-z][a-z0-9.-]{0,62}` (SEAM-02 §3.12).
     CapabilityId,
+    /// A tenant name outside the SEAM-02 §3.3 `TenantName` rule.
+    TenantName,
 }
 
 impl fmt::Display for NameKind {
@@ -35,7 +37,52 @@ impl fmt::Display for NameKind {
             Self::ObjectKey => f.write_str("object key"),
             Self::BucketName => f.write_str("bucket name"),
             Self::CapabilityId => f.write_str("capability identifier"),
+            Self::TenantName => f.write_str("tenant name"),
         }
+    }
+}
+
+/// A tenant name (SEAM-02 §3.3 `TenantName`): 1-63 bytes, `[a-z0-9]` at both ends and `[a-z0-9-]` inside, no `--` at
+/// positions 3-4 (refuses `xn--` punycode), not all digits. Lowercase only, so one name has one spelling: an
+/// uppercase letter is refused, never folded, and the accepted bytes are the canonical form that TenantRecord `0x01`
+/// field 5 and the TenantNameIndex `0x02` key store (P9 9b-3). Customer data: no `Display`, and a redacted `Debug`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TenantName(Box<str>);
+
+impl TenantName {
+    /// A tenant name, checked against the §3.3 rule. A pure function with no locale or Unicode tables, so every caller
+    /// gets the same verdict.
+    ///
+    /// # Errors
+    /// `InvalidName { kind: TenantName }`.
+    pub fn parse(name: &str) -> Result<Self, DomainError> {
+        let b = name.as_bytes();
+        let alnum = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let ok = (1..=63).contains(&b.len())
+            && b.iter().all(|c| alnum(c) || *c == b'-')
+            && b.first().is_some_and(alnum)
+            && b.last().is_some_and(alnum)
+            && b.get(2..4) != Some(b"--".as_slice())
+            && !b.iter().all(u8::is_ascii_digit);
+        if ok {
+            Ok(Self(name.into()))
+        } else {
+            Err(DomainError::InvalidName {
+                kind: NameKind::TenantName,
+            })
+        }
+    }
+
+    /// The canonical name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for TenantName {
+    // SEAM-02 INV-DM-34: names are customer data; only the length is rendered
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TenantName(<{} bytes>)", self.0.len())
     }
 }
 

@@ -149,6 +149,7 @@ fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
         root_principal: root.to_vec(),
         state,
         state_generation: 4,
+        name: "acme".into(),
     };
     plant_admin(mem, tenant_key(tenant), &record, tenant);
 }

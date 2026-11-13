@@ -3,8 +3,8 @@
 //! `schemas/records/md/tenant-record.v1.proto` (`schema_id` 0x0332).
 //!
 //! Keyed `(AdminScope Tenant(tenant_id), 0x01)` with an empty tuple ([`crate::authority::TenantRecordKey`]). Fields:
-//! 1 `tenant_id` (equal to the key's tenant, R9), 2 `root_principal`, 3 `state`, 4 `state_generation`. Field 5 is
-//! reserved for `name` (TenantName, P9 9b-3, nv-stx2 appends it) and 6..15 for the SEAM-14 root-transfer fields.
+//! 1 `tenant_id` (equal to the key's tenant, R9), 2 `root_principal`, 3 `state`, 4 `state_generation`, 5 `name` (the
+//! SEAM-02 §3.3 TenantName, canonical, required; P9 9b-3). 6..15 are reserved for the SEAM-14 root-transfer fields.
 //! Decoded strictly ([`Body::check`]); read only here (the namespace security-profile update's owner check, CP-019
 //! `namespace_profile`). The data plane never reads it (SEAM-14 §3.3 L245).
 
@@ -23,8 +23,8 @@ pub const TENANT_SUSPENDED: u32 = 2;
 /// Tenant state `Deleted`.
 pub const TENANT_DELETED: u32 = 3;
 
-/// TenantRecord `0x01` body: SEAM-14 §3.3 TenantRecord (minimal subset). Field 5 is reserved for `name`, 6..15 for the
-/// SEAM-14 root-transfer fields.
+/// TenantRecord `0x01` body: SEAM-14 §3.3 TenantRecord (minimal subset) with its `name` (field 5, P9 9b-3); 6..15 are
+/// reserved for the SEAM-14 root-transfer fields.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TenantRecord {
     /// 16 B TenantId, non-zero; equal to the key's tenant.
@@ -39,6 +39,9 @@ pub struct TenantRecord {
     /// Non-zero; bumped on every state change and root transfer.
     #[prost(uint64, tag = "4")]
     pub state_generation: u64,
+    /// SEAM-02 §3.3 TenantName, the canonical bytes (P9 9b-3): the same bytes the TenantNameIndex `0x02` key holds.
+    #[prost(string, tag = "5")]
+    pub name: String,
 }
 
 impl Body for TenantRecord {
@@ -61,6 +64,10 @@ impl Body for TenantRecord {
         if self.state_generation == 0 {
             return Err(bad("tenant state_generation is 0"));
         }
+        // P9 9b-3: field 5 is required and canonical (SEAM-02 §3.3; no writer predates it)
+        if nv_stx_types::name::TenantName::parse(&self.name).is_err() {
+            return Err(bad("tenant name is outside the SEAM-02 TenantName rule"));
+        }
         Ok(())
     }
 }
@@ -77,6 +84,7 @@ mod tests {
             root_principal: vec![0xa1; 16],
             state: TENANT_ACTIVE,
             state_generation: 3,
+            name: "acme".into(),
         }
     }
 
@@ -112,6 +120,19 @@ mod tests {
                 state_generation: 0,
                 ..ok()
             },
+            // P9 9b-3: the name is required and canonical; uppercase is refused, never folded
+            TenantRecord {
+                name: String::new(),
+                ..ok()
+            },
+            TenantRecord {
+                name: "Acme".into(),
+                ..ok()
+            },
+            TenantRecord {
+                name: "xn--acme".into(),
+                ..ok()
+            },
         ];
         for r in bads {
             assert!(encode_body(&r).is_err(), "{r:?}");
@@ -125,7 +146,8 @@ mod tests {
         swapped.extend([0xa1; 16]);
         swapped.extend([0x0a, 16]);
         swapped.extend([0x61; 16]);
-        swapped.extend([0x18, 1, 0x20, 3]);
+        swapped.extend([0x18, 1, 0x20, 3, 0x2a, 4]);
+        swapped.extend(*b"acme");
         assert_ne!(swapped, canonical);
         assert!(decode_body::<TenantRecord>(&swapped).is_err());
     }
