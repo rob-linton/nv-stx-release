@@ -499,6 +499,7 @@ fn s625f_condition_3_a_job_under_the_grant_equals_one_under_a_live_context() {
         90_000_000
     }
     let input = JobInput {
+        binding: None,
         hook: "object.committed",
         partition: P,
         order: 1,
