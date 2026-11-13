@@ -1041,26 +1041,10 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
     })
 }
 
-/// `[identity.feed]` as written.
+/// `[identity.feed]` as written: nv-stx-config's one shape (WP-D3-17 L2b, the SEAM-19 key owner's condition 1: storage,
+/// the lb and the agent share its type and its validation).
 #[cfg(feature = "bed-file-identity")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeedValues {
-    voters: Vec<VoterValues>,
-    cluster_id: String,
-    #[serde(default)]
-    max_staleness_s: Option<u64>,
-}
-
-/// One `[[identity.feed.voters]]` entry as written.
-#[cfg(feature = "bed-file-identity")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VoterValues {
-    member_id: String,
-    node: String,
-    addr: String,
-}
+use nv_stx_config::bootstrap::FeedValues;
 
 /// One verifier member storage reads the feed from (SEAM-13 §3.3 item 8, r11; XO ruling D2 of 9 Nov 2026: a
 /// configured list until SEAM-12 names the member-endpoint source).
@@ -1076,9 +1060,10 @@ pub(crate) struct FeedVoterConfig {
 }
 
 /// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
-/// and refuses, at its HELLO gate, an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) and any new session while
-/// the feed is stale (`ID_REVOCATION_FEED_STALE`, SEAM-13 §3.16 rule 3). Keys `identity.feed.*` and
-/// `identity.max_clock_skew_s` (SEAM-19 rows owed in the docs PR).
+/// and refuses an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) at its HELLO gate and, WP-D3-17 L2b, on every
+/// Dispatch of an established session. `max_staleness_s` is the stale alert's threshold (L2b, operator ruling q122):
+/// a stale feed raises the alert and refuses nothing. Keys `identity.feed.*` and `identity.max_clock_skew_s` (SEAM-19
+/// rows owed in the docs PR).
 #[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedConfig {
@@ -1092,26 +1077,7 @@ pub(crate) struct FeedConfig {
     pub(crate) max_skew_ms: u64,
 }
 
-/// SEAM-13 §3.25 defaults.
-#[cfg(feature = "bed-file-identity")]
-const FEED_MAX_STALENESS_S: u64 = 120;
-#[cfg(feature = "bed-file-identity")]
-const MAX_CLOCK_SKEW_S: u64 = 300;
-
-/// Exactly 32 hex digits.
-#[cfg(feature = "bed-file-identity")]
-fn hex16(s: &str) -> Option<[u8; 16]> {
-    let b = s.as_bytes();
-    if b.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (o, pair) in out.iter_mut().zip(b.as_chunks::<2>().0) {
-        *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
-}
-
+/// `[identity.feed]` through nv-stx-config's one validation ([`FeedValues::validate`]); `None` when absent.
 #[cfg(feature = "bed-file-identity")]
 fn feed_config(
     f: Option<&FeedValues>,
@@ -1120,53 +1086,22 @@ fn feed_config(
     let Some(f) = f else {
         return Ok(None);
     };
-    if f.voters.is_empty() || f.voters.len() > nv_stx_identity::revocation::MAX_MEMBER_KEYS {
-        return Err(field(
-            "identity.feed.voters",
-            "must name 1 to 16 verifier members",
-        ));
-    }
-    let mut voters: Vec<FeedVoterConfig> = Vec::with_capacity(f.voters.len());
-    for v in &f.voters {
-        let addr: SocketAddr = v
-            .addr
-            .parse()
-            .map_err(|_| field("identity.feed.voters.addr", "must be an IP:port literal"))?;
-        // SEAM-12 INV-NET-01: a named destination only
-        if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
-            return Err(field(
-                "identity.feed.voters.addr",
-                "must name a unicast address and a port 1-65535",
-            ));
-        }
-        let member_id = hex16(&v.member_id)
-            .ok_or_else(|| field("identity.feed.voters.member_id", "must be 32 hex digits"))?;
-        let node = NodeId::parse_text(&v.node)
-            .map_err(|_| field("identity.feed.voters.node", "must be a NodeId"))?;
-        if voters.iter().any(|w| w.member_id == member_id) {
-            return Err(field("identity.feed.voters", "a member named twice"));
-        }
-        voters.push(FeedVoterConfig {
-            member_id,
-            node,
-            addr,
-        });
-    }
-    let cluster_id = hex16(&f.cluster_id)
-        .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
-    let staleness = f.max_staleness_s.unwrap_or(FEED_MAX_STALENESS_S);
-    if !(1..=3600).contains(&staleness) {
-        return Err(field("identity.feed.max_staleness_s", "1 to 3600"));
-    }
-    let skew = skew.unwrap_or(MAX_CLOCK_SKEW_S);
-    if skew > 3600 {
-        return Err(field("identity.max_clock_skew_s", "0 to 3600"));
-    }
+    // SEAM-13 INV-ID-10: (WP-D3-17 L2b, the SEAM-19 key owner's conditions 1 and 3) one parser, and a threshold at or
+    // past TTL_MAX refused here
+    let v = f.validate(skew).map_err(|r| field(r.path, r.reason))?;
     Ok(Some(FeedConfig {
-        voters,
-        cluster_id,
-        max_staleness_ms: staleness * 1000,
-        max_skew_ms: skew * 1000,
+        voters: v
+            .voters
+            .into_iter()
+            .map(|w| FeedVoterConfig {
+                member_id: w.member_id,
+                node: w.node,
+                addr: w.addr,
+            })
+            .collect(),
+        cluster_id: v.cluster_id,
+        max_staleness_ms: v.max_staleness_s.saturating_mul(1000),
+        max_skew_ms: v.max_clock_skew_s.saturating_mul(1000),
     }))
 }
 

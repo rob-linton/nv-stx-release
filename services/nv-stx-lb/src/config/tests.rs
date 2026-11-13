@@ -568,6 +568,60 @@ fn the_bed_build_refuses_the_store_beside_the_files() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 
+/// WP-D3-17 L2b: the lb's `[identity.feed]`, in nv-stx-config's one shape and validation (the SEAM-19 key owner's
+/// conditions 1 and 3). ALLOW: a feed with one voter parses, defaults applied; absent is no feed. DENY: a threshold at
+/// TTL_MAX (259200 s) is refused by its own reason, an unknown key in the table is refused.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn l2b_the_bed_build_takes_the_feed_and_refuses_a_threshold_at_ttl_max() {
+    let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16])
+        .expect("node")
+        .to_text();
+    let with_feed = |tag: &str, staleness: Option<u64>| {
+        let mut v = values(tag);
+        v["identity"]["feed"] = json!({
+            "cluster_id": "c1".repeat(16),
+            "voters": [{ "member_id": "4d".repeat(16), "node": node, "addr": "10.0.0.9:7470" }],
+        });
+        if let Some(s) = staleness {
+            v["identity"]["feed"]["max_staleness_s"] = json!(s);
+        }
+        v
+    };
+    // ALLOW
+    let c = parse_mapped(&file(values("no-feed"), ROLE)).expect("valid");
+    assert!(c.identity_feed.is_none());
+    let c = parse_mapped(&file(with_feed("feed", None), ROLE)).expect("valid");
+    let f = c.identity_feed.expect("the feed");
+    assert_eq!(
+        (
+            f.cluster_id,
+            f.voters.len(),
+            f.max_staleness_s,
+            f.max_clock_skew_s
+        ),
+        ([0xc1; 16], 1, 120, 300)
+    );
+    // DENY
+    assert_eq!(
+        refused(with_feed(
+            "ttl",
+            Some(nv_stx_config::bootstrap::SERVICE_TTL_MAX_S)
+        )),
+        LbConfigError::Field {
+            key: "identity.feed.max_staleness_s",
+            rule: "must be below the service decision TTL_MAX"
+        }
+    );
+    let mut v = with_feed("unknown", None);
+    v["identity"]["feed"]["refuse_when_stale"] = json!(true);
+    assert_ne!(
+        parse_mapped(&file(v, ROLE)).map(|c| c.identity_feed.is_some()),
+        Ok(true),
+        "a key outside the one shape never parses"
+    );
+}
+
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn a_production_build_refuses_the_file_identity() {

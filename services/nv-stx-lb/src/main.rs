@@ -415,6 +415,9 @@ struct Loaded {
     /// The S3 front end's inputs.
     #[cfg(feature = "provider-cp-021")]
     front: FrontInputs,
+    /// WP-D3-17 L2b: the revocation feed's client over `[identity.feed]` (a bed build with the table); its alert is the
+    /// `STATUS=` line's readiness reasons ([`StatusLine`]).
+    feed: Option<std::sync::Arc<session::LbFeed>>,
 }
 
 /// [`serve::Inputs`] or the start's exit: 78 for a configuration refusal, 70 for an internal one.
@@ -438,7 +441,13 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
     // E4b: one set of inputs per storage target (node)
-    let targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
+    let mut targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
+    // WP-D3-17 L2b (SEAM-13 INV-ID-10): the feed starts before any HELLO, so every session checks storage's decision
+    // against it; a stale feed is an alert, never a refusal
+    let feed = match &cfg.identity_feed {
+        Some(f) => Some(session::start_feed(&id, &mut targets, f).map_err(|e| config_refused(&e))?),
+        None => None,
+    };
     let listener = listener_inputs(serve::Inputs::load(cfg, id.admission_ref.service.node))?;
     Ok(Loaded {
         id,
@@ -446,6 +455,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
+        feed,
     })
 }
 
@@ -532,6 +542,8 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
+        // a product build runs no feed yet (the bed-only `[identity.feed]`)
+        feed: None,
     })
 }
 
@@ -699,6 +711,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
+        feed,
     } = match load(cfg, start) {
         Ok(l) => l,
         Err(code) => return code,
@@ -856,6 +869,10 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 return EXIT_SOFTWARE;
             }
         }
+        // WP-D3-17 L2b: the STATUS= line from here on, with the feed's readiness reasons (q122: an alert, never a
+        // refusal); a never-read feed is stale, so a start before the first apply says so at once
+        let status = StatusLine::new(&notifier);
+        let feed_watch = watch_feed(&status, feed.clone());
         // The accept loop never ends by itself: when the session ends (a stop or a loss), the select drops it, which
         // closes lb.s3 and every connection
         let stop = async {
@@ -977,7 +994,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // end and the lb never exits for a storage that stays away. They back off from SESSION_RETRY to
             // SESSION_RETRY_MAX; past SESSION_DEGRADED_AFTER the lb reports itself degraded (`STATUS=`, one ERROR) and
             // lb.s3 stays open, answering 503, until the session forms again. A stop still ends the lb (exit 0).
-            let note = &notifier;
+            let note = &status;
+            let own_feed = feed.clone();
             let supervise = async move {
                 let mut degraded = false;
                 // marks session `j`'s places lost (its exec place, its META place, or both when shared)
@@ -1020,6 +1038,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                                     // every session is re-formed on the refreshed decision (below)
                                     cur = n;
                                     stale.fill(true);
+                                    // WP-D3-17 L2b (the SEAM-19 key owner's condition 3): the refreshed decision's
+                                    // lifetime against the threshold
+                                    if let Some(f) = &own_feed {
+                                        f.check_lifetime(cur.issued_at_ms, cur.not_after_ms);
+                                    }
                                 }
                                 None => refreshing = false,
                             }
@@ -1120,7 +1143,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                                 "storage session not re-established: lb degraded, lb.s3 stays open and answers 503 \
                                  (Retry-After) while the session is retried"
                             );
-                            notify_status(note, "degraded: storage session down, lb.s3 answers 503 while it is re-established");
+                            note.set_degraded(true);
                         }
                         tokio::select! {
                             () = tokio::time::sleep(wait) => {}
@@ -1157,7 +1180,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     if degraded {
                         degraded = false;
                         tracing::info!(session = i, "lb no longer degraded: storage session re-established");
-                        notify_status(note, "serving");
+                        note.set_degraded(false);
                     }
                 }
             };
@@ -1167,12 +1190,13 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
             let h = {
-                tokio::pin!(supervise, serving, stop_all);
+                tokio::pin!(supervise, serving, stop_all, feed_watch);
                 let mut stopping = false;
                 loop {
                     tokio::select! {
                         h = &mut supervise => break h,
                         never = &mut serving => match never {},
+                        never = &mut feed_watch => match never {},
                         () = &mut stop_all, if !stopping => stopping = true,
                     }
                 }
@@ -1196,6 +1220,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             tokio::select! {
                 h = session::hold(ready, stop) => h,
                 never = serving => match never {},
+                never = feed_watch => match never {},
             }
         };
         match held {
@@ -1221,10 +1246,85 @@ fn notify_stopping(n: &nv_stx_runtime::notify::Notifier) {
 }
 
 /// `STATUS=` (SEAM-19 §3.12): the supervisor's view of a running lb (q81: degraded while a storage session is down).
-#[cfg(feature = "provider-cp-021")]
 fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
     if let Err(e) = n.status(status) {
         tracing::warn!(error = %e, "STATUS= cannot be sent");
+    }
+}
+
+/// The running lb's `STATUS=` line: "serving" or (q81) degraded, then (WP-D3-17 L2b) the revocation feed's readiness
+/// reasons. Display only, as on nv-stx-storage, until roles report readiness to the agent (WP-M0-08 task 5); the feed
+/// watch's WARN carries the same alert in the log.
+struct StatusLine<'a> {
+    note: &'a nv_stx_runtime::notify::Notifier,
+    degraded: std::cell::Cell<bool>,
+    reasons: std::cell::RefCell<Vec<&'static str>>,
+}
+
+impl<'a> StatusLine<'a> {
+    fn new(note: &'a nv_stx_runtime::notify::Notifier) -> Self {
+        Self {
+            note,
+            degraded: std::cell::Cell::new(false),
+            reasons: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// q81: degraded while a storage session is down, or serving again.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(dead_code, reason = "only CP-021 re-establishes a lost session")
+    )]
+    fn set_degraded(&self, degraded: bool) {
+        self.degraded.set(degraded);
+        self.send();
+    }
+
+    /// The feed's reasons now; the line is resent only when they changed.
+    fn set_reasons(&self, reasons: Vec<&'static str>) {
+        if *self.reasons.borrow() == reasons {
+            return;
+        }
+        *self.reasons.borrow_mut() = reasons;
+        self.send();
+    }
+
+    fn send(&self) {
+        notify_status(
+            self.note,
+            &status_text(self.degraded.get(), &self.reasons.borrow()),
+        );
+    }
+}
+
+/// The `STATUS=` text of [`StatusLine`].
+fn status_text(degraded: bool, reasons: &[&'static str]) -> String {
+    let base = if degraded {
+        "degraded: storage session down, lb.s3 answers 503 while it is re-established"
+    } else {
+        "serving"
+    };
+    if reasons.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}; readiness reasons: {}", reasons.join(", "))
+    }
+}
+
+/// WP-D3-17 L2b: the feed's readiness reasons onto `status`, read every
+/// [`nv_stx_identity::revocation::watch::WATCH_TICK`]; never ends (pending without a feed).
+async fn watch_feed(
+    status: &StatusLine<'_>,
+    feed: Option<std::sync::Arc<session::LbFeed>>,
+) -> std::convert::Infallible {
+    let Some(feed) = feed else {
+        return std::future::pending().await;
+    };
+    let mut tick = tokio::time::interval(nv_stx_identity::revocation::watch::WATCH_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        status.set_reasons(feed.reasons());
     }
 }
 
@@ -1588,6 +1688,37 @@ fn cuobject_provider(
     #[cfg(not(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma")))]
     let _ = cfg;
     Ok((adapter, None, None))
+}
+
+/// WP-D3-17 L2b: the `STATUS=` line names the feed's readiness reasons beside "serving" or degraded, and drops them
+/// when the feed recovers.
+#[cfg(test)]
+mod status_line {
+    use super::status_text;
+    use nv_stx_identity::revocation::watch::{
+        FEED_STALE_REASON, STALENESS_NOT_BELOW_LIFETIME_REASON,
+    };
+
+    #[test]
+    fn the_status_line_names_the_feed_reasons_and_drops_them_on_recovery() {
+        assert_eq!(status_text(false, &[]), "serving");
+        assert_eq!(
+            status_text(false, &[FEED_STALE_REASON]),
+            "serving; readiness reasons: revocation_feed_stale"
+        );
+        assert_eq!(
+            status_text(
+                true,
+                &[FEED_STALE_REASON, STALENESS_NOT_BELOW_LIFETIME_REASON]
+            ),
+            "degraded: storage session down, lb.s3 answers 503 while it is re-established; readiness reasons: \
+             revocation_feed_stale, revocation_feed_staleness_not_below_admission_lifetime"
+        );
+        assert_eq!(
+            status_text(true, &[]),
+            "degraded: storage session down, lb.s3 answers 503 while it is re-established"
+        );
+    }
 }
 
 /// The META-only sessions: how many beside a pool, and where a re-established session goes.

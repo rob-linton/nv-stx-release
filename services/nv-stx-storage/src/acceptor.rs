@@ -85,10 +85,11 @@ use nv_stx_net::proc_ids::{self, ProcessIds};
 #[cfg(feature = "bed-file-identity")]
 use crate::config::{FeedConfig, IdentityFiles};
 use crate::config::{IdentityStore, KeyFileFacts, TopologyValues, check_key_facts};
-use crate::own_admission::{self, FeedChecked, verify_with_feed};
+use crate::own_admission::{self, verify_with_feed};
 use nv_stx_identity::revocation::client::FeedClient;
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedVoter};
+use nv_stx_identity::revocation::watch::{self, RevocationCheck};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40 on
 /// the card, so the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare. q114
@@ -470,10 +471,45 @@ impl HeldDecision {
     }
 }
 
-/// The running feed client and its rule 3 bound.
-struct BedFeed {
+/// The running feed client and its rule 3 bound (WP-D3-17 L2b: the stale alert's threshold, never a refusal).
+pub(crate) struct BedFeed {
     client: FeedClient,
     max_staleness_ms: u64,
+    /// The SEAM-19 key owner's condition 3: the last own decision loaded or refreshed lives no longer than the threshold.
+    lifetime_short: AtomicBool,
+}
+
+impl BedFeed {
+    /// The readiness reasons the feed adds now (WP-D3-17 L2b): the stale alert, and the lifetime check's.
+    fn reasons(&self) -> Vec<&'static str> {
+        let mut r = Vec::new();
+        if self.client.is_stale() {
+            r.push(watch::FEED_STALE_REASON);
+        }
+        if self.lifetime_short.load(Ordering::Relaxed) {
+            r.push(watch::STALENESS_NOT_BELOW_LIFETIME_REASON);
+        }
+        r
+    }
+
+    /// The lifetime check (the SEAM-19 key owner's condition 3) on an own decision just loaded or refreshed.
+    fn check_lifetime(&self, issued_at_ms: u64, not_after_ms: u64) {
+        let short =
+            watch::check_lifetime(self.max_staleness_ms, issued_at_ms, not_after_ms).is_some();
+        self.lifetime_short.store(short, Ordering::Relaxed);
+    }
+}
+
+/// WP-D3-17 L2b: the `STATUS=` part naming the revocation feed's readiness reasons (`revocation_feed_stale`, the lifetime
+/// check's), empty when there are none or no feed runs. Display only, like the rest of storage's `STATUS=` until the
+/// supervisor channel carries role readiness (WP-M0-08 task 5).
+pub(crate) fn feed_status(feed: Option<&BedFeed>) -> String {
+    let r = feed.map(BedFeed::reasons).unwrap_or_default();
+    if r.is_empty() {
+        String::new()
+    } else {
+        format!("; readiness reasons: {}", r.join(", "))
+    }
 }
 
 /// The feed client's clock: [`bed_system_clock`], the named bed stand-in for SEAM-06 trusted time (SEAM-13 §3.15a's
@@ -540,16 +576,14 @@ impl OwnAdmission {
                 now_ms,
                 own_admission::Revocation::NotConfigured,
             ),
-            // SEAM-13 INV-ID-10: the configured feed's view, on the same clock reading (fail closed when stale)
+            // SEAM-13 INV-ID-10: the configured feed's applied entries (its own node or decision revoked refuses); a
+            // stale feed is the watch's alert, never a refusal here (WP-D3-17 L2b)
             Some(f) => f.client.with_view(|view| {
                 own_admission::admitted_at(
                     &current.bytes,
                     &inputs,
                     now_ms,
-                    own_admission::Revocation::Feed {
-                        view,
-                        max_staleness_ms: f.max_staleness_ms,
-                    },
+                    own_admission::Revocation::Feed { view },
                 )
             }),
         };
@@ -974,8 +1008,10 @@ impl Identity {
     /// item 8 restart read over `identity.feed.voters` (XO rulings D1-D3 of 9 Nov 2026): each voter is read at its own
     /// address under a server check naming its node, and under its own key from the signers file. The voters must name
     /// exactly the signers file's members, so n is the bundle's. From then on [`verify_lb`] refuses a revoked lb
-    /// decision and, while the feed is stale (until the read completes included), every new session. Time is
-    /// [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    /// decision at HELLO and [`ExecAdmission::check`] on every Dispatch of a Ready session. WP-D3-17 L2b (operator
+    /// ruling q122): a stale feed, the restart read not complete included, refuses nothing; it is the watch's alert
+    /// (WARN, readiness reason `revocation_feed_stale` in `STATUS=`, the age gauge). Time is [`bed_feed_clock`] (no
+    /// SEAM-06 trusted time on a bed).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
         // the bed's signers file names one key set for decisions and the feed alike (SEAM-13 §3.15a)
@@ -1017,7 +1053,8 @@ impl Identity {
                 tls,
             });
         }
-        let client = FeedClient::spawn(FeedClientConfig {
+        // WP-D3-17 L2b: with the stale alert (q122)
+        let client = FeedClient::spawn_alerting(FeedClientConfig {
             voters,
             trust_domain: self.peers.trust_domain.clone(),
             cluster_id: cfg.cluster_id,
@@ -1033,11 +1070,22 @@ impl Identity {
             clock = "system-bed",
             "storage revocation feed client started"
         );
-        self.feed = Some(Arc::new(BedFeed {
+        let feed = BedFeed {
             client,
             max_staleness_ms: cfg.max_staleness_ms,
-        }));
+            lifetime_short: AtomicBool::new(false),
+        };
+        // the SEAM-19 key owner's condition 3: the own decision held at start
+        let own = self.held.current();
+        feed.check_lifetime(own.issued_at_ms, own.not_after_ms);
+        self.feed = Some(Arc::new(feed));
         Ok(())
+    }
+
+    /// WP-D3-17 L2b: the running revocation feed, for the readiness reasons in `STATUS=` ([`feed_status`]).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn feed(&self) -> Option<Arc<BedFeed>> {
+        self.feed.clone()
     }
 
     /// Storage's own admission probe ([`OwnAdmission`]) over the decision loaded here and, when it runs, the feed;
@@ -1096,6 +1144,10 @@ impl Identity {
             Ok(d) => {
                 let generation = d.generation;
                 let not_after_ms = d.not_after_ms;
+                // the SEAM-19 key owner's condition 3, on every refresh
+                if let Some(f) = &self.feed {
+                    f.check_lifetime(d.issued_at_ms, not_after_ms);
+                }
                 self.held.swap(d);
                 tracing::info!(
                     generation,
@@ -1221,18 +1273,14 @@ impl Identity {
         };
         match &self.feed {
             None => verify_decision(admission_result, &ctx).map_err(|e| e.code()),
-            // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and
-            // only while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a
-            // session already Ready is never re-checked here, so it continues)
+            // S4.17 (a1), WP-D3-17 L2b: with a feed, the decision is also checked against every entry it applied
+            // (ID_ADMISSION_REVOKED), whatever its age: a stale feed is an alert (the watch's WARN, readiness reason
+            // and gauge), never a refusal; a session already Ready is held to the same entries per Dispatch
+            // (`ExecAdmission::check`)
             Some(f) => f
                 .client
-                .with_view(|view| {
-                    verify_with_feed(view, f.max_staleness_ms, now_ms, admission_result, &ctx)
-                })
-                .map_err(|e| match e {
-                    FeedChecked::Stale => IdCode::RevocationFeedStale,
-                    FeedChecked::Refused(e) => e.code(),
-                }),
+                .with_view(|view| verify_with_feed(view, admission_result, &ctx))
+                .map_err(|e| e.code()),
         }
     }
 
@@ -1829,6 +1877,10 @@ struct VerifiedLb {
     /// D9-4: what the exec arm needs of the verified lb.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     exec: LbExecPeer,
+    /// (L2b) The lb's decision's `not_after_ms`, for the per-Dispatch check.
+    not_after_ms: u64,
+    /// (L2b) The lb's verified decision, for the per-Dispatch revocation check (with a feed).
+    decision: nv_stx_identity::decision::AdmissionDecision,
 }
 
 /// D9-4: the lb as the exec arm sees it, every field from the HELLO checks 1-4 (SEAM-13 §3.15a).
@@ -1982,6 +2034,8 @@ fn verify_lb(vh: &ValidHello, ident: &Identity) -> Result<VerifiedLb, Refusal> {
             role: LB_ROLE,
             instance_generation: vh.instance.generation.get(),
         },
+        not_after_ms: c.not_after_ms,
+        decision: v.decision.clone(),
     })
 }
 
@@ -2656,15 +2710,22 @@ struct ReadyKeys {
     own_local: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
 }
 
-/// WP-D3-17 L2a: what every exec request of a session is held to, read in O(1): storage's own current decision's
-/// `not_after_ms` (it moves with each accepted refresh). The peer (lb) half is L2b's, with the feed watch.
+/// WP-D3-17 L2a and L2b: what every exec request of a session is held to, read in O(1) with no signature check (SEAM-13
+/// INV-ID-31): storage's own current decision's `not_after_ms` (it moves with each accepted refresh), the lb peer's
+/// decision's `not_after_ms` (the lb re-forms its sessions on a refreshed decision, L2a), and, with a feed, whether an
+/// entry the feed applied revokes the lb's decision ([`RevocationCheck`]: one atomic load while the applied set has not
+/// grown).
 #[derive(Clone)]
 pub(crate) struct ExecAdmission {
     own: Arc<HeldDecision>,
     clock: Clock,
+    /// The lb's decision's `not_after_ms`, as verified at HELLO.
+    peer_not_after_ms: u64,
+    /// The feed and the lb's verified decision, when a feed is configured.
+    peer_revocation: Option<(Arc<BedFeed>, Arc<RevocationCheck>)>,
 }
 
-/// Why an exec request was refused for an expired decision.
+/// Why an exec request was refused for an expired or revoked decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecExpired {
     /// Storage's own current decision passed its `not_after`.
@@ -2672,6 +2733,10 @@ pub(crate) enum ExecExpired {
     /// The identity's clock gave no trusted time (`product_start::synced_clock`'s 0: the kernel clock unsynchronised,
     /// its error over the bound, or the read failed), so no decision can be shown unexpired.
     NoTrustedTime,
+    /// (L2b) The lb's decision of this session passed its `not_after`.
+    Peer,
+    /// (L2b) An entry the revocation feed applied revokes the lb's decision of this session.
+    PeerRevoked,
 }
 
 impl ExecExpired {
@@ -2679,15 +2744,21 @@ impl ExecExpired {
         match self {
             Self::Own => "storage's own admission decision expired",
             Self::NoTrustedTime => "no trusted time: the identity's clock is unsynchronised",
+            Self::Peer => "the lb's admission decision of this session expired",
+            Self::PeerRevoked => {
+                "the revocation feed revoked the lb's admission decision of this session"
+            }
         }
     }
 
     /// The registered SEAM-13 code the refusal carries: `ID_ADMISSION_EXPIRED` for an expired decision,
-    /// `ID_TIME_UNTRUSTED` (retry with backoff) when there is no trusted time to judge it by.
+    /// `ID_ADMISSION_REVOKED` for a revoked one, `ID_TIME_UNTRUSTED` (retry with backoff) when there is no trusted time
+    /// to judge it by.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     fn code(self) -> IdCode {
         match self {
-            Self::Own => IdCode::AdmissionExpired,
+            Self::Own | Self::Peer => IdCode::AdmissionExpired,
+            Self::PeerRevoked => IdCode::AdmissionRevoked,
             Self::NoTrustedTime => IdCode::TimeUntrusted,
         }
     }
@@ -2707,13 +2778,37 @@ pub(crate) fn exec_admitted_at(own_not_after_ms: u64, now_ms: u64) -> Result<(),
     Ok(())
 }
 
+/// (L2b) The lb peer's half of one exec request at `now_ms`: its decision strictly before its `not_after_ms`, then no
+/// applied entry revoking it (`revoked`, asked only for an unexpired decision).
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+pub(crate) fn exec_peer_admitted_at(
+    peer_not_after_ms: u64,
+    now_ms: u64,
+    revoked: impl FnOnce() -> bool,
+) -> Result<(), ExecExpired> {
+    // SEAM-13 INV-ID-09: the lb's decision past its not_after serves nothing more on this session
+    if now_ms >= peer_not_after_ms {
+        return Err(ExecExpired::Peer);
+    }
+    // SEAM-13 INV-ID-11: a revoked lb is cut off on its established session, within the feed's delivery time
+    if revoked() {
+        return Err(ExecExpired::PeerRevoked);
+    }
+    Ok(())
+}
+
 impl ExecAdmission {
-    /// [`exec_admitted_at`] on the identity's clock now.
+    /// [`exec_admitted_at`], then [`exec_peer_admitted_at`], on the identity's clock now.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     fn check(&self) -> Result<(), ExecExpired> {
         let (now_ms, _) = (self.clock)();
-        // SEAM-13 INV-ID-31: one load and a clock read, no signature check per request
-        exec_admitted_at(self.own.not_after_ms(), now_ms)
+        // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
+        exec_admitted_at(self.own.not_after_ms(), now_ms)?;
+        exec_peer_admitted_at(self.peer_not_after_ms, now_ms, || {
+            self.peer_revocation
+                .as_ref()
+                .is_some_and(|(f, c)| c.revoked(&f.client))
+        })
     }
 }
 
@@ -3079,6 +3174,11 @@ fn handshake(
         admitted: ExecAdmission {
             own: Arc::clone(&ident.held),
             clock: ident.clock,
+            peer_not_after_ms: lb.not_after_ms,
+            peer_revocation: ident
+                .feed
+                .as_ref()
+                .map(|f| (Arc::clone(f), Arc::new(RevocationCheck::new(lb.decision)))),
         },
         #[cfg(feature = "data-path")]
         own_local: ident.local_of(&own),
@@ -5097,6 +5197,8 @@ mod tests {
                     served: false,
                 })),
                 clock: || (1, UnixTime::since_unix_epoch(Duration::from_millis(1))),
+                peer_not_after_ms: u64::MAX,
+                peer_revocation: None,
             },
             #[cfg(feature = "data-path")]
             own_local: None,

@@ -74,6 +74,9 @@ pub(crate) enum OpenError {
     TooLarge,
     /// The session ended before the request was sent.
     Lost,
+    /// (WP-D3-17 L2b) Storage's admission decision of this session is revoked by the feed ([`super::PeerGate`]):
+    /// nothing was sent.
+    NotAdmitted,
 }
 
 impl OpenError {
@@ -344,6 +347,8 @@ pub(crate) struct Client {
     /// How many consumed events' credits a [`Stream`] gathers before it returns them (`machine::credit_batch` of the
     /// agreed `initial_event_credits`).
     credit_batch: u32,
+    /// (WP-D3-17 L2b) The revocation check of storage's decision, run before every request is sent (with a feed).
+    gate: Option<Arc<super::PeerGate>>,
 }
 
 impl core::fmt::Debug for Client {
@@ -409,6 +414,10 @@ impl Client {
         answer_within: Option<Duration>,
         poll: bool,
     ) -> Result<Stream, OpenError> {
+        // SEAM-13 INV-ID-11: (WP-D3-17 L2b) the lb checks its storage peer before it dispatches; O(1), no I/O
+        if self.gate.as_ref().is_some_and(|g| g.check().is_err()) {
+            return Err(OpenError::NotAdmitted);
+        }
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Open {
@@ -452,6 +461,7 @@ impl Client {
                 features,
                 request_cap,
                 credit_batch: 1,
+                gate: None,
             },
             Box::new(queue),
         )
@@ -689,6 +699,7 @@ pub(crate) fn serve_draining(
         features: r.negotiated.features,
         request_cap: r.request_cap(),
         credit_batch: nv_stx_rpc::machine::credit_batch(r.negotiated.limits.initial_event_credits),
+        gate: r.gate.clone(),
     };
     (client, run(r, queue, stop, drain))
 }

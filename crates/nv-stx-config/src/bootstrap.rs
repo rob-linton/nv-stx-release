@@ -21,7 +21,8 @@ use crate::layering::{ConfigValue, KeyPath};
 pub mod identity;
 
 pub use identity::{
-    FeedVoter, IDENTITY_KEYS, Identity, IdentityFeed, IdentityInput, IdentityStore,
+    FeedRefusal, FeedValues, FeedVoter, IDENTITY_KEYS, Identity, IdentityFeed, IdentityInput,
+    IdentityStore, SERVICE_TTL_MAX_S, VoterValues,
 };
 
 /// The schema tag every bootstrap file names first.

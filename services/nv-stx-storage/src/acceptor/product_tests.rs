@@ -1861,6 +1861,31 @@ fn l2_bound_the_per_dispatch_check_refuses_an_expired_own_decision() {
     assert_eq!(exec_admitted_at(own, u64::MAX), Err(ExecExpired::Own));
 }
 
+/// WP-D3-17 L2b, the lb peer's half of the per-Dispatch check (deferred from L2a, now that the lb re-forms its sessions
+/// on a refreshed decision). ALLOW: 1 ms before the lb's `not_after`, not revoked. DENY: at and past its `not_after`
+/// (`ID_ADMISSION_EXPIRED`); revoked by an entry the feed applied (`ID_ADMISSION_REVOKED`), however far its
+/// `not_after`. The revocation callback is asked only for an unexpired decision (no feed read for an expired one).
+#[test]
+fn l2b_the_per_dispatch_check_refuses_an_expired_or_revoked_lb() {
+    use super::{ExecExpired, exec_peer_admitted_at};
+    let peer = NOW_MS + L2_TTL_MS;
+    assert_eq!(exec_peer_admitted_at(peer, peer - 1, || false), Ok(()));
+    assert_eq!(
+        exec_peer_admitted_at(peer, peer, || panic!("expired: no feed read")),
+        Err(ExecExpired::Peer)
+    );
+    assert_eq!(
+        exec_peer_admitted_at(peer, u64::MAX, || false),
+        Err(ExecExpired::Peer)
+    );
+    assert_eq!(
+        exec_peer_admitted_at(u64::MAX, NOW_MS, || true),
+        Err(ExecExpired::PeerRevoked)
+    );
+    assert_eq!(ExecExpired::Peer.code(), IdCode::AdmissionExpired);
+    assert_eq!(ExecExpired::PeerRevoked.code(), IdCode::AdmissionRevoked);
+}
+
 /// L2a review M2 (fail closed), the per-Dispatch check on the identity's clock (`ExecAdmission::check`, the call
 /// `answer_exec` makes) over storage's real verified own decision (valid from `NOW_MS` for a day). DENY: the product
 /// clock's unsynchronised answer (0, `product_start::synced_clock`) is no trusted time and refuses, though the
@@ -1879,6 +1904,8 @@ fn l2_m2_the_per_dispatch_check_refuses_an_unsynchronised_clock() {
     let with = |clock: super::Clock| ExecAdmission {
         own: Arc::clone(&ident.held),
         clock,
+        peer_not_after_ms: u64::MAX,
+        peer_revocation: None,
     };
     // DENY
     assert_eq!(with(unsynced).check(), Err(ExecExpired::NoTrustedTime));

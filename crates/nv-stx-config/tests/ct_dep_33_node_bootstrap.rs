@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use nv_stx_config::bootstrap::{
-    BootstrapError, DECLARED_KEYS, IDENTITY_KEYS, IdentityInput, NodeBootstrap,
+    BootstrapError, DECLARED_KEYS, FeedRefusal, FeedValues, IDENTITY_KEYS, IdentityInput,
+    NodeBootstrap, SERVICE_TTL_MAX_S,
 };
 
 fn root() -> String {
@@ -597,6 +598,75 @@ fn ct_dep_33_identity_store_and_feed_parse_with_storage_names() {
     let b = NodeBootstrap::parse(MINIMAL).unwrap();
     assert_eq!(b.identity.store, IdentityInput::Absent);
     assert_eq!(b.identity.feed, IdentityInput::Absent);
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's conditions 1 and 3: `max_staleness_s` is the stale alert's threshold and must
+/// sit below TTL_MAX (72 h, 259200 s), refused at configuration time by its own reason. The agent's node.toml (TOML)
+/// and storage's and the lb's effective-config JSON (serde into [`FeedValues`]) reach the same validation and the same
+/// verdict. DENY: TTL_MAX itself and above, 0, 3601, a negative value. ALLOW: 1, 3600 and the default 120.
+#[test]
+fn l2b_the_feed_threshold_is_refused_at_or_past_ttl_max_in_every_format() {
+    assert_eq!(SERVICE_TTL_MAX_S, 72 * 3600, "q122's 72 h");
+    let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let (cluster, member) = ("c1".repeat(16), "4d".repeat(16));
+    // the agent's form
+    let toml = |staleness: Option<i64>| -> Result<u64, String> {
+        let s = staleness.map_or(String::new(), |s| format!("max_staleness_s = {s}\n"));
+        let text = format!(
+            "{MINIMAL}[identity.feed]\ncluster_id = \"{cluster}\"\n{s}[[identity.feed.voters]]\n\
+             member_id = \"{member}\"\nnode = \"{node}\"\naddr = \"10.0.0.9:7470\"\n"
+        );
+        match NodeBootstrap::parse(&text).unwrap().identity.feed {
+            IdentityInput::Set(f) => Ok(f.max_staleness_s),
+            IdentityInput::Refused(BootstrapError::Invalid { path, reason }) => {
+                assert_eq!(path, "identity.feed.max_staleness_s");
+                Err(reason.to_owned())
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    // storage's and the lb's form: the effective-config JSON's `identity.feed` object
+    let json = |staleness: Option<i64>| -> Result<u64, String> {
+        let mut v = serde_json::json!({
+            "cluster_id": cluster,
+            "voters": [{ "member_id": member, "node": node, "addr": "10.0.0.9:7470" }],
+        });
+        if let Some(s) = staleness {
+            v["max_staleness_s"] = serde_json::json!(s);
+        }
+        let Ok(values) = serde_json::from_value::<FeedValues>(v) else {
+            // serde refuses a negative u64 before validation: the services map that to their own unknown or
+            // invalid key (never accepted)
+            return Err("is out of range".to_owned());
+        };
+        values
+            .validate(None)
+            .map(|f| f.max_staleness_s)
+            .map_err(|r: FeedRefusal| {
+                assert_eq!(r.path, "identity.feed.max_staleness_s");
+                r.reason.to_owned()
+            })
+    };
+    let ttl = i64::try_from(SERVICE_TTL_MAX_S).unwrap();
+    for (input, want) in [
+        (None, Ok(120)),
+        (Some(1), Ok(1)),
+        (Some(3600), Ok(3600)),
+        (Some(0), Err("is out of range")),
+        (Some(3601), Err("is out of range")),
+        (Some(-5), Err("is out of range")),
+        (Some(ttl), Err("must be below the service decision TTL_MAX")),
+        (
+            Some(ttl + 1),
+            Err("must be below the service decision TTL_MAX"),
+        ),
+    ] {
+        let want = want.map_err(str::to_owned);
+        assert_eq!(toml(input), want, "toml {input:?}");
+        assert_eq!(json(input), want, "json {input:?}");
+    }
 }
 
 /// S4.17, the SEAM-19 owner's rule 1: nothing under `[identity]` fails the parse. DENY (of the input, never of the

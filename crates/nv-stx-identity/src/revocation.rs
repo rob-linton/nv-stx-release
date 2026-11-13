@@ -29,6 +29,7 @@ use crate::evidence::IdCode;
 
 pub mod client;
 pub mod quorum;
+pub mod watch;
 
 /// The protected-header content type of every v1 feed message (§3.16, 0.30 r11).
 pub const CONTENT_TYPE: &str = "application/nvstx-revocation-feed+cbor;v=1";
@@ -643,7 +644,8 @@ impl RevocationView {
     }
 
     /// Whether the feed is current at `now_ms` (§3.16 rule 3): a snapshot is held and the last applied message is at
-    /// most `max_staleness_ms` old. A consumer refuses new grants that need current revocation knowledge otherwise.
+    /// most `max_staleness_ms` old. WP-D3-17 L2b (operator ruling q122): a consumer that finds it stale raises the stale
+    /// alert and keeps serving on unexpired admissions and every entry already applied ([`watch`]).
     pub fn is_fresh(&self, now_ms: u64, max_staleness_ms: u64) -> bool {
         self.generation.is_some() && self.age_ms(now_ms).is_some_and(|a| a <= max_staleness_ms)
     }
@@ -760,8 +762,8 @@ impl RevocationView {
 
     /// `decision::verify_decision` with this view's entries applied at the §3.10 rule 2 revocation step (with
     /// `ctx.is_revoked` still consulted). A decision an installed entry covers is [`DecisionError::Revoked`]
-    /// (`ID_ADMISSION_REVOKED`). A view that holds no snapshot yet refuses nothing by itself: a consumer that requires a
-    /// current feed checks [`RevocationView::generation`] first.
+    /// (`ID_ADMISSION_REVOKED`). A view that holds no snapshot yet refuses nothing by itself (WP-D3-17 L2b: a stale or
+    /// unread feed is an alert, [`watch`], never a refusal); every entry it does hold is applied.
     ///
     /// # Errors
     /// As `verify_decision`.
@@ -1022,5 +1024,169 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.age_ms(60_000), Some(10_000));
+    }
+
+    // ---- WP-D3-17 L2b: the feed watch (unit level; the end-to-end halves are nv-stx-storage's
+    // storage_revocation_feed.rs and the services' own tests)
+
+    /// The clock of the L2b client tests: the feed messages are issued at 2_000.
+    fn at_2_500() -> u64 {
+        2_500
+    }
+
+    /// The clock after the verifier went away: 10 min past the last message's `issued_at_ms`.
+    fn ten_minutes_later() -> u64 {
+        2_000 + 600_000
+    }
+
+    /// A service decision of node `node`, lineage `lineage`, generation 5, key epoch 1 (the fields the subjects read).
+    fn decision(node: u8, lineage: u8) -> AdmissionDecision {
+        use crate::decision::codec::{
+            DecisionCommon, DecisionMode, NamespaceScope, Separation, ServiceScope, ServiceTerms,
+        };
+        AdmissionDecision {
+            common: DecisionCommon {
+                admission_id: [0xAD; 16],
+                generation: 5,
+                trust_domain: TD.to_owned(),
+                cluster_id: CL,
+                node_id: [node; 16],
+                key_epoch: 1,
+                hardware_class: String::new(),
+                evidence_digest: [0; 32],
+                challenge_id: [0; 16],
+                claims: Vec::new(),
+                policy: ([0; 16], 0),
+                reference_set: ([0; 16], 0),
+                collateral_generation: 0,
+                verifier: ([0; 16], String::new()),
+                issued_at_ms: 1_000,
+                not_after_ms: 1_000_000,
+                audience: vec!["peers".to_owned()],
+                mode: DecisionMode::Development,
+                extensions: Vec::new(),
+                separation: Separation::Dpu,
+                trust_root: None,
+            },
+            service: Some(ServiceTerms {
+                device_decision: ([lineage; 16], 3),
+                role: 5,
+                qualifier: None,
+                service_key_spki_sha256: [0; 32],
+                cert_serial: vec![0x51],
+                software: Vec::new(),
+                scope: ServiceScope {
+                    pools: Vec::new(),
+                    namespaces: NamespaceScope::Pool,
+                    scope_generation: 0,
+                },
+                config_generation: 0,
+                development_epoch: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn l2b_the_age_gauge_is_absent_until_the_first_apply_then_set() {
+        // SEAM-13 INV-ID-10: (nv-stx3's SEAM-18 row condition 6) never applied is no value, never a fake 0 or a huge one
+        let k = Key::new(1);
+        let c = client::FeedClient::detached(TD, CL, 120_000, at_2_500);
+        assert_eq!((c.age_seconds(), c.last_applied_seq()), (None, None));
+        // a fresh start that has not read the feed is stale (alert and serve)
+        assert!(c.is_stale());
+        assert_eq!(
+            c.apply_for_test(&k.sign(&feed(0, 10, vec![])).unwrap(), &[k.member()]),
+            Ok(10)
+        );
+        assert_eq!((c.age_seconds(), c.last_applied_seq()), (Some(0), Some(10)));
+        assert!(!c.is_stale());
+    }
+
+    #[test]
+    fn l2b_a_revocation_applied_before_the_feed_went_stale_stays_enforced() {
+        let k = Key::new(1);
+        let lb = decision(0x1B, 0x2B);
+        // DENY: a Node entry applied while fresh, then the verifier goes away (10 min, far past max_staleness)
+        let fresh = client::FeedClient::detached(TD, CL, 120_000, at_2_500);
+        let check = watch::RevocationCheck::new(lb.clone());
+        let snap = feed(
+            0,
+            10,
+            vec![entry(
+                1,
+                10,
+                Subject::Node {
+                    node_id: [0x1B; 16],
+                    below_key_epoch: None,
+                },
+            )],
+        );
+        fresh
+            .apply_for_test(&k.sign(&snap).unwrap(), &[k.member()])
+            .unwrap();
+        assert!(check.revoked(&fresh));
+        let stale = client::FeedClient::detached(TD, CL, 120_000, ten_minutes_later);
+        stale
+            .apply_for_test(&k.sign(&snap).unwrap(), &[k.member()])
+            .unwrap();
+        assert!(stale.is_stale(), "older than max_staleness");
+        let check = watch::RevocationCheck::new(lb);
+        assert!(check.revoked(&stale), "stale never lifts an applied entry");
+        // ALLOW: another node's decision keeps serving on the same stale feed
+        let other = watch::RevocationCheck::new(decision(0x1C, 0x2C));
+        assert!(!other.revoked(&stale));
+    }
+
+    #[test]
+    fn l2b_the_per_dispatch_check_reads_one_atomic_until_the_set_grows() {
+        let k = Key::new(1);
+        let c = client::FeedClient::detached(TD, CL, 120_000, at_2_500);
+        let d = decision(0x1B, 0x2B);
+        let check = watch::RevocationCheck::new(d);
+        c.apply_for_test(
+            &k.sign(&feed(0, 10, vec![entry(1, 10, service(9, 10))]))
+                .unwrap(),
+            &[k.member()],
+        )
+        .unwrap();
+        assert!(!check.revoked(&c));
+        assert_eq!(c.revision(), 1);
+        // a heartbeat grows nothing: the next look is the atomic only (same revision)
+        c.apply_for_test(&k.sign(&feed(10, 10, vec![])).unwrap(), &[k.member()])
+            .unwrap();
+        assert_eq!(c.revision(), 1);
+        assert!(!check.revoked(&c));
+        // DENY: each subject kind the per-Dispatch check must see, applied by a delta, is seen on the next request
+        for (i, subject) in [
+            Subject::DeviceDecision {
+                admission_id: [0x2B; 16],
+                below_generation: 4,
+            },
+            Subject::Service {
+                node_id: [0x1B; 16],
+                role: 5,
+                qualifier: None,
+                below_generation: 6,
+            },
+            Subject::Node {
+                node_id: [0x1B; 16],
+                below_key_epoch: Some(2),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = client::FeedClient::detached(TD, CL, 120_000, at_2_500);
+            let check = watch::RevocationCheck::new(decision(0x1B, 0x2B));
+            c.apply_for_test(&k.sign(&feed(0, 10, vec![])).unwrap(), &[k.member()])
+                .unwrap();
+            assert!(!check.revoked(&c), "{i}: clear before the entry");
+            c.apply_for_test(
+                &k.sign(&feed(10, 11, vec![entry(2, 11, subject)])).unwrap(),
+                &[k.member()],
+            )
+            .unwrap();
+            assert!(check.revoked(&c), "{i}: revoked after the entry");
+        }
     }
 }

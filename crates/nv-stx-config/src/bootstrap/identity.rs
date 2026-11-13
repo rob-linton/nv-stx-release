@@ -32,6 +32,126 @@ pub const DEFAULT_FEED_MAX_STALENESS_S: u64 = 120;
 pub const DEFAULT_MAX_CLOCK_SKEW_S: u64 = 300;
 /// The most verifier members a feed names (SEAM-13 `revocation::MAX_MEMBER_KEYS`).
 pub const MAX_FEED_VOTERS: usize = 16;
+/// SEAM-13's TTL_MAX, the longest service decision, in seconds: `nv_stx_identity::decision::ttl::SERVICE_TTL_MAX_MS`
+/// / 1000 (72 h, operator ruling q122). This crate sits below nv-stx-identity, so the value is restated here and
+/// nv-stx-identity asserts the two equal at compile time (`decision::ttl`): a change to either fails the build.
+pub const SERVICE_TTL_MAX_S: u64 = 259_200;
+
+/// `[identity.feed]` as written, before validation (WP-D3-17 L2b, the SEAM-19 key owner's condition 1: ONE parser).
+/// Every format reduces to it: node.toml's TOML (the agent, [`parse`]) and the effective-config JSON of nv-stx-storage
+/// and nv-stx-lb (serde, its `deny_unknown_fields` the closed key set of [`IDENTITY_KEYS`]). [`FeedValues::validate`]
+/// is the one validation of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedValues {
+    /// `voters`.
+    pub voters: Vec<VoterValues>,
+    /// `cluster_id`.
+    pub cluster_id: String,
+    /// `max_staleness_s`; absent is [`DEFAULT_FEED_MAX_STALENESS_S`].
+    #[serde(default)]
+    pub max_staleness_s: Option<u64>,
+}
+
+/// One `[[identity.feed.voters]]` entry as written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoterValues {
+    /// `member_id`.
+    pub member_id: String,
+    /// `node`.
+    pub node: String,
+    /// `addr`.
+    pub addr: String,
+}
+
+/// Why [`FeedValues::validate`] refused: the key's dotted path and the rule, both static, so every service maps it to
+/// its own configuration error unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedRefusal {
+    /// The dotted key path.
+    pub path: &'static str,
+    /// The rule it breaks.
+    pub reason: &'static str,
+}
+
+impl From<FeedRefusal> for BootstrapError {
+    fn from(r: FeedRefusal) -> BootstrapError {
+        invalid(r.path, r.reason)
+    }
+}
+
+impl FeedValues {
+    /// The one validation of `[identity.feed]` with `identity.max_clock_skew_s` (absent: the default): 1 to
+    /// [`MAX_FEED_VOTERS`] voters, each `member_id` 32 hex digits and named once, `node` a `NodeId`, `addr` a unicast
+    /// IP:port literal; `cluster_id` 32 hex digits; `max_staleness_s` 1-3600 and below [`SERVICE_TTL_MAX_S`] (WP-D3-17
+    /// L2b, the SEAM-19 key owner's condition 3: the staleness alert threshold must sit below the longest admission it
+    /// alerts about); `max_clock_skew_s` 0-3600.
+    ///
+    /// # Errors
+    /// The first [`FeedRefusal`], in that order.
+    pub fn validate(&self, max_clock_skew_s: Option<u64>) -> Result<IdentityFeed, FeedRefusal> {
+        const V: &str = "identity.feed.voters";
+        let refuse = |path, reason| FeedRefusal { path, reason };
+        if self.voters.is_empty() || self.voters.len() > MAX_FEED_VOTERS {
+            return Err(refuse(V, "must name 1 to 16 verifier members"));
+        }
+        let mut voters: Vec<FeedVoter> = Vec::with_capacity(self.voters.len());
+        for v in &self.voters {
+            let member_id = hex::<16>(&v.member_id).ok_or(refuse(
+                "identity.feed.voters.member_id",
+                "must be 32 hex digits",
+            ))?;
+            let node = NodeId::parse_text(&v.node)
+                .map_err(|_| refuse("identity.feed.voters.node", "must be a NodeId"))?;
+            let addr: SocketAddr = v
+                .addr
+                .parse()
+                .map_err(|_| refuse("identity.feed.voters.addr", "must be an IP:port literal"))?;
+            // SEAM-12 INV-NET-01: a named destination only
+            if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
+                return Err(refuse(
+                    "identity.feed.voters.addr",
+                    "must name a unicast address and a port 1-65535",
+                ));
+            }
+            if voters.iter().any(|w| w.member_id == member_id) {
+                return Err(refuse(V, "names a member twice"));
+            }
+            voters.push(FeedVoter {
+                member_id,
+                node,
+                addr,
+            });
+        }
+        let cluster_id = hex::<16>(&self.cluster_id)
+            .ok_or(refuse("identity.feed.cluster_id", "must be 32 hex digits"))?;
+        let max_staleness_s = self.max_staleness_s.unwrap_or(DEFAULT_FEED_MAX_STALENESS_S);
+        // SEAM-13 INV-ID-10: (WP-D3-17 L2b, the SEAM-19 key owner's condition 3) an alert threshold at or past TTL_MAX
+        // could never fire before the admissions it guards expire on their own; refused at configuration time, by its
+        // own reason (checked before the range, which today also excludes it, so a later widening of the range cannot
+        // let it through)
+        if max_staleness_s >= SERVICE_TTL_MAX_S {
+            return Err(refuse(
+                "identity.feed.max_staleness_s",
+                "must be below the service decision TTL_MAX",
+            ));
+        }
+        if !(1..=3600).contains(&max_staleness_s) {
+            return Err(refuse("identity.feed.max_staleness_s", "is out of range"));
+        }
+        let max_clock_skew_s = max_clock_skew_s.unwrap_or(DEFAULT_MAX_CLOCK_SKEW_S);
+        if max_clock_skew_s > 3600 {
+            return Err(refuse("identity.max_clock_skew_s", "is out of range"));
+        }
+        Ok(IdentityFeed {
+            voters,
+            cluster_id,
+            max_staleness_s,
+            max_clock_skew_s,
+        })
+    }
+}
 
 /// One input under `[identity]`: absent, set, or refused (never fatal).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +351,8 @@ fn skew(identity: &Table) -> Result<u64, BootstrapError> {
     )
 }
 
+/// node.toml's `[identity.feed]` reduced to [`FeedValues`] (the TOML shape: closed tables, string and integer types),
+/// then [`FeedValues::validate`], the one validation storage and the lb run too.
 fn feed(v: &Value, max_clock_skew_s: u64) -> Result<IdentityFeed, BootstrapError> {
     const P: &str = "identity.feed";
     const V: &str = "identity.feed.voters";
@@ -241,49 +363,30 @@ fn feed(v: &Value, max_clock_skew_s: u64) -> Result<IdentityFeed, BootstrapError
         Some(Value::Array(a)) => a,
         Some(_) => return Err(invalid(V, "must be an array of tables")),
     };
-    if items.is_empty() || items.len() > MAX_FEED_VOTERS {
-        return Err(invalid(V, "must name 1 to 16 verifier members"));
-    }
-    let mut voters: Vec<FeedVoter> = Vec::with_capacity(items.len());
-    for item in items {
+    let mut voters = Vec::with_capacity(items.len().min(MAX_FEED_VOTERS + 1));
+    for item in items.iter().take(MAX_FEED_VOTERS + 1) {
         let e = as_table(item, V)?;
         closed(e, V)?;
-        let member_id = hex::<16>(req_str(e, V, "member_id")?)
-            .ok_or_else(|| invalid("identity.feed.voters.member_id", "must be 32 hex digits"))?;
-        let node = NodeId::parse_text(req_str(e, V, "node")?)
-            .map_err(|_| invalid("identity.feed.voters.node", "must be a NodeId"))?;
-        let addr: SocketAddr = req_str(e, V, "addr")?
-            .parse()
-            .map_err(|_| invalid("identity.feed.voters.addr", "must be an IP:port literal"))?;
-        // SEAM-12 INV-NET-01: a named destination only
-        if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
-            return Err(invalid(
-                "identity.feed.voters.addr",
-                "must name a unicast address and a port 1-65535",
-            ));
-        }
-        if voters.iter().any(|w| w.member_id == member_id) {
-            return Err(invalid(V, "names a member twice"));
-        }
-        voters.push(FeedVoter {
-            member_id,
-            node,
-            addr,
+        voters.push(VoterValues {
+            member_id: req_str(e, V, "member_id")?.to_owned(),
+            node: req_str(e, V, "node")?.to_owned(),
+            addr: req_str(e, V, "addr")?.to_owned(),
         });
     }
-    let cluster_id = hex::<16>(req_str(t, P, "cluster_id")?)
-        .ok_or_else(|| invalid("identity.feed.cluster_id", "must be 32 hex digits"))?;
-    let max_staleness_s = int_in(
-        t,
-        P,
-        "max_staleness_s",
-        1..=3600,
-        DEFAULT_FEED_MAX_STALENESS_S,
-    )?;
-    Ok(IdentityFeed {
+    let values = FeedValues {
         voters,
-        cluster_id,
-        max_staleness_s,
-        max_clock_skew_s,
-    })
+        cluster_id: req_str(t, P, "cluster_id")?.to_owned(),
+        // a negative integer is out of range, as validate says for 0
+        max_staleness_s: match t.get("max_staleness_s") {
+            None => None,
+            Some(Value::Integer(i)) => Some(u64::try_from(*i).unwrap_or(0)),
+            Some(_) => {
+                return Err(invalid(
+                    "identity.feed.max_staleness_s",
+                    "must be an integer",
+                ));
+            }
+        },
+    };
+    Ok(values.validate(Some(max_clock_skew_s))?)
 }

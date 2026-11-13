@@ -1421,6 +1421,12 @@ async fn start_and_serve(
         }
         None => "local startup only: no identity.store, so no nvrpc/1 acceptor (D9-1a)",
     };
+    // WP-D3-17 L2b: the revocation feed's readiness reasons go to STATUS (a bed build with `[identity.feed]`; a product
+    // build runs no feed yet)
+    #[cfg(feature = "bed-file-identity")]
+    let feed = ident.feed();
+    #[cfg(not(feature = "bed-file-identity"))]
+    let feed: Option<Arc<crate::acceptor::BedFeed>> = None;
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
@@ -1598,10 +1604,25 @@ async fn start_and_serve(
         );
     }
     // step 8
-    // the STATUS line is sent on each readiness change, and again on the next beat after the time part changes
+    // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
+    // L2b) the revocation feed's readiness reasons change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
+    let feed_part = || crate::acceptor::feed_status(feed.as_deref());
+    let last_feed = std::sync::Mutex::new(feed_part());
+    let feed_changed = || {
+        let now = feed_part();
+        let mut last = last_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
     let send_status = |now: &DataReady| {
-        let line = engines::status_text(&format!("{base}; {}", time_status.text()), now);
+        let line = engines::status_text(
+            &format!("{base}; {}{}", time_status.text(), feed_part()),
+            now,
+        );
         let _ = notifier.status(&line);
     };
     let _hosted = serve_until_stop(
@@ -1617,7 +1638,9 @@ async fn start_and_serve(
         },
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
-            if time_status.take_changed() {
+            // both are read every beat, so neither change is lost behind the other
+            let (time_moved, feed_moved) = (time_status.take_changed(), feed_changed());
+            if time_moved || feed_moved {
                 let last = last_ready
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

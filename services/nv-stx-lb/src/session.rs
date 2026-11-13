@@ -149,6 +149,164 @@ pub(crate) struct Inputs {
     topology: Topology,
     /// Who storage must be.
     peer: PeerRule,
+    /// WP-D3-17 L2b: the revocation feed storage's decision is checked against at HELLO_ACK and on every Dispatch
+    /// ([`PeerGate`]); `None` without `[identity.feed]`.
+    feed: Option<Arc<LbFeed>>,
+}
+
+/// WP-D3-17 L2b (S4.17; operator ruling q122, XO-approved): the lb's revocation feed, SEAM-13's
+/// [`FeedClient`](nv_stx_identity::revocation::client::FeedClient) over `[identity.feed]` (nv-stx-config's one parser).
+/// A stale feed is an alert (the client's watch: a WARN per crossing, a reminder every minute, the age gauge; and
+/// [`LbFeed::reasons`] in `STATUS=`), never a refusal; every entry it applied refuses storage's decision at HELLO_ACK and
+/// on every Dispatch of an established session. A bed build's (as nv-stx-storage's); a product build runs none yet.
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "only a bed build starts the feed")
+)]
+pub(crate) struct LbFeed {
+    pub(crate) client: nv_stx_identity::revocation::client::FeedClient,
+    max_staleness_ms: u64,
+    /// The SEAM-19 key owner's condition 3: the last own decision loaded or refreshed lives no longer than the threshold.
+    lifetime_short: AtomicBool,
+}
+
+impl core::fmt::Debug for LbFeed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LbFeed")
+            .field("max_staleness_ms", &self.max_staleness_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "only a bed build starts the feed")
+)]
+impl LbFeed {
+    /// The readiness reasons the feed adds now: the stale alert, and the lifetime check's.
+    pub(crate) fn reasons(&self) -> Vec<&'static str> {
+        use nv_stx_identity::revocation::watch;
+        let mut r = Vec::new();
+        if self.client.is_stale() {
+            r.push(watch::FEED_STALE_REASON);
+        }
+        if self.lifetime_short.load(Ordering::Relaxed) {
+            r.push(watch::STALENESS_NOT_BELOW_LIFETIME_REASON);
+        }
+        r
+    }
+
+    /// The lifetime check (the SEAM-19 key owner's condition 3) on the lb's own decision just loaded or refreshed.
+    pub(crate) fn check_lifetime(&self, issued_at_ms: u64, not_after_ms: u64) {
+        let short = nv_stx_identity::revocation::watch::check_lifetime(
+            self.max_staleness_ms,
+            issued_at_ms,
+            not_after_ms,
+        )
+        .is_some();
+        self.lifetime_short.store(short, Ordering::Relaxed);
+    }
+}
+
+/// The feed client's clock on a bed: [`admission::bed_clock`]'s milliseconds, the named stand-in for SEAM-06 trusted
+/// time (SEAM-13 §3.15a); 0 when the system clock cannot be read (every message is then future-dated and refused, so
+/// the feed stays stale: an alert, never a refusal).
+#[cfg(feature = "bed-file-identity")]
+fn bed_feed_clock() -> u64 {
+    admission::bed_clock().map_or(0, |(ms, _)| ms)
+}
+
+/// WP-D3-17 L2b: starts the lb's revocation feed client with its own `svc` leaf and key and the trust bundle's anchors
+/// for each verifier's leaf (the lb's twin of nv-stx-storage's `Identity::start_feed`): the voters must name exactly the
+/// signers file's members, each read at its own address under a server check naming its node and under its own key.
+/// Every target's inputs get the feed. Checks the lb's own decision against the threshold (condition 3).
+///
+/// # Errors
+/// A field refusal naming the key.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn start_feed(
+    me: &Identity,
+    targets: &mut [Inputs],
+    cfg: &nv_stx_config::bootstrap::IdentityFeed,
+) -> Result<Arc<LbFeed>, LbConfigError> {
+    use nv_stx_identity::revocation::client::{
+        FeedClient, FeedClientConfig, FeedVoter, svc_leaf_client_config,
+    };
+    let members = me.peers.member_keys();
+    // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (here the signers file), each once
+    if cfg.voters.len() != members.len()
+        || members
+            .iter()
+            .any(|m| !cfg.voters.iter().any(|v| v.member_id == m.member_id))
+    {
+        return Err(field(
+            "identity.feed.voters",
+            "must name each admission_signers member exactly once",
+        ));
+    }
+    let anchors = targets
+        .first()
+        .map(|t| t.anchors.clone())
+        .ok_or(field("identity.feed", "no storage target"))?;
+    let chain: Vec<Vec<u8>> = me
+        .service_cert_chain
+        .iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
+    let mut voters = Vec::with_capacity(cfg.voters.len());
+    for v in &cfg.voters {
+        let key = members
+            .iter()
+            .find(|m| m.member_id == v.member_id)
+            .ok_or(field(
+                "identity.feed.voters",
+                "a member the signers file lacks",
+            ))?;
+        let tls = svc_leaf_client_config(
+            Arc::clone(&me.service_key),
+            SERVICE_KEY_NAME,
+            &chain,
+            anchors.clone(),
+            &me.peers.trust_domain,
+            v.node,
+        )
+        .map_err(|r| field("identity.feed", r))?;
+        voters.push(FeedVoter {
+            member_id: v.member_id,
+            node: v.node,
+            addr: v.addr,
+            public_key: key.public_key.to_vec(),
+            tls,
+        });
+    }
+    let max_staleness_ms = cfg.max_staleness_s.saturating_mul(1000);
+    // with the stale alert (q122)
+    let client = FeedClient::spawn_alerting(FeedClientConfig {
+        voters,
+        trust_domain: me.peers.trust_domain.clone(),
+        cluster_id: cfg.cluster_id,
+        bundle_generation: me.bundle_generation,
+        max_staleness_ms,
+        max_skew_ms: cfg.max_clock_skew_s.saturating_mul(1000),
+        now_ms: bed_feed_clock,
+    })
+    .map_err(|_| field("identity.feed", "the feed client could not start"))?;
+    tracing::info!(
+        voters = cfg.voters.len(),
+        max_staleness_ms,
+        clock = CLOCK_SOURCE,
+        "lb revocation feed client started"
+    );
+    let feed = Arc::new(LbFeed {
+        client,
+        max_staleness_ms,
+        lifetime_short: AtomicBool::new(false),
+    });
+    feed.check_lifetime(me.issued_at_ms, me.not_after_ms);
+    for t in targets {
+        t.feed = Some(Arc::clone(&feed));
+    }
+    Ok(feed)
 }
 
 impl core::fmt::Debug for Inputs {
@@ -192,6 +350,8 @@ impl Inputs {
                 anchors: anchors.to_vec(),
                 topology: cfg.topology.clone(),
                 peer: PeerRule::Account { uid: storage_uid },
+                // a product build runs no feed yet (as nv-stx-storage's product path)
+                feed: None,
             })
             .collect()
     }
@@ -224,6 +384,7 @@ impl Inputs {
             anchors,
             topology,
             peer: PeerRule::SameUid,
+            feed: None,
         })
     }
 }
@@ -1302,6 +1463,8 @@ struct VerifiedStorage {
     not_after_ms: u64,
     /// What the lb's capability issuer needs of its holder (P5-3d-3), all verified here.
     facts: StorageFacts,
+    /// (WP-D3-17 L2b) The verified decision, for the per-Dispatch revocation check ([`PeerGate`]).
+    decision: nv_stx_identity::decision::AdmissionDecision,
 }
 
 /// Storage as the session verified it at HELLO_ACK, kept on [`Ready`] for P5-3d-3's capability holder (SEAM-14 §3.15:
@@ -1343,6 +1506,7 @@ fn registered(code: IdCode) -> ErrorCode {
 fn verify_storage_credentials(
     me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    feed: Option<&LbFeed>,
     service_cert_chain: &[Vec<u8>],
     admission_result: &[u8],
     now: (u64, UnixTime),
@@ -1367,7 +1531,8 @@ fn verify_storage_credentials(
         registered(IdCode::CertChainInvalid),
     ))?;
     let members = me.peers.member_keys();
-    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a); a product feed is not enabled yet (P3a)
+    // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` (WP-D3-17 L2b) the feed's applied entries
+    // apply below; a product feed is not enabled yet (P3a)
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {
         trust_domain: &me.peers.trust_domain,
@@ -1382,8 +1547,15 @@ fn verify_storage_credentials(
         // SEAM-13 INV-ID-08: storage's decision must bind the key of the leaf it presented
         presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
     };
-    let v = verify_decision(admission_result, &ctx)
-        .map_err(|e| (crate::admission::decision_rule(e), registered(e.code())))?;
+    // SEAM-13 INV-ID-10: (WP-D3-17 L2b) every entry the feed applied refuses (ID_ADMISSION_REVOKED), whatever the feed's
+    // age; a stale feed is the watch's alert, never a refusal
+    let v = match feed {
+        None => verify_decision(admission_result, &ctx),
+        Some(f) => f
+            .client
+            .with_view(|view| view.verify_decision(admission_result, &ctx)),
+    }
+    .map_err(|e| (crate::admission::decision_rule(e), registered(e.code())))?;
     drop(members);
     // SEAM-08 INV-RPC-18: the peer's admitted role (decision key 31) is Storage
     if !v
@@ -1405,6 +1577,7 @@ fn verify_storage(
     ack: &ValidHelloAck,
     me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    feed: Option<&LbFeed>,
     now: (u64, UnixTime),
 ) -> Result<VerifiedStorage, IdRefusal> {
     let h = &ack.hello;
@@ -1417,8 +1590,14 @@ fn verify_storage(
             registered(IdCode::CertChainInvalid),
         ));
     }
-    let (spki, v) =
-        verify_storage_credentials(me, anchors, &h.service_cert_chain, &h.admission_result, now)?;
+    let (spki, v) = verify_storage_credentials(
+        me,
+        anchors,
+        feed,
+        &h.service_cert_chain,
+        &h.admission_result,
+        now,
+    )?;
     let svc = v.decision.service.as_ref().ok_or((
         "storage's decision is not a service decision",
         registered(IdCode::AdmissionMissing),
@@ -1477,6 +1656,7 @@ fn verify_storage(
         admission_id: c.admission_id,
         admission_generation: c.generation,
         not_after_ms: c.not_after_ms,
+        decision: v.decision.clone(),
     })
 }
 
@@ -1899,6 +2079,8 @@ pub(crate) struct Ready {
     own_admission: AdmissionRef,
     /// (operator q44 R-E) The session's bound GET relay pool, when storage accepted `BindRelayPool`.
     relay: Option<Arc<relay::Relay>>,
+    /// (WP-D3-17 L2b) The per-request revocation check of storage's decision, with a feed.
+    gate: Option<Arc<PeerGate>>,
 }
 
 /// What a completed handshake yields.
@@ -1908,12 +2090,44 @@ struct Handshake {
     permit_key: Option<PermitKey>,
     storage: StorageFacts,
     own: InstanceRef,
+    gate: Option<Arc<PeerGate>>,
+}
+
+/// WP-D3-17 L2b (operator ruling q122): what every request the lb opens on a Ready session is held to before it is sent:
+/// no entry the revocation feed applied revokes storage's decision verified at HELLO_ACK (its node at its key epoch,
+/// its device lineage, its admission or service generation, its certificate serial). One atomic load while the applied
+/// set has not grown; one pass over it when it grew (SEAM-13 INV-ID-31: no signature check per request). A revoked
+/// storage is refused within the feed's delivery time, stale feed or not; its session serves nothing more.
+pub(crate) struct PeerGate {
+    feed: Arc<LbFeed>,
+    check: nv_stx_identity::revocation::watch::RevocationCheck,
+    /// The refusal is logged once per session, never per request.
+    logged: AtomicBool,
+}
+
+impl PeerGate {
+    /// `Err` with the rule when storage's decision is revoked.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        // SEAM-13 INV-ID-11: a revoked storage is cut off on its established session
+        if self.check.revoked(&self.feed.client) {
+            if !self.logged.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    code = id_codes::ID_ADMISSION_REVOKED.get(),
+                    "storage's admission decision of this session is revoked by the feed: its requests are refused"
+                );
+            }
+            return Err("storage's admission decision is revoked");
+        }
+        Ok(())
+    }
 }
 
 /// The part of a Ready session the session task runs ([`streams`]): the socket, the machine and the parameters.
 pub(crate) struct Live {
     conn: Conn,
     negotiated: Negotiated,
+    /// (WP-D3-17 L2b) Checked by the stream client before every request it opens ([`streams::Client`]).
+    gate: Option<Arc<PeerGate>>,
 }
 
 impl Live {
@@ -2000,6 +2214,7 @@ impl Ready {
             own,
             own_admission,
             relay,
+            gate,
         } = self;
         let early_windows = if negotiated.features.contains(Feature::EXEC_EARLY_WINDOWS) {
             storage.early_cap
@@ -2007,7 +2222,11 @@ impl Ready {
             0
         };
         (
-            Live { conn, negotiated },
+            Live {
+                conn,
+                negotiated,
+                gate,
+            },
             ExecPeer {
                 cap_key,
                 permit_key,
@@ -2183,6 +2402,7 @@ pub(crate) async fn establish_as(
                 own: hs.own,
                 own_admission: me.admission_ref,
                 relay,
+                gate: hs.gate,
             })
         }
     }
@@ -2421,7 +2641,7 @@ async fn handshake(
         Err(e) => return Err(conn.refuse_hello(e).await),
     };
     let now = identity_clock(me)?;
-    let storage = match verify_storage(&ack, me, &inputs.anchors, now) {
+    let storage = match verify_storage(&ack, me, &inputs.anchors, inputs.feed.as_deref(), now) {
         Ok(s) => s,
         Err(r) => return Err(conn.refuse_identity(r).await),
     };
@@ -2534,6 +2754,14 @@ async fn handshake(
         permit_key: ack.permit_key,
         storage: storage.facts,
         own,
+        // WP-D3-17 L2b: with a feed, every later request on this session re-reads the applied set (O(1))
+        gate: inputs.feed.as_ref().map(|f| {
+            Arc::new(PeerGate {
+                feed: Arc::clone(f),
+                check: nv_stx_identity::revocation::watch::RevocationCheck::new(storage.decision),
+                logged: AtomicBool::new(false),
+            })
+        }),
     })
 }
 

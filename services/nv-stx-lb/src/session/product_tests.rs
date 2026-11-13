@@ -136,7 +136,7 @@ fn storage_checks_on_the_product_identity() {
     let now = at_now().unwrap();
     let prod = DecisionMode::Production;
     let check = |me, anchors: &[_], (chain, d): &(Vec<Vec<u8>>, Vec<u8>)| {
-        outcome(verify_storage_credentials(me, anchors, chain, d, now))
+        outcome(verify_storage_credentials(me, anchors, None, chain, d, now))
     };
 
     // ALLOW
