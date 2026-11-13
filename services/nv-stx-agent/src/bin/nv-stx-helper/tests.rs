@@ -27,7 +27,7 @@ use crate::prepare::{
     PREPARE_DEADLINE, ProcEntry, ProcScan, Refusal, Summary, Walk, errno_class, parse_status,
     prepare, run_bounded,
 };
-use crate::{EX_CONFIG, EX_SOFTWARE, EX_USAGE, Verb, dispatch, parse_argv};
+use crate::{Actions, EX_CONFIG, EX_SOFTWARE, EX_USAGE, Verb, dispatch, parse_argv};
 
 use Principal::{Agent, Root};
 
@@ -1168,6 +1168,46 @@ fn argv(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
 }
 
+/// Actions that each count a call in `calls` and return 0.
+fn counting(
+    calls: &Cell<u32>,
+) -> Actions<
+    impl FnOnce() -> u8 + '_,
+    impl FnOnce() -> u8 + '_,
+    impl FnOnce() -> u8 + '_,
+    impl FnOnce() -> u8 + '_,
+> {
+    let hit = move || {
+        calls.set(calls.get() + 1);
+        0
+    };
+    Actions {
+        prepare: hit,
+        core_update: hit,
+        drain: hit,
+        readahead: hit,
+    }
+}
+
+/// Actions where only `verb`'s runs, returning `code`; any other panics.
+fn only(
+    verb: Verb,
+    code: u8,
+) -> Actions<impl FnOnce() -> u8, impl FnOnce() -> u8, impl FnOnce() -> u8, impl FnOnce() -> u8> {
+    let action = move |mine: Verb| {
+        move || {
+            assert_eq!(verb, mine, "{mine:?} ran for {verb:?}");
+            code
+        }
+    };
+    Actions {
+        prepare: action(Verb::Prepare),
+        core_update: action(Verb::CoreUpdate),
+        drain: action(Verb::DrainQueue),
+        readahead: action(Verb::PoolReadahead),
+    }
+}
+
 #[test]
 fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
     for words in [
@@ -1202,58 +1242,29 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
         &["drain-queue", "--queue", "/run/nv-stx/updater/queue"],
         &["drain-queue", "--queue", "/run/nv-stx/helper/queue/"],
         &["drain-queue", "--queue", "/run/nv-stx/helper/queue", "x"],
+        // q121: pool-readahead takes no argument at all
+        &["pool-readahead", "x"],
+        &["pool-readahead", "/srv/nv-stx/pools/p0"],
+        &["pool-readahead", "--kb", "8192"],
+        &["pool_readahead"],
     ] {
         let calls = Cell::new(0);
-        let code = dispatch(
-            &argv(words),
-            || {
-                calls.set(calls.get() + 1);
-                0
-            },
-            || {
-                calls.set(calls.get() + 1);
-                0
-            },
-            || {
-                calls.set(calls.get() + 1);
-                0
-            },
-        );
+        let code = dispatch(&argv(words), counting(&calls));
         assert_eq!(code, EX_USAGE, "argv {words:?}");
         assert_eq!(calls.get(), 0, "argv {words:?} reached a verb");
         assert_eq!(parse_argv(&argv(words)), Verb::Usage);
     }
     // PRESERVE
     let calls = Cell::new(0);
-    assert_eq!(
-        dispatch(
-            &argv(&["prepare"]),
-            || {
-                calls.set(calls.get() + 1);
-                0
-            },
-            || panic!("core-update ran"),
-            || panic!("drain ran")
-        ),
-        0
-    );
+    assert_eq!(dispatch(&argv(&["prepare"]), counting(&calls)), 0);
     assert_eq!(calls.get(), 1);
-    assert_eq!(
-        dispatch(
-            &argv(&["--version"]),
-            || panic!("prepare ran"),
-            || panic!("core-update ran"),
-            || panic!("drain ran")
-        ),
-        0
-    );
+    assert_eq!(dispatch(&argv(&["prepare"]), only(Verb::Prepare, 0)), 0);
+    assert_eq!(dispatch(&argv(&["--version"]), only(Verb::Version, 0)), 0);
     // the one core-update argv reaches the action, and its status is the action's
     assert_eq!(
         dispatch(
             &argv(&["core-update", "--queue", "/run/nv-stx/updater/queue"]),
-            || panic!("prepare ran"),
-            || 78,
-            || panic!("drain ran")
+            only(Verb::CoreUpdate, 78)
         ),
         78
     );
@@ -1261,12 +1272,16 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
     assert_eq!(
         dispatch(
             &argv(&["drain-queue", "--queue", "/run/nv-stx/helper/queue"]),
-            || panic!("prepare ran"),
-            || panic!("core-update ran"),
-            || 78
+            only(Verb::DrainQueue, 78)
         ),
         78
     );
+    // q121: the bare pool-readahead runs its action and returns its status
+    assert_eq!(
+        dispatch(&argv(&["pool-readahead"]), only(Verb::PoolReadahead, 70)),
+        70
+    );
+    assert_eq!(parse_argv(&argv(&["pool-readahead"])), Verb::PoolReadahead);
     assert_eq!(
         parse_argv(&argv(&[
             "core-update",

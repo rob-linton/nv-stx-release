@@ -77,6 +77,9 @@ nv-stx-journal = { workspace = true }
 # WP-D0-02 (B) 2b (XO ruling (ii)): the helper's `core-update` also writes through it, beneath checked directory fds
 # only: mkdirat and openat(O_CREAT|O_EXCL|O_NOFOLLOW) of its root-only install directory and file, fchmod, fsync, and
 # unlinkat of that file and of the consumed queue request. `prepare` still makes no write call.
+# q121 (XO GO of 13 November 2026): the helper's `pool-readahead` reads mountinfo and sysfs through it (openat2 beneath
+# `/`, statx for the mount ID, readlinkat of /sys/dev/block links, a `slaves/` directory read) and writes one sysfs
+# attribute per configured pool disk, `queue/read_ahead_kb` (openat2 O_WRONLY|O_TRUNC, no symlink in any component).
 # A package edge serves both bins, so the limit to the helper bin is enforced by review, not by a tool
 rustix = { workspace = true, features = ["fs"] }
 # SEAM-01 0.58 (nv-stx's A6 ruling, 4 November 2026): one `tracing` event per terminal outcome of the service main
