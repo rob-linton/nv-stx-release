@@ -58,6 +58,16 @@ use super::{Pipeline, Stage};
 
 /// The largest source a pilot copy gathers whole (the GET's former whole-object bound; a GET now streams).
 pub(crate) const COPY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// q79 C7 (nv-stx's SEAM-05 ruling Q5, 13 November 2026): the largest UploadPartCopy, one manifest page of records (16
+/// records of the storage engine's 4 MiB). A larger part copy stays an explicit `ERR_UNSUPPORTED` (`501`) before any
+/// transfer, never a part staged as leaf pages, until a slice of its own carries copied parts over one page.
+pub(crate) const PART_COPY_LIMIT: u64 = 16 * 4 * 1024 * 1024;
+
+/// Whether an UploadPartCopy of `len` bytes is within the pilot's limits ([`COPY_LIMIT`], [`PART_COPY_LIMIT`]).
+pub(crate) const fn part_copy_fits(len: u64) -> bool {
+    len <= COPY_LIMIT && len <= PART_COPY_LIMIT
+}
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
@@ -255,8 +265,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 ));
             }
         };
-        // the pilot gathers the part whole: one over the limit is 501 (S3's own part limit, 5 GiB, is above it)
-        if end.saturating_sub(first) > COPY_LIMIT {
+        // the pilot gathers the part whole: one over the limit is 501 (S3's own part limit, 5 GiB, is above it); q79 C7:
+        // a part copy over one page of records stays 501 (nv-stx's ruling Q5)
+        if !part_copy_fits(end.saturating_sub(first)) {
             return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
         }
         let Some(pool) = self.exec.as_ref() else {
@@ -773,5 +784,21 @@ mod m1_tests {
             2,
             "CopyObject and UploadPartCopy both render the head's time"
         );
+    }
+}
+
+#[cfg(test)]
+mod q79_c7_part_copy {
+    use super::{PART_COPY_LIMIT, part_copy_fits};
+
+    /// q79 C7 DENY (nv-stx's ruling Q5): an UploadPartCopy over one page of records (16 x 4 MiB) is refused before any
+    /// transfer, now that UploadPart itself takes parts over 16 records; one page exactly still copies.
+    #[test]
+    fn a_part_copy_over_one_page_of_records_stays_refused() {
+        assert_eq!(PART_COPY_LIMIT, 64 << 20);
+        assert!(part_copy_fits(64 << 20));
+        assert!(part_copy_fits(1));
+        assert!(!part_copy_fits((64 << 20) + 1));
+        assert!(!part_copy_fits(256 << 20));
     }
 }
