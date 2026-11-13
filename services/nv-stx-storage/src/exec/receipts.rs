@@ -84,6 +84,21 @@ fn framed(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// The dev gate's interim binding identity for the release `package` under binding generation `generation`: its
+/// BindingId bytes and its configuration digest, as the receipts' authorship and (S3.5 slice 3b-ii) a derived output's
+/// lineage record name them.
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+pub(crate) fn dev_gate_binding(package: &[u8; 32], generation: u64) -> ([u8; 16], [u8; 32]) {
+    let id = framed(b"nv-stx.dev-gate.binding.v0", &[package]);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&id[..16]);
+    let config_digest = framed(
+        b"nv-stx.dev-gate.config.v0",
+        &[package, &generation.to_be_bytes()],
+    );
+    (b, config_digest)
+}
+
 impl ReceiptBook {
     /// The book for the gate whose HELLO pins `package`, minted on `node` under binding generation `generation`
     /// (at least 1), keeping allowing receipts for `reuse_ms` (`None`: no reuse). `None` for a zero generation.
@@ -106,13 +121,7 @@ impl ReceiptBook {
         reuse_ms: Option<u64>,
         clock: fn() -> u64,
     ) -> Option<Self> {
-        let id = framed(b"nv-stx.dev-gate.binding.v0", &[&package]);
-        let mut b = [0u8; 16];
-        b.copy_from_slice(&id[..16]);
-        let config_digest = framed(
-            b"nv-stx.dev-gate.config.v0",
-            &[&package, &generation.to_be_bytes()],
-        );
+        let (b, config_digest) = dev_gate_binding(&package, generation);
         Some(Self {
             authorship: SessionAuthorship {
                 issued_by: ServiceInstanceRef {

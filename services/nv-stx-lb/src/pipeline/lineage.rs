@@ -13,16 +13,24 @@
 //! 3. refuses the request on any deny, with the one `EXT_LINEAGE_DENIED` (403 `AccessDenied`), whose rendering names no
 //!    source bucket, key or reason. A transient failure (retry class `backoff`) keeps its own code.
 //!
+//! (S3.5 slice 3b-ii, the M1 bound) A plan naming more than [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct source buckets is
+//! refused `EXT_LINEAGE_DENIED` before any source is read (fail closed, never a partial evaluation). Within one guard
+//! call a policy read is made at most once per distinct (source bucket, folder chain): sources sharing their bucket
+//! and their key's candidate folders share the one read's answer, each still decided on its own key. Two keys in the
+//! same bucket under different folders are two reads, as the folder ACL layer reads each key's own ancestors.
+//!
 //! Storage re-checks the lineage row and the sources' release in its own snapshot on every pinned read (defence in
 //! depth) and refuses an unpinned (current, unresolved) read of a derived version, which the relay then resolves and
 //! guards here before reading it pinned. A DELETE is not a read and never comes here.
 
 use nv_stx_errors::{ErrorCode, RetryClass, auz, ext};
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::{LbReadPlan, LineageSource};
+use nv_stx_metadata::lb_adapter::{LbReadPlan, LineageSource, PolicyStateAnswer};
+use nv_stx_metadata::records::derived_artifact::MAX_LINEAGE_SOURCE_BUCKETS;
 use nv_stx_s3::adapter::S3Error;
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
+use nv_stx_types::id::BucketId;
 
 use super::Pipeline;
 use super::authn::GrantFacts;
@@ -82,6 +90,39 @@ fn transient(code: ErrorCode) -> bool {
     nv_stx_errors::registry::lookup(code).is_some_and(|e| e.retry() == RetryClass::Backoff)
 }
 
+/// Whether `sources` name more than [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct buckets (at most 64 sources: a bounded
+/// scan, stopping at the first bucket over the cap).
+fn over_bucket_cap(sources: &[LineageSource]) -> bool {
+    let mut seen: Vec<BucketId> = Vec::with_capacity(MAX_LINEAGE_SOURCE_BUCKETS);
+    for s in sources {
+        if !seen.contains(&s.bucket) {
+            if seen.len() == MAX_LINEAGE_SOURCE_BUCKETS {
+                return true;
+            }
+            seen.push(s.bucket);
+        }
+    }
+    false
+}
+
+/// The longest candidate folder of `key` (through its last `/` that is not the key's own last byte; empty for none):
+/// with the key's `too_long`, it fixes the folder chain a policy read sends ([`authz::folder_chain_of`]), so two sources
+/// with equal values here send the same read.
+fn folder_of(key: &[u8]) -> &[u8] {
+    let last = key.len().saturating_sub(1);
+    key.iter()
+        .take(last)
+        .rposition(|b| *b == b'/')
+        .and_then(|i| key.get(..=i))
+        .unwrap_or_default()
+}
+
+/// What one policy read is shared by inside one guard call: the source bucket, the key's folder and `too_long`.
+type ReadSlot = (BucketId, Vec<u8>, bool);
+
+/// The policy reads one guard call made, by [`ReadSlot`].
+type ReadCache = Vec<(ReadSlot, PolicyStateAnswer)>;
+
 impl<C: MonotonicClock> Pipeline<C> {
     /// SEAM-16 INV-EXT-27: `Ok` when `plan` is no derived version, or when the caller of `r` may read every source it
     /// carries; else the one `EXT_LINEAGE_DENIED`. Runs before any capability, byte or answer from the plan.
@@ -110,10 +151,22 @@ impl<C: MonotonicClock> Pipeline<C> {
             tracing::error!("lineage: a derived version's read reached a relay with no caller");
             return Err(denied());
         };
+        // SEAM-16 INV-EXT-35: (the M1 bound) over the distinct-bucket cap is refused before any source is read: fail
+        // closed, never a partial evaluation
+        if over_bucket_cap(&plan.lineage_sources) {
+            tracing::info!(
+                err.code = ext::EXT_LINEAGE_DENIED.name(),
+                reason = "source buckets over the cap",
+                cap = MAX_LINEAGE_SOURCE_BUCKETS,
+                "lineage: a derived version's read refused"
+            );
+            return Err(denied());
+        }
+        let mut reads = ReadCache::new();
         for (index, source) in plan.lineage_sources.iter().enumerate() {
             // boxed: two policy reads and a decision, which would otherwise grow every read path's future past
             // clippy::large_futures' 16 KiB; paid only for a derived version
-            if let Err(code) = Box::pin(self.source_readable(r, caller, source)).await {
+            if let Err(code) = Box::pin(self.source_readable(r, caller, source, &mut reads)).await {
                 if transient(code) {
                     return Err(S3Error::code(code));
                 }
@@ -132,12 +185,14 @@ impl<C: MonotonicClock> Pipeline<C> {
 
     /// One source, decided exactly as a direct `GetObject` of it (`GetObjectVersion` for a named version) by `r`'s caller
     /// is: read #1 and #2 of its bucket by name, in the endpoint's namespace, then `decide` with its key's folder chain.
-    /// The answered bucket must be the source's own: a name that now names another bucket is refused.
+    /// The answered bucket must be the source's own: a name that now names another bucket is refused. A read this guard
+    /// call already made for the source's [`ReadSlot`] is reused from `reads` (the same request, the same keys asked).
     async fn source_readable(
         &self,
         r: &Relay<'_, '_>,
         caller: Caller<'_>,
         source: &LineageSource,
+        reads: &mut ReadCache,
     ) -> Result<(), ErrorCode> {
         let (chain, too_long) = authz::folder_chain_of(&source.key);
         let parts = authz::DecideParts {
@@ -158,20 +213,28 @@ impl<C: MonotonicClock> Pipeline<C> {
                 upper_ms: caller.upper_ms,
             }),
         };
-        // SEAM-14 INV-AUZ-21: never from the policy cache; each source is read and decided afresh
-        let answer = authz::read_policy_state(
-            &self.meta,
-            r.header,
-            r.ev,
-            &source.bucket_name,
-            Some(&source.key),
-            &chain,
-        )
-        .await?;
+        let slot: ReadSlot = (source.bucket, folder_of(&source.key).to_vec(), too_long);
+        if !reads.iter().any(|(s, _)| *s == slot) {
+            // SEAM-14 INV-AUZ-21: never from the policy cache; each (bucket, folder chain) is read afresh in this
+            // request, once
+            let answer = authz::read_policy_state(
+                &self.meta,
+                r.header,
+                r.ev,
+                &source.bucket_name,
+                Some(&source.key),
+                &chain,
+            )
+            .await?;
+            reads.push((slot.clone(), answer));
+        }
+        let Some((_, answer)) = reads.iter().find(|(s, _)| *s == slot) else {
+            return Err(auz::AUZ_DENIED);
+        };
         // SEAM-16 INV-EXT-28: the source's own bucket, of this namespace; a name re-bound to another bucket is refused
         if answer.bucket.as_ref().map(|b| b.bucket) != Some(source.bucket) {
             return Err(auz::AUZ_DENIED);
         }
-        authz::decide(&parts, &answer).map(|_| ())
+        authz::decide(&parts, answer).map(|_| ())
     }
 }

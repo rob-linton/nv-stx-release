@@ -505,6 +505,11 @@ struct DevGateValues {
     /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
     #[serde(default)]
     output_grant: Option<String>,
+    /// (S3.5 slice 3b-ii) Write a lineage record (SEAM-16 §3.17, the DerivedArtifact `0x17` row and ObjectVersion
+    /// field 24) with every derived output, in its publication transaction. Absent or `false`: no lineage is written and
+    /// a derived output publishes exactly as before.
+    #[serde(default)]
+    lineage: bool,
 }
 
 /// The key path of the derived-output grant's ID.
@@ -1375,6 +1380,10 @@ pub(crate) struct StorageConfig {
     /// names none and every output is refused.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
+    /// (S3.5 slice 3b-ii) `[dev_gate] lineage = true`: every derived output is published with its lineage record.
+    /// `false` (the default): none is written.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_lineage: bool,
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
@@ -1964,6 +1973,8 @@ fn parse_inner(
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_lineage: v.dev_gate.as_ref().is_some_and(|g| g.lineage),
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]

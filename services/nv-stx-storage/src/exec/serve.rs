@@ -1106,6 +1106,7 @@ impl<S: ExecSource> ExecHost<S> {
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        lineage: Option<super::derived::LineageBinding>,
     ) -> Arc<super::derived::DerivedSink>
     where
         S: ExecSource<StandIns = SharedBedSource>,
@@ -1113,6 +1114,11 @@ impl<S: ExecSource> ExecHost<S> {
         if grant.is_none() {
             tracing::warn!(
                 "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+            );
+        }
+        if lineage.is_some() {
+            tracing::warn!(
+                "exec: [dev_gate] lineage is on: every derived output is published with its lineage record"
             );
         }
         Arc::new(super::derived::DerivedSink {
@@ -1130,6 +1136,7 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            lineage,
         })
     }
 

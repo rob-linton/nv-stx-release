@@ -1211,6 +1211,14 @@ async fn start_and_serve(
                             provider_uid: g.provider_uid,
                             binding: [0u8; 16],
                         },
+                        // S3.5 slice 3b-ii: lineage only with `[dev_gate] lineage = true` (absent: none written),
+                        // naming the gate's binding as its receipts do
+                        cfg.dev_gate_lineage.then(|| {
+                            crate::exec::derived::LineageBinding::dev_gate(
+                                g.release_digest,
+                                cfg.dev_gate_binding_generation,
+                            )
+                        }),
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d), Some(sink)),

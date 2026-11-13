@@ -1936,6 +1936,7 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
         binding_generation: None,
         receipt_reuse_ms: None,
         output_grant: grant.map(str::to_owned),
+        lineage: false,
     };
     let id = "000000000000000000000000000000d8";
     let g = super::output_grant(Some(&gate(Some(id))))
@@ -1960,6 +1961,28 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
             "{bad}"
         );
     }
+}
+
+/// S3.5 slice 3b-ii, `[dev_gate] lineage`: OFF when absent (no lineage is written), on only for an explicit `true`; a
+/// value that is not a bool refuses the table.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_lineage_is_off_when_absent_and_on_only_when_true() {
+    let values = |lineage: Option<Value>| -> Result<DevGateValues, serde_json::Error> {
+        let mut v = json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+        });
+        if let Some(l) = lineage {
+            v["lineage"] = l;
+        }
+        serde_json::from_value(v)
+    };
+    assert!(!values(None).unwrap().lineage, "off by default");
+    assert!(!values(Some(json!(false))).unwrap().lineage);
+    assert!(values(Some(json!(true))).unwrap().lineage);
+    assert!(values(Some(json!("true"))).is_err(), "a string is no bool");
 }
 
 /// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no

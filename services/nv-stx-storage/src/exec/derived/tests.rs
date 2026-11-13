@@ -28,6 +28,8 @@ use super::*;
 use crate::exec::audit_sealer::run_tests::{bucket, ctx, tid};
 
 const SOURCE_KEY: &[u8] = b"photos/a.jpg";
+/// The source version's generation, as its committed event carries it.
+const SOURCE_GENERATION: [u8; 16] = [0x5C; 16];
 const OUT_KEY: &[u8] = b".nvstx-derived/photos/a.jpg.txt";
 const FENCE: u64 = 3;
 
@@ -69,6 +71,7 @@ fn proposal(bucket: BucketId, key: &[u8], body: usize) -> DerivedOutputProposal 
     DerivedOutputProposal {
         bucket,
         source_key: SOURCE_KEY.to_vec(),
+        source_generation: SOURCE_GENERATION,
         output: DerivedOutput {
             key: key.to_vec(),
             content_type: b"text/plain".to_vec(),
@@ -169,6 +172,7 @@ fn storage_job_at(now_ms: fn() -> u64) -> StorageJob {
         grant_id(),
         ext().release_digest,
         now_ms,
+        None,
     )
 }
 
@@ -490,4 +494,159 @@ fn deny_a_failed_limits_read_and_allow_an_answered_one() {
         },
     };
     assert_eq!(quota_decision(Ok(Some(q))), Ok(Some(q)));
+}
+
+// ---- S3.5 slice 3b-ii: the lineage writer behind `[dev_gate] lineage` (SEAM-16 §3.17) ------------------------------
+
+/// The bed's lineage binding (`[dev_gate] lineage = true`, binding generation 1).
+fn lineage_on() -> LineageBinding {
+    LineageBinding::dev_gate(ext().release_digest, 1)
+}
+
+/// [`lineage_of`] for one source `(bucket, SOURCE_KEY, SOURCE_GENERATION)` of an output in [`scope`]'s `bucket()`.
+fn lineage_one(
+    on: Option<&LineageBinding>,
+    source_ns: &NamespaceScope,
+    source_bucket: BucketId,
+) -> Result<Option<DerivedArtifact>, PublishFailure> {
+    lineage_of(
+        on,
+        &scope(),
+        &[bucket()],
+        source_ns,
+        &[(source_bucket, SOURCE_KEY, SOURCE_GENERATION)],
+        ext().release_digest,
+        &mut OsEntropy::new(),
+    )
+}
+
+/// The tripwire's unit half (S3.5 slice 3b-ii; replaces slice 2's tripwire with `exec::tests`' scan): the one product
+/// `lineage()` override, `StorageJob`'s, is `None` unless the `[dev_gate] lineage` key is on. OFF: no record is built
+/// (nothing minted or checked) and the job names none, so the publication is the ordinary one (object-io's
+/// `s35_the_lineage_writer_is_off_by_default`: no field 24, no `0x17` row). ON: the job names the record, which the
+/// publication writes with the version in one transaction (object-io's
+/// `s35_a_derived_version_and_its_lineage_row_commit_in_one_transaction`).
+#[test]
+fn s35_tripwire_storage_jobs_lineage_is_none_unless_the_key_is_on() {
+    let job = |lineage| {
+        StorageJob::new(
+            JobId::from_bytes([0x6A; 16]).unwrap(),
+            FENCE,
+            bucket(),
+            grant_id(),
+            ext().release_digest,
+            now,
+            lineage,
+        )
+    };
+    let off = lineage_one(None, &scope(), bucket()).unwrap();
+    assert!(off.is_none(), "key off: no record");
+    assert!(job(off).lineage().is_none(), "key off: the job names none");
+    assert!(storage_job().lineage().is_none());
+    let on = lineage_one(Some(&lineage_on()), &scope(), bucket()).unwrap();
+    assert!(on.is_some(), "key on: a record");
+    assert_eq!(job(on.clone()).lineage(), on, "key on: the job names it");
+}
+
+/// ALLOW (key on): the record names a fresh `DerivedArtifactId` (kind 0x0047, `da_`, minted by the storage marker), the
+/// one source version exactly as the committed event names it (bucket, key, generation), the gate's binding, generation
+/// and configuration digest (as its receipts name them), the release, hop 1 and `Dependent`; it passes the 0x17 codec,
+/// and two outputs never share an artifact.
+#[test]
+fn s35_the_lineage_record_names_the_source_version_and_the_binding() {
+    let b = lineage_on();
+    let row = lineage_one(Some(&b), &scope(), bucket()).unwrap().unwrap();
+    let artifact = row.artifact().expect("a DerivedArtifactId");
+    assert!(
+        artifact.to_text().starts_with("da_"),
+        "{}",
+        artifact.to_text()
+    );
+    assert_eq!(
+        row.sources,
+        vec![SourceDependency {
+            bucket_id: bucket().as_bytes().to_vec(),
+            key: SOURCE_KEY.to_vec(),
+            generation: SOURCE_GENERATION.to_vec(),
+        }]
+    );
+    let (binding, config) = crate::exec::receipts::dev_gate_binding(&ext().release_digest, 1);
+    assert_eq!(row.binding_id, binding.to_vec());
+    assert_ne!(binding, [0u8; 16]);
+    assert_eq!(row.binding_generation, 1);
+    assert_eq!(row.config_digest, config.to_vec());
+    assert_eq!(row.release_digest, ext().release_digest.to_vec());
+    assert_eq!(row.hop_count, 1);
+    assert_eq!(row.policy, DependencyPolicy::Dependent.code());
+    nv_stx_metadata::records::publication::Body::check(&row).unwrap();
+    let again = lineage_one(Some(&b), &scope(), bucket()).unwrap().unwrap();
+    assert_ne!(again.artifact_id, row.artifact_id, "a fresh artifact each");
+    // the binding generation is in the configuration digest
+    assert_ne!(
+        LineageBinding::dev_gate(ext().release_digest, 2).config_digest,
+        b.config_digest
+    );
+}
+
+/// DENY (key on), before anything is written: a source of another namespace (another tenant's, or another namespace of
+/// this tenant), or in a bucket this publication did not read as the output namespace's own, is `EXT_LINEAGE_DENIED`.
+/// ALLOW: the output's own namespace and bucket.
+#[test]
+fn s35_deny_a_lineage_source_outside_the_outputs_namespace() {
+    let on = lineage_on();
+    let denied = Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED));
+    let other_tenant = NamespaceScope {
+        tenant: tid(0x71),
+        namespace: scope().namespace,
+    };
+    let other_namespace = NamespaceScope {
+        tenant: scope().tenant,
+        namespace: tid(0x72),
+    };
+    assert_eq!(lineage_one(Some(&on), &other_tenant, bucket()), denied);
+    assert_eq!(lineage_one(Some(&on), &other_namespace, bucket()), denied);
+    assert_eq!(lineage_one(Some(&on), &scope(), tid(0x73)), denied);
+    assert!(
+        lineage_one(Some(&on), &scope(), bucket())
+            .unwrap()
+            .is_some()
+    );
+    // key off: nothing is checked (the publication is the one before the writer)
+    assert_eq!(lineage_one(None, &other_tenant, bucket()), Ok(None));
+}
+
+/// The M1 bound (key on): 8 distinct source buckets (all read as the output namespace's own) are one record, its
+/// sources strictly ascending; 9 are refused `EXT_LINEAGE_DENIED` before anything is written; and the writer's cap is
+/// the lb guard's (one constant, `MAX_LINEAGE_SOURCE_BUCKETS` = 8).
+#[test]
+fn s35_deny_more_than_eight_source_buckets_and_allow_eight() {
+    assert_eq!(MAX_LINEAGE_SOURCE_BUCKETS, 8);
+    let buckets: Vec<BucketId> = (0..9u8).rev().map(|n| tid(0x80 + n)).collect();
+    let sources: Vec<LineageSourceRef<'_>> = buckets
+        .iter()
+        .map(|b| (*b, SOURCE_KEY, SOURCE_GENERATION))
+        .collect();
+    let write = |n: usize| {
+        lineage_of(
+            Some(&lineage_on()),
+            &scope(),
+            &buckets,
+            &scope(),
+            &sources[..n],
+            ext().release_digest,
+            &mut OsEntropy::new(),
+        )
+    };
+    let row = write(8).unwrap().unwrap();
+    assert_eq!(row.sources.len(), 8);
+    assert!(
+        row.sources
+            .windows(2)
+            .all(|w| w[0].bucket_id < w[1].bucket_id),
+        "sorted"
+    );
+    assert_eq!(
+        write(9),
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
 }

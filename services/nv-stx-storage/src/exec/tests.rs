@@ -5707,14 +5707,16 @@ mod put_lock {
     }
 }
 
-/// S3.5 slice 2 tripwire (the SEAM-03 owner's condition, 14 Nov 2026). Until slice 3 lands LineageGuard on every read
-/// path (HEAD and the lb's ResolveRead plan included), no product path may write ObjectVersion field 24 `lineage_ref`.
-/// object-io writes it only from `PublishJob::lineage()`, whose default is `None`, and `StorageJob` (in the dev-gate
-/// `exec::derived`) is storage's only `PublishJob`. This scans storage's non-test sources whatever the features, and
-/// fails if any of them overrides `lineage()` or adds another `PublishJob` impl. Slice 3 removes it in the same PR that
-/// adds the guard and the writer.
+/// S3.5 slice 3b-ii tripwire (replaces slice 2's, the SEAM-03 owner's condition of 14 Nov 2026). object-io writes
+/// ObjectVersion field 24 `lineage_ref` only from `PublishJob::lineage()`, whose default is `None`. Storage's one
+/// lineage writer is `StorageJob`'s override in the dev-gate `exec::derived`, and it returns only the record the
+/// `[dev_gate] lineage` key built (`None` unless the key is on: the unit half,
+/// `derived::tests::s35_tripwire_storage_jobs_lineage_is_none_unless_the_key_is_on`). This scans storage's non-test
+/// sources whatever the features and fails on a second `fn lineage(` anywhere, an override whose body is not the
+/// key-built field, a second `PublishJob` impl, a record built other than through the one keyed `lineage_of` call, or
+/// the key read anywhere but the sink's wiring.
 #[test]
-fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
+fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
@@ -5737,11 +5739,27 @@ fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
     walk(&root, &mut files);
     assert!(files.len() > 10, "the walk found storage's sources");
     let mut impls = Vec::new();
+    let mut overrides = Vec::new();
+    let mut builders = Vec::new();
+    let mut key_reads = Vec::new();
     for (name, src) in &files {
-        assert!(
-            !src.contains("fn lineage("),
-            "{name} defines `fn lineage(`: no product path may write lineage before slice 3's LineageGuard"
-        );
+        for (at, _) in src.match_indices("fn lineage(") {
+            overrides.push((name.clone(), at));
+        }
+        for (at, _) in src.match_indices("lineage_of(") {
+            // the definition (`fn lineage_of(`) is not a call
+            if !src[..at].ends_with("fn ") {
+                let call: String = src[at..]
+                    .chars()
+                    .take(80)
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                builders.push(format!("{name}: {call}"));
+            }
+        }
+        if src.contains(".dev_gate_lineage") {
+            key_reads.push(name.clone());
+        }
         for line in src.lines() {
             let l = line.trim_start();
             if l.starts_with("impl") && l.contains("PublishJob for ") {
@@ -5751,4 +5769,38 @@ fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
     }
     assert_eq!(impls.len(), 1, "storage's PublishJob impls: {impls:?}");
     assert!(impls[0].contains("PublishJob for StorageJob"), "{impls:?}");
+    // exactly one `fn lineage(` in storage, StorageJob's in exec/derived.rs
+    assert_eq!(overrides.len(), 1, "storage's `fn lineage(`: {overrides:?}");
+    let (file, at) = &overrides[0];
+    assert!(
+        file.ends_with("/src/exec/derived.rs"),
+        "the one lineage writer is exec/derived.rs's: {file}"
+    );
+    // its body returns the field and nothing else
+    let src = &files.iter().find(|(n, _)| n == file).unwrap().1;
+    let body = &src[*at..];
+    let body = &body[..body.find("\n    }").expect("the override's end")];
+    let code: Vec<&str> = body
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    assert_eq!(
+        code,
+        vec!["self.lineage.clone()"],
+        "StorageJob::lineage returns only the key-built field"
+    );
+    // the field is built only by the one keyed call, from the sink's `[dev_gate] lineage` binding
+    assert_eq!(builders.len(), 1, "lineage_of calls: {builders:?}");
+    assert!(
+        builders[0].contains("/src/exec/derived.rs: lineage_of(self.lineage.as_ref(),"),
+        "{builders:?}"
+    );
+    // and the key is read only where the sink is wired
+    assert_eq!(
+        key_reads,
+        vec![format!("{}/src/serve.rs", env!("CARGO_MANIFEST_DIR"))],
+        "`[dev_gate] lineage` reads"
+    );
 }

@@ -26,6 +26,13 @@
 //!   publishes nothing and a redelivered event publishes no second version (MKT §10 L499).
 //! - **Bounds.** Slice 1 publishes inline only: an output above the engine's inline bound (B4, 128 KiB by default) is
 //!   refused `ERR_UNSUPPORTED`, so no record is written and a failed publication leaves nothing to reclaim.
+//! - **Lineage (S3.5 slice 3b-ii, SEAM-16 §3.17).** Only with `[dev_gate] lineage = true`: the output's [`StorageJob`]
+//!   names a DerivedArtifact (a fresh `DerivedArtifactId`, the source version from the committed event, the gate's
+//!   binding, generation and configuration digest, the release, hop 1, `Dependent`), which the publication writes as
+//!   ObjectVersion field 24 and the `0x17` row in its own transaction. Before any write, a source outside the output's
+//!   namespace (or in a bucket this publication did not read as that namespace's own), or more than
+//!   [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct source buckets, refuses the output `EXT_LINEAGE_DENIED`. Off (absent): no
+//!   lineage, and the publication is exactly the one before.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,6 +48,9 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{DestinationGrantKey, JobKey};
+use nv_stx_metadata::records::derived_artifact::{
+    DependencyPolicy, DerivedArtifact, MAX_LINEAGE_SOURCE_BUCKETS, MAX_SOURCES, SourceDependency,
+};
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::job::Job;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
@@ -50,9 +60,9 @@ use nv_stx_object_io::pipeline::publication::{
 use nv_stx_types::DomainError;
 use nv_stx_types::context::{RequestContext, StorageFormatVersion};
 use nv_stx_types::id::{
-    AuditEventKind, BucketId, CommitKind, DestinationGrantId, InternalGenerationId,
-    InternalGenerationKind, JobId, ManifestKind, OutboxEventKind, PrincipalId, RequestKind,
-    StagingLeaseKind,
+    AuditEventKind, BucketId, CommitKind, DerivedArtifactKind, DestinationGrantId, IdEntropy,
+    InternalGenerationId, InternalGenerationKind, JobId, ManifestKind, OutboxEventKind,
+    PrincipalId, RequestKind, StagingLeaseKind,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::NamespaceProfileRef;
@@ -125,6 +135,9 @@ pub(crate) struct StorageJob {
     /// The grant check's clock, Unix ms (the grant writer's own clock: the bed's).
     now_ms: fn() -> u64,
     seen: Mutex<Option<JobSeen>>,
+    /// (S3.5 slice 3b-ii) The output's lineage record, built by [`lineage_of`] only while `[dev_gate] lineage` is on;
+    /// `None` publishes an ordinary version.
+    lineage: Option<DerivedArtifact>,
 }
 
 impl StorageJob {
@@ -135,6 +148,7 @@ impl StorageJob {
         grant: DestinationGrantId,
         release_digest: [u8; 32],
         now_ms: fn() -> u64,
+        lineage: Option<DerivedArtifact>,
     ) -> Self {
         Self {
             job,
@@ -144,6 +158,7 @@ impl StorageJob {
             release_digest,
             now_ms,
             seen: Mutex::new(None),
+            lineage,
         }
     }
 
@@ -201,6 +216,114 @@ impl PublishJob for StorageJob {
         }
         Ok(next)
     }
+
+    // SEAM-16 INV-EXT-27: (S3.5 slice 3b-ii) the one product lineage writer: `Some` only when the sink's
+    // `[dev_gate] lineage` key built the record ([`lineage_of`]); the publication writes it in its own transaction
+    fn lineage(&self) -> Option<DerivedArtifact> {
+        self.lineage.clone()
+    }
+}
+
+/// (S3.5 slice 3b-ii) The binding facts a lineage record names, which the sink holds only while `[dev_gate] lineage` is
+/// on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LineageBinding {
+    /// The BindingId bytes (SEAM-02 0x0043), non-zero.
+    pub(crate) binding: [u8; 16],
+    /// The binding generation, at least 1.
+    pub(crate) binding_generation: u64,
+    /// SHA-256 of the binding's configuration.
+    pub(crate) config_digest: [u8; 32],
+}
+
+impl LineageBinding {
+    /// The bed's: the dev gate's binding for the release `package` under `generation`, the very identity its receipts
+    /// name (`receipts::dev_gate_binding`).
+    pub(crate) fn dev_gate(package: [u8; 32], generation: u64) -> Self {
+        let (binding, config_digest) = super::receipts::dev_gate_binding(&package, generation);
+        Self {
+            binding,
+            binding_generation: generation,
+            config_digest,
+        }
+    }
+}
+
+/// One source version of a derived output: its bucket, key and generation.
+pub(crate) type LineageSourceRef<'a> = (BucketId, &'a [u8], [u8; 16]);
+
+/// (S3.5 slice 3b-ii; SEAM-16 §3.17) The lineage record of an output published in `output_ns`, or `None` when `on` is
+/// `None` (`[dev_gate] lineage` off: nothing is minted or checked). `owned` are the buckets this publication read as
+/// `output_ns`'s own; `source_ns` is the source context's namespace.
+///
+/// # Errors
+/// `EXT_LINEAGE_DENIED`, before anything is written: more than [`MAX_LINEAGE_SOURCE_BUCKETS`] distinct source buckets
+/// or more than [`MAX_SOURCES`] sources; a source namespace other than the output's, or a source bucket not in `owned`.
+/// `ERR_INTERNAL` for a record the codec would refuse; a mint failure's code, retried.
+pub(crate) fn lineage_of(
+    on: Option<&LineageBinding>,
+    output_ns: &NamespaceScope,
+    owned: &[BucketId],
+    source_ns: &NamespaceScope,
+    sources: &[LineageSourceRef<'_>],
+    release_digest: [u8; 32],
+    entropy: &mut impl IdEntropy,
+) -> Result<Option<DerivedArtifact>, PublishFailure> {
+    let Some(b) = on else {
+        return Ok(None);
+    };
+    let mut buckets: Vec<BucketId> = Vec::with_capacity(MAX_LINEAGE_SOURCE_BUCKETS);
+    for (bucket, _, _) in sources {
+        if !buckets.contains(bucket) {
+            buckets.push(*bucket);
+        }
+    }
+    // SEAM-16 INV-EXT-35: (the M1 bound) never a row a reader would refuse for its spread of source buckets
+    if buckets.len() > MAX_LINEAGE_SOURCE_BUCKETS || sources.len() > MAX_SOURCES {
+        tracing::warn!(
+            buckets = buckets.len(),
+            sources = sources.len(),
+            "exec: a derived output's lineage is over its bounds; refused (EXT_LINEAGE_DENIED)"
+        );
+        return Err(refused(ext::EXT_LINEAGE_DENIED));
+    }
+    // SEAM-16 INV-EXT-28: every source is of the output's own namespace, in a bucket read as that namespace's own
+    if source_ns != output_ns || buckets.iter().any(|s| !owned.contains(s)) {
+        tracing::warn!(
+            "exec: a derived output names a source outside its namespace; refused (EXT_LINEAGE_DENIED)"
+        );
+        return Err(refused(ext::EXT_LINEAGE_DENIED));
+    }
+    let artifact = ids::mint::<Storage, DerivedArtifactKind>(entropy)
+        .map_err(|e| PublishFailure::Retry(NvStxError::from(e).code()))?;
+    let mut deps: Vec<SourceDependency> = sources
+        .iter()
+        .map(|(bucket, key, generation)| SourceDependency {
+            bucket_id: bucket.as_bytes().to_vec(),
+            key: key.to_vec(),
+            generation: generation.to_vec(),
+        })
+        .collect();
+    // the row's sources are strictly ascending (sorted and unique)
+    deps.sort_by(|a, b| {
+        (&a.bucket_id, &a.key, &a.generation).cmp(&(&b.bucket_id, &b.key, &b.generation))
+    });
+    deps.dedup();
+    let row = DerivedArtifact {
+        artifact_id: artifact.as_bytes().to_vec(),
+        sources: deps,
+        binding_id: b.binding.to_vec(),
+        binding_generation: b.binding_generation,
+        release_digest: release_digest.to_vec(),
+        config_digest: b.config_digest.to_vec(),
+        hop_count: 1,
+        policy: DependencyPolicy::Dependent.code(),
+    };
+    nv_stx_metadata::records::publication::Body::check(&row).map_err(|_| {
+        tracing::error!("exec: a derived output's lineage record is malformed; refused");
+        refused(err::ERR_INTERNAL)
+    })?;
+    Ok(Some(row))
 }
 
 /// A refusal for good with `code`.
@@ -235,6 +358,9 @@ pub(crate) struct DerivedSink {
     /// S6.22 slice A: the bench gate whose option (A) flag says commit times come from PD's TSO (read at each publish,
     /// as a PUT's; `None`: never configured, the commit clock's wall time).
     pub(crate) bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// (S3.5 slice 3b-ii) `[dev_gate] lineage`: the binding every output's lineage record names; `None` (the key absent
+    /// or `false`) writes no lineage.
+    pub(crate) lineage: Option<LineageBinding>,
 }
 
 impl core::fmt::Debug for DerivedSink {
@@ -412,6 +538,19 @@ impl DerivedSink {
         let quota = quota_decision(
             nv_stx_object_io::pipeline::quota::derived(self.meta.authority(), &ctx, p.bucket).await,
         )?;
+        // S3.5 slice 3b-ii: the lineage record (only with `[dev_gate] lineage`), decided before any write: the source is
+        // the committed version the job was enqueued for, and the one bucket read as this namespace's own is the
+        // output's, which the kernel minted into the job context
+        let owned: Vec<BucketId> = ctx.bucket().map(|b| b.bucket).into_iter().collect();
+        let lineage = lineage_of(
+            self.lineage.as_ref(),
+            ctx.scope(),
+            &owned,
+            source.scope(),
+            &[(p.bucket, p.source_key.as_slice(), p.source_generation)],
+            self.ext.release_digest,
+            &mut entropy,
+        )?;
         // nothing above wrote anything: the pool is first touched here
         let Some(data) = self.data.get() else {
             return Err(PublishFailure::Retry(err::ERR_DEPENDENCY_UNAVAILABLE));
@@ -469,6 +608,7 @@ impl DerivedSink {
             grant,
             self.ext.release_digest,
             self.now_ms,
+            lineage,
         );
         let ids4 = (
             ids::mint::<Storage, AuditEventKind>(&mut entropy),
