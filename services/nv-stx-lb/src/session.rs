@@ -2956,9 +2956,11 @@ pub(crate) fn serve(
 pub(crate) fn serve_exec(
     r: Ready,
     stop: impl Future<Output = ()>,
+    drain: impl Future<Output = tokio::time::Instant>,
 ) -> (streams::Client, ExecPeer, impl Future<Output = Held>) {
     let (live, exec) = r.split();
-    let (client, task) = streams::serve(live, stop);
+    // WP-D3-17 L2a review M1: `drain` (a session replaced on a refreshed decision) drains it to empty, bounded
+    let (client, task) = streams::serve_draining(live, stop, drain);
     (client, exec, task)
 }
 

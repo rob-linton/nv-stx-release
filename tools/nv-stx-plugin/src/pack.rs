@@ -362,7 +362,8 @@ mod tests {
     use nv_stx_errors::ErrorKind;
     use nv_stx_package::extension::{check_class_consistency, check_error_declarations};
     use nv_stx_package::{
-        ArtifactWriter, Ceilings, DepCode, InstallAuthority, WriterFile, sha256, verify_slice,
+        ArtifactWriter, Ceilings, DepCode, InstallAuthority, PlatformFacts, WriterFile, sha256,
+        verify_slice,
     };
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -538,6 +539,68 @@ mod tests {
         assert_eq!(m.sbom.path, "sbom/demo.cdx.json");
         // M2: the writer's cross-references hold for the rewritten manifest and the file vector together
         bytes_of(pkg);
+    }
+
+    /// A generic-host build record packs a generic-host plugin (DCR-01 off-card dry-run, 13 Nov 2026: `pack` wrote no
+    /// `target.deployment_profile`, so every plugin was `bluefield` and a generic host refused it at step 5). The
+    /// manifest takes the record's value, which step 4 requires equal; the default record still packs the absent form.
+    #[test]
+    fn a_generic_host_record_packs_a_generic_host_plugin() {
+        let bin = elf();
+        let c = checked("demo");
+        let with = |p: Value| {
+            let mut r: Value = serde_json::from_slice(&record("demo", &bin)).unwrap();
+            r["deployment_profile"] = p;
+            serde_json::to_vec(&r).unwrap()
+        };
+        let pkg = assemble("demo", &bin, &with(json!("generic-host")), EMPTY_INV, &c).unwrap();
+        assert_eq!(
+            pkg.manifest.target.deployment_profile,
+            Some(nv_stx_package::DeploymentProfile::GenericHost)
+        );
+        let (bytes, digest, m) = bytes_of(pkg);
+        // the written manifest carries the field, as the literal the verifier reads
+        assert_eq!(
+            serde_json::to_value(&m).unwrap()["target"]["deployment_profile"],
+            "generic-host"
+        );
+        // ALLOW: a generic host (the declared platform) admits it, steps 2-14 with step 4's record/manifest check
+        assert_eq!(verify(&bytes, digest, &m), Ok(()));
+        // DENY: a BlueField node refuses it at step 5
+        let blue = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).unwrap();
+        assert_eq!(blue.manifest.target.deployment_profile, None);
+        let bf = crate::declared_platform(&blue.manifest);
+        assert_eq!(verify_on(&bytes, digest, &bf), Err(DepCode::TargetMismatch));
+        // a record profile outside the enum, or not a string, never packs
+        assert!(assemble("demo", &bin, &with(json!("dpu")), EMPTY_INV, &c).is_err());
+        assert!(assemble("demo", &bin, &with(json!(1)), EMPTY_INV, &c).is_err());
+    }
+
+    /// `verify` against a given node platform instead of the manifest's own.
+    fn verify_on(
+        bytes: &[u8],
+        digest: nv_stx_package::ArtifactDigest,
+        pf: &PlatformFacts,
+    ) -> Result<(), DepCode> {
+        let mut ceilings = Ceilings::interim_node().unwrap();
+        ceilings.tenant = Some(ceilings.node.clone());
+        let policy = nv_stx_package::VerificationPolicy {
+            mode: nv_stx_package::AdmissionMode::Development {
+                epoch: std::num::NonZeroU64::MIN,
+            },
+            trust: None,
+            platform: pf,
+            abi_basis: nv_stx_package::AbiBasis::InstalledHost,
+            staging_budget_bytes: u64::MAX,
+            expected_digest: Some(digest),
+            now_unix_s: None,
+            install_authority: InstallAuthority::Node,
+            ceilings: Some(&ceilings),
+        };
+        match verify_slice(bytes, &policy) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.rejection().expect("a refusal, not a harness error").code),
+        }
     }
 
     #[test]

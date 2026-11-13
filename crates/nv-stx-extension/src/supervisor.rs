@@ -11,6 +11,10 @@
 //! Rules:
 //! - **One process per key.** A worker serves exactly one [`WorkerKey`] (binding, binding generation, release digest)
 //!   and no other. A different key ends the current worker and starts a fresh one (INV-EXT-29, INV-EXT-59).
+//! - **The binding's settings reach the worker.** Each launch gets the binding's validated settings
+//!   ([`BindingConfigOffer`], sent in `HELLO_ACK`; S4.23 slice 1b). A worker serves the settings it was launched with
+//!   only: other settings under the same key end it and start a fresh one. Settings outside the broker's bounds start
+//!   nothing (`EXT_PROVIDER_UNAVAILABLE`, fail closed).
 //! - **Only the pinned bytes run.** A launched worker whose executed digest is not the key's is killed before it is
 //!   asked anything, and the gate answers `EXT_PROVIDER_UNAVAILABLE`.
 //! - **A failed worker is never asked again.** A crash, a missed deadline or a broken session kills the worker at once
@@ -37,6 +41,8 @@ use nv_stx_extension_api::dispatch::{
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+
+pub use crate::rpc::hello::BindingConfigOffer;
 use nv_stx_types::context::RequestContext;
 
 /// The first wait before a failed launch is tried again.
@@ -102,15 +108,22 @@ pub trait LiveWorker: Send {
 
 /// Makes worker processes. Each call starts a fresh process; a launcher never hands out one it made before.
 pub trait WorkerLauncher: Send + Sync {
-    /// Starts a fresh worker for `key` and completes its session.
+    /// Starts a fresh worker for `key` and completes its session, sending `config` (the binding's settings) in its
+    /// `HELLO_ACK`.
     ///
     /// # Errors
-    /// Why no worker runs; the supervisor answers `EXT_PROVIDER_UNAVAILABLE` and backs off.
-    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError>;
+    /// Why no worker runs (settings outside the broker's bounds included); the supervisor answers
+    /// `EXT_PROVIDER_UNAVAILABLE` and backs off.
+    fn launch(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+    ) -> Result<Box<dyn LiveWorker>, ExtError>;
 }
 
 struct State {
-    key: Option<WorkerKey>,
+    /// The key and the digest of the settings the current worker was (or is to be) launched with.
+    key: Option<(WorkerKey, [u8; 32])>,
     worker: Option<Box<dyn LiveWorker>>,
     retry_at: Option<Instant>,
     backoff: Duration,
@@ -182,7 +195,9 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.serve(key, |w| w.gate(hook, input, deadline))
+        self.serve(key, &BindingConfigOffer::default(), |w| {
+            w.gate(hook, input, deadline)
+        })
     }
 
     /// Delivers one `object.committed` event on the worker for `key` (S3.4), as a job under `lease` when one is given,
@@ -198,23 +213,50 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
-        self.serve(key, |w| w.observe(hook, object, deadline, lease))
+        self.observe_configured(
+            key,
+            &BindingConfigOffer::default(),
+            hook,
+            object,
+            deadline,
+            lease,
+        )
     }
 
-    /// Runs `call` on the worker for `key`, starting or replacing it first when needed (module rules).
+    /// As [`Self::observe`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1b).
+    ///
+    /// # Errors
+    /// As [`Self::gate`].
+    pub fn observe_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        self.serve(key, config, |w| w.observe(hook, object, deadline, lease))
+    }
+
+    /// Runs `call` on the worker for `key` with the settings `config`, starting or replacing it first when needed
+    /// (module rules).
     fn serve<O>(
         &self,
         key: &WorkerKey,
+        config: &BindingConfigOffer,
         call: impl FnOnce(&mut dyn LiveWorker) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         let mut s = self
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
-        // SEAM-16 INV-EXT-29: a worker serves one (binding, generation, release); another key ends it
-        if s.key != Some(*key) {
+        // SEAM-16 INV-EXT-29: a worker serves one (binding, generation, release) and the settings it was launched
+        // with; another key or other settings end it
+        let want = (*key, config.digest());
+        if s.key != Some(want) {
             s.end_worker();
-            s.key = Some(*key);
+            s.key = Some(want);
             s.retry_at = None;
             s.backoff = RESTART_BACKOFF_MIN;
         }
@@ -223,7 +265,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             if s.retry_at.is_some_and(|t| now < t) {
                 return Err(ExtError::ProviderUnavailable);
             }
-            match self.launcher.launch(key) {
+            match self.launcher.launch(key, config) {
                 Ok(w) if w.digest() == key.digest => {
                     s.worker = Some(w);
                     s.retry_at = None;
@@ -331,6 +373,25 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
         self.supervisor.observe(&key, hook, object, deadline, lease)
     }
+
+    /// Delivers one `object.committed` event on the worker of the binding the event's bucket names, `key`, launched
+    /// with that binding's settings `config` (S4.23 slice 1b). The gate's own key is left as it is: the binding
+    /// travels with the call, so a concurrent call for another bucket never runs under this binding's settings.
+    ///
+    /// # Errors
+    /// As [`WorkerSupervisor::observe`].
+    pub fn observe_bound(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        self.supervisor
+            .observe_configured(key, config, hook, object, deadline, lease)
+    }
 }
 
 impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
@@ -376,6 +437,7 @@ pub struct LocalDevLauncher {
 #[cfg(feature = "local-launch")]
 type LaunchJob = (
     [u8; 32],
+    BindingConfigOffer,
     std::sync::mpsc::Sender<
         Result<crate::sandbox::local_dev::LocalDevWorker, crate::sandbox::local_dev::LaunchError>,
     >,
@@ -394,11 +456,12 @@ impl LocalDevLauncher {
             .name("nvstx-worker-launch".into())
             .spawn(move || {
                 // ends when the launcher is dropped; its workers' parent-death signal then ends them too
-                for (digest, reply) in rx {
-                    let _ = reply.send(crate::sandbox::local_dev::launch_pinned(
+                for (digest, config, reply) in rx {
+                    let _ = reply.send(crate::sandbox::local_dev::launch_configured(
                         &exe,
                         &scratch,
                         Some(digest),
+                        &config,
                     ));
                 }
             })?;
@@ -410,12 +473,16 @@ impl LocalDevLauncher {
 
 #[cfg(feature = "local-launch")]
 impl WorkerLauncher for LocalDevLauncher {
-    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+    fn launch(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+    ) -> Result<Box<dyn LiveWorker>, ExtError> {
         let (reply, answer) = std::sync::mpsc::channel();
         self.launches
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?
-            .send((key.digest, reply))
+            .send((key.digest, config.clone(), reply))
             .map_err(|_| ExtError::ProviderUnavailable)?;
         answer
             .recv()
@@ -459,23 +526,7 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
-        // as for a gate: text that is not UTF-8 is refused, never passed through altered
-        let text =
-            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
-        let mut user_metadata = std::collections::BTreeMap::new();
-        for (k, v) in object.user_metadata {
-            user_metadata.insert(text(k)?, text(v)?);
-        }
-        let input = crate::rpc::proto::CommittedInput {
-            bucket: text(object.bucket)?,
-            key: text(object.key)?,
-            size: object.size,
-            content_type: text(object.content_type)?,
-            user_metadata,
-            // the broker session issues the handles (S3.2, S3.4)
-            source_handle: Vec::new(),
-            job_handle: Vec::new(),
-        };
+        let input = committed_input(object)?;
         match lease {
             Some(lease) => self.notify_job(hook, input, deadline, lease),
             None => self.notify(hook, input, deadline),
@@ -485,6 +536,28 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
     fn kill(&mut self) {
         self.stop();
     }
+}
+
+/// The wire input of one `object.committed` event. As for a gate, text that is not UTF-8 is refused
+/// (`EXT_PROVIDER_UNAVAILABLE`), never passed through altered.
+fn committed_input(
+    object: ObservedObject<'_>,
+) -> Result<crate::rpc::proto::CommittedInput, ExtError> {
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+    let mut user_metadata = std::collections::BTreeMap::new();
+    for (k, v) in object.user_metadata {
+        user_metadata.insert(text(k)?, text(v)?);
+    }
+    Ok(crate::rpc::proto::CommittedInput {
+        bucket: text(object.bucket)?,
+        key: text(object.key)?,
+        size: object.size,
+        content_type: text(object.content_type)?,
+        user_metadata,
+        // the broker session issues the handles (S3.2, S3.4)
+        source_handle: Vec::new(),
+        job_handle: Vec::new(),
+    })
 }
 
 /// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
@@ -513,6 +586,18 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
         }
         let content_type = text(input.content_type)?;
         self.invoke(hook, md, &content_type, deadline)
+    }
+
+    // S4.23 slice 1b: the production worker delivers `object.committed` too, as the local worker does
+    fn observe(
+        &mut self,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        let input = committed_input(object)?;
+        self.notify(hook, input, deadline, lease)
     }
 
     fn kill(&mut self) {

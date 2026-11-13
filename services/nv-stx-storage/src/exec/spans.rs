@@ -71,7 +71,7 @@
 use std::cell::RefCell;
 #[cfg(feature = "bed-config-source")]
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use nv_stx_rpc::proto;
@@ -213,6 +213,82 @@ pub(crate) const EXT_HOOK: &str = "ext.hook";
 thread_local! {
     /// The open Dispatch's provider calls on this thread; `None` outside a Dispatch.
     static OPEN: RefCell<Option<Vec<Child>>> = const { RefCell::new(None) };
+}
+
+/// What a write's background publication names on its span line (S2.10 b1, WP-D1-10; SEAM-18 §3.14 "publication"): a
+/// one-sync PUT, part or Complete is answered after its records are durable and published later on a publisher thread
+/// (`bench_ack`), which has no open collector, so its commit used to leave no span and an explanation could not tell
+/// `confirmed` from `uncommitted`. The Dispatch's thread captures this at [`super::bench_ack::BenchPut::start`] from
+/// [`publish_parent`]; the publisher writes one line under the Dispatch's span. Only raw IDs and the sink are held:
+/// nothing is formatted on the request path.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishSpan {
+    sink: Arc<ExecSpans>,
+    request: Option<RequestId>,
+    trace: Option<[u8; 16]>,
+    parent: [u8; 8],
+}
+
+thread_local! {
+    /// The open write Dispatch's [`PublishSpan`] on this thread; `None` outside one, or when spans are off.
+    static PUBLISH: RefCell<Option<PublishSpan>> = const { RefCell::new(None) };
+}
+
+impl PublishSpan {
+    /// The publication parent of the Dispatch on `env`, whose own span is `parent`, recorded into `sink`.
+    pub(crate) fn new(sink: &Arc<ExecSpans>, env: &proto::Envelope, parent: [u8; 8]) -> Self {
+        Self {
+            sink: Arc::clone(sink),
+            request: env
+                .ids
+                .as_ref()
+                .and_then(|ids| <[u8; 16]>::try_from(ids.request_id.as_slice()).ok())
+                .and_then(|b| RequestId::from_bytes(b).ok()),
+            trace: TraceContext::decode(&env.trace).ok().map(|t| t.trace_id),
+            parent,
+        }
+    }
+
+    /// The line (no newline) of a publication `op` that started at `start_unix_ns` and took `duration_ns`.
+    pub(crate) fn line(
+        &self,
+        op: &'static str,
+        start_unix_ns: u64,
+        duration_ns: u64,
+        ok: bool,
+    ) -> String {
+        let request = self
+            .request
+            .map_or_else(|| "invalid".to_owned(), |r| r.to_text());
+        let trace = self.trace.map_or_else(|| "invalid".to_owned(), |t| hex(&t));
+        // every value is a catalogue name, the request ID's text, a number or hex, so none needs JSON escaping
+        format!(
+            "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
+             \"parent_span_id\":\"{}\",\"op\":\"{op}\",\"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\
+             \"calls\":1,\"failed\":{},\"status\":\"{}\"}}",
+            hex(&self.parent),
+            u8::from(!ok),
+            if ok { "OK" } else { "FAILED" }
+        )
+    }
+
+    /// Records the publication `op` (publisher thread): nothing is formatted when spans are off.
+    pub(crate) fn record(&self, op: &'static str, start_unix_ns: u64, duration_ns: u64, ok: bool) {
+        if self.sink.attached() {
+            self.sink
+                .record(&self.line(op, start_unix_ns, duration_ns, ok));
+        }
+    }
+}
+
+/// Sets (or clears) this thread's open write Dispatch's publication parent.
+pub(crate) fn set_publish_parent(p: Option<PublishSpan>) {
+    PUBLISH.with(|c| *c.borrow_mut() = p);
+}
+
+/// The open write Dispatch's publication parent on this thread, for a publication that runs after the answer.
+pub(crate) fn publish_parent() -> Option<PublishSpan> {
+    PUBLISH.with(|c| c.borrow().clone())
 }
 
 /// Opens this thread's collector for one Dispatch (a collector a panicked Dispatch left open is replaced).
@@ -860,6 +936,35 @@ mod tests {
 
     fn rid() -> RequestId {
         RequestId::from_bytes([7; 16]).unwrap()
+    }
+
+    /// S2.10 b1: a background publication's line names the Dispatch's request and trace and sits under its span (the
+    /// parent captured on the Dispatch's thread), and the thread-local is cleared after the Dispatch.
+    #[test]
+    fn a_publication_line_sits_under_its_dispatch_span() {
+        let env = envelope(*rid().as_bytes());
+        let sink = Arc::new(ExecSpans::default());
+        set_publish_parent(Some(PublishSpan::new(&sink, &env, [0x5a; 8])));
+        let p = publish_parent().unwrap();
+        set_publish_parent(None);
+        assert!(publish_parent().is_none());
+        let l = p.line("cp019.publish", 1_000, 20, true);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap();
+        assert_eq!(v["schema"], "nv-stx.span.v1");
+        assert_eq!(v["request_id"], rid().to_text());
+        assert_eq!(v["trace_id"], "ab".repeat(16));
+        assert_eq!(v["parent_span_id"], "5a".repeat(8));
+        assert_eq!(v["op"], "cp019.publish");
+        assert_eq!(
+            (v["calls"].as_u64(), v["failed"].as_u64()),
+            (Some(1), Some(0))
+        );
+        let f: serde_json::Value =
+            serde_json::from_str(&p.line("cp019.publish", 1, 1, false)).unwrap();
+        assert_eq!(
+            (f["status"].as_str(), f["failed"].as_u64()),
+            (Some("FAILED"), Some(1))
+        );
     }
 
     /// WP-D1-07 task 6 (SEAM-18 §3.14): the `ext.hook` line is valid JSON naming the hook, the package's release digest,
