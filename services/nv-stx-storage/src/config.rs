@@ -154,7 +154,7 @@ pub(crate) struct Values {
     #[serde(default = "put_zero_copy_default")]
     put_zero_copy: bool,
     /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
-    /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
+    /// `dontneed` or `direct` (absent: CP-014's default, `buffered`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
@@ -171,10 +171,11 @@ pub(crate) struct Values {
     data_direct_min_bytes: Option<u64>,
     /// S6.27 c) (`data_write_direct`): a record whose payload is at least `data_direct_min_bytes` and whose span is
     /// page-aligned is written `O_DIRECT` (the same bytes on disk; its covering `fdatasync` still before its receipt).
-    /// OFF when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    /// Absent: CP-014's default, ON (Rob, 13 November 2026: "bypass page cache" meant PUTs). `data-path` builds only
+    /// (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
-    data_write_direct: bool,
+    data_write_direct: Option<bool>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -345,7 +346,7 @@ pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 #[cfg(feature = "data-path")]
 pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
 
-/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
+/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `buffered` when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
 
@@ -358,7 +359,7 @@ pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 
-/// S6.27 c): the key of the `O_DIRECT` writes of large records (off when absent). A boolean has no field rule, so only
+/// S6.27 c): the key of the `O_DIRECT` writes of large records (on when absent). A boolean has no field rule, so only
 /// the tests name it.
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
@@ -370,7 +371,7 @@ fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
-    write_direct: bool,
+    write_direct: Option<bool>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -396,7 +397,7 @@ fn data_io(
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
-        write_direct,
+        write_direct: write_direct.unwrap_or(d.write_direct),
     })
 }
 
@@ -924,6 +925,12 @@ pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_SPAN_SPOOL_KEY: &str = "metadata.bed_span_spool_mib";
 
+/// E5b tail run (XO ruling 3, 12 November 2026): the key path of the bed's publication hold file. While the file
+/// exists, every answered one-sync PUT's background publication waits before it starts, so a power cut lands on acked,
+/// unpublished PUTs and the next start must replay them. `bed-config-source` builds only.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BENCH_PUBLICATION_HOLD_FILE_KEY: &str = "metadata.bench_publication_hold_file";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -963,6 +970,12 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_stripe: Option<String>,
+    /// E5b tail run: [`BENCH_PUBLICATION_HOLD_FILE_KEY`], an absolute path; absent holds nothing. Accepted only in a
+    /// `bed-config-source` build; every other build refuses it as an unknown key (exit 78), so a product build can
+    /// never hold a publication.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bench_publication_hold_file: Option<String>,
     /// S5.13 spans v2 follow-up: [`BED_SPAN_SPOOL_KEY`], the span file's rotation size in MiB. Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (exit 78).
     #[cfg(feature = "bed-config-source")]
@@ -1400,6 +1413,10 @@ pub(crate) struct StorageConfig {
     /// S6.27: `[metadata] bed_stripe` ([`BED_STRIPE_KEY`]); `Batch` when absent, as every product build.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_stripe: nv_stx_object_io::pipeline::put::StripeMode,
+    /// E5b tail run: `[metadata] bench_publication_hold_file` ([`BENCH_PUBLICATION_HOLD_FILE_KEY`]), absolute and
+    /// normalized; `None` (the default) holds nothing.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bench_publication_hold_file: Option<PathBuf>,
     /// S5.13 spans v2 follow-up: `[metadata] bed_span_spool_mib` ([`BED_SPAN_SPOOL_KEY`]) in bytes; 2 MiB when absent.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_span_file_cap: u64,
@@ -1451,8 +1468,8 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) put_zero_copy: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
-    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); direct reads, write advice on, 1 MiB, no
-    /// direct writes by default.
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); buffered reads, write advice on, 1 MiB,
+    /// direct writes of large records by default (Rob, 13 November 2026).
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
@@ -1909,6 +1926,14 @@ fn parse_inner(
         .as_deref()
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
+    // E5b tail run: the hold file path, under the same rule (absolute, no `.` or `..`)
+    #[cfg(feature = "bed-config-source")]
+    let bench_publication_hold_file = v
+        .metadata
+        .bench_publication_hold_file
+        .as_deref()
+        .map(|p| normalized_absolute(p, BENCH_PUBLICATION_HOLD_FILE_KEY))
+        .transpose()?;
     // S1.23 P6: one stand-in source; a bed source and a signed catalog together are refused, never merged
     let catalog = catalog_config(&v.metadata)?;
     // S1.23 P5b (#1837 review MED-1): the floor outlives a reboot, so it never sits on the runtime tmpfs (`/run` or
@@ -2010,6 +2035,8 @@ fn parse_inner(
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
         bed_stripe,
+        #[cfg(feature = "bed-config-source")]
+        bench_publication_hold_file,
         #[cfg(feature = "bed-config-source")]
         bed_span_file_cap,
         small_record_lanes,

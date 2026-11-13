@@ -42,6 +42,7 @@ fn gate(md: &Mem, ctx: &RequestContext, lwm: u64) -> Option<usize> {
         md,
         &maintenance(ctx),
         &u,
+        &crate::pipeline::reclaim::LiveLeases::default(),
         lwm,
         NOW_MS,
         gate_mint(),

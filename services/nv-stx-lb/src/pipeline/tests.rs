@@ -57,6 +57,9 @@ mod identity_mapping_tests;
 // S4.7 (WP-D3-07): a bucket folder's security descriptor, likewise a child of this module
 #[path = "folder_security_tests.rs"]
 mod folder_security_tests;
+// S4.7: the folder ACL layer of GetObject and HeadObject (SEAM-14 §3.10 L3), likewise a child of this module
+#[path = "windows_get_tests.rs"]
+mod windows_get_tests;
 
 // S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
 #[path = "catalog_tests.rs"]

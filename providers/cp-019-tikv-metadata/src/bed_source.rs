@@ -519,6 +519,19 @@ async fn namespace_fence_row<T: SeedTxn>(
     Ok(Some((k, v)))
 }
 
+/// The NamespaceSecurityProfile `0xC0` version 1 of a new namespace: explicit `none` (SEAM-03 §3.6 L688; KMS slice 2e).
+///
+/// # Errors
+/// The codec's refusals.
+pub(crate) fn namespace_profile_v1_row(scope: &NamespaceScope) -> Result<Row, MdError> {
+    use nv_stx_metadata::authority::NamespaceSecurityProfileKey;
+    use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+    let k = NamespaceSecurityProfileKey { profile_version: 1 }.encode_in(scope)?;
+    let v =
+        crate::record_value::encode_owned(scope, &k, &NamespaceSecurityProfile::initial_none())?;
+    Ok((k, v))
+}
+
 /// The OD-MD-24 (a) principal mirror row to insert for the credential's principal (S1.14 task 3): `LocalUser`, homed
 /// in the credential's tenant, `Active`, generation 1, when the namespace stores none; `None` when one is stored (kept
 /// as stored, after CP-019's reader has checked it). `LookupCredential` and `ReadPolicyState` read this row before the
@@ -599,6 +612,10 @@ pub async fn seed_credential_in<T: SeedTxn>(
             stored.push((key, v));
         }
         crate::backup_coverage::check_rows(&rows, &stored)?;
+        // KMS slice 2e (SEAM-03 §3.6 L688, nv-stx condition 4): a namespace is created with its NamespaceSecurityProfile
+        // 0xC0 version 1, explicit `none`, in the same transaction. An existing namespace gets none (no backfill: its
+        // first default write is a labelled migration, and absent reads as `none`)
+        rows.push(namespace_profile_v1_row(&rec.scope)?);
         Some(rows)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
@@ -719,6 +736,8 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
         owner: seed.owner,
         encryption_profile: seed.encryption_profile,
         security_domain: seed.security_domain,
+        // the bed seed writes explicit-`none` buckets only (OD-S3-28 (a): the namespace default it seeds is `none`)
+        encryption: nv_stx_types::profile::EncryptionMode::None,
         created_at_ns: seed.created_at_ns,
     })?;
     let k02 = BucketNameKey {

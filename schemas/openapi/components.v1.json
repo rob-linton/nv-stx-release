@@ -36,6 +36,10 @@
         "type": "http",
         "scheme": "bearer",
         "description": "A recovery token `nvx1v_...` for this node (SEAM-17 §3.19), on agent.recovery.local only; the socket's uid confers nothing (§3.10.4)."
+      },
+      "serviceClient": {
+        "type": "mutualTLS",
+        "description": "A service caller's svc leaf over mutual TLS (SEAM-13 §3.13.1 service-client sub-profile), never a session: on the KMS relay route, CP-023's plugin-worker/q/cp-023 (SEAM-17 §3.21.3)."
       }
     },
     "schemas": {
@@ -275,6 +279,17 @@
               }
             }
           }
+        }
+      },
+      "VersionCounts": {
+        "type": "object",
+        "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts (S4.2 C2, API-B09): nv-stx-mgmt-api `version_counts::VersionCountsView`, one bucket's whole ObjectVersionOrder counts at one metadata timestamp (SEAM-03 §3.7 count_bucket_versions). Counts only. A response view: clients ignore members they do not know",
+        "required": ["bucket_id", "snapshot_ts", "versions", "delete_markers"],
+        "properties": {
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "versions": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "delete_markers": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
         }
       },
       "LoginResponse": {
