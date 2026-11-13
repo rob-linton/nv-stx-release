@@ -3827,6 +3827,36 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
             })
             .collect())
     }
+
+    async fn current_namespace_profile(
+        &mut self,
+    ) -> Result<
+        Option<nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile>,
+        MdError,
+    > {
+        use nv_stx_metadata::authority::{NamespaceSecurityProfileKey, ScanKey as _};
+        use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+        // KMS slice 2e (nv-stx5 condition 4): one reverse scan of limit 1 over this transaction's own 0xC0 range, at the
+        // transaction's start timestamp, the same snapshot as the create's other reads. A snapshot read is enough: a
+        // later profile append never changes a bucket already created (SEAM-02 §3.9, never retroactive)
+        // S6.25 (F) D3: the bucket-admin read is outside every grant scope's set, as content_page
+        self.gate.unchecked()?;
+        let r = nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?;
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(p) = pairs.next() else {
+            return Ok(None);
+        };
+        let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+        let k = Vec::<u8>::from(k);
+        // SEAM-03 INV-MD-05: the §3.5 owner check, and R9 (the body's version equal to its key's), fail closed
+        let body = decode::<NamespaceSecurityProfile>(&self.scope, &k, &v)?.record;
+        NamespaceSecurityProfileKey::decode_under(&self.scope, &k)?;
+        Ok(Some(body))
+    }
 }
 
 #[cfg(test)]
