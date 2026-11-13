@@ -739,6 +739,23 @@ impl MetadataScope {
         }
     }
 
+    /// (P9 9b-3) A test tenant-rows `ClusterBootstrap` scope that no kernel minted: as
+    /// [`MetadataScope::for_test_cluster_bootstrap`], carrying the latched `tenant` (the product form is
+    /// `for_cluster_bootstrap` over the kernel's `mint_first_tenant_rows_grant`). `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_bootstrap_tenant(
+        principal: PrincipalContext,
+        deadline: Deadline,
+        commit: CommitId,
+        tenant: TenantId,
+    ) -> Self {
+        Self {
+            tenant: Some(tenant),
+            ..Self::for_test_cluster_bootstrap(principal, deadline, commit)
+        }
+    }
+
     /// (KMS 2e (ii-a1)) A test `NamespaceProfileAdmin` scope that no kernel minted, as
     /// [`MetadataScope::for_namespace_profile`] builds one from a grant: `tenant`/`namespace`, no principal, the first
     /// epoch, `commit` its reconcile identity. `test-doubles` only, like [`MetadataScope::for_test`].
