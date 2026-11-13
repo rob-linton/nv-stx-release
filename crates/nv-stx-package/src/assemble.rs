@@ -248,7 +248,7 @@ pub fn dev_package_from_dist(
         "security_version": o.security_version,
         "total_size_bytes": 0
     });
-    // SEAM-19 §3.28: the manifest's `target.deployment_profile` is the build record's (absent in both = `bluefield`),
+    // Per SEAM-19 §3.28, the manifest's `target.deployment_profile` is the build record's (absent in both = `bluefield`),
     // which the verifier requires equal at step 4 (`build record deployment_profile differs from the manifest`); a
     // generic-host record therefore packs a generic-host artifact, as `xtask package-core` does for the core
     match rec.get("deployment_profile") {
