@@ -97,11 +97,14 @@ def capability_binding(op, range_end=1024, fence=None):
 BUCKET_ADMIN = 1 << 8                                            # CapOps bit 8 (bucket ops PR2b)
 
 
-def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9, principal=False, identity=False):
+def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9, principal=False, identity=False,
+                         folder=False):
     # BucketAdminBinding v1, SEAM-14 block struct 0x1403: scope, target, operation, worker, policy
     out = u16(0x1403) + u16(1)
     out += ident(1) + ident(namespace)                           # NamespaceScope: tenant, namespace
-    if identity:
+    if folder:
+        out += u8(5)                                             # target FolderSecurity (S4.7, WP-D3-07), no payload
+    elif identity:
         out += u8(4)                                             # target IdentityAdmin (S4.7), no payload
     elif principal:
         out += u8(3)                                             # target CreatePrincipal (S1.14 task 3), no payload
@@ -206,6 +209,12 @@ def render():
         f"token-kcap-identity-{name}=" + bucket_token(bucket_admin_binding(op, identity=True),
                                                       guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex()
         for name, op in (("put", 65), ("get", 66), ("delete", 67), ("list", 68))
+    ] + [
+        # S4.7 (WP-D3-07): the three folder-security operations (69 put, 70 get, 71 delete) in namespace 2, target
+        # FolderSecurity (tag 5, no payload), issued from a namespace context over the same guard set
+        f"token-kcap-folder-{name}=" + bucket_token(bucket_admin_binding(op, folder=True),
+                                                    guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex()
+        for name, op in (("put", 69), ("get", 70), ("delete", 71))
     ]
     return "\n".join(lines) + "\n"
 

@@ -641,6 +641,9 @@ fn ct_err_13_an_unknown_trust_put_reconciles_by_its_request_id() {
 /// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
 mod reprovision;
 
+/// F3 of #2150: the trust PUT's freshness only from a trust-root-signed timestamp, over these trust helpers.
+mod trust_timestamp;
+
 /// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
 mod channel;
 
@@ -984,7 +987,7 @@ fn ct_mgt_10_another_principal_never_gets_the_first_principals_answer() {
     let before = journal_frames(&h).len();
     let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
     let rq = nv_stx_types::id::RequestId::from_bytes([0x42; 16]).unwrap();
-    match p.update_trust(other, TRUST_KEY, "\"5\"", &gen6, &rq) {
+    match p.update_trust(other, TRUST_KEY, "\"5\"", &[], &gen6, &rq) {
         Answer::Refused(r) => {
             assert!(
                 r == Refusal::problem(err::ERR_REVISION_CONFLICT),
@@ -999,7 +1002,7 @@ fn ct_mgt_10_another_principal_never_gets_the_first_principals_answer() {
     assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
     // ALLOW: its own request under the same key applies
     let gen7 = admissible_policy_json(7);
-    match p.update_trust(other, TRUST_KEY, "\"6\"", &gen7, &rq) {
+    match p.update_trust(other, TRUST_KEY, "\"6\"", &[], &gen7, &rq) {
         Answer::Tagged(200, _, tag) => assert_eq!(tag, "\"7\""),
         _ => panic!("the other principal's own request was not applied"),
     }
@@ -1076,6 +1079,7 @@ fn put_trust(p: &PackageHost, key: &str, if_match: u64, generation: u64) -> Answ
         trust_actor(),
         key,
         &format!("\"{if_match}\""),
+        &[],
         &admissible_policy_json(generation),
         &rq,
     )

@@ -119,6 +119,7 @@ message TargetIdentity {
     MetadataTarget metadata = 7;              // S4.6 tagging slice 2: Put/DeleteObjectTagging, unary (§3.10 Metadata)
     WriterLockTarget writer_lock = 11;        // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release, unary
     IdentityMappingTarget identity_mapping = 12; // S4.7 (pilot): Put/Get/Delete/ListIdentityMappings, unary
+    FolderSecurityTarget folder_security = 13; // S4.7 WP-D3-07 (pilot): Put/Get/DeleteFolderSecurity, unary
   }
   reserved 6;                                 // copy (§3.10, §3.15)
 }
@@ -154,6 +155,28 @@ message IdentityMappingEntry {
   uint64 valid_until_ms = 5;                  // Unix ms; 0 = no end
   bytes admin = 6;                            // 16-byte PrincipalId of the administrator who wrote it
   uint64 generation = 7;                      // >= 1
+}
+
+// S4.7 (WP-D3-07, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One folder-security operation on one
+// exact prefix of a bucket of the namespace (SEAM-14 §3.14 FolderSecurity), carrying a SEAM-14 kind 13 BucketAdmin
+// token whose binding target is FolderSecurity (tag 5). The Dispatch's op is the 2-byte big-endian S3OperationId of its
+// operation (69-71). Unary; answered FolderSecurityDone. No feature bit: a storage release without this member refuses
+// the unknown target (INV-RPC-05), so every version mix fails closed. Bucket names, prefixes and descriptors are tenant
+// data, never logged.
+message FolderSecurityTarget {
+  uint32 op = 1;                              // FolderSecurityOp: 1 PUT, 2 GET, 3 DELETE; 0 and others refused
+  bytes bucket = 2;                           // the bucket's name, 3..=63 bytes, resolved inside the namespace only
+  bytes prefix = 3;                           // the exact prefix, 1..=1024 bytes (`a`, `a/`, `a/b` are distinct)
+  bytes descriptor = 4;                       // PUT: the SEAM-14 0.23 canonical self-relative descriptor the lb
+                                              // validated, 1..=61440 bytes; empty otherwise
+}
+
+// S4.7: what a committed (PUT, DELETE) or read (GET) FolderSecurityTarget answers.
+message FolderSecurityDone {
+  bytes descriptor = 1;                       // GET: the stored canonical descriptor, 1..=61440 bytes; else empty
+  uint64 descriptor_generation = 2;           // PUT, GET: >= 1; DELETE: 0
+  uint64 guard_generation = 3;                // PUT, GET: the folder's guard generation, >= 1; DELETE: 0
+  bytes commit_id = 4;                        // PUT, DELETE: the 16-byte storage-minted CommitId; GET: empty
 }
 
 // S4.6 writer locks (pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One SEAM-06 §3.13 lock operation
@@ -451,6 +474,7 @@ message Outcome {
     LegalHoldDone legal_hold = 8;             // S4.6 Object Lock slice 1: a GetObjectLegalHold's answer
     RetentionDone retention = 9;              // S4.6 Object Lock slice 2: a GetObjectRetention's answer
     IdentityMappingDone identity_mapping = 10; // S4.7 (pilot): an identity-mapping operation's answer
+    FolderSecurityDone folder_security = 11;  // S4.7 WP-D3-07 (pilot): a folder-security operation's answer
   }
 }
 

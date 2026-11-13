@@ -347,8 +347,10 @@ impl OwnerOnlyEvaluator {
     /// lane nv-stx's docs PR) `nvstx:CreateTenantPrincipal`, which creates a principal of the namespace with its first
     /// S3 credential. (S4.7, WP-D3-07 task 2, XO ruling (d), pilot allocation; the SEAM-14 §3.9 rows are owed in the
     /// docs PR) The four namespace identity-mapping actions (the §3.14 SID realm): `nvstx:PutIdentityMapping`,
-    /// `nvstx:GetIdentityMapping`, `nvstx:DeleteIdentityMapping` and `nvstx:ListIdentityMappings`. Anything else is
-    /// denied on the namespace target.
+    /// `nvstx:GetIdentityMapping`, `nvstx:DeleteIdentityMapping` and `nvstx:ListIdentityMappings`. (S4.7, WP-D3-07,
+    /// pilot allocation; the SEAM-14 §3.9 rows are owed in the docs PR) The three namespace folder-security actions (the
+    /// §3.14 FolderSecurity records of the namespace's buckets): `nvstx:PutFolderSecurity`, `nvstx:GetFolderSecurity`
+    /// and `nvstx:DeleteFolderSecurity`. Anything else is denied on the namespace target.
     pub const OWNER_NAMESPACE_ACTIONS: &'static [&'static str] = &[
         "s3:CreateBucket",
         "nvstx:CreateTenantPrincipal",
@@ -357,6 +359,10 @@ impl OwnerOnlyEvaluator {
         "nvstx:GetIdentityMapping",
         "nvstx:DeleteIdentityMapping",
         "nvstx:ListIdentityMappings",
+        // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+        "nvstx:PutFolderSecurity",
+        "nvstx:GetFolderSecurity",
+        "nvstx:DeleteFolderSecurity",
     ];
 
     /// The closed list of bucket-scoped data actions an owner may take on their own bucket (target `Bucket`): the
@@ -759,6 +765,7 @@ mod ct_auz_64 {
     /// namespace owner, for each. DENY on the same fixture: an ordinary member (`NotOwner`), a bucket's owner who is not
     /// the namespace owner (`NotOwner`), no owner read (`OwnerUnknown`), and each action on a bucket target, even for
     /// that bucket's owner (`ActionNotPermitted`).
+    /// S4.7 (WP-D3-07, interim: owner): the three folder-security actions likewise, on the same fixture.
     #[test]
     fn identity_mapping_actions_are_the_namespace_owners_alone() {
         let mut s = snap(Some(OWNER));
@@ -770,6 +777,9 @@ mod ct_auz_64 {
             "nvstx:GetIdentityMapping",
             "nvstx:DeleteIdentityMapping",
             "nvstx:ListIdentityMappings",
+            "nvstx:PutFolderSecurity",
+            "nvstx:GetFolderSecurity",
+            "nvstx:DeleteFolderSecurity",
         ] {
             let owner = req(NS_OWNER, a, AuthzTarget::Namespace);
             assert_eq!(effect(&owner, &s), DecisionEffect::Allow, "{a}");
