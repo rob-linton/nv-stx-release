@@ -44,6 +44,8 @@ struct Store {
     rows: Mutex<Versions>,
     ts: Mutex<u64>,
     scans: AtomicUsize,
+    /// Layout 4: answer every stored grouped head row under its logical `0x10` key, as `PlacedSnap` does.
+    heads_grouped: bool,
 }
 
 impl Store {
@@ -88,10 +90,15 @@ impl PolicySnapshot for Raw {
         limit: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
         self.store.scans.fetch_add(1, Ordering::SeqCst);
+        let place = if self.store.heads_grouped {
+            Placement::HEADS_GROUPED
+        } else {
+            Placement::default()
+        };
         let rows = self.store.rows.lock().unwrap();
         Ok(rows
             .range(start..end)
-            .filter_map(|(k, vs)| self.at(vs).map(|v| (k.clone(), v)))
+            .filter_map(|(k, vs)| self.at(vs).map(|v| (place.logical_key(k.clone()), v)))
             .take(limit as usize)
             .collect())
     }
@@ -240,7 +247,45 @@ fn safe_point_row(ts: u64) -> (Vec<u8>, Vec<u8>) {
 /// namespace 2 protects that state, and one more version of `b` and one more delete marker of `c` are published after
 /// it.
 fn fixture() -> (Source, u64) {
-    let src = Source::default();
+    fixture_in(Source::default())
+}
+
+/// A layout-4 head row of `key` in bucket `b` of `owner`'s namespace, stored where layout 4 stores it: the group
+/// prefix, then the head's family byte with an empty tail (`head_place.rs`). Its value is no record (never decoded).
+fn grouped_head(owner: &MetadataScope, b: u8, key: &str) -> (Vec<u8>, Vec<u8>) {
+    let k = KeyBuf::object_group(
+        owner.tenant_id().unwrap().as_bytes(),
+        owner.namespace_id().unwrap().as_bytes(),
+        bucket(b).as_bytes(),
+        key.as_bytes(),
+        0x10,
+    )
+    .unwrap();
+    let stored = k.as_bytes().to_vec();
+    // the store answers it under its logical 0x10 key, and maps that back to this stored key
+    let logical = Placement::HEADS_GROUPED.logical_key(stored.clone());
+    assert_eq!(logical[34], 0x10);
+    assert_eq!(Placement::HEADS_GROUPED.store_key(logical), stored);
+    (stored, b"a head".to_vec())
+}
+
+/// The CT-MD-61 fixture on a layout-4 store: every object of namespace 2's bucket also has its head in its group.
+fn layout4_fixture() -> (Source, u64) {
+    let src = Source(Arc::new(Store {
+        heads_grouped: true,
+        ..Store::default()
+    }));
+    let s2 = metering(2);
+    src.0.commit(vec![
+        grouped_head(&s2, BUCKET, "a"),
+        grouped_head(&s2, BUCKET, "b"),
+        grouped_head(&s2, BUCKET, "c"),
+        grouped_head(&s2, 0x31, "a"),
+    ]);
+    fixture_in(src)
+}
+
+fn fixture_in(src: Source) -> (Source, u64) {
     let s2 = metering(2);
     let s3 = metering(3);
     src.0.commit(vec![
@@ -414,4 +459,53 @@ fn s42_8b_past_the_deadline_is_md_deadline() {
     std::thread::sleep(Duration::from_millis(2));
     let e = run(&src, &s, LEASE, BUCKET, 2).unwrap_err();
     assert_eq!(code(&e), md::MD_DEADLINE);
+}
+
+/// M1 (review of #2132): on a layout-4 store, a non-empty bucket counts exactly as on layout 3. Its heads are stored
+/// in the group but answered under their logical 0x10 key, and are not counted. Every read size from 1 to 5 rows
+/// (so reads that end on a head row) gives the same counts, with no row read twice and no read outside the group
+/// range: 3 heads + 9 rows = 12 rows, so a 1-row read takes 12 reads plus the empty one.
+#[test]
+fn s42_c1_m1_a_layout4_bucket_counts_its_rows_and_skips_its_heads() {
+    let (src, leased) = layout4_fixture();
+    let want = BucketVersionCount {
+        bucket_id: bucket(BUCKET),
+        snapshot_ts: leased,
+        versions: 5,
+        delete_markers: 1,
+    };
+    for batch in 1..=5 {
+        let before = src.0.scans.load(Ordering::SeqCst);
+        assert_eq!(
+            run(&src, &metering(2), LEASE, BUCKET, batch).unwrap(),
+            want,
+            "batch {batch}"
+        );
+        let reads = src.0.scans.load(Ordering::SeqCst) - before;
+        assert_eq!(reads, 12 / batch as usize + 1, "batch {batch}");
+    }
+    assert_eq!(
+        run(&src, &metering(2), LEASE, BUCKET, COUNT_SCAN_BATCH).unwrap(),
+        want
+    );
+    // the other bucket's head is its own; its one version row is still counted
+    let other = run(&src, &metering(2), LEASE, 0x31, 1).unwrap();
+    assert_eq!((other.versions, other.delete_markers), (1, 0));
+}
+
+/// M2 (review of #2132): one read's largest possible answer (every row a largest key and a largest stored value, an
+/// inline ObjectVersion) stays within CP-019's batch answer budget below the 4 MiB client cap, and within §3.23's
+/// 10,000 examined keys.
+#[test]
+fn s42_c1_m2_one_read_fits_the_client_answer_cap() {
+    const ROW: usize = MAX_KEY_LEN + MAX_STORED_VALUE_LEN + PAIR_FRAMING;
+    const {
+        assert!(COUNT_SCAN_BATCH >= 1);
+        assert!(COUNT_SCAN_BATCH <= COUNT_EXAMINED_MAX);
+        assert!(BATCH_ANSWER_BUDGET < 4 << 20);
+    }
+    let batch = usize::try_from(COUNT_SCAN_BATCH).unwrap();
+    assert!(batch * ROW <= BATCH_ANSWER_BUDGET);
+    // and it is the most that fit: one more row would not
+    assert!((batch + 1) * ROW > BATCH_ANSWER_BUDGET);
 }
