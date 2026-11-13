@@ -632,6 +632,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
+    /// S6.27 (q116, `idle_trim_after_s`): the activity the idle-trim watcher reads, fed by every `Dispatch`; `None`
+    /// (the default) keeps no counter and starts no watcher.
+    idle: Option<Arc<super::idle_trim::Activity>>,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
@@ -931,6 +934,7 @@ impl<S: ExecSource> ExecHost<S> {
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
             put_zero_copy: false,
+            idle: None,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1678,6 +1682,14 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         self.put_zero_copy = on;
+        self
+    }
+
+    /// S6.27 (operator decision q116, `idle_trim_after_s`): after `after_s` seconds with no `Dispatch`, storage calls
+    /// `malloc_trim(0)` once per idle period (`idle_trim::start`); 0 changes nothing (the builder's own default; the
+    /// config's is 60 s, q118).
+    pub(crate) fn with_idle_trim(mut self, after_s: u32) -> Self {
+        self.idle = super::idle_trim::start(after_s);
         self
     }
 
@@ -6286,6 +6298,8 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         // (P3b-2 S2) read only when spans are attached: a host without spans reads no wall clock per Dispatch
         let attached = self.host.spans.attached();
         let (start_ns, started) = (attached.then(super::spans::now_unix_ns), Instant::now());
+        // S6.27 (q116): the idle trim's activity, two relaxed atomic adds now and one at the answer; nothing when off
+        let _busy = (self.host.idle.as_ref()).map(super::idle_trim::Activity::begin);
         // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B);
         // D36 (q66): only while one is awaited (`warm::awaiting` at the write's metadata waits), never for its whole life
         let _warm = (self.host.warm.as_ref())
