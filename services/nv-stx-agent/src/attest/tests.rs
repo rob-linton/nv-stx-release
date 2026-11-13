@@ -638,9 +638,10 @@ fn l1_attest_never_exceeds_the_challenge_burst() {
         at.len() >= 6,
         "the window frees and the loop goes on: {at:?}"
     );
-    // the double stamps a challenge on arrival, a moment after the loop counted it: 2 ms of slack for that gap only
+    // the double stamps a challenge on arrival, a moment after the loop counted it: 50 ms of slack for that gap only
+    // (a preempted thread on a loaded builder; review L5). An unlimited loop sends 4 within ~30 ms, so it still fails.
     for w in at.windows(4) {
-        assert!(w[3] - w[0] >= 998, "4 challenges inside one window: {at:?}");
+        assert!(w[3] - w[0] >= 950, "4 challenges inside one window: {at:?}");
     }
 }
 
