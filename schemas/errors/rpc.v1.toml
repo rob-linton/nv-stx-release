@@ -1,0 +1,32 @@
+x-nv-stx-seam = "SEAM-08"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-08 lb-storage-rpc codes, domain 0x08 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); SEAM-20 §3.5 reserves 0x08
+# for RPC and names this file). PARTIAL DOMAIN. Meanings: the SEAM-08 §6.1 status table's "Registered code" column; kind,
+# retry and effect: SEAM-20 §3.6's RPC rows, where each registered RPC_* code is classified exactly as its RpcStatus row.
+# Each code takes its RpcStatus value as its ordinal, so completion is additive: no ordinal here moves.
+# - Ordinal 2, RPC_DECLINED_INELIGIBLE (RpcStatus 2 DECLINED_INELIGIBLE): S6.29-AIS-L1 option C, the SEAM-08 owner's
+#   ruling of 13 November 2026 (reserve-time decline). A Write ReserveCredits whose (tenant, namespace) has no allocation
+#   on any open pool of the worker is declined with it, decided from the worker's in-memory allocations only, before any
+#   grant or staging; the lb runs the PUT once on another worker (route_attempt 2, the single alternate). Effect `none`:
+#   nothing was reserved or written.
+# Ordinal 1 (RPC_DECLINED_OVERLOAD) and the other §6.1 codes stay open until a producer raises them. Messages name no
+# tenant, namespace, pool or allocation. Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen`
+# (generator `errors-registry`) validates this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/rpc.rs;
+# never edit the generated file by hand.
+
+domain = 0x08
+prefix = "RPC"
+
+[[code]]
+name           = "RPC_DECLINED_INELIGIBLE"
+ordinal        = 2
+kind           = "not_ready"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "rpc.declined_ineligible"
+message        = "This worker cannot take the operation; another worker may."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (MVP §12 L892); SEAM-08 §6.1 status 2 DECLINED_INELIGIBLE (reselect, counts as the alternate), §3.9; SEAM-20 §3.6 RPC row (not_ready, reselect, effect none); SEAM-08 owner ruling, 13 November 2026 (reserve-time decline)"

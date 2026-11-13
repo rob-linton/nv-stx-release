@@ -18,6 +18,13 @@ path = "../../tools/nv-stx-plugin/templates/rust-multi-hook/src/main.rs"
 # run the template's own `author_unit_tests` in `cargo test` (WP-D1-06 task 1 slice 3); examples default to test = false
 test = true
 
+# The `async-worker` template's worker (CP-008's starting point, WP-D2-01 task 2), built and unit-tested here for the
+# same reason: the template compiles against this SDK, and its `object.committed` observer is a catalogued hook.
+[[example]]
+name = "template_async_worker"
+path = "../../tools/nv-stx-plugin/templates/async-worker/src/main.rs"
+test = true
+
 [lints]
 workspace = true
 
