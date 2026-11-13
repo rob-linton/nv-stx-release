@@ -94,6 +94,42 @@ impl TcpTarget {
     }
 }
 
+/// S5.6-3a slice 1b: the egress policy every `tcp://` target is dialled under. A product build: SEAM-12's
+/// [`egress::ProductionPolicy`] alone (no loopback, ever).
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn storage_egress_policy() -> Arc<dyn EgressPolicy + Send + Sync> {
+    Arc::new(egress::ProductionPolicy)
+}
+
+/// S5.6-3a slice 1b: the egress policy every `tcp://` target is dialled under. A `bed-file-identity` build (a bed lb on
+/// its `dev-*` identity files, never a `default` or `generic` feature, SEAM-12 INV-NET-37): [`BedLoopbackPolicy`], so the
+/// loopback-TCP bed reaches its storage nodes on 127.0.0.1.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn storage_egress_policy() -> Arc<dyn EgressPolicy + Send + Sync> {
+    Arc::new(BedLoopbackPolicy)
+}
+
+/// The bed's `storage.rpc` egress policy: a loopback address (127.0.0.0/8, ::1) is admitted, and every other address
+/// is judged by [`egress::ProductionPolicy`] unchanged. Bed builds only: production refuses loopback.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BedLoopbackPolicy;
+
+#[cfg(feature = "bed-file-identity")]
+impl EgressPolicy for BedLoopbackPolicy {
+    fn authorize(
+        &self,
+        owner: &egress::EgressOwner,
+        dest: &egress::ResolvedDestination,
+    ) -> Result<egress::EgressPermit, nv_stx_net::error::NetError> {
+        if dest.addr().ip().is_loopback() {
+            // SEAM-12 INV-NET-28: the loopback allowance exists in a bed-file-identity build only (the loopback-TCP bed)
+            return Ok(egress::EgressPermit::for_resolved(dest));
+        }
+        egress::ProductionPolicy.authorize(owner, dest)
+    }
+}
+
 /// One `storage.rpc` connection after its TLS handshake.
 pub(crate) struct TlsSock {
     tls: Arc<Mutex<ClientConnection>>,
@@ -436,6 +472,78 @@ fn drain(tls: &Mutex<ClientConnection>, dec: &mut StreamDecoder) -> Step {
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Step::More,
             Err(_) => return Step::Failed,
+        }
+    }
+}
+
+/// S5.6-3a slice 1b: the `storage.rpc` egress policy through nv-stx-net's real [`egress::connect`], per build.
+/// DENY: a product build never dials loopback; a bed build still refuses every non-loopback address production refuses
+/// (link-local, the metadata address). ALLOW: a bed build dials its loopback storage node.
+#[cfg(test)]
+mod policy_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+    use nv_stx_net::egress::{self, SystemResolver};
+    use nv_stx_net::error::{EgressDenial, NetError};
+    use nv_stx_types::generation::ConfigGeneration;
+
+    use super::{TcpTarget, storage_egress_policy};
+    use crate::config::TcpHost;
+
+    fn dial(ip: IpAddr, port: u16) -> Result<(), NetError> {
+        let t = TcpTarget {
+            host: TcpHost::Ip(ip),
+            port,
+            enabled_by: ConfigGeneration::new(1).expect("generation"),
+            policy: storage_egress_policy(),
+        };
+        let (grant, dest) = t.grant();
+        egress::connect(&grant, &dest, &*t.policy, &SystemResolver, 0).map(|_| ())
+    }
+
+    fn denied(r: Result<(), NetError>) -> EgressDenial {
+        match r {
+            Err(NetError::EgressDenied { reason }) => reason,
+            other => panic!("expected EgressDenied, got {other:?}"),
+        }
+    }
+
+    /// DENY (product build): a loopback `tcp://` target is refused by the policy before any socket is opened.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[test]
+    fn a_product_build_never_dials_loopback() {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("harness: listener");
+        let port = l.local_addr().expect("harness: addr").port();
+        assert_eq!(
+            denied(dial(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            EgressDenial::Forbidden
+        );
+    }
+
+    /// ALLOW (bed build): the loopback storage node of the loopback-TCP bed is dialled.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn a_bed_build_dials_its_loopback_storage_node() {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("harness: listener");
+        let port = l.local_addr().expect("harness: addr").port();
+        dial(IpAddr::V4(Ipv4Addr::LOCALHOST), port).expect("loopback admitted in a bed build");
+    }
+
+    /// DENY (bed build): the allowance is loopback only; link-local and the metadata address stay refused.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn a_bed_build_still_refuses_link_local_and_metadata() {
+        for ip in [
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(169, 254, 1, 1),
+        ] {
+            assert_eq!(
+                denied(dial(IpAddr::V4(ip), 7450)),
+                EgressDenial::Forbidden,
+                "{ip}"
+            );
         }
     }
 }

@@ -214,6 +214,16 @@ fn leaf_der(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The decision's `admission_id`: the one the leaf's admission URI (SEAM-13 §3.12 SAN URI 2) names, so an mTLS peer's
+/// leaf names the admission of its own decision (S5.6-3a, the loopback-TCP bed); a leaf with none gets a random one, as
+/// before.
+fn leaf_admission(der: &[u8], rng: &SystemRandom) -> Result<[u8; 16], String> {
+    match nv_stx_identity::names::admission_uri_of(der) {
+        Ok(id) => Ok(*id.as_bytes()),
+        Err(_) => random16(rng),
+    }
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let rng = SystemRandom::new();
     let key = member_key(&a.member_key, &rng)?;
@@ -230,11 +240,11 @@ fn run(a: &Args) -> Result<(), String> {
     let keys = signers.member_keys();
     let mut outputs = Vec::new();
     for (role, cert, out) in &a.decisions {
-        let spki =
-            leaf_spki_sha256(&leaf_der(cert)?).ok_or(format!("{cert}: not a certificate"))?;
+        let der = leaf_der(cert)?;
+        let spki = leaf_spki_sha256(&der).ok_or(format!("{cert}: not a certificate"))?;
         let d = AdmissionDecision {
             common: DecisionCommon {
-                admission_id: random16(&rng)?,
+                admission_id: leaf_admission(&der, &rng)?,
                 generation: 1,
                 trust_domain: a.trust_domain.clone(),
                 cluster_id: a.cluster_id,
@@ -433,6 +443,64 @@ mod tests {
         };
         assert_eq!(node_of(&lb_out, lb_spki), [0x5A; 16]);
         assert_ne!(node_of(&st_out, st_spki), [0x5A; 16]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// S5.6-3a slice 1b: a leaf that names an admission (SAN URI 2) gets a decision with exactly that `admission_id`,
+    /// so the mTLS check "the leaf names its decision's admission" holds; a leaf with none still gets a random one.
+    #[test]
+    fn a_leaf_admission_uri_is_the_decision_admission() {
+        let dir = scratch("adm");
+        let adm = nv_stx_types::id::AdmissionId::from_bytes([0x3A; 16]).unwrap();
+        let cluster = nv_stx_types::id::ClusterId::from_bytes([0x17; 16]).unwrap();
+        let k = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut p = rcgen::CertificateParams::new(vec!["st.invalid".to_owned()]).unwrap();
+        let uri = format!(
+            "nvstx://dev-bed/{}/admission/{}",
+            cluster.to_text(),
+            adm.to_text()
+        );
+        p.subject_alt_names
+            .push(rcgen::SanType::URI(uri.as_str().try_into().unwrap()));
+        let c = p.self_signed(&k).unwrap();
+        let st = dir.join("st.der");
+        fs::write(&st, c.der().as_ref()).unwrap();
+        let st_spki = leaf_spki_sha256(c.der().as_ref()).unwrap();
+        let (lb, lb_spki) = cert(&dir, "lb");
+        let st_out = dir.join("st.cose").display().to_string();
+        let lb_out = dir.join("lb.cose").display().to_string();
+        let a = args(
+            &dir,
+            "dev-bed",
+            vec![
+                (3, st.display().to_string(), st_out.clone()),
+                (2, lb, lb_out.clone()),
+            ],
+        );
+        run(&a).unwrap();
+        let signers = decode_admission_signers(&fs::read(&a.signers_out).unwrap()).unwrap();
+        let keys = signers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let adm_of = |out: &str, spki: [u8; 32]| {
+            let ctx = VerifyContext {
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: NOW + 1,
+                member_keys: &keys,
+                require_production: false,
+                is_revoked: &never,
+                presented_spki_sha256: Some(spki),
+            };
+            verify_decision(&fs::read(out).unwrap(), &ctx)
+                .unwrap()
+                .decision
+                .common
+                .admission_id
+        };
+        assert_eq!(adm_of(&st_out, st_spki), *adm.as_bytes());
+        assert_ne!(adm_of(&lb_out, lb_spki), *adm.as_bytes());
         let _ = fs::remove_dir_all(&dir);
     }
 

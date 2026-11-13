@@ -182,8 +182,8 @@ impl Inputs {
             .collect()
     }
 
-    /// S5.6-3a: the dial of a `tcp://` target (under the production egress policy, so a bed's loopback target is
-    /// refused at dial until slice 1b's bed policy), none for an `rpc.sock` one.
+    /// S5.6-3a: the dial of a `tcp://` target under [`tls::storage_egress_policy`] (production's in a product build; the
+    /// bed's loopback allowance only in a `bed-file-identity` build), none for an `rpc.sock` one.
     fn with_target(
         mut self,
         t: &crate::config::StorageTarget,
@@ -196,7 +196,7 @@ impl Inputs {
                 host: host.clone(),
                 port: *port,
                 enabled_by,
-                policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
+                policy: tls::storage_egress_policy(),
             });
         }
         Ok(self)

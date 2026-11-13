@@ -91,6 +91,9 @@ pub(crate) struct Values {
     /// E4b, S5.6 (every build since S5.6): the storage nodes, one per node: a 0x0021 socket (`unix:/abs/path`, or the
     /// bare absolute path) or, S5.6-3a, a `storage.rpc` (0x0020) address `tcp://host:port`; absent means the one
     /// registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
+    ///
+    /// `tcp://` targets are opt-in and must not be used in production yet: until slice 1c binds the peer's asserted
+    /// storage instance to its verified admission NodeId, an admitted storage node can impersonate another's instance.
     #[serde(default)]
     storage_targets: Option<Vec<String>>,
     /// SEAM-08 §3.15 `transport.fallback_profile` (default none; an explicit named profile only). S5.6-3a: a `tcp://`
@@ -358,6 +361,9 @@ impl core::fmt::Display for TcpHost {
 /// One storage target (S5.6-3a): the 0x0021 socket of a storage process on this machine, or the `storage.rpc`
 /// (0x0020) address of one on another. A `tcp://` target carries the address only: which node must answer there is
 /// never configured; it is the node of the admission decision storage proves at HELLO_ACK.
+///
+/// `tcp://` targets are opt-in and must not be used in production yet: until slice 1c binds the peer's asserted storage
+/// instance to its verified admission NodeId, an admitted storage node can impersonate another's instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StorageTarget {
     Unix(PathBuf),
