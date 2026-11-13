@@ -1,7 +1,8 @@
 //! `nv-stxctl console deploy …` and `console jobs …` (WP-D1-02 slice 1; SEAM-23 §3.18, §3.22, §3.23): the console's
 //! deployment jobs, through the console client of [`super`].
 //!
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]`:
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade|service_upgrade] [--idempotency-key
+//!   <key>]`:
 //!   `POST /v1/system/deployment-jobs` `{artifact, targets: {devices: [nd_…]}, action}` with an `Idempotency-Key`: the
 //!   one given, else one the CLI generates (SEAM-17 §3.24.1), printed on stderr with the replay line. One card, and the
 //!   `stage` action or (WP-D1-02 task 6) `core_upgrade`: a cached `core` artifact staged, then planned and started
@@ -10,6 +11,10 @@
 //!   the console recorded `failed` at create (the cached artifact is missing, does
 //!   not hash to its digest, or its precheck is not verified) is printed and exits by its code's kind: nothing was
 //!   sent to the card. A lost answer is `outcome_unknown` (12): replay with the printed key.
+//! - S1.10 slice 2 (WP-D0-10 task 8): `--action service_upgrade` (no flags of its own), on exactly one card: a cached
+//!   `native-dependency` artifact staged, then planned, started and read through the card's `S/service-upgrades`
+//!   routes until the card reports it `installed` (the rollout's `active`; installed, never activated) or `failed`.
+//!   The console refuses any other cached kind before anything is sent.
 //! - WP-D1-14 (S2.14): the console's plugin-installation actions, each on exactly one card; the console freezes them in
 //!   the job and the card's own `/v1/system/plugin-installations` routes decide (a cached `plugin` or `provider`
 //!   artifact only; a `core` is refused):
@@ -77,6 +82,8 @@ pub(crate) enum JobsCommand {
 pub(crate) enum DeployAction {
     Stage,
     CoreUpgrade,
+    /// A native-dependency service upgrade (S1.10 slice 2).
+    ServiceUpgrade,
     Install {
         instance: String,
     },
@@ -100,6 +107,7 @@ impl DeployAction {
         match self {
             Self::Stage => "stage",
             Self::CoreUpgrade => "core_upgrade",
+            Self::ServiceUpgrade => "service_upgrade",
             Self::Install { .. } => "install",
             Self::Update { .. } => "update",
             Self::SetState { .. } => "set_state",
@@ -109,7 +117,7 @@ impl DeployAction {
     /// The action's own flags as the replay line repeats them (each value already checked, so shell-safe).
     fn replay_flags(&self) -> String {
         match self {
-            Self::Stage | Self::CoreUpgrade => String::new(),
+            Self::Stage | Self::CoreUpgrade | Self::ServiceUpgrade => String::new(),
             Self::Install { instance } => format!(" --instance {instance}"),
             Self::Update {
                 instance,
@@ -201,13 +209,16 @@ fn deploy_action(f: &DeployFlags<'_>) -> Result<DeployAction, String> {
     let own: &[&str] = match action {
         // WP-D1-02 task 6: `core_upgrade` upgrades the card's core through its S/upgrades routes (SEAM-23 §3.19); the
         // console refuses it for a cached artifact that is not a core, before anything is sent
-        "stage" | "core_upgrade" => &[],
+        // S1.10 slice 2: `service_upgrade` installs a cached native dependency through the card's S/service-upgrades
+        // routes; the console refuses any other kind, before anything is sent
+        "stage" | "core_upgrade" | "service_upgrade" => &[],
         "install" => &["--instance"],
         "update" => &["--instance", "--expected-generation"],
         "set_state" => &["--installation", "--desired", "--if-match"],
         _ => {
             return Err(
-                "--action is `stage`, `core_upgrade`, `install`, `update` or `set_state`"
+                "--action is `stage`, `core_upgrade`, `service_upgrade`, `install`, `update` or \
+                 `set_state`"
                     .to_owned(),
             );
         }
@@ -224,6 +235,7 @@ fn deploy_action(f: &DeployFlags<'_>) -> Result<DeployAction, String> {
     Ok(match action {
         "stage" => DeployAction::Stage,
         "core_upgrade" => DeployAction::CoreUpgrade,
+        "service_upgrade" => DeployAction::ServiceUpgrade,
         "install" => DeployAction::Install {
             instance: instance(f.instance.unwrap_or_default())?,
         },
@@ -338,7 +350,7 @@ pub(crate) fn deploy_body(artifact: &str, node_id: &str, action: &DeployAction) 
         })
     };
     match action {
-        DeployAction::Stage | DeployAction::CoreUpgrade => {}
+        DeployAction::Stage | DeployAction::CoreUpgrade | DeployAction::ServiceUpgrade => {}
         DeployAction::Install { instance } => v["create"] = create(instance, 0),
         DeployAction::Update {
             instance,

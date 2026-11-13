@@ -402,6 +402,51 @@ pub fn describe(source_handle: &[u8]) -> Result<proto::PermittedMetadata, HostEr
     call_decoded(METHOD_DESCRIBE, &args)
 }
 
+/// Host method 0x0009 `heartbeat` (SEAM-16 §3.12.4, job context; S3.4).
+pub const METHOD_HEARTBEAT: u16 = 0x0009;
+/// Host method 0x0008 `checkpoint` (SEAM-16 §3.12.4, job context; S3.4).
+pub const METHOD_CHECKPOINT: u16 = 0x0008;
+/// The largest checkpoint (SEAM-16 §3.18.1: at most 4 KiB); a larger one is refused before sending.
+pub const CHECKPOINT_MAX: usize = 4096;
+
+/// Host method 0x0009 `heartbeat` (S3.4): this invocation's job is still being worked on, so the host renews its lease.
+/// The handle is the opaque `job_handle` of this invocation's input; an empty one is refused before sending. The broker
+/// refuses any other handle (`EXT_HANDLE_INVALID`) and, once the coordinator no longer holds the job for this attempt
+/// (a cancel, a takeover or an expired lease), answers `EXT_LEASE_FENCED`: stop working on the job.
+pub fn heartbeat(job_handle: &[u8]) -> Result<(), HostError> {
+    if job_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no job handle",
+        ));
+    }
+    let args = proto::HeartbeatArgs {
+        job_handle: job_handle.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    call(METHOD_HEARTBEAT, &args).map(|_| ())
+}
+
+/// Host method 0x0008 `checkpoint` (S3.4): records `progress` (at most [`CHECKPOINT_MAX`] bytes) as the job's
+/// checkpoint. Refusals as for [`heartbeat`]; a larger progress is refused before sending.
+pub fn checkpoint(job_handle: &[u8], progress: &[u8]) -> Result<(), HostError> {
+    if job_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no job handle",
+        ));
+    }
+    if progress.len() > CHECKPOINT_MAX {
+        return Err(HostError::Refused("a checkpoint is at most 4 KiB"));
+    }
+    let args = proto::CheckpointArgs {
+        job_handle: job_handle.to_vec(),
+        progress: progress.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    call(METHOD_CHECKPOINT, &args).map(|_| ())
+}
+
 /// Host method 0x0006 `state_get`: this binding's version and value of `key`, or `None` when the key is absent. A key
 /// outside 1..=256 bytes is refused before sending.
 pub fn state_get(key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, HostError> {

@@ -10,13 +10,15 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_package::dsse::b64_encode;
 use nv_stx_package::trust::TrustPolicy;
 
 use super::enroll::{console_keys, val};
-use super::trust::{Bed, append_trust, field, get, policy, put, rt};
+use super::trust::{Bed, append_trust, field, get, policy, put, put_ts, rt, timestamp_by};
 use super::{PASSWORD, code};
 use crate::api::issuer::{DESIRED_STATE_KEY, DEVICE_CA_KEY};
 use crate::release_keys::p256_point;
@@ -121,12 +123,28 @@ fn a_put_listing_a_console_key_is_refused_and_an_unrelated_key_is_taken() {
             assert_eq!(g.status, 200);
             assert_eq!(val(&g.body)["generation"], "0", "{place:?} {name}");
         }
-        // ALLOW: the same shapes with an unrelated P-256 key are taken, one generation each
-        let other = unrelated_point();
+        // ALLOW: the same shapes with an unrelated P-256 key are taken, one generation each; the first policy's trust
+        // timestamp is signed by that key, its root (F3 of #2150), and the later ones keep its freshness
+        let other_kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let other: [u8; 65] = other_kp.public_key().as_ref().try_into().unwrap();
         for (generation, place) in [(1, Place::Root), (2, Place::Publisher), (3, Place::Builder)] {
             let body = policy_with(generation, place, "other-1", &other);
             let tag = format!("\"{}\"", generation - 1);
-            let r = bed.ask(put(&t, Some(&tag), &body)).await;
+            let req = if generation == 1 {
+                let f = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["freshness"]
+                    .clone();
+                let ts = timestamp_by(&f, "other-1", |m| {
+                    other_kp
+                        .sign(&SystemRandom::new(), m)
+                        .unwrap()
+                        .as_ref()
+                        .to_vec()
+                });
+                put_ts(&t, Some(&tag), &ts, &body)
+            } else {
+                put(&t, Some(&tag), &body)
+            };
+            let r = bed.ask(req).await;
             assert_eq!(r.status, 200, "{place:?}: {}", r.body);
             assert_eq!(
                 bed.written(),
