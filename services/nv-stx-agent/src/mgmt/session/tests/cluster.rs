@@ -140,6 +140,17 @@ fn cluster_host(
     ack_token: u8,
     answer: Answer,
 ) -> (Arc<ClaimHost>, Arc<Seen>) {
+    cluster_host_on(d, last, Arc::new(Fixed(clock)), ack_token, answer)
+}
+
+/// [`cluster_host`] on any kernel clock source.
+fn cluster_host_on(
+    d: &Path,
+    last: u8,
+    clock: Arc<dyn KernelClock>,
+    ack_token: u8,
+    answer: Answer,
+) -> (Arc<ClaimHost>, Arc<Seen>) {
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(d, *node(last).as_bytes()).unwrap(),
     ));
@@ -158,7 +169,7 @@ fn cluster_host(
             }) as Box<dyn SccTransport + Send>)
         },
     );
-    let verifier = ClusterVerifier::new(Arc::new(Fixed(clock)), Arc::new(scc));
+    let verifier = ClusterVerifier::new(clock, Arc::new(scc));
     let h = ClaimHost::open(j, node(last), 1_762_400_000_000)
         .unwrap()
         .0
@@ -428,6 +439,151 @@ fn an_untrusted_clock_is_refused_before_any_lookup() {
     );
     let (status, _, body) = patch_as(&h, Some(&bearer));
     assert_eq!(status, 501, "{body}");
+}
+
+/// SEAM-01 owners' ruling (c), the injected-clock pair: a synchronised clock at the 5 s error bound lets a valid
+/// session pass (the ALLOW of `an_untrusted_clock_is_refused_before_any_lookup`, repeated here). DENY on that same
+/// clock: a stale session, its access expiry a minute before the reading, and one whose expiry lies inside the
+/// reading's error window (NOW + 5,001 ms, the R-A upper bound) are each 401 `AUZ_TOKEN_EXPIRED` after their one
+/// lookup. ALLOW: the expiry one millisecond past the window passes.
+#[test]
+fn a_stale_session_is_refused_on_an_injected_five_second_clock() {
+    let tok = access();
+    let bearer = format!("Bearer {}", tok.text());
+    for (n, expires) in [NOW - MINUTE_MS, NOW + 5_001].into_iter().enumerate() {
+        let d = tmp("cluster-stale");
+        let mut rec = record(&tok, 9);
+        rec.access_expires_at_ms = expires;
+        let (h, seen) = cluster_host(
+            &d.0,
+            47,
+            synced(5_000_000),
+            LAUNCH,
+            storage_with(&tok, rec, 3),
+        );
+        let (status, _, body) = patch_as(&h, Some(&bearer));
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (401, "AUZ_TOKEN_EXPIRED"),
+            "case {n}: {body}"
+        );
+        assert_eq!(seen.dials(), 1, "case {n}: one lookup");
+    }
+    let d = tmp("cluster-fresh");
+    let mut rec = record(&tok, 9);
+    rec.access_expires_at_ms = NOW + 5_002;
+    let (h, seen) = cluster_host(
+        &d.0,
+        47,
+        synced(5_000_000),
+        LAUNCH,
+        storage_with(&tok, rec, 3),
+    );
+    let (status, _, body) = patch_as(&h, Some(&bearer));
+    assert_eq!(status, 501, "{body}");
+    assert_eq!(seen.dials(), 1);
+}
+
+/// A kernel clock source the test switches: (reading, whether there is a source at all). `(None, false)` is the
+/// production agent's `NoKernelClock`.
+struct Switch(Mutex<(Option<ClockReading>, bool)>);
+impl KernelClock for Switch {
+    fn read(&self) -> Option<ClockReading> {
+        self.0.lock().unwrap().0
+    }
+    fn has_source(&self) -> bool {
+        self.0.lock().unwrap().1
+    }
+}
+
+/// SEAM-01 owners' ruling (c), SEAM-18 (WARN is never written at request rate). On one verifier: three requests with
+/// no clock source warn once, naming the cause (`no_source`) and that cluster sessions stay 503 until TrustedClock,
+/// and log the other two at debug; a change to an unsynchronised clock warns again, carrying the two suppressed
+/// repeats; a trusted reading logs one info for two requests, which pass (501); a later unreadable clock warns again.
+/// Every untrusted request is still the 503 `AUZ_TIME_UNTRUSTED` with zero lookups. The oracle is this test's own
+/// subscriber.
+#[test]
+fn untrusted_time_warns_once_per_state_and_names_the_cause() {
+    let tok = access();
+    let bearer = format!("Bearer {}", tok.text());
+    let clock = Arc::new(Switch(Mutex::new((None, false))));
+    let d = tmp("cluster-clock-log");
+    let (h, seen) = cluster_host_on(
+        &d.0,
+        48,
+        Arc::clone(&clock) as Arc<dyn KernelClock>,
+        LAUNCH,
+        storage_with(&tok, record(&tok, 9), 3),
+    );
+    let log = Arc::new(Mutex::new(String::new()));
+    let ask = |want: u16, n: usize| {
+        for _ in 0..n {
+            let (status, _, body) =
+                tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+                    patch_as(&h, Some(&bearer))
+                });
+            assert_eq!(status, want, "{body}");
+            if want == 503 {
+                assert_eq!(detail(&body), "AUZ_TIME_UNTRUSTED", "{body}");
+            }
+        }
+    };
+    ask(503, 3);
+    let unsynced = Some(ClockReading {
+        synchronised: false,
+        ..synced(0).unwrap()
+    });
+    *clock.0.lock().unwrap() = (unsynced, true);
+    ask(503, 2);
+    assert_eq!(
+        (seen.dials(), seen.packets()),
+        (0, 0),
+        "no lookup untrusted"
+    );
+    *clock.0.lock().unwrap() = (synced(0), true);
+    ask(501, 2);
+    *clock.0.lock().unwrap() = (None, true);
+    ask(503, 1);
+    assert_eq!(seen.dials(), 2, "only the two trusted requests looked up");
+
+    let text = log.lock().unwrap().clone();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("clock_state="))
+        .collect();
+    let at = |level: &str, state: &str| -> Vec<&str> {
+        lines
+            .iter()
+            .copied()
+            .filter(|l| {
+                l.starts_with(level) && l.split(' ').any(|w| w == format!("clock_state={state}"))
+            })
+            .collect()
+    };
+    let first = at("WARN", "no_source");
+    assert_eq!(first.len(), 1, "{text}");
+    assert!(
+        first[0].contains("no trusted clock source")
+            && first[0].contains("AUZ_TIME_UNTRUSTED")
+            && first[0].contains(
+                "cluster sessions stay 503 until a trusted reading exists (TrustedClock)"
+            )
+            && first[0].contains("suppressed=0"),
+        "{}",
+        first[0]
+    );
+    assert_eq!(at("DEBUG", "no_source").len(), 2, "{text}");
+    let changed = at("WARN", "unsynchronised");
+    assert_eq!(changed.len(), 1, "{text}");
+    assert!(changed[0].contains("suppressed=2"), "{}", changed[0]);
+    assert_eq!(at("DEBUG", "unsynchronised").len(), 1, "{text}");
+    assert_eq!(at("INFO", "trusted").len(), 1, "{text}");
+    assert_eq!(at("WARN", "unreadable").len(), 1, "{text}");
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("WARN")).count(),
+        3,
+        "{text}"
+    );
 }
 
 /// DENY: storage's own 503 (`AUZ_DEPENDENCY_UNAVAILABLE`), a `HelloAck` carrying another launch's token (no dispatch

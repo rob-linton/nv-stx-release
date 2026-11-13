@@ -438,6 +438,17 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
                 err(format!("role {r:?} is listed twice"));
             }
         }
+        // SEAM-17 INV-MGT-03: node and cluster authority stay apart; the roles column names node roles, which never
+        // bind a cluster session, so a cluster-only row with roles is refused here (nv-stx's ruling, 13 November 2026),
+        // and the agent's cluster_route also refuses it at runtime (AUZ_DENIED, defence in depth). A node-and-cluster
+        // row with roles is not refused here (open question)
+        if row.authorities == ["cluster"] && !row.roles.is_empty() {
+            err(format!(
+                "roles {:?} on a cluster-only row: the roles column names node roles, which never bind a cluster \
+                 session; a cluster-only row takes no roles",
+                row.roles
+            ));
+        }
         match (
             row.body.kind.as_str(),
             row.body.max_bytes,
@@ -1501,7 +1512,8 @@ mod tests {
         assert_eq!(op["security"], json!([{ "recoverySession": [] }]));
     }
 
-    /// A `product_dispatch` row at cluster authority only, with class `{"kind":"product_dispatch","role":role}`.
+    /// A `product_dispatch` row at cluster authority only, with class `{"kind":"product_dispatch","role":role}` and no
+    /// roles (a cluster-only row takes none).
     fn dispatch_row(op: &str, method: &str, path: &str, role: &str) -> String {
         row(op, method, path)
             .replacen(
@@ -1514,6 +1526,52 @@ mod tests {
                 r#""authorities":["cluster"]"#,
                 1,
             )
+            .replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1)
+    }
+
+    /// SEAM-17 ruling (nv-stx, 13 November 2026). DENY: a cluster-only row with a non-empty roles column, a
+    /// `product_dispatch` row and a `builtin` row alike, is refused with a message naming the row and its roles.
+    /// ALLOW: the same rows with no roles generate. The committed registry has no such row: `committed_registry_generates`
+    /// runs the same validation over it.
+    #[test]
+    fn a_cluster_only_row_with_roles_is_refused() {
+        let refusal = "roles [\"node.admin\"] on a cluster-only row: the roles column names node roles, which never \
+                       bind a cluster session";
+        let dispatch = dispatch_row(
+            "namespaces.security_profile.update",
+            "PATCH",
+            "/v1/namespaces/{item_id}/security-profile",
+            r#","role":"product_admin""#,
+        );
+        let builtin = row("system.cluster.get", "GET", "/v1/system/cluster").replacen(
+            r#""authorities":["node"]"#,
+            r#""authorities":["cluster"]"#,
+            1,
+        );
+        assert!(builtin.contains(r#""roles":["node.admin"]"#), "{builtin}");
+        for (op, with_roles) in [
+            (
+                "namespaces.security_profile.update",
+                dispatch.replacen(r#""roles":[]"#, r#""roles":["node.admin"]"#, 1),
+            ),
+            ("system.cluster.get", builtin.clone()),
+        ] {
+            let mut rows = good();
+            rows.push(with_roles);
+            let e = errs(&rows);
+            assert!(e.contains(&format!("{op}: {refusal}")), "{op}: {e}");
+            // one refusal, for that row only
+            assert_eq!(e.matches(refusal).count(), 1, "{op}: {e}");
+        }
+        // ALLOW: no roles
+        for ok in [
+            dispatch,
+            builtin.replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1),
+        ] {
+            let mut rows = good();
+            rows.push(ok);
+            assert_eq!(errs(&rows), "");
+        }
     }
 
     /// KMS 2e (ii-a2) ALLOW: a `product_dispatch` row with a `ProviderRole` wire name compiles to

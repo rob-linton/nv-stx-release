@@ -24,7 +24,8 @@
 //! - *Clock source.* The R-A reading is `adjtimex(2)` through `nv-stx-kernel-clock`, whose first-party `unsafe` may not
 //!   enter a core-only graph (SEAM-01 INV-WS-09, `check-unsafe`), so the production agent has no [`KernelClock`]
 //!   ([`NoKernelClock`]) and answers 503 `AUZ_TIME_UNTRUSTED` before any lookup. [`cluster_now`] is the one call site
-//!   that a ruled source (or SEAM-06 `TrustedClock`) replaces.
+//!   that a ruled source (or SEAM-06 `TrustedClock`) replaces. The refusal is visible but rate-limited ([`ClockLog`]):
+//!   the first untrusted reading and each change of `clock_state` warn, naming the cause; repeats log at debug.
 //! - *Read-only.* The idle deadline is never extended here (the issuer/refresh slice's CAS write).
 
 use std::path::PathBuf;
@@ -70,6 +71,11 @@ pub(crate) struct ClockReading {
 pub(crate) trait KernelClock: Send + Sync {
     /// One reading; `None` when it cannot be read or this process has no source.
     fn read(&self) -> Option<ClockReading>;
+
+    /// Whether this process has a source at all: `false` names the cause `no_source` rather than `unreadable`.
+    fn has_source(&self) -> bool {
+        true
+    }
 }
 
 /// The production agent's clock source: none (module docs, "Clock source").
@@ -79,39 +85,136 @@ impl KernelClock for NoKernelClock {
     fn read(&self) -> Option<ClockReading> {
         None
     }
+
+    fn has_source(&self) -> bool {
+        false
+    }
+}
+
+/// The trusted-time state of one reading: its `clock_state` log field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockState {
+    /// A synchronised reading within [`SYNC_MAX_ERROR_US`].
+    Trusted,
+    /// This process has no trusted clock source (production until `TrustedClock`; SEAM-01 owners' ruling (c)).
+    NoSource,
+    /// The source gave no reading.
+    Unreadable,
+    /// The kernel does not call the clock disciplined.
+    Unsynchronised,
+    /// The kernel's maximum error is negative or over [`SYNC_MAX_ERROR_US`].
+    ErrorBoundExceeded,
+}
+
+impl ClockState {
+    /// The `clock_state` field.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::NoSource => "no_source",
+            Self::Unreadable => "unreadable",
+            Self::Unsynchronised => "unsynchronised",
+            Self::ErrorBoundExceeded => "error_bound_exceeded",
+        }
+    }
+
+    /// The cause in words, for the `cause` field.
+    const fn cause(self) -> &'static str {
+        match self {
+            Self::Trusted => "a synchronised reading within the 5 s error bound",
+            Self::NoSource => {
+                "this agent has no trusted clock source (no kernel-clock link, SEAM-01 owners' ruling (c))"
+            }
+            Self::Unreadable => "the clock source gave no reading",
+            Self::Unsynchronised => "the kernel clock is not synchronised",
+            Self::ErrorBoundExceeded => "the kernel clock's maximum error is negative or over 5 s",
+        }
+    }
+}
+
+/// The rate limit on the untrusted-time log lines of one verifier (SEAM-18: WARN never at request rate; the pattern
+/// of the kernel's `first_unserved_principal_facts`, widened to state transitions). Until `TrustedClock` every cluster
+/// request lands on the refusal, so only the first untrusted reading and each change of [`ClockState`] warn; a repeat
+/// of the same state logs at debug and is counted, and the next warning carries that count as `suppressed`. A return
+/// to trusted time logs once at info.
+pub(crate) struct ClockLog {
+    /// The last reading's state and how many repeats of it logged at debug.
+    last: Mutex<(ClockState, u64)>,
+}
+
+impl ClockLog {
+    /// A log that has seen trusted time only, so the first untrusted reading is a transition and warns.
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: Mutex::new((ClockState::Trusted, 0)),
+        }
+    }
+
+    /// Records `state`: `Some(suppressed)` when it differs from the last reading's (logged at warn, or info for a
+    /// return to trusted time), with the previous state's repeats; `None` for a repeat.
+    pub(crate) fn transition(&self, state: ClockState) -> Option<u64> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.0 == state {
+            last.1 = last.1.saturating_add(1);
+            return None;
+        }
+        let suppressed = if last.0 == ClockState::Trusted {
+            0
+        } else {
+            last.1
+        };
+        *last = (state, 0);
+        Some(suppressed)
+    }
+
+    /// Logs one reading's `state` under the rate limit; `max_error_us` is the reading's, when there was one.
+    fn note(&self, state: ClockState, max_error_us: Option<i64>) {
+        match (state, self.transition(state)) {
+            (ClockState::Trusted, None) => {}
+            (ClockState::Trusted, Some(suppressed)) => tracing::info!(
+                clock_state = state.as_str(),
+                suppressed,
+                "cluster session: trusted time restored; cluster sessions are verified again"
+            ),
+            (_, Some(suppressed)) => tracing::warn!(
+                clock_state = state.as_str(),
+                cause = state.cause(),
+                max_error_us,
+                suppressed,
+                "cluster session: no trusted time, 503 AUZ_TIME_UNTRUSTED before any lookup; cluster sessions stay \
+                 503 until a trusted reading exists (TrustedClock); repeats of this state log at debug"
+            ),
+            (_, None) => tracing::debug!(
+                clock_state = state.as_str(),
+                max_error_us,
+                "cluster session: no trusted time, 503 AUZ_TIME_UNTRUSTED before any lookup"
+            ),
+        }
+    }
 }
 
 /// The R-A reading (XO ruling of 10 November 2026): the upper end of `[now - maxerror, now + maxerror]` in Unix ms,
-/// the protective side for a check that refuses at or past a deadline; `None` (with a warning naming the clock state)
-/// when the clock is unreadable, unsynchronised, or its maximum error is negative or over [`SYNC_MAX_ERROR_US`].
-pub(crate) fn cluster_now(clock: &dyn KernelClock) -> Option<u64> {
+/// the protective side for a check that refuses at or past a deadline; `None` when there is no source, the clock is
+/// unreadable or unsynchronised, or its maximum error is negative or over [`SYNC_MAX_ERROR_US`]. Each reading's state
+/// goes to `log` ([`ClockLog`]: the cause at warn on the first untrusted reading and each transition, debug otherwise).
+pub(crate) fn cluster_now(clock: &dyn KernelClock, log: &ClockLog) -> Option<u64> {
     // SEAM-14 OD-AUZ-05: cluster expiry is judged on trusted time only, never the local wall clock; until SEAM-06
     // TrustedClock this one call site reads the synchronised kernel clock's upper bound (R-A), and nothing extends,
     // skips or treats a missing reading as "no expiry". SEAM-01 owners' ruling (c), 13 November 2026: the agent never
     // links nv-stx-kernel-clock (INV-WS-09, layers.toml); production has no source, so this answers 503
     // AUZ_TIME_UNTRUSTED (refused, never forged) until TrustedClock replaces the source here
-    let Some(r) = clock.read() else {
-        tracing::warn!(
-            clock_state = "unreadable",
-            "cluster session: no trusted time; refused before any lookup"
-        );
-        return None;
+    let reading = clock.read();
+    let state = match reading {
+        None if !clock.has_source() => ClockState::NoSource,
+        None => ClockState::Unreadable,
+        Some(r) if !r.synchronised => ClockState::Unsynchronised,
+        Some(r) if !(0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us) => {
+            ClockState::ErrorBoundExceeded
+        }
+        Some(_) => ClockState::Trusted,
     };
-    if !r.synchronised {
-        tracing::warn!(
-            clock_state = "unsynchronised",
-            "cluster session: no trusted time; refused before any lookup"
-        );
-        return None;
-    }
-    if !(0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us) {
-        tracing::warn!(
-            clock_state = "error_bound_exceeded",
-            max_error_us = r.max_error_us,
-            "cluster session: no trusted time; refused before any lookup"
-        );
-        return None;
-    }
+    log.note(state, reading.map(|r| r.max_error_us));
+    let r = reading.filter(|_| state == ClockState::Trusted)?;
     let ms = i64::try_from(r.realtime_ns.div_euclid(1_000_000)).ok()?;
     // the bound in whole milliseconds, rounded up, as nv-stx-lb's interval: never more precision than the kernel's
     let err_ms = (r.max_error_us + 999) / 1_000;
@@ -121,12 +224,13 @@ pub(crate) fn cluster_now(clock: &dyn KernelClock) -> Option<u64> {
 /// The one reading of one verification, taken at the verifier's clock step and kept for the lookup's deadline.
 struct OneReading<'a> {
     clock: &'a dyn KernelClock,
+    log: &'a ClockLog,
     now: OnceLock<Option<u64>>,
 }
 
 impl Clock for OneReading<'_> {
     fn now_ms(&self) -> Option<u64> {
-        *self.now.get_or_init(|| cluster_now(self.clock))
+        *self.now.get_or_init(|| cluster_now(self.clock, self.log))
     }
 }
 
@@ -196,12 +300,18 @@ impl StorageScc for SupervisorStorageScc {
 /// The cluster bearer check: the clock it reads and the storage role it asks.
 pub(crate) struct ClusterVerifier {
     clock: Arc<dyn KernelClock>,
+    /// The rate limit on this verifier's untrusted-time lines.
+    clock_log: ClockLog,
     scc: Arc<dyn StorageScc>,
 }
 
 impl ClusterVerifier {
     pub(crate) fn new(clock: Arc<dyn KernelClock>, scc: Arc<dyn StorageScc>) -> Self {
-        Self { clock, scc }
+        Self {
+            clock,
+            clock_log: ClockLog::new(),
+            scc,
+        }
     }
 
     /// Verifies `presented` (the one `Authorization: Bearer` value, `None` when there is none or it is not a bearer)
@@ -217,6 +327,7 @@ impl ClusterVerifier {
     ) -> Result<VerifiedClusterSession, ErrorCode> {
         let clock = OneReading {
             clock: self.clock.as_ref(),
+            log: &self.clock_log,
             now: OnceLock::new(),
         };
         let mut resolve =
