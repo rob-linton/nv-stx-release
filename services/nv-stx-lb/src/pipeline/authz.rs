@@ -93,6 +93,11 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::GetIdentityMapping => Some("nvstx:GetIdentityMapping"),
         S3OperationId::DeleteIdentityMapping => Some("nvstx:DeleteIdentityMapping"),
         S3OperationId::ListIdentityMappings => Some("nvstx:ListIdentityMappings"),
+        // S4.7 (WP-D3-07): a bucket folder's security descriptor (SEAM-03 0x40/0x41), nv-stx actions on the namespace
+        // target (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::PutFolderSecurity => Some("nvstx:PutFolderSecurity"),
+        S3OperationId::GetFolderSecurity => Some("nvstx:GetFolderSecurity"),
+        S3OperationId::DeleteFolderSecurity => Some("nvstx:DeleteFolderSecurity"),
         // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
         S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
         // pilot multipart (AWS): the upload, its parts and its completion are s3:PutObject; an abort its own action
@@ -1437,6 +1442,9 @@ pub(crate) fn decide_namespace(
                     | "nvstx:GetIdentityMapping"
                     | "nvstx:DeleteIdentityMapping"
                     | "nvstx:ListIdentityMappings"
+                    | "nvstx:PutFolderSecurity"
+                    | "nvstx:GetFolderSecurity"
+                    | "nvstx:DeleteFolderSecurity"
             )
         })
         .ok_or_else(|| internal("action"))?;
@@ -1553,6 +1561,29 @@ impl NamespaceDecided {
         };
         let Some(expected) = expected else {
             tracing::error!("an identity-mapping acceptance for another operation");
+            return Err(err::ERR_INTERNAL);
+        };
+        // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+        self.accept_namespace_action(expected)
+    }
+
+    /// (S4.7, WP-D3-07) A folder-security operation's decision: its `nvstx:*FolderSecurity` action on the `Namespace`
+    /// target, decided and accepted exactly as [`Self::accept_create`], so only the namespace owner is allowed.
+    ///
+    /// # Errors
+    /// As [`Self::accept_create`]; `ERR_INTERNAL` for an operation that is not a folder-security one.
+    pub(crate) fn accept_folder_security(
+        &self,
+        op: S3OperationId,
+    ) -> Result<AcceptedDecision, ErrorCode> {
+        let expected = match op {
+            S3OperationId::PutFolderSecurity
+            | S3OperationId::GetFolderSecurity
+            | S3OperationId::DeleteFolderSecurity => action_of(op),
+            _ => None,
+        };
+        let Some(expected) = expected else {
+            tracing::error!("a folder-security acceptance for another operation");
             return Err(err::ERR_INTERNAL);
         };
         // interim: owner; namespace.security-admin replaces it when namespace role bindings land

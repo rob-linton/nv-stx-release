@@ -143,9 +143,21 @@ pub enum S3OperationId {
     /// 68 (S4.7, pilot): `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]`, the namespace's
     /// mappings in subject order (`nvstx:ListIdentityMappings`).
     ListIdentityMappings,
+    /// 69 (S4.7, WP-D3-07, pilot allocation; 65-68 are the identity mappings): `PUT
+    /// /{bucket}?x-nv-stx-folder-security=<exact prefix>` with the SEAM-14 0.23 canonical self-relative descriptor as
+    /// the body, an nv-stx extension of the S3 surface that creates or replaces the bucket's FolderSecurity record of
+    /// that exact prefix (SEAM-14 §3.14), for the namespace owner only (`nvstx:PutFolderSecurity`). The SEAM-07
+    /// §3.8/§3.9 rows are owed in the docs PR.
+    PutFolderSecurity,
+    /// 70 (S4.7, pilot): `GET /{bucket}?x-nv-stx-folder-security=<exact prefix>`, the stored descriptor bytes and
+    /// generations (`nvstx:GetFolderSecurity`).
+    GetFolderSecurity,
+    /// 71 (S4.7, pilot): `DELETE /{bucket}?x-nv-stx-folder-security=<exact prefix>`, its removal
+    /// (`nvstx:DeleteFolderSecurity`).
+    DeleteFolderSecurity,
 }
 
-const CODES: [(S3OperationId, u16); 54] = [
+const CODES: [(S3OperationId, u16); 57] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -200,6 +212,9 @@ const CODES: [(S3OperationId, u16); 54] = [
     (S3OperationId::GetIdentityMapping, 66),
     (S3OperationId::DeleteIdentityMapping, 67),
     (S3OperationId::ListIdentityMappings, 68),
+    (S3OperationId::PutFolderSecurity, 69),
+    (S3OperationId::GetFolderSecurity, 70),
+    (S3OperationId::DeleteFolderSecurity, 71),
 ];
 
 impl S3OperationId {

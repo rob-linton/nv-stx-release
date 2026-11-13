@@ -54,6 +54,9 @@ mod tag_write_tests;
 // S4.7: the namespace identity mappings, a child of this module so it reuses these helpers
 #[path = "identity_mapping_tests.rs"]
 mod identity_mapping_tests;
+// S4.7 (WP-D3-07): a bucket folder's security descriptor, likewise a child of this module
+#[path = "folder_security_tests.rs"]
+mod folder_security_tests;
 
 // S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
 #[path = "catalog_tests.rs"]
@@ -7689,7 +7692,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("x-nv-stx-lock-reason", "owner host lost"),
     ];
     const LIMITS: Headers = &[("content-length", "64"), ("if-match", "\"lim-0\"")];
-    let cases: [Case; 49] = [
+    let cases: [Case; 52] = [
         // S4.6 Object Lock slice 2: a configuration document is required on the write; the read has no body
         (
             O::PutObjectLockConfiguration,
@@ -7734,6 +7737,28 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             "GET",
             "/",
             "x-nv-stx-identity-mappings&max-keys=10",
+            &[],
+        ),
+        // S4.7 (WP-D3-07): a folder's security descriptor (bucket path; the prefix's `/` percent-encoded)
+        (
+            O::PutFolderSecurity,
+            "PUT",
+            "/own",
+            "x-nv-stx-folder-security=a%2F",
+            POLICY,
+        ),
+        (
+            O::GetFolderSecurity,
+            "GET",
+            "/own",
+            "x-nv-stx-folder-security=a%2F",
+            &[],
+        ),
+        (
+            O::DeleteFolderSecurity,
+            "DELETE",
+            "/own",
+            "x-nv-stx-folder-security=a",
             &[],
         ),
         (
@@ -7896,6 +7921,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             ) {
                 // S4.7: dispatched as an IdentityMapping target, never normalized: CP-021's identity-mapping checks
                 nv_stx_cp_021_s3::identity::identity_mapping_args(p).map(|_| ())
+            } else if matches!(
+                p.op(),
+                O::PutFolderSecurity | O::GetFolderSecurity | O::DeleteFolderSecurity
+            ) {
+                // S4.7 (WP-D3-07): dispatched as a FolderSecurity target, never normalized: CP-021's checks
+                nv_stx_cp_021_s3::folder::folder_security_args(p).map(|_| ())
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())
@@ -8369,7 +8400,9 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
             S3OperationId::PutObjectRetention,
             S3OperationId::PutBucketLimits,
             // S4.6 Object Lock slice 2: its configuration document is read by the body validator too
-            S3OperationId::PutObjectLockConfiguration
+            S3OperationId::PutObjectLockConfiguration,
+            // S4.7 (WP-D3-07): a folder's security descriptor likewise
+            S3OperationId::PutFolderSecurity
         ]
     );
 }

@@ -2784,6 +2784,56 @@ async fn whole_records_longer_than_the_read_window_read_in_verified_pieces() {
     assert_eq!(w.pool.stats().in_use, 0);
 }
 
+/// S4.12 (#2211 review M1; SEAM-05 INV-IO-12, SEAM-07 INV-S3-19): a whole record's pieces each count once toward its
+/// whole check.
+/// - DENY: the record's last piece fails the whole check (a self-consistent table that disagrees with the directory),
+///   which is recoverable, so an erasure-coded window rebuilds it and records the same piece again: that second record
+///   is the whole check's refusal (`Some(None)`), never `None` (`left` wrapping past 0 skipped the check, and the GET
+///   ended OK with mixed bytes).
+/// - ALLOW: a piece that failed its own check before it was recorded (the legitimate degraded read) is recorded once by
+///   its rebuild and completes the record with the right combined CRC.
+#[test]
+fn a_whole_records_piece_counts_once_and_a_second_record_fails_closed() {
+    const P: u64 = 1 << 20;
+    let pieces: Vec<Vec<u8>> = (0..4u8)
+        .map(|i| vec![i.wrapping_mul(37).wrapping_add(1); P as usize])
+        .collect();
+    let crcs: Vec<u32> = pieces.iter().map(|p| crc32c(p)).collect();
+    let whole = crcs[1..]
+        .iter()
+        .fold(crcs[0], |acc, &c| crc32c_combine(acc, c, P));
+    // DENY: pieces 0-2 from disk, piece 3 completes with a CRC that does not match, then its rebuild records it again
+    let w = WholePieces::new(vec![P; 4]);
+    for (i, &c) in crcs.iter().enumerate().take(3) {
+        assert_eq!(w.record(i, c), None, "piece {i} does not complete the set");
+    }
+    let wrong = crcs[3] ^ 1;
+    assert!(
+        matches!(w.record(3, wrong), Some(Some(c)) if c != whole),
+        "the bad last piece completes, mismatching"
+    );
+    assert_eq!(
+        w.record(3, crcs[3]),
+        Some(None),
+        "a second record of piece 3 is refused, never skipped"
+    );
+    assert_eq!(
+        w.record(0, crcs[0]),
+        Some(None),
+        "so is a second record of any other piece"
+    );
+    // ALLOW: piece 2 failed its own check unrecorded; its rebuild records it once, last, and the record completes
+    let w = WholePieces::new(vec![P; 4]);
+    for i in [0usize, 1, 3] {
+        assert_eq!(w.record(i, crcs[i]), None, "piece {i}");
+    }
+    assert_eq!(
+        w.record(2, crcs[2]),
+        Some(Some(whole)),
+        "the rebuilt piece completes the whole check"
+    );
+}
+
 /// The sender's windows of one session (storage `serve.rs`): each window's wire CRC as the session derives it from the
 /// table CRCs, checked against the CRC-32C of its bytes, which is the receiver's check. DENY: one changed byte in a
 /// window fails that check against the derived CRC. Returns (derived, computed from the bytes).

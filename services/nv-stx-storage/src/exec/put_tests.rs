@@ -4406,6 +4406,120 @@ mod bed_rerun {
                 (pool, st, read, offsets)
             }
 
+            /// C0b, end to end (XO ruling, 13 November 2026: tested through the real consumer, both ways). A start whose
+            /// scan meets a carrier with an OBJECT_META version this build cannot read (the product's own value with
+            /// its version field set to 5, as a newer build's v5 after a rollback) refuses it `PF_FORMAT_UNSUPPORTED`
+            /// and quarantines it after `POISON_ATTEMPTS`, as the product start runs (`scan_replay` under
+            /// `replay_until_done`). The product's `hold_scan_regions` then keeps the namespace's row-less records: the
+            /// product reclaimer at a zero delay unlinks none of the records on the namespace's OTHER segments (three
+            /// records of other keys stand in for the carrier's earlier records; the reclaimer's metadata has no row
+            /// for any of them). ALLOW: the same start with the carrier unforged quarantines nothing, and the same
+            /// reclaimer reclaims those records.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn c0b_a_start_that_quarantines_a_v5_carrier_keeps_the_namespaces_row_less_records() {
+                use crate::exec::bench_ack::{POISON_ATTEMPTS, replay_until_done};
+                use crate::exec::reclaim::Reclaimer;
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let crash = tagged_crash(&[]);
+                let ctx = Arc::clone(&crash.job.ctx);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                // three stand-ins of other keys, each its own record (row-less: the reclaimer's metadata names none)
+                let stand_ins: Vec<(RecordId, Vec<u8>)> = (1..=3u8)
+                    .map(|k| {
+                        let mut n = m.clone();
+                        n.key = vec![b'e', b'0' + k];
+                        n.generation[15] ^= k;
+                        n.commit_id[15] ^= k;
+                        let mut id = *main_id.as_bytes();
+                        id[14] ^= k;
+                        (RecordId::from_bytes(id).unwrap(), n.encode().unwrap())
+                    })
+                    .collect();
+                let mut v5 = v.clone();
+                v5[8..10].copy_from_slice(&5u16.to_le_bytes());
+                assert!(
+                    ObjectMetaV1::decode(&v5).is_err(),
+                    "harness: this build cannot read it"
+                );
+                for forged in [true, false] {
+                    let carrier: &[u8] = if forged { &v5 } else { &v };
+                    let mut records: Vec<(RecordId, &[u8])> =
+                        stand_ins.iter().map(|(id, b)| (*id, &b[..])).collect();
+                    records.push((main_id, carrier));
+                    let tag = if forged { "c0b-v5" } else { "c0b-ok" };
+                    let (_pool, st, read, at) = real_carriers_on(&crash.store, &records, tag, 4);
+                    let carrier_segment = at[3].0;
+                    let elsewhere: Vec<RecordId> = stand_ins
+                        .iter()
+                        .zip(&at)
+                        .filter(|(_, a)| a.0 != carrier_segment)
+                        .map(|((id, _), _)| *id)
+                        .collect();
+                    assert!(
+                        !elsewhere.is_empty(),
+                        "harness: {tag}: a stand-in sits on another segment than the carrier"
+                    );
+                    let mut attempts = 0u32;
+                    let scan = replay_until_done(
+                        |q| {
+                            attempts += 1;
+                            crate::exec::serve::scan_replay(&st, &read, &crash.live.scope, q)
+                        },
+                        |_| std::time::Duration::from_micros(50),
+                    );
+                    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+                    crate::exec::serve::hold_scan_regions(&reclaim, &crash.live.scope, &scan);
+                    if forged {
+                        assert_eq!(
+                            attempts,
+                            POISON_ATTEMPTS + 1,
+                            "{tag}: quarantined after the refusals"
+                        );
+                        assert_eq!(
+                            scan.quarantined.len(),
+                            1,
+                            "{tag}: the v5 carrier is quarantined"
+                        );
+                    } else {
+                        assert_eq!((attempts, scan.quarantined.len()), (1, 0), "{tag}");
+                    }
+                    reclaim.note(&ctx, *read.capability.as_bytes());
+                    let md = crate::exec::audit_sealer::run_tests::Mem::default();
+                    let sweep = StoreScope {
+                        ops: StoreOps::RECLAIM,
+                        ..read.clone()
+                    };
+                    let mut unlinked = 0;
+                    for _ in 0..4 {
+                        unlinked += block_on(
+                            reclaim.run_once(&md, &st, |_, _| vec![(read.clone(), sweep.clone())]),
+                        )
+                        .unlinked_segments;
+                    }
+                    let on: Vec<RecordId> = block_on(st.scan_segments(&read))
+                        .unwrap()
+                        .iter()
+                        .flat_map(|g| g.records.iter().map(|r| r.record_id))
+                        .collect();
+                    if forged {
+                        assert_eq!(unlinked, 0, "{tag}: nothing unlinked");
+                        assert!(
+                            elsewhere.iter().all(|id| on.contains(id)),
+                            "{tag}: every row-less record on another segment survives the delay"
+                        );
+                    } else {
+                        assert!(unlinked > 0, "{tag}: the sweep runs");
+                        assert!(
+                            elsewhere.iter().all(|id| !on.contains(id)),
+                            "{tag}: with no quarantine those records are reclaimed"
+                        );
+                    }
+                }
+            }
+
             /// One start attempt's result: the replay's counts, and from the scan the quarantined regions, the carriers
             /// it listed (by segment and offset) and the segments it would settle on the replay floor.
             #[cfg(feature = "dev-failpoints")]

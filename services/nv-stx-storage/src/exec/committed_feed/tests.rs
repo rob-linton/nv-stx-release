@@ -353,7 +353,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     });
     s.answers.lock().unwrap().extend([RETRY, TAKEN]);
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000_000);
     fn now() -> u64 {
         NOW.load(std::sync::atomic::Ordering::SeqCst)
@@ -405,7 +405,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         committed(b"k", 0x32, 1).encode().unwrap(),
     );
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     let bare = CommittedFeed::new(
         Box::new(Port(Arc::new(Script::default()))),
         sink.clone(),
@@ -447,7 +447,7 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         );
     }
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     let feed_for = |names: &[&str]| {
         let port = Arc::new(Script {
             package: Some([0xd7; 32]),
@@ -825,6 +825,7 @@ mod jobs {
         let jobs = f.jobs.as_ref().unwrap();
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -898,6 +899,7 @@ mod jobs {
         let dead = Jobs::with_holder(A, now);
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1129,6 +1131,7 @@ mod jobs {
         let jobs = f.jobs.as_ref().unwrap();
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1203,6 +1206,7 @@ mod jobs {
         let jobs = f.jobs.as_ref().unwrap();
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1291,6 +1295,7 @@ mod jobs {
         let dead = Jobs::with_holder(A, now);
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1798,6 +1803,34 @@ mod job_lease {
             EventClass::ObjectCommitted,
             committed(b"k1", 0x21, 5).encode().unwrap(),
         );
+    }
+
+    /// Owner's point (nv-stx, #2109): the coordinator's own refusal stays SEAM-03's `MD_LEASE_FENCED` and is mapped at
+    /// the port. It reaches the worker as `EXT_LEASE_FENCED`, registered with effect `none` (nothing written); every other
+    /// coordinator failure is `EXT_DEPENDENCY_UNAVAILABLE`, so no `MD_*` code is passed to a worker raw.
+    #[test]
+    fn the_port_maps_the_coordinator_s_fence_to_ext_lease_fenced_and_no_md_code_passes_raw() {
+        use nv_stx_errors::{Effect, ext, md, registry};
+        let fenced = NvStxError::builder(md::MD_LEASE_FENCED).build();
+        assert_eq!(lease_refusal(&fenced), ExtError::LeaseFenced);
+        let entry = registry::lookup(ext::EXT_LEASE_FENCED).expect("registered");
+        assert_eq!(entry.name(), ExtError::LeaseFenced.code_name());
+        assert_eq!(entry.effect(), Effect::None);
+        for code in registry::entries().filter(|c| c.name().starts_with("MD_")) {
+            if code.code() == md::MD_LEASE_FENCED {
+                continue;
+            }
+            // an `unknown`-effect code (MD_AMBIGUOUS_COMMIT) carries its reconcile identity, as a raise site gives it
+            let e = NvStxError::builder(code.code())
+                .reconcile(nv_stx_errors::ReconcileRef::Commit { commit_id: 1 })
+                .build();
+            assert_eq!(
+                lease_refusal(&e),
+                ExtError::DependencyUnavailable,
+                "{}",
+                code.name()
+            );
+        }
     }
 
     /// The broker refuses a checkpoint over its bound before the port is asked; the bound is the job record's.
