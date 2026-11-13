@@ -2852,3 +2852,57 @@ fn a_null_selector_on_a_legacy_head_resolves_only_on_a_never_versioned_bucket() 
         Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED)
     );
 }
+
+/// S3.5 slice 3b-i (SEAM-03 owner's condition 2(iii)): the "planned with no source" warning is rate-limited per reason.
+/// A burst of 1,000 occurrences of one reason within the window emits one line (suppressed 0); another reason in the
+/// same burst has its own line; after the window the reason's next line carries the 1,000 it suppressed (the burst's
+/// 999 and one more late in the window), and the count starts again.
+#[test]
+fn s35_a_burst_of_one_lineage_reason_warns_once_per_second_with_its_suppressed_count() {
+    use std::time::{Duration, Instant};
+    let w = super::LineageWarn::new();
+    let t0 = Instant::now();
+    let emitted = (0..1_000u64)
+        .filter_map(|i| w.note("no lineage row", t0 + Duration::from_micros(i)))
+        .collect::<Vec<_>>();
+    assert_eq!(emitted, vec![0], "one line for the burst");
+    assert_eq!(
+        w.note(
+            "a lineage source is not Released",
+            t0 + Duration::from_millis(1)
+        ),
+        Some(0),
+        "another reason has its own line"
+    );
+    assert_eq!(
+        w.note("no lineage row", t0 + Duration::from_millis(999)),
+        None,
+        "still within the window"
+    );
+    assert_eq!(
+        w.note("no lineage row", t0 + super::LineageWarn::EVERY),
+        Some(1_000),
+        "the next line carries what was suppressed"
+    );
+    assert_eq!(
+        w.note("no lineage row", t0 + super::LineageWarn::EVERY * 2),
+        Some(0),
+        "and the count starts again"
+    );
+}
+
+/// S3.5 slice 3b-i (SEAM-03 owner's condition 3): an encoded plan at the META-1 carriage bound is answered whole; one
+/// byte past it is refused `MD_BOUND_EXCEEDED` (a typed `limit_exceeded`), never truncated.
+#[test]
+fn s35_a_plan_encoded_past_the_meta_1_bound_is_refused_never_truncated() {
+    use nv_stx_metadata::lb_adapter::LB_READ_PLAN_ENCODED_MAX;
+    let at = vec![0x5A; LB_READ_PLAN_ENCODED_MAX];
+    assert_eq!(
+        super::bounded_plan(at.clone()).unwrap(),
+        at,
+        "ALLOW at the bound, whole"
+    );
+    let e = super::bounded_plan(vec![0x5A; LB_READ_PLAN_ENCODED_MAX + 1]).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_BOUND_EXCEEDED);
+    assert_eq!(e.kind(), nv_stx_errors::ErrorKind::LimitExceeded);
+}

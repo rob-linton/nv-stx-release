@@ -27,8 +27,9 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, LineageSource, PageSummary,
-    ReadPlanToken, TagEntry, UserMetadataEntry, bucket_name_ok, release_state_from_code,
+    CandidateHolder, LB_READ_PLAN_ENCODED_MAX, LayoutTag, LbReadPlan, LbVerifiedContext,
+    LineageSource, PageSummary, ReadPlanToken, TagEntry, UserMetadataEntry, bucket_name_ok,
+    release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
@@ -168,6 +169,72 @@ fn stored_state_refused(e: &MdError) -> bool {
     e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH
 }
 
+/// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) An encoded plan within SEAM-08's META-1 carriage bound
+/// ([`LB_READ_PLAN_ENCODED_MAX`]) is answered whole; one past it is refused `MD_BOUND_EXCEEDED`, never truncated. The
+/// shape rules keep every valid plan below it (CT-MD-65: 102,503 bytes at most), so a refusal here means a field grew
+/// past its counted bound: logged with the sizes only.
+///
+/// # Errors
+/// `MD_BOUND_EXCEEDED` for a plan above the bound.
+pub(crate) fn bounded_plan(bytes: Vec<u8>) -> Result<Vec<u8>, MdError> {
+    if bytes.len() > LB_READ_PLAN_ENCODED_MAX {
+        tracing::error!(
+            err.code = "MD_BOUND_EXCEEDED",
+            bytes = bytes.len(),
+            bound = LB_READ_PLAN_ENCODED_MAX,
+            "md.lb_adapter: an encoded read plan above the META-1 carriage bound; refused, never truncated"
+        );
+        return Err(error(md::MD_BOUND_EXCEEDED));
+    }
+    Ok(bytes)
+}
+
+/// (S3.5 slice 3b-i; SEAM-03 owner's condition 2(iii)) The "planned with no source" warning, at most one line per
+/// reason per [`LineageWarn::EVERY`], process-wide, each line carrying the count of that reason's lines suppressed since
+/// the previous one (the `Retaken` pattern, keyed by reason). A derived version read often after its source is gone
+/// would otherwise log on every read. Reasons are the fixed `&'static str` set of [`lineage_sources`], so the table is
+/// bounded by it.
+pub(crate) struct LineageWarn {
+    /// (reason, the last emitted line's time, lines suppressed since it).
+    last: std::sync::Mutex<Vec<(&'static str, std::time::Instant, u64)>>,
+}
+
+impl LineageWarn {
+    pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// One occurrence of `reason` at `now`: `Some(suppressed)` when this one is to be logged (with that reason's lines
+    /// suppressed since its last line), `None` when it is suppressed (and counted).
+    pub(crate) fn note(&self, reason: &'static str, now: std::time::Instant) -> Option<u64> {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match last.iter_mut().find(|(r, _, _)| *r == reason) {
+            Some((_, at, suppressed)) if now.saturating_duration_since(*at) < Self::EVERY => {
+                *suppressed = suppressed.saturating_add(1);
+                None
+            }
+            Some((_, at, suppressed)) => {
+                *at = now;
+                Some(core::mem::take(suppressed))
+            }
+            None => {
+                last.push((reason, now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
+/// The process-wide [`LineageWarn`].
+static LINEAGE_WARN: LineageWarn = LineageWarn::new();
+
 /// S3.5 slice 3b-i (SEAM-16 INV-EXT-27, INV-EXT-28): the sources of the derived version `generation` of
 /// (`bucket`, `key`), whose ObjectVersion field 24 names `artifact`, read in the plan's own snapshot `snap` under the
 /// request's `scope` only. The version is readable only through sources that pass every check here:
@@ -195,13 +262,16 @@ async fn lineage_sources<P: PolicySnapshot>(
     artifact: DerivedArtifactId,
 ) -> Result<Vec<LineageSource>, MdError> {
     let refused = |reason: &'static str| {
-        // SEAM-18 INV-TEL-10: the generation and the reason only
-        tracing::warn!(
-            err.code = "EXT_LINEAGE_DENIED",
-            generation = ?generation,
-            reason,
-            "md.lb_adapter: a derived version's lineage is not readable; planned with no source"
-        );
+        // SEAM-18 INV-TEL-10: the generation, the reason and the suppressed count only; rate-limited per reason
+        if let Some(suppressed) = LINEAGE_WARN.note(reason, std::time::Instant::now()) {
+            tracing::warn!(
+                err.code = "EXT_LINEAGE_DENIED",
+                generation = ?generation,
+                reason,
+                suppressed,
+                "md.lb_adapter: a derived version's lineage is not readable; planned with no source"
+            );
+        }
         Ok(Vec::new())
     };
     let row_key = DerivedArtifactKey {
@@ -518,7 +588,9 @@ where
             }
         };
         // SEAM-03 INV-MD-34: the adapter checks its own answer before it leaves
-        wire::encode_lb_read_plan(&plan, req.window_pages).map_err(|_| error(err::ERR_INTERNAL))
+        let bytes = wire::encode_lb_read_plan(&plan, req.window_pages)
+            .map_err(|_| error(err::ERR_INTERNAL))?;
+        bounded_plan(bytes)
     }
 
     async fn build_plan<Q: PolicySnapshot>(

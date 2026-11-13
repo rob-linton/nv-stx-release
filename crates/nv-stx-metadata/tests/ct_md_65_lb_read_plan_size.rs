@@ -120,6 +120,11 @@ fn worst_case(entries: usize) -> LbReadPlan {
 
 #[test]
 fn ct_md_65_lb_read_plan_worst_case_fits_the_meta_1_bound() {
+    // the bound CP-019 refuses past (SEAM-03 owner's condition 3) is the cited carriage bound
+    assert_eq!(
+        nv_stx_metadata::lb_adapter::LB_READ_PLAN_ENCODED_MAX,
+        META_1_RESPONSE_BOUND
+    );
     // 2,048 one-byte names fill the R3 total exactly
     let p = worst_case(USER_METADATA_MAX);
     let bytes = encode_lb_read_plan(&p, 1).unwrap();

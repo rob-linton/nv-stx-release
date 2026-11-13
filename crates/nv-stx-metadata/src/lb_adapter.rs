@@ -1245,6 +1245,12 @@ pub struct LbReadPlan {
 /// SEAM-16 §3.17: a lineage names at most 64 sources (the DerivedArtifact row's own bound).
 pub const LINEAGE_SOURCES_MAX: usize = crate::records::derived_artifact::MAX_SOURCES;
 
+/// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) The largest encoded `LbReadPlan` an adapter answers: SEAM-08's META-1
+/// carriage bound `nv_stx_rpc::meta::MAX_LB_READ_PLAN` (126 KiB), restated here because this crate has no nv-stx-rpc
+/// edge (SEAM-01 §3.3); nv-stx-lb, which links both, asserts the two are equal. A plan encoded past it is refused, never
+/// truncated (CT-MD-65 shows the largest valid plan, 102,503 bytes, fits).
+pub const LB_READ_PLAN_ENCODED_MAX: usize = 126 * 1_024;
+
 /// One source of a derived version (`LbReadPlan` field 18): an exact version of an object in the plan's own namespace
 /// (SEAM-16 INV-EXT-28: the row names no namespace). Customer data: `Debug` shows the bucket ID and lengths only.
 #[derive(Clone, Eq, PartialEq)]

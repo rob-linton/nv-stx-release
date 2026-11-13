@@ -12669,3 +12669,97 @@ fn s35_a_derived_versions_delete_is_not_blocked_by_its_sources() {
         assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
     }
 }
+
+/// SEAM-03 owner's condition 2(i): a derived version whose source's row is gone. CP-019 then plans it with
+/// `lineage_ref` set and NO source (`lineage_sources` empty, `lb_adapter_resolve.rs` `lineage_sources`), which is this
+/// double's lineage plan with no source. DENY: its GET (unresolved, falling back to the guarded pinned read), its GET by
+/// `versionId=null`, its range GET, its HEAD, and its use as a CopyObject or UploadPartCopy source are each 403
+/// `EXT_LINEAGE_DENIED`, no object byte written (`lineage.rs` `guard_lineage`: no source is a refusal). PRESERVE: the
+/// same version's DELETE, by key and by named version, is dispatched and answered 204.
+#[test]
+fn s35_a_derived_version_whose_source_row_is_gone_is_unreadable_and_deletable() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let gone = || lineage_world(Vec::new());
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let null = |extra: &[(&str, &str)]| {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            "versionId=null",
+            extra,
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    for (tag, head) in [
+        ("lin3-gone-get", signed("GET", "/own/k", &[])),
+        ("lin3-gone-get-null", null(&[])),
+        (
+            "lin3-gone-get-range",
+            signed("GET", "/own/k", &[("range", "bytes=1-3")]),
+        ),
+        ("lin3-gone-get-null-range", null(&[("range", "bytes=1-3")])),
+    ] {
+        let (a, d, written) = one_served_get_on(tag, gone(), w(), head);
+        assert_lineage_denied_quietly(&a, tag);
+        assert_eq!(s3_code(&a), "AccessDenied", "{tag}");
+        assert!(
+            !written.ends_with(SERVED_BYTES) && !written.ends_with(&SERVED_BYTES[1..4]),
+            "{tag}: no object byte"
+        );
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true], "{tag}");
+    }
+    let (a, _) = answers(
+        "lin3-gone-reads",
+        gone(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("HEAD", "/own/k", &[])),
+            (NAME, copy_head(OWNER_KEY, SECRET, "/own/k", "/own/dst")),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/k", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/k", "/own/dst", Some("bytes=1-3")),
+            ),
+        ],
+    );
+    for (x, what) in a.iter().zip([
+        "HEAD",
+        "CopyObject source",
+        "UploadPartCopy source",
+        "UploadPartCopy source range",
+    ]) {
+        assert_lineage_denied_quietly(x, what);
+    }
+    assert!(a[0].head_only && a[0].response.body.is_empty());
+    for x in &a[1..] {
+        assert_eq!(s3_code(x), "AccessDenied");
+    }
+    assert_eq!(a[2].op, Some(S3OperationId::UploadPartCopy));
+    // PRESERVE: the DELETE, by key and by named version
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let q = format!("versionId={}", PublicVersionId::Versioned(t));
+    for head in [
+        signed("DELETE", "/own/k", &[]),
+        signed_query_at("DELETE", NAME, "/own/k", &q, &[], OWNER_KEY, SECRET, 0),
+    ] {
+        let d = Arc::new(gone());
+        let deleted = Arc::default();
+        let a = exec_answers_with("lin3-gone-del", &d, None, true, &deleted, vec![head]);
+        assert_eq!(
+            (a[0].response.status, a[0].stage),
+            (204, Stage::Served),
+            "PRESERVE the DELETE: got {:?}",
+            a[0].code.name()
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    }
+}

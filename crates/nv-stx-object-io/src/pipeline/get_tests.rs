@@ -2314,6 +2314,44 @@ async fn s35_allow_a_derived_version_with_released_sources_reads_pinned() {
     assert_eq!(w.pool.stats().grants, grants, "no lease when unpinned");
 }
 
+/// DENY (slice 3b-i, SEAM-16 INV-EXT-28; SEAM-03 owner's condition 2(ii)): a derived version of namespace A whose row
+/// names a source that exists, Released, only in namespace B (the same bucket id, key and generation bytes) is refused
+/// `EXT_LINEAGE_DENIED`: the GET's snapshot is A's, so B's source is the missing source it reads as; nothing is read or
+/// leased. PRESERVE: the same source written in A, the derived version reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_whose_source_is_in_another_namespace() {
+    const ARTIFACT: [u8; 16] = [0x4C; 16];
+    let w = world();
+    let a = context(NS_A, BUCKET);
+    let b = context(NS_B, BUCKET);
+    let bytes = data(25_000, 16);
+    let src_bytes = data(3_000, 17);
+    let foreign = put(&w, &b, BUCKET, b"src/x", &src_bytes, &Opts::default());
+    let wr = put(&w, &a, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&foreign]);
+    let pinned = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let e = open(&w, &a, &pinned).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::LineageDenied),
+        "foreign source: {e:?}"
+    );
+    assert_eq!(e.into_error().code(), ext::EXT_LINEAGE_DENIED);
+    assert_eq!(w.store.reads().len(), reads, "no record read when refused");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when refused");
+    // PRESERVE: a source of A's own
+    let own = put(&w, &a, BUCKET, b"src/x", &src_bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&own]);
+    let d = drain(&mut open(&w, &a, &pinned).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
 /// DENY (slice 3b-i, SEAM-05 INV-IO-49 through SEAM-16 INV-EXT-27): a derived version whose source is not Released
 /// (each non-Released state, and no release row), or whose source is itself derived, is refused `EXT_LINEAGE_DENIED`
 /// by generation; nothing is read or leased.
