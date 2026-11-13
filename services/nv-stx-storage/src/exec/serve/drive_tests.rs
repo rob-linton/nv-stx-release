@@ -1344,8 +1344,10 @@ async fn q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_wh
 /// 8 MiB body as [`q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_whole_or_absent`] in 64 KiB
 /// records is a chained one-sync PutObject: 128 records in eight chunks of 16, each chunk closed by its link record
 /// (CHUNK_LINK) before the next chunk's records, the final record carrying OBJECT_META v6. Each 1 MiB step is exactly
-/// one chunk, so a fault armed before step k strikes chunk k's first fdatasync or write on that pool: every chunk
-/// boundary on each of the two real pools, then the deferred finish and the carrier write. After every case the pools,
+/// one chunk, so a fault armed before step k strikes chunk k's first data batch (its fdatasync or a torn write), then
+/// the deferred finish and the carrier write. A chained body rides the stream lane, so every record lands on the home
+/// pool (pool 0): the pool-1 faults never fire and run as clean PUTs, and no fault strikes a link record's own write or
+/// fdatasync (C6 review MED-1/MED-2; the multi-pool chained run is C9's bed E4/E5). After every case the pools,
 /// reopened from disk, hold the object whole (the replay's own chain walk checks every link and record, and the
 /// records joined are the body) or not at all, never a short body; an answered PUT is always whole, one that failed
 /// before its carrier always absent. The oracle is the body and a Python `hashlib` digest of it.
