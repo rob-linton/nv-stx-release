@@ -551,7 +551,12 @@ fn truncate_segments(root: &Root) {
 /// pool), over `md`'s rows and `bed`'s drives, with the test coder injected.
 fn engine_as_storage(bed: &Bed, md: Mem) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(crate::pools::GET_POOL).unwrap();
-    let engine = GetEngine::start(Snaps(md), Arc::clone(&bed.set), slots, crate::pools::GET_READ);
+    let engine = GetEngine::start(
+        Snaps(md),
+        Arc::clone(&bed.set),
+        slots,
+        crate::pools::GET_READ,
+    );
     assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
     engine
 }
@@ -673,13 +678,21 @@ async fn s412_c6_a_truncated_member_is_rebuilt_under_32_concurrent_gets() {
         if fault {
             truncate_segments(&bed.roots[1]);
         }
-        let tag = if fault { "member 1 truncated" } else { "healthy" };
+        let tag = if fault {
+            "member 1 truncated"
+        } else {
+            "healthy"
+        };
         for slotted in [true, false] {
             let failed = concurrent(&engine, &req, &bed.pools, &body, 32, slotted, &ranges).await;
             assert!(
                 failed.is_empty(),
                 "{tag}, 32 in flight, {}: {} of 32 failed (index, error, bytes): {failed:?}",
-                if slotted { "relayed whole (slot mode)" } else { "own leases, whole and ranges" },
+                if slotted {
+                    "relayed whole (slot mode)"
+                } else {
+                    "own leases, whole and ranges"
+                },
                 failed.len()
             );
         }
