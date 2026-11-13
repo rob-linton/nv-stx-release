@@ -179,6 +179,36 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 type Conn = BufStream<Box<dyn Io>>;
 
+/// Bytes a run stages before its clocks: a timed PUT on the connection arm holds each worker's whole body
+/// (`stage_buf` in [`run`], the XO's 7 Nov 2026 R4 ruling: generated and MD5'd before the op's clock), so
+/// `concurrency × size`; a cuObject PUT stages into its regions, and every other mode streams.
+pub fn staged_bytes(mode: Mode, direct: bool, concurrency: usize, size: u64) -> u64 {
+    if mode == Mode::Put && !direct {
+        (concurrency as u64).saturating_mul(size)
+    } else {
+        0
+    }
+}
+
+/// `MemAvailable` from `/proc/meminfo` text, in bytes (the kernel prints kB = KiB).
+pub fn mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let mut f = line.split_whitespace().skip(1);
+    let kib: u64 = f.next()?.parse().ok()?;
+    (f.next() == Some("kB")).then(|| kib.saturating_mul(1024))
+}
+
+/// The preflight refusal (pass-4 t2 PUT 1 GiB c32: 32 GiB staged on a 16 GiB client, killed, rc 255, NO DATA): staging
+/// more than 90 % of `MemAvailable` is refused before any request, with its numbers, instead of an OOM kill mid-run.
+pub fn stage_refusal(staged: u64, available: u64) -> Option<String> {
+    (staged > available / 10 * 9).then(|| {
+        format!(
+            "harness: a timed PUT stages concurrency x size = {staged} bytes before its clocks, more than 90 % of \
+             the client's MemAvailable {available} bytes (lower the concurrency or use a larger client)"
+        )
+    })
+}
+
 /// `YYYYMMDDTHHMMSSZ` for `t` (UTC).
 pub fn amz_date(t: SystemTime) -> String {
     let s = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -1041,6 +1071,36 @@ fn tally(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pass 4's cell (c32 x 1 GiB on a 16 GiB client) is refused; tier 1's (c32 x 64 MiB) and a streaming mode are
+    /// not; a cuObject PUT stages into its regions, not a worker buffer.
+    #[test]
+    fn stage_preflight_refuses_what_cannot_fit_and_passes_what_can() {
+        const GIB: u64 = 1 << 30;
+        let avail =
+            mem_available("MemTotal:       16000000 kB\nMemAvailable:   15549588 kB\n").unwrap();
+        assert_eq!(avail, 15_549_588 * 1024);
+        let t2 = staged_bytes(Mode::Put, false, 32, GIB);
+        assert_eq!(t2, 32 * GIB);
+        let why = stage_refusal(t2, avail).expect("32 GiB on 16 GiB is refused");
+        assert!(
+            why.contains("34359738368") && why.contains("MemAvailable"),
+            "{why}"
+        );
+        assert_eq!(
+            stage_refusal(staged_bytes(Mode::Put, false, 32, 64 << 20), avail),
+            None
+        );
+        assert_eq!(staged_bytes(Mode::Get, false, 32, GIB), 0);
+        assert_eq!(staged_bytes(Mode::Populate, false, 32, GIB), 0);
+        assert_eq!(staged_bytes(Mode::Put, true, 32, GIB), 0);
+        // exactly 90 % passes, one byte more is refused
+        assert_eq!(stage_refusal(9 * GIB, 10 * GIB), None);
+        assert!(stage_refusal(9 * GIB + 1, 10 * GIB).is_some());
+        // no MemAvailable line, or a unit other than kB, is not read as a number
+        assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
+        assert_eq!(mem_available("MemAvailable: 5 MB\n"), None);
+    }
 
     #[test]
     fn amz_date_matches_known_instants() {
