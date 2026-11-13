@@ -58,6 +58,9 @@ const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
 /// and range read only. No write, and no ObjectVersion 0x11 or ObjectVersionOrder 0x19 read by key or range.
 const METERING_RECONCILE_ALLOWS: &[(u8, FamilyOp)] =
     &[(0x61, Get), (0x61, Scan), (0x63, Get), (0x63, Scan)];
+/// NamespaceProfileAdmin (KMS 2e, nv-stx5 condition 5): NamespaceSecurityProfile 0xC0 get, range read and put (the put
+/// narrowed to insert-if-absent by `ScopeGate::put`); no delete, nothing else.
+const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[(0xC0, Get), (0xC0, Scan), (0xC0, Put)];
 
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
@@ -137,6 +140,10 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                     (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
+                    (
+                        ScopePurpose::NamespaceProfileAdmin,
+                        NAMESPACE_PROFILE_ALLOWS,
+                    ),
                 ] {
                     let want = domain == DomainClass::Namespace && allows.contains(&(family, op));
                     assert_eq!(
@@ -158,7 +165,10 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
     // the two lists, exactly once each: nothing outside them was admitted
     assert_eq!(
         allowed,
-        OUTBOX_SCAN_ALLOWS.len() + FEED_DELIVERY_ALLOWS.len() + METERING_RECONCILE_ALLOWS.len()
+        OUTBOX_SCAN_ALLOWS.len()
+            + FEED_DELIVERY_ALLOWS.len()
+            + METERING_RECONCILE_ALLOWS.len()
+            + NAMESPACE_PROFILE_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -688,5 +698,64 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     );
     scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
     scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
+/// KMS 2e (ii-a1), nv-stx5's condition 5: a NamespaceProfileAdmin scope reads its own namespace's 0xC0 rows by key and
+/// range and appends one only as insert-if-absent. DENY: an overwrite (plain put or compare-and-set on a revision),
+/// a delete, another family read or written, another namespace's 0xC0, any marker and the unchecked operations.
+#[test]
+fn kms2e_namespace_profile_admin_appends_only_its_own_0xc0() {
+    use crate::authority::NamespaceSecurityProfileKey;
+    use crate::records::namespace_security_profile::NamespaceSecurityProfile;
+    let s = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let key = NamespaceSecurityProfileKey { profile_version: 2 }
+        .encode(&s)
+        .unwrap();
+    let row = NamespaceSecurityProfile::default();
+    // ALLOW: point read, range read, and the v+1 insert expecting absent
+    g.get::<NamespaceSecurityProfile>(&key).unwrap();
+    g.scan_of::<NamespaceSecurityProfile>().unwrap();
+    g.scan(0xC0).unwrap();
+    g.put::<NamespaceSecurityProfile>(&key, &row, Some(None))
+        .unwrap();
+    // DENY: an overwrite of an existing version, as a plain put or a compare-and-set, and a delete
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&key, &row, None),
+        "plain put (overwrite)",
+    );
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&key, &row, Some(Some(7))),
+        "compare-and-set overwrite",
+    );
+    scope_violation(g.delete::<NamespaceSecurityProfile>(&key), "0xC0 delete");
+    // DENY: another family, read or written
+    let bucket = bucket_key().encode(&s).unwrap();
+    scope_violation(g.get::<BucketRecord>(&bucket), "BucketRecord get");
+    scope_violation(
+        g.put::<BucketRecord>(&bucket, &BucketRecord::default(), Some(None)),
+        "BucketRecord insert",
+    );
+    for family in [0x03, 0x10, 0x11, 0x61, 0x70] {
+        scope_violation(g.scan(family), "range read of another family");
+    }
+    // DENY: another namespace's 0xC0, read or inserted
+    let foreign = NamespaceSecurityProfileKey { profile_version: 2 }
+        .encode(&scope(ScopePurpose::NamespaceProfileAdmin, 3))
+        .unwrap();
+    scope_violation(
+        g.get::<NamespaceSecurityProfile>(&foreign),
+        "another namespace's 0xC0 get",
+    );
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&foreign, &row, Some(None)),
+        "another namespace's 0xC0 insert",
+    );
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(
+        g.marker(&standalone()),
+        "commit marker (the commit is self-marked)",
+    );
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }

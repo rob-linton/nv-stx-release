@@ -3837,8 +3837,10 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
         // KMS slice 2e (nv-stx5 condition 4): one reverse scan of limit 1 over this transaction's own 0xC0 range, at the
         // transaction's start timestamp, the same snapshot as the create's other reads. A snapshot read is enough: a
         // later profile append never changes a bucket already created (SEAM-02 §3.9, never retroactive)
-        // S6.25 (F) D3: the bucket-admin read is outside every grant scope's set, as content_page
-        self.gate.unchecked()?;
+        // S6.25 (F) D3: a range read of 0xC0, which the gate admits only to unrestricted scopes and (KMS 2e (ii-a1)) the
+        // NamespaceProfileAdmin grant scope; every other grant scope is refused, as before
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_NAMESPACE_SECURITY_PROFILE)?;
         let r = nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?;
         let mut pairs = self
             .txn

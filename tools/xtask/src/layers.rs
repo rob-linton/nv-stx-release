@@ -5462,6 +5462,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // the kernel's `mint_outbox_scan_grant` and `revalidate_outbox_scan` (kernel feature `outbox-scan-mint`)
     ("OutboxScanGrant", "mint"),
     ("OutboxScanPass", "new"),
+    // KMS 2e (ii-a1) (SEAM-03 owner's ruling of 13 November 2026): the namespace-profile grant, built only by the
+    // kernel's `mint_namespace_profile_grant` (kernel feature `namespace-profile-mint`)
+    ("NamespaceProfileGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
