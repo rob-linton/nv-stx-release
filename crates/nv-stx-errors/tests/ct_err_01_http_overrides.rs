@@ -88,7 +88,8 @@ fn ct_err_01_registered_overrides_equal_the_seam20_table() {
 }
 
 /// ADM is a partial domain: ordinals 6 and 8 (the two approved `http = 429` codes), and since SEAM-21 slice 1 (bucket
-/// limits) 14, 15 and 19, and since slice 2 (quota enforcement) 1 and 12, are registered until SEAM-21's own fragment
+/// limits) 14, 15 and 19, since slice 2 (quota enforcement) 1 and 12, and since WP-D3-19 (tenant and namespace
+/// limits) 3, are registered until SEAM-21's own fragment
 /// adds the rest. Each registered code's ordinal is
 /// its row position in the SEAM-21 §6.1 table, read from the seam document (not from the fragment), so no ordinal can
 /// take another row's place.
@@ -102,6 +103,7 @@ fn ct_err_01_adm_registers_its_codes_at_their_table_positions() {
         adm,
         vec![
             (1, "ADM_QUOTA_EXCEEDED"),
+            (3, "ADM_PARENT_LIMIT"),
             (6, "ADM_RATE_LIMITED"),
             (8, "ADM_PREAUTH_BUDGET"),
             (12, "ADM_RESERVATION_FENCED"),
