@@ -16,8 +16,9 @@ use std::sync::Mutex;
 
 use nv_stx_errors::{ErrorCode, NvStxError};
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, GuardRead, ListBucketsAnswer, ListedBucket, MembershipFact,
-    PolicyStateAnswer, SigningKey, wire,
+    CallerSidMapping, CredentialAnswer, FolderAnswer, FolderDescriptor, FolderRead, GuardRead,
+    ListBucketsAnswer, ListedBucket, MembershipFact, PolicyStateAnswer, SidRowState, SigningKey,
+    wire,
 };
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
@@ -146,6 +147,9 @@ pub(crate) struct Double {
     /// With `serves_plan`: `Some(true)`, the plan's version stores [`PLAN_CONTENT_TYPE`] and [`PLAN_USER_METADATA`];
     /// `Some(false)`, it stores neither; `None`, the golden plan's own.
     pub(crate) plan_metadata: Option<bool>,
+    /// D503: with `serves_plan`, the plan names no holder (its pages carry no candidate: an inline version, which any
+    /// storage serves).
+    pub(crate) plan_holderless: bool,
     /// With `serves_plan` (S4.6 slice 2): every `ResolveRead` answers the golden delete-marker plan.
     pub(crate) serves_marker: bool,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
@@ -173,6 +177,39 @@ pub(crate) struct Double {
     pub(crate) no_list_versions: bool,
     /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
     pub(crate) not_after_ms: Option<u64>,
+    /// (S4.7) The FolderSecurity rows `ReadPolicyState` answers from, as CP-019's 0x40/0x41 records.
+    pub(crate) folders: Vec<FolderRow>,
+    /// (S4.7) The buckets whose `BucketRecord.folders_ever` is set: (namespace, name).
+    pub(crate) folders_ever: Vec<([u8; 16], Vec<u8>)>,
+    /// (S4.7) The first `ReadPolicyState` (0-based, failed ones counted) that sees `folders` and `folders_ever`: a
+    /// bucket's first folder created between two requests.
+    pub(crate) folders_from: usize,
+    /// (S4.7) IdentityMapping subject rows: (namespace, principal, SID, its SID row's state), valid 1,000 ms onward.
+    pub(crate) mappings: Vec<MappingRow>,
+    /// (S4.7) Every `ReadPolicyState`'s folder prefixes, in order.
+    pub(crate) folder_requests: Mutex<Vec<Vec<Vec<u8>>>>,
+}
+
+/// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
+pub(crate) type MappingRow = ([u8; 16], [u8; 16], Vec<u8>, SidRowState);
+
+/// (S4.7) One FolderSecurity `0x40` row with its SecurityDescriptor `0x41` row.
+#[derive(Clone, Debug)]
+pub(crate) struct FolderRow {
+    /// The namespace whose bucket holds it.
+    pub(crate) namespace: [u8; 16],
+    /// The bucket's name.
+    pub(crate) bucket: Vec<u8>,
+    /// The exact prefix.
+    pub(crate) prefix: Vec<u8>,
+    /// The descriptor ID's byte (all 16 bytes).
+    pub(crate) descriptor: u8,
+    /// `descriptor_generation`, the descriptor row's `generation`.
+    pub(crate) generation: u64,
+    /// `guard_generation`.
+    pub(crate) guard: u64,
+    /// The canonical self-relative descriptor.
+    pub(crate) canonical: Vec<u8>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -321,11 +358,16 @@ pub(crate) const PLAN_TAGS: [(&str, &str); 2] = [("env", "prod"), ("note", "a<b"
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
-fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
+fn resolved_plan(body: &[u8], metadata: Option<bool>, holderless: bool) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
     let mut plan =
         wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    if holderless {
+        for p in &mut plan.pages {
+            p.candidates.clear();
+        }
+    }
     // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
     if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
         plan.generation = t.generation();
@@ -468,6 +510,7 @@ impl Double {
             serves_plan: false,
             serves_marker: false,
             plan_metadata: None,
+            plan_holderless: false,
             resolve_refusals: Vec::new(),
             serves_marker_only: false,
             resolve_versions: Mutex::new(Vec::new()),
@@ -480,6 +523,11 @@ impl Double {
             list_versions_mode: Mutex::new(Vec::new()),
             no_list_versions: false,
             not_after_ms: None,
+            folders: Vec::new(),
+            folders_ever: Vec::new(),
+            folders_from: 0,
+            mappings: Vec::new(),
+            folder_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -499,6 +547,13 @@ impl Double {
     pub(crate) fn serving_delete_marker(mut self) -> Self {
         self.serves_plan = true;
         self.serves_marker = true;
+        self
+    }
+
+    /// D503: [`Double::serving_plan`], the plan naming no holder (an inline version: any storage serves it).
+    pub(crate) fn serving_plan_holderless(mut self) -> Self {
+        self.serves_plan = true;
+        self.plan_holderless = true;
         self
     }
 
@@ -620,7 +675,7 @@ impl Double {
                             .expect("harness: a plan");
                         ok(proto::response_envelope::Body::LbReadPlan(bytes))
                     }
-                    None => resolved_plan(body, self.plan_metadata),
+                    None => resolved_plan(body, self.plan_metadata, self.plan_holderless),
                 }
             }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
@@ -795,11 +850,22 @@ impl Double {
                 _ => None,
             })
             .unwrap_or(self.credential_generation);
-        let golden_req = wire::decode_read_policy_state(&md_golden("read-policy-state"))
-            .expect("golden request");
-        let base =
-            wire::decode_policy_state_answer(&md_golden("policy-state-answer-owners"), &golden_req)
-                .expect("golden answer");
+        // the golden request and answer, decoded once per process: SEAM-03's fixture file is read the first time only,
+        // so a request's cost here is the double's own work, never the size of that file (S4.7 measurement)
+        static GOLDEN: std::sync::OnceLock<(
+            nv_stx_metadata::lb_adapter::ReadPolicyState,
+            PolicyStateAnswer,
+        )> = std::sync::OnceLock::new();
+        let (golden_req, base) = GOLDEN.get_or_init(|| {
+            let golden_req = wire::decode_read_policy_state(&md_golden("read-policy-state"))
+                .expect("golden request");
+            let base = wire::decode_policy_state_answer(
+                &md_golden("policy-state-answer-owners"),
+                &golden_req,
+            )
+            .expect("golden answer");
+            (golden_req, base)
+        });
         let mut a: PolicyStateAnswer = base.clone();
         if let Some(owner) = self.namespace_owner {
             a.namespace_owner = owner.map(|o| PrincipalId::from_bytes(o).expect("owner"));
@@ -881,7 +947,7 @@ impl Double {
         if self.selection == Sel::Provider {
             let view = wire::decode_policy_state_answer(
                 &md_golden("policy-state-answer-provider-view"),
-                &golden_req,
+                golden_req,
             )
             .expect("golden provider view");
             a.namespace_authority.authz_selection = view.namespace_authority.authz_selection;
@@ -890,6 +956,7 @@ impl Double {
         } else {
             a.namespace_authority.authz_selection = Selection::None;
         }
+        self.answer_folders(&mut a, namespace, &req, index);
         let bytes = wire::encode_policy_state_answer(&a, &req).expect("harness: a policy answer");
         let bytes = if self.selection == Sel::Missing {
             without_field(&bytes, 6)
@@ -909,6 +976,99 @@ impl Double {
             bytes
         };
         ok(proto::response_envelope::Body::PolicyStateAnswer(bytes))
+    }
+}
+
+impl Double {
+    /// (S4.7) The folder half of `a`, as CP-019's `read_folders` answers it: the gate is the answered bucket's
+    /// `folders_ever` in the envelope's namespace; with it open, one answer per requested prefix in request order, the
+    /// nearest Present one carrying its descriptor, and the caller's own mapping (by the verified credential's principal)
+    /// only when some folder is Present. Another namespace's rows are never answered.
+    fn answer_folders(
+        &self,
+        a: &mut PolicyStateAnswer,
+        namespace: &[u8],
+        req: &nv_stx_metadata::lb_adapter::ReadPolicyState,
+        index: usize,
+    ) {
+        let prefixes: Vec<Vec<u8>> = (0..req.folder_chain.len())
+            .map(|i| {
+                req.folder_chain
+                    .prefix_bytes(i)
+                    .expect("harness: a chain's prefix")
+                    .to_vec()
+            })
+            .collect();
+        self.folder_requests.lock().unwrap().push(prefixes.clone());
+        let name = req.bucket.clone().unwrap_or_default();
+        let gate = index >= self.folders_from
+            && a.bucket.is_some()
+            && self
+                .folders_ever
+                .iter()
+                .any(|(ns, b)| ns.as_slice() == namespace && *b == name);
+        a.bucket_has_folders = gate;
+        a.folders = Vec::new();
+        a.caller_mapping = None;
+        if !gate {
+            return;
+        }
+        let rows: Vec<Option<&FolderRow>> = prefixes
+            .iter()
+            .map(|p| {
+                self.folders.iter().find(|r| {
+                    r.namespace.as_slice() == namespace && r.bucket == name && r.prefix == *p
+                })
+            })
+            .collect();
+        let nearest = rows.iter().rposition(Option::is_some);
+        let nz = |g: u64| core::num::NonZeroU64::new(g).expect("harness: a generation");
+        a.folders = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| match r {
+                Some(r) => FolderAnswer {
+                    read: FolderRead::Present {
+                        descriptor_id: nv_stx_types::id::DescriptorId::from_bytes(
+                            [r.descriptor; 16],
+                        )
+                        .expect("descriptor id"),
+                        descriptor_generation: nz(r.generation),
+                        guard_generation: nz(r.guard),
+                    },
+                    descriptor: (Some(i) == nearest).then(|| FolderDescriptor {
+                        generation: nz(r.generation),
+                        canonical: r.canonical.clone(),
+                    }),
+                },
+                None => FolderAnswer {
+                    read: FolderRead::Absent,
+                    descriptor: None,
+                },
+            })
+            .collect();
+        if nearest.is_none() {
+            return;
+        }
+        let principal = self
+            .creds
+            .iter()
+            .find(|c| {
+                cred_id(&c.akid) == *req.credential.id.as_bytes()
+                    && c.namespace.as_slice() == namespace
+            })
+            .map(|c| c.principal);
+        a.caller_mapping = principal.and_then(|p| {
+            self.mappings
+                .iter()
+                .find(|m| m.0.as_slice() == namespace && m.1 == p)
+                .map(|m| CallerSidMapping {
+                    sid: m.2.clone(),
+                    sid_row: m.3,
+                    valid_from_ms: 1_000,
+                    valid_until_ms: 0,
+                })
+        });
     }
 }
 

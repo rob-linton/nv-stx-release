@@ -422,13 +422,52 @@
         }
       },
       "WorkspaceResetView": {
-        "description": "A workspace replacement the console recorded. card_state is pending until the cards apply it (dev.workspace.reset|reseed, not carried yet): the console never reports the card's workspace as replaced",
+        "description": "A workspace replacement the console recorded and each session card's answer to its dev.workspace.reset|reseed. card_state: refused when any card refused, else unknown when any answer was lost, else pending when any card has not answered (no live channel, or a created session), else applied",
         "type": "object",
-        "required": ["card_state", "kind", "requested_at"],
+        "required": ["card_state", "cards", "kind", "requested_at"],
         "properties": {
-          "card_state": {"type": "string", "enum": ["pending"]},
+          "card_state": {"type": "string", "enum": ["applied", "refused", "unknown", "pending"]},
+          "cards": {"description": "One per session card, in the session's order", "type": "array", "items": {"$ref": "#/components/schemas/CardWorkspaceView"}},
           "kind": {"type": "string", "enum": ["reset", "reseed"]},
           "requested_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]}
+        },
+        "additionalProperties": false
+      },
+      "CardWorkspaceView": {
+        "description": "One card's answer: applied (the card replaced the session's disposable workspace: the failpoints the session armed there, and the synthetic fixtures it reseeded), refused (the card's code; nothing replaced), unknown (the request went out and no answer came back) or pending (not sent yet)",
+        "type": "object",
+        "required": ["detail_code", "faults_cleared", "fixtures_reseeded", "node_id", "state"],
+        "properties": {
+          "detail_code": {"description": "The card's refusal, its registered name; null unless refused", "type": ["string", "null"]},
+          "faults_cleared": {"description": "u64, decimal string; null unless applied", "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "fixtures_reseeded": {"description": "u64, decimal string; null unless applied (0: no synthetic fixture set exists yet)", "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "node_id": {"description": "SEAM-02 NodeId text form", "type": "string"},
+          "state": {"type": "string", "enum": ["applied", "refused", "unknown", "pending"]}
+        },
+        "additionalProperties": false
+      },
+      "ReadinessView": {
+        "description": "D/readiness: the session and each card's readiness projection",
+        "type": "object",
+        "required": ["cards", "session_id"],
+        "properties": {
+          "cards": {"type": "array", "items": {"$ref": "#/components/schemas/CardReadinessView"}},
+          "session_id": {"description": "SEAM-02 DevSessionId `ds_...`", "type": "string"}
+        },
+        "additionalProperties": false
+      },
+      "CardReadinessView": {
+        "description": "One card's five PDE §2 L31 states. card_registered: the console's registry record. development_channel_authenticated: a live nvcc/1 session with channel.dev negotiated (not_ready without a live session). core_installed, development_enabled and data_stack_ready come from that live session's HELLO (unknown without one): a HELLO comes from a running core (loaded_core when it names the digest), mode Development, key 20.2",
+        "type": "object",
+        "required": ["card_registered", "core_installed", "data_stack_ready", "development_channel_authenticated", "development_enabled", "loaded_core", "node_id"],
+        "properties": {
+          "card_registered": {"type": "string", "enum": ["ready", "not_ready"]},
+          "core_installed": {"type": "string", "enum": ["ready", "unknown"]},
+          "data_stack_ready": {"type": "string", "enum": ["ready", "not_ready", "unknown"]},
+          "development_channel_authenticated": {"type": "string", "enum": ["ready", "not_ready"]},
+          "development_enabled": {"type": "string", "enum": ["ready", "not_ready", "unknown"]},
+          "loaded_core": {"description": "ArtifactDigest text form sha256:<hex>; null when the card's HELLO does not name it or no session is live", "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+          "node_id": {"description": "SEAM-02 NodeId text form", "type": "string"}
         },
         "additionalProperties": false
       },
@@ -585,7 +624,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.reset",
-        "summary": "Reset the caller's session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset): a created or active session gets the next workspace_generation, and its pins, cards, card binding, floors and registry record are unchanged. The card applies it with dev.workspace.reset, not carried yet, so workspace_reset.card_state is pending. No request body, or an object with no members; every request is a new generation. Another principal's, an unknown, expired, stopping, stopped or invalidated session is the concealed 404",
+        "summary": "Reset the caller's session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset): a created or active session gets the next workspace_generation, and its pins, cards, card binding, floors and registry record are unchanged. Each pinned card is sent dev.workspace.reset over its live channel, decides by its own checks and replaces the session's disposable workspace there; workspace_reset.cards holds each answer (applied, refused, unknown, or pending without a live channel). No request body, or an object with no members; every request is a new generation. Another principal's, an unknown, expired, stopping, stopped or invalidated session is the concealed 404",
         "requestBody": {
           "required": false,
           "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NoFields"}}}
@@ -609,7 +648,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.reseed",
-        "summary": "Reseed the caller's session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset): as D/reset, and the card also reseeds the workspace's synthetic fixtures through product APIs when it applies it with dev.workspace.reseed, not carried yet, so workspace_reset.card_state is pending",
+        "summary": "Reseed the caller's session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset): as D/reset with dev.workspace.reseed, and the card also reseeds the workspace's synthetic fixtures (none exist yet, so fixtures_reseeded is 0)",
         "requestBody": {
           "required": false,
           "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NoFields"}}}
@@ -626,6 +665,26 @@
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/readiness": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "get": {
+        "operationId": "dev.sessions.readiness.get",
+        "summary": "The readiness projection of the caller's session's cards (PDE §2 L31; WP-D1-04 task 3): per card, core installed, card registered, development enabled, development channel authenticated and data stack ready, each ready, not_ready or unknown, from the console's registry and the card's live HELLO (no call to the card). Another principal's session or an unknown one is the concealed 404",
+        "responses": {
+          "200": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReadinessView"}}},
+            "description": "One entry per session card, in the session's order"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
         "x-nv-stx-feature": "API-P06"
       }
     },

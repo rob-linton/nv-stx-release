@@ -2046,73 +2046,6 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
     Ok(Some(flipped))
 }
 
-/// (q79 C3b) The kind-6 handoffs [`retire_answered_chunks`] skipped (the PUT's marker not `Abandoned`, or a version
-/// exists): each consumed, its chunks left to the version or to the withdrawal's own handoff (lane nv-stx's ruling,
-/// condition 4).
-pub static ANSWERED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) Marks the records of the chunks `c` names `Retiring` at
-/// `now_ms` when the ANSWERED chunked PUT `commit` that staged them was withdrawn: its own marker reads `Abandoned` and
-/// no version of its generation exists, both read locked in each flip transaction ([`Recheck::Answered`]). Never waits
-/// on the lease (a replay may publish an answered PUT after its lease is gone) and never blocks the cursor: otherwise
-/// the handoff is consumed as a skip ([`ANSWERED_SKIPS`], a debug line with the commit), and the writer of a later
-/// `Abandoned` marker emits its own handoff. A second handoff over chunks already retired flips nothing (idempotent).
-///
-/// # Errors
-/// Store errors, an undetermined commit (a flip is idempotent), and a damaged chunk page (`ERR_INTERNAL`).
-pub async fn retire_answered_chunks<M: MetadataAuthority>(
-    md: &M,
-    scope: &MetadataScope,
-    c: &StagedChunks,
-    commit: CommitId,
-    now_ms: u64,
-    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
-) -> Result<usize, NvStxError> {
-    let check = Recheck::Answered(c, commit);
-    let records = {
-        let mut txn = md
-            .begin(scope, TxnOptions::publication(scope.deadline()))
-            .await?;
-        let found = async {
-            if !check.holds(&mut txn).await? {
-                return Ok(None);
-            }
-            let mut out = Vec::new();
-            for m in &c.chunks {
-                out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
-            }
-            Ok::<_, NvStxError>(Some(out))
-        }
-        .await;
-        let _ = txn.rollback().await;
-        match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
-            None => {
-                ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::debug!(
-                    commit_id = %commit.to_text(),
-                    origin = ORIGIN,
-                    "io.reclaim: an answered chunked PUT is not withdrawn; its chunks stay (handoff skipped)"
-                );
-                return Ok(0);
-            }
-        }
-    };
-    let flipped = flip(md, scope, &records, now_ms, &mut mint, check).await?;
-    if flipped > 0 {
-        tracing::info!(
-            rows = flipped,
-            origin = ORIGIN,
-            "io.reclaim: a withdrawn answered chunked PUT's staged records are retiring"
-        );
-    }
-    Ok(flipped)
-}
-
 /// q79 C7: the leaf pages a multipart part over 16 records staged under `lease`, as its [`Handoff::PartStagedPages`]
 /// names them: pages 1..=`leaves` of `manifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3027,6 +2960,73 @@ enum Step {
     Flipped(usize),
 }
 
+/// (q79 C3b) The kind-6 handoffs [`retire_answered_chunks`] skipped (the PUT's marker not `Abandoned`, or a version
+/// exists): each consumed, its chunks left to the version or to the withdrawal's own handoff (lane nv-stx's ruling,
+/// condition 4).
+pub static ANSWERED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) Marks the records of the chunks `c` names `Retiring` at
+/// `now_ms` when the ANSWERED chunked PUT `commit` that staged them was withdrawn: its own marker reads `Abandoned` and
+/// no version of its generation exists, both read locked in each flip transaction ([`Recheck::Answered`]). Never waits
+/// on the lease (a replay may publish an answered PUT after its lease is gone) and never blocks the cursor: otherwise
+/// the handoff is consumed as a skip ([`ANSWERED_SKIPS`], a debug line with the commit), and the writer of a later
+/// `Abandoned` marker emits its own handoff. A second handoff over chunks already retired flips nothing (idempotent).
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged chunk page (`ERR_INTERNAL`).
+pub async fn retire_answered_chunks<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    c: &StagedChunks,
+    commit: CommitId,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
+    let check = Recheck::Answered(c, commit);
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !check.holds(&mut txn).await? {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for m in &c.chunks {
+                out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
+            }
+            Ok::<_, NvStxError>(Some(out))
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Some(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            None => {
+                ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    commit_id = %commit.to_text(),
+                    origin = ORIGIN,
+                    "io.reclaim: an answered chunked PUT is not withdrawn; its chunks stay (handoff skipped)"
+                );
+                return Ok(0);
+            }
+        }
+    };
+    let flipped = flip(md, scope, &records, now_ms, &mut mint, check).await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a withdrawn answered chunked PUT's staged records are retiring"
+        );
+    }
+    Ok(flipped)
+}
+
 /// (PR-2) The consumer ID of CP-017's persisted outbox cursor rows (OutboxConsumer `0x72`, one per partition).
 pub const RECLAIM_CONSUMER: &str = "cp017.reclaim";
 /// The key part of the publication marker a cursor advance commits under (SEAM-20 INV-ERR-13).
@@ -3197,26 +3197,6 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 };
                 retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
             }
-            // q79 C3b: never `None` (never stops the cursor): retired under the Abandoned marker, or skipped
-            Handoff::AnsweredStagedChunks {
-                bucket,
-                key,
-                generation,
-                lease,
-                chunks,
-                commit,
-            } => {
-                let c = StagedChunks {
-                    bucket,
-                    key,
-                    generation,
-                    lease,
-                    chunks,
-                };
-                retire_answered_chunks(md, scope, &c, commit, now_ms, &mut mint)
-                    .await
-                    .map(Some)
-            }
             // q79 C7: a part over 16 records' staged leaf pages
             Handoff::PartStagedPages {
                 bucket,
@@ -3239,6 +3219,26 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     leaves,
                 };
                 retire_part_pages(md, scope, &p, live, now_ms, &mut mint).await
+            }
+            // q79 C3b: never `None` (never stops the cursor): retired under the Abandoned marker, or skipped
+            Handoff::AnsweredStagedChunks {
+                bucket,
+                key,
+                generation,
+                lease,
+                chunks,
+                commit,
+            } => {
+                let c = StagedChunks {
+                    bucket,
+                    key,
+                    generation,
+                    lease,
+                    chunks,
+                };
+                retire_answered_chunks(md, scope, &c, commit, now_ms, &mut mint)
+                    .await
+                    .map(Some)
             }
             // q79 C8b: an answered part's staged leaf pages, retired only once its own marker is terminal
             Handoff::AnsweredPartStagedPages {

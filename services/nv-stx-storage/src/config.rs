@@ -146,7 +146,7 @@ pub(crate) struct Values {
     #[serde(default = "put_zero_copy_default")]
     put_zero_copy: bool,
     /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
-    /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
+    /// `dontneed` or `direct` (absent: CP-014's default, `buffered`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
@@ -163,10 +163,11 @@ pub(crate) struct Values {
     data_direct_min_bytes: Option<u64>,
     /// S6.27 c) (`data_write_direct`): a record whose payload is at least `data_direct_min_bytes` and whose span is
     /// page-aligned is written `O_DIRECT` (the same bytes on disk; its covering `fdatasync` still before its receipt).
-    /// OFF when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    /// Absent: CP-014's default, ON (Rob, 13 November 2026: "bypass page cache" meant PUTs). `data-path` builds only
+    /// (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
-    data_write_direct: bool,
+    data_write_direct: Option<bool>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -343,7 +344,7 @@ pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 #[cfg(feature = "data-path")]
 pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
 
-/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
+/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `buffered` when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
 
@@ -356,7 +357,7 @@ pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 
-/// S6.27 c): the key of the `O_DIRECT` writes of large records (off when absent). A boolean has no field rule, so only
+/// S6.27 c): the key of the `O_DIRECT` writes of large records (on when absent). A boolean has no field rule, so only
 /// the tests name it.
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
@@ -368,7 +369,7 @@ fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
-    write_direct: bool,
+    write_direct: Option<bool>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -394,7 +395,7 @@ fn data_io(
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
-        write_direct,
+        write_direct: write_direct.unwrap_or(d.write_direct),
     })
 }
 
@@ -1340,8 +1341,8 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) put_zero_copy: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
-    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); direct reads, write advice on, 1 MiB, no
-    /// direct writes by default.
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); buffered reads, write advice on, 1 MiB,
+    /// direct writes of large records by default (Rob, 13 November 2026).
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.

@@ -47,8 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
-    chunk_count,
+    ChunkIds, GateFacts, MAX_PART_LEAVES, PublishGate, PublishOutcome, PublishRequest,
+    RetentionJudgement, chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -485,6 +485,14 @@ fn permit_refusal(e: ExecError) -> PutRefused {
     refusal(check, status, code(error), false)
 }
 
+/// q79 C7: whether a part of `declared_len` bytes, cut at `limits`' record size, has its leaf pages under one Interior
+/// root ([`MAX_PART_LEAVES`]).
+pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> bool {
+    let records =
+        usize::try_from(declared_len.div_ceil(limits.record_size.max(1))).unwrap_or(usize::MAX);
+    chunk_count(records) <= MAX_PART_LEAVES
+}
+
 /// The answer to a `WorkerPut` abandonment.
 fn abandoned(reason: AbandonReason) -> PutRefused {
     match reason {
@@ -762,7 +770,6 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         peer: proto::InstanceRef,
         timeouts: Timeouts,
         limits: &EngineLimits,
-        parts_chained: bool,
         mut entropy: E,
         at: Instant,
     ) -> Result<Self, PutRefused> {
@@ -835,14 +842,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             metadata,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
-        // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
-        // here before any byte rather than at its commit
-        // q79 C8b: unless `parts_chained` (`object_meta_one_sync_chained`, OFF until C10): a part of more than one page is
-        // then held as a chain (`defer_for_bench`) or, when it cannot be held, staged as C7's leaf pages (two syncs)
-        let one_page = limits
-            .record_size
-            .saturating_mul(u64::from(limits.max_inline_records));
-        if part.is_some() && declared_len > one_page && !parts_chained {
+        // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
+        // its leaf pages under an Interior root (two syncs), unless q79 C8b's `object_meta_one_sync_chained` holds it as a
+        // chain (`defer_for_bench`, OFF until C10).
+        // One whose leaves would not fit one Interior root (`MAX_PART_LEAVES`, far above S3's 5 GiB part) is refused
+        // here, before any byte, rather than by its commit's guard after every record is written
+        if part.is_some() && !part_leaves_admitted(declared_len, limits) {
             return Err(engine(code(err::ERR_UNSUPPORTED)));
         }
         let minted = |e: DomainError| engine(NvStxError::from(e));

@@ -720,7 +720,6 @@ fn accept_limits<'s>(
         lb_peer(),
         Timeouts::default(),
         limits,
-        false,
         entropy,
         fx.at(1),
     )
@@ -1702,7 +1701,6 @@ fn open_chunked<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
             // the record path (B4's inline bodies are proven in object-io and `put_abc_inline_*`)
             inline_max: 0,
         },
-        false,
         Seq(0xC1),
         fx.at(1),
     )
@@ -6339,6 +6337,264 @@ mod bed_rerun {
                         );
                     }
                 }
+            }
+
+            /// q79 C7 (XO ruling of 13 November 2026: paged two-sync parts reachable from S3). ALLOW: an UploadPart of 63
+            /// records (1,000 bytes in 16-byte records: four leaf pages of 16, 16, 16 and 15; paging is by record count,
+            /// and the fixture's oracle-signed stage token binds [0, 1024), so the 128 MiB shape is the C9 bed run's)
+            /// through the REAL `route_put_with` (exec admit, permit, the two-sync part commit through the REAL
+            /// `MdPublisher` over the in-memory store) on six real CP-014 pools is answered `PartStaged` only once its
+            /// part row is committed. The pools are then reopened from disk (a restart after
+            /// the ack: nothing in memory survives but the metadata store), the upload is completed over that part, and
+            /// the object's GET reads the part back byte for byte (oracle: the body itself). DENY (the leaf bound): a
+            /// part whose leaves would not fit one Interior root is refused at accept with `ERR_UNSUPPORTED` before any
+            /// byte; PRESERVE: one at the bound is accepted.
+            #[test]
+            fn c7_a_paged_two_sync_part_round_trips_through_complete_and_get_after_a_restart() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::multipart::{MultipartPart, UploadState};
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::multipart::{
+                    CompleteAudit, CompleteRequest, ListedPart, UploadRequest, complete_upload,
+                    create_upload,
+                };
+
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, read_back, route_wiring,
+                };
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 1000;
+                const WINDOW: usize = 256;
+                let body: Vec<u8> = (0..LEN).map(|i| ((i % 251) ^ (i >> 20)) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                {
+                    let k = bucket_key.encode_in(&ns(A)).unwrap();
+                    let v = encode_owned(&ns(A), &k, &record).unwrap();
+                    policy.insert(k, v);
+                }
+                bed_view::with_upload(&mut policy, UploadState::Initiated, 0);
+                // the metadata store: the bucket (unversioned, Active) and its initiated upload, as CreateBucket and
+                // CreateMultipartUpload write them
+                let mem = Mem::default();
+                let c = ctx();
+                {
+                    let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                rt.block_on(create_upload(
+                    &mem,
+                    &UploadRequest {
+                        ctx: &c,
+                        bucket,
+                        key: &key,
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                        generation: InternalGenerationId::from_bytes(raw(0x71)).unwrap(),
+                        commit_id: tid(0x72),
+                        now_ns: 1,
+                        placement_generation: 1,
+                        checksum_alg: 0,
+                        handoff_event_id: tid(0x74),
+                        versioning: None,
+                        retention_time: None,
+                    },
+                ))
+                .expect("harness: the upload is Initiated");
+                // the part through the exec PUT arm, two-sync (no bench start)
+                let bed = six_pools("c7-paged-part");
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(policy, &stand_ins);
+                let mut fx = Fx::from(spec());
+                let g = reserve_write(&mut fx, A, 1);
+                let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
+                let a = admitted(fx.admit(&env, fx.at(1)));
+                let (set, home, _, _) = route_wiring(&bed, &a.ctx, 1, false);
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                for (i, w) in body.chunks(WINDOW).enumerate() {
+                    s.inbox.push_back(ev(Event::WindowPosted(px::WindowPosted {
+                        seq: i as u32,
+                        logical_offset: (i * WINDOW) as u64,
+                        len: w.len() as u32,
+                        window: w.to_vec(),
+                        crc32c: nv_stx_format::crc32c::crc32c(w),
+                    })));
+                }
+                s.inbox.extend([
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: LEN as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = crate::exec::route_put::MdPublisher(
+                    &mem,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    nv_stx_kernel::resources::metering::Metering::Disabled,
+                );
+                let meters = PutMeters::default();
+                let (done, log) = captured_log(|| {
+                    route_put_with(
+                        PutArgs {
+                            session: &fx.s,
+                            admitted: a,
+                            lb: lb_peer(),
+                            lb_admission: lb_service().admission,
+                            reads: &reads,
+                            store: set,
+                            scope: home,
+                            reclaim: None,
+                            stripe: None,
+                            ec: None,
+                            publisher: &publisher,
+                            rt: rt.handle(),
+                            keys: &KeyProviderHandle::Absent,
+                            meters: &meters,
+                            live: None,
+                            limits: EngineLimits {
+                                record_size: 16,
+                                ..RECORD_PATH
+                            },
+                            quota_ceilings: &QuotaCeilingCache::default(),
+                            bench: None,
+                            stamp: crate::stamp::tests::ANY,
+                            early_windows: 0,
+                            pre_publish: None,
+                            put_inspect: None,
+                            part_ready: None,
+                            put_zero_copy: false,
+                        },
+                        &mut s,
+                        Seq(0xC1),
+                    )
+                });
+                let done = done
+                    .unwrap_or_else(|f| panic!("{:?} {}; log: {log}", f.status, f.error.code()));
+                let Some(px::outcome::Kind::PartStaged(staged)) =
+                    done.outcome.as_ref().and_then(|o| o.kind.as_ref())
+                else {
+                    panic!("not PartStaged: {done:?}");
+                };
+                assert_eq!(staged.part_number, 2);
+                let pages =
+                    mem.rows_of::<nv_stx_metadata::records::record_directory::ManifestPageBody>();
+                assert_eq!(pages.len(), 5, "four leaf pages and the Interior root");
+                // answered after its commit: the part row is there when the answer is
+                assert_eq!(
+                    mem.rows_of::<MultipartPart>().len(),
+                    1,
+                    "the part row committed"
+                );
+                // a restart after the ack: the pools as they are on disk
+                let bed = bed.reopen();
+                let generation = InternalGenerationId::from_bytes(raw(0x75)).unwrap();
+                let parts = [ListedPart {
+                    part_number: 2,
+                    etag: &staged.etag,
+                    checksum_alg: 0,
+                    checksum: &[],
+                }];
+                let out = rt
+                    .block_on(complete_upload(
+                        &mem,
+                        &CompleteRequest {
+                            ctx: &c,
+                            bucket,
+                            key: &key,
+                            upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                            generation,
+                            commit_id: tid(0x76),
+                            manifest_id: tid(0x77),
+                            parts: &parts,
+                            committed_at_ns: 2,
+                            placement_generation: 1,
+                            handoff_event_id: tid(0x78),
+                            committed_event_id: None,
+                            audit: CompleteAudit {
+                                audit_event_id: tid(0x79),
+                                outbox_event_id: tid(0x7A),
+                            },
+                            metadata: None,
+                            gated: None,
+                            gate: None,
+                            versioning: None,
+                            retention_time: None,
+                        },
+                    ))
+                    .expect("the Complete over the paged part commits");
+                assert_eq!(out.logical_length, LEN as u64);
+                let rows = Mem::default();
+                *rows.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                let (got, e) = rt.block_on(read_back(&bed, rows, KEY, LEN as u64, &[]));
+                assert!(e.is_none(), "{e:?}");
+                assert!(got == body, "{} bytes back, not the part's", got.len());
+                // DENY / PRESERVE: the leaf bound accept applies (16-byte records: one leaf per 256 bytes); the
+                // fixture's tokens bind [0, 1024), so it is asked directly
+                use crate::exec::put::part_leaves_admitted;
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let bound = (nv_stx_object_io::pipeline::publication::MAX_PART_LEAVES * 256) as u64;
+                assert!(part_leaves_admitted(bound, &limits), "at the bound");
+                assert!(!part_leaves_admitted(bound + 1, &limits), "past the bound");
+                assert!(
+                    part_leaves_admitted(5 << 30, &EngineLimits::DEFAULT),
+                    "S3's 5 GiB part at the product's record size"
+                );
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
@@ -11452,7 +11708,8 @@ mod bed_rerun {
             }
 
             /// q79 C8b DENY: with `object_meta_one_sync_chained` off (its default until C10) an UploadPart of more than
-            /// one page (40 16-byte records) is refused at accept with `ERR_UNSUPPORTED`, before any byte. ALLOW: with it
+            /// one page (40 16-byte records) is admitted as C7's paged two-sync part and never held as a chain, nothing
+            /// written at accept. ALLOW: with it
             /// on, the same part is held as a chain (3 chunks) and answered `PartStaged` one-sync: its carrier's
             /// OBJECT_META is v6 with the part section, and its job carries the part, the chain's admit identities and a
             /// staged event ID (so its background commit stages the chain's chunk commits as the part's leaves, kind 9).
@@ -11480,11 +11737,11 @@ mod bed_rerun {
                         fx.at(1),
                     ))
                 };
-                // DENY: the key off
+                // DENY: the key off, the part is admitted (C7's paged two-sync part) but never held as a chain
                 let mut fx = Fx::std();
                 let data = MemStore::default();
                 let a = admit(&mut fx);
-                let r = PutExec::accept(
+                let mut put = PutExec::accept(
                     &fx.s,
                     a,
                     &data,
@@ -11492,12 +11749,14 @@ mod bed_rerun {
                     lb_peer(),
                     Timeouts::default(),
                     &limits,
-                    false,
                     Seq(0xC1),
                     fx.at(1),
                 )
-                .unwrap_err();
-                assert_eq!(r.error.code(), err::ERR_UNSUPPORTED);
+                .unwrap();
+                assert!(
+                    !put.defer_for_bench(false, false),
+                    "not held with the key off"
+                );
                 assert!(data.written.lock().unwrap().is_empty(), "nothing written");
                 // ALLOW: the key on
                 let mut fx = Fx::std();
@@ -11511,7 +11770,6 @@ mod bed_rerun {
                     lb_peer(),
                     Timeouts::default(),
                     &limits,
-                    true,
                     Seq(0xC1),
                     fx.at(1),
                 )
@@ -11821,7 +12079,6 @@ fn deny_an_entropy_failure_writes_nothing() {
         lb_peer(),
         Timeouts::default(),
         &EngineLimits::DEFAULT,
-        false,
         Dry,
         fx.at(1),
     )
@@ -12580,7 +12837,6 @@ fn a_client_put_into_the_plugin_metadata_namespace_is_refused_without_a_gate() {
             lb_peer(),
             Timeouts::default(),
             &RECORD_PATH,
-            false,
             Seq(0xC1),
             fx.at(1),
         )
