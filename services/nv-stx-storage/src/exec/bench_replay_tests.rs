@@ -3029,6 +3029,31 @@ fn a_striped_carrier_holds_the_segments_of_its_records_on_every_pool() {
     assert_eq!(held.len(), 2);
 }
 
+/// q79 slice 2 (#2172 review MED): a v5 carrier (the body's last record) whose earlier records sit in two segments on
+/// other pools. The start holds every one of them with the carrier's own, so the orphan sweep never takes an earlier
+/// record of an answered PUT before a later start publishes it. Without the `earlier` chain only `[0x33; 16]` is held.
+#[test]
+fn a_v5_carrier_holds_the_segments_of_its_earlier_records() {
+    let (mut m, r) = meta(1, b"multi", 1, 100);
+    for (pool, seg) in [(0x41, 0x46), (0x42, 0x47)] {
+        let mut loc = r.locator;
+        loc.pool_id = [pool; 16];
+        loc.segment_id = [seg; 16];
+        m.earlier
+            .push(nv_stx_format::object_meta::MetaEarlierRecord {
+                record_id: [seg; 16],
+                locator: loc,
+                sha256: [0x5A; 32],
+            });
+    }
+    let held = super::bench_replay::carrier_segments(&[(m, r)]);
+    assert_eq!(
+        held,
+        [[0x33; 16], [0x46; 16], [0x47; 16]].into_iter().collect(),
+        "the carrier's segment and both earlier records' segments"
+    );
+}
+
 // ---------------------------------------------------------------- S6.28 L1: the group publication's leader and followers
 
 /// A publication port that records each group it is asked to publish (its member count) and answers `answers` in turn

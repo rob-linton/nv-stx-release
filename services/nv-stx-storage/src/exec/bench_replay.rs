@@ -538,7 +538,8 @@ pub(crate) struct Replayed {
 /// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
 /// of every record its `records` list names. With more than one pool a carrier's data records sit in segments on other
 /// pools, and the reclaimer's hold is keyed by segment ID alone, so naming them all keeps an answered PUT's bytes from
-/// the orphan sweep until a later start publishes it (review H1 of lane nv-stx on cd3564762).
+/// the orphan sweep until a later start publishes it (review H1 of lane nv-stx on cd3564762). A v5 carrier (the body's
+/// last record, q79) names its earlier records in `earlier`, and their segments are held the same way.
 pub(crate) fn carrier_segments(
     metas: &[(ObjectMetaV1, DurabilityReceipt)],
 ) -> std::collections::HashSet<[u8; 16]> {
@@ -547,6 +548,8 @@ pub(crate) fn carrier_segments(
         .flat_map(|(m, r)| {
             core::iter::once(r.locator.segment_id)
                 .chain(m.records.iter().map(|x| x.locator.segment_id))
+                // q79 slice 2 (#2172 review MED): a v5 carrier's earlier records, which may sit on other pools
+                .chain(m.earlier.iter().map(|x| x.locator.segment_id))
         })
         .collect()
 }

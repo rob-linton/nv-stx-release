@@ -632,6 +632,14 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// written here; [`PutSession::finish_deferred`] hands it to the caller, which writes it after the verdict.
     #[cfg(feature = "object-meta")]
     defer: bool,
+    /// q79 slice 2 ([`PutSession::defer_last_record`]): a body of 2..=16 records writes its earlier records as usual
+    /// and holds its last one, which [`PutSession::finish_deferred`] hands to the caller once every earlier record is
+    /// durable; the caller writes it after the verdict as the carrier of the OBJECT_META v5 commit mark.
+    #[cfg(feature = "object-meta")]
+    defer_last: bool,
+    /// q79 slice 2: the held last record, once cut.
+    #[cfg(feature = "object-meta")]
+    last: Option<Payload>,
     /// S4.12 slice 1: the stripe of an erasure-coded PUT, when [`Self::set_ec`] made one.
     #[cfg(feature = "ec-provisional")]
     ec: Option<ec_session::EcState<'s>>,
@@ -796,6 +804,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             failed: false,
             #[cfg(feature = "object-meta")]
             defer: false,
+            #[cfg(feature = "object-meta")]
+            defer_last: false,
+            #[cfg(feature = "object-meta")]
+            last: None,
             #[cfg(feature = "ec-provisional")]
             ec: None,
         })
@@ -895,6 +907,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         for payload in done {
             self.pending.push(payload);
             let cut = self.issued().saturating_add(self.pending.len());
+            // q79 slice 2: the last record is held, and the write that cuts it returns once every earlier one is durable
+            #[cfg(feature = "object-meta")]
+            if self.defer_last && cut >= self.planned {
+                if let Err(e) = self.hold_last(ids).await {
+                    self.failed = true;
+                    return Err(e);
+                }
+                continue;
+            }
             // SEAM-05 INV-IO-01: the body's last record is never left gathered (no StreamEnd finds it undurable),
             // except under the 1-sync bench arm, whose caller writes it after the verdict (`finish_deferred`)
             if (self.pending.len() >= self.batch || cut >= self.planned)
@@ -912,6 +933,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     fn holds_record(&self) -> bool {
         #[cfg(feature = "object-meta")]
         return self.defer;
+        #[cfg(not(feature = "object-meta"))]
+        false
+    }
+
+    /// Whether the body's last record is held for the caller (q79 slice 2; always `false` without `object-meta`).
+    fn holds_last(&self) -> bool {
+        #[cfg(feature = "object-meta")]
+        return self.defer_last;
         #[cfg(not(feature = "object-meta"))]
         false
     }
@@ -1347,6 +1376,69 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.defer
     }
 
+    /// q79 slice 2 (one-sync for a multi-record body, design note S6.19-q79-design-multirecord, SEAM-05 ruling (a)):
+    /// holds the body's LAST record for the caller when the body is 2..=16 records on the shared lane (not inline, no
+    /// stream lane, not erasure-coded, no single-record hold) and no record is cut yet. The earlier records are written
+    /// as usual (batched, or over the stripe); the write that cuts the last record writes the earlier ones still
+    /// gathered and then waits for every earlier write still in flight, all at once, so [`Self::finish_deferred`] hands
+    /// the last record over only once every earlier record has its receipt. A body of one record is never held here
+    /// (its path is [`Self::defer_single_record`]). Returns whether it holds.
+    pub fn defer_last_record(&mut self) -> bool {
+        #[cfg(feature = "ec-provisional")]
+        let coded = self.ec.is_some();
+        #[cfg(not(feature = "ec-provisional"))]
+        let coded = false;
+        let max = nv_stx_format::object_meta::MAX_EARLIER_RECORDS.saturating_add(1);
+        if !self.defer
+            && !coded
+            && self.stream.is_none()
+            && self.inline.is_none()
+            && (2..=max).contains(&self.planned)
+            && self.issued() == 0
+            && self.pending.is_empty()
+            && self.cutter.received() == 0
+        {
+            self.defer_last = true;
+        }
+        self.defer_last
+    }
+
+    /// q79 slice 2: takes the last record out of the gathered ones, writes the rest, and waits for every earlier write
+    /// still in flight (SEAM-05 ruling (a): one parallel wait set; each job's receipt from its own `fdatasync`).
+    async fn hold_last(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let last = self
+            .pending
+            .pop()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        self.last = Some(last);
+        if !self.pending.is_empty() {
+            self.write_pending(ids).await?;
+        }
+        let Self {
+            stripe, receipts, ..
+        } = self;
+        let Some(s) = stripe.as_mut() else {
+            return Ok(());
+        };
+        let out: Result<(), NvStxError> = async {
+            // every poll steps every job, so the jobs still in flight sync concurrently; receipts join in record order
+            while !s.inflight.is_empty() {
+                answered_front(&mut s.inflight, true).await;
+                let front = s
+                    .inflight
+                    .pop_front()
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+                receipts.extend(front.receipts()?);
+            }
+            Ok(())
+        }
+        .await;
+        if out.is_err() {
+            s.inflight.clear();
+        }
+        out
+    }
+
     /// BENCH ARM (A) 1-sync ONLY: [`Self::finish`] for a held record: the [`PutReady`] (no receipt yet) and the
     /// [`DeferredRecord`] that writes it. `None` for the second when the session holds nothing (then this is
     /// [`Self::finish_keeping_lane`]'s ready body).
@@ -1356,6 +1448,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     pub fn finish_deferred(
         mut self,
     ) -> Result<(PutReady, Option<DeferredRecord<'s, St>>), NvStxError> {
+        if self.defer_last {
+            return self.finish_last();
+        }
         if !self.defer {
             return self.finish().map(|r| (r, None));
         }
@@ -1416,6 +1511,55 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 logical_length,
                 sha256,
                 receipts: Vec::new(),
+                inline: None,
+                ec: None,
+            },
+            Some(DeferredRecord {
+                lane: CommitLane {
+                    store: self.store,
+                    scope: self.scope,
+                    profile_context: self.profile_context,
+                    security_domain: self.security_domain,
+                    staging_lease: self.staging_lease,
+                },
+                payload,
+            }),
+        ))
+    }
+}
+
+#[cfg(feature = "object-meta")]
+impl<'s, St: EncodedStore> PutSession<'s, St> {
+    /// q79 slice 2: [`Self::finish_deferred`] for a held last record: the [`PutReady`] with every earlier record's
+    /// receipt in object order, and the [`DeferredRecord`] that writes the last one.
+    fn finish_last(mut self) -> Result<(PutReady, Option<DeferredRecord<'s, St>>), NvStxError> {
+        if self.failed {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let logical_length = self.cutter.finish()?;
+        let d = self.sha.finish();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(d.as_ref());
+        // SEAM-05 INV-IO-01: every earlier record has its receipt (none gathered or in flight), the last is in hand
+        let in_flight = self.stripe.as_ref().is_some_and(|s| !s.inflight.is_empty());
+        let payload = self.last.take().map(Payload::into_flat);
+        let (Some(payload), true, false) = (payload, self.pending.is_empty(), in_flight) else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let earlier = self
+            .receipts
+            .iter()
+            .try_fold(0u64, |n, r| n.checked_add(r.logical_length));
+        let total = earlier.and_then(|n| n.checked_add(u64::try_from(payload.len()).ok()?));
+        if self.receipts.len().checked_add(1) != Some(self.planned) || total != Some(logical_length)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        Ok((
+            PutReady {
+                logical_length,
+                sha256,
+                receipts: self.receipts,
                 inline: None,
                 ec: None,
             },
@@ -1519,14 +1663,20 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
 
 #[cfg(feature = "object-meta")]
 impl PutReady {
-    /// BENCH ARM (A) 1-sync ONLY: adds the held record's receipt once [`DeferredRecord::write`] returned it.
+    /// BENCH ARM (A) 1-sync ONLY: adds the held record's receipt once [`DeferredRecord::write`] returned it, after the
+    /// earlier records' receipts (q79 slice 2: a held last record; none for a held single record).
     ///
     /// # Errors
-    /// `ERR_INTERNAL` when the body already has a receipt or is inline, or the receipt's length is not the body's.
+    /// `ERR_INTERNAL` when the body is inline, the receipt is empty, or the earlier receipts' lengths and this one's do
+    /// not add up to the body's.
     pub fn push_deferred_receipt(&mut self, r: DurabilityReceipt) -> Result<(), NvStxError> {
-        if !self.receipts.is_empty()
-            || self.inline.is_some()
-            || r.logical_length != self.logical_length
+        let earlier = self
+            .receipts
+            .iter()
+            .try_fold(0u64, |n, x| n.checked_add(x.logical_length));
+        if self.inline.is_some()
+            || r.logical_length == 0
+            || earlier.and_then(|n| n.checked_add(r.logical_length)) != Some(self.logical_length)
         {
             return Err(refuse(err::ERR_INTERNAL));
         }

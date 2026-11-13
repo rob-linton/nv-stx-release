@@ -74,6 +74,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             || self.stripe.is_some()
             || self.inline.is_some()
             || self.holds_record()
+            || self.holds_last()
             || self.stream.is_some()
             || self.cutter.received() > 0
         {
