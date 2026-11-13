@@ -953,48 +953,9 @@ pub(crate) fn fence_admits(
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
 }
 
-/// The grouped RecordDirectory `0x22` key of `record`, from its RecordOwner `0x2B` intent row (D37 K2). The row was
-/// decoded through the §3.5 owner check and R9 (its `record_id` is its key's), so only its object is read here.
-pub(crate) fn record_entry_key(
-    owner: &nv_stx_metadata::records::record_directory::RecordOwner,
-    record: nv_stx_types::id::RecordId,
-) -> Result<nv_stx_metadata::authority::RecordDirectoryKey, MdError> {
-    let malformed = || NvStxError::builder(md::MD_VALUE_MALFORMED).build();
-    let bucket = <[u8; 16]>::try_from(owner.bucket_id.as_slice())
-        .ok()
-        .and_then(|b| BucketId::from_bytes(b).ok())
-        .ok_or_else(malformed)?;
-    let key =
-        nv_stx_types::name::ObjectKey::from_wire_bytes(&owner.key).map_err(|_| malformed())?;
-    Ok(nv_stx_metadata::authority::RecordDirectoryKey {
-        bucket,
-        key,
-        record,
-    })
-}
-
-/// `Guard::RecordLive` (SEAM-03 §3.15): a reuse pin is admitted only against a record whose RecordDirectory entry is
-/// present, at `expected` live generation and `Protected` (SEAM-03 L1734: RecordLive fails for any record that is not
-/// `Protected`; XO ruling, 13 November 2026). An absent entry, another generation (the record was retired or flipped
-/// since the writer read it), `Staged` (not yet published), `UnderProtected` (below its target protection), `Retiring`
-/// or `Retired` is `MD_CONFLICT`: the writer loses the race and creates a fresh protected record (MVP §10 L750). A
-/// stored state this build does not know is `MD_VALUE_MALFORMED`, never admitted.
-pub(crate) fn record_live(
-    entry: Option<&nv_stx_metadata::records::record_directory::RecordDirectoryEntry>,
-    expected: u64,
-) -> Result<(), MdError> {
-    use nv_stx_metadata::records::record_directory::ProtectionState;
-    let Some(e) = entry else {
-        return Err(conflict());
-    };
-    let state = e
-        .state()
-        .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
-    match state {
-        ProtectionState::Protected if e.live_generation == expected => Ok(()),
-        _ => Err(conflict()),
-    }
-}
+// `Guard::RecordLive`'s entry key and admission rule (SEAM-03 §3.15) are the metadata crate's, shared with its pin
+// transaction (`nv_stx_metadata::record_pins::pin_record`), so the guard and the pin decide alike
+pub(crate) use nv_stx_metadata::record_pins::{record_entry_key, record_live};
 
 /// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
 /// conditions of 9 November 2026): `released` admits (the tombstone keeps only the counter); `active` is
