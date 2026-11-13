@@ -6,10 +6,13 @@
 //! 1. the epoch (in `unit_control.rs`, before this module runs);
 //! 2. `packages/staged/<artifact>.manifest.json`, opened beneath `/` with no symlink in any component, a regular
 //!    `nvstx-agent` file with one link, then [`PinnedManifest::open`]: bytes that do not hash to `artifact` are
-//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7) and `native-dependency` (the SEAM-19 joint ruling
-//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026) are installed; `core`
-//!    stays with the updater;
-//! 3. the destination: `releases/<hex>` for a provider or plugin; `releases/native-deps/<name>/<release_id>` for a
+//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7), `native-dependency` (the SEAM-19 joint ruling
+//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026) and `kms-service` (the
+//!    co-owners' ruling 3, 13 November 2026) are installed; `core` stays with the updater. Installing a kms-service
+//!    release is inert: it starts and enables no unit and writes nothing under `roles/` (only the role activation
+//!    below does);
+//! 3. the destination: `releases/<hex>` for a provider, plugin or kms-service;
+//!    `releases/native-deps/<name>/<release_id>` for a
 //!    native-dependency, where `<name>` and `<release_id>` come only from the verified manifest and each must be one
 //!    plain path component (non-empty, at most 128 bytes, no `/` or NUL, no leading `.`, so never `.`, `..` or a
 //!    `.tmp-` name), and `native-deps/` and `native-deps/<name>/` are created root 0755 when absent and opened with no
@@ -71,6 +74,9 @@
 //! and ruling 2 of 13 November 2026; KMS launch token slice (b0)). The caller (`unit_control.rs`) has checked the epoch
 //! and found, at the request's `journal_seq`, the role's latest `RoleActivation` record, `activating` with this
 //! `artifact` and a generation `g`; then [`activate_role`]:
+//! 0. this node must be eligible for the role ([`role_eligible`]: the role unit's account is in `/etc/passwd`, an
+//!    interim signal until slice (b2)'s `RoleDesiredState` reader; ruling 3: eligibility is checked here, never at
+//!    install), else refused before anything changes;
 //! 1. `g` must be greater than the request's expected `generation` `n`, else `DEP_GENERATION_CONFLICT` (a rollback);
 //! 2. the staged manifest as for an installation, which must be the role row's kind (`kms-service`), list the row's
 //!    unit (`nv-stx-kms.service`) in `units[]` (Q-b: the manifest is checked at activation, not at each start), list
@@ -367,8 +373,10 @@ pub(crate) fn pinned(
     Ok(m)
 }
 
-/// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7) or native-dependency
-/// (joint ruling, 12 November 2026).
+/// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7), native-dependency
+/// (joint ruling, 12 November 2026) or kms-service (the SEAM-19 co-owners' ruling 3, 13 November 2026). A kms-service
+/// release takes the same walk to `releases/<hex>` as a provider's and stays inert there: only [`activate_role`]
+/// writes `roles/kms/`, and nothing here starts or enables a unit.
 fn installable(
     root: &OwnedFd,
     artifact: &ArtifactDigest,
@@ -378,10 +386,13 @@ fn installable(
     // SEAM-19 INV-DEP-20: core goes only through the core updater
     if !matches!(
         m.kind(),
-        ArtifactKind::Provider | ArtifactKind::Plugin | ArtifactKind::NativeDependency
+        ArtifactKind::Provider
+            | ArtifactKind::Plugin
+            | ArtifactKind::NativeDependency
+            | ArtifactKind::KmsService
     ) {
         return Err(Refusal::refused(format!(
-            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency)",
+            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency and kms-service)",
             m.kind()
         )));
     }
@@ -1306,6 +1317,25 @@ pub(crate) fn role_generation(
     read_generation(&dir, o)
 }
 
+/// Whether this node may run the role of `row`: its unit's account (`row.account`, `nvstx-kms` for kms) is an entry of
+/// `/etc/passwd`, read beneath `root` (the helper's root descriptor, which tests point at a temporary root) with the
+/// trust checks of the agent's own account read. An untrusted, unreadable or malformed file refuses: fail closed.
+///
+/// This is the same signal the agent's `service_admission.rs` uses to bind its socket (`UnitSource::any_installed`
+/// over `UnitSource::Passwd(PASSWD)`: a supervised unit's account is installed), the only role signal on main.
+/// **Interim:** it says the role's package (its sysusers fragment) is installed, not that an operator designated this
+/// node a KMS card. The `0x8080` `RoleDesiredState` record has no reader yet; slice (b2) replaces this check with it.
+pub(crate) fn role_eligible(root: &OwnedFd, o: &Owners, row: &RoleUnit) -> Result<(), Refusal> {
+    let entries = crate::unit_control::passwd_entries(root, o.root_uid)?;
+    if !entries.iter().any(|e| e.name == row.account) {
+        return Err(Refusal::refused(format!(
+            "this node is not a {} card: the {} account of {} is not in /etc/passwd, so role {} is not activated here",
+            row.role, row.account, row.unit, row.role
+        )));
+    }
+    Ok(())
+}
+
 /// `ActivateGeneration` of a role (module doc, "ActivateGeneration of a role"): `row` is the compiled role-unit row,
 /// `expected` the request's expected current generation and `next` the generation of the `activating` record the
 /// caller found at the request's `journal_seq`.
@@ -1319,6 +1349,8 @@ pub(crate) fn activate_role(
     ports: &mut dyn InstallPorts,
 ) -> Result<String, Refusal> {
     let role = row.role;
+    // ruling 3: role eligibility is checked at activation, never at install; an ineligible node changes nothing
+    role_eligible(root, o, row)?;
     // the co-owners' Q2 lift: a generation not greater than the current one is a rollback, refused before anything
     if next <= expected || next > MAX_GENERATION {
         return Err(Refusal::coded(

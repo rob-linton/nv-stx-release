@@ -147,6 +147,9 @@ pub(crate) struct RoleUnit {
     pub(crate) kind: ArtifactKind,
     /// The execution class of the role's releases (likewise).
     pub(crate) class: ExecutionClass,
+    /// The account the shipped unit runs as (its `User=`, SEAM-19 §3.4): `install::activate_role` activates the role
+    /// only on a node whose `/etc/passwd` holds it (the interim role-eligibility signal, see `install::role_eligible`).
+    pub(crate) account: &'static str,
 }
 
 /// The role units a `UnitControl` may name: `nv-stx-kms.service` only (KMS launch token, slice (a)). Adding a role is
@@ -159,6 +162,7 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[RoleUnit {
     service_role: ServiceRole::Kms,
     kind: ArtifactKind::KmsService,
     class: ExecutionClass::KmsService,
+    account: "nvstx-kms",
 }];
 
 /// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
@@ -586,28 +590,39 @@ impl Host {
     }
 }
 
+/// One account file `rel` beneath `root` (root-owned, not group- or other-writable, bounded, UTF-8).
+fn account_file(root: &OwnedFd, root_uid: u32, rel: &str) -> Result<String, Refusal> {
+    let fd = fsview::open_file(root, rel).map_err(|e| errno(rel, e))?;
+    let m = fsview::meta(&fd).map_err(|e| errno(rel, e))?;
+    if m.kind != Kind::Regular
+        || m.uid != root_uid
+        || m.group_writable()
+        || m.other_writable()
+        || m.size > MAX_ACCOUNT_FILE_BYTES
+    {
+        return Err(Refusal::refused(format!("/{rel} is not trusted")));
+    }
+    let b = fsview::read_bounded(fd, MAX_ACCOUNT_FILE_BYTES).map_err(|e| errno(rel, e))?;
+    String::from_utf8(b).map_err(|_| Refusal::refused(format!("/{rel} is not UTF-8")))
+}
+
+/// `/etc/passwd` beneath `root`, parsed (root-owned, not group- or other-writable).
+pub(crate) fn passwd_entries(
+    root: &OwnedFd,
+    root_uid: u32,
+) -> Result<Vec<accounts::PasswdEntry>, Refusal> {
+    accounts::parse_passwd(&account_file(root, root_uid, "etc/passwd")?)
+        .map_err(|e| Refusal::refused(e.rule))
+}
+
 /// `/etc/passwd` and `/etc/group`, parsed (root-owned, not group- or other-writable).
 fn account_files(
     root: &OwnedFd,
     root_uid: u32,
 ) -> Result<(Vec<accounts::PasswdEntry>, Vec<accounts::GroupEntry>), Refusal> {
-    let read = |rel: &str| -> Result<String, Refusal> {
-        let fd = fsview::open_file(root, rel).map_err(|e| errno(rel, e))?;
-        let m = fsview::meta(&fd).map_err(|e| errno(rel, e))?;
-        if m.kind != Kind::Regular
-            || m.uid != root_uid
-            || m.group_writable()
-            || m.other_writable()
-            || m.size > MAX_ACCOUNT_FILE_BYTES
-        {
-            return Err(Refusal::refused(format!("/{rel} is not trusted")));
-        }
-        let b = fsview::read_bounded(fd, MAX_ACCOUNT_FILE_BYTES).map_err(|e| errno(rel, e))?;
-        String::from_utf8(b).map_err(|_| Refusal::refused(format!("/{rel} is not UTF-8")))
-    };
-    let passwd =
-        accounts::parse_passwd(&read("etc/passwd")?).map_err(|e| Refusal::refused(e.rule))?;
-    let group = accounts::parse_group(&read("etc/group")?).map_err(|e| Refusal::refused(e.rule))?;
+    let passwd = passwd_entries(root, root_uid)?;
+    let group = accounts::parse_group(&account_file(root, root_uid, "etc/group")?)
+        .map_err(|e| Refusal::refused(e.rule))?;
     Ok((passwd, group))
 }
 
