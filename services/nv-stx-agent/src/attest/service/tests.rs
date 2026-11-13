@@ -514,8 +514,12 @@ fn l2a_service_allow_a_checked_decision_is_served_and_renewed_at_two_thirds() {
         (525..900).contains(&at),
         "renewed {at} ms into a 900 ms lifetime"
     );
+    // the double records a request before it signs, so the second signature may not exist yet when the wait starts
+    // (a run-time index panic, not a product fault); wait for it instead of indexing
     until(WITHIN, "the renewed decision served", || {
-        d.offer(STORAGE, &pop).unwrap() == fake.signed()[1]
+        fake.signed()
+            .get(1)
+            .is_some_and(|s| d.offer(STORAGE, &pop).unwrap() == *s)
     });
     assert!(d.held(STORAGE).unwrap().generation > h1.generation);
 }
