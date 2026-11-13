@@ -157,6 +157,7 @@ fn seed(m: &mut MemPolicyStore, s: &NamespaceScope, name: &str, id: u8, owner: u
             state: BucketState::Active as i32,
             context: bucket_ctx(id).to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     );
     bucket_stripe(m, s, bucket, u64::from(id));
@@ -396,6 +397,7 @@ fn deny_a_catalog_entry_without_its_record_or_with_another_owner() {
             state: BucketState::Active as i32,
             context: bucket_ctx(0x61).to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     );
     let ad = adapter(&fx, m);
@@ -509,6 +511,7 @@ fn at_bound() -> MemPolicyStore {
                 state: BucketState::Active as i32,
                 context: c.to_cbe_vec(),
                 provider_attachment: Vec::new(),
+                folders_ever: false,
             },
         );
         bucket_stripe(&mut m, &a(), bucket, 1);

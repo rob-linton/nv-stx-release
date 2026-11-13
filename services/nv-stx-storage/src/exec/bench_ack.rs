@@ -1800,8 +1800,8 @@ pub(crate) fn fence_key_writer(
 /// seeded (a Complete then replaced by the replay's older answered PUT under a stepped-back clock). So until the replay
 /// ended (`replayed`, set by `hosted` whatever `object_meta_one_sync` says), every kind but a GET is refused with the
 /// retryable `MD_AUTHORITY_UNAVAILABLE`, as the META reads and DeleteBucket are: PUT, UploadPart, Complete, Create and
-/// Abort upload, DELETE, bucket ops, CreateTenantPrincipal and the identity-mapping operations (their get and list
-/// too; no CopyObject target exists: `exec.proto` reserves it). A
+/// Abort upload, DELETE, bucket ops, CreateTenantPrincipal, the identity-mapping operations (their get and list too)
+/// and the folder-security operations (their get too; no CopyObject target exists: `exec.proto` reserves it). A
 /// GET is not held here: its arm refuses without the data path, which is set only after the replay.
 ///
 /// # Errors
@@ -2057,6 +2057,11 @@ pub(crate) struct JobComplete {
     pub(crate) root_page: Vec<u8>,
     /// The assembled object's length.
     pub(crate) logical_length: u64,
+    /// q79 C8a (nv-stx's SEAM-05 ruling (iii)): this process's hold of the answered, unpublished Complete, taken before
+    /// its plan pinned the parts and released when the job is dropped (published, given up or failed): CP-017's kind 7
+    /// and kind 8 for the upload wait meanwhile, since the pinned ASSEMBLY is not in metadata until the publication.
+    /// `None` for a replayed Complete (the replay publishes or quarantines it before the reclaimer starts).
+    pub(crate) pending: Option<Arc<nv_stx_object_io::pipeline::reclaim::CompleteHold>>,
 }
 
 /// q87 MP1: the part a [`Job`] commits.
@@ -2766,6 +2771,7 @@ fn commit_part_job(
         ..staged.clone()
     };
     let req = PartCommitRequest {
+        leaves: &[],
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,
