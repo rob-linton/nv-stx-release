@@ -436,7 +436,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists
-        self.resolve_current(&r, &eh, scope, &c.source.key).await
+        let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
+        // S3.5 slice 3a: a derived source is refused before any read, the zero-length source (no read at all) included
+        super::relay::refuse_lineage(&plan)?;
+        Ok(plan)
     }
 
     /// The bytes `[first, end)` of the source's pinned version, gathered whole (SEAM-05 INV-IO-28: one pinned

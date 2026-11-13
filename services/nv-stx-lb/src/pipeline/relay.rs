@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, ext, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -190,6 +190,18 @@ pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvid
 
 pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
+}
+
+/// S3.5 slice 3a (SEAM-16 INV-EXT-27): a derived version (its plan carries `lineage_ref`, ObjectVersion field 24) is
+/// never read through this lb until slice 3b's LineageGuard checks its sources: its GET, HEAD and COPY source are
+/// refused `EXT_LINEAGE_DENIED` (403 `AccessDenied`) before any capability, byte or answer from the plan alone (a HEAD,
+/// a zero-length GET or COPY source). A DELETE is not a read and never comes here.
+pub(super) fn refuse_lineage(plan: &LbReadPlan) -> Result<(), S3Error> {
+    if plan.lineage_ref.is_some() {
+        tracing::debug!("a lineage version's read refused (no LineageGuard yet)");
+        return Err(code(ext::EXT_LINEAGE_DENIED));
+    }
+    Ok(())
 }
 
 /// B3 (SEAM-20 INV-ERR-06): the code an unresolved GET's refusal renders with. The worker answers an absent key, a
@@ -600,8 +612,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             // the request's own selector (main's `versionId=null`, SEAM-07 INV-S3-32): the relay reuses this plan, so it
             // is resolved exactly as the relay would resolve it
             let selector = self.adapter.normalize(r.p, r.ev)?.version;
-            self.resolve_version(r, &eh, scope, key_bytes, selector)
-                .await?
+            let plan = self
+                .resolve_version(r, &eh, scope, key_bytes, selector)
+                .await?;
+            // S3.5 slice 3a: a GET's refusal is its answer, before any session is picked for it
+            refuse_lineage(&plan)?;
+            plan
         } else {
             match self
                 .meta
@@ -649,6 +665,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             version,
             range: None,
             window_pages: 1,
+            // S3.5 slice 3a: this lb guards a lineage version's GET, HEAD and COPY source itself ([`refuse_lineage`]),
+            // and its DELETE needs the plan, so CP-019 plans the version instead of refusing it
+            lineage_aware: true,
         }
     }
 
@@ -726,6 +745,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let plan = self
             .resolve_version(&r, &eh, scope, key_bytes, normalized.version)
             .await?;
+        // S3.5 slice 3a: a HEAD is answered from the plan alone, so storage's refusal never sees it
+        refuse_lineage(&plan)?;
         precondition(&normalized.conditions, &plan)?;
         let version = version_header(&plan, normalized.version);
         // LbReadPlan 15: the resolved version's stored user metadata
@@ -1211,7 +1232,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             .bucket_versioning
             .is_some_and(|v| v != nv_stx_metadata::records::policy_state::Versioning::Unversioned);
         if get && versioned_bucket && unresolved_if_match.is_some() && r.resolved.is_none() {
-            self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let current = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            // S3.5 slice 3a: refused here as on every other GET path (storage would refuse its read too)
+            refuse_lineage(&current)?;
         }
         // E4b: a GET routed by its holder's plan (a multi-target pool) takes the resolved path with that plan
         let unresolved_if_match = unresolved_if_match.filter(|_| r.resolved.is_none());
@@ -1395,6 +1418,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .await?
                 }
             };
+            // S3.5 slice 3a: before the conditions, the zero-length answer and any capability
+            refuse_lineage(&plan)?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =
