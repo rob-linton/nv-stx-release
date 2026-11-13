@@ -1139,6 +1139,31 @@ fn the_dev_worker_table_is_absolute_paths_and_a_lower_case_digest() {
     );
 }
 
+/// S6.29-AIS-L1 option C: `put_local_preference`, in every build (this test runs in the product build, with no bed
+/// feature, and in the bed builds alike). Absent is off (the operator's "always measure first": the locality preference
+/// is unmeasured), and `true` and `false` are both accepted and carried; a value that is not a boolean is refused.
+#[test]
+fn put_local_preference_is_off_unless_the_file_turns_it_on() {
+    let c = parse_mapped(&file(values("plp-absent"), ROLE)).expect("valid");
+    assert!(!c.put_local_preference, "absent: off");
+    for on in [false, true] {
+        let mut v = values(&format!("plp-{on}"));
+        v["put_local_preference"] = json!(on);
+        assert_eq!(
+            parse_mapped(&file(v, ROLE))
+                .expect("put_local_preference")
+                .put_local_preference,
+            on
+        );
+    }
+    let mut v = values("plp-text");
+    v["put_local_preference"] = json!("on");
+    assert!(
+        parse_mapped(&file(v, ROLE)).is_err(),
+        "a non-boolean is refused"
+    );
+}
+
 /// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
 #[cfg(feature = "bed-file-identity")]
 fn producer_text() -> String {
