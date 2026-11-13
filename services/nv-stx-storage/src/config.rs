@@ -182,11 +182,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_multi_record_default")]
     object_meta_one_sync_multi_record: bool,
-    /// q79 C4 ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]): a PutObject of more than 16 records is answered one-sync as a
-    /// chain (link records, OBJECT_META v6). OFF when absent: the start's replay does not read v6 carriers until C5
-    /// (review HIGH on C4); a bed key until then. Without multi-record one-sync it does nothing.
+    /// q79 C4 ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]): a PutObject of more than 16 records, and since C8b an UploadPart,
+    /// is answered one-sync as a chain (link records, OBJECT_META v6). ON when absent since C10 (design note 2: the
+    /// replay reads v6 carriers since C5, chained parts since C8b, and a multi-node Complete is admitted only under the
+    /// cross-node barrier); `false` turns it off. Without multi-record one-sync it does nothing.
     #[cfg(feature = "data-path")]
-    #[serde(default)]
+    #[serde(default = "object_meta_one_sync_chained_default")]
     object_meta_one_sync_chained: bool,
     /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
@@ -286,6 +287,12 @@ fn object_meta_one_sync_default() -> bool {
 /// `false`.
 #[cfg(feature = "data-path")]
 fn object_meta_one_sync_multi_record_default() -> bool {
+    true
+}
+
+/// q79 C10 (design note 2): chained one-sync is on unless the values say `false`.
+#[cfg(feature = "data-path")]
+fn object_meta_one_sync_chained_default() -> bool {
     true
 }
 
@@ -406,7 +413,7 @@ pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_pu
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY: &str = "object_meta_one_sync_multi_record";
 
-/// The key of q79's chained one-sync (a body of more than 16 records): off unless the values say `true` (C4).
+/// The key of q79's chained one-sync (a body of more than 16 records): on unless the values say `false` (C10).
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_CHAINED_KEY: &str = "object_meta_one_sync_chained";
 

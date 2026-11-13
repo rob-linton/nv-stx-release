@@ -718,15 +718,15 @@ impl BenchAck {
         self.one_sync() && self.multi_record.load(Ordering::Relaxed)
     }
 
-    /// q79 C4: turns chained one-sync on or off (`object_meta_one_sync_chained`, read at start; OFF by default until
-    /// the start's replay reads v6 carriers, C5); one WARN when on.
+    /// q79 C4: turns chained one-sync on or off (`object_meta_one_sync_chained`, read at start; ON by default since C10);
+    /// one WARN when on.
     pub(crate) fn set_chained(&self, on: bool) {
         self.chained.store(on, Ordering::Relaxed);
         if on {
             tracing::warn!(
                 key = crate::config::OBJECT_META_ONE_SYNC_CHAINED_KEY,
-                "q79: a PutObject of more than 16 records is answered one-sync as a chain (OBJECT_META v6); the start's \
-                 replay of v6 carriers is not built yet (C5): a crash before the background publication loses it"
+                "q79: a PutObject or UploadPart of more than 16 records is answered one-sync as a chain (OBJECT_META v6); \
+                 the start's replay walks each unpublished chain and publishes it whole"
             );
         }
     }

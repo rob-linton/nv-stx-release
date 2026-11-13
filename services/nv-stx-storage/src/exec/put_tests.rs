@@ -11451,7 +11451,7 @@ mod bed_rerun {
                 assert!(!put.early_eligible(), "one-sync off: a part is never early");
             }
 
-            /// q79 C8b DENY: with `object_meta_one_sync_chained` off (its default until C10) an UploadPart of more than
+            /// q79 C8b DENY: with `object_meta_one_sync_chained` off (explicitly; on by default since C10) an UploadPart of more than
             /// one page (40 16-byte records) is refused at accept with `ERR_UNSUPPORTED`, before any byte. ALLOW: with it
             /// on, the same part is held as a chain (3 chunks) and answered `PartStaged` one-sync: its carrier's
             /// OBJECT_META is v6 with the part section, and its job carries the part, the chain's admit identities and a

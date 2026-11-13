@@ -837,8 +837,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
         // here before any byte rather than at its commit
-        // q79 C8b: unless `parts_chained` (`object_meta_one_sync_chained`, OFF until C10): a part of more than one page is
-        // then held as a chain (`defer_for_bench`) or, when it cannot be held, staged as C7's leaf pages (two syncs)
+        // q79 C8b: unless `parts_chained` (one-sync with `object_meta_one_sync_chained`, on by default since C10): a part
+        // of more than one page is then held as a chain (`defer_for_bench`) or, when it cannot be held, staged as C7's
+        // leaf pages (two syncs)
         let one_page = limits
             .record_size
             .saturating_mul(u64::from(limits.max_inline_records));

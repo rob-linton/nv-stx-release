@@ -1996,13 +1996,12 @@ fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
     }
 }
 
-/// q79 C4 (review HIGH): `object_meta_one_sync_chained` is OFF when absent (no v6 replay before C5) and on only for an
-/// explicit `true`.
+/// q79 C10 (design note 2): `object_meta_one_sync_chained` is ON when absent and off only for an explicit `false`.
 #[cfg(feature = "data-path")]
 #[test]
-fn q79_c4_chained_one_sync_key_is_off_when_absent() {
+fn c10_chained_one_sync_key_is_on_when_absent() {
     let absent = parse_t(&file(values("chained-absent"), ROLE)).expect("valid");
-    assert!(!absent.object_meta_one_sync_chained, "off by default");
+    assert!(absent.object_meta_one_sync_chained, "on by default");
     assert!(
         absent.object_meta_one_sync_multi_record,
         "multi-record unchanged"
