@@ -22,17 +22,21 @@
 //!
 //! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
 //! instance list. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
-//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, a target other than a hostable installation, a
-//! `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
+//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
+//! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
+//! hostable installation, a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
 use std::fmt;
 use std::str::FromStr;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{NodeId, OperationId};
 use serde::Deserialize;
+
+use crate::instance_token::{InstanceToken, InstanceTokenError};
 
 /// The request's `schema` tag: the one schema string of the helper queue.
 pub const REQUEST_SCHEMA: &str = "nv-stx.helper-request.v1";
@@ -51,9 +55,6 @@ pub const DONE_RING_ENTRIES: usize = 256;
 
 /// The largest request file.
 pub const MAX_REQUEST_BYTES: u64 = 64 << 10;
-
-/// The largest `instance_token` text.
-const MAX_INSTANCE_TOKEN_BYTES: usize = 256;
 
 /// The longest unit name accepted.
 const MAX_UNIT_BYTES: usize = 128;
@@ -124,6 +125,51 @@ impl FromStr for UnitName {
     }
 }
 
+/// A `UnitControl` request's `instance_token` (SEAM-19 §3.6, §3.7): a role launch's [`InstanceToken`] in its
+/// unit-environment form, exactly 64 lowercase hex characters and not all zero, checked by the token's own parser
+/// ([`InstanceToken::from_env_value`]). Like the token, it has no `Display` or serde form and its `Debug` prints no
+/// character of it, so a request reaches no log through formatting; equality (request round trips) compares in
+/// constant time.
+#[derive(Clone)]
+pub struct LaunchToken(String);
+
+impl LaunchToken {
+    /// The request form of `token`.
+    #[must_use]
+    pub fn from_token(token: &InstanceToken) -> Self {
+        Self(token.env_value())
+    }
+
+    /// Reads the request form.
+    ///
+    /// # Errors
+    /// As [`InstanceToken::from_env_value`]: not exactly 64 characters, not lowercase hex, or all zero.
+    pub fn parse(text: &str) -> Result<Self, InstanceTokenError> {
+        InstanceToken::from_env_value(text).map(|t| Self::from_token(&t))
+    }
+
+    /// The 64 lowercase hex characters: only for the request's JSON and the helper's root-only launch environment
+    /// file. Never log it.
+    #[must_use]
+    pub fn env_value(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for LaunchToken {
+    fn eq(&self, other: &Self) -> bool {
+        verify_slices_are_equal(self.0.as_bytes(), other.0.as_bytes()).is_ok()
+    }
+}
+
+impl Eq for LaunchToken {}
+
+impl fmt::Debug for LaunchToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LaunchToken(<redacted>)")
+    }
+}
+
 /// The largest `generation` a request may carry: 2^53 - 1, the largest integer every JSON reader holds exactly.
 pub const MAX_GENERATION: u64 = (1 << 53) - 1;
 
@@ -180,9 +226,9 @@ pub enum HelperAction {
         op: UnitOp,
         /// The release the agent expects the unit to run.
         expected_release: ArtifactDigest,
-        /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit, and refused
-        /// for a provider unit.
-        instance_token: Option<String>,
+        /// The per-launch supervisor-channel token of a role unit's start or restart (§3.7), which the helper places
+        /// in that launch's unit environment; absent for every other request, and refused for a provider unit.
+        instance_token: Option<LaunchToken>,
     },
     /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2), or, for a
     /// `native-dependency`, into `releases/native-deps/<name>/<release_id>/` named by its verified manifest (joint
@@ -311,13 +357,15 @@ impl HelperRequest {
                 expected_release,
                 instance_token,
             } => {
-                if let Some(t) = &instance_token
-                    && (t.is_empty()
-                        || t.len() > MAX_INSTANCE_TOKEN_BYTES
-                        || !t.bytes().all(|b| b.is_ascii_graphic()))
-                {
-                    return Err(RequestInvalid("instance_token is not a token"));
-                }
+                // exactly the InstanceToken's unit-environment form (SEAM-19 §3.7); the refusal names the rule only
+                let instance_token = instance_token
+                    .map(|t| LaunchToken::parse(&t))
+                    .transpose()
+                    .map_err(|_| {
+                        RequestInvalid(
+                            "instance_token is not 64 lowercase hex characters, not all zero",
+                        )
+                    })?;
                 HelperAction::UnitControl {
                     unit: unit.parse()?,
                     op,
@@ -385,7 +433,10 @@ impl HelperRequest {
                     Value::String(expected_release.to_string()),
                 );
                 if let Some(t) = instance_token {
-                    action.insert("instance_token".into(), Value::String(t.clone()));
+                    action.insert(
+                        "instance_token".into(),
+                        Value::String(t.env_value().to_owned()),
+                    );
                 }
             }
             HelperAction::InstallRelease { artifact } => {
@@ -850,6 +901,53 @@ mod tests {
                 panic!("not unit_control");
             };
             assert_eq!((op, op.as_str()), (o, w));
+        }
+    }
+
+    /// CT-DEP-54 (request half; the role-unit `UnitControl` slice): `instance_token` is exactly the §3.7
+    /// `InstanceToken`'s unit-environment form. ALLOW: a generated token reads back equal and round-trips through
+    /// `to_json`. DENY: 63 and 65 characters, an uppercase digit, a non-hex character, all zero and the old free-form
+    /// text are refused, each refusal naming the rule only; the request's `Debug` holds no character of the token.
+    #[test]
+    fn ct_dep_54_instance_token_is_the_64_hex_instance_token() {
+        let token = InstanceToken::generate().unwrap();
+        let hex = token.env_value();
+        let mut d = doc();
+        d["action"]["instance_token"] = json!(hex);
+        let r = parse(&d).unwrap();
+        let HelperAction::UnitControl { instance_token, .. } = &r.action else {
+            panic!("not unit_control");
+        };
+        assert_eq!(instance_token.as_ref().unwrap().env_value(), hex);
+        assert_eq!(
+            instance_token.as_ref(),
+            Some(&LaunchToken::from_token(&token))
+        );
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        let shown = format!("{r:?}");
+        assert!(!shown.contains(&hex), "Debug shows the token: {shown}");
+        assert!(!shown.contains(&hex[..16]), "Debug shows part of the token");
+        let mut upper = hex.clone();
+        upper.replace_range(..1, "A");
+        let mut not_hex = hex.clone();
+        not_hex.replace_range(..1, "g");
+        for bad in [
+            hex[..63].to_owned(),
+            format!("{hex}0"),
+            upper,
+            not_hex,
+            "0".repeat(64),
+            "tok".to_owned(),
+        ] {
+            let mut d = doc();
+            d["action"]["instance_token"] = json!(bad);
+            let e = parse(&d).unwrap_err();
+            assert_eq!(
+                e,
+                RequestInvalid("instance_token is not 64 lowercase hex characters, not all zero")
+            );
+            // the token-length values only: "tok" is a substring of the rule's own word "token"
+            assert!(bad.len() < 63 || !e.to_string().contains(&bad));
         }
     }
 

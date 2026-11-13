@@ -149,10 +149,18 @@ fn ct_dep_40_the_schema_validates_the_allow_fixture_like_the_parser() {
     let (schema_ok, parsed) = both(&allow_fixture());
     assert_eq!(schema_ok, Ok(()));
     assert!(parsed);
-    // the optional instance_token is declared by both
+    // the optional instance_token is declared by both, as the 64 lowercase hex InstanceToken (SEAM-19 §3.7)
     let mut t = allow_fixture();
-    t["action"]["instance_token"] = json!("tok");
+    t["action"]["instance_token"] = json!("5e".repeat(32));
     assert_eq!(both(&t), (Ok(()), true));
+    // ... and a token of another length is refused by both
+    for bad in ["tok".to_owned(), "5e".repeat(31), "5e".repeat(33)] {
+        let mut t = allow_fixture();
+        t["action"]["instance_token"] = json!(bad);
+        let (schema_ok, parsed) = both(&t);
+        assert!(schema_ok.is_err(), "{bad}: the schema accepted it");
+        assert!(!parsed, "{bad}: the parser accepted it");
+    }
 }
 
 #[test]

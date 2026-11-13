@@ -33,7 +33,7 @@
         "unit": { "type": "string", "maxLength": 128, "pattern": "^nv-stx-[a-z0-9@-]+\\.(service|socket)$" },
         "op": { "enum": ["start", "stop", "restart", "reload", "reload_dropins"] },
         "expected_release": { "$ref": "#/$defs/digest" },
-        "instance_token": { "type": "string", "minLength": 1, "maxLength": 256 }
+        "instance_token": { "description": "SEAM-19 §3.7: a role unit's per-launch supervisor-channel InstanceToken in its unit-environment form, 64 lowercase hex, not all zero (the parser refuses all zero); only on start or restart of a role unit, refused for a provider unit.", "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
       }
     },
     "install_release": {
