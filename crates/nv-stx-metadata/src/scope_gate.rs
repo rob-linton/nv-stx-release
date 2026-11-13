@@ -111,11 +111,23 @@ pub fn family_admitted(
             && matches!(op, Get | Put);
     }
     if purpose == ScopePurpose::LimitsAdmin {
-        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) its tenant's LimitsConfig documents by point get and compare-and-set
-        // put only; `ScopeGate` narrows the keys to the target's and its tenant's, and a put to the target's
-        return domain == DomainClass::Administrative
-            && family == FAMILY_LIMITS_CONFIG
-            && matches!(op, Get | Put);
+        return match domain {
+            // SEAM-03 INV-MD-02: (WP-D3-19 task 2) its tenant's LimitsConfig documents by point get and compare-and-set
+            // put only; `ScopeGate` narrows the keys to the target's and its tenant's, and a put to the target's
+            DomainClass::Administrative => {
+                family == FAMILY_LIMITS_CONFIG && matches!(op, Get | Put)
+            }
+            // SEAM-03 INV-MD-02: (a namespace target, XO ruling R(1) of 14 November 2026) the mutation's own
+            // idempotency record and its T1 outbox emit, as NamespaceProfileAdmin; `ScopeGate` narrows each to the
+            // scope's actor and partition 0
+            DomainClass::Namespace => matches!(
+                (family, op),
+                (FAMILY_IDEMPOTENCY, Get | Put)
+                    | (FAMILY_OUTBOX_EVENT, Put)
+                    | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+            ),
+            _ => false,
+        };
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -188,6 +200,8 @@ pub struct ScopeGate {
     profile_idem: Option<Vec<u8>>,
     /// `LimitsAdmin` (WP-D3-19 task 2): the encoded key of the grant's target document, the only key it may write.
     limits_target: Option<Vec<u8>>,
+    /// `LimitsAdmin`: the encoded key of its tenant's document, the one other `0x09` key it may read.
+    limits_parent: Option<Vec<u8>>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
@@ -254,8 +268,19 @@ impl ScopeGate {
             .ok(),
             _ => None,
         };
+        let limits_parent = match (scope.purpose(), t) {
+            (ScopePurpose::LimitsAdmin, Some(t)) => LimitsConfigKey::tenant(t).encode(scope).ok(),
+            _ => None,
+        };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
             (ScopePurpose::NamespaceProfileAdmin, Some(actor)) if !header.is_empty() => {
+                let mut p = header.clone();
+                p.push(FAMILY_IDEMPOTENCY);
+                p.extend_from_slice(actor.as_bytes());
+                Some(p)
+            }
+            // (WP-D3-19 task 2) a namespace target's actor only; a tenant target has no namespace header
+            (ScopePurpose::LimitsAdmin, Some(actor)) if n.is_some() && !header.is_empty() => {
                 let mut p = header.clone();
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
@@ -271,20 +296,28 @@ impl ScopeGate {
             wrote: false,
             profile_idem,
             limits_target,
+            limits_parent,
         })
     }
 
-    /// Under `NamespaceProfileAdmin`: `key` (of `family`, already checked to be this namespace's) is one the profile
-    /// scope may name: any `0xC0` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    /// Under `NamespaceProfileAdmin` or `LimitsAdmin`: `key` (of `family`, already checked to be this scope's) is one
+    /// the scope may name: any `0xC0` row (profile) or its target's or tenant's `0x09` document (limits, narrowed by
+    /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
-        if self.purpose != ScopePurpose::NamespaceProfileAdmin {
+        if !matches!(
+            self.purpose,
+            ScopePurpose::NamespaceProfileAdmin | ScopePurpose::LimitsAdmin
+        ) {
             return Ok(());
         }
         let tail = key
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
         let ok = match family {
-            FAMILY_NAMESPACE_SECURITY_PROFILE => true,
+            FAMILY_NAMESPACE_SECURITY_PROFILE => {
+                self.purpose == ScopePurpose::NamespaceProfileAdmin
+            }
+            FAMILY_LIMITS_CONFIG => self.purpose == ScopePurpose::LimitsAdmin,
             // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
@@ -304,6 +337,16 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a limits scope's `0x09` keys sit under its tenant's administrative header,
+        // not the namespace's: exactly its target's document or its tenant's (`family_admitted` fixed the domain)
+        if self.purpose == ScopePurpose::LimitsAdmin && family == FAMILY_LIMITS_CONFIG {
+            let k = Some(key);
+            return if self.limits_target.as_deref() == k || self.limits_parent.as_deref() == k {
+                Ok(())
+            } else {
+                Err(violation())
+            };
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
@@ -410,11 +453,19 @@ impl ScopeGate {
             }
         }
         // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a limits scope writes its target's document only, by compare-and-set
-        // (SEAM-21 INV-ADM-17: the write is checked against what this transaction read); never its parent's
-        if self.purpose == ScopePurpose::LimitsAdmin
-            && (expected.is_none() || self.limits_target.as_deref() != Some(key))
-        {
-            return Err(violation());
+        // (SEAM-21 INV-ADM-17: the write is checked against what this transaction read), never its parent's; its
+        // idempotency record and outbox event are inserted, and the partition head moves only by compare-and-set
+        if self.purpose == ScopePurpose::LimitsAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_LIMITS_CONFIG => {
+                    expected.is_some() && self.limits_target.as_deref() == Some(key)
+                }
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
         }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;

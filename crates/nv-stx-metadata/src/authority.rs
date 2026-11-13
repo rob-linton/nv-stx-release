@@ -901,18 +901,30 @@ impl MetadataScope {
     }
 
     /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):
-    /// administrative, the grant's tenant, no namespace header (the documents live under the tenant's administrative
-    /// scope, SEAM-03 §3.4.6 `0x09`), no principal (the actor is the grant's storage instance), the grant's namespace
-    /// as its target, the grant's deadline, and `commit` as its reconcile identity (the document records it). It reaches
-    /// the target's LimitsConfig `0x09` document, and for a namespace target its tenant's too, nothing else
-    /// ([`crate::scope_gate`]).
+    /// the grant's tenant, no principal (the actor of the write is the grant's storage instance), the grant's deadline,
+    /// and `commit` as its reconcile identity (the document records it). The LimitsConfig `0x09` documents live under
+    /// the tenant's administrative scope (SEAM-03 §3.4.6), whatever the target.
+    /// - A namespace target: a scope of that namespace (its header), reaching the namespace's document and its tenant's,
+    ///   and, as `NamespaceProfileAdmin` does, `actor`'s Idempotency `0x0B` rows and outbox partition 0, so the change,
+    ///   its idempotency record and its T1 audit row commit together (SEAM-17 §3.6 "Storage", INV-MGT-12).
+    /// - A tenant target: an administrative scope with no namespace, reaching the tenant's document only; no outbox
+    ///   exists there, so it reads and writes nothing else.
+    ///
+    /// The gate admits nothing more ([`crate::scope_gate`]). `actor` is the dispatch's principal (SEAM-17 §3.2.1 field
+    /// 4); it only narrows which `0x0B` rows the scope reaches, never what the grant admits.
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
-    pub fn for_limits_admin(grant: LimitsAdminGrant, commit: CommitId) -> Self {
-        Self::limits_admin(grant.tenant(), grant.namespace(), grant.deadline(), commit)
+    pub fn for_limits_admin(grant: LimitsAdminGrant, commit: CommitId, actor: PrincipalId) -> Self {
+        Self::limits_admin(
+            grant.tenant(),
+            grant.namespace(),
+            grant.deadline(),
+            commit,
+            Some(actor),
+        )
     }
 
     /// (WP-D3-19 task 2) A test `LimitsAdmin` scope that no kernel minted, as [`MetadataScope::for_limits_admin`]
-    /// builds one. `test-doubles` only, like [`MetadataScope::for_test`].
+    /// builds one (`actor` `None`: no `0x0B` row is reachable). `test-doubles` only, like [`MetadataScope::for_test`].
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
     #[cfg(any(test, feature = "test-doubles"))]
     pub fn for_test_limits_admin(
@@ -920,8 +932,9 @@ impl MetadataScope {
         namespace: Option<NamespaceId>,
         commit: CommitId,
         deadline: Deadline,
+        actor: Option<PrincipalId>,
     ) -> Self {
-        Self::limits_admin(tenant, namespace, deadline, commit)
+        Self::limits_admin(tenant, namespace, deadline, commit, actor)
     }
 
     fn limits_admin(
@@ -929,11 +942,16 @@ impl MetadataScope {
         namespace: Option<NamespaceId>,
         deadline: Deadline,
         commit: CommitId,
+        actor: Option<PrincipalId>,
     ) -> Self {
         Self {
-            domain: DomainClass::Administrative,
+            domain: if namespace.is_some() {
+                DomainClass::Namespace
+            } else {
+                DomainClass::Administrative
+            },
             tenant: Some(tenant),
-            namespace: None,
+            namespace,
             principal: None,
             delivery_consumer: None,
             authority: AuthorityKind::Kernel,
@@ -944,7 +962,7 @@ impl MetadataScope {
             deadline,
             operation: None,
             self_marked: Some(commit),
-            profile_actor: None,
+            profile_actor: actor,
             limits_namespace: namespace,
         }
     }
@@ -2623,6 +2641,12 @@ impl RecordKey for LimitsConfigKey {
         // document or its grant's namespace's; any other document of the tenant answers MD_SCOPE_VIOLATION
         let tenant = match (scope.purpose, scope.domain, scope.tenant, scope.namespace) {
             (ScopePurpose::LimitsAdmin, DomainClass::Administrative, Some(t), None) => t,
+            // a namespace target's scope is that namespace's: the documents are still under its tenant
+            (ScopePurpose::LimitsAdmin, DomainClass::Namespace, Some(t), Some(n))
+                if scope.limits_namespace == Some(n) =>
+            {
+                t
+            }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };
         let reachable = match self.scope_kind {

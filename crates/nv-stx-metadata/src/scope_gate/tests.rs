@@ -626,24 +626,33 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
 }
 
 /// (WP-D3-19 task 2) The LimitsAdmin gate, against a hand-written oracle: get and put of the administrative
-/// LimitsConfig `0x09` family only. ALLOW: a namespace target's scope reads its own document and its tenant's, and
-/// compare-and-sets its own; a tenant target's reads and compare-and-sets the tenant's. DENY: a plain put, a put of the
-/// parent (tenant) document under a namespace target, another namespace's or tenant's document (the key codec refuses
-/// to build it, and a forged key under another tenant's header is refused), a delete, scan, marker or unchecked op.
+/// LimitsConfig `0x09` family, and (XO ruling R(1)) get and put of Idempotency `0x0B`, put of OutboxEvent `0x70` and
+/// get and put of OutboxPartitionHead `0x71` in the namespace domain. ALLOW: a namespace target's scope reads its own
+/// document and its tenant's, and compare-and-sets its own; its actor's `0x0B` record is read and inserted; a tenant
+/// target's reads and compare-and-sets the tenant's. DENY: a plain put, a put of the parent (tenant) document under a
+/// namespace target, another namespace's or tenant's document (the key codec refuses to build it, and a forged key
+/// under another tenant's header is refused), another actor's `0x0B` record, an overwrite of the own one, a delete,
+/// scan, marker or unchecked op; a tenant target reaches no `0x0B` row.
 #[test]
 fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
-    use crate::authority::LimitsConfigKey;
+    use crate::authority::{IdempotencyRecordKey, LimitsConfigKey};
     use crate::key::{AdminScope, KeyBuf};
+    use crate::records::idempotency::IdempotencyRecord;
     use crate::records::limits_config::LimitsConfigDocument;
-    use nv_stx_types::id::CommitId;
+    use nv_stx_types::id::{CommitId, PrincipalId};
 
     let mut admitted = 0usize;
     for domain in DOMAINS {
         for family in 0..=u8::MAX {
             for op in OPS {
-                let want = domain == DomainClass::Administrative
-                    && family == 0x09
-                    && matches!(op, Get | Put);
+                let want = match domain {
+                    DomainClass::Administrative => family == 0x09 && matches!(op, Get | Put),
+                    DomainClass::Namespace => matches!(
+                        (family, op),
+                        (0x0B, Get | Put) | (0x70, Put) | (0x71, Get | Put)
+                    ),
+                    _ => false,
+                };
                 assert_eq!(
                     family_admitted(ScopePurpose::LimitsAdmin, domain, family, op),
                     want,
@@ -653,7 +662,8 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 2);
+    assert_eq!(admitted, 7);
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
     let doc = |kind: u8, id: [u8; 16]| LimitsConfigDocument {
@@ -664,8 +674,34 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
         commit_id: vec![0xC2; 16],
     };
     // a namespace target
-    let s = MetadataScope::for_test_limits_admin(tenant(), Some(ns(2)), commit, deadline());
+    let s = MetadataScope::for_test_limits_admin(
+        tenant(),
+        Some(ns(2)),
+        commit,
+        deadline(),
+        Some(actor),
+    );
     let mut g = ScopeGate::new(&s).unwrap();
+    let idem = |a: u8, sc: &MetadataScope| {
+        IdempotencyRecordKey {
+            actor_id: [a; 16],
+            idem_key: "a1b2c3d401020304".into(),
+        }
+        .encode(sc)
+    };
+    let rec = IdempotencyRecord::default();
+    g.get::<IdempotencyRecord>(&idem(0x5A, &s).unwrap())
+        .unwrap();
+    g.put::<IdempotencyRecord>(&idem(0x5A, &s).unwrap(), &rec, Some(None))
+        .unwrap();
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B, &s).unwrap()),
+        "another actor's 0x0B get",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s).unwrap(), &rec, Some(Some(3))),
+        "0x0B overwrite",
+    );
     let own = LimitsConfigKey::namespace(ns(2)).encode(&s).unwrap();
     let parent = LimitsConfigKey::tenant(tenant()).encode(&s).unwrap();
     let mut want = vec![0x01, 0x20, 0x01];
@@ -704,12 +740,18 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
     scope_violation(g.unchecked(), "an unchecked op");
     scope_violation(refuse_grant_scope(&s), "a restricted purpose");
 
-    // a tenant target: its own document only
-    let s = MetadataScope::for_test_limits_admin(tenant(), None, commit, deadline());
+    // a tenant target: its own document only, and no 0x0B row (it has no namespace header to build one under)
+    let s = MetadataScope::for_test_limits_admin(tenant(), None, commit, deadline(), Some(actor));
     let mut g = ScopeGate::new(&s).unwrap();
     let own = LimitsConfigKey::tenant(tenant()).encode(&s).unwrap();
     g.get::<LimitsConfigDocument>(&own).unwrap();
     g.put(&own, &td, Some(Some(1))).unwrap();
+    scope_violation(idem(0x5A, &s).map(drop), "a 0x0B key under a tenant target");
+    let ns_form = idem(0x5A, &scope(ScopePurpose::ObjectIo, 2)).unwrap();
+    scope_violation(
+        g.get::<IdempotencyRecord>(&ns_form),
+        "a namespace 0x0B key under a tenant target",
+    );
     scope_violation(
         LimitsConfigKey::namespace(ns(2)).encode(&s).map(drop),
         "a namespace document under a tenant target",
