@@ -886,6 +886,8 @@ where
     // the ingest thread draws record IDs (D9-4h)
     E: IdEntropy + Send,
 {
+    // measurement-only (P6): the Dispatch's arrival and this PUT's start (one relaxed load with the write profile off)
+    let prof_pre = crate::prof::write::Pre::begin();
     // SEAM-15 INV-KEY-01: a raw bucket makes no key call; a bucket whose profile selects encryption is refused here,
     // before any byte, when no key provider is present: an explicit failure, never a raw write
     let selected = a
@@ -971,6 +973,7 @@ where
         stamp: a.stamp,
         early: a.early_windows,
         put_zero_copy: a.put_zero_copy,
+        prof_pre,
     };
     let out = match w1 {
         Ok(()) => serve_put(&mut put, &drive, io),
@@ -1097,6 +1100,8 @@ struct Drive<'a, S, G, Pb> {
     early: u32,
     /// S6.27: [`PutArgs::put_zero_copy`].
     put_zero_copy: bool,
+    /// measurement-only (P6): the PUT's pre-first-window stamps (empty with the write profile off).
+    prof_pre: crate::prof::write::Pre,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
@@ -1455,6 +1460,8 @@ where
         put.session_lost();
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
+    // measurement-only (P6): Accepted sent
+    let prof_pre = a.prof_pre.accepted();
     // S6.28 A′ (XO ruling, 12 Nov 2026): under an active bench start a one-sync candidate takes its early place now,
     // before its permit view (the E3b-2 HIGH-2 order: place, view, issue), and reads that view on a thread of its own
     // while the body streams; the permit uses it only within `put::early_view_bound`
@@ -1488,6 +1495,7 @@ where
             io,
             &a.meters.stage,
             (a.put_zero_copy, a.early),
+            prof_pre,
         );
         t.end("exec.body", ingested.is_ok());
         (ingested, view.and_then(|h| h.join().ok()))
@@ -1737,28 +1745,38 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     io: &mut dyn StreamIo,
     meter: &StageMeter,
     (shared, early): (bool, u32),
+    prof_pre: crate::prof::write::Pre,
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
     // measurement-only (P5): the PUT's relay profile (off: no stamp, no atomic)
     let (mut prof, ingest_prof) = crate::prof::PutProf::begin(early, CREDITS);
     let ingest_prof = &ingest_prof;
+    // measurement-only (P6): the PUT's write profile, owned by the ingest thread (off: a bool taken once)
+    let mut wprof = crate::prof::write::Ingest::begin(prof_pre);
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
     // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
     let depth = ingest_depth(put.ingest_batch());
     let (stop, written) = std::thread::scope(|sc| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(depth);
+        // measurement-only (P6): each window carries its queue stamp (`None` with the write profile off)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Queued, Option<Instant>)>(depth);
         let ingest = &mut *put;
         let writes = &writes;
+        let wprof = &mut wprof;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
             .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
                 let mut bytes = 0u64;
-                for w in rx {
+                for (w, queued_at) in rx {
                     let at = Instant::now();
+                    // measurement-only (P6): the window's queue wait (and, for the first, the pre-first-window phases)
+                    wprof.taken(queued_at, at);
                     let t = super::spans::Timer::start();
                     // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
                     let len = w.len();
-                    let wrote = rt.block_on(w.write_to(ingest, session, at));
+                    // measurement-only (P6): `write_to` timed by its polls (write) and its pending time (sync)
+                    let mut win = wprof.window();
+                    let wrote = rt.block_on(win.time(w.write_to(ingest, session, at)));
+                    wprof.wrote(&win);
                     // measurement-only (P5)
                     ingest_prof.wrote(ingest_prof.on().then(|| crate::prof::nanos(at.elapsed())));
                     if let Ok(mut f) = writes.lock() {
@@ -1784,7 +1802,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                 // measurement-only (P5): arrival (after the receive and its check), the queue wait, the regrant
                 let arrived = prof.arrived();
                 let t = prof.queueing(ingest_prof);
-                if tx.send(w).is_err() {
+                if tx.send((w, crate::prof::write::stamp())).is_err() {
                     break BodyStop::IngestEnded;
                 }
                 prof.queued(t);
@@ -1808,7 +1826,10 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             }
             let seq = w.seq;
             let t = prof.queueing(ingest_prof);
-            if tx.send(Queued::Copied(w)).is_err() {
+            if tx
+                .send((Queued::Copied(w), crate::prof::write::stamp()))
+                .is_err()
+            {
                 break BodyStop::IngestEnded;
             }
             prof.queued(t);
@@ -1825,11 +1846,10 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);
     }
-    // measurement-only (P5)
-    prof.done(
-        ingest_prof,
-        matches!((&written, &stop), (Some(Ok(_)), BodyStop::Event(_))),
-    );
+    // measurement-only (P5, P6)
+    let body_ok = matches!((&written, &stop), (Some(Ok(_)), BodyStop::Event(_)));
+    prof.done(ingest_prof, body_ok);
+    wprof.done(body_ok);
     match (written, stop) {
         // the ingest thread's refusal (it abandoned the PUT) comes first: it is about an earlier window
         (Some(Err(r)), _) => Err(r.into()),

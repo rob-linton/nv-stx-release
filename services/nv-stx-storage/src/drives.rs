@@ -87,11 +87,15 @@ struct Job {
     job: WriteJob,
     reply: oneshot::Sender<WriteDone>,
     _permit: OwnedSemaphorePermit,
+    /// measurement-only (P6): the job's queue stamp (empty with the write profile off).
+    prof: crate::prof::write::Job,
 }
 
 /// One pool: its store, its queue and its threads.
 struct Drive<P> {
     id: DriveId,
+    /// measurement-only (P6): the drive's index in its set, its write-profile slot.
+    slot: usize,
     store: Arc<P>,
     tx: Mutex<Option<SyncSender<Job>>>,
     admit: Arc<Semaphore>,
@@ -163,6 +167,7 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
             set.ids.push(id);
             set.drives.push(Drive::start(
                 id,
+                i,
                 pool,
                 cfg,
                 Arc::clone(&set.writes_stopped),
@@ -242,6 +247,7 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
 impl<P: EncodedStore + PoolIdOf> Drive<P> {
     fn start(
         id: DriveId,
+        slot: usize,
         pool: P,
         cfg: DriveConfig,
         writes_stopped: Arc<AtomicBool>,
@@ -249,6 +255,7 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
         let (tx, rx) = sync_channel::<Job>(cfg.depth);
         let drive = Arc::new(Self {
             id,
+            slot,
             store: Arc::new(pool),
             tx: Mutex::new(Some(tx)),
             admit: Arc::new(Semaphore::new(cfg.depth)),
@@ -299,11 +306,15 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
                 job,
                 reply,
                 _permit,
+                prof,
             }) = next
             else {
                 return;
             };
+            // measurement-only (P6): the job's queue wait, then its service (CP-014's split taken on this thread)
+            let taken = crate::prof::write::job_taken(self.slot, prof);
             let done = self.run(job, writes_stopped);
+            crate::prof::write::job_done(self.slot, taken);
             // a caller that went away gets nothing; its records are durable and unreferenced, as a PUT abandoned
             // mid-write leaves them today (reclaimed with its stream, SEAM-04 §3.18)
             let _ = reply.send(done);
@@ -464,10 +475,13 @@ impl<P: EncodedStore + PoolIdOf> DriveIo for DriveSet<P> {
         if self.writes_stopped() {
             return refused(job, pf::PF_POOL_READ_ONLY);
         }
+        // measurement-only (P6): the wait for the drive's admission (one relaxed load with the profile off)
+        let admit_at = crate::prof::write::stamp();
         let Ok(permit) = Arc::clone(&d.admit).acquire_owned().await else {
             return refused(job, pf::PF_POOL_UNAVAILABLE);
         };
         let (reply, answer) = oneshot::channel();
+        let prof = crate::prof::write::job_queueing(d.slot, admit_at, job.records.len());
         let sent = {
             let tx = d.tx.lock().unwrap_or_else(PoisonError::into_inner);
             match tx.as_ref() {
@@ -477,12 +491,14 @@ impl<P: EncodedStore + PoolIdOf> DriveIo for DriveSet<P> {
                         job,
                         reply,
                         _permit: permit,
+                        prof,
                     })
                     .map_err(|e| e.0.job),
                 None => Err(job),
             }
         };
         if let Err(job) = sent {
+            crate::prof::write::job_unqueued(d.slot, prof);
             return refused(job, pf::PF_POOL_UNAVAILABLE);
         }
         answer.await.unwrap_or_else(|_| WriteDone {

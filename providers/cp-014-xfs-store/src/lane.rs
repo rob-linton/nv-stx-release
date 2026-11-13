@@ -511,7 +511,10 @@ impl LaneSync {
             let target = s.written;
             let fd = Arc::clone(&s.fd);
             drop(s);
+            // measurement-only (P6): this thread's own fdatasync time (one relaxed load when the profile is off)
+            let fsync_at = crate::prof::stamp();
             let r = self.fdatasync(&fd);
+            crate::prof::fsynced(fsync_at);
             s = self.lock()?;
             s.syncing = false;
             match r {

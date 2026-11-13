@@ -13,6 +13,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+// measurement-only (P6): the PUT write profile, its own knob NV_STX_PROF_WRITE (it reuses this module's Hist and Gauge)
+pub(crate) mod write;
+
 /// measurement-only (P5): the switch, read once at process start.
 pub(crate) const KNOB: &str = "NV_STX_PROF_RELAY";
 /// measurement-only (P5): one summary line per interval.

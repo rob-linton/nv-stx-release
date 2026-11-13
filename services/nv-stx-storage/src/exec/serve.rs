@@ -6091,6 +6091,10 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         // (P3b-2 S2) read only when spans are attached: a host without spans reads no wall clock per Dispatch
         let attached = self.host.spans.attached();
         let (start_ns, started) = (attached.then(super::spans::now_unix_ns), Instant::now());
+        // measurement-only (P6): a write's arrival, for its pre-first-window phases (one relaxed load when off)
+        if matches!(kind, TargetKind::Put | TargetKind::Part) {
+            crate::prof::write::dispatched(started);
+        }
         // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B);
         // D36 (q66): only while one is awaited (`warm::awaiting` at the write's metadata waits), never for its whole life
         let _warm = (self.host.warm.as_ref())

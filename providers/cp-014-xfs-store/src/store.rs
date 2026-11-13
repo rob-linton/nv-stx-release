@@ -658,6 +658,9 @@ impl XfsStore {
         }
         let mut out: Vec<(usize, DurabilityReceipt)> = Vec::with_capacity(batch.records.len());
         let mut lane_out: Vec<LaneReceipt> = Vec::new();
+        // measurement-only (P6): one relaxed load per call; off, no stamp is taken
+        let prof = crate::prof::on();
+        let stamp = || prof.then(std::time::Instant::now);
         for (key, idx) in &groups {
             let owner = self.owner(scope, key.security_domain);
             let first = idx
@@ -721,13 +724,19 @@ impl XfsStore {
             let _busy = self.load.enter();
             // the records are written under the lane's lock; their sync is waited for after it is released, so the
             // writers that append meanwhile share the next `fdatasync` (§3.15 step 5 group commit)
+            // measurement-only (P6): the lane lookup (a full segment's replacement included), the lock wait and the
+            // write, stamped when the profile is on
+            let lane_at = stamp();
             let (lane, sync, end) = loop {
                 let lane = self.lane_for(key, make)?;
+                let lock_at = stamp();
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
+                let write_at = stamp();
                 match writes.write(&mut l, self.reg.as_ref(), &mut lane_out) {
                     Ok(end) => {
                         let sync = l.sync();
                         drop(l);
+                        crate::prof::wrote(lane_at, lock_at, write_at);
                         break (lane, sync, end);
                     }
                     // a full segment refuses before any write: open the next one and retry once
@@ -747,7 +756,11 @@ impl XfsStore {
                     }
                 }
             };
-            match sync.wait_durable(end) {
+            // measurement-only (P6): the durable wait, own sync or joined
+            let sync_at = stamp();
+            let durable = sync.wait_durable(end);
+            crate::prof::synced(sync_at);
+            match durable {
                 // SEAM-04 INV-PF-11: the receipts exist only once an fdatasync covering every record has returned
                 Ok(seq) => {
                     crate::lane::durable(&mut lane_out, seq);

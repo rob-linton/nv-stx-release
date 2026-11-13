@@ -139,6 +139,8 @@ fn main() -> ExitCode {
     log::startup();
     // measurement-only (P5): the relay profile's knob, read once (off: nothing recorded, no thread)
     prof::start();
+    // measurement-only (P6): the write profile's knob, read once (off: nothing recorded, no thread)
+    prof::write::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }

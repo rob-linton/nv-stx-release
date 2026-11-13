@@ -23,6 +23,8 @@ pub mod lane;
 pub mod lifecycle;
 pub mod pool_identity;
 pub mod probe;
+// measurement-only (P6): per-thread write-path timings for nv-stx-storage's NV_STX_PROF_WRITE profile (counters only).
+pub mod prof;
 // Segment recycling (XO format approval, 10 Nov 2026): a dead segment's file reused by the next segment of its
 // allocation and security domain, so each pool byte is written once per file life.
 pub mod recycle;
