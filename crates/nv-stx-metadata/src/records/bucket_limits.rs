@@ -70,24 +70,30 @@ impl Body for BucketLimitsDocument {
         if self.limits_generation == 0 {
             return Err(bad("limits_generation is 0"));
         }
-        if self.entries.len() > MAX_LIMIT_ENTRIES {
-            return Err(bad("limits has more than 64 entries"));
-        }
-        let mut last = 0u32;
-        for e in &self.entries {
-            // strictly ascending, so unique; 0 is never a dimension code
-            if e.dimension <= last || e.dimension > u32::from(u16::MAX) {
-                return Err(bad(
-                    "limit dimensions are not strictly ascending codes in 1..=0xFFFF",
-                ));
-            }
-            last = e.dimension;
-            // SEAM-21 INV-ADM-16: tag 0 and every unregistered tag are refused, never read as a default
-            tagged_form(&e.ceiling, "limit ceiling is not a LimitValue record form")?;
-            tagged_form(&e.burst, "limit burst is not a BurstPolicy record form")?;
-        }
-        Ok(())
+        check_entries(&self.entries)
     }
+}
+
+/// The entry rules every limits document shares: at most [`MAX_LIMIT_ENTRIES`], dimensions strictly ascending in
+/// `1..=0xFFFF`, and each term in its SEAM-21 record form.
+pub(super) fn check_entries(entries: &[BucketLimitEntry]) -> Result<(), MdCodecError> {
+    if entries.len() > MAX_LIMIT_ENTRIES {
+        return Err(bad("limits has more than 64 entries"));
+    }
+    let mut last = 0u32;
+    for e in entries {
+        // strictly ascending, so unique; 0 is never a dimension code
+        if e.dimension <= last || e.dimension > u32::from(u16::MAX) {
+            return Err(bad(
+                "limit dimensions are not strictly ascending codes in 1..=0xFFFF",
+            ));
+        }
+        last = e.dimension;
+        // SEAM-21 INV-ADM-16: tag 0 and every unregistered tag are refused, never read as a default
+        tagged_form(&e.ceiling, "limit ceiling is not a LimitValue record form")?;
+        tagged_form(&e.burst, "limit burst is not a BurstPolicy record form")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
