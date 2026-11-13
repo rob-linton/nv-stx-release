@@ -3,7 +3,7 @@
 // reads to judge the tenant root (SEAM-14 §3.11.1 rule 3, OD-AUZ-30, INV-AUZ-62: owner-only with no provider).
 //
 // Key: administrative, AdminScope Tenant(tenant_id), family 0x01, empty tuple: `01 20 01 ‖ tenant_id ‖ 01`.
-// `schema_id` 0x0332, `schema_version` 1. Read only in this slice: the bed seed writes it; no product writer yet.
+// `schema_id` 0x0332, `schema_version` 1. Read only in this slice: no bed or product writer yet (owed).
 // Decoded strictly (R4 canonical); a body under another tenant's key is refused (R9 self-key).
 // The data plane never reads it (SEAM-14 §3.3 L245): it is read on the administrative plane only.
 syntax = "proto3";

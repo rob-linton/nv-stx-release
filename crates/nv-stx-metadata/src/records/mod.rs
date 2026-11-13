@@ -50,8 +50,12 @@ pub mod idempotency;
 // minimal Principal 0x04 body (pilot schemas 0x032F-0x0331), read only; the issuer is a later slice.
 pub mod cluster_session;
 // KMS 2e (ii-a2): SEAM-14 §3.3 TenantRecord 0x01 (minimal subset; pilot schema 0x0332), read only by the namespace
-// security-profile update's owner check; the bed seed writes it, no product writer yet.
+// security-profile update's owner check; no bed or product writer yet (owed).
 pub mod tenant_record;
+// SEAM-03 §3.6: every body's schema_id is unique (the central list and its completeness check).
+#[cfg(test)]
+#[path = "schema_ids_tests.rs"]
+mod schema_ids_tests;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
