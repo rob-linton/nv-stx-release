@@ -1583,8 +1583,10 @@ Each create or disable is one batch of its `0x8060` record and its J1 record (`m
 (`services/nv-stx-agent/src/mgmt/accounts.rs`). A disabled account's sessions stop at their next use: a session whose
 account is no longer active answers 403 `AUZ_PRINCIPAL_INACTIVE` on `agent.mgmt`, never a 401
 (`mgmt/session.rs`). §3.24.1 verbs: `nv-stxctl accounts list`, `accounts create --login <l> --roles <r>[,<r>]
---password-file <f> --idempotency-key <k>` (the password only from a 0600 file the caller owns, never argv) and
-`accounts disable <principal_id> --idempotency-key <k>` (`tools/nv-stxctl/src/remote.rs`).
+--password-file <f> [--idempotency-key <k>]` (the password only from a 0600 file the caller owns, never argv) and
+`accounts disable <principal_id> [--idempotency-key <k>]` (`tools/nv-stxctl/src/remote.rs` L63-66). The route still
+requires the header; since #1991 (WP-D1-14 task 3) `nv-stxctl` generates a key when `--idempotency-key` is absent, and
+a failure ends with that key and the command that replays it.
 
 [PROPOSED] (#1328, lane nv-stx3) **SEAM-17 §3.12, Evidence: the audit read window.** `GET /v1/system/audit` reads
 only its page window: it asks the store for `page_size` + 1 records above the cursor's position
@@ -3040,7 +3042,7 @@ the provisioning profile at activation. A recovery session uses challenge/respon
 | Import bundle | `POST /v1/recovery/bundles` (`staged_artifact_digest` from §3.14.2) | yes | Verifies signed release/configuration/recovery bundle; stages only |
 | Reinstall provider | `POST /v1/recovery/providers` (`release`, `staged_artifact_digest`) | yes | Installs an operator-supplied admitted provider (e.g. CP-019, CP-023) at node authority; no tenant state written |
 | Restore control state | `POST /v1/recovery/control-state` | yes, by definition | Shape only; semantics and eligibility SEAM-24 (control) and SEAM-22 (KMS) |
-| Journal rebuild | `POST /v1/recovery/journal/rebuild` | yes | From the last valid snapshot and readable frames; never resets identity or floors |
+| Journal rebuild | `POST /v1/recovery/journal/rebuild` | yes | From the last valid snapshot and readable frames; never resets identity or floors. As built (#2062, S2.18): on `agent.recovery.local` only for a journal that is `ReadOnly(AfterIoError)`. `apply: false` answers the plan unaudited (`not_needed`, `rebuildable` or `not_rebuildable` with its reason). `apply: true` cuts, verifies and reopens per SEAM-19 §3.20 "In-place rebuild", and writes one `mgt.recovery.journal_rebuilt` record (action 88) as the first append; on a writable journal it answers `not_needed`. A refusal is 503 `MGT_LOCAL_PERSIST_FAILED`, or `ERR_OUTCOME_UNKNOWN` when the record's own write failed. No Idempotency-Key: a second apply finds the journal writable (`services/nv-stx-agent/src/recovery/journal_rebuild.rs`) |
 | Resume | `POST /v1/recovery/resume` | n/a | Re-evaluates readiness; ordinary APIs resume when their authorities are present |
 
 Transport: `agent.recovery.local` (SEAM-12 0x0003); on `agent.mgmt` only when `recovery_https = true`, in
