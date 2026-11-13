@@ -5321,10 +5321,11 @@ impl<S: ExecSource> SessionExec<S> {
                 // the background publication mints its own (`route_put::MdPublisher::complete_upload_ordered`)
                 committed_event_id: None,
                 audit,
-                // ungated (checked above): no pre-publish result, candidate or recheck
+                // ungated (checked above): no pre-publish result, candidate, recheck or release decision
                 metadata: None,
                 gated: None,
                 gate: None,
+                release: None,
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -5375,6 +5376,8 @@ impl<S: ExecSource> SessionExec<S> {
             metadata: None,
             gated: None,
             gate: None,
+            // S3.5: `gated_complete` sets the gate's release decision; none, the ungated row
+            release: None,
             // S4.6 slice 2b: the assembled version is published under the bound provider's disposition, as a PUT's
             versioning: super::versioning::object_policy(),
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
@@ -5949,9 +5952,17 @@ fn gated_complete<S: ExecSource>(
     })
 }
 
-/// The answer gate a Complete's candidate goes to.
-type CompleteGate<'g> = dyn Fn(&CompleteCandidate) -> Result<nv_stx_object_io::pipeline::engine::PutMetadata, NvStxError>
-    + 'g;
+/// The answer gate a Complete's candidate goes to: the version's metadata and, for its version release row, the
+/// kernel's decision that released the candidate (S3.5; `None`, the ungated row).
+type CompleteGate<'g> = dyn Fn(
+        &CompleteCandidate,
+    ) -> Result<
+        (
+            nv_stx_object_io::pipeline::engine::PutMetadata,
+            Option<nv_stx_object_io::pipeline::publication::ReleaseRecord>,
+        ),
+        NvStxError,
+    > + 'g;
 
 /// [`gated_complete`]'s two gates, handed to `complete` (object-io's `complete_upload_gated` in the product): the answer
 /// gate over the candidate, and, in the request, the [`super::pre_publish::ProposalGate`] the commit runs inside its
@@ -5970,7 +5981,9 @@ pub(super) fn complete_gated_with<R>(
     // the upload keeps no requested headers yet, so the gate's proposal is the version's only metadata
     let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
     let gate = |c: &CompleteCandidate| {
-        super::pre_publish::run(
+        // S3.5 (WP-D2-05 slice 1, #2258 review M1): the decision that released the candidate goes to its release row,
+        // as a PUT's
+        super::pre_publish::run_released(
             g,
             req.ctx,
             &super::pre_publish::Candidate {

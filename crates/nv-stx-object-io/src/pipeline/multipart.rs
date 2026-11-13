@@ -94,7 +94,7 @@ use super::engine::{MAX_INLINE_RECORDS, PutMetadata};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
-    PublishRequest, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
+    PublishRequest, ReleaseRecord, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
     commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, part_leaf, part_root,
     precheck, precheck_part, sha256, staged_manifest, version_absent, version_rows,
 };
@@ -1083,6 +1083,10 @@ pub struct CompleteRequest<'a> {
     /// BucketRecord and NsPolicy stripe 0 (read only when a gate is set), before any write: the recheck of a
     /// pre-publish answer's generations. A refusal ends the Complete with nothing written and is never retried.
     pub gate: Option<&'a dyn PublishGate>,
+    /// S3.5 (WP-D2-05 slice 1): the kernel's release decision on a gated Complete, written into the version release
+    /// row as a PUT's ([`PublishRequest`]'s `release`); `None` (every ungated Complete) writes `Released`, no receipts
+    /// and generation 0.
+    pub release: Option<&'a ReleaseRecord>,
     /// S4.6 slice 2b: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read, as
     /// a PUT publication asks it ([`super::versioning::publish_disposition`]); `None` serves only an unversioned bucket.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
@@ -1479,7 +1483,8 @@ pub async fn complete_candidate<Md: MetadataAuthority>(
 
 /// (WP-D2-02) A CompleteMultipartUpload through a required `object.pre-publish` gate (SEAM-16 §3.10.4 `deny` policy):
 /// the candidate is read ([`complete_candidate`]), `gate` is asked about it with no transaction open (SEAM-16
-/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26). A gate's `Err`
+/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26), with the
+/// release decision the gate's `Ok` carries in its version release row (S3.5; `None`, the ungated row). A gate's `Err`
 /// is returned with nothing committed and the upload still `Initiated`.
 ///
 /// # Errors
@@ -1492,15 +1497,17 @@ pub async fn complete_upload_gated<Md, G>(
 ) -> Result<CompleteOutcome, NvStxError>
 where
     Md: MetadataAuthority,
-    G: FnOnce(&CompleteCandidate) -> Result<PutMetadata, NvStxError>,
+    G: FnOnce(&CompleteCandidate) -> Result<(PutMetadata, Option<ReleaseRecord>), NvStxError>,
 {
     let candidate = complete_candidate(md, req).await?;
-    let metadata = gate(&candidate)?;
+    let (metadata, release) = gate(&candidate)?;
     complete_upload(
         md,
         &CompleteRequest {
             metadata: Some(&metadata),
             gated: Some(&candidate),
+            // SEAM-05 INV-IO-26: E5 records the decision that released this candidate
+            release: release.as_ref(),
             ..*req
         },
     )
@@ -1668,8 +1675,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 .unwrap_or_default(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
-            // S3.3: a Complete carries no release decision yet; the ungated row
-            release: None,
+            // S3.5 (SEAM-05 INV-IO-26): E5, a gated Complete's release decision; none, the ungated row
+            release: req.release,
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -2164,7 +2171,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // the null row
             version: super::versioning::PublicVersion::Null,
             prior_null: Vec::new(),
-            // S3.3: a Complete carries no release decision yet; the ungated row
+            // S3.5: an ordered (one-sync) Complete is never gated (storage takes it only with no object.pre-publish
+            // gate bound, WP-D2-02), so it writes the ungated row
             release: None,
         };
         let set = version_rows(
