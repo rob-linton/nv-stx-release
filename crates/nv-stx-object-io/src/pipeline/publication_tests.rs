@@ -932,6 +932,7 @@ impl Case {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         }
     }
 }
@@ -1561,6 +1562,115 @@ fn preserve_empty_object_publishes() {
     let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
     assert_eq!(p.object_logical_length, 0);
     assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
+}
+
+// ---------------------------------------------------------------- S3.3 (WP-D2-03): the release row takes the decision
+
+fn release_key(generation: u8) -> VersionReleaseRowKey {
+    VersionReleaseRowKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+    }
+}
+
+/// The stored body bytes of the release row of `generation`, exactly as the double holds them.
+fn release_bytes(md: &Mem, ctx: &RequestContext, generation: u8) -> Option<Vec<u8>> {
+    let kb = release_key(generation).encode(&scope(ctx)).unwrap();
+    md.0.lock().unwrap().rows.get(&kb).map(|(b, _)| b.clone())
+}
+
+fn clean_ref(receipt: u8) -> ReceiptRef {
+    ReceiptRef {
+        receipt: nv_stx_types::id::ReceiptId::from_bytes([receipt; 16]).unwrap(),
+        binding: nv_stx_types::id::BindingId::from_bytes([0xB1; 16]).unwrap(),
+        hook: 0x0006,
+        evidence: nv_stx_types::processing::EvidenceState::Clean,
+        expires_at_ms: Some(1_762_000_100_000),
+    }
+}
+
+/// PRESERVE (XO): an ungated publication's release row is byte for byte the one main wrote before S3.3: `Released`
+/// (field 1 = 1), no `required_receipts`, `binding_set_generation` 0 (both omitted), and `changed_at_ns` the commit's
+/// 1_762_000_000_000_000_000. The golden is laid by the independent reference `tools/fixture-ref/md_bodies.py`
+/// (`release({"state": 1, "at": 1_762_000_000_000_000_000})`), not by this crate's writer.
+#[test]
+fn the_ungated_release_row_s_bytes_are_unchanged() {
+    const GOLDEN: &str = "0801208080f4f1a1b5f8b918";
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[4096, 100]);
+    assert!(c.req(&ctx).release.is_none());
+    run(&md, &ctx, &c).unwrap();
+    let got: String = release_bytes(&md, &ctx, 0x11)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(got, GOLDEN);
+}
+
+/// ALLOW: a gated publication writes the decision's state, its refs (as v1 `ReceiptRef` bytes, sorted ascending by
+/// receipt ID whatever order the decision gave) and its binding-set generation; `receipt_refs()` reads them back.
+#[test]
+fn a_gated_publication_writes_its_refs_and_generation() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[4096, 100]);
+    let decision = ReleaseRecord {
+        state: ReleaseState::Released,
+        receipts: vec![clean_ref(0x02), clean_ref(0x01)],
+        binding_set_generation: BindingSetGeneration::new(7).unwrap(),
+    };
+    let req = PublishRequest {
+        release: Some(&decision),
+        ..c.req(&ctx)
+    };
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let rel = read::<VersionReleaseRow>(&md, &ctx, &release_key(0x11))
+        .unwrap()
+        .record;
+    assert_eq!(rel.release_state, ReleaseStateCode::Released as i32);
+    assert_eq!(rel.binding_set_generation, 7);
+    assert_eq!(rel.changed_at_ns, 1_762_000_000_000_000_000);
+    // the writer emits sorted bytes
+    assert_eq!(
+        rel.required_receipts,
+        vec![clean_ref(0x01).to_bytes(), clean_ref(0x02).to_bytes()]
+    );
+    assert_eq!(
+        rel.receipt_refs().unwrap(),
+        vec![clean_ref(0x01), clean_ref(0x02)]
+    );
+    // the stored bytes are that row's canonical body
+    assert_eq!(
+        release_bytes(&md, &ctx, 0x11).unwrap(),
+        nv_stx_metadata::records::publication::encode_body(&rel).unwrap()
+    );
+}
+
+/// DENY: a decision the release row cannot hold (`Released` over a ref that is not `Clean`) is refused by SEAM-03 R6
+/// in the writer, so the publication commits nothing: no head and no release row.
+#[test]
+fn deny_a_released_decision_over_a_non_clean_ref_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[4096, 100]);
+    let decision = ReleaseRecord {
+        state: ReleaseState::Released,
+        receipts: vec![ReceiptRef {
+            evidence: nv_stx_types::processing::EvidenceState::Malicious,
+            ..clean_ref(0x01)
+        }],
+        binding_set_generation: BindingSetGeneration::new(7).unwrap(),
+    };
+    let req = PublishRequest {
+        release: Some(&decision),
+        ..c.req(&ctx)
+    };
+    assert!(block_on(publish_paced(&md, &req, &TestPacer::new())).is_err());
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert!(release_bytes(&md, &ctx, 0x11).is_none());
 }
 
 fn two_entries() -> PutMetadata {
