@@ -13,8 +13,9 @@
 //!    (`nv-stx-kms.service` only; [`authorize_role`]): `Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
-//!    needs the persisted epoch and refuses a token; every other op is refused. `journal_seq` binds nothing for a role
-//!    unit yet (no role record has a reader on main). Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
+//!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
+//!    so a role unit can always be stopped (the co-owners' Stop ruling, Q-c, 13 Nov 2026); every other op is refused.
+//!    `journal_seq` binds nothing for a role unit yet (no role record has a reader on main). Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
 //!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
@@ -45,7 +46,9 @@
 //!    `Environment=`, which `systemctl show` prints to any local user), each through a temporary name, `fsync` and
 //!    rename, then runs `systemctl daemon-reload` and `systemctl start|restart <unit>`; when any of that fails, the
 //!    drop-in and the file are removed and systemd reloaded, so a failed launch leaves no token. `Stop` runs
-//!    `systemctl stop <unit>`, then removes the drop-in and the file and reloads, whatever the stop did. The token is
+//!    `systemctl stop <unit>`, then removes the drop-in and the file and reloads, whatever the stop did (an absent file
+//!    is nothing to remove, so a stop of a unit never started succeeds; a failed stop is reported, never as stopped,
+//!    and the files go all the same). The token is
 //!    on no argv and in no log field, refusal, result or done-ring line;
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
@@ -56,7 +59,7 @@
 //!
 //! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
 //! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
-//! journal cannot be read whole (a provider `Stop` excepted, as above).
+//! journal cannot be read whole (a provider `Stop` excepted, as above; a role unit's `Stop` does not read it).
 //!
 //! systemctl is `/usr/bin/systemctl` with a fixed argv, a cleared environment, stdin `/dev/null` and no shell, behind
 //! the [`Systemctl`] port. Nothing in a drop-in comes from the request; the one request value the helper writes is a
@@ -889,8 +892,10 @@ fn authorize_unrecorded(
 
 /// The authority of a role-unit `UnitControl` (module doc, step 4; SEAM-19 §3.6, §3.7): the unit a row of
 /// [`ROLE_UNITS`]; `Start` or `Restart` with an instance token, `expected_release` equal to the role's admitted release
-/// (`roles/<role>/active`, §3.9) and the persisted epoch; `Stop` with no token and the persisted epoch. Every other op
-/// is refused, and so is a token on `Stop`. `journal_seq` binds nothing yet: no role record has a reader on main.
+/// (`roles/<role>/active`, §3.9) and the persisted epoch; `Stop` with no token and nothing else: it reads no journal and
+/// checks neither the epoch nor `expected_release`, so a role unit can always be stopped (the co-owners' Stop
+/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. `journal_seq` binds nothing yet: no role
+/// record has a reader on main.
 pub(crate) fn authorize_role(
     h: &Host,
     req: &HelperRequest,
@@ -919,8 +924,8 @@ pub(crate) fn authorize_role(
                     row.unit
                 )));
             }
-            // a stale expected_development_epoch is refused (every action, §3.6 helper rules)
-            persisted_epoch(req, journal)?;
+            // a role unit can always be stopped (the co-owners' ruling Q-c, 13 November 2026): Stop reads no journal
+            // and checks neither the epoch nor expected_release; the compiled row above is its whole rule
             return Ok(Plan::RoleStop(row));
         }
         other => {

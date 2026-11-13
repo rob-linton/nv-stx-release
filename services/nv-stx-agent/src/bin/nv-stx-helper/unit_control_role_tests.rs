@@ -9,8 +9,10 @@
 //! line and the drop-in holding only `EnvironmentFile=`, both in place when systemctl starts the unit, and runs exactly
 //! `[daemon-reload, start|restart nv-stx-kms.service]`. DENY: the token is on no argv and in no log, refusal, result or
 //! done-ring line; stop, and a failed start, leave neither the file nor the drop-in; a start without a token, a token
-//! on a provider unit or on a stop, a malformed token, another release, a stale epoch and another op are refused with
-//! no systemctl call and no token file.
+//! on a provider unit or on a stop, a malformed token, another release, a stale epoch on a start or restart and another
+//! op are refused with no systemctl call and no token file. Stop (the co-owners' Stop ruling, Q-c) needs only the compiled
+//! row: a stale epoch, another release, an unreadable journal or a unit never started still stop it and leave no token;
+//! a stop of a unit outside the row is refused.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -561,10 +563,13 @@ fn ct_dep_54_deny_role_release_epoch_op_and_unit() {
     let other = format!("sha256:{}", "ab".repeat(32));
     put(&b, &request(OP1, KMS, "start", &other, EPOCH, Some(&hex)));
     denied(&b, OP1, "is not the admitted release");
-    for op in ["start", "stop"] {
+    // a stale epoch refuses a launch only: Stop checks no epoch (ruling Q-c; the stop tests below)
+    for op in ["start", "restart"] {
         let b = bed();
-        let token = (op == "start").then_some(hex.as_str());
-        put(&b, &request(OP1, KMS, op, &release(), EPOCH - 1, token));
+        put(
+            &b,
+            &request(OP1, KMS, op, &release(), EPOCH - 1, Some(&hex)),
+        );
         denied(&b, OP1, "is not the persisted epoch");
     }
     for op in ["reload", "reload_dropins"] {
@@ -591,4 +596,115 @@ fn ct_dep_54_deny_role_release_epoch_op_and_unit() {
         ),
     );
     denied(&b, OP1, "is not a provider socket the helper may control");
+}
+
+/// A journal that cannot be read, counting every read: a role unit's Stop must not ask it.
+struct Unreadable(u32);
+
+impl JournalSource for Unreadable {
+    fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
+        self.0 += 1;
+        Err(Refusal::transient(
+            "harness: the host journal cannot be read",
+        ))
+    }
+    fn installations(&mut self) -> Result<Fold, Refusal> {
+        self.0 += 1;
+        Err(Refusal::transient(
+            "harness: the host journal cannot be read",
+        ))
+    }
+}
+
+/// A stop the helper executed: exactly `[stop nv-stx-kms.service, daemon-reload]`, an `executed` result, and neither
+/// the token file nor the drop-in left.
+fn stopped(b: &Bed, r: &Rec, out: Result<Done, Refusal>, id: &str) {
+    assert_eq!(out.unwrap(), Done::Executed);
+    assert_eq!(r.calls, [Call::StopRole(kms()), Call::DaemonReload]);
+    assert_eq!(argvs(r)[0], vec!["/usr/bin/systemctl", "stop", KMS]);
+    assert_eq!(result(b, id)["outcome"], "executed");
+    no_token_left(b);
+}
+
+/// ALLOW (ruling Q-c): after a start at the persisted epoch, a Stop whose epoch is stale, and one naming another
+/// release, still stop the unit and remove the token file and the drop-in.
+#[test]
+fn ct_dep_54_allow_role_stop_with_a_stale_epoch_or_another_release() {
+    let other = format!("sha256:{}", "ab".repeat(32));
+    for (epoch, rel) in [
+        (EPOCH - 1, release()),
+        (EPOCH + 1, release()),
+        (EPOCH, other),
+    ] {
+        let b = bed();
+        let hex = InstanceToken::generate().unwrap().env_value();
+        put(&b, &launch(OP1, "start", Some(&hex)));
+        run(&b, &mut rec(&b)).unwrap();
+        assert!(b.dir.join(ENV_FILE).exists() && b.dir.join(DROPIN_FILE).exists());
+        put(&b, &request(OP2, KMS, "stop", &rel, epoch, None));
+        let mut r = rec(&b);
+        let out = run(&b, &mut r);
+        stopped(&b, &r, out, OP2);
+    }
+}
+
+/// ALLOW (ruling Q-c): with the journal unreadable (a harness source that fails every read) or absent (the production
+/// reader over a root with no journal), a Stop still stops the unit and removes its token; the journal is never read.
+#[test]
+fn ct_dep_54_allow_role_stop_with_an_unreadable_or_absent_journal() {
+    for absent in [false, true] {
+        let b = bed();
+        let hex = InstanceToken::generate().unwrap().env_value();
+        put(&b, &launch(OP1, "start", Some(&hex)));
+        run(&b, &mut rec(&b)).unwrap();
+        put(&b, &launch(OP2, "stop", None));
+        let mut r = rec(&b);
+        let out = if absent {
+            assert!(
+                read_journal_epoch(&b.host).is_err(),
+                "the bed has a journal"
+            );
+            drain_queue(&b.host, &mut r, &mut JournalReader::new(&b.host))
+        } else {
+            let mut j = Unreadable(0);
+            let out = drain_queue(&b.host, &mut r, &mut j);
+            assert_eq!(j.0, 0, "Stop read the journal");
+            out
+        };
+        stopped(&b, &r, out, OP2);
+    }
+}
+
+/// ALLOW (ruling Q-c, idempotent): a Stop of a unit never started (no launch directory, no token file, no drop-in
+/// directory) succeeds, and so does a second Stop after it.
+#[test]
+fn ct_dep_54_allow_role_stop_never_started_is_idempotent() {
+    let b = bed();
+    assert!(!b.dir.join("run/nv-stx/helper/launch").exists());
+    assert!(
+        !b.dir
+            .join("run/systemd/system/nv-stx-kms.service.d")
+            .exists()
+    );
+    for id in [OP1, OP2] {
+        put(&b, &launch(id, "stop", None));
+        let mut r = rec(&b);
+        let out = run(&b, &mut r);
+        stopped(&b, &r, out, id);
+    }
+}
+
+/// DENY: a Stop of a unit outside the compiled role row (another role's service, a templated KMS name) is still refused
+/// with no systemctl call.
+#[test]
+fn ct_dep_54_deny_role_stop_of_a_unit_outside_the_row() {
+    for unit in [
+        "nv-stx-lb.service",
+        "nv-stx-kms@x.service",
+        "nv-stx-kms.socket",
+    ] {
+        let b = bed();
+        put(&b, &request(OP1, unit, "stop", &release(), EPOCH, None));
+        denied(&b, OP1, "is not a provider socket the helper may control");
+    }
 }
