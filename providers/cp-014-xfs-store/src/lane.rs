@@ -492,6 +492,7 @@ impl LaneSync {
     /// every writer it covered is refused, and `fdatasync` is never retried to manufacture success.
     pub fn wait_durable(&self, end: u64) -> Result<u64, NvStxError> {
         let flush_failed = || NvStxError::builder(pf::PF_FLUSH_FAILED).build();
+        let lab_wait = std::time::Instant::now();
         let mut s = self.lock()?;
         loop {
             // SEAM-04 INV-PF-12: after a failure the lane issues no receipt, for the records written before it too
@@ -501,7 +502,11 @@ impl LaneSync {
             // SEAM-04 INV-PF-11: durable only below a synced length sampled before its sync started
             // SEAM-04 INV-PF-43: that sync covers every byte from the segment start to the record's end
             if s.synced >= end {
-                return Ok(s.seq);
+                let seq = s.seq;
+                drop(s);
+                crate::lab::WAIT.add(0, lab_wait);
+                crate::lab::maybe_emit();
+                return Ok(seq);
             }
             if s.syncing {
                 s = self.done.wait(s).map_err(|_| flush_failed())?;
@@ -509,9 +514,14 @@ impl LaneSync {
             }
             s.syncing = true;
             let target = s.written;
+            let lab_from = s.synced;
             let fd = Arc::clone(&s.fd);
             drop(s);
+            let lab_t = std::time::Instant::now();
             let r = self.fdatasync(&fd);
+            if r.is_ok() {
+                crate::lab::SYNC.add(target.saturating_sub(lab_from), lab_t);
+            }
             s = self.lock()?;
             s.syncing = false;
             match r {
@@ -1052,6 +1062,7 @@ impl Lane {
                 if !direct_aligned(p.offset, p.span) {
                     io.pool.counted_unaligned_write();
                 } else if let Some(fd) = &io.direct {
+                    let lab_t = std::time::Instant::now();
                     let wrote = if io.pool.take_injected_write_refusal() {
                         Err(Errno::INVAL)
                     } else {
@@ -1067,6 +1078,7 @@ impl Lane {
                     match wrote {
                         Ok(()) => {
                             io.pool.counted_direct_write();
+                            crate::lab::DIRECT.add(p.span, lab_t);
                             continue;
                         }
                         // latched for the pool; this record is written buffered below, over the same span
@@ -1075,6 +1087,7 @@ impl Lane {
                     }
                 }
             }
+            let lab_t = std::time::Instant::now();
             if let [payload] = parts {
                 write_parts_at(
                     self.seg.as_fd(),
@@ -1091,7 +1104,9 @@ impl Lane {
                     p.offset,
                 )?;
             }
+            crate::lab::BUFFERED.add(p.span, lab_t);
         }
+        crate::lab::maybe_emit();
         Ok(())
     }
 
