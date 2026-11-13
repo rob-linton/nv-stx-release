@@ -353,7 +353,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     });
     s.answers.lock().unwrap().extend([RETRY, TAKEN]);
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000_000);
     fn now() -> u64 {
         NOW.load(std::sync::atomic::Ordering::SeqCst)
@@ -405,7 +405,7 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         committed(b"k", 0x32, 1).encode().unwrap(),
     );
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     let bare = CommittedFeed::new(
         Box::new(Port(Arc::new(Script::default()))),
         sink.clone(),
@@ -447,7 +447,7 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         );
     }
     let sink = Arc::new(ExecSpans::default());
-    sink.attach(&mount);
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
     let feed_for = |names: &[&str]| {
         let port = Arc::new(Script {
             package: Some([0xd7; 32]),
