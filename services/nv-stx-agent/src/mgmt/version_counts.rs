@@ -11,9 +11,11 @@
 //!   host-maintenance session 403 before the target is parsed; the IDs and the query 400; no broker attached, or none
 //!   reachable, 503; then the broker's answer: the counts (200) or its refusal code as a problem. An answer of the
 //!   wrong kind, or counts of another bucket, is 503, never shown.
-//! - **Time.** A count scans the whole bucket, so the call waits [`COUNT_CALL_TIMEOUT`] per read and write, longer
-//!   than storage's own bound on a count, which is longer than the broker's deadline for it: a slow count ends in the
-//!   broker (which then releases its lease) before either caller gives up.
+//! - **Time.** A count scans the whole bucket, so the call waits [`COUNT_CALL_TIMEOUT`] (9 s) per read and write
+//!   instead of the search's 2 s. The bounds nest under this listener's 10 s request deadline (`HEAD_TIMEOUT`, which
+//!   is also `nv-stxctl`'s socket deadline): the broker's count deadline 6 s < storage's count bound 8 s < this wait
+//!   9 s < 10 s. A slow count therefore ends in the broker (which then releases its lease) and its refusal reaches the
+//!   client before any caller gives up.
 
 use std::time::Duration;
 
@@ -26,9 +28,9 @@ use super::indexes::request_of;
 use super::local::{ClaimHost, Refusal};
 use super::session::Answer;
 
-/// The longest one read or write on the broker connection may block for a count (above storage's
-/// `COUNT_CALL_BOUND`, 20 s).
-pub(crate) const COUNT_CALL_TIMEOUT: Duration = Duration::from_secs(25);
+/// The longest one read or write on the broker connection may block for a count: above storage's
+/// `COUNT_CALL_BOUND` (8 s), below the request deadline [`super::listener::HEAD_TIMEOUT`] (10 s).
+pub(crate) const COUNT_CALL_TIMEOUT: Duration = Duration::from_secs(9);
 
 /// The view of decoded counts.
 fn view_of(c: VersionCounts) -> VersionCountsView {
@@ -87,5 +89,22 @@ pub(crate) async fn get(
             );
             unavailable()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The count's wait fits inside the request deadline the listener (and nv-stxctl's socket) holds every request to,
+    /// with time to render the answer, and above storage's 8 s count bound, so the agent always sees storage's answer.
+    #[test]
+    fn the_count_wait_nests_under_the_request_deadline() {
+        let head = super::super::listener::HEAD_TIMEOUT;
+        assert!(
+            COUNT_CALL_TIMEOUT < head,
+            "{COUNT_CALL_TIMEOUT:?} vs {head:?}"
+        );
+        assert!(COUNT_CALL_TIMEOUT > Duration::from_secs(8));
     }
 }

@@ -48,9 +48,10 @@ pub(crate) const MAX_CONNECTIONS: usize = 8;
 /// The longest one broker call may run.
 pub(crate) const CALL_BOUND: Duration = Duration::from_secs(1);
 /// The longest one version count may run (S4.2 C2): a count scans a whole bucket. It is longer than the broker's own
-/// deadline for the count (CP-019's 15 s), so the count ends there and releases its snapshot lease before this bound
-/// cancels it, and shorter than the agent's 25 s wait.
-pub(crate) const COUNT_CALL_BOUND: Duration = Duration::from_secs(20);
+/// deadline for the count (CP-019's 6 s), so the count ends there and releases its snapshot lease before this bound
+/// cancels it, and shorter than the agent's 9 s wait (under its 10 s request deadline), so the agent always sees this
+/// host's answer, a deadline refusal included.
+pub(crate) const COUNT_CALL_BOUND: Duration = Duration::from_secs(8);
 
 /// The bound of the call `body` asks for: [`COUNT_CALL_BOUND`] for a version count, [`CALL_BOUND`] for anything else
 /// (a body that does not decode is refused within the short bound).

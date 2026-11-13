@@ -141,5 +141,6 @@ fn a_version_count_gets_the_long_bound_and_nothing_else_does() {
     );
     assert_eq!(bound_for(b"\x0a\x01"), CALL_BOUND);
     assert!(CALL_BOUND < COUNT_CALL_BOUND);
-    assert!(COUNT_CALL_BOUND < std::time::Duration::from_secs(25));
+    // the agent's COUNT_CALL_TIMEOUT (9 s, checked there against its own HEAD_TIMEOUT)
+    assert!(COUNT_CALL_BOUND < std::time::Duration::from_secs(9));
 }
