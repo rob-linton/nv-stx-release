@@ -1940,12 +1940,16 @@ enum PartRef {
     Free,
     /// A live (or held) upload's part row names it: the upload-level gate decides it, walking its root.
     Named,
-    /// No part row names it, but the upload holds a given-up ordered Complete that may: nothing retires, the handoff
-    /// stays queued (the cursor waits before it) and is counted ([`PART_PAGES_HELD`]).
+    /// No part row names it, but the upload holds a given-up ordered Complete that may: nothing retires. The handoff
+    /// is consumed (nothing on main clears a hold, so waiting would stop the cursor for good: nv-stx's ruling (c) of
+    /// 13 November 2026), warned and counted ([`PART_PAGES_HELD`]); the leaves stay `Protected` and their pages stay
+    /// under the key and manifest, so the path that first clears a hold (owed to C8) can re-hand them off from durable
+    /// state. A bounded leak, never data loss.
     Held,
 }
 
-/// q79 C7 (review M2): kind 7 handoffs kept queued because their upload holds a given-up ordered Complete. Process-wide.
+/// q79 C7 (review M2, ruling (c)): kind 7 handoffs consumed without retiring because their upload holds a given-up
+/// ordered Complete (their leaves are left in place). Process-wide.
 pub static PART_PAGES_HELD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// q79 C7: the records of the leaf pages `p` names that are present (a part whose staging stopped part-way staged
@@ -2043,9 +2047,9 @@ async fn referenced_part_is_whole<T: GuardedTxn>(
 /// q79 C7 (nv-stx's SEAM-05 ruling Q2): marks the records of the leaf pages a multipart part over 16 records staged
 /// `Retiring` at `now_ms` once they are unreferenced staging: no request of this process holds the part's lease, and
 /// (rechecked locked in each flip transaction) no part row of a live upload names its manifest. `None` while the lease
-/// is live (the part may still commit: the caller waits) or while the upload holds a given-up ordered Complete and no
-/// part row names the manifest (review M2: that Complete may reference it); `Some(0)` for a part whose row names the
-/// manifest (the upload-level gate decides it, walking its root, and keeps a held upload's parts); otherwise the rows
+/// is live (the part may still commit: the caller waits); `Some(0)` for a part whose row names the manifest (the
+/// upload-level gate decides it, walking its root, and keeps a held upload's parts) and for one whose upload holds a
+/// given-up ordered Complete (review M2: that Complete may reference it; left in place, counted); otherwise the rows
 /// flipped.
 ///
 /// # Errors
@@ -2085,13 +2089,15 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
             Kept::Named => return Ok(Some(0)),
             Kept::Held => {
                 PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                tracing::info!(
+                tracing::warn!(
                     origin = ORIGIN,
                     upload = ?p.upload.as_bytes(),
                     part_number = p.part_number,
-                    "io.reclaim: a held upload's staged part leaves are kept; the handoff waits"
+                    manifest = ?p.manifest.as_bytes(),
+                    leaves = p.leaves,
+                    "io.reclaim: a held upload's unnamed staged part leaves are left in place; the handoff is consumed"
                 );
-                return Ok(None);
+                return Ok(Some(0));
             }
         }
     };

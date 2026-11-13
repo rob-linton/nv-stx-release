@@ -2218,8 +2218,9 @@ fn c7_a_parts_staged_leaf_pages_retire_only_once_no_part_row_names_them() {
 /// - NAMED: the part row names the manifest: kind 7 retires nothing and moves on (the upload gate keeps a held
 ///   upload's parts and walks the root once the hold is gone).
 /// - UNNAMED: the part commit failed after its leaves were staged, so no row names them: kind 7 retires nothing, is
-///   counted, and the handoff stays queued (the cursor waits before it).
-/// - ALLOW: once the hold is gone, the leaves retire (UNNAMED: the same queued handoff on the next pass).
+///   counted, and is consumed (nv-stx's ruling (c): nothing clears a hold, so waiting would stop the cursor for good).
+/// - Either way a later handoff on the same partition (an overwritten PUT) retires while the hold stands.
+/// - ALLOW: once the hold is gone, a kind 7 pass over the same leaves retires them (C8's re-hand-off).
 ///
 /// Without the hold check both cases retired all 40 records the held Complete may reference (the red run in the PR
 /// body).
@@ -2287,22 +2288,41 @@ fn c7_kind_7_keeps_the_leaves_of_an_aborted_upload_that_holds_a_given_up_complet
                 .collect()
         };
         let held_before = PART_PAGES_HELD.load(core::sync::atomic::Ordering::Relaxed);
+        // a later handoff on the same partition: an overwrite (record numbers 0xE0, 0xE8: clear of part 1's)
+        put(&md, &ctx, 0x6C);
+        put(&md, &ctx, 0x6D);
         let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
-        assert_eq!(done.retired_rows, 0, "{case}");
+        assert!(!done.stopped, "{case}: a held part never stops the cursor");
+        assert_eq!(done.retired_rows, 1, "{case}: only the overwritten version");
+        assert_eq!(
+            state(&md, &ctx, record_of(0x6C)),
+            ProtectionState::Retiring,
+            "{case}: the later handoff retired while the hold stands"
+        );
         assert!(
             states(&md).iter().all(|s| *s == ProtectionState::Protected),
             "{case}: a held upload's paged part keeps its leaf records"
         );
-        assert_eq!(
-            done.stopped, !named,
-            "{case}: only an unnamed held part waits"
-        );
         if !named {
             assert!(PART_PAGES_HELD.load(core::sync::atomic::Ordering::Relaxed) > held_before);
         }
-        // ALLOW: the hold gone, the leaves retire
+        // durable, not only the WARN: every leaf page stays under the key and manifest, and every record its row
+        for n in 1..=3 {
+            assert!(
+                read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, big.manifest, n)).is_some(),
+                "{case}: leaf page {n} is still findable"
+            );
+        }
+        assert!(
+            big.receipts
+                .iter()
+                .all(|r| row(&md, &ctx, r.record_id).protection_state
+                    == ProtectionState::Protected as i32),
+            "{case}"
+        );
+        // ALLOW: the hold gone, a kind 7 pass over the leaves retires them
         set_holds(Vec::new());
-        let retired = if named {
+        let retired = {
             let p = crate::pipeline::reclaim::PartStagedPages {
                 bucket: bucket_ctx().bucket,
                 key: ObjectKey::from_wire_bytes(KEY).unwrap(),
@@ -2323,10 +2343,6 @@ fn c7_kind_7_keeps_the_leaves_of_an_aborted_upload_that_holds_a_given_up_complet
             ))
             .unwrap()
             .unwrap()
-        } else {
-            let again = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
-            assert!(!again.stopped, "{case}");
-            again.retired_rows
         };
         assert_eq!(retired, 40, "{case}");
         assert!(
