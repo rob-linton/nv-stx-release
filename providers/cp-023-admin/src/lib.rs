@@ -3,11 +3,13 @@
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! Bodies arrive with the work packages that own this crate. WP-M0-18 task 7 adds [`billing::model`], the pure
 //! rating-v1 core (SEAM-25 §3.16). S1.18 slice 1 adds [`provider`], the process's `nvpv/1` side (environment,
-//! socket-activation name, accept loop); `main` adopts the socket unit's listener through
+//! socket-activation name, accept loop); KMS 2e (ii-a2) adds [`security_profile`], the namespace security-profile
+//! route's handler core; `main` adopts the socket unit's listener through
 //! `nv_stx_provider_sdk::activation::listener` (SEAM-16 OD-EXT-36 (a)) and serves it.
 #![forbid(unsafe_code)]
 
 pub mod billing;
 pub mod provider;
+pub mod security_profile;
 
 pub use provider::serve_listener;
