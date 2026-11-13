@@ -291,6 +291,7 @@ async fn put_fed_held(
             outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1037,6 +1038,7 @@ async fn put_into(
             outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1197,6 +1199,7 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 marker_generation: None,
                 withdraw: &[],
                 withdraw_ids: &[],
+                withdraw_chunks: &[],
             },
         )
     })

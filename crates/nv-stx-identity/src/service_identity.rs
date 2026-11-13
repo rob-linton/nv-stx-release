@@ -208,6 +208,30 @@ pub fn load(
     role: ServiceRole,
     now_ms: u64,
 ) -> Result<ServiceIdentity, LoadError> {
+    load_inner(src, role, now_ms, None)
+}
+
+/// [`load`] with the decision's bytes given (WP-D3-17 L2a: a decision the agent served over `agent.svcadmit.local`)
+/// in place of the file `src.admission_result`, held to the same cap and every same check; nothing is written or read
+/// for the decision.
+///
+/// # Errors
+/// [`LoadError`] for the first check that fails.
+pub fn load_with_decision(
+    src: &ServiceIdentitySource,
+    role: ServiceRole,
+    now_ms: u64,
+    decision: &[u8],
+) -> Result<ServiceIdentity, LoadError> {
+    load_inner(src, role, now_ms, Some(decision))
+}
+
+fn load_inner(
+    src: &ServiceIdentitySource,
+    role: ServiceRole,
+    now_ms: u64,
+    served: Option<&[u8]>,
+) -> Result<ServiceIdentity, LoadError> {
     let cap = u64::try_from(TRUST_BUNDLE_CAP).unwrap_or(u64::MAX);
     let bundle_bytes = read_regular(&src.trust_bundle, cap, "trust_bundle")?;
     // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root, never an unsigned file
@@ -280,11 +304,18 @@ pub fn load(
             IdCode::KeyPossessionFailed,
         ));
     }
-    let admission_result = read_regular(
-        &src.admission_result,
-        u64::try_from(nv_stx_dcbor::DECISION_CAP).unwrap_or(u64::MAX),
-        "admission_result",
-    )?;
+    let decision_cap = u64::try_from(nv_stx_dcbor::DECISION_CAP).unwrap_or(u64::MAX);
+    let admission_result = match served {
+        None => read_regular(&src.admission_result, decision_cap, "admission_result")?,
+        Some(b) if u64::try_from(b.len()).unwrap_or(u64::MAX) <= decision_cap => b.to_vec(),
+        Some(_) => {
+            return Err(refused(
+                "admission_result",
+                "too large",
+                IdCode::AdmissionMissing,
+            ));
+        }
+    };
     let keys = bundle.member_keys(Capability::AdmissionSign);
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {

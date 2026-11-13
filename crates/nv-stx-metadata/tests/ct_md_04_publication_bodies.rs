@@ -145,6 +145,8 @@ fn version_object() -> ObjectVersion {
         inline_payload: vec![],
         // q87 MP2: absent, not a Complete's version
         upload_id: vec![],
+        // S3.5 slice 2: absent, an ordinary (not derived) version
+        lineage_ref: vec![],
         // R5 (0.20): absent, the zero-plugin state
         provider_attachment: vec![],
     }
@@ -293,6 +295,16 @@ fn positive(f: &Fixture) {
         ),
         // R5 (0.20): an absent field 64 was refused before 0.20 and is the zero-plugin state now
         "version-protection-absent" => expect_ok(f, &version_object()),
+        // S3.5 slice 2: field 24 present (16 bytes) between fields 21 and 64
+        "object-version-lineage" => expect_ok(
+            f,
+            &ObjectVersion {
+                payload_sha256: payload_sha(),
+                lineage_ref: b(0x47, 16),
+                provider_attachment: attachment(7, b(0xA5, 16)),
+                ..version_object()
+            },
+        ),
         "object-version-order" => expect_ok(
             f,
             &ObjectVersionOrder {
@@ -352,8 +364,9 @@ fn ct_md_04_publication_bodies_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = fx.iter().partition(|f| f.ok);
     assert_eq!(
         (ok.len(), bad.len()),
-        // 0.24 adds the payload_sha256 fixtures (R19); 0.22 adds version-user-metadata-empty-name (R3)
-        (15, 48),
+        // 0.24 adds the payload_sha256 fixtures (R19); 0.22 adds version-user-metadata-empty-name (R3); S3.5 slice 2
+        // adds object-version-lineage and four lineage_ref refusals
+        (16, 52),
         "fixture set changed: update both sides"
     );
     ok.iter().for_each(|f| positive(f));
@@ -482,6 +495,129 @@ fn writers_are_held_to_the_reader_rules() {
         })
         .is_err()
     );
+}
+
+/// The bytes of the publication-bodies fixture `name`, as the oracle laid them.
+fn fixture(name: &str) -> Vec<u8> {
+    load()
+        .into_iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no fixture {name}"))
+        .bytes
+}
+
+/// S3.5 slice 2: an ObjectVersion value of `body` under a namespace ObjectVersion key, with `caps` in its header.
+fn version_value(body: &[u8], caps: Vec<u16>) -> (nv_stx_metadata::key::KeyHeader, Vec<u8>) {
+    use nv_stx_metadata::key::{DomainClass, KeyBuf, read_header};
+    use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+    let (t, n) = ([0x31; 16], [0x32; 16]);
+    let kb = KeyBuf::namespace(&t, &n, 0x11).unwrap();
+    let kh = read_header(kb.as_bytes()).unwrap().0;
+    let h = ValueHeader {
+        domain: DomainClass::Namespace,
+        family: 0x11,
+        protection: ValueProtection::None,
+        schema_id: 0x0302,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: t,
+        owner_namespace: n,
+        record_revision: 1,
+        required_caps: caps,
+        ext: vec![],
+    };
+    (kh, encode_value(&kh, &h, body).unwrap())
+}
+
+/// S3.5 slice 2 (SEAM-03 INV-MD-38/39): ObjectVersion field 24 `lineage_ref`.
+/// - Codec: absent or one non-zero 16-byte id on an object; the writer refuses what the reader refuses (the golden
+///   refusals are the fixtures), and `lineage()` never turns absence into an id.
+/// - Capability: `required_caps` is `md.lineage` (0x0005) exactly when the field is present.
+/// - Golden (ordinary version unchanged): the oracle's ordinary body is byte-identical to before (the fixture is
+///   unchanged by this slice, `md_bodies.py --check`), its required caps are none, and its value header carries a zero
+///   capability count, laid by hand from §3.5: magic 2, version 1, domain 1, family 1, protection 1, schema_id 2,
+///   schema_version 2, flags 2, tenant 16, namespace 16, revision 8 (52 bytes), then the u16 count at 52..54, ext_len
+///   at 54..58, body_len at 58..62, then the body.
+/// - DENY (INV-MD-39): a reader that does not know `md.lineage` refuses a lineage version's value
+///   (`MD_UNKNOWN_REQUIRED_CAPABILITY`), never stripping it; a reader that knows it reads it.
+#[test]
+fn s35_lineage_ref_codec_capability_and_ordinary_header() {
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, LINEAGE_CAP};
+    use nv_stx_metadata::records::publication::lineage_field_present;
+    use nv_stx_metadata::value::decode_value;
+    // codec ALLOW: present on an inline object too, read back typed
+    let derived = ObjectVersion {
+        lineage_ref: b(0x47, 16),
+        ..version_object()
+    };
+    let back: ObjectVersion = decode_body(&encode_body(&derived).unwrap()).unwrap();
+    assert_eq!(back.lineage().map(|a| *a.as_bytes()), Some([0x47; 16]));
+    assert_eq!(version_object().lineage(), None);
+    // codec DENY: short, zero, on a delete marker
+    for v in [
+        ObjectVersion {
+            lineage_ref: b(0x47, 15),
+            ..version_object()
+        },
+        ObjectVersion {
+            lineage_ref: vec![0; 16],
+            ..version_object()
+        },
+        ObjectVersion {
+            lineage_ref: b(0x47, 16),
+            kind: 2,
+            manifest_root: None,
+            logical_length: 0,
+            etag: vec![],
+            checksums: vec![],
+            content_type: vec![],
+            user_metadata: vec![],
+            ..version_object()
+        },
+    ] {
+        assert!(matches!(
+            encode_body(&v),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+    // capability: the field and the code go together
+    assert_eq!(LINEAGE_CAP, 0x0005);
+    assert!(Record::required_caps(&version_object()).is_empty());
+    assert_eq!(Record::required_caps(&derived), vec![LINEAGE_CAP]);
+    // the raw-field walk agrees with the decode, on the oracle's bytes
+    let ordinary = fixture("object-version-object");
+    let lineage = fixture("object-version-lineage");
+    assert!(!lineage_field_present(&ordinary).unwrap());
+    assert!(lineage_field_present(&lineage).unwrap());
+    assert!(lineage_field_present(&ordinary[..ordinary.len() - 1]).is_err());
+    // golden: the ordinary body and header, by hand
+    let (kh, v) = version_value(&ordinary, Record::required_caps(&version_object()));
+    assert_eq!(&v[..2], b"MD");
+    assert_eq!(&v[52..54], &[0, 0], "no required capability");
+    assert_eq!(&v[54..58], &[0, 0, 0, 0], "no ext");
+    assert_eq!(
+        &v[58..62],
+        &u32::try_from(ordinary.len()).unwrap().to_be_bytes()
+    );
+    assert_eq!(&v[62..62 + ordinary.len()], ordinary.as_slice());
+    assert_eq!(v.len(), 62 + ordinary.len() + 4, "then only the CRC");
+    // a reader of the baseline set reads the ordinary version
+    assert!(decode_value(&kh, &v, &[BINDING_SETTINGS_CAP]).is_ok());
+    // DENY: a reader that predates md.lineage refuses the lineage version, naming the capability
+    let derived_back: ObjectVersion = decode_body(&lineage).unwrap();
+    let (kh, v) = version_value(&lineage, Record::required_caps(&derived_back));
+    assert_eq!(&v[52..56], &[0, 1, 0x00, 0x05], "count 1, then md.lineage");
+    assert!(matches!(
+        decode_value(&kh, &v, &[BINDING_SETTINGS_CAP]),
+        Err(MdCodecError::UnknownRequiredCapability(0x0005))
+    ));
+    assert!(matches!(
+        decode_value(&kh, &v, &[]),
+        Err(MdCodecError::UnknownRequiredCapability(0x0005))
+    ));
+    // ALLOW: a reader that knows it reads it
+    assert!(decode_value(&kh, &v, &[BINDING_SETTINGS_CAP, LINEAGE_CAP]).is_ok());
 }
 
 /// R19 (SEAM-03 0.24): `payload_sha256` is absent (`None`, never zeros) or exactly 32 bytes, on an object only.
