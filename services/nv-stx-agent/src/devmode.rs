@@ -316,6 +316,10 @@ pub(crate) struct DevMode {
     /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`. Shared
     /// (S2.13) with the host journal's `mgt.journal.*` failpoints in a `dev-failpoints` build.
     faults: Arc<FaultRegistry>,
+    /// S2.13 PR-3 (`dev-failpoints` only): the SCC end to nv-stx-storage that storage failpoints are relayed over, set
+    /// once at start; every transition (and the attach itself) sends storage a disarm of all its entries.
+    #[cfg(feature = "dev-failpoints")]
+    storage: std::sync::OnceLock<Arc<dyn crate::mgmt::console::faults::StorageFaults>>,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -385,6 +389,8 @@ impl DevMode {
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
             faults: Arc::default(),
+            #[cfg(feature = "dev-failpoints")]
+            storage: std::sync::OnceLock::new(),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -708,6 +714,90 @@ impl DevMode {
                 "development mode: armed failpoints disarmed at the transition"
             );
         }
+        // S2.13 PR-3 (nv-stx's SEAM-05 §3.29 condition 2): storage's entries go with the card's, at every transition
+        #[cfg(feature = "dev-failpoints")]
+        self.clear_storage_faults("transition");
+    }
+
+    /// The SCC end to nv-stx-storage, once attached (S2.13 PR-3).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn storage_faults(
+        &self,
+    ) -> Option<&Arc<dyn crate::mgmt::console::faults::StorageFaults>> {
+        self.storage.get()
+    }
+
+    /// Attaches the SCC end to nv-stx-storage (once, at start) and disarms every entry storage still holds from an
+    /// earlier agent process, which this one cannot name (S2.13 PR-3).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn attach_storage_faults(
+        &self,
+        storage: Arc<dyn crate::mgmt::console::faults::StorageFaults>,
+    ) {
+        if self.storage.set(storage).is_ok() {
+            let _cell = self.write();
+            self.clear_storage_faults("agent start");
+        }
+    }
+
+    /// Sends storage a disarm of all its entries (`FaultDisarm` with `all`), when a storage end is attached. It only
+    /// removes state: a storage build without `dev.faults.v1` is sent nothing, and a failure is logged (storage's
+    /// entries then end at their own expiry, at most an hour).
+    #[cfg(feature = "dev-failpoints")]
+    fn clear_storage_faults(&self, why: &'static str) {
+        let Some(s) = self.storage.get() else {
+            return;
+        };
+        let all = nv_stx_mgmt_api::scc::FaultDisarm {
+            id: Vec::new(),
+            all: true,
+            request_id: Vec::new(),
+        };
+        match s.relay(nv_stx_mgmt_api::scc::FaultRequest::Disarm(all), &mut || {
+            true
+        }) {
+            Ok(r) => tracing::info!(
+                f.why = why,
+                f.cleared = r.cleared,
+                "development mode: nv-stx-storage's failpoints disarmed"
+            ),
+            Err(nv_stx_mgmt_api::scc::FaultRelayError::NotOffered) => {}
+            Err(e) => tracing::warn!(
+                f.why = why,
+                error = %e,
+                "development mode: nv-stx-storage's failpoints were not disarmed (they end at their expiry)"
+            ),
+        }
+    }
+
+    /// Writes the card's J1 `con.dev_session.fault` record of a storage-fault relay through the audit-only door
+    /// (S2.13 PR-3; the SEAM-17/19 owner's ruling, condition 1): whether it was written. No record means no send.
+    /// Blocking: one `fdatasync`.
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn audit_storage_fault(
+        &self,
+        f: &crate::mgmt::console_audit::StorageFaultRelay,
+    ) -> bool {
+        let ev = match crate::mgmt::console_audit::storage_fault_decoded(
+            self.node,
+            self.now_ns(),
+            f,
+        ) {
+            Ok(ev) => ev,
+            Err(e) => {
+                tracing::warn!(error = %e, "dev.faults: no audit record for the storage relay; nothing sent");
+                return false;
+            }
+        };
+        let written = match self.journal.lock() {
+            Ok(mut j) => j.append_audit_event(&ev).map(|_| ()),
+            Err(_) => Err(crate::journal::store::PersistError::Locked),
+        };
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "dev.faults: the storage relay's audit record was not written; nothing sent");
+            return false;
+        }
+        true
     }
 
     fn now_ns(&self) -> i64 {

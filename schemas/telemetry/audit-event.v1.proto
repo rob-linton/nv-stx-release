@@ -676,13 +676,19 @@ message ConEnrollmentExpired {
 }
 
 // con.dev_session.fault: a D/faults arm or disarm the PDK console relays to the card (S2.13), recorded before the card
-// is asked. Never the action's arguments or a payload.
+// is asked; and (S2.13 PR-3, on the card's J1 stream) the card's relay of a storage failpoint's arm or disarm to
+// nv-stx-storage, recorded before the supervisor-channel send. Never the action's arguments, a key prefix's bytes or a
+// payload. Fields 6-8 name a storage fault's selector: all three set (namespace and bucket 16 B each, the prefix's
+// length 1-1024) or none.
 message ConDevSessionFault {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 arm, 2 disarm
   uint64 seq = 3;                               // >= 1, the fault's seq in the session
   string failpoint = 4;                         // 1-128 B, <domain>.<step>.<point>
   bytes node_id = 5;                            // 16 B, the target card
+  bytes namespace_id = 6;                       // 16 B or empty: a storage fault's selector namespace
+  bytes bucket_id = 7;                          // 16 B or empty: a storage fault's selector bucket
+  uint32 key_prefix_len = 8;                    // 1-1024 or 0: the selector key prefix's LENGTH, never its bytes
 }
 
 // --- SEAM-06 members ---

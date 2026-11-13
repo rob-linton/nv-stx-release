@@ -779,6 +779,10 @@ def validate_member(name, m):
         need(m.get("seq", 0) >= 1, "details.seq")
         need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
         need(id16(m.get("node_id", b"")), "details.node_id")
+        # S2.13 PR-3: a storage fault's selector, all three members or none
+        ns, bk, plen = m.get("namespace_id", b""), m.get("bucket_id", b""), m.get("key_prefix_len", 0)
+        need((not ns and not bk and plen == 0) or (id16(ns) and id16(bk) and 1 <= plen <= 1024),
+             "details.selector")
     elif name == "con_store_recovered":
         p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
         need(id16(p), "details.poisoned_boot_id")

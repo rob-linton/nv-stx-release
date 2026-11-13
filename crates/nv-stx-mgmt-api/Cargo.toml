@@ -33,6 +33,12 @@ regex = { workspace = true }
 [features]
 client = []
 dev = []
+# Per SEAM-17 §3.18.6 (S2.13 PR-3, the SEAM-17/19 owner's ruling of 13 November 2026): DEVELOPMENT-ONLY. Compiles the
+# SCC `FaultArm`/`FaultDisarm` messages (service-control.proto tags 7 and 8), their checks and the agent's relay; without
+# it the mirror has no decoder for those tags. Enabled only by the agent's and storage's own `dev-failpoints`; adds no
+# dependency. `nv-stx-build`'s `failpoint_feature` names `dev-failpoints`, so `xtask dist` refuses it in any graph at a
+# profile other than `dev` (INV-WS-15).
+dev-failpoints = []
 
 [lints]
 workspace = true

@@ -1363,6 +1363,15 @@ pub struct ConDevSessionFault {
     /// 16 bytes, the target card's `NodeId`.
     #[prost(bytes = "vec", tag = "5")]
     pub node_id: Vec<u8>,
+    /// S2.13 PR-3: 16 bytes or empty, a storage fault's selector namespace.
+    #[prost(bytes = "vec", tag = "6")]
+    pub namespace_id: Vec<u8>,
+    /// S2.13 PR-3: 16 bytes or empty, a storage fault's selector bucket.
+    #[prost(bytes = "vec", tag = "7")]
+    pub bucket_id: Vec<u8>,
+    /// S2.13 PR-3: 1-1024, or 0 with no selector: the selector key prefix's length (never its bytes).
+    #[prost(uint32, tag = "8")]
+    pub key_prefix_len: u32,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

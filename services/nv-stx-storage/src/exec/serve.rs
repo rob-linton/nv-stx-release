@@ -4734,7 +4734,7 @@ impl<S: ExecSource> SessionExec<S> {
         let done = delete_commit(
             self.host.meta.authority(),
             &self.host.rt,
-            self.host.failpoints.at(&key),
+            self.host.failpoints.at(&a.ctx, bucket, &key),
             &self.host.reclaim,
             &self.host.sealer,
             cap,

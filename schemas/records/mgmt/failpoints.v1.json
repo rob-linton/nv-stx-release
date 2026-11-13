@@ -1,7 +1,7 @@
 {
   "x-nv-stx-seam": "SEAM-17",
   "x-nv-stx-seam-version": "1.0",
-  "description": "SEAM-17 §3.18.6 failpoint registry (S2.13 WP-D1-13): every failpoint a dev-failpoints build compiles, its process, the actions its site applies (any other action is refused at dev.faults.arm with ERR_UNSUPPORTED) and the seam that owns the step. A build without dev-failpoints compiles none and refuses every arm. The agent's compiled table (services/nv-stx-agent/src/mgmt/console/faults.rs FAILPOINTS) is tested against this file.",
+  "description": "SEAM-17 §3.18.6 failpoint registry (S2.13 WP-D1-13): every failpoint a dev-failpoints build compiles, its process, the actions its site applies (any other action is refused at dev.faults.arm with ERR_UNSUPPORTED) and the seam that owns the step. A build without dev-failpoints compiles none and refuses every arm. Rows with process nv-stx-storage (S2.13 PR-3) are armed by the agent in nv-stx-storage over the supervisor channel and need the fault's selector; storage re-checks the name against its own compiled set. The agent's compiled table (services/nv-stx-agent/src/mgmt/console/faults.rs FAILPOINTS) is tested against this file.",
   "failpoints": [
     {
       "name": "mgt.journal.after_append_before_fsync",
@@ -16,6 +16,27 @@
       "actions": ["delay", "error", "crash"],
       "seam": "SEAM-19",
       "site": "the host journal's batch append: the batch is durable and committed, the caller not yet answered; an error is the lost reply of a durable write (outcome unknown, the journal read-only until a restart)"
+    },
+    {
+      "name": "io.w6.before_commit",
+      "process": "nv-stx-storage",
+      "actions": ["error"],
+      "seam": "SEAM-05",
+      "site": "S2.13 PR-3, armed in nv-stx-storage over the supervisor channel (FaultArm) for a selector of namespace, bucket and object-key prefix, trigger always only: a PUT or key DELETE's W6 transaction is built and never run; the error, whose code must be IO_COMMIT_AMBIGUOUS, is the undetermined outcome, so the reconcile by CommitId writes Abandoned and a PUT answers the retryable 503"
+    },
+    {
+      "name": "io.w6.after_commit_before_reply",
+      "process": "nv-stx-storage",
+      "actions": ["error"],
+      "seam": "SEAM-05",
+      "site": "S2.13 PR-3, armed as io.w6.before_commit: the W6 transaction commits and its answer is lost; the error, whose code must be IO_COMMIT_AMBIGUOUS, is the undetermined outcome, so the reconcile reads Committed and the client gets its success"
+    },
+    {
+      "name": "io.w7.after_ack",
+      "process": "nv-stx-storage",
+      "actions": ["crash"],
+      "seam": "SEAM-05",
+      "site": "S2.13 PR-3, armed as io.w6.before_commit: a one-sync PUT is answered and its background publication is held, never sent, as if the process crashed right after the answer (the process keeps running; a kill then leaves the answered PUT to the start's replay)"
     }
   ]
 }

@@ -1279,7 +1279,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure((1..=2).contains(&c.op), "details.op")?;
             ensure(c.seq >= 1, "details.seq")?;
             ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
-            ensure(id16(&c.node_id), "details.node_id")
+            ensure(id16(&c.node_id), "details.node_id")?;
+            // S2.13 PR-3: a storage fault's selector, all three members or none
+            let none = c.namespace_id.is_empty() && c.bucket_id.is_empty() && c.key_prefix_len == 0;
+            let all = id16(&c.namespace_id)
+                && id16(&c.bucket_id)
+                && (1..=1024).contains(&c.key_prefix_len);
+            ensure(none || all, "details.selector")
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;

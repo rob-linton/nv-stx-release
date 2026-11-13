@@ -1116,11 +1116,14 @@ arch_source    = "DIST §3 L87 (consumption under bounded retries/expiry); SEAM-
 # console relays to the card, one record per request in the batch that records it, before the card is asked: audit
 # code 91 `dev.sessions.faults.create` (op 1 arm) or 92 `dev.sessions.faults.remove` (op 2 disarm). Details the
 # session, the operation, the fault's seq in the session, the failpoint name and the target card; never the fault's
-# action arguments or any payload.
+# action arguments or any payload. S2.13 PR-3 (the SEAM-17/19 owner's ruling of 13 November 2026, condition 1; nv-stx's
+# SEAM-05 §3.29 condition 4): the card writes the same kind on its J1 node stream for each storage failpoint arm or
+# disarm it relays to nv-stx-storage, before the supervisor-channel send (no record, no send), with the selector's
+# namespace, bucket and key prefix LENGTH.
 [[kind]]
 code           = 0x000B0022
 name           = "con.dev_session.fault"
-stream         = "console"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDevSessionFault"
 owner_seam     = "SEAM-23"

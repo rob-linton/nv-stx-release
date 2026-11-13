@@ -762,6 +762,10 @@ pub(crate) fn dev_fault(
             seq: u64::from(seq),
             failpoint: failpoint.to_owned(),
             node_id: node.to_vec(),
+            // S2.13 PR-3: D/faults takes no storage selector yet
+            namespace_id: Vec::new(),
+            bucket_id: Vec::new(),
+            key_prefix_len: 0,
         })),
     }
 }

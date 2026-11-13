@@ -469,6 +469,97 @@ pub(crate) fn unregistered_decoded(
     decode(&bytes).map_err(CoreAuditError::Codec)
 }
 
+/// `action` of the card's storage-fault relay record: the console's `dev.sessions.faults.create` (91) for an arm and
+/// `dev.sessions.faults.remove` (92) for a disarm, the codes its `con.dev_session.fault` records carry.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) const ACTION_DEV_FAULTS_CREATE: u32 = 91;
+/// See [`ACTION_DEV_FAULTS_CREATE`].
+#[cfg(feature = "dev-failpoints")]
+pub(crate) const ACTION_DEV_FAULTS_REMOVE: u32 = 92;
+
+/// What the card's `con.dev_session.fault` J1 record of one storage-fault relay records (S2.13 PR-3; the SEAM-17/19
+/// owner's ruling of 13 November 2026, condition 1; nv-stx's SEAM-05 §3.29 condition 4): who (the development session
+/// and its seq), the point and the selector, its key prefix by LENGTH only. Written before the SCC send.
+#[cfg(feature = "dev-failpoints")]
+#[derive(Debug, Clone)]
+pub(crate) struct StorageFaultRelay {
+    pub(crate) dev_session: [u8; 16],
+    /// 1 arm, 2 disarm.
+    pub(crate) op: u32,
+    pub(crate) seq: u32,
+    pub(crate) failpoint: String,
+    pub(crate) namespace_id: [u8; 16],
+    pub(crate) bucket_id: [u8; 16],
+    pub(crate) key_prefix_len: u32,
+    /// The development epoch the relay runs under (the event's mode stamp).
+    pub(crate) development_epoch: std::num::NonZeroU64,
+}
+
+/// The `con.dev_session.fault` event of the storage-fault relay `f`, unencoded: the card's J1 node stream, actor the
+/// agent, target the development session, mode stamp `Development` at the relay's epoch.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) fn storage_fault_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    f: &StorageFaultRelay,
+) -> AuditEvent {
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        nv_stx_telemetry::audit::kinds::CON_DEV_SESSION_FAULT,
+        f.dev_session,
+        Details::ConDevSessionFault(proto::ConDevSessionFault {
+            session_id: f.dev_session.to_vec(),
+            op: f.op,
+            seq: u64::from(f.seq),
+            failpoint: f.failpoint.clone(),
+            node_id: node.to_vec(),
+            namespace_id: f.namespace_id.to_vec(),
+            bucket_id: f.bucket_id.to_vec(),
+            key_prefix_len: f.key_prefix_len,
+        }),
+    );
+    ev.action = if f.op == 1 {
+        ACTION_DEV_FAULTS_CREATE
+    } else {
+        ACTION_DEV_FAULTS_REMOVE
+    };
+    if let Some(t) = ev.target.as_mut() {
+        t.resource_kind = "development_session".into();
+    }
+    ev.mode = Some(proto::ModeStamp {
+        mode: Some(Mode::Development(proto::Development {
+            epoch: f.development_epoch.get(),
+            signature_policy: proto::SignaturePolicy::Bypassed as i32,
+        })),
+    });
+    ev
+}
+
+/// [`storage_fault_event`] under a fresh event ID, encoded and decoded (validated) for the journal's audit-only door.
+///
+/// # Errors
+/// [`CoreAuditError`].
+#[cfg(feature = "dev-failpoints")]
+pub(crate) fn storage_fault_decoded(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    f: &StorageFaultRelay,
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let bytes = encode(&storage_fault_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        f,
+    ))
+    .map_err(CoreAuditError::Codec)?;
+    decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
 /// Draws an event ID, builds the event and encodes it as a journal record.
 fn to_record(
     build: impl FnOnce([u8; 16]) -> AuditEvent,
