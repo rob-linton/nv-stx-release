@@ -1378,6 +1378,7 @@ async fn preserve_complete_then_get_round_trip() {
             metadata: None,
             gated: None,
             gate: None,
+            release: None,
             versioning: None,
             retention_time: None,
         },
