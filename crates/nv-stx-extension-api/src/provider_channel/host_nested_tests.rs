@@ -325,3 +325,55 @@ fn ct_ext_101_a_plain_dispatch_still_refuses_any_request() {
         )]
     );
 }
+
+/// A negotiated session with nothing in flight, and the provider's end of it.
+fn idle_session() -> (HostSession, UnixStream) {
+    let (host, mut prov) = UnixStream::pair().unwrap();
+    let t = std::thread::spawn(move || {
+        let hello = Hello {
+            release_digest: vec![5; 32],
+            families: vec![proto::FamilyOffer {
+                id: MGMT.to_owned(),
+                major: 1,
+                minor: 0,
+            }],
+            service_identity_ref: String::new(),
+            abi_min: 1,
+            abi_max: 1,
+            features_required: 0,
+            features_optional: 0,
+            extensions: Default::default(),
+        };
+        write_frame(&mut prov, FrameType::Hello, 0, 0, &hello.encode_to_vec()).unwrap();
+        let (h, _) = read_frame(&mut prov, frame::HELLO_MAX).unwrap();
+        assert_eq!(h.frame_type, FrameType::HelloAck);
+        prov
+    });
+    let s = HostSession::handshake(host, &expect(), Timeouts::default()).unwrap();
+    (s, t.join().unwrap())
+}
+
+/// KMS 2e (ii-a2): the agent's watch of an idle CP-023 session (the supervisor holds it exclusively, so nothing is in
+/// flight). ALLOW: nothing waiting is sound, again and again (the peek never consumes). DENY: end of file, and any
+/// byte the provider sends unasked, end the session; the stray frame is answered `SESSION_ERROR` protocol_violation,
+/// and a closed session stays closed.
+#[test]
+fn kms2e_ii_a2_idle_check_sees_end_of_file_and_unsolicited_frames_without_reading() {
+    let (mut s, prov) = idle_session();
+    s.idle_check().unwrap();
+    s.idle_check().unwrap();
+    drop(prov);
+    assert!(matches!(s.idle_check(), Err(ChannelError::Unavailable(_))));
+
+    let (mut s, mut prov) = idle_session();
+    s.idle_check().unwrap();
+    prov.write_all(&[0x4E]).unwrap();
+    assert!(matches!(s.idle_check(), Err(ChannelError::Unavailable(_))));
+    let (h, body) = read_frame(&mut prov, frame::DEFAULT_MAX_BODY).unwrap();
+    assert_eq!(h.frame_type, FrameType::SessionError);
+    assert_eq!(
+        SessionError::decode(body.as_slice()).unwrap().status,
+        "protocol_violation"
+    );
+    assert!(s.idle_check().is_err());
+}

@@ -42,6 +42,17 @@ pub const MAX_AUDIT_REF_BYTES: usize = 128;
 /// alone bounds it.
 pub const DEADLINE_NO_WALL_CLOCK: u64 = u64::MAX;
 
+/// The contract family these bodies belong to on `nvpv/1` (SEAM-16 §3.19.5, SEAM-17 §3.2.1): its ID and major.
+pub const FAMILY_ID: &str = "nv-stx.mgmt-handler.v1";
+/// [`FAMILY_ID`]'s major version.
+pub const FAMILY_MAJOR: u32 = 1;
+/// (KMS 2e (ii-a2)) The `DISPATCH` method of one routed request on [`FAMILY_ID`]: the body is a [`DispatchRequest`],
+/// the result a [`DispatchResponse`]. The only method the agent dispatches on this family.
+pub const METHOD_ROUTE: u16 = 1;
+/// The family's one host method, `0x0101` `metadata.dispatch` (SEAM-16 §3.19.5), as an `nvpv/1` method number; the
+/// SCC origin carries the same code ([`crate::scc::HOST_METHOD_METADATA_DISPATCH`]).
+pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;
+
 /// One dispatched management request, host → handler (`nvstx.mgmt.dispatch.v1.DispatchRequest`).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 #[prost(skip_debug)]

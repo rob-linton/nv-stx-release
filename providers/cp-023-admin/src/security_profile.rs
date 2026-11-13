@@ -40,6 +40,9 @@ use serde::Deserialize;
 /// The inner operation CP-019 serves for CP-023 (its only allowlist row for this origin).
 pub const INNER_OPERATION: &str = "metadata.namespace_security_profile.update";
 
+/// The route's operation (SEAM-17 registry row `PATCH /v1/namespaces/{namespace_id}/security-profile`).
+pub const OPERATION: &str = "namespaces.security_profile.update";
+
 /// The namespace a request names, from its `[tenant, namespace]` chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProfileTarget {

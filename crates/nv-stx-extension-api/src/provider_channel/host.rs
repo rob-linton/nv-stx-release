@@ -1196,6 +1196,43 @@ impl HostSession {
         })
     }
 
+    /// (KMS 2e (ii-a2)) Whether an idle session is still sound, judged without reading or blocking: a peek finds
+    /// nothing waiting. The caller holds the session exclusively, so no `DISPATCH` is open and the provider has nothing
+    /// to send; a waiting byte is a frame nobody asked for (a protocol violation, the session is closed with
+    /// `SESSION_ERROR`), and end of file means the provider went away. A session that already closed answers so too.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`] naming why the session is no longer usable.
+    pub fn idle_check(&mut self) -> Result<(), ChannelError> {
+        if self.closed {
+            return Err(unavailable("the session is closed"));
+        }
+        let mut b = [0u8; 1];
+        match rustix::net::recv(
+            &self.stream,
+            &mut b[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+        ) {
+            Err(rustix::io::Errno::AGAIN) => Ok(()),
+            Ok((0, _)) => {
+                self.closed = true;
+                Err(unavailable("the provider closed the session"))
+            }
+            Ok(_) => {
+                self.closed = true;
+                let why = "a frame on an idle session";
+                send_session_error(&mut self.stream, "protocol_violation", why);
+                Err(unavailable(format!(
+                    "the provider sent {why} (protocol violation)"
+                )))
+            }
+            Err(e) => {
+                self.closed = true;
+                Err(unavailable(format!("session peek failed: {e}")))
+            }
+        }
+    }
+
     /// The `HELLO` index of the accepted family `(id, major)`, if the session negotiated it.
     pub fn family_index(&self, id: &str, major: u32) -> Option<u16> {
         self.offered
