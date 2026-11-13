@@ -462,7 +462,8 @@
       "state": "implemented-unqualified",
       "operations": [
         "dev.sessions.create", "dev.sessions.list", "dev.sessions.get", "dev.sessions.start", "dev.sessions.stop",
-        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
+        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.readiness.get",
+        "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
         "dev.sessions.os_actions.create", "dev.sessions.os_actions.list", "dev.sessions.builds.create",
         "dev.sessions.builds.list", "dev.sessions.builds.get", "dev.sessions.builds.cancel",
         "dev.sessions.artifacts.create", "dev.sessions.artifacts.list", "dev.sessions.artifacts.get",

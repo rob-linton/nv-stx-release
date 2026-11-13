@@ -910,10 +910,19 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         listeners.push("agent.recovery.local".to_owned());
     }
     let as_of = host.wall(host.now_ms()).ok()?;
-    Some(
+    let mut body =
         discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
-            .with_count(installed),
-    )
+            .with_count(installed);
+    // WP-D1-04 task 3 (M3): `data` is the verdict the console channel's HELLO key 20.2 carries, from the agent's one
+    // data-stack sample (the role units up); not ready, or never sampled, keeps the empty host's answer
+    if host.data_stack.as_ref().and_then(|d| d.last()) == Some(true) {
+        body.data = discovery::DataReadiness {
+            ready: true,
+            state: "ready".to_owned(),
+            reasons: Vec::new(),
+        };
+    }
+    Some(body)
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.

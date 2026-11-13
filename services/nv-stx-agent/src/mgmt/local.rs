@@ -164,6 +164,9 @@ pub(crate) struct ClaimHost {
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
     pub(crate) console: Option<Arc<super::console::ConsoleHost>>,
+    /// WP-D1-04 task 3 (M3): the agent's data-stack state, the one the console channel's HELLO reports, so
+    /// `GET /v1/readiness` `data` gives the same verdict; none (unwired) keeps the empty-host answer.
+    pub(crate) data_stack: Option<Arc<super::data_stack::DataStack>>,
     /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
     /// attached, and the route answers 503.
     pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
@@ -309,6 +312,7 @@ impl ClaimHost {
                 cp006_export: super::observability_store::ExportStatus::default(),
                 devmode: None,
                 console: None,
+                data_stack: None,
                 broker: None,
                 authn: None,
                 log_dir: None,
@@ -364,6 +368,15 @@ impl ClaimHost {
         console: Option<Arc<super::console::ConsoleHost>>,
     ) -> Self {
         self.console = console;
+        self
+    }
+
+    /// The host with the agent's data-stack state (WP-D1-04 task 3, M3), shared with its console channel.
+    pub(crate) fn with_data_stack(
+        mut self,
+        data_stack: Option<Arc<super::data_stack::DataStack>>,
+    ) -> Self {
+        self.data_stack = data_stack;
         self
     }
 
