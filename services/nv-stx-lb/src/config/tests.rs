@@ -217,14 +217,21 @@ fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
     }
     // PRESERVE: absent is one lb per storage, the pool unchanged
     let c = parse_mapped(&file(values("share-absent"), ROLE)).expect("valid");
-    assert_eq!((c.lbs_per_storage, c.exec_sessions), (1, MAX_EXEC_SESSIONS));
+    assert_eq!(
+        (c.lbs_per_storage, c.exec_sessions),
+        (1, default_exec_sessions())
+    );
     // ALLOW: every share 1-7 is carried, with its pool
     for share in 1..=MAX_LBS_PER_STORAGE {
         let mut v = values(&format!("share-{share}"));
         v["lbs_per_storage"] = json!(share);
         let c = parse_mapped(&file(v, ROLE)).expect("lbs_per_storage 1-7");
         assert_eq!(c.lbs_per_storage, share);
-        assert_eq!(Some(c.exec_sessions), exec_sessions_for(share), "{share}");
+        assert_eq!(
+            Some(c.exec_sessions),
+            exec_sessions_for(share).map(|s| s.min(default_exec_sessions())),
+            "{share}"
+        );
     }
     // DENY: the refusal names the key and its range
     for share in [0, 8] {
@@ -1324,8 +1331,8 @@ fn product_config(
     let mut cfg = parse_mapped(&file(v, ROLE)).expect("harness: a valid product configuration");
     // the store's parse is `a_production_build_takes_the_endpoint_keys_all_or_none`'s; here its files are the world's
     cfg.identity_store = Some(store);
-    // harness: the acceptor serves one connection; a product build's own pool is MAX_EXEC_SESSIONS
-    assert_eq!(cfg.exec_sessions, MAX_EXEC_SESSIONS);
+    // harness: the acceptor serves one connection; a product build's own pool is this host's default
+    assert_eq!(cfg.exec_sessions, default_exec_sessions());
     cfg.exec_sessions = 1;
     (cfg, held, w)
 }
@@ -1841,7 +1848,46 @@ fn the_generic_host_profile_opens_48_exec_sessions_and_the_card_32() {
         MAX_EXEC_SESSIONS,
         if cfg!(feature = "generic") { 48 } else { 32 }
     );
-    // a product start opens the whole pool (absent lbs_per_storage: 1)
+    // a product start opens this host's default pool (absent lbs_per_storage: 1)
     let c = parse_mapped(&file(values("profile-pool"), ROLE)).expect("valid");
-    assert_eq!(c.exec_sessions, MAX_EXEC_SESSIONS);
+    assert_eq!(c.exec_sessions, default_exec_sessions());
+}
+
+/// q114 (Rob: "48 on big hosts only"; option text "Raise to 48 for large generic hosts; the BF3 card stays at 32"):
+/// the 48-session pool is a generic host's default only at or above the measured size class (aisf2, i8ge.24xlarge:
+/// 96 vCPU, 768 GiB); every smaller host and the card open 32.
+#[test]
+fn q114_only_a_big_generic_host_defaults_to_48_exec_sessions() {
+    let gib = 1024 * 1024;
+    // ALLOW: the measured class and above, on a generic build
+    for (cpus, mem_kib) in [
+        (96, 755 * gib),
+        (96, BIG_HOST_MIN_MEM_KIB),
+        (192, 1536 * gib),
+    ] {
+        assert!(host_is_big(cpus, mem_kib), "{cpus} CPUs, {mem_kib} KiB");
+        assert_eq!(exec_sessions_default(true, host_is_big(cpus, mem_kib)), 48);
+    }
+    // DENY: a smaller generic host (fewer CPUs, less memory, either one short, or unreadable as 0) keeps 32
+    for (cpus, mem_kib) in [
+        (72, 576 * gib),
+        (64, 512 * gib),
+        (95, 768 * gib),
+        (96, BIG_HOST_MIN_MEM_KIB - 1),
+        (0, 0),
+        (96, 0),
+        (0, 768 * gib),
+    ] {
+        assert!(!host_is_big(cpus, mem_kib), "{cpus} CPUs, {mem_kib} KiB");
+        assert_eq!(exec_sessions_default(true, host_is_big(cpus, mem_kib)), 32);
+    }
+    // DENY: the card's build never takes 48, however big the host reads
+    assert_eq!(exec_sessions_default(false, true), 32);
+    assert_eq!(exec_sessions_default(false, false), 32);
+    // the default never exceeds the build's ceiling (the bed key's range)
+    assert!(default_exec_sessions() <= MAX_EXEC_SESSIONS);
+    assert!(matches!(default_exec_sessions(), 32 | 48));
+    if !GENERIC_HOST {
+        assert_eq!(default_exec_sessions(), 32);
+    }
 }

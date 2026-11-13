@@ -71,6 +71,7 @@ where
                 &req.principal,
                 BucketSel::Id(l.bucket),
                 &authority,
+                "s3:ListBucket",
             )
             .await
             .inspect_err(integrity)?;

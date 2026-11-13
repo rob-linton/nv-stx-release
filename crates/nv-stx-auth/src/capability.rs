@@ -1151,6 +1151,13 @@ pub enum BucketAdminTarget {
     /// the SID and a listing's cursor are the request's, which storage takes from the `Dispatch` target after this
     /// token verified, and CP-019 resolves them only inside the binding's namespace (an `IdentityAdmin` scope).
     IdentityAdmin,
+    /// (S4.7, WP-D3-07, pilot allocation: wire tag 5, no payload; the SEAM-14 §3.15 row is owed in the docs PR) One of
+    /// the three namespace folder-security operations (69-71, the binding's operation says which) on the binding's
+    /// namespace FolderSecurity and SecurityDescriptor records (§3.14). Like `IdentityAdmin` it names nothing but the
+    /// namespace: the bucket name, the exact prefix and the descriptor bytes are the request's, which storage takes from
+    /// the `Dispatch` target after this token verified, and CP-019 resolves them only inside the binding's namespace (a
+    /// `FolderSecurityAdmin` scope).
+    FolderSecurity,
 }
 
 impl core::fmt::Debug for BucketAdminTarget {
@@ -1161,6 +1168,7 @@ impl core::fmt::Debug for BucketAdminTarget {
             Self::Delete { bucket } => f.debug_tuple("Delete").field(bucket).finish(),
             Self::CreatePrincipal => f.write_str("CreatePrincipal"),
             Self::IdentityAdmin => f.write_str("IdentityAdmin"),
+            Self::FolderSecurity => f.write_str("FolderSecurity"),
         }
     }
 }
@@ -1206,6 +1214,7 @@ impl BucketAdminBinding {
             }
             BucketAdminTarget::CreatePrincipal => w.u8(3),
             BucketAdminTarget::IdentityAdmin => w.u8(4),
+            BucketAdminTarget::FolderSecurity => w.u8(5),
         }
         self.operation.encode(w);
         self.worker.encode(w);
@@ -1233,6 +1242,7 @@ impl BucketAdminBinding {
             },
             3 => BucketAdminTarget::CreatePrincipal,
             4 => BucketAdminTarget::IdentityAdmin,
+            5 => BucketAdminTarget::FolderSecurity,
             _ => return Err(invalid()),
         };
         Ok(Self {
