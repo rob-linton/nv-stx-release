@@ -533,6 +533,11 @@ pub(crate) struct Store {
     warned_pending: Option<(ReserveTier, ReserveTier)>,
     /// Whether [`Store::audit_status`] was `FullNoExporter` when last observed (one warn on entry, one on exit).
     full_no_exporter: bool,
+    /// The node's armed failpoints (S2.13; SEAM-17 §3.18.6), which the two `mgt.journal.*` points of
+    /// [`Store::append_class`] consult. Compiled only with `dev-failpoints`; `None` until the agent hands the
+    /// development-mode state's registry over ([`Store::set_failpoints`]).
+    #[cfg(feature = "dev-failpoints")]
+    failpoints: Option<std::sync::Arc<crate::mgmt::console::faults::FaultRegistry>>,
 }
 
 /// The `tel.audit.reserve_tier_changed` details of a decoded event of that kind, else `None`.
@@ -1115,6 +1120,8 @@ impl Store {
             announced: ReserveTier::Normal,
             warned_pending: None,
             full_no_exporter: false,
+            #[cfg(feature = "dev-failpoints")]
+            failpoints: None,
         };
         // SEAM-19 INV-DEP-09: Phase A classifies read-only; Phase B acts only for rules 0-4, each step crash-safe, and
         // re-classifies after an action until the directories are in rule 0 or 1 (plan §8.19.3)
@@ -1535,9 +1542,16 @@ impl Store {
                 .write_all(&bytes)
                 .and_then(|()| Err(io::Error::other("failpoint: EIO on the batch's fdatasync")))
         } else {
-            seg.file
-                .write_all(&bytes)
-                .and_then(|()| seg.file.sync_data())
+            seg.file.write_all(&bytes).and_then(|()| {
+                // Per SEAM-17 §3.18.6 (S2.13): `mgt.journal.after_append_before_fsync`, compiled only with
+                // `dev-failpoints`; an injected error is a failed fdatasync (the batch's outcome unknown, read-only)
+                #[cfg(feature = "dev-failpoints")]
+                crate::mgmt::console::faults::journal_point(
+                    self.failpoints.as_deref(),
+                    crate::mgmt::console::faults::MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                )?;
+                seg.file.sync_data()
+            })
         };
         if let Err(e) = written {
             self.read_only = Some(ReadOnlyReason::AfterIoError);
@@ -1555,7 +1569,28 @@ impl Store {
         self.announced = announced_after(&frames, &self.node_id, self.announced);
         self.frames.extend(frames);
         self.observe();
+        // Per SEAM-17 §3.18.6 (S2.13): `mgt.journal.after_persist_before_reply`, compiled only with `dev-failpoints`. The
+        // batch is durable and committed here; an injected error is the lost reply of a durable write: `Io`, outcome
+        // unknown, and the store read-only from here on, as every `Io` leaves it (the caller reconciles by identity)
+        #[cfg(feature = "dev-failpoints")]
+        if let Err(e) = crate::mgmt::console::faults::journal_point(
+            self.failpoints.as_deref(),
+            crate::mgmt::console::faults::MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+        ) {
+            self.read_only = Some(ReadOnlyReason::AfterIoError);
+            return Err(PersistError::Io(e));
+        }
         Ok(last)
+    }
+
+    /// Hands the development-mode state's armed-failpoint registry to the two `mgt.journal.*` points (S2.13; only in a
+    /// `dev-failpoints` build, where the agent calls it once at start).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn set_failpoints(
+        &mut self,
+        registry: std::sync::Arc<crate::mgmt::console::faults::FaultRegistry>,
+    ) {
+        self.failpoints = Some(registry);
     }
 
     /// Whether a batch leaving the shares at `journal` and `audit` bytes fits its class. An audit part that does not
