@@ -397,7 +397,7 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
     let gate = at(
-        "one_sync_membership(\n            self.host.source.window_source().map(|(holders, _)| holders),\n            self.host.reclaim.live().has_remote(),",
+        "one_sync_membership(\n            holders,\n            self.host.reclaim.live().has_remote()\n                && holders.is_some_and(|n| {\n                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)",
     );
     assert!(
         at("self.host.data.get()?") < gate,

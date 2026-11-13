@@ -1962,6 +1962,27 @@ pub(crate) fn cross_node_barrier_within(
     }
 }
 
+/// q79 C10 (XO must-fix (1)): whether every one of the bed's `holders` storage nodes advertises CP-017's cross-node
+/// barrier in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). `false`
+/// without a window of this node's own, or on a product start, which keeps none (fail closed: two-sync).
+pub(crate) fn holders_advertise_barrier(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    holders: usize,
+) -> bool {
+    #[cfg(feature = "bed-config-source")]
+    {
+        ack.window
+            .get()
+            .is_some_and(|w| w.holders_advertise(scope, holders))
+    }
+    #[cfg(not(feature = "bed-config-source"))]
+    {
+        let _ = (ack, scope, holders);
+        false
+    }
+}
+
 /// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
 /// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
 /// window row read). `own` is this node's service identity, never its window: a node with no window of its own

@@ -10464,6 +10464,7 @@ mod bed_rerun {
                             buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
                             epoch: 1,
                             seen: 0,
+                            features: 0,
                         },
                     )
                     .unwrap();

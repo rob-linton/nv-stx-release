@@ -5791,11 +5791,16 @@ impl<S: ExecSource> SessionExec<S> {
             }
         };
         // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE): one storage node answers a Complete one-sync, several
-        // only under CP-017's cross-node barrier (C8d); none, unknown, or several without it take two-sync, decided
-        // before anything is written
+        // only under CP-017's cross-node barrier (C8d), installed here AND advertised by every holder's fresh window row
+        // (XO must-fix (1): a peer on an older build, or one rolled back, has no barrier); none, unknown, or several
+        // without it take two-sync, decided before anything is written
+        let holders = self.host.source.window_source().map(|(holders, _)| holders);
         if !super::complete_sync::one_sync_membership(
-            self.host.source.window_source().map(|(holders, _)| holders),
-            self.host.reclaim.live().has_remote(),
+            holders,
+            self.host.reclaim.live().has_remote()
+                && holders.is_some_and(|n| {
+                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)
+                }),
         ) {
             ack.fell_back();
             return two_sync();
