@@ -1,7 +1,7 @@
 //! SEAM-17 §3.2 "MGT operation codes" (0.16), checked: one `audit_code` names one operation, wherever it is assigned.
 //!
 //! A code reaches an audit record from two places: a row of `schemas/openapi/route-registry.v1.json` (`audit_code`),
-//! and an `ACTION_*: u32` constant in a service (console routes, non-route agent actions). Two pending PRs once took
+//! and an action constant in a service (`ACTION_<OP>` or `AUDIT_<OP>_ACTION`, u16 or u32) (console routes, non-route agent actions). Two pending PRs once took
 //! code 91 for different operations, one as a registry row and one as console constants; neither side's checks could
 //! see the other. [`CODES`] is the one list of assigned codes: each appears once, with its operation's name. A new code
 //! is a row here, so two PRs that take the same code for different operations conflict here, and this crate's test
@@ -12,7 +12,7 @@
 //! - every code and every operation name in [`CODES`] appears once;
 //! - every registry row's `audit_code` is in [`CODES`] under that row's operation, except the rows of an intended
 //!   family ([`ROUTE_FAMILIES`]): several routes of one audited operation sharing its code;
-//! - every `const ACTION_*: u32 = N` under `services/*/src` and `crates/*/src` is a code in [`CODES`].
+//! - every action constant under `services/*/src` and `crates/*/src` is a code in [`CODES`].
 
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +51,7 @@ pub const CODES: &[(u32, &str)] = &[
     (29, "console.device_groups.change"),
     (34, "console.package_sources.change"),
     (36, "console.package_cache.evict"),
+    (37, "console.package.import"),
     (38, "local.recovery.policy.update"),
     (39, "system.accounts.create"),
     (40, "system.accounts.disable"),
@@ -171,9 +172,12 @@ pub fn registry_rows(root: &Path) -> Result<Vec<(u32, String)>> {
         .collect())
 }
 
-/// Every `const ACTION_*: u32 = N` under `services/*/src` and `crates/*/src` of `root`.
+/// Every action constant (`ACTION_<OP>` or `AUDIT_<OP>_ACTION`, u16 or u32) under `services/*/src` and `crates/*/src` of `root`.
 pub fn action_consts(root: &Path) -> Result<Vec<(u32, String)>> {
-    let re = regex::Regex::new(r"const (ACTION_[A-Z0-9_]+): *u32 *= *(\d+)")?;
+    // Both naming styles on main: `ACTION_<OP>` (agent, console) and `AUDIT_<OP>_ACTION` (console), u16 or u32.
+    let re = regex::Regex::new(
+        r"const ((?:AUDIT_[A-Z0-9_]+_)?ACTION(?:_[A-Z0-9_]+)?): *u(?:16|32) *= *(\d+)",
+    )?;
     let mut out = vec![];
     let mut stack: Vec<_> = ["services", "crates"]
         .iter()
