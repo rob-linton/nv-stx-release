@@ -13,6 +13,8 @@ Usage: builder_qualify.py OUT_LOG [--jobs N] [--timeout-s S] [--keep-running] [-
 import argparse
 import hashlib
 import io
+import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -100,7 +102,68 @@ def main():
     out = "\n".join(header) + "\n\n" + r.stdout.decode(errors="replace")
     Path(a.out_log).write_text(out)
     print(f"builder_qualify: exit {r.returncode}; log {a.out_log}")
+    rec = record(ob.store_dir(None), bid, head, clean_tree(), a.measure, int(a.fuzz_seconds), r.returncode, out)
+    print(verdict_line(rec))
     return r.returncode
+
+
+SUMMARY_RE = re.compile(r"^host=\S+ steps=([0-9]+) unexpected=([0-9]+)$", re.M)
+
+
+def clean_tree():
+    """True when the uploaded shim files are the commit's own (no uncommitted or untracked change under them)."""
+    r = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=all", "--",
+                        "native/nvidia-shim", "native/include"], capture_output=True, text=True)
+    return r.returncode == 0 and not r.stdout.strip()
+
+
+def record(store, bid, head, clean, measure, fuzz_seconds, exit_status, log_text):
+    """Writes <store>/qualify/<bid>/{qualify.log,runner-summary.json}: the record the build train reads to accept a
+    `QUALIFY VERDICT=PASS` line (merge_queue.qualify_record_problem; S0.2, XO ruling of 13 Nov 2026). The outcome is
+    pass only for a clean tree, a full (non-measurement) run of at least 600 s of fuzzing per target, exit 0 and
+    qualify.sh's own summary line with zero unexpected results; NO DATA when the summary line is missing."""
+    d = Path(store) / "qualify" / bid
+    d.mkdir(parents=True, exist_ok=True)
+    log = log_text.encode()
+    (d / "qualify.log").write_bytes(log)
+    m = list(SUMMARY_RE.finditer(log_text))
+    steps, unexpected = (int(m[-1].group(1)), int(m[-1].group(2))) if m else (None, None)
+    if steps is None:
+        outcome = "nodata"
+    elif clean and not measure and fuzz_seconds >= 600 and exit_status == 0 and unexpected == 0 and steps > 0:
+        outcome = "pass"
+    else:
+        outcome = "fail"
+    rec = {"build_id": bid, "revision": head, "clean": bool(clean), "measure": bool(measure),
+           "fuzz_seconds": int(fuzz_seconds), "exit": exit_status, "steps": steps, "unexpected": unexpected,
+           "outcome": outcome, "log_sha256": hashlib.sha256(log).hexdigest(), "native_sdk": native_sdk(log_text)}
+    (d / "runner-summary.json").write_text(json.dumps(rec, indent=2) + "\n")
+    return rec
+
+
+PIN_LINE_RE = re.compile(r"^(doca|cuobj|nixl|ucx) *= .*$", re.M)  # qualify.sh echoes vendor-pins.toml's pin lines
+TOOL_LINE_RE = re.compile(r"^(cmake version .*|g\+\+ .*|.*clang version .*)$", re.M)  # its harness-health versions
+VENDOR_PINS = REPO / "native/nvidia-shim/vendor-pins.toml"
+
+
+def native_sdk(log_text, pins=VENDOR_PINS):
+    """The build record's `native_sdk` for a shim qualification (schemas/workspace/build-record.v1.schema.json; S0.2,
+    XO ruling of 13 Nov 2026): the vendor pin file it ran against (sha256 of the committed file: the tree is clean
+    for any PASS) and the pin and toolchain lines the builder itself printed. Absent values stay absent, never guessed."""
+    try:
+        pins_sha = hashlib.sha256(Path(pins).read_bytes()).hexdigest()
+    except OSError:
+        pins_sha = None
+    return {"vendor_pins": str(Path(pins).relative_to(REPO)) if Path(pins).is_relative_to(REPO) else str(pins),
+            "vendor_pins_sha256": pins_sha,
+            "pins": sorted(set(m.group(0).strip() for m in PIN_LINE_RE.finditer(log_text))),
+            "toolchain": [m.group(0).strip() for m in TOOL_LINE_RE.finditer(log_text)][:3]}
+
+
+def verdict_line(rec):
+    """The line a lane posts on its PR; only PASS is accepted by the train, and only with this record behind it."""
+    v = {"pass": "PASS", "fail": "FAIL", "nodata": "NO_DATA"}[rec["outcome"]]
+    return f"QUALIFY VERDICT={v} rev={rec['revision']} build={rec['build_id']}"
 
 
 if __name__ == "__main__":
