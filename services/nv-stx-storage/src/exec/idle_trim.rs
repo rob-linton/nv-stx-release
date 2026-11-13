@@ -1,8 +1,8 @@
 //! S6.27 (operator decision of 13 November 2026, NOSTROMO-q116, "idle malloc_trim"): once the exec server has served
 //! no `Dispatch` for `idle_trim_after_s` seconds, storage calls `malloc_trim(0)` once, so glibc returns the free arena
 //! memory a PUT burst left behind (with `put_zero_copy` on, about 1 GiB after a 64 MiB PUT c32 burst; one trim at idle
-//! took VmRSS from 1840 to 217 MiB, evidence PR #2139). The next `Dispatch` re-arms it. Off (0) by default until an
-//! A/B decides (`config::IDLE_TRIM_AFTER_S_KEY`).
+//! took VmRSS from 1840 to 217 MiB, evidence PR #2139). The next `Dispatch` re-arms it. On by default after 60 s
+//! (operator ruling q118, 13 November 2026); 0 is off (`config::IDLE_TRIM_AFTER_S_KEY`).
 //!
 //! The request path pays only atomics: a `Dispatch` bumps two relaxed counters as it starts ([`Activity::begin`]) and
 //! one as it ends ([`Busy`]'s drop); no clock, lock, allocation or log. A watcher thread reads them once a [`TICK`]
@@ -124,7 +124,8 @@ pub(crate) fn start(after_s: u32) -> Option<Arc<Activity>> {
         );
         return None;
     }
-    tracing::warn!(
+    // INFO, not WARN: on by default since q118 (60 s), so every start says it
+    tracing::info!(
         key = crate::config::IDLE_TRIM_AFTER_S_KEY,
         idle_after_s = after_s,
         "exec: storage calls malloc_trim once after each idle period (S6.27 q116)"

@@ -1160,15 +1160,19 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
-/// S6.27 (operator decision q116, 13 November 2026, "idle malloc_trim"): `idle_trim_after_s` is 0 (off) when absent,
-/// so a start without it never trims (the default changes only after an A/B). ALLOW: 0, 1, 30 and the bound 3600 load
-/// as given. DENY: 3601, a negative number, 2^32, a string and a boolean refuse the start (exit 78), never clamped or
-/// read as off.
+/// S6.27 (operator decision q116, 13 November 2026, "idle malloc_trim"; ruling q118): `idle_trim_after_s` is 60 (on)
+/// when absent, so a start without it trims once after each 60 s idle period. ALLOW: 0 (off), 1, 30 and the bound 3600
+/// load as given. DENY: 3601, a negative number, 2^32, a string and a boolean refuse the start (exit 78), never clamped
+/// or read as the default.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627_idle_trim_after_s_is_off_by_default_and_bounded() {
+fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
     let d = parse_t(&file(values("itrim-default"), ROLE)).expect("the default config starts");
-    assert_eq!(d.idle_trim_after_s, 0, "the idle trim must default off");
+    assert_eq!(
+        (d.idle_trim_after_s, DEFAULT_IDLE_TRIM_AFTER_S),
+        (60, 60),
+        "the idle trim must default on at 60 s (q118)"
+    );
     for ok in [0u32, 1, 30, MAX_IDLE_TRIM_AFTER_S] {
         let mut v = values("itrim-set");
         v[IDLE_TRIM_AFTER_S_KEY] = json!(ok);

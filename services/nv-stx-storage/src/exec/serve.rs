@@ -1654,7 +1654,8 @@ impl<S: ExecSource> ExecHost<S> {
     }
 
     /// S6.27 (operator decision q116, `idle_trim_after_s`): after `after_s` seconds with no `Dispatch`, storage calls
-    /// `malloc_trim(0)` once per idle period (`idle_trim::start`); 0 (the default) changes nothing.
+    /// `malloc_trim(0)` once per idle period (`idle_trim::start`); 0 changes nothing (the builder's own default; the
+    /// config's is 60 s, q118).
     pub(crate) fn with_idle_trim(mut self, after_s: u32) -> Self {
         self.idle = super::idle_trim::start(after_s);
         self
