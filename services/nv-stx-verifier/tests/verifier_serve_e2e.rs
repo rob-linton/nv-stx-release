@@ -22,8 +22,15 @@
 //! the published member key and installs in a `RevocationView`; `WatchRevocations` sends a heartbeat, then the delta of
 //! the next admission. DENY: after a second `kms` admission of the same node, `RevocationView::verify_decision` refuses
 //! the first decision with `ID_ADMISSION_REVOKED` (PRESERVE: the second verifies); a feed no current member key signed;
-//! a delta whose base is not the held generation; the feed on the `MK` session. An unknown or reserved subject code is
-//! the identity unit test `an_unknown_or_unsupported_subject_is_refused_never_skipped` (this server never emits one).
+//! a delta whose base is not the held generation. An unknown or reserved subject code is the identity unit test
+//! `an_unknown_or_unsupported_subject_is_refused_never_skipped` (this server never emits one).
+//!
+//! S4.17 (XO rulings, 13 November 2026): an associated, unrevoked node's `MK` session reads the feed. ALLOW: the
+//! card's snapshot installs in a view and a watch answers member-signed; so do the verifier's own node's, associated
+//! but never admitted (association alone opens the feed); a renewal keeps the node's one device lineage. DENY: an
+//! unassociated `MK` gets no session (a feed read included); an associated `MK` calling `RequestServiceAdmission`. An
+//! `MK` revoked by node or by device lineage is the serve unit test
+//! `s4_17_an_mk_reads_the_feed_only_for_an_associated_unrevoked_node` (no route revokes a node or a lineage yet).
 //!
 //! `serve` exists only with the feature `dev-host-verifier` (operator ruling q74 (c)), so this file is compiled only
 //! there: `cargo test -p nv-stx-verifier --features dev-host-verifier`, or ci's `--all-features` feature-package step.
@@ -370,6 +377,18 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         // PRESERVE: the connection still serves its own node after the refusals.
         let fresh = call(&mut s, 5, &open(card.node_bytes())).await.unwrap();
         assert!(matches!(fresh, Message::Challenge(_)), "{fresh:?}");
+        // S4.17: a renewal stays in the node's one device lineage (§3.10 key 3) at a higher generation, the lineage
+        // the MK feed gate checks.
+        let Message::Decision(renewed) = call(&mut s, 6, &bundle(&card, &fresh)).await.unwrap()
+        else {
+            panic!("expected the renewed decision");
+        };
+        let rv = verify_decision(&renewed.decision, &ctx).expect("the renewal verifies");
+        assert_eq!(
+            rv.decision.common.admission_id,
+            v.decision.common.admission_id
+        );
+        assert!(rv.decision.common.generation > v.decision.common.generation);
 
         // DENY: the verifier's own node is never admitted by its own signer (INV-ID-41), and no decision bytes leave.
         let mut h = connect(&run, &root, &host).await.unwrap();
@@ -377,12 +396,16 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         let hr = call(&mut h, 2, &bundle(&host, &hc)).await.unwrap();
         assert_eq!(refusal_code(&hr), "ID_SELF_APPROVAL_FORBIDDEN");
 
-        // DENY: an MK with no association completes no call (the server refuses its certificate).
-        let refused = match connect(&run, &root, &stranger).await {
-            Err(_) => true,
-            Ok(mut x) => call(&mut x, 1, &open(stranger.node_bytes())).await.is_err(),
-        };
-        assert!(refused, "an unassociated MK must not be served");
+        // DENY: an MK with no association gets no session (the server refuses its certificate at the handshake): no
+        // call is answered, a challenge or (S4.17) a feed read alike.
+        let snapshot0 = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+        for m in [open(stranger.node_bytes()), snapshot0] {
+            let refused = match connect(&run, &root, &stranger).await {
+                Err(_) => true,
+                Ok(mut x) => call(&mut x, 1, &m).await.is_err(),
+            };
+            assert!(refused, "an unassociated MK must not get a session: {m:?}");
+        }
 
         // ---- Slice 2: RequestServiceAdmission (SEAM-13 §3.12; XO ruling (i): only the card's agent leaf calls it).
         let device_id = v.decision.common.admission_id;
@@ -631,11 +654,37 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             FeedError::UnknownSigner
         );
         assert_eq!(v3.generation(), None, "a refused feed installs nothing");
-        // DENY: the MK session may not read the feed (INV-ID-44: it may only open challenges and submit evidence).
-        let r = call(&mut s, 9, &snapshot).await.unwrap();
+        // ---- S4.17 (XO rulings, 13 November 2026): an associated, unrevoked node's MK session reads the feed, and only
+        // the feed beyond its challenge calls. ALLOW: the card gets the member-signed snapshot, which installs in a
+        // consumer's view at the current generation, and a watch on a second MK session answers.
+        let mk_snap = feed_of(call(&mut s, 9, &snapshot).await.unwrap());
+        let mut mv = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        assert_eq!(mv.apply(&mk_snap, &members).unwrap(), g2);
+        let mut mw = connect(&run, &root, &card).await.unwrap();
+        mw.write_all(&encode_frame(10, &watch).unwrap())
+            .await
+            .unwrap();
+        mw.flush().await.unwrap();
+        let wf = next_feed(&mut mw, 10).await;
+        verify_feed(&wf, &members).expect("the watch on an associated MK session is member-signed");
+        // DENY: an associated MK calling a method off the allowlist (RequestServiceAdmission).
+        let r = call(&mut s, 11, &ask(&ServiceKey::new(), kms, kms, &d.decision))
+            .await
+            .unwrap();
         assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
-        let r = call(&mut s, 10, &watch).await.unwrap();
-        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+        // ALLOW: association alone opens the feed. The verifier's own node is associated but holds no device decision
+        // (its own signer can never admit it, refused above), and its MK reads the member-signed snapshot and a watch.
+        let mut h = connect(&run, &root, &host).await.unwrap();
+        let hs = feed_of(call(&mut h, 1, &snapshot).await.unwrap());
+        let mut hv = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        assert_eq!(hv.apply(&hs, &members).unwrap(), g2);
+        h.write_all(&encode_frame(2, &watch).unwrap())
+            .await
+            .unwrap();
+        h.flush().await.unwrap();
+        let hw = next_feed(&mut h, 2).await;
+        verify_feed(&hw, &members)
+            .expect("the watch on a never-admitted associated MK is member-signed");
 
         // ---- S4.17 (a1), XO ruling (2): the lb's and storage's `svc` leaves read the feed, and only the feed; so does
         // the kms's (SEAM-13 §2 "nv-stx-kms", SEAM-12 E-19; WP-D3-14 task 6 slice 3c, the KmsAdmin signer check).

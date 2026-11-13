@@ -939,6 +939,7 @@ fn with_data_io(
         write_dontneed = io.write_dontneed,
         direct_min_bytes = io.direct_min_bytes,
         write_direct = io.write_direct,
+        zero_ahead = io.zero_ahead,
         "storage data I/O mode"
     );
     lc.with_data_io(io)

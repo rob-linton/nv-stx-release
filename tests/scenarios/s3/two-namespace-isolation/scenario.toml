@@ -1,0 +1,99 @@
+# Two tenants, one namespace each, the same bucket name and the same key (WP-D3-01 task 3; the pattern of CT-MD-09,
+# CT-S3-34 and CT-PF-15). Format: tests/scenarios/src/scenario/mod.rs. Actor `a` is tenant A's namespace endpoint and
+# credential, `b` tenant B's; both name the same bucket. The namespace comes only from the endpoint, confirmed by the
+# credential: a credential sent to the other namespace's endpoint is refused as a key that exists nowhere, 403
+# InvalidAccessKeyId (INV-S3-01, INV-S3-03; what main's lb answers: CT-S3-50,
+# services/nv-stx-lb/src/pipeline/tests.rs `ct_s3_50_a_key_of_another_namespace_renders_as_an_unknown_key`).
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "s3"
+name    = "two-namespace-isolation"
+seed    = 20261113
+purpose = "Two tenants' namespaces each hold the same bucket and key with different bytes; each reads only its own, a credential sent to the other namespace's endpoint is refused, and a delete in one leaves the other intact."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/s3/two-namespace-isolation/object-1"
+size  = 65536
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/s3/two-namespace-isolation/object-1"
+size  = 65536
+
+[[step]]
+actor  = "a"
+id     = "a-own"
+op     = "get"
+key    = "scenarios/s3/two-namespace-isolation/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-own"
+op     = "get"
+key    = "scenarios/s3/two-namespace-isolation/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor = "a"
+op    = "list"
+key   = "scenarios/s3/two-namespace-isolation/"
+
+# a's credential on b's endpoint: the credential's namespace is not the endpoint's (INV-S3-03)
+[[step]]
+actor    = "a"
+via      = "b"
+id       = "a-cred-on-b"
+op       = "get"
+key      = "scenarios/s3/two-namespace-isolation/object-1"
+expect   = { status = 403 }
+negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+[[step]]
+actor    = "b"
+via      = "a"
+id       = "b-cred-on-a"
+op       = "get"
+key      = "scenarios/s3/two-namespace-isolation/object-1"
+expect   = { status = 403 }
+negative = { paired_positive = "b-own", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidAccessKeyId", falsified_by = "known-invalid" }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-isolation/object-1"
+expect = { status = 204 }
+
+[[step]]
+actor  = "a"
+id     = "a-after"
+op     = "get"
+key    = "scenarios/s3/two-namespace-isolation/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor    = "b"
+id       = "b-after"
+op       = "get"
+key      = "scenarios/s3/two-namespace-isolation/object-1"
+expect   = { status = 404 }
+negative = { paired_positive = "b-own", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-isolation/object-1"
+expect = { status = 204 }
