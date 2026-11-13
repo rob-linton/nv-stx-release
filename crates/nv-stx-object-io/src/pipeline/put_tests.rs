@@ -178,6 +178,11 @@ mod zero_copy_tests;
 #[path = "put_defer_last_tests.rs"]
 mod defer_last_tests;
 
+// q79 C2: chunked bodies held as a chain (CHUNK_LINK link records, the final record held with the chain's tail)
+#[cfg(feature = "object-meta")]
+#[path = "put_chain_tests.rs"]
+mod chain_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
