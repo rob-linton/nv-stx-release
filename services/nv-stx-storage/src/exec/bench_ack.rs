@@ -2026,6 +2026,11 @@ pub(crate) struct JobComplete {
     pub(crate) root_page: Vec<u8>,
     /// The assembled object's length.
     pub(crate) logical_length: u64,
+    /// q79 C8a (nv-stx's SEAM-05 ruling (iii)): this process's hold of the answered, unpublished Complete, taken before
+    /// its plan pinned the parts and released when the job is dropped (published, given up or failed): CP-017's kind 7
+    /// and kind 8 for the upload wait meanwhile, since the pinned ASSEMBLY is not in metadata until the publication.
+    /// `None` for a replayed Complete (the replay publishes or quarantines it before the reclaimer starts).
+    pub(crate) pending: Option<Arc<nv_stx_object_io::pipeline::reclaim::CompleteHold>>,
 }
 
 /// q87 MP1: the part a [`Job`] commits.
