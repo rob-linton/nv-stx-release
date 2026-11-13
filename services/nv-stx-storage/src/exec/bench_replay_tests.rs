@@ -1122,6 +1122,8 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
+                chunks: job.chunks.clone(),
+                staged_event_id: job.staged_event_id,
                 part: job.part.clone(),
                 complete: job.complete.clone(),
             }));

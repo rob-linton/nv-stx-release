@@ -6118,6 +6118,195 @@ mod bed_rerun {
                 }
             }
 
+            /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
+            /// of 40 records (16-byte records, a 640-byte body in the admission vectors' range) through the REAL
+            /// `route_put_with` and the REAL publication port (`MdPublisher` over the in-memory store) is held as a
+            /// chain and answered one-sync. ALLOW: its final record carries OBJECT_META v6 (chain of 3 chunks, the final
+            /// chunk's 7 earlier records listed); the background publication publishes ONE version chunked under the
+            /// identities minted at admit (the v6's final chunk manifest is a staged page), with an answered kind-6
+            /// handoff and no kind 4. DENY: with the key off the same body takes two-sync (no mark, published before
+            /// the answer).
+            #[test]
+            fn q79_c4_a_chained_body_is_answered_one_sync_and_published_chunked() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectVersion, PublicationMarker,
+                };
+                use nv_stx_metadata::records::record_directory::ManifestPageBody;
+                use nv_stx_object_io::pipeline::gc_handoff::Handoff;
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 640;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let md5 = vec![0x3D; 16];
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let policy = || {
+                    let mut m = bed_view::store(BucketState::Active);
+                    let key = bucket_key.encode_in(&ns(A)).unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    m.insert(key, value);
+                    m
+                };
+                let seed = |md: &Outbox| {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                };
+                for on in [true, false] {
+                    let md = Arc::new(Outbox::default());
+                    seed(&md);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(on);
+                    let b = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let mut p = permit(LEN as u64, sha.clone(), md5.clone(), Vec::new());
+                    sign_permit(&mut p, &permit_key()).unwrap();
+                    let mut s = Script::default();
+                    s.inbox.extend([
+                        window(&body, crc32c(&body)),
+                        ev(Event::StreamEnd(px::StreamEnd {
+                            total_len: LEN as u64,
+                        })),
+                        ev(Event::FinalValidationPermit(p)),
+                    ]);
+                    let store = MemStore::default();
+                    let (r, log) = captured_log(|| {
+                        serve_bench_wired(
+                            &mut s,
+                            &*md,
+                            Some(b),
+                            &rt,
+                            limits,
+                            policy(),
+                            |t| t.declared_len = Some(LEN as u64),
+                            |_| Wiring {
+                                store: &store,
+                                scope: store_scope(),
+                                stripe: None,
+                                ec: None,
+                            },
+                        )
+                    });
+                    let c = r.unwrap_or_else(|f| {
+                        panic!("on {on}: {:?} {}; log: {log}", f.status, f.error.code())
+                    });
+                    let o = committed_put(&c).clone();
+                    assert_eq!(o.commit_id, vec![0xC1; 16], "on {on}");
+                    let written = store.written.lock().unwrap().clone();
+                    assert_eq!(written.len(), 40, "on {on}: every record written");
+                    let metas = store.metas.lock().unwrap().clone();
+                    if on {
+                        assert!(ack.wait_bucket(bucket, READ_BARRIER));
+                        assert_eq!(
+                            ack.counts(),
+                            (1, 0),
+                            "answered early, published in the background"
+                        );
+                        assert_eq!(metas.len(), 1, "one carrier");
+                        let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                        let chain = m.chain.clone().expect("a v6 carrier");
+                        assert_eq!(chain.chunks, 3);
+                        assert_eq!(m.earlier.len(), 7, "the final chunk's earlier records");
+                        assert_eq!(m.logical_length, LEN as u64);
+                        let pages = md.mem.rows_of::<ManifestPageBody>();
+                        assert!(
+                            pages.len() >= 3,
+                            "three staged chunk pages (and the version's root): {}",
+                            pages.len()
+                        );
+                        let handoffs: Vec<Handoff> = md
+                            .mem
+                            .rows_of::<OutboxEvent>()
+                            .into_iter()
+                            .filter(|e| {
+                                e.r#type
+                                    == event_type(nv_stx_metadata::outbox::EventClass::GcHandoff)
+                            })
+                            .filter_map(|e| Handoff::decode(&e.data))
+                            .collect();
+                        assert!(
+                            handoffs.iter().any(|h| matches!(
+                                h,
+                                Handoff::AnsweredStagedChunks { chunks, .. }
+                                    if chunks.len() == 3
+                                        && chunks[2].as_bytes() == &chain.final_manifest_id
+                            )),
+                            "the answered kind-6 handoff names the admit identities: {handoffs:?}"
+                        );
+                        assert!(
+                            !handoffs
+                                .iter()
+                                .any(|h| matches!(h, Handoff::StagedChunks { .. })),
+                            "never kind 4 for an answered PUT"
+                        );
+                    } else {
+                        assert!(metas.is_empty(), "the key off: no mark");
+                        assert_eq!(ack.counts(), (0, 0), "no background publication");
+                    }
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectVersion>().len(),
+                        1,
+                        "on {on}: one version"
+                    );
+                    assert_eq!(
+                        md.outcomes.lock().unwrap().len(),
+                        1,
+                        "on {on}: published once"
+                    );
+                }
+            }
+
             /// E3b-2 HIGH fix: what a background publication was asked to publish, recorded on entry (before any hold):
             /// the answered PUT's own job, rebuilt, and the template a test's key writer builds its version of the same
             /// key from.
@@ -6181,6 +6370,8 @@ mod bed_rerun {
                         audit_event_id: self.audit_event_id,
                         outbox_event_id: self.outbox_event_id,
                         handoff_event_id: self.handoff_event_id,
+                        chunks: Vec::new(),
+                        staged_event_id: None,
                         // slice 2 of SEAM-21: an unlimited bucket, no W1 decision and no in-process hold
                         quota: None,
                         hold: None,
@@ -6221,6 +6412,8 @@ mod bed_rerun {
                         audit_event_id: tid(g),
                         outbox_event_id: tid(g),
                         handoff_event_id: tid(g.wrapping_add(1)),
+                        chunks: Vec::new(),
+                        staged_event_id: None,
                         // slice 2 of SEAM-21: an unlimited bucket, no W1 decision and no in-process hold
                         quota: None,
                         hold: None,

@@ -243,6 +243,8 @@ pub(crate) fn complete_early(
         audit_event_id: ids.audit_event_id,
         outbox_event_id: ids.outbox_event_id,
         handoff_event_id: req.handoff_event_id,
+        chunks: Vec::new(),
+        staged_event_id: None,
         part: None,
         // SEAM-21 INV-ADM-02: only an unlimited bucket's Complete takes this path ([`one_sync_unlimited`]): nothing to
         // convert at E8 and no in-process hold

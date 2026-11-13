@@ -48,13 +48,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
-use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_errors::{Effect, NvStxError, err, io};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks;
 use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
-use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::publication::{ChunkIds, PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::NamespaceScope;
@@ -437,6 +438,8 @@ impl Grouper {
             && ack.settles().is_some()
             && job.part.is_none()
             && job.complete.is_none()
+            // q79 C4: a chunked job stages its chunks in transactions of their own: never in a group
+            && job.chunks.is_empty()
     }
 
     /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
@@ -2009,6 +2012,13 @@ pub(crate) struct Job {
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
+    /// q79 C4: a chained body's chunk identities (minted at admit, named by its link records and its v6 carrier):
+    /// published chunked and answered (CP-017 retires its chunks only under its `Abandoned` marker), never in a group.
+    /// Empty for every other job.
+    pub(crate) chunks: Vec<ChunkIds>,
+    /// q79 C4: the `gc.handoff` event ID of a chained body's first chunk transaction (`Some` exactly when `chunks` is
+    /// not empty).
+    pub(crate) staged_event_id: Option<OutboxEventId>,
     /// q87 MP1: `Some` for an early-answered UploadPart, whose publication is the order-ruled part commit
     /// (`multipart::commit_part_ordered`), never a version.
     pub(crate) part: Option<JobPart>,
@@ -2066,6 +2076,19 @@ pub(crate) trait BgPublish: Send + Sync {
         ctx: &RequestContext,
         put: &PutRequest,
         commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError>;
+
+    /// q79 C4: [`Publish::reconcile_chunked`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The reconcile's.
+    fn reconcile_chunked_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &AnsweredChunks,
     ) -> Result<Reconciled, NvStxError>;
 
     /// Option (A): [`Publish::marker`], run to its end on `rt`.
@@ -2169,6 +2192,17 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError> {
         rt.block_on(self.reconcile(ctx, put, commit_id))
+    }
+
+    fn reconcile_chunked_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &AnsweredChunks,
+    ) -> Result<Reconciled, NvStxError> {
+        rt.block_on(self.reconcile_chunked(ctx, put, commit_id, chunks))
     }
 
     fn marker_on(
@@ -2669,7 +2703,18 @@ pub(crate) fn publish_job(
         Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
         // SEAM-05 INV-IO-21: an ambiguous background commit is settled by its CommitId through the marker, never replayed
         Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
-            match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
+            // q79 C4 (C3b condition 2): a chained body's withdrawal hands its chunks to CP-017 in the same transaction
+            let settled = if job.chunks.is_empty() {
+                publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id)
+            } else {
+                match answered_chunks(job) {
+                    Some(c) => {
+                        publisher.reconcile_chunked_on(rt, &job.ctx, &job.put, job.commit_id, &c)
+                    }
+                    None => Err(NvStxError::builder(err::ERR_INTERNAL).build()),
+                }
+            };
+            match settled {
                 Ok(Reconciled::Committed {
                     version_commit,
                     generation,
@@ -2773,6 +2818,21 @@ fn complete_job(
     Ok(())
 }
 
+/// q79 C4: a chained job's chunks as the writer of its `Abandoned` marker hands them to CP-017, under a kernel-minted
+/// event ID; `None` with no receipt or on an entropy failure (never a substitute ID, SEAM-02 INV-DM-24).
+fn answered_chunks(job: &Job) -> Option<AnsweredChunks> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_types::id::OutboxEventKind;
+    Some(AnsweredChunks {
+        commit: job.commit_id,
+        lease: job.ready.receipts().first()?.staging_lease_id,
+        chunks: job.chunks.iter().map(|c| c.manifest_id).collect(),
+        event_id: ids::mint::<Storage, OutboxEventKind>(&mut super::entropy::OsEntropy::new())
+            .ok()?,
+        time_ns: job.committed_at_ns,
+    })
+}
+
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
 fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
     PublishRequest {
@@ -2782,8 +2842,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
-        // never chunked (`PutExec::early_eligible`)
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark (q79 C4: a chained
+        // body is never inline)
         inline: job.ready.inline(),
         // S4.6 slice 2a: the bound provider decides as for a two-sync PUT; a bucket that became versioned since the
         // ack fails closed rather than taking the unversioned row
@@ -2797,11 +2857,11 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         placement_generation: job.placement_generation,
         // R6: an in-process admission commits as AdmittedLocal (never refused: the PUT was answered)
         quota: job.quota,
-        chunks: &[],
+        chunks: &job.chunks,
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,
         handoff_event_id: job.handoff_event_id,
-        staged_event_id: None,
+        staged_event_id: job.staged_event_id,
         answered: true,
         // the publisher with an object.committed feed names it (`MdPublisher`)
         committed_event_id: None,

@@ -1241,6 +1241,8 @@ fn replay_one(
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
+                chunks: Vec::new(),
+                staged_event_id: None,
                 part,
                 complete,
             };

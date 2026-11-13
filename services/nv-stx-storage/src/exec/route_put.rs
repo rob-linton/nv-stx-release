@@ -455,6 +455,57 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
     }
 }
 
+impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
+    /// SEAM-05 INV-IO-21: D9 S1.13, the marker under this CommitId settles the outcome (object-io's reconcile); q79 C4:
+    /// an answered chained body's withdrawal hands `chunks` to CP-017 in the same transaction.
+    async fn settle(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: Option<&nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks>,
+    ) -> Result<Reconciled, NvStxError> {
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+            chunks,
+        };
+        Ok(
+            match reconcile::reconcile_commit(self.0, ctx, commit_id, &target).await? {
+                // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
+                Resolution::Committed { version, versioned } => {
+                    let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
+                    // slice 2c-2: the lost answer named no outbox position, so every partition is queued
+                    if let Some(sealer) = self.3 {
+                        sealer.committed_somewhere(ctx, put.bucket);
+                    }
+                    if let Some(feed) = self.4 {
+                        feed.committed_somewhere(ctx, put.bucket);
+                    }
+                    if let Some(index) = self.5 {
+                        index.committed_somewhere(ctx, put.bucket);
+                    }
+                    // WP-D0-13 task 6: a lost answer loses no handoff (it committed with the overwrite); the namespace
+                    // is noted so CP-017's consumer reads it
+                    if let Some((reclaimer, cap)) = self.1 {
+                        reclaimer.note(ctx, cap);
+                    }
+                    Reconciled::Committed {
+                        version_commit,
+                        generation: put.generation,
+                        version_seq,
+                        commit_ts: 0,
+                        versioned,
+                    }
+                }
+                Resolution::Abandoned => Reconciled::Abandoned,
+                Resolution::Withdrawn => Reconciled::Withdrawn,
+            },
+        )
+    }
+}
+
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn gate_facts(
         &self,
@@ -581,45 +632,16 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError> {
-        // SEAM-05 INV-IO-21: D9 S1.13, the marker under this CommitId settles the outcome (object-io's reconcile)
-        let target = CommitTarget {
-            bucket: put.bucket,
-            key: &put.key,
-            generation: put.generation,
-            chunks: None,
-        };
-        Ok(
-            match reconcile::reconcile_commit(self.0, ctx, commit_id, &target).await? {
-                // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
-                Resolution::Committed { version, versioned } => {
-                    let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
-                    // slice 2c-2: the lost answer named no outbox position, so every partition is queued
-                    if let Some(sealer) = self.3 {
-                        sealer.committed_somewhere(ctx, put.bucket);
-                    }
-                    if let Some(feed) = self.4 {
-                        feed.committed_somewhere(ctx, put.bucket);
-                    }
-                    if let Some(index) = self.5 {
-                        index.committed_somewhere(ctx, put.bucket);
-                    }
-                    // WP-D0-13 task 6: a lost answer loses no handoff (it committed with the overwrite); the namespace
-                    // is noted so CP-017's consumer reads it
-                    if let Some((reclaimer, cap)) = self.1 {
-                        reclaimer.note(ctx, cap);
-                    }
-                    Reconciled::Committed {
-                        version_commit,
-                        generation: put.generation,
-                        version_seq,
-                        commit_ts: 0,
-                        versioned,
-                    }
-                }
-                Resolution::Abandoned => Reconciled::Abandoned,
-                Resolution::Withdrawn => Reconciled::Withdrawn,
-            },
-        )
+        self.settle(ctx, put, commit_id, None).await
+    }
+    async fn reconcile_chunked(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks,
+    ) -> Result<Reconciled, NvStxError> {
+        self.settle(ctx, put, commit_id, Some(chunks)).await
     }
     async fn marker(
         &self,
@@ -755,6 +777,17 @@ impl<A: BackgroundAuthority> Publish for MdBackground<A> {
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError> {
         self.port().reconcile(ctx, put, commit_id).await
+    }
+    async fn reconcile_chunked(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks,
+    ) -> Result<Reconciled, NvStxError> {
+        self.port()
+            .reconcile_chunked(ctx, put, commit_id, chunks)
+            .await
     }
     async fn marker(
         &self,
