@@ -112,7 +112,7 @@ struct Faults {
     /// as if the credential confirmed the endpoint's namespace (a leaking double).
     cross_binding_accepted: bool,
     /// Two-host double: refuse a credential on another tenant's host with this status line and S3 code instead of
-    /// `403 AccessDenied`.
+    /// `403 InvalidAccessKeyId` (main's lb: a key of another namespace is an unknown key, CT-S3-50).
     cross_binding_refusal: Option<(&'static str, &'static str)>,
     /// Two-host double: every host shares one object store (a leaking double).
     shared_namespace: bool,
@@ -203,7 +203,7 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                 let (status, code) = d
                     .faults
                     .cross_binding_refusal
-                    .unwrap_or(("403 Forbidden", "AccessDenied"));
+                    .unwrap_or(("403 Forbidden", "InvalidAccessKeyId"));
                 let e = s3_error(code);
                 respond(&mut c, status, e.len(), &e).await?;
                 continue;
@@ -948,8 +948,20 @@ fn two_namespaces_isolate_the_same_bucket_and_key() {
     assert_eq!(
         negatives,
         [
-            ["a-cred-on-b", "a-own", "AccessDenied", "AccessDenied"].map(Some),
-            ["b-cred-on-a", "b-own", "AccessDenied", "AccessDenied"].map(Some),
+            [
+                "a-cred-on-b",
+                "a-own",
+                "InvalidAccessKeyId",
+                "InvalidAccessKeyId"
+            ]
+            .map(Some),
+            [
+                "b-cred-on-a",
+                "b-own",
+                "InvalidAccessKeyId",
+                "InvalidAccessKeyId"
+            ]
+            .map(Some),
             ["b-after", "b-own", "NoSuchKey", "NoSuchKey"].map(Some),
         ]
     );
@@ -1039,7 +1051,7 @@ fn an_accepted_cross_binding_is_a_product_failure_observed_accepted() {
         neg.observed_guard.as_deref(),
         Some(evidence::OBSERVED_ACCEPTED)
     );
-    assert_eq!(neg.expected_guard.as_deref(), Some("AccessDenied"));
+    assert_eq!(neg.expected_guard.as_deref(), Some("InvalidAccessKeyId"));
     assert_eq!(neg.paired_positive.as_deref(), Some("a-own"));
     assert_eq!(
         neg.pairing,
@@ -1076,7 +1088,7 @@ fn another_refusal_than_the_guard_leaves_it_unproven() {
         verdict
             .no_data_reasons
             .iter()
-            .any(|r| r.contains("not by the expected guard AccessDenied")),
+            .any(|r| r.contains("not by the expected guard InvalidAccessKeyId")),
         "{verdict:?}"
     );
 }

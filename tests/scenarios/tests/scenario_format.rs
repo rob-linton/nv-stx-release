@@ -368,8 +368,8 @@ fn the_isolation_scenario_parses() {
     assert_eq!(
         negatives,
         [
-            (6, "a-own", "AccessDenied"),
-            (7, "b-own", "AccessDenied"),
+            (6, "a-own", "InvalidAccessKeyId"),
+            (7, "b-own", "InvalidAccessKeyId"),
             (10, "b-own", "NoSuchKey")
         ]
     );
@@ -449,7 +449,7 @@ fn actor_via_id_and_negative_rules_are_enforced() {
         "step 6: a negative step needs an explicit expect.status that is not 2xx",
     );
     refused(
-        &iso_edited("guard = \"AccessDenied\"", "guard = \"ACCEPTED\""),
+        &iso_edited("guard = \"InvalidAccessKeyId\"", "guard = \"ACCEPTED\""),
         "step 6: guard `ACCEPTED` is not an error code",
     );
     refused(

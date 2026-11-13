@@ -44,7 +44,8 @@
 //! op    = "get"
 //! key   = "k"
 //! expect   = { status = 403 }          # a negative step needs an explicit status that is not 2xx
-//! negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "AccessDenied",
+//! negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture",
+//!              guard = "InvalidAccessKeyId",
 //!              falsified_by = "known-invalid" }   # or "deliberate-omission"; the pair is an earlier positive step's id
 //! ```
 //!
