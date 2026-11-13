@@ -931,7 +931,10 @@ fn cli_calls_resolve_to_their_operations() {
         ("search", client.search_head(2).unwrap()),
         ("index list", get(index_list_command())),
         ("trust show", get(Command::TrustShow)),
-        ("trust update", client.trust_update_head(7, key, 2).unwrap()),
+        (
+            "trust update",
+            client.trust_update_head(7, key, None, 2).unwrap(),
+        ),
         ("operations list", get(Command::OperationsList)),
         (
             "operations show",
@@ -967,6 +970,7 @@ fn the_trust_update_verb() {
             if_match: 7,
             key: Some(key.to_owned()),
             retry: false,
+            timestamp: None,
         })
     );
     // WP-D1-14: the key is optional (generated at run time), so USAGE brackets it
@@ -1054,6 +1058,7 @@ fn the_trust_update_verb() {
         if_match: 7,
         key: Some(key.to_owned()),
         retry: false,
+        timestamp: None,
     };
     r.output = Output::Json;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1091,10 +1096,155 @@ fn the_trust_update_verb() {
         if_match: 7,
         key: Some(key.to_owned()),
         retry: false,
+        timestamp: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(run(&r, &mut out, &mut err), 2);
     assert!(out.is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// `trust update --timestamp <file>` (F3 of #2150). ALLOW: the flag parses (in any position); the run sends the file's
+/// exact bytes as unpadded base64url in `X-Nv-Stx-Trust-Timestamp`, beside the policy body, and a failure's replay line
+/// names the timestamp. DENY: `--timestamp` on another verb is a usage error; a missing, non-regular or oversized
+/// timestamp file exits 2 before any connection.
+#[test]
+fn the_trust_update_timestamp_flag() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let upd = ["trust", "update", "--file", "/p.json", "--if-match", "7"];
+    assert_eq!(
+        parse(&[&upd[..], &["--timestamp", "/t.dsse.json"]].concat()),
+        Ok(Command::TrustUpdate {
+            file: PathBuf::from("/p.json"),
+            if_match: 7,
+            key: None,
+            retry: false,
+            timestamp: Some(PathBuf::from("/t.dsse.json")),
+        })
+    );
+    for bad in [
+        &["trust", "show", "--timestamp", "/t"][..],
+        &["operations", "list", "--timestamp", "/t"],
+    ] {
+        assert_eq!(
+            parse(bad).unwrap_err(),
+            "--timestamp belongs to `trust update` only",
+            "{bad:?}"
+        );
+    }
+    assert!(USAGE.contains("[--timestamp <envelope.dsse.json>]"));
+    assert!(
+        replay_line("k", 7, true)
+            .contains("--if-match 7 --timestamp <same envelope.dsse.json> --idempotency-key k)")
+    );
+
+    let d = tmp("trustupdate-ts");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let policy = br#"{"generation":8}"#.to_vec();
+    let file = d.join("policy.json");
+    std::fs::write(&file, &policy).unwrap();
+    // bytes a re-encoding would change, ending in a newline
+    let envelope = b"{ \"payloadType\":\"t\" ,\"payload\":\"\",\"signatures\":[]}\n".to_vec();
+    let ts = d.join("ts.dsse.json");
+    std::fs::write(&ts, &envelope).unwrap();
+    let key = "trust-update-key-0000002";
+    // DENY before any connection: no file, a directory, a file whose encoding exceeds the header bound
+    let big = d.join("big.dsse.json");
+    let raw_max = nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES / 4 * 3;
+    std::fs::write(&big, vec![b'x'; raw_max + 1]).unwrap();
+    assert!(read_trust_timestamp(&big).unwrap_err().contains("over"));
+    std::fs::write(&big, vec![b'x'; raw_max]).unwrap();
+    assert_eq!(
+        read_trust_timestamp(&big).unwrap().len(),
+        nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES
+    );
+    let mut r = remote(1, ca.clone());
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    for bad in [
+        d.join("absent.dsse.json"),
+        d.clone(),
+        d.join("huge.dsse.json"),
+    ] {
+        if bad.ends_with("huge.dsse.json") {
+            std::fs::write(&bad, vec![b'x'; raw_max + 1]).unwrap();
+        }
+        r.command = Command::TrustUpdate {
+            file: file.clone(),
+            if_match: 7,
+            key: Some(key.to_owned()),
+            retry: false,
+            timestamp: Some(bad.clone()),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&r, &mut out, &mut err), 2, "{}", bad.display());
+        assert!(out.is_empty());
+    }
+    // ALLOW: the header carries the envelope's exact bytes
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while tls.read(&mut b).unwrap_or(0) != 0 {
+            req.push(b[0]);
+            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(req.get(..at).unwrap()).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if req.len() >= at.saturating_add(4).saturating_add(len) {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(req);
+        let reply = "{}";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"8\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok2", "nvx1a_secretvalue\n", 0o600));
+    r.command = Command::TrustUpdate {
+        file,
+        if_match: 7,
+        key: Some(key.to_owned()),
+        retry: false,
+        timestamp: Some(ts),
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        run(&r, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(req.get(..at.saturating_add(4)).unwrap()).unwrap();
+    let line = format!(
+        "\r\nX-Nv-Stx-Trust-Timestamp: {}\r\n",
+        nv_stx_mgmt_api::recovery::b64url_encode(&envelope)
+    );
+    assert!(head.contains(&line), "{head}");
+    assert_eq!(
+        head.matches("X-Nv-Stx-Trust-Timestamp:").count(),
+        1,
+        "{head}"
+    );
+    assert_eq!(req.get(at.saturating_add(4)..).unwrap(), &policy[..]);
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -1180,6 +1330,7 @@ fn trust_update_parses_without_a_key_and_still_refuses_a_bad_one() {
             if_match: 7,
             key: None,
             retry: false,
+            timestamp: None,
         })
     );
     let long = "k".repeat(129);
@@ -1814,6 +1965,7 @@ fn run_trust_seq(
         if_match: 7,
         key: key.map(str::to_owned),
         retry,
+        timestamp: None,
     };
     r.output = Output::Json;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1882,14 +2034,14 @@ fn trust_update_409_prints_the_key_line_and_exits_6() {
     let k = sent.expect("a request arrived");
     assert_eq!(
         key_lines(&err),
-        [replay_line(&k, 7).as_str()],
+        [replay_line(&k, 7, false).as_str()],
         "one key line: {err}"
     );
     assert!(
-        replay_line(&k, 7).contains(&format!("--idempotency-key {k})")),
+        replay_line(&k, 7, false).contains(&format!("--idempotency-key {k})")),
         "{err}"
     );
-    assert_eq!(err.lines().last(), Some(replay_line(&k, 7).as_str()));
+    assert_eq!(err.lines().last(), Some(replay_line(&k, 7, false).as_str()));
     assert!(!err.contains("\"generation\":8"), "no file contents: {err}");
 }
 
@@ -1902,12 +2054,20 @@ fn trust_update_lost_answer_exits_12_with_the_key_line() {
     assert!(out.is_empty());
     let k = sent.expect("the request arrived");
     assert!(err.contains("no response"), "{err}");
-    assert_eq!(key_lines(&err), [replay_line(&k, 7).as_str()], "{err}");
+    assert_eq!(
+        key_lines(&err),
+        [replay_line(&k, 7, false).as_str()],
+        "{err}"
+    );
     let key = "supplied-key-00000001";
     let (code, _, err, sent) = run_trust(Some(key), None, "idemlost2");
     assert_eq!(code, 12, "{err}");
     assert_eq!(sent.as_deref(), Some(key));
-    assert_eq!(key_lines(&err), [replay_line(key, 7).as_str()], "{err}");
+    assert_eq!(
+        key_lines(&err),
+        [replay_line(key, 7, false).as_str()],
+        "{err}"
+    );
 }
 
 /// A problem document of `status`, `code`, `detail_code`, `class`, `effect` and an optional `after_ms` (a `reconcile`
@@ -1963,6 +2123,7 @@ fn trust_update_retry_parses_anywhere_and_belongs_to_trust_update_only() {
             if_match: 7,
             key: key.map(str::to_owned),
             retry: true,
+            timestamp: None,
         })
     };
     for argv in [
@@ -2189,7 +2350,7 @@ fn trust_update_retry_gives_up_after_3_backoff_attempts() {
     );
     assert_eq!(
         key_lines(&t.err),
-        [format!("{} after 3 attempts", replay_line(key, 7)).as_str()],
+        [format!("{} after 3 attempts", replay_line(key, 7, false)).as_str()],
         "{}",
         t.err
     );
@@ -2223,7 +2384,7 @@ fn trust_update_retry_never_replays_a_409() {
         let k = idempotency_key_of(&t.requests[0]).unwrap();
         assert_eq!(
             key_lines(&t.err),
-            [replay_line(&k, 7).as_str()],
+            [replay_line(&k, 7, false).as_str()],
             "{}",
             t.err
         );
@@ -2305,7 +2466,7 @@ fn trust_update_without_retry_makes_one_attempt() {
     let k = idempotency_key_of(&t.requests[0]).unwrap();
     assert_eq!(
         key_lines(&t.err),
-        [replay_line(&k, 7).as_str()],
+        [replay_line(&k, 7, false).as_str()],
         "{}",
         t.err
     );
@@ -2325,7 +2486,7 @@ fn trust_update_retry_three_lost_answers_exit_12() {
     assert_eq!(attempt_lines(&t.err).len(), 2, "{}", t.err);
     assert_eq!(
         key_lines(&t.err),
-        [format!("{} after 3 attempts", replay_line(&k, 7)).as_str()],
+        [format!("{} after 3 attempts", replay_line(&k, 7, false)).as_str()],
         "{}",
         t.err
     );
@@ -5694,7 +5855,7 @@ fn import_dir_stages_the_pin_then_the_profile_and_installs_nothing() {
         s["trust"]["reason"]
             .as_str()
             .unwrap()
-            .contains("no node route")
+            .contains("trust update --timestamp")
     );
     assert_eq!(s["installed"], 0);
     assert!(

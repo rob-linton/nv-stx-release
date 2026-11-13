@@ -237,8 +237,9 @@ impl UploadClient<'_> {
     }
 
     /// The head of `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R26) for a policy body of `len` bytes,
-    /// under `If-Match: "<generation>"` and `idempotency_key`; the caller sends the policy file's exact bytes after
-    /// it.
+    /// under `If-Match: "<generation>"` and `idempotency_key`, with `timestamp` (the trust timestamp envelope, already
+    /// unpadded base64url) in [`crate::trust::TRUST_TIMESTAMP_HEADER`] when given; the caller sends the policy file's
+    /// exact bytes after it.
     ///
     /// # Errors
     /// [`RequestError`] for a header value that could inject a header, or a malformed key.
@@ -246,20 +247,20 @@ impl UploadClient<'_> {
         &self,
         generation: u64,
         idempotency_key: &str,
+        timestamp: Option<&str>,
         len: usize,
     ) -> Result<String, RequestError> {
         let key = idempotency(idempotency_key)?;
         let (tag, len) = (format!("\"{generation}\""), len.to_string());
-        self.head(
-            "PUT",
-            crate::trust::TRUST_PATH,
-            &[
-                ("If-Match", &tag),
-                ("Idempotency-Key", key),
-                ("Content-Type", "application/json"),
-                ("Content-Length", &len),
-            ],
-        )
+        let mut headers = vec![("If-Match", tag.as_str()), ("Idempotency-Key", key)];
+        if let Some(t) = timestamp {
+            headers.push((crate::trust::TRUST_TIMESTAMP_HEADER, t));
+        }
+        headers.extend([
+            ("Content-Type", "application/json"),
+            ("Content-Length", len.as_str()),
+        ]);
+        self.head("PUT", crate::trust::TRUST_PATH, &headers)
     }
 
     /// The head of `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, S1.7 PR-2) with a

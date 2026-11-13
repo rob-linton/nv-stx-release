@@ -1917,7 +1917,7 @@ code. S3-facing mapping is SEAM-07.
 |---|---|---|---|---|---|
 | 0 | `OK` | | | — | |
 | 1 | `DECLINED_OVERLOAD` | no credits | one alternate, then local admission or retryable overload | `RPC_DECLINED_OVERLOAD` | [ARCH] (MVP §12 L896) |
-| 2 | `DECLINED_INELIGIBLE` | capability/runtime/key not available here | reselect (counts as the alternate) | `RPC_DECLINED_INELIGIBLE` | [ARCH] (MVP §12 L892) |
+| 2 | `DECLINED_INELIGIBLE` | capability/runtime/key not available here; (as built, #2078) also a `Write` `ReserveCredits` whose (tenant, namespace) has no allocation on any open pool of the worker | reselect (counts as the alternate) | `RPC_DECLINED_INELIGIBLE` | [ARCH] (MVP §12 L892); reserve-time allocation rule [PROPOSED] |
 | 3 | `STALE_GENERATION` | instance/execution/topology/policy/config/epoch stale | refresh then reselect before execution; writes never proceed | `RPC_STALE_GENERATION`; SEAM-14 `AUZ_STALE_GENERATION` when §3.8 check 3 or 5 raises it | [ARCH] (MVP §12 L973) |
 | 4 | `CAPABILITY_INVALID` | capability MAC, holder identity or device context, lifetime, scope or revocation check failed (§3.8 checks 2-5) | per `ErrorStatus.retry`: SEAM-14 `AUZ_CAPABILITY_INVALID` is SEAM-20 `refresh` (SEAM-20 §3.6, §3.22), so the issuing kernel (the nv-stx-lb kernel for a `Dispatch`) re-issues once before execution, then the request fails (SEAM-14 §6); `RPC_CAPABILITY_INVALID` is `no`; always audited | SEAM-14 `AUZ_CAPABILITY_INVALID` for §3.8 checks 2-5; `RPC_CAPABILITY_INVALID` only when a message that requires a capability carries none | [ARCH] (MVP §9 L613); retry SEAM-14 [PROPOSED] |
 | 5 | `NAMESPACE_MISMATCH` | scope not authorized for peer or capability | none; audit | `RPC_NAMESPACE_MISMATCH` | [ARCH] (MVP §12 L874) |
@@ -1943,6 +1943,29 @@ code. S3-facing mapping is SEAM-07.
 [PROPOSED] A worker that rejects a `Dispatch` at W1 (for example `ADM_QUOTA_EXCEEDED`) returns `FAILED` before
 `Accepted`, with no window granted. Status 23 needs a matching row in SEAM-20 §3.22 and
 `schemas/errors/rpc-status.toml` (kind taken from `ErrorStatus`), added through SEAM-20's change protocol.
+
+[PROPOSED] (#2078, S6.29-AIS-L1 option C; SEAM-08 owner ruling, 13 November 2026) **Reserve-time decline for a
+missing allocation.**
+- **Worker.** A `Write` `ReserveCredits` whose scope's (tenant, namespace) has no allocation on any open pool of the
+  worker is declined `DECLINED_INELIGIBLE` with `RPC_DECLINED_INELIGIBLE` (registered in `schemas/errors/rpc.v1.toml`)
+  before any grant. The answer comes from the worker's in-memory pool allocations only. While no data path is open
+  the answer is unknown and nothing is declined (`services/nv-stx-storage/src/exec.rs` L918-953). The `Dispatch`'s own
+  no-allocation refusal stays: a reservation is a preference, never the only gate.
+- **nv-stx-lb**, for a PUT on a multi-target pool (`services/nv-stx-lb/src/pipeline/exec/place.rs` L1-28, L38-46).
+  - **Caches.** The lb learns which (namespace, node) pairs hold an allocation from the reservation answers: a granted
+    probe caches the pair eligible, a declined one ineligible, each for 10 s, in caches of at most 1,024 pairs. Both
+    caches are dropped whenever a storage session is re-established; the lb has no topology or placement generation
+    signal today.
+  - **Probe.** Only when a pair is in neither cache does the lb probe the session with an explicit `ReserveCredits`,
+    before it mints the capability. A steady-state PUT therefore costs no extra round trip. The PUT's own reservation
+    at the same (request, attempt) gets the same grant (§3.9).
+  - **Alternate.** A declined probe runs the PUT exactly once on the least-loaded session of another node not cached
+    ineligible, at `route_attempt` 2: the single alternate (§3.11). A decline there is a retryable overload (503),
+    never a client 4xx and never a third worker.
+  - **Known limit.** If a node loses the namespace's allocation while its pair is cached eligible, its PUTs answer the
+    decline as a retryable 503 until the pair lapses.
+  - **Locality.** Own-node preference (`put_local_preference`) is a separate knob: default off and unmeasured. It never
+    changes eligibility.
 
 ### 6.2 Failure behaviour
 
