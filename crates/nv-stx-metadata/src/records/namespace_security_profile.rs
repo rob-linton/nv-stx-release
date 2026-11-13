@@ -32,6 +32,8 @@ pub const NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION: u16 = 1;
 pub const ENCRYPTION_KIND_NONE: u32 = 1;
 /// `EncryptionDefault.kind`: a selected encrypted profile.
 pub const ENCRYPTION_KIND_SELECTED: u32 = 2;
+/// `EncryptionDefault.suite_version`: the only version SEAM-02 defines for suite `0x0202` aes-256-gcm.
+pub const AES_256_GCM_SUITE_VERSION: u32 = 1;
 /// The largest provider settings value (a DM-CBE long byte string, `CanonicalSettings`).
 pub const MAX_SETTINGS_LEN: usize = 65_535;
 
@@ -180,6 +182,13 @@ impl EncryptionDefaultBody {
                 if self.suite_code != u32::from(ENCRYPTION_AES_256_GCM) {
                     return Err(bad(
                         "the encryption default's suite is not 0x0202 aes-256-gcm",
+                    ));
+                }
+                // SEAM-02 INV-DM-43: aes-256-gcm defines version 1 only; an absent suite_version (proto3 reads 0) or
+                // any other version is refused, never defaulted (nv-stx's "no defaulting" condition, owner pass H1)
+                if self.suite_version != AES_256_GCM_SUITE_VERSION {
+                    return Err(bad(
+                        "the encryption default's suite_version is not 1 (aes-256-gcm v1)",
                     ));
                 }
                 let suite = PayloadSuite::new(ReprTag {

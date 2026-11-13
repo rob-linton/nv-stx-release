@@ -111,7 +111,7 @@ fn deny_kind_zero_or_unknown_is_refused_never_read_as_none() {
 
 #[test]
 fn deny_a_selected_default_missing_or_breaking_a_field_is_refused() {
-    let cases: [(&str, Edit); 15] = [
+    let cases: [(&str, Edit); 17] = [
         ("no provider", |e| e.provider = None),
         ("no key authority", |e| e.key_authority = None),
         ("no sd", |e| e.security_domain_id = vec![]),
@@ -122,6 +122,9 @@ fn deny_a_selected_default_missing_or_breaking_a_field_is_refused() {
         ("third-party suite", |e| e.suite_code = 0x0280),
         ("backup suite", |e| e.suite_code = 0x0203),
         ("suite version > u16", |e| e.suite_version = 0x1_0000),
+        // owner pass H1: an absent suite_version reads as 0 in proto3 and is refused, never defaulted
+        ("suite version absent (0)", |e| e.suite_version = 0),
+        ("suite version 2 (undefined)", |e| e.suite_version = 2),
         ("digest short", |e| e.settings_digest = vec![0x5E; 31]),
         ("settings too long", |e| {
             e.settings = vec![0; MAX_SETTINGS_LEN + 1];

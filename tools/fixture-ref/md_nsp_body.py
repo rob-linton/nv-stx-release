@@ -40,11 +40,17 @@ def profile_ref(pid, ver):
     return field_bytes(1, pid.encode("ascii")) + field_varint(2, ver)
 
 
+# SEAM-02: suite 0x0202 aes-256-gcm defines version 1 only; the Rust reader refuses any other suite_version (absent = 0
+# included), so a fixture never carries another one
+AES_256_GCM = 0x0202
+AES_256_GCM_SUITE_VERSION = 1
+
+
 def selected():
     provider = field_bytes(1, bytes([0x40] * 16)) + field_bytes(2, bytes([0x41] * 16)) + field_bytes(3, bytes([0xD7] * 32))
     ka = (field_bytes(1, bytes([0x62] * 16)) + field_msg(2, profile_ref("kms-custody-dedicated-dpu", 1))
           + field_msg(3, profile_ref("hybrid-kms-tls", 1)))
-    enc = (field_varint(1, 2) + field_msg(2, provider) + field_varint(3, 0x0202) + field_varint(4, 1)
+    enc = (field_varint(1, 2) + field_msg(2, provider) + field_varint(3, AES_256_GCM) + field_varint(4, AES_256_GCM_SUITE_VERSION)
            + field_bytes(5, b"\xa0") + field_bytes(6, bytes([0x5E] * 32)) + field_msg(7, ka)
            + field_bytes(8, bytes([0x0C] * 16)))
     return field_varint(3, 2) + field_msg(12, field_msg(1, enc))
