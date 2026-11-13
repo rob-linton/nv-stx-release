@@ -807,6 +807,8 @@ pub(crate) async fn product_prestart(
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
+                .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -825,6 +827,8 @@ pub(crate) async fn product_prestart(
                     ack.set_group_publication(cfg.object_meta_group_publication);
                     // q79 slice 3: multi-record one-sync, off unless the product key turns it on
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
+                    // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
+                    ack.set_chained(cfg.object_meta_one_sync_chained);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -943,6 +947,7 @@ async fn start_and_serve(
         // E5b tail run: the bed's publication hold file, absent unless the bed sets it
         ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
         ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
+        ack.set_chained(cfg.object_meta_one_sync_chained);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
@@ -1185,6 +1190,8 @@ async fn start_and_serve(
             .with_drive_writers(cfg.drive_writers)
             // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
             .with_put_zero_copy(cfg.put_zero_copy)
+            // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
+            .with_idle_trim(cfg.idle_trim_after_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
