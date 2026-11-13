@@ -1,0 +1,187 @@
+//! SEAM-03 §3.4.4 / SEAM-17 §3.6 / SEAM-20 §3.16 (KMS slice 2e (ii-a2)): the namespace-domain Idempotency `0x0B` body v1
+//! (`schema_id` 0x032E, a pilot allocation in MD's `0x03xx` range), the hand-written prost mirror of
+//! `schemas/records/md/idempotency.v1.proto`.
+//!
+//! A cluster-authority management mutation's idempotency record, written in the same transaction as the mutation and
+//! its T1 audit row (SEAM-17 §3.6 "Storage"). Only a committed success is recorded; a replay with the same
+//! `binding_digest` answers the stored outcome, a different one is `ERR_IDEMPOTENCY_KEY_REUSED`. The key is
+//! `(actor_id, idem_key)` with `idem_key` the lowercase hex of the SEAM-20 key fingerprint ([`idem_key_of`]): storage
+//! never holds the `Idempotency-Key`. Decoding and encoding use [`super::publication::decode_body`] /
+//! [`super::publication::encode_body`]: wire decode, the canonical re-encode check (R4), then [`Body::check`].
+
+use super::publication::{Body, bad, id};
+use crate::error::MdCodecError;
+
+/// `schema_id` of the Idempotency body (pilot allocation; 0x032D is NamespaceSecurityProfile's).
+pub const IDEMPOTENCY_SCHEMA_ID: u16 = 0x032E;
+/// `schema_version` of the Idempotency body.
+pub const IDEMPOTENCY_SCHEMA_VERSION: u16 = 1;
+/// The longest `operation`, in bytes (SEAM-17 §3.2 operation names).
+pub const MAX_OPERATION_BYTES: usize = 128;
+/// The outbox partitions an audit position may name (SEAM-03 §3.12, `OUTBOX_PARTITIONS`).
+const PARTITIONS: u32 = 256;
+
+/// Idempotency body, namespace family `0x0B`, keyed `(actor_id:id128, idem_key:esc)`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct IdempotencyRecord {
+    /// 16 B PrincipalId, non-zero; equal to the key's.
+    #[prost(bytes = "vec", tag = "1")]
+    pub actor_id: Vec<u8>,
+    /// 8 B SEAM-20 key fingerprint; its lowercase hex is the key's `idem_key`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_fingerprint: Vec<u8>,
+    /// 32 B SEAM-20 binding digest, non-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub binding_digest: Vec<u8>,
+    /// The committed inner operation, 1-128 bytes.
+    #[prost(string, tag = "4")]
+    pub operation: String,
+    /// The stored answer's HTTP status, 200..=299.
+    #[prost(uint32, tag = "5")]
+    pub status: u32,
+    /// The answer's revision, >= 1 when present.
+    #[prost(uint64, optional, tag = "6")]
+    pub etag_revision: Option<u64>,
+    /// 16 B CommitId of the writing transaction.
+    #[prost(bytes = "vec", tag = "7")]
+    pub commit_id: Vec<u8>,
+    /// 16 B SEAM-18 event ID of the T1 audit row the transaction wrote.
+    #[prost(bytes = "vec", tag = "8")]
+    pub audit_event_id: Vec<u8>,
+    /// That row's outbox partition.
+    #[prost(uint32, tag = "9")]
+    pub audit_partition: u32,
+    /// That row's commit order, >= 1.
+    #[prost(uint64, tag = "10")]
+    pub audit_commit_order: u64,
+    /// When the writer committed it, Unix ms, > 0.
+    #[prost(int64, tag = "11")]
+    pub committed_unix_ms: i64,
+}
+
+/// The key's `idem_key` for a key fingerprint: its 16 lowercase hex characters.
+#[must_use]
+pub fn idem_key_of(fingerprint: &[u8; 8]) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::with_capacity(16);
+    for b in fingerprint {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+impl IdempotencyRecord {
+    /// The body's own key fields: the actor and the fingerprint's `idem_key`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when either is malformed.
+    pub fn key_fields(&self) -> Result<([u8; 16], String), MdCodecError> {
+        let actor = <[u8; 16]>::try_from(self.actor_id.as_slice())
+            .map_err(|_| bad("idempotency actor_id is not 16 bytes"))?;
+        let fp = <[u8; 8]>::try_from(self.key_fingerprint.as_slice())
+            .map_err(|_| bad("idempotency key_fingerprint is not 8 bytes"))?;
+        Ok((actor, idem_key_of(&fp)))
+    }
+}
+
+impl Body for IdempotencyRecord {
+    const SCHEMA_ID: u16 = IDEMPOTENCY_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(
+            &self.actor_id,
+            "idempotency actor_id is not a 16-byte non-zero id",
+        )?;
+        if self.key_fingerprint.len() != 8 {
+            return Err(bad("idempotency key_fingerprint is not 8 bytes"));
+        }
+        if self.binding_digest.len() != 32 || self.binding_digest.iter().all(|b| *b == 0) {
+            return Err(bad("idempotency binding_digest is not 32 non-zero bytes"));
+        }
+        if self.operation.is_empty() || self.operation.len() > MAX_OPERATION_BYTES {
+            return Err(bad("idempotency operation is not 1-128 bytes"));
+        }
+        // SEAM-20 INV-ERR-24: only a committed success is recorded; a refusal records nothing
+        if !(200..=299).contains(&self.status) {
+            return Err(bad("idempotency status is not a 2xx"));
+        }
+        if self.etag_revision == Some(0) {
+            return Err(bad("idempotency etag_revision is 0"));
+        }
+        id(
+            &self.commit_id,
+            "idempotency commit_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.audit_event_id,
+            "idempotency audit_event_id is not a 16-byte non-zero id",
+        )?;
+        if self.audit_partition >= PARTITIONS || self.audit_commit_order == 0 {
+            return Err(bad("idempotency audit position is malformed"));
+        }
+        if self.committed_unix_ms <= 0 {
+            return Err(bad("idempotency committed_unix_ms is not positive"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::publication::{decode_body, encode_body};
+    use super::*;
+
+    fn rec() -> IdempotencyRecord {
+        IdempotencyRecord {
+            actor_id: vec![0x5A; 16],
+            key_fingerprint: vec![0xA1, 0xB2, 0xC3, 0xD4, 0x01, 0x02, 0x03, 0x04],
+            binding_digest: vec![0xD1; 32],
+            operation: "metadata.namespace_security_profile.update".into(),
+            status: 200,
+            etag_revision: Some(2),
+            commit_id: vec![0x77; 16],
+            audit_event_id: vec![0xAE; 16],
+            audit_partition: 0,
+            audit_commit_order: 1,
+            committed_unix_ms: 1_800_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_record_round_trips_and_names_its_key() {
+        let bytes = encode_body(&rec()).unwrap();
+        assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), rec());
+        let (actor, k) = rec().key_fields().unwrap();
+        assert_eq!(actor, [0x5A; 16]);
+        assert_eq!(k, "a1b2c3d401020304");
+    }
+
+    #[test]
+    fn a_malformed_record_is_refused() {
+        let edits: [fn(&mut IdempotencyRecord); 11] = [
+            |r| r.actor_id = vec![0; 16],
+            |r| r.key_fingerprint = vec![1; 7],
+            |r| r.binding_digest = vec![0; 32],
+            |r| r.operation.clear(),
+            |r| r.operation = "a".repeat(129),
+            |r| r.status = 409,
+            |r| r.etag_revision = Some(0),
+            |r| r.commit_id = vec![1; 15],
+            |r| r.audit_event_id.clear(),
+            |r| r.audit_partition = 256,
+            |r| r.committed_unix_ms = 0,
+        ];
+        for (i, f) in edits.iter().enumerate() {
+            let mut r = rec();
+            f(&mut r);
+            assert!(encode_body(&r).is_err(), "edit {i}");
+        }
+        let mut r = rec();
+        r.audit_commit_order = 0;
+        assert!(encode_body(&r).is_err());
+        // R4: an unknown field (12, varint 1) appended to a valid body is refused, never stripped
+        let mut extra = encode_body(&rec()).unwrap();
+        extra.extend_from_slice(&[0x60, 0x01]);
+        assert!(decode_body::<IdempotencyRecord>(&extra).is_err());
+    }
+}

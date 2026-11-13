@@ -605,6 +605,7 @@ fn publish_req<'a>(
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     }
 }
 
@@ -1329,6 +1330,7 @@ async fn preserve_complete_then_get_round_trip() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         };
         commit_part(
             &md,
@@ -1376,6 +1378,7 @@ async fn preserve_complete_then_get_round_trip() {
             metadata: None,
             gated: None,
             gate: None,
+            release: None,
             versioning: None,
             retention_time: None,
         },
@@ -1570,6 +1573,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -1743,6 +1747,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1869,6 +1874,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     ))
     .unwrap();
@@ -1988,6 +1994,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -2241,6 +2248,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {
@@ -2440,6 +2448,111 @@ fn an_overwrite_frees_the_old_inline_value() {
     ))
     .unwrap();
     assert_eq!(again.retired_rows, 0, "nothing is left to free");
+}
+
+/// S3.5 slice 2, condition 5 (SEAM-16 §3.17): the supersede and reclaim path of a derived (inline) version. An
+/// unversioned overwrite supersedes it: that commit removes neither its version row nor its DerivedArtifact 0x17 row
+/// (only the `gc.handoff`), so the two stay together; CP-017's consumer then deletes the version's rows and its lineage
+/// row in one transaction, leaving no orphan. PRESERVE: the current (ordinary) version is untouched and has no row.
+#[test]
+fn s35_a_superseded_derived_version_and_its_lineage_row_are_reclaimed_together() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::seed_bucket;
+    use crate::pipeline::publication::tests::{has_lineage_row, make_derived};
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use std::time::{Duration, Instant};
+
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let st = MemStore::default();
+    let first = put_req(4000);
+    let mut second = put_req(3000);
+    second.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    let version = |p: &PutRequest| {
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: p.bucket,
+                key: p.key.clone(),
+                generation: p.generation,
+            },
+        )
+        .map(|v| v.record)
+    };
+    for (put, n) in [(&first, 0x61u8), (&second, 0x62)] {
+        let b = body(put.len as usize);
+        let mut s = PutSession::begin_object(&ctx, &st, scope(2), put, &LIMITS, lease()).unwrap();
+        block_on(s.write(&b, &mut Counter(0))).unwrap();
+        let ready = s.finish().unwrap();
+        assert!(ready.inline().is_some(), "{n:#x} is inline");
+        let id = CommitId::from_bytes([n; 16]).unwrap();
+        let digest = *ready.sha256();
+        let v = ready.verdict(id, [0x5A; 16], put.len, &digest).unwrap();
+        let req = PublishRequest {
+            tso_ordered: false,
+            commit_id: id,
+            manifest_id: ManifestId::from_bytes([n.wrapping_add(0x10); 16]).unwrap(),
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([n.wrapping_add(0x20); 16])
+                .unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x30); 16],
+            )
+            .unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x40); 16],
+            )
+            .unwrap(),
+            staged_event_id: None,
+            ..publish_req(&ctx, put, &ready, &v)
+        };
+        block_on(publish(&md, &req)).unwrap();
+        if n == 0x61 {
+            // the first version is a derived one: field 24 and its 0x17 row, as its publication commits them
+            make_derived(&md, &ctx, 0x11);
+        }
+    }
+    // the supersede left the derived version and its row in place, together
+    assert!(version(&first).is_some_and(|v| v.lineage().is_some()));
+    assert!(has_lineage_row(&md, &ctx, 0x11));
+    let scope = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let mut next = 0u8;
+    let mut mint = || -> Result<CommitId, NvStxError> {
+        next += 1;
+        Ok(CommitId::from_bytes([0xE0, next, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap())
+    };
+    let commits = md.0.lock().unwrap().commits;
+    let c = block_on(consume_handoffs(
+        &md,
+        &scope,
+        partition(first.bucket, &first.key),
+        first.bucket,
+        &LiveLeases::default(),
+        u64::MAX,
+        1_000,
+        &mut mint,
+    ))
+    .unwrap();
+    assert!(!c.stopped);
+    assert!(
+        version(&first).is_none(),
+        "the derived version is reclaimed"
+    );
+    assert!(!has_lineage_row(&md, &ctx, 0x11), "with its lineage row");
+    assert!(
+        md.0.lock().unwrap().commits > commits,
+        "reclaim committed (the version and its row in its one drop transaction)"
+    );
+    let cur = version(&second).expect("the current version is untouched");
+    assert!(cur.lineage().is_none());
+    assert!(!has_lineage_row(&md, &ctx, 0x12));
 }
 
 /// A CompleteMultipartUpload that replaces an inline object frees the old inline value: the Complete commits the

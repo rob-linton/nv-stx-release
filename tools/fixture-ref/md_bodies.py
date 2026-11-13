@@ -23,6 +23,12 @@ R19 (SEAM-03 0.24): ObjectVersion field 21, `payload_sha256`, is either absent (
 exactly 32 bytes, and only on kind OBJECT. MD never computes or compares the digest, so the 32 bytes here are filler
 (0x80..0x9F, distinct so that a reordering shows); 31 or 33 bytes, an explicitly encoded empty field 21 (R4) and a
 delete marker carrying it are MD_VALUE_MALFORMED.
+
+S3.5 slice 2: ObjectVersion field 24, `lineage_ref`, is either absent (an ordinary version, omitted per proto3) or
+exactly 16 non-zero bytes (a DerivedArtifactId), and only on kind OBJECT; 15 bytes, 16 zero bytes and a delete marker
+carrying it are MD_VALUE_MALFORMED. The same script lays the DerivedArtifact 0x17 body (`derived-artifact.v1.proto`,
+schema 0x0335) into schemas/records/md/fixtures/derived-artifact-bodies/v1/: positives, negatives (one rule each) and
+the max row (64 sources whose keys fill the 60 KiB key bound).
 """
 import os
 import struct
@@ -30,6 +36,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FIX = os.path.join(ROOT, "schemas/records/md/fixtures/publication-bodies/v1")
+FIX_DA = os.path.join(ROOT, "schemas/records/md/fixtures/derived-artifact-bodies/v1")
 
 # ---- wire format (protobuf encoding, written out) ----
 
@@ -106,7 +113,7 @@ def version(v):
             + f_msg(14, rep) + f_varint(15, v.get("policy", 0)) + f_varint(16, v.get("pipeline", 0))
             + f_varint(17, v.get("placement", 0)) + f_varint(18, v.get("bindings", 0))
             + f_bytes(19, v.get("owner", b"")) + f_bytes(21, v.get("sha", b""))
-            + f_bytes(64, v.get("attachment", b"")))
+            + f_bytes(24, v.get("lineage", b"")) + f_bytes(64, v.get("attachment", b"")))
 
 
 # ---- SEAM-02 §3.13d ProviderAttachment, DM-CBE/1 (§3.16), written out ----
@@ -184,6 +191,7 @@ MARKER = {"commit": COMMIT, "outcome": 1, "bucket": BUCKET, "key": b"photos/a\x0
           "expires": T0 + 7 * 86400 * 10**9}
 STRIPE = {"gen": 5}
 RELEASE = {"state": 1, "bindings": 4, "at": T0}
+LINEAGE = bytes([0x47] * 16)  # S3.5 slice 2: a DerivedArtifactId (SEAM-02 kind 0x0047), filler
 
 
 def d(base, **kw):
@@ -220,6 +228,9 @@ OK = {
     "policy-stripe": ("PolicyStripe", stripe(STRIPE)),
     "release-row-released": ("VersionReleaseRow", release(RELEASE)),
     "release-row-negative-time": ("VersionReleaseRow", release(d(RELEASE, state=2, at=-5))),
+    # S3.5 slice 2: field 24 present (16 bytes) between fields 21 and 64 (tag order)
+    "object-version-lineage": ("ObjectVersion",
+                               version(d(VER_OBJECT, sha=PAYLOAD_SHA, lineage=LINEAGE, attachment=ATT_SMALL))),
 }
 
 BAD = {
@@ -298,7 +309,98 @@ BAD = {
                                       + release(d(RELEASE, bindings=0))[2:],
                                       "R4 binding_set_generation 0 encoded explicitly"),
     "noncanonical-repeated-singular": ("PolicyStripe", f_varint(1, 5) + f_varint(1, 6), "R4 singular field twice"),
+    # S3.5 slice 2: field 24 is absent or exactly one non-zero DerivedArtifactId, and only on kind OBJECT
+    "version-lineage-15": ("ObjectVersion", version(d(VER_OBJECT, lineage=LINEAGE[:15])),
+                           "S3.5 lineage_ref of 15 bytes (present means exactly 16)"),
+    "version-lineage-zero": ("ObjectVersion", version(d(VER_OBJECT, lineage=bytes(16))),
+                             "S3.5 lineage_ref of 16 zero bytes (an id is never all-zero)"),
+    "version-lineage-on-delete-marker": ("ObjectVersion", version(d(VER_DM, lineage=LINEAGE)),
+                                         "S3.5 lineage_ref on a delete marker (only an object is derived)"),
+    # field 24 written with length 0 after field 19 (VER_OBJECT has no field 21 or 64, so tag order holds): R4
+    "version-lineage-empty": ("ObjectVersion", version(VER_OBJECT) + key(24, 2) + varint(0),
+                              "R4/S3.5 lineage_ref encoded explicitly empty"),
 }
+
+
+# ---- DerivedArtifact 0x17 (derived-artifact.v1.proto, schema 0x0335; S3.5 slice 2) ----
+
+DA_MAX_SOURCES, DA_MAX_KEY_BYTES, DA_KEY_MAX = 64, 60 * 1024, 1024
+MAX_VALUE_LEN, VALUE_OVERHEAD = 64 * 1024, 66  # SEAM-03 §3.5: 54 fixed header bytes + ext_len 4 + body_len 4 + CRC 4
+
+
+def source(s):
+    return f_bytes(1, s[0]) + f_bytes(2, s[1]) + f_bytes(3, s[2])
+
+
+def derived(a):
+    return (f_bytes(1, a.get("artifact", b"")) + f_rep_msg(2, [source(s) for s in a.get("sources", [])])
+            + f_bytes(3, a.get("binding", b"")) + f_varint(4, a.get("bgen", 0)) + f_bytes(5, a.get("release", b""))
+            + f_bytes(6, a.get("config", b"")) + f_varint(7, a.get("hop", 0)) + f_varint(8, a.get("policy", 0)))
+
+
+BUCKET2, BINDING = bytes([0x6C] * 16), bytes([0x43] * 16)
+RELEASE_D, CONFIG_D = bytes([0xD1] * 32), bytes([0xC0] * 32)
+DA_ONE = {"artifact": LINEAGE, "sources": [(BUCKET, b"photos/a.jpg", G1)], "binding": BINDING, "bgen": 1,
+          "release": RELEASE_D, "config": CONFIG_D, "hop": 1, "policy": 1}
+# ascending by (bucket, key, generation): one key at two generations, then a key of a second bucket
+DA_THREE = d(DA_ONE, sources=[(BUCKET, b"a", G1), (BUCKET, b"a", G2), (BUCKET2, b"b", G1)], bgen=7, hop=3)
+# the max row: 64 sources whose 960-byte keys fill the 60 KiB bound exactly; the widest varints everywhere
+DA_MAX = d(DA_ONE, sources=[(BUCKET, f"{i:04d}".encode() + b"k" * 956, G1) for i in range(DA_MAX_SOURCES)],
+           bgen=(1 << 64) - 1, hop=255, config=bytes([0xFF] * 32))
+assert sum(len(s[1]) for s in DA_MAX["sources"]) == DA_MAX_KEY_BYTES
+assert len(derived(DA_MAX)) + VALUE_OVERHEAD <= MAX_VALUE_LEN, len(derived(DA_MAX))
+
+DA_OK = {
+    "derived-artifact-one-source": ("DerivedArtifact", derived(DA_ONE)),
+    "derived-artifact-three-sources": ("DerivedArtifact", derived(DA_THREE)),
+}
+# The max row and the row one key byte over it are 64 KiB each, so they are not committed as hex; this oracle states
+# their sizes (the asserts above and below) and the Rust max-row test builds the same rows and checks the codec and the
+# value bound against them. Likewise 65 sources and a 1,025-byte source key (the count and key bounds) are built and
+# refused by that test rather than committed.
+DA_OVER = d(DA_MAX, sources=[(BUCKET, f"{i:04d}".encode() + b"k" * 956 + (b"k" if i == 0 else b""), G1)
+                             for i in range(DA_MAX_SOURCES)])
+assert sum(len(s[1]) for s in DA_OVER["sources"]) == DA_MAX_KEY_BYTES + 1
+DA_MAX_BODY_LEN = len(derived(DA_MAX))
+
+DA_BAD = {
+    "da-artifact-zero": ("DerivedArtifact", derived(d(DA_ONE, artifact=bytes(16))), "R1 all-zero artifact_id"),
+    "da-artifact-15": ("DerivedArtifact", derived(d(DA_ONE, artifact=LINEAGE[:15])), "R1 15-byte artifact_id"),
+    "da-no-sources": ("DerivedArtifact", derived(d(DA_ONE, sources=[])), "sources are 1..=64"),
+    "da-sources-unsorted": ("DerivedArtifact", derived(d(DA_ONE, sources=[(BUCKET, b"b", G1), (BUCKET, b"a", G1)])),
+                            "sources strictly ascending"),
+    "da-sources-duplicate": ("DerivedArtifact",
+                             derived(d(DA_ONE, sources=[(BUCKET, b"a", G1), (BUCKET, b"a", G1)])),
+                             "sources unique"),
+    "da-source-key-absent": ("DerivedArtifact", derived(d(DA_ONE, sources=[(BUCKET, b"", G1)])),
+                             "a source key is 1..=1,024 bytes (absent here)"),
+    "da-source-key-not-utf8": ("DerivedArtifact", derived(d(DA_ONE, sources=[(BUCKET, b"\xff", G1)])),
+                               "a source key is UTF-8"),
+    "da-source-bucket-zero": ("DerivedArtifact", derived(d(DA_ONE, sources=[(bytes(16), b"a", G1)])),
+                              "R1 all-zero source bucket"),
+    "da-source-generation-15": ("DerivedArtifact", derived(d(DA_ONE, sources=[(BUCKET, b"a", G1[:15])])),
+                                "R1 15-byte source generation"),
+    "da-binding-absent": ("DerivedArtifact", derived(d(DA_ONE, binding=b"")), "R1 binding_id required"),
+    "da-binding-generation-0": ("DerivedArtifact", derived(d(DA_ONE, bgen=0)), "binding_generation >= 1"),
+    "da-release-zero": ("DerivedArtifact", derived(d(DA_ONE, release=bytes(32))), "release_digest non-zero"),
+    "da-release-31": ("DerivedArtifact", derived(d(DA_ONE, release=RELEASE_D[:31])), "release_digest 32 bytes"),
+    "da-config-31": ("DerivedArtifact", derived(d(DA_ONE, config=CONFIG_D[:31])), "config_digest 32 bytes"),
+    "da-hop-0": ("DerivedArtifact", derived(d(DA_ONE, hop=0)), "hop_count 1..=255"),
+    "da-hop-256": ("DerivedArtifact", derived(d(DA_ONE, hop=256)), "hop_count 1..=255"),
+    "da-policy-independent": ("DerivedArtifact", derived(d(DA_ONE, policy=2)),
+                              "IndependentlyReleased refused until the audited release exists"),
+    "da-policy-0": ("DerivedArtifact", derived(d(DA_ONE, policy=0)), "policy unspecified"),
+    "da-policy-3": ("DerivedArtifact", derived(d(DA_ONE, policy=3)), "policy unknown code"),
+    "da-unknown-field": ("DerivedArtifact", derived(DA_ONE) + f_varint(15, 1), "R4 unknown field"),
+}
+# a source key written as a present field of length 0: laid by hand (f_bytes omits an empty value); the reader drops
+# the empty default on re-encode, so R4 refuses it. The artifact field is the first 18 bytes (tag, length, 16 bytes)
+DA_BAD["da-source-key-explicit-empty"] = (
+    "DerivedArtifact",
+    derived(d(DA_ONE, sources=[]))[:18]
+    + f_rep_msg(2, [f_bytes(1, BUCKET) + key(2, 2) + varint(0) + f_bytes(3, G1)])
+    + derived(d(DA_ONE, sources=[]))[18:],
+    "R4 a source key encoded explicitly empty")
 
 
 def render(name, message, expect, why, body):
@@ -309,29 +411,35 @@ def render(name, message, expect, why, body):
     return "\n".join(lines) + "\n"
 
 
-def want():
-    out = {f"{n}.hex": render(n, m, "ok", "", b) for n, (m, b) in OK.items()}
-    out.update({f"{n}.hex": render(n, m, "MD_VALUE_MALFORMED", w, b) for n, (m, b, w) in BAD.items()})
+def want(ok, bad):
+    out = {f"{n}.hex": render(n, m, "ok", "", b) for n, (m, b) in ok.items()}
+    out.update({f"{n}.hex": render(n, m, "MD_VALUE_MALFORMED", w, b) for n, (m, b, w) in bad.items()})
     return out
 
 
+SETS = ((FIX, OK, BAD), (FIX_DA, DA_OK, DA_BAD))
+
+
 def main(mode):
-    files = want()
-    if mode == "--write":
-        os.makedirs(FIX, exist_ok=True)
-        for n, text in files.items():
-            open(os.path.join(FIX, n), "w", encoding="utf-8").write(text)
-        print(f"wrote {len(files)} fixtures ({len(OK)} ok, {len(BAD)} negative)")
-        return 0
-    have = set(os.listdir(FIX)) if os.path.isdir(FIX) else set()
-    bad = [n for n, t in files.items() if n not in have or open(os.path.join(FIX, n), encoding="utf-8").read() != t]
-    extra = sorted(have - set(files))
-    for n in bad:
-        print("DIFFERS:", n)
-    for n in extra:
-        print("UNEXPECTED:", n)
-    print("check:", "FAIL" if bad or extra else f"ok ({len(files)} fixtures match)")
-    return 1 if bad or extra else 0
+    failed = False
+    for fix, ok, neg in SETS:
+        files = want(ok, neg)
+        if mode == "--write":
+            os.makedirs(fix, exist_ok=True)
+            for n, text in files.items():
+                open(os.path.join(fix, n), "w", encoding="utf-8").write(text)
+            print(f"wrote {len(files)} fixtures ({len(ok)} ok, {len(neg)} negative) to {os.path.relpath(fix, ROOT)}")
+            continue
+        have = set(os.listdir(fix)) if os.path.isdir(fix) else set()
+        bad = [n for n, t in files.items() if n not in have or open(os.path.join(fix, n), encoding="utf-8").read() != t]
+        extra = sorted(have - set(files))
+        for n in bad:
+            print("DIFFERS:", n)
+        for n in extra:
+            print("UNEXPECTED:", n)
+        print(f"check {os.path.relpath(fix, ROOT)}:", "FAIL" if bad or extra else f"ok ({len(files)} fixtures match)")
+        failed = failed or bool(bad or extra)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -589,6 +589,13 @@ def validate_member(name, m):
         k = m.get("key_id", "")
         need(k.startswith("sha256:") and len(k) == 71 and all(c in "0123456789abcdef" for c in k[7:]),
              "details.key_id")
+    elif name == "mgt_namespace_security_profile_updated":
+        # KMS 2e (ii-a2): the old and new versions (appended, never skipped), the new default's mode only (1 none, 2
+        # selected), and the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(m.get("to_version", 0) == m.get("from_version", 0) + 1, "details.to_version")
+        need(m.get("encryption_kind", 0) in (1, 2), "details.encryption_kind")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -908,6 +915,8 @@ K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: 
 K_RECOVERY_POLICY_SET, LOCAL_RECOVERY_POLICY_UPDATE = 0x0007000C, 38  # WP-D1-18 slice 1a: agent.mgmt.local
 K_RECOVERY_RESUMED, RECOVERY_RESUME = 0x0007000F, 83  # WP-D1-18 slice 3: agent.recovery.local
 K_RECOVERY_JOURNAL_REBUILT, RECOVERY_JOURNAL_REBUILD = 0x00070010, 88  # WP-D1-18 S2.18: agent.recovery.local
+# KMS 2e (ii-a2): PATCH /v1/namespaces/{namespace_id}/security-profile's T1 record, action 93 (SEAM-17 MGT audit_code)
+K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1488,6 +1497,20 @@ def goldens():
         "common": common("recovery.journal.rebuild", origin=5), "truncated_bytes": 96, "unacknowledged_frames": 1,
         "key_id": "sha256:" + "c4" * 32}}
     g["kind-mgt-recovery-journal-rebuilt"] = ev
+    # KMS 2e (ii-a2): CP-019 commits a namespace's security profile v2 (explicit none) for PATCH
+    # /v1/namespaces/{namespace_id}/security-profile, its T1 record the version transaction's own audit.required event in
+    # outbox partition 0; actor the dispatch's principal, target the namespace, action 93, origin http-cluster
+    profile_ns = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    ev = base(80, K_NS_PROFILE_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=NAMESPACE_PROFILE_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_namespace_security_profile_updated": {
+        "common": common("namespaces.security_profile.update", origin=2), "from_version": 1, "to_version": 2,
+        "encryption_kind": 1, "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-namespace-security-profile-updated"] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -1860,6 +1883,16 @@ def refusals(g):
     mutate("refuse-recovery-journal-rebuilt-key-id-without-prefix", "kind-mgt-recovery-journal-rebuilt",
            "Invalid(details.key_id)",
            lambda e: e["details"]["mgt_recovery_journal_rebuilt"].update(key_id="c4" * 32))
+    # KMS 2e (ii-a2): a profile record skipping a version, naming a mode outside none/selected, or carrying anything but
+    # the key's 8-byte fingerprint
+    nsp = "mgt_namespace_security_profile_updated"
+    mutate("refuse-namespace-profile-skipped-version", "kind-mgt-namespace-security-profile-updated",
+           "Invalid(details.to_version)", lambda e: e["details"][nsp].update(to_version=3))
+    mutate("refuse-namespace-profile-kind-3", "kind-mgt-namespace-security-profile-updated",
+           "Invalid(details.encryption_kind)", lambda e: e["details"][nsp].update(encryption_kind=3))
+    mutate("refuse-namespace-profile-key-not-fingerprint", "kind-mgt-namespace-security-profile-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][nsp].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))

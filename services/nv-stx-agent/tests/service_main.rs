@@ -616,6 +616,70 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     assert!(!err2.contains("activated now"), "{err2}");
 }
 
+/// S4.17, the SEAM-19 owner's rule 1: a `node.toml` whose `[identity.store]` pin is not 64 hex digits (and whose
+/// `[identity.feed]` carries storage's unknown key) still starts: READY=1, `agent.mgmt` answers `GET /v1/health` over
+/// the pinned `mgmt` TLS (401 without a session: the route is served), and the agent logs a WARN naming each key.
+/// The relay half of the rule (closed, never served) is `mgmt::kms_relay::tests`, since this bed is no KMS card.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_bad_identity_table_never_fails_the_start() {
+    use nv_stx_identity::cert::pem_certificates;
+    use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+    use std::io::Write as _;
+    healthy();
+    let b = bed::new("bad-identity");
+    let toml = format!(
+        "{}\n[identity.store]\nroot_spki_sha256 = \"not-a-pin\"\ntrust_bundle = \"/nonexistent/bundle.cbor\"\n\
+         [identity.feed]\ncluster_id = \"{}\"\nvoters = []\nmetadata_trust_bundle = \"/m\"\n",
+        b.node_toml,
+        "c1".repeat(16)
+    );
+    put(&b.dir, "node.toml", toml.as_bytes());
+    let (sock, path) = bed::notify_socket(&b);
+    let args = b.args();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = spawn(&argv, &[("NOTIFY_SOCKET", &path)]);
+    let before = bed::until(&sock, "READY=1", Duration::from_secs(10));
+    assert_eq!(
+        before,
+        ["READY=1"],
+        "a bad [identity] never stops the start"
+    );
+    let pem = std::fs::read(b.state.join("mgmt-ca.pem")).unwrap();
+    let pin = MgmtPin::from_mk_certificate(&pem_certificates(&pem).unwrap()[0]).unwrap();
+    let mut cfg = mgmt_client_config(pin).unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let conn = rustls::ClientConnection::new(
+        std::sync::Arc::new(cfg),
+        rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into()),
+    )
+    .unwrap();
+    let tcp = std::net::TcpStream::connect(("127.0.0.1", b.port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(b"GET /v1/health HTTP/1.1\r\nhost: node\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    let _ = tls.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 401 "), "{text}");
+    bed::kill(&child, "-TERM");
+    bed::until(&sock, "STOPPING=1", Duration::from_secs(5));
+    let st = wait_exit(&mut child, Duration::from_secs(5));
+    let err = stderr_of(&mut child);
+    assert_eq!(st.code(), Some(0), "{st:?} {err}");
+    let log = std::fs::read_to_string(b.state.join("log/log.v1.jsonl")).unwrap_or_default();
+    for key in [
+        "identity.store.root_spki_sha256",
+        "identity.feed.metadata_trust_bundle",
+    ] {
+        assert!(
+            log.contains(key) || err.contains(key),
+            "{key}: {err}\n{log}"
+        );
+    }
+}
+
 /// DENY: the node is not the platform the BOM qualifies (69, DEP 25), every mismatching field named, and no READY.
 #[cfg(feature = "bed-probe-root")]
 #[test]

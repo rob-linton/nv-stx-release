@@ -1690,6 +1690,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
         lbs_per_storage: 1,
         md5_workers: None,
         storage_targets: Vec::new(),
+        compat_profile: false,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider: None,
         #[cfg(feature = "provider-cuobject-rdma")]

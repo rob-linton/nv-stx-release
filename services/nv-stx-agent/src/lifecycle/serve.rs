@@ -332,6 +332,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             resources,
             providers,
             inventory,
+            preset_dropins,
+            identity,
         },
         platform,
     ) = match preflight(&a) {
@@ -689,6 +691,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         node.journal.clone();
     provider_set.reconcile(&provider_journal);
     if let Some(p) = &packages {
+        // S1.4 (a): an installation's provider Start sends the service's preset drop-in first
+        p.set_preset_dropins(std::sync::Arc::clone(&preset_dropins));
         p.set_providers(std::sync::Arc::clone(&provider_set));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
@@ -711,7 +715,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
     mgmt::unit_requests::start(
-        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id)
+            .with_dropins(preset_dropins),
         unit_plan,
         &*node.journal,
         devmode.as_deref(),
@@ -829,30 +834,83 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // S4.2 c: POST /v1/search reaches the CP-019 broker at <runtime_dir>/mdbroker/broker.sock (SEAM-12 0x0026); a
     // storage that does not serve it answers 503 per request, never at start
     // WP-M0-20 task 4c slice 2d (SEAM-17 §3.21.3): on a KMS card (the KMS unit's account installed, as for
-    // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. Interim, fail closed: no svc trust bundle reaches the
-    // agent yet, so no caller is authenticated, and no launch token is held until the role supervisor launches the KMS
+    // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. S4.17: its anchors come from node.toml's
+    // [identity.store] (the signed bundle at or above the 0x8013 floor, read only) and its revocation knowledge from
+    // [identity.feed]; either missing or refused only closes the relay, never the start (kms_relay::source). No launch
+    // token is held until the role supervisor launches the KMS (503)
     let kms_relay = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
     .role_installed(nv_stx_types::ServiceRole::Kms)
     .then(|| {
-        tracing::info!(
-            route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
-            "KMS card: the KmsAdmin relay is served (no service-client trust yet: every caller is refused)"
-        );
-        std::sync::Arc::new(mgmt::kms_relay::KmsRelay::new(
-            None,
+        let floors = node.floors.clone();
+        let relay = mgmt::kms_relay::source::open(
+            mgmt::kms_relay::source::Inputs {
+                identity: &identity,
+                floor: std::sync::Arc::new(move || {
+                    use nv_stx_identity::floors::FloorStore as _;
+                    floors
+                        .load()
+                        .ok()
+                        .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+                }),
+                keys: std::sync::Arc::clone(&node.keys),
+                mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
+            },
             std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
                 runtime_dir.join("supervisor/kms/supervisor.sock"),
             )),
-        ))
+        );
+        tracing::info!(
+            route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
+            closed = relay
+                .closed_reason(devmode.as_deref().is_some_and(|d| {
+                    d.state().mode == nv_stx_config::devmode::NodeMode::Development
+                }))
+                .unwrap_or("no"),
+            "KMS card: the KmsAdmin relay is served"
+        );
+        std::sync::Arc::new(relay)
     });
+    // WP-D3-17 L1: on every card with an [identity] table, the device attestation loop dials the [identity.feed]
+    // members with MK and holds the card's device decision for L2. Like the relay it never fails the start: an unusable
+    // input closes it with a WARN and a readiness reason (crate::attest)
+    let attester = {
+        let floors = node.floors.clone();
+        let epochs = node.floors.clone();
+        let dev = devmode.clone();
+        crate::attest::open(crate::attest::Inputs {
+            identity: &identity,
+            floor: std::sync::Arc::new(move || {
+                use nv_stx_identity::floors::FloorStore as _;
+                floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            key_epoch: std::sync::Arc::new(move || {
+                use nv_stx_identity::floors::FloorStore as _;
+                epochs.load().ok().map(|f| f.key_epoch.get())
+            }),
+            keys: std::sync::Arc::clone(&node.keys),
+            mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
+            node: node.node_id,
+            development: std::sync::Arc::new(move || {
+                dev.as_deref().is_some_and(|d| {
+                    d.state().mode == nv_stx_config::devmode::NodeMode::Development
+                })
+            }),
+            timing: crate::attest::Timing::PRODUCTION,
+        })
+        .map(std::sync::Arc::new)
+    };
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
-            .with_kms_relay(kms_relay),
+            .with_kms_relay(kms_relay)
+            .with_attester(attester),
     );
     // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)
     let node_tls = match claim_host
@@ -1044,6 +1102,8 @@ pub(crate) fn preflight(
     let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
     // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
+    // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
+    let preset_dropins = std::sync::Arc::new(resolved.preset.dropins());
     // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
     // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
     // SEAM-11 INV-TOP-43: nothing is probed at request time
@@ -1074,6 +1134,8 @@ pub(crate) fn preflight(
             resources: loaded.config.resources,
             providers: loaded.config.providers,
             inventory,
+            preset_dropins,
+            identity: loaded.config.identity,
         },
         platform,
     ))
@@ -1126,6 +1188,11 @@ pub(crate) struct Binds {
     pub(crate) providers: nv_stx_config::bootstrap::Providers,
     /// The inventory's startup facts; `None` when MemTotal or the interface names could not be read.
     pub(crate) inventory: Option<StartupInventory>,
+    /// S1.4 (a): the `50-nv-stx-preset.conf` drop-in of each `.service` unit the admitted preset budgets (empty for an
+    /// unbudgeted preset), sent to the helper before the agent starts that unit.
+    pub(crate) preset_dropins: crate::mgmt::unit_requests::PresetDropins,
+    /// node.toml's `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused (never fatal).
+    pub(crate) identity: nv_stx_config::bootstrap::Identity,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

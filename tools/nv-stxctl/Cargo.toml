@@ -16,6 +16,9 @@ nv-stx-mgmt-api = { workspace = true, features = ["client"] }
 nv-stx-identity = { workspace = true }
 nv-stx-config = { workspace = true }
 nv-stx-types = { workspace = true }
+# WP-D1-10 task 4 (S2.10 a1): `development explain` builds SEAM-18 §3.14's causal explanation with the pure
+# `nv_stx_telemetry::explain` (L1, already in the graph through nv-stx-mgmt-api)
+nv-stx-telemetry = { workspace = true }
 # WP-D0-05 PR-1: `serde` to read the SEAM-20 §3.21 problem document of a refused request (its kind gives the exit code)
 nv-stx-errors = { workspace = true, features = ["serde"] }
 # WP-D0-05 PR-1, the remote client: rustls (a blocking `ClientConnection` over std TCP, configured only by SEAM-13's
@@ -49,7 +52,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-13", "SEAM-17", "SEAM-19", "SEAM-20", "SEAM-23"]
+seams-consumed = ["SEAM-02", "SEAM-13", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-23"]
 layer          = "tool"
 role           = "tool"
 unsafe-policy  = "forbid"
