@@ -696,3 +696,222 @@ fn the_grant_needs_a_synchronised_clock_and_lives_at_most_the_cap() {
     );
     assert_eq!(reads.get(), 3);
 }
+
+// KMS 2e (ii-a2) piece 2b: the dispatch's principal (field 4) and idempotency binding (field 9), the T1 audit event
+// CP-019 commits in the version's transaction, and the AuditRef the 2xx carries.
+
+const PRINCIPAL: [u8; 16] = [0x5a; 16];
+const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+
+/// A profile update as CP-023 sends it: `[tenant, namespace]`, If-Match 1, explicit none, fields 4 and 9 filled.
+fn profile_request() -> DispatchRequest {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
+    };
+    let mut r = request(OP_PROFILE_UPDATE, RID);
+    r.body = EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    r.principal = Some(dispatch::PrincipalContext {
+        principal_id: PRINCIPAL.to_vec(),
+        kind: dispatch::PrincipalKind::LocalUser as i32,
+        home_tenant_id: vec![0x61; 16],
+        credential_id: vec![0x6c; 16],
+        credential_generation: 3,
+        authority: Some(dispatch::AuthorityScope {
+            kind: dispatch::AuthorityKind::Cluster as i32,
+            id: vec![0x0c; 16],
+        }),
+    });
+    r.idempotency = Some(dispatch::IdempotencyBinding {
+        key_fingerprint: FP.to_vec(),
+        binding_digest: vec![0xd1; 32],
+    });
+    r
+}
+
+/// ALLOW: a request with both fields is admitted with the principal and binding as sent. DENY: field 4 or 9 absent,
+/// a principal that is not a SEAM-02 `PrincipalContext`, a 7-byte fingerprint, a short or all-zero digest are each
+/// `ERR_MALFORMED_MESSAGE` before any grant, read or write (`update_input` runs ahead of `grant_for`).
+#[test]
+fn kms2e_ii_a2_a_profile_update_needs_its_principal_and_idempotency_binding() {
+    let i = update_input(&profile_request()).unwrap();
+    assert_eq!(i.scope, grant_scope());
+    assert_eq!(i.if_match, 1);
+    assert_eq!(
+        i.caller,
+        Caller {
+            principal: nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+            fingerprint: FP,
+            digest: [0xd1; 32],
+        }
+    );
+    let deny: [(&str, Mutation); 7] = [
+        ("no principal", |r| r.principal = None),
+        ("no idempotency", |r| r.idempotency = None),
+        ("principal kind unset", |r| {
+            r.principal.as_mut().unwrap().kind = dispatch::PrincipalKind::Unspecified as i32;
+        }),
+        ("principal id short", |r| {
+            r.principal.as_mut().unwrap().principal_id = vec![0x5a; 15];
+        }),
+        ("fingerprint 7 bytes", |r| {
+            r.idempotency.as_mut().unwrap().key_fingerprint = FP[..7].to_vec();
+        }),
+        ("digest 31 bytes", |r| {
+            r.idempotency.as_mut().unwrap().binding_digest = vec![0xd1; 31];
+        }),
+        ("digest all zero", |r| {
+            r.idempotency.as_mut().unwrap().binding_digest = vec![0; 32];
+        }),
+    ];
+    for (why, f) in deny {
+        let mut r = profile_request();
+        f(&mut r);
+        assert_eq!(
+            update_input(&r).err(),
+            Some(err::ERR_MALFORMED_MESSAGE),
+            "{why}"
+        );
+    }
+    // the other refusals keep their codes
+    let mut r = profile_request();
+    r.if_match = None;
+    assert_eq!(update_input(&r).err(), Some(err::ERR_PRECONDITION_REQUIRED));
+    let mut r = profile_request();
+    r.body = b"{}".to_vec();
+    assert_eq!(update_input(&r).err(), Some(err::ERR_MALFORMED_MESSAGE));
+}
+
+/// One change to a request.
+type Mutation = fn(&mut DispatchRequest);
+
+fn profile_event() -> ProfileEvent {
+    ProfileEvent {
+        event_id: [0xae; 16],
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xe1; 16]).unwrap(),
+        commit: nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+        policy_generation: 5,
+        node: [0x1e; 16],
+        scope: grant_scope(),
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        encryption_kind: 1,
+        key_fingerprint: FP,
+    }
+}
+
+/// The T1 row CP-019 commits: an `audit.required` draft in partition 0, under the scope's CommitId, carrying a
+/// `mgt.namespace.security_profile_updated` event the SEAM-18 codec accepts, in this namespace's T1 stream, the
+/// dispatch's principal as actor and the key's fingerprint (never the key) in its details. DENY: a skipped version is
+/// refused by the codec, so the closure fails and nothing commits (CP-019's `a_refused_audit_commits_nothing`).
+#[test]
+fn kms2e_ii_a2_the_audit_draft_carries_this_namespaces_t1_event() {
+    use nv_stx_telemetry::audit::proto::{
+        actor::Actor, audit_details::Details, audit_source::Source,
+    };
+    let (draft, event_id) = profile_event().draft(1, 2).unwrap();
+    assert_eq!(event_id, [0xae; 16]);
+    assert_eq!(
+        draft.class,
+        nv_stx_metadata::outbox::EventClass::AuditRequired
+    );
+    assert_eq!(draft.partition, 0);
+    assert_eq!(draft.policy_generation, 5);
+    assert_eq!(draft.trace_id, Some(RID));
+    assert_eq!(draft.commit_id.map(|c| *c.as_bytes()), Some([0x77; 16]));
+    assert_eq!(*draft.event_id.as_bytes(), [0xe1; 16]);
+    let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+    assert_eq!(
+        d.kind().to_string(),
+        "mgt.namespace.security_profile_updated"
+    );
+    let ev = d.event();
+    assert_eq!(ev.event_id, [0xae; 16]);
+    assert_eq!(ev.action, 91);
+    let stream = ev.stream.as_ref().unwrap();
+    assert_eq!(stream.partition, [0, 0]);
+    let scope = stream.scope.as_ref().unwrap();
+    assert_eq!(
+        (scope.tenant_id.as_slice(), scope.namespace_id.as_slice()),
+        (&[0x61; 16][..], &[0x81; 16][..])
+    );
+    let Some(Actor::Principal(p)) = ev.actor.as_ref().and_then(|a| a.actor.as_ref()) else {
+        panic!("actor {:?}", ev.actor)
+    };
+    assert_eq!(p.principal_id, PRINCIPAL);
+    let Some(Source::Live(s)) = ev.source.as_ref().and_then(|s| s.source.as_ref()) else {
+        panic!("source")
+    };
+    assert_eq!(
+        (s.node_id.as_slice(), s.service.as_str()),
+        (&[0x1e; 16][..], "storage")
+    );
+    let Some(Details::MgtNamespaceSecurityProfileUpdated(m)) =
+        ev.details.as_ref().and_then(|x| x.details.as_ref())
+    else {
+        panic!("details")
+    };
+    assert_eq!((m.from_version, m.to_version, m.encryption_kind), (1, 2, 1));
+    assert_eq!(m.key_fingerprint, FP);
+    // the first version of a namespace without one: 0 -> 1
+    assert!(profile_event().draft(0, 1).is_ok());
+    // DENY: the codec refuses a skipped version; the closure's refusal commits nothing
+    assert_eq!(
+        profile_event().draft(1, 3).unwrap_err().code(),
+        err::ERR_INTERNAL
+    );
+}
+
+/// The XO's required check at the storage end: the 2xx a commit (or its replay) answers carries an AuditRef CP-023's
+/// `check_route_audit` accepts for this namespace, and refuses for another namespace or tenant.
+#[test]
+fn kms2e_ii_a2_the_2xx_audit_ref_passes_cp023s_check_for_this_namespace_only() {
+    let u = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated {
+        version: 2,
+        audit: nv_stx_metadata::authority::OutboxPosition {
+            partition: 0,
+            commit_order: 9,
+        },
+        audit_event_id: [0xae; 16],
+        replayed: false,
+    };
+    let r = DispatchResponse {
+        status: 200,
+        body: Vec::new(),
+        etag_revision: Some(2),
+        audit_ref: profile_audit_ref(grant_scope(), &u),
+    };
+    assert_eq!(
+        dispatch::check_route_audit(&r, &[0x61; 16], &[0x81; 16]),
+        Ok(())
+    );
+    assert_eq!(
+        dispatch::check_route_audit(&r, &[0x61; 16], &[0x82; 16]),
+        Err(dispatch::AuditRefusal::Scope)
+    );
+    assert_eq!(
+        dispatch::check_route_audit(&r, &[0x62; 16], &[0x81; 16]),
+        Err(dispatch::AuditRefusal::Scope)
+    );
+    // a replay answers the same reference
+    let replay = profile_audit_ref(grant_scope(), &{
+        let mut v = u;
+        v.replayed = true;
+        v
+    });
+    assert_eq!(replay, r.audit_ref);
+}
+
+/// The route's constants are the registry's (SEAM-17 generated route table), not storage's own copy.
+#[test]
+fn kms2e_ii_a2_profile_operation_and_action_are_the_registrys() {
+    let row = nv_stx_mgmt_api::generated::routes::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == PROFILE_OPERATION)
+        .unwrap();
+    assert_eq!(row.audit_code.map(u32::from), Some(PROFILE_ACTION));
+}
