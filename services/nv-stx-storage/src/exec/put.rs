@@ -47,8 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
-    chunk_count,
+    ChunkIds, GateFacts, MAX_PART_LEAVES, PublishGate, PublishOutcome, PublishRequest,
+    RetentionJudgement, chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -469,6 +469,14 @@ fn permit_refusal(e: ExecError) -> PutRefused {
     refusal(check, status, code(error), false)
 }
 
+/// q79 C7: whether a part of `declared_len` bytes, cut at `limits`' record size, has its leaf pages under one Interior
+/// root ([`MAX_PART_LEAVES`]).
+pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> bool {
+    let records =
+        usize::try_from(declared_len.div_ceil(limits.record_size.max(1))).unwrap_or(usize::MAX);
+    chunk_count(records) <= MAX_PART_LEAVES
+}
+
 /// The answer to a `WorkerPut` abandonment.
 fn abandoned(reason: AbandonReason) -> PutRefused {
     match reason {
@@ -676,6 +684,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the ingest holds the one record ([`Self::defer_for_bench`]).
     #[cfg(feature = "data-path")]
     deferring: bool,
+    /// q79 slice 3: the held record is the LAST of 2..=16 (`object_meta_one_sync_multi_record`): its OBJECT_META is v5,
+    /// listing the earlier records, and the stream takes no early place while it streams ([`Self::early_candidate`]).
+    #[cfg(feature = "data-path")]
+    deferring_last: bool,
     /// S4.12: the ingest took the PUT's EC plan ([`Self::set_ec`]); a coded PUT is never answered early, so it never
     /// holds an early place either ([`Self::early_candidate`]).
     #[cfg(feature = "data-path")]
@@ -834,12 +846,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             metadata,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
-        // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
-        // here before any byte rather than at its commit
-        let one_page = limits
-            .record_size
-            .saturating_mul(u64::from(limits.max_inline_records));
-        if part.is_some() && declared_len > one_page {
+        // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
+        // its leaf pages under an Interior root (two syncs: no hold takes a part over one record, `defer_for_bench`).
+        // One whose leaves would not fit one Interior root (`MAX_PART_LEAVES`, far above S3's 5 GiB part) is refused
+        // here, before any byte, rather than by its commit's guard after every record is written
+        if part.is_some() && !part_leaves_admitted(declared_len, limits) {
             return Err(engine(code(err::ERR_UNSUPPORTED)));
         }
         let minted = |e: DomainError| engine(NvStxError::from(e));
@@ -915,6 +926,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             object_meta: None,
             #[cfg(feature = "data-path")]
             deferring: false,
+            #[cfg(feature = "data-path")]
+            deferring_last: false,
             #[cfg(feature = "data-path")]
             coded: false,
             #[cfg(feature = "data-path")]
@@ -997,6 +1010,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             None => false,
         };
         self.coded |= on;
+        // q79 slice 4 (review MED on #2182): the ingest dropped a last-record hold taken at admit, so this PUT is
+        // erasure-coded with its parity and never held one-sync
+        if on && self.deferring_last {
+            self.deferring = false;
+            self.deferring_last = false;
+        }
         Ok(on)
     }
 
@@ -1874,6 +1893,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // WP-D2-02 slice 2, W5 (SEAM-16 §3.9 0x0006, INV-EXT-17): the exact candidate goes to the bed's pre-publish gate
         // before the commit transaction opens. A required gate under the `deny` policy (§3.10.4): every answer but an
         // accepted proposal abandons the PUT with nothing published, and the version stores the rechecked metadata.
+        // S3.3 (WP-D2-03): the kernel's release decision on a gated PUT, for its version release row; none, no gate
+        #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
+        let mut release: Option<nv_stx_object_io::pipeline::publication::ReleaseRecord> = None;
         #[cfg(feature = "data-path")]
         if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
             // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest
@@ -1881,13 +1903,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 .ready
                 .as_ref()
                 .map(|r| (self.req.generation, *r.sha256()));
-            match super::pre_publish::run(
+            match super::pre_publish::run_released(
                 g,
                 &self.ctx,
                 &super::pre_publish::Candidate::put(&self.req),
                 content,
             ) {
-                Ok(md) => self.req.metadata = md,
+                Ok((md, decided)) => {
+                    self.req.metadata = md;
+                    release = decided;
+                }
                 Err((status, c)) => {
                     let r = refusal(PutCheck::PrePublish, status, code(c), false);
                     return PutAnswer::Refused(self.abandon(r));
@@ -1915,6 +1940,33 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 }
             }
         }
+        // q79 C7: a part of more than one page's records is staged as leaf pages of its own manifest, each under its own
+        // kernel-minted commit identity
+        let mut leaves = Vec::new();
+        if self.part.is_some() {
+            for _ in 0..chunk_count(records) {
+                match ids::mint::<Storage, CommitKind>(&mut self.entropy) {
+                    Ok(c) => leaves.push(c),
+                    Err(_) => {
+                        let r = internal(PutCheck::Engine);
+                        return PutAnswer::Refused(self.abandon(r));
+                    }
+                }
+            }
+        }
+        // and the `gc.handoff` event its first leaf transaction commits (kind 7: CP-017 retires the leaves once no part
+        // row names them)
+        let part_staged_event = if leaves.is_empty() {
+            None
+        } else {
+            match ids::mint::<Storage, OutboxEventKind>(&mut self.entropy) {
+                Ok(e) => Some(e),
+                Err(_) => {
+                    let r = internal(PutCheck::Engine);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+            }
+        };
         // WP-D0-11 (e): the IDs of the publication's T1 audit record and of the outbox event carrying it (SEAM-02 0x00A3,
         // 0x0022: the storage kernel's), drawn before anything is published
         // WP-D0-13 task 6: and of the `gc.handoff` events an overwrite, and a chunked PUT's first chunk, commit with
@@ -1964,7 +2016,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
-                staged_event_id: None,
+                staged_event_id: part_staged_event,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
                 // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field
@@ -1979,8 +2031,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
                 ec: None,
+                release: None,
             };
             let req = PartCommitRequest {
+                leaves: &leaves,
                 staged: &staged,
                 upload_id: part.upload_id,
                 part_number: part.part_number,
@@ -2104,6 +2158,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             writer: self.writer,
             // S4.12 slice 1: an erasure-coded PUT's descriptor and parity rows commit with its version
             ec: ready.ec(),
+            // S3.3: the gate's release decision, written into the version release row
+            release: release.as_ref(),
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -2419,6 +2475,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         });
         self.outcome == Outcome::Pending
             && self.deferring
+            // q79 slice 3: a multi-record body takes its place at the permit, never while it streams (review MED-1)
+            && !self.deferring_last
             && !self.coded
             && self.part.is_none()
             && self.writer.is_none()
@@ -2526,12 +2584,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
     /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
     /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
-    /// each tag 4 + key + value; each record 96). A PUT that does not fit is never held, so it takes the synchronous
+    /// each tag 4 + key + value; q79 slice 3: `earlier` v5 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
+    /// byte, for a held last record). A PUT that does not fit is never held, so it takes the synchronous
     /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
     /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
     /// `object_meta::MAX_TAG_KEY` (a held PUT whose value does not encode is refused, `permit_early`).
     #[cfg(feature = "data-path")]
-    fn object_meta_fits(&self, records: usize) -> bool {
+    fn object_meta_fits(&self, earlier: usize) -> bool {
         use nv_stx_format::object_meta::{MAX_TAG_KEY, MAX_TAG_VALUE, MAX_TAGS};
         let m = &self.req.metadata;
         if m.tags.len() > MAX_TAGS
@@ -2561,7 +2620,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             + m.content_type.len()
             + entries
             + tags
-            + 96 * records;
+            + if earlier > 0 {
+                1 + nv_stx_format::object_meta::EARLIER_ENTRY_LEN * earlier
+            } else {
+                0
+            };
         len <= nv_stx_format::object_meta::MAX_OBJECT_META_LEN
     }
 
@@ -2569,8 +2632,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// OBJECT_META under one `fdatasync` ([`Self::flush_deferred`]). Only a PUT that will be [`Self::early_eligible`]
     /// whatever its body (a whole, unconditional, raw PutObject of one record whose metadata fits); called right after
     /// [`Self::accept`], before any window. Returns whether the record is held.
+    ///
+    /// q79 slice 3: with `multi_record` (`object_meta_one_sync_multi_record`), a PutObject of 2..=16 records whose v5
+    /// value fits holds its LAST record instead, written with its OBJECT_META v5 once every earlier record is durable
+    /// (SEAM-05 ruling (a) of lane nv-stx on #2169). An UploadPart keeps the single-record rule.
     #[cfg(feature = "data-path")]
-    pub(crate) fn defer_for_bench(&mut self) -> bool {
+    pub(crate) fn defer_for_bench(&mut self, multi_record: bool) -> bool {
         let raw = self.ctx.bucket().is_some_and(|b| {
             matches!(b.deduplication, nv_stx_types::profile::Selection::None)
                 && matches!(b.compression, nv_stx_types::profile::Selection::None)
@@ -2586,6 +2653,22 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && let Some(ingest) = self.ingest.as_mut()
         {
             self.deferring = ingest.defer_single_record();
+        }
+        let earlier = self
+            .ingest
+            .as_ref()
+            .map_or(0, |i| i.planned().saturating_sub(1));
+        if !self.deferring
+            && multi_record
+            && self.part.is_none()
+            && earlier >= 1
+            && matches!(self.req.conditional, PutCondition::None)
+            && raw
+            && self.object_meta_fits(earlier)
+            && let Some(ingest) = self.ingest.as_mut()
+        {
+            self.deferring = ingest.defer_last_record();
+            self.deferring_last = self.deferring;
         }
         self.deferring
     }
@@ -2638,6 +2721,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // the store answered the marked write as done but its receipts do not name the record: the mark may be
             // durable (SEAM-20 INV-ERR-13), as below
             Err(f) if f.written && marked => return Err(self.mark_durable_refused()),
+            // q79 slice 3 (SEAM-05 ruling (a) condition 4): a held last record's failed carrier write or sync leaves its
+            // mark's durability unknown, so the outcome is open (ERR_OUTCOME_UNKNOWN with this PUT's commit, withdrawn
+            // through the marker by the route), never a definite refusal; the single-record path is unchanged
+            Err(_) if marked && self.deferring_last => return Err(self.mark_durable_refused()),
             Err(f) => {
                 return Err(refusal(
                     PutCheck::Engine,
@@ -2744,8 +2831,32 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         committed_at_ns: i64,
         audit_event_id: AuditEventId,
     ) -> Option<Vec<u8>> {
-        use nv_stx_format::object_meta::{MetaAudit, MetaPart, ObjectMetaV1};
+        use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, MetaPart, ObjectMetaV1};
         let ready = self.ready.as_ref()?;
+        // q79 slice 3: a held last record names every earlier record (all durable, their receipts in object order) with
+        // its own digest, so the replay can rebuild and check the body from its blocks; a held single record is the
+        // whole object
+        let digests = self
+            .deferred
+            .as_ref()
+            .map_or(&[][..], |d| d.earlier_sha256());
+        if self.deferring_last && digests.len() != ready.receipts().len() {
+            return None;
+        }
+        let earlier: Vec<MetaEarlierRecord> = if self.deferring_last {
+            ready
+                .receipts()
+                .iter()
+                .zip(digests)
+                .map(|(r, sha256)| MetaEarlierRecord {
+                    record_id: *r.record_id.as_bytes(),
+                    locator: r.locator,
+                    sha256: *sha256,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let meta = ObjectMetaV1 {
             bucket: *self.req.bucket.as_bytes(),
             generation: *self.req.generation.as_bytes(),
@@ -2766,7 +2877,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 (E3a): the acked tag set rides the same fdatasync, so the replay publishes it (never none)
             tags: self.req.metadata.tags.clone(),
             records: Vec::new(),
-            carrier_is_object: true,
+            // q79 slice 3: a v5 carrier (carrier code 2) is the body's last record, not the whole object
+            carrier_is_object: !self.deferring_last,
             // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync (no extra write or sync)
             audit: Some(MetaAudit {
                 request_id: *self.ctx.request_id().as_bytes(),
@@ -2789,8 +2901,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             }),
             // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
             complete: None,
-            // q79: a held single record is the whole object (multi-record carriers come with slice 2)
-            earlier: Vec::new(),
+            earlier,
+            chain: None,
         };
         meta.encode().ok()
     }

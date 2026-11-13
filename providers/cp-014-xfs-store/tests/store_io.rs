@@ -1587,6 +1587,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             part: None,
             complete: None,
             earlier: Vec::new(),
+            chain: None,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1759,6 +1760,7 @@ mod recycling {
             part: None,
             complete: None,
             earlier: Vec::new(),
+            chain: None,
         };
         object_meta_tlv(meta.encode().unwrap())
     }
@@ -2291,6 +2293,7 @@ mod data_io_modes {
             write_dontneed,
             direct_min_bytes: MIN,
             write_direct: false,
+            zero_ahead: true,
         }
     }
 
@@ -2312,6 +2315,49 @@ mod data_io_modes {
             Arc::new(RawCodes),
         )
         .with_data_io(data_io)
+    }
+
+    /// S6.28 P1 DIAGNOSTIC switch: with `zero_ahead` on (the default) a 64 KiB record's lane writes zeros past it; with
+    /// it off the segment ends at the record (no zero bytes). The oracle is the filesystem: the segment file's length
+    /// against the record's span end. Both records read back.
+    #[test]
+    fn s628_the_zero_ahead_switch_off_leaves_no_zeros_past_a_small_record() {
+        for on in [true, false] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(
+                &pool,
+                4096,
+                DataIo {
+                    zero_ahead: on,
+                    ..io(ReadMode::Buffered, false)
+                },
+            );
+            let sc = scope(&OWNER, rw());
+            let p = pattern(7, 64 << 10);
+            let r = block_on(st.write_records(
+                &sc,
+                batch(&[record(
+                    1,
+                    OWNER.security_domain_id,
+                    &p,
+                    &[profile_context()],
+                )]),
+            ))
+            .unwrap()
+            .remove(0);
+            st.quiesce_zero_ahead();
+            let end = r.locator.offset + u64::from(r.locator.span_len);
+            if on {
+                assert!(pool_bytes(&pool) > end, "on: zeros ahead of the record");
+            } else {
+                assert_eq!(
+                    pool_bytes(&pool),
+                    end,
+                    "off: the segment ends at the record"
+                );
+            }
+            assert_eq!(read_all(&st, &sc, &r), p);
+        }
     }
 
     /// A range read of `[s, s + n)`: the covering window (the relay slots' `read_window` path) equals the written
@@ -2615,6 +2661,7 @@ mod data_io_modes {
                 write_dontneed: false,
                 direct_min_bytes: DIRECT_MIN,
                 write_direct,
+                zero_ahead: true,
             }
         }
 

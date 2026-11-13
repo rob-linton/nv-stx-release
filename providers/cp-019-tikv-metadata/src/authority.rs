@@ -85,7 +85,9 @@ use nv_stx_metadata::value::{
 use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
-use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
+#[cfg(any(test, feature = "test-doubles", feature = "bed-config-source"))]
+use tikv_client::Transaction;
+use tikv_client::{CheckLevel, TimestampExt, TransactionClient, TransactionOptions};
 
 /// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
 /// inside SEAM-03's 256 mutations, INV-MD-08).
@@ -953,48 +955,9 @@ pub(crate) fn fence_admits(
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
 }
 
-/// The grouped RecordDirectory `0x22` key of `record`, from its RecordOwner `0x2B` intent row (D37 K2). The row was
-/// decoded through the §3.5 owner check and R9 (its `record_id` is its key's), so only its object is read here.
-pub(crate) fn record_entry_key(
-    owner: &nv_stx_metadata::records::record_directory::RecordOwner,
-    record: nv_stx_types::id::RecordId,
-) -> Result<nv_stx_metadata::authority::RecordDirectoryKey, MdError> {
-    let malformed = || NvStxError::builder(md::MD_VALUE_MALFORMED).build();
-    let bucket = <[u8; 16]>::try_from(owner.bucket_id.as_slice())
-        .ok()
-        .and_then(|b| BucketId::from_bytes(b).ok())
-        .ok_or_else(malformed)?;
-    let key =
-        nv_stx_types::name::ObjectKey::from_wire_bytes(&owner.key).map_err(|_| malformed())?;
-    Ok(nv_stx_metadata::authority::RecordDirectoryKey {
-        bucket,
-        key,
-        record,
-    })
-}
-
-/// `Guard::RecordLive` (SEAM-03 §3.15): a reuse pin is admitted only against a record whose RecordDirectory entry is
-/// present, at `expected` live generation and `Protected` (SEAM-03 L1734: RecordLive fails for any record that is not
-/// `Protected`; XO ruling, 13 November 2026). An absent entry, another generation (the record was retired or flipped
-/// since the writer read it), `Staged` (not yet published), `UnderProtected` (below its target protection), `Retiring`
-/// or `Retired` is `MD_CONFLICT`: the writer loses the race and creates a fresh protected record (MVP §10 L750). A
-/// stored state this build does not know is `MD_VALUE_MALFORMED`, never admitted.
-pub(crate) fn record_live(
-    entry: Option<&nv_stx_metadata::records::record_directory::RecordDirectoryEntry>,
-    expected: u64,
-) -> Result<(), MdError> {
-    use nv_stx_metadata::records::record_directory::ProtectionState;
-    let Some(e) = entry else {
-        return Err(conflict());
-    };
-    let state = e
-        .state()
-        .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
-    match state {
-        ProtectionState::Protected if e.live_generation == expected => Ok(()),
-        _ => Err(conflict()),
-    }
-}
+// `Guard::RecordLive`'s entry key and admission rule (SEAM-03 §3.15) are the metadata crate's, shared with its pin
+// transaction (`nv_stx_metadata::record_pins::pin_record`), so the guard and the pin decide alike
+pub(crate) use nv_stx_metadata::record_pins::{record_entry_key, record_live};
 
 /// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
 /// conditions of 9 November 2026): `released` admits (the tombstone keeps only the counter); `active` is
@@ -3824,6 +3787,38 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
                 (Vec::<u8>::from(k), v)
             })
             .collect())
+    }
+
+    async fn current_namespace_profile(
+        &mut self,
+    ) -> Result<
+        Option<nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile>,
+        MdError,
+    > {
+        use nv_stx_metadata::authority::{NamespaceSecurityProfileKey, ScanKey as _};
+        use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+        // KMS slice 2e (nv-stx5 condition 4): one reverse scan of limit 1 over this transaction's own 0xC0 range, at the
+        // transaction's start timestamp, the same snapshot as the create's other reads. A snapshot read is enough: a
+        // later profile append never changes a bucket already created (SEAM-02 §3.9, never retroactive)
+        // S6.25 (F) D3: a range read of 0xC0, which the gate admits only to unrestricted scopes and (KMS 2e (ii-a1)) the
+        // NamespaceProfileAdmin grant scope; every other grant scope is refused, as before
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_NAMESPACE_SECURITY_PROFILE)?;
+        let r = nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?;
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(p) = pairs.next() else {
+            return Ok(None);
+        };
+        let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+        let k = Vec::<u8>::from(k);
+        // SEAM-03 INV-MD-05: the §3.5 owner check, and R9 (the body's version equal to its key's), fail closed
+        let body = decode::<NamespaceSecurityProfile>(&self.scope, &k, &v)?.record;
+        NamespaceSecurityProfileKey::decode_under(&self.scope, &k)?;
+        Ok(Some(body))
     }
 }
 

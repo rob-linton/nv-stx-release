@@ -960,7 +960,8 @@ where
             })
         )
     {
-        put.defer_for_bench();
+        // q79 slice 3: a body of 2..=16 records holds its last record only with `object_meta_one_sync_multi_record`
+        put.defer_for_bench(a.bench.as_ref().is_some_and(|b| b.ack.multi_record()));
     }
     // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is a host bug, answered
     // before any byte (fail closed, never a silent fallback to one pool)

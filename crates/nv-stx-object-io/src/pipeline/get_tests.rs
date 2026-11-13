@@ -25,7 +25,8 @@ use nv_stx_errors::Deadline;
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{RecordLocatorV1, encode_locator};
 use nv_stx_format::manifest::{
-    LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, encode_manifest_page,
+    InteriorEntry, LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, decode_manifest_page,
+    encode_manifest_page,
 };
 use nv_stx_format::record::RecordKind;
 use nv_stx_format::segment::FIRST_RECORD_OFFSET;
@@ -2784,6 +2785,56 @@ async fn whole_records_longer_than_the_read_window_read_in_verified_pieces() {
     assert_eq!(w.pool.stats().in_use, 0);
 }
 
+/// S4.12 (#2211 review M1; SEAM-05 INV-IO-12, SEAM-07 INV-S3-19): a whole record's pieces each count once toward its
+/// whole check.
+/// - DENY: the record's last piece fails the whole check (a self-consistent table that disagrees with the directory),
+///   which is recoverable, so an erasure-coded window rebuilds it and records the same piece again: that second record
+///   is the whole check's refusal (`Some(None)`), never `None` (`left` wrapping past 0 skipped the check, and the GET
+///   ended OK with mixed bytes).
+/// - ALLOW: a piece that failed its own check before it was recorded (the legitimate degraded read) is recorded once by
+///   its rebuild and completes the record with the right combined CRC.
+#[test]
+fn a_whole_records_piece_counts_once_and_a_second_record_fails_closed() {
+    const P: u64 = 1 << 20;
+    let pieces: Vec<Vec<u8>> = (0..4u8)
+        .map(|i| vec![i.wrapping_mul(37).wrapping_add(1); P as usize])
+        .collect();
+    let crcs: Vec<u32> = pieces.iter().map(|p| crc32c(p)).collect();
+    let whole = crcs[1..]
+        .iter()
+        .fold(crcs[0], |acc, &c| crc32c_combine(acc, c, P));
+    // DENY: pieces 0-2 from disk, piece 3 completes with a CRC that does not match, then its rebuild records it again
+    let w = WholePieces::new(vec![P; 4]);
+    for (i, &c) in crcs.iter().enumerate().take(3) {
+        assert_eq!(w.record(i, c), None, "piece {i} does not complete the set");
+    }
+    let wrong = crcs[3] ^ 1;
+    assert!(
+        matches!(w.record(3, wrong), Some(Some(c)) if c != whole),
+        "the bad last piece completes, mismatching"
+    );
+    assert_eq!(
+        w.record(3, crcs[3]),
+        Some(None),
+        "a second record of piece 3 is refused, never skipped"
+    );
+    assert_eq!(
+        w.record(0, crcs[0]),
+        Some(None),
+        "so is a second record of any other piece"
+    );
+    // ALLOW: piece 2 failed its own check unrecorded; its rebuild records it once, last, and the record completes
+    let w = WholePieces::new(vec![P; 4]);
+    for i in [0usize, 1, 3] {
+        assert_eq!(w.record(i, crcs[i]), None, "piece {i}");
+    }
+    assert_eq!(
+        w.record(2, crcs[2]),
+        Some(Some(whole)),
+        "the rebuilt piece completes the whole check"
+    );
+}
+
 /// The sender's windows of one session (storage `serve.rs`): each window's wire CRC as the session derives it from the
 /// table CRCs, checked against the CRC-32C of its bytes, which is the receiver's check. DENY: one changed byte in a
 /// window fails that check against the derived CRC. Returns (derived, computed from the bytes).
@@ -4801,4 +4852,301 @@ async fn deny_a_tampered_sealed_record_releases_no_byte() {
     assert!(matches!(e.cause(), GetError::Key(_)), "{e:?}");
     assert_eq!(e.into_error().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
     assert_eq!(w.pool.stats().in_use, 0);
+// ---- q79 C7: a part over 16 records (leaf pages of its own manifest under an Interior root)
+
+/// q79 C7: a paged part's manifest, root page bytes, leaf pages' bytes and records ([`paged_part_manifest`]).
+type PagedPart = ([u8; 16], Vec<u8>, Vec<Vec<u8>>, Vec<[u8; 16]>);
+/// q79 C7: rewrites a paged part's root (its manifest and root bytes) before the assembly names it.
+type RootEdit<'a> = &'a dyn Fn([u8; 16], &[u8]) -> Vec<u8>;
+
+/// q79 C7: the manifest of one part over `bytes` in records of `o.record` bytes, as `commit_part` stages it: leaf pages
+/// 1..=n of at most `per_page` records each (level 0, not the root, entries at part offsets) under an Interior root
+/// (page 0, level 1) naming each page's number, range and SHA-256. Returns the manifest, the root page's bytes, each
+/// leaf page's bytes and the records.
+fn paged_part_manifest(
+    w: &World,
+    ctx: &RequestContext,
+    (bucket, key): (u8, &[u8]),
+    bytes: &[u8],
+    per_page: usize,
+    o: &Opts,
+) -> PagedPart {
+    let scope = md_scope(ctx);
+    let s = ctx.scope();
+    let n = s.namespace.as_bytes()[0];
+    let manifest = fresh();
+    let len = bytes.len() as u64;
+    let mut records = Vec::new();
+    let mut leaf_pages = Vec::new();
+    let mut interior = Vec::new();
+    let pieces: Vec<&[u8]> = bytes.chunks(o.record).collect();
+    for (p, group) in pieces.chunks(per_page).enumerate() {
+        let mut leaves = Vec::new();
+        let first = p * per_page;
+        for (j, chunk) in group.iter().enumerate() {
+            let i = first + j;
+            let record = fresh();
+            records.push(record);
+            let mut h = header(ctx, record, chunk.len() as u64, i as u64);
+            h.check_block_size = o.block;
+            w.store.recs.lock().unwrap().insert(
+                record,
+                StoredRec::new(
+                    *s.tenant.as_bytes(),
+                    *s.namespace.as_bytes(),
+                    allocation(n),
+                    h,
+                    chunk.to_vec(),
+                ),
+            );
+            w.meta.put(
+                &scope,
+                &dir_key(bucket, key, record),
+                &directory_entry(record, chunk, n, o.compression),
+            );
+            leaves.push(LeafEntry {
+                logical_offset: (i * o.record) as u64,
+                logical_length: chunk.len() as u64,
+                record_id: record,
+                record_logical_offset: 0,
+                record_logical_length: chunk.len() as u64,
+                record_kind: LEAF_RECORD_KIND_DATA,
+            });
+        }
+        let start = (first * o.record) as u64;
+        let end = (start + group.iter().map(|c| c.len() as u64).sum::<u64>()).min(len);
+        let page_number = p as u32 + 1;
+        let page = encode_manifest_page(
+            &ManifestPageV1 {
+                page_level: 0,
+                root: false,
+                assembly: false,
+                manifest_id: manifest,
+                page_number,
+                logical_start: start,
+                logical_end: end,
+                object_logical_length: len,
+                tenant_id: *s.tenant.as_bytes(),
+                namespace_id: *s.namespace.as_bytes(),
+                entries: Entries::Leaf(leaves),
+                auth_tag: None,
+            },
+            AuthTagPolicy::Absent,
+        )
+        .unwrap();
+        w.meta.put(
+            &scope,
+            &page_key(bucket, key, manifest, page_number),
+            &ManifestPageBody::new(page.clone()).unwrap(),
+        );
+        interior.push(InteriorEntry {
+            child_page_number: page_number,
+            logical_start: start,
+            logical_end: end,
+            child_sha256: sha(&page),
+        });
+        leaf_pages.push(page);
+    }
+    let root = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 1,
+            root: true,
+            assembly: false,
+            manifest_id: manifest,
+            page_number: 0,
+            logical_start: 0,
+            logical_end: len,
+            object_logical_length: len,
+            tenant_id: *s.tenant.as_bytes(),
+            namespace_id: *s.namespace.as_bytes(),
+            entries: Entries::Interior(interior),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    w.meta.put(
+        &scope,
+        &page_key(bucket, key, manifest, 0),
+        &ManifestPageBody::new(root.clone()).unwrap(),
+    );
+    (manifest, root, leaf_pages, records)
+}
+
+/// q79 C7: publishes `big` (a paged part, [`paged_part_manifest`] with 16 records a page) then `small` (a one-page part)
+/// at `(BUCKET, key)` under a one-page ASSEMBLY root, as Complete does; `root` replaces the paged part's root bytes in
+/// the assembly entry (and is written as its page 0) when `Some`. Returns the version, the paged part's manifest and
+/// its leaf pages.
+fn put_c7_assembly(
+    w: &World,
+    ctx: &RequestContext,
+    key: &[u8],
+    big: &[u8],
+    small: &[u8],
+    o: &Opts,
+    root: Option<RootEdit<'_>>,
+) -> (Written, [u8; 16], Vec<Vec<u8>>) {
+    let s = ctx.scope();
+    let (m1, mut root1, leaves, mut records) =
+        paged_part_manifest(w, ctx, (BUCKET, key), big, 16, o);
+    if let Some(f) = root {
+        root1 = f(m1, &root1);
+        w.meta.put(
+            &md_scope(ctx),
+            &page_key(BUCKET, key, m1, 0),
+            &ManifestPageBody::new(root1.clone()).unwrap(),
+        );
+    }
+    let (m2, page2, recs2) = leaf_manifest(w, ctx, (BUCKET, key), small, o);
+    records.extend(recs2);
+    let a = big.len() as u64;
+    let b = a + small.len() as u64;
+    let entries = vec![
+        PartEntry {
+            part_manifest_id: m1,
+            logical_start: 0,
+            logical_end: a,
+            part_root_sha256: sha(&root1),
+        },
+        PartEntry {
+            part_manifest_id: m2,
+            logical_start: a,
+            logical_end: b,
+            part_root_sha256: sha(&page2),
+        },
+    ];
+    let manifest = fresh();
+    let page = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: true,
+            manifest_id: manifest,
+            page_number: 0,
+            logical_start: 0,
+            logical_end: b,
+            object_logical_length: b,
+            tenant_id: *s.tenant.as_bytes(),
+            namespace_id: *s.namespace.as_bytes(),
+            entries: Entries::Part(entries),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    w.meta.put(
+        &md_scope(ctx),
+        &page_key(BUCKET, key, manifest, 0),
+        &ManifestPageBody::new(page.clone()).unwrap(),
+    );
+    let wr = publish_root(
+        w,
+        ctx,
+        (BUCKET, key),
+        (manifest, page),
+        (b, None),
+        records,
+        o,
+    );
+    (wr, m1, leaves)
+}
+
+/// q79 C7 ALLOW (nv-stx's ruling Q1(c); SEAM-05 INV-IO-24, INV-IO-28): an assembly whose first part is 40 records under
+/// an Interior root (leaf pages of 16, 16 and 8 records) reads back whole and by ranges inside one leaf page, across a
+/// leaf page boundary and across the part boundary, byte-exact, from one snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_an_assembly_over_a_paged_part_reads_whole_and_across_leaf_and_part_boundaries() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let o = Opts {
+        record: 1_000,
+        ..Opts::default()
+    };
+    let big = data(40_000, 51);
+    let small = data(7_000, 52);
+    let all: Vec<u8> = [big.clone(), small.clone()].concat();
+    let (wr, _, leaves) = put_c7_assembly(&w, &ctx, b"mpu", &big, &small, &o, None);
+    assert_eq!(leaves.len(), 3);
+    let before = w.meta.opens();
+    let mut s = open(&w, &ctx, &whole(b"mpu")).await.unwrap();
+    assert_eq!(
+        w.meta.opens(),
+        before + 1,
+        "one snapshot, the part's pages included"
+    );
+    assert_eq!(s.meta().generation, wr.generation);
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, all);
+    assert_eq!(d.chunks, 40 + 7, "every record of both parts, in order");
+    for (a, b) in [
+        (33_000, 34_000),
+        (15_999, 16_001),
+        (10_000, 36_000),
+        (39_500, 40_500),
+        (0, 47_000),
+    ] {
+        let req = get_req(BUCKET, b"mpu", VersionSelector::Current, range(a, b));
+        let mut s = open(&w, &ctx, &req).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{a}..{b}: {:?}", d.failure);
+        assert_eq!(d.bytes, all[a as usize..b as usize], "{a}..{b}");
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// q79 C7 DENY (nv-stx's ruling Q1(a): one level only; SEAM-04 INV-PF-33): a part root above level 1 (a level-2 root
+/// over a level-1 page of the same leaves) is `ManifestMismatch`, never a deeper descent; a leaf page that is not the
+/// one its root entry's digest names is `ManifestDigest`. Either way nothing is read or served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_a_part_root_above_one_level_or_a_forged_leaf_is_refused() {
+    let o = Opts {
+        record: 1_000,
+        ..Opts::default()
+    };
+    let big = data(40_000, 61);
+    let small = data(7_000, 62);
+    // a level-2 root whose one entry names page 4, the level-1 page of the leaves (the original root re-numbered)
+    let two_levels = |m: [u8; 16], root: &[u8]| -> Vec<u8> {
+        let mut mid = decode_manifest_page(root, AuthTagPolicy::Absent).unwrap();
+        mid.root = false;
+        mid.page_number = 4;
+        let mid_bytes = encode_manifest_page(&mid, AuthTagPolicy::Absent).unwrap();
+        let top = ManifestPageV1 {
+            page_level: 2,
+            root: true,
+            page_number: 0,
+            entries: Entries::Interior(vec![InteriorEntry {
+                child_page_number: 4,
+                logical_start: 0,
+                logical_end: mid.logical_end,
+                child_sha256: sha(&mid_bytes),
+            }]),
+            manifest_id: m,
+            ..mid
+        };
+        encode_manifest_page(&top, AuthTagPolicy::Absent).unwrap()
+    };
+    for case in ["two levels", "forged leaf"] {
+        let w = world();
+        let ctx = context(NS_A, BUCKET);
+        let (_, m1, leaves) = match case {
+            "two levels" => put_c7_assembly(&w, &ctx, b"mpu", &big, &small, &o, Some(&two_levels)),
+            _ => put_c7_assembly(&w, &ctx, b"mpu", &big, &small, &o, None),
+        };
+        let want = if case == "forged leaf" {
+            // page 2 replaced by page 1's bytes: a valid page, not the one the root's entry names
+            w.meta.put(
+                &md_scope(&ctx),
+                &page_key(BUCKET, b"mpu", m1, 2),
+                &ManifestPageBody::new(leaves[0].clone()).unwrap(),
+            );
+            Integrity::ManifestDigest
+        } else {
+            Integrity::ManifestMismatch
+        };
+        let e = open(&w, &ctx, &whole(b"mpu")).await.unwrap_err();
+        assert_eq!(integrity(&Some(e)), Some(want), "{case}");
+        assert!(w.store.reads().is_empty(), "{case}: no record read");
+    }
 }
