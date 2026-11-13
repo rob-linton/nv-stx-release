@@ -1111,3 +1111,17 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConEnrollmentExpired"
 owner_seam     = "SEAM-23"
 arch_source    = "DIST §3 L87 (consumption under bounded retries/expiry); SEAM-23 §3.4.6, §3.4.7"
+
+# S2.13 (WP-D1-13; nv-stx3's condition 4, 13 November 2026): a development session's `D/faults` arm or disarm the PDK
+# console relays to the card, one record per request in the batch that records it, before the card is asked: audit
+# code 91 `dev.sessions.faults.create` (op 1 arm) or 92 `dev.sessions.faults.remove` (op 2 disarm). Details the
+# session, the operation, the fault's seq in the session, the failpoint name and the target card; never the fault's
+# action arguments or any payload.
+[[kind]]
+code           = 0x000B0022
+name           = "con.dev_session.fault"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDevSessionFault"
+owner_seam     = "SEAM-23"
+arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; SEAM-17 §3.18.6"
