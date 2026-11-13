@@ -280,6 +280,8 @@ struct Md {
     earlier: RefCell<HashMap<[u8; 16], Vec<DurabilityReceipt>>>,
     /// q79 slice 4: every publication's receipts, in object order.
     bodies: RefCell<Vec<Vec<DurabilityReceipt>>>,
+    /// q79 (#2186): the v5 carriers whose earlier records the replay asked for.
+    earlier_reads: Cell<u32>,
 }
 
 impl ReplayPort for Md {
@@ -350,7 +352,12 @@ impl ReplayPort for Md {
             .copied())
     }
 
-    fn earlier(&self, carrier: &DurabilityReceipt) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+    fn earlier(
+        &self,
+        _earlier: &[nv_stx_format::object_meta::MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        self.earlier_reads.set(self.earlier_reads.get() + 1);
         self.earlier
             .borrow()
             .get(carrier.record_id.as_bytes())
@@ -3389,7 +3396,7 @@ fn reader(
 fn q79_a_clean_v5_carrier_replays_to_the_whole_object() {
     let md = Md::default();
     let ((m, r), stored) = v5_meta(b"multi", 1);
-    let checked = super::bench_replay::check_earlier(&m, reader(&stored)).unwrap();
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
     assert_eq!(checked, vec![stored[0].0.clone(), stored[1].0.clone()]);
     md.earlier
         .borrow_mut()
@@ -3424,7 +3431,7 @@ fn q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_
                 stored.remove(0);
             }
         }
-        let e = super::bench_replay::check_earlier(&m, reader(&stored)).unwrap_err();
+        let e = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap_err();
         assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
         // the earlier version of the key, which the replay must leave as its head
         let b: BucketId = tid(BUCKET);
@@ -3463,4 +3470,61 @@ fn q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_
             "{case}: the earlier records' segments are held with the carrier's"
         );
     }
+}
+
+/// q79 (SEAM-05 condition of lane nv-stx on #2186): a start re-reads a v5 carrier's earlier records only for a carrier
+/// whose publication is not settled. A carrier its key's head names (Current), one a later version replaced
+/// (Superseded) and one whose marker is Committed (published, then deleted) are passed with no read of any earlier
+/// record (the port answers none, so a read would also fail the start); only the unsettled one is read, once.
+#[test]
+fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
+    let b: BucketId = tid(BUCKET);
+    for case in ["current", "superseded", "committed"] {
+        let md = Md::default();
+        let ((m, r), _) = v5_meta(b"multi", 3);
+        match case {
+            "current" => {
+                md.heads.borrow_mut().insert(
+                    (b, b"multi".to_vec()),
+                    Head {
+                        generation: m.generation,
+                        committed_at_ns: Some(m.committed_at_ns),
+                    },
+                );
+            }
+            "superseded" => {
+                md.heads.borrow_mut().insert(
+                    (b, b"multi".to_vec()),
+                    Head {
+                        generation: [0x0F; 16],
+                        committed_at_ns: Some(m.committed_at_ns + 1),
+                    },
+                );
+            }
+            _ => {
+                md.markers.borrow_mut().insert(m.commit_id);
+            }
+        }
+        let n = run(&md, vec![(m, r)]).unwrap();
+        assert_eq!(md.earlier_reads.get(), 0, "{case}: no earlier record read");
+        assert_eq!(n.published, 0, "{case}");
+        assert_eq!(
+            (n.current, n.superseded, n.settled),
+            match case {
+                "current" => (1, 0, 0),
+                "superseded" => (0, 1, 0),
+                _ => (0, 0, 1),
+            },
+            "{case}"
+        );
+    }
+    // CONTRAST: the unsettled carrier (no head, marker absent) is the only one read
+    let md = Md::default();
+    let ((m, r), stored) = v5_meta(b"multi", 3);
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked);
+    let n = run(&md, vec![(m, r)]).unwrap();
+    assert_eq!((md.earlier_reads.get(), n.published), (1, 1));
 }
