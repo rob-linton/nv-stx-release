@@ -299,7 +299,12 @@ pub(crate) struct Script {
     /// (S4.6 Object Lock slice 2) Storage offers bit 23 `exec.object-lock-config`, as every storage of slice 2 does;
     /// off, it is an older storage that would read a lock-enabled create as a plain one and refuse ops 8/9.
     pub(crate) object_lock: bool,
+    /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
+    pub(crate) instance_id: [u8; 16],
 }
+
+/// (S5.6-3a slice 1c) The instance a conformant acceptor asserts in its HELLO_ACK.
+pub(crate) const STORAGE_INSTANCE: [u8; 16] = [0x1D; 16];
 
 /// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
 pub(crate) type EventsFor = std::sync::Arc<dyn Fn(&MetaSeen) -> Vec<Vec<u8>> + Send + Sync>;
@@ -343,6 +348,7 @@ impl Script {
             list_versions: true,
             delete_version: true,
             object_lock: true,
+            instance_id: STORAGE_INSTANCE,
         }
     }
 
@@ -953,7 +959,7 @@ fn serve_on(sock: &dyn Wire, chan: &Chan<'_>, id: &StorageId, s: &Script) -> Rep
             features_required: Some(ours.offer.required().into()),
             role: u32::try_from(ROLE_STORAGE).expect("role"),
             instance: Some(proto::InstanceRef {
-                instance_id: vec![0x1D; 16],
+                instance_id: s.instance_id.to_vec(),
                 generation: 1,
             }),
             topology: Some(proto::Topology {
@@ -994,7 +1000,7 @@ fn serve_on(sock: &dyn Wire, chan: &Chan<'_>, id: &StorageId, s: &Script) -> Rep
     send(sock, FrameType::HelloAck, &ack.encode_to_vec());
     r.cap_key_id = Some(cap_key_id);
     r.permit_key_generation = Some(permit.generation().get());
-    r.instance = Some((vec![0x1D; 16], 1));
+    r.instance = Some((s.instance_id.to_vec(), 1));
     r.admission_ref = Some((s.admission_id, STORAGE_GENERATION, STORAGE_NODE));
     machine.hello_verified(negotiated, 0).expect("hello order");
 

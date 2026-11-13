@@ -195,14 +195,28 @@ mod storage_rpc {
         Hop, Inputs, PeerRule, SessionError, StartParams, establish, registered, streams, tls,
     };
     use super::acceptor::{
-        self, Fault, Report, STORAGE_ADMISSION, STORAGE_GENERATION, STORAGE_NODE, Script,
+        self, Fault, Report, STORAGE_ADMISSION, STORAGE_GENERATION, STORAGE_INSTANCE, STORAGE_NODE,
+        Script,
     };
     use super::{fixtures, pki};
     use crate::admission::load_product;
     use crate::admission::product_tests::{World, at_now};
     use nv_stx_identity::evidence::IdCode;
     use nv_stx_identity::keystore::ServiceKeyStore as _;
-    use nv_stx_types::topology::ServiceRole;
+    use nv_stx_types::topology::{InstanceRef, ServiceRole};
+
+    /// (S5.6-3a slice 1c) Key 39 of storage's decision, and the `instance.id` its HELLO_ACK asserts.
+    #[derive(Clone, Copy)]
+    struct Inst {
+        decision: Option<[u8; 16]>,
+        asserted: [u8; 16],
+    }
+
+    /// The ALLOW: the decision admits the instance storage asserts.
+    const MATCHING: Inst = Inst {
+        decision: Some(STORAGE_INSTANCE),
+        asserted: STORAGE_INSTANCE,
+    };
 
     /// Admits loopback only: the test's stand-in for a policy that admits the configured peer (production refuses
     /// loopback, SEAM-12 INV-NET-28; the bed's loopback policy is slice 1b).
@@ -280,14 +294,19 @@ mod storage_rpc {
         NonMember,
     }
 
-    /// The lb's product identity and a `tcp://127.0.0.1:<port>` target; storage's stand-in on that port.
+    /// A Ready session's outcome: the body's result, the hop, how the session task ended, and the routed instance.
+    type Outcome<T> = Result<(T, Hop, String, InstanceRef), SessionError>;
+
+    /// The lb's product identity and a `tcp://127.0.0.1:<port>` target; storage's stand-in on that port. A Ready session
+    /// also gives the instance it routes to (`Ready::storage_instance`).
     fn run<T>(
         tag: &str,
         leaf: Leaf,
+        inst: Inst,
         fault: Fault,
         events: Vec<Vec<u8>>,
         body: impl AsyncFnOnce(streams::Client) -> T,
-    ) -> (Result<(T, Hop, String), SessionError>, Report) {
+    ) -> (Outcome<T>, Report) {
         let w = World::new(tag);
         let content = w.content();
         let s = w.lb_store(&content, ServiceRole::Lb);
@@ -319,6 +338,7 @@ mod storage_rpc {
             STORAGE_NODE,
             STORAGE_ADMISSION,
             STORAGE_GENERATION,
+            inst.decision,
         );
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(store.pkcs8("svc")));
@@ -339,6 +359,7 @@ mod storage_rpc {
         let mut script = Script::meta(&id, Vec::new());
         script.fault = fault;
         script.exec_offer = true;
+        script.instance_id = inst.asserted;
         // the product bundle's generation (World::content), which both sides sign with
         script.trust_bundle_generation = me.bundle_generation;
         script.events = Some(Arc::new(move |_| events.clone()));
@@ -382,6 +403,7 @@ mod storage_rpc {
         };
         let out = rt().block_on(async {
             let ready = establish(&me, &inputs, &p).await?;
+            let routed = ready.storage_instance();
             let (live, exec) = ready.split();
             let hop = exec.hop;
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -394,7 +416,7 @@ mod storage_rpc {
             // how the session task ended, for a failure's message
             let held = format!("{:?}", task.await);
             drop(exec);
-            Ok((out, hop, held))
+            Ok((out, hop, held, routed))
         });
         (out, h.join().expect("harness: the acceptor thread"))
     }
@@ -431,6 +453,7 @@ mod storage_rpc {
         let (out, r) = run(
             "tls-ok",
             Leaf::Conformant,
+            MATCHING,
             Fault::None,
             get.clone(),
             async move |client: streams::Client| {
@@ -462,7 +485,7 @@ mod storage_rpc {
                 Ok(got)
             },
         );
-        let (got, hop, held) = out.expect("a Ready storage.rpc session");
+        let (got, hop, held, _) = out.expect("a Ready storage.rpc session");
         let got = got.unwrap_or_else(|e| {
             panic!(
                 "{e}; the session {held}; storage: finish {:?}, sent {}, lb events {}",
@@ -496,7 +519,7 @@ mod storage_rpc {
     #[test]
     fn an_lb_refuses_a_wrong_node_role_ca_member_or_replayed_binding_over_storage_rpc() {
         let refused = |tag, leaf, fault| {
-            let (out, r) = run(tag, leaf, fault, Vec::new(), async |_| ());
+            let (out, r) = run(tag, leaf, MATCHING, fault, Vec::new(), async |_| ());
             (out.err(), r)
         };
         let (e, r) = refused("tls-node", Leaf::OtherNode, Fault::None);
@@ -521,5 +544,78 @@ mod storage_rpc {
             "{e:?}"
         );
         assert_eq!(r.finish_verified, None, "never Ready");
+    }
+
+    /// S5.6-3a slice 1c (SEAM-13 decision key 39; nv-stx7's terms, XO ruling of 13 November 2026), over TCP:
+    /// * ALLOW: storage's decision admits the instance its HELLO_ACK asserts: Ready, routed to the decision's instance;
+    /// * DENY: node C (this stand-in, its decision admitting C's instance) asserts node b's instance: refused at
+    ///   HELLO_ACK with `ID_ROLE_MISMATCH`, never Ready, so nothing is routed to C and no request or event reaches it;
+    /// * DENY: a decision without key 39: refused with `ID_ADMISSION_MISSING`, never Ready.
+    ///
+    /// The Unix path is unchanged (`session::tests::the_ready_session_keeps_storages_verified_facts`, PRESERVE).
+    #[test]
+    fn an_lb_routes_a_tcp_storage_session_only_by_its_decisions_instance() {
+        const NODE_B_INSTANCE: [u8; 16] = [0xB0; 16];
+        const NODE_C_INSTANCE: [u8; 16] = [0xC0; 16];
+        let go = |tag, inst| {
+            run(
+                tag,
+                Leaf::Conformant,
+                inst,
+                Fault::None,
+                Vec::new(),
+                async |_| (),
+            )
+        };
+        let never_ready = |r: &Report| {
+            assert_eq!(
+                r.after_ack,
+                Some(nv_stx_rpc::frame::FrameType::SessionError)
+            );
+            assert_eq!(r.finish_verified, None, "never Ready: {r:?}");
+            assert!(r.meta.is_empty() && r.lb_events.is_empty(), "{r:?}");
+        };
+
+        // ALLOW
+        let (out, r) = go(
+            "tls-inst-ok",
+            Inst {
+                decision: Some(NODE_C_INSTANCE),
+                asserted: NODE_C_INSTANCE,
+            },
+        );
+        let (_, _, _, routed) = out.expect("a Ready storage.rpc session");
+        assert_eq!(routed.id.as_bytes(), &NODE_C_INSTANCE);
+        assert_eq!(r.finish_verified, Some(true), "{r:?}");
+
+        // DENY: node C asserts node b's instance
+        let (out, r) = go(
+            "tls-inst-other",
+            Inst {
+                decision: Some(NODE_C_INSTANCE),
+                asserted: NODE_B_INSTANCE,
+            },
+        );
+        let e = out.err();
+        assert!(
+            matches!(e, Some(SessionError::Identity { code, .. }) if code == nv_stx_errors::id::ID_ROLE_MISMATCH),
+            "{e:?}"
+        );
+        never_ready(&r);
+
+        // DENY: no key 39
+        let (out, r) = go(
+            "tls-inst-none",
+            Inst {
+                decision: None,
+                asserted: NODE_C_INSTANCE,
+            },
+        );
+        let e = out.err();
+        assert!(
+            matches!(e, Some(SessionError::Identity { code, .. }) if code == registered(IdCode::AdmissionMissing)),
+            "{e:?}"
+        );
+        never_ready(&r);
     }
 }

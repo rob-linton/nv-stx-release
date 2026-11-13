@@ -92,8 +92,10 @@ pub(crate) struct Values {
     /// bare absolute path) or, S5.6-3a, a `storage.rpc` (0x0020) address `tcp://host:port`; absent means the one
     /// registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
     ///
-    /// `tcp://` targets are opt-in and must not be used in production yet: until slice 1c binds the peer's asserted
-    /// storage instance to its verified admission NodeId, an admitted storage node can impersonate another's instance.
+    /// `tcp://` targets are opt-in. On each such session (slice 1c) the lb admits storage only if its verified service
+    /// decision carries key 39, the SEAM-11 instance of its admitted (node, role) (absent: `ID_ADMISSION_MISSING`), and
+    /// its HELLO_ACK asserts exactly that instance (another: `ID_ROLE_MISMATCH`); it routes by the decision's instance,
+    /// so one admitted node cannot take another's instance.
     #[serde(default)]
     storage_targets: Option<Vec<String>>,
     /// SEAM-08 §3.15 `transport.fallback_profile` (default none; an explicit named profile only). S5.6-3a: a `tcp://`
@@ -362,8 +364,9 @@ impl core::fmt::Display for TcpHost {
 /// (0x0020) address of one on another. A `tcp://` target carries the address only: which node must answer there is
 /// never configured; it is the node of the admission decision storage proves at HELLO_ACK.
 ///
-/// `tcp://` targets are opt-in and must not be used in production yet: until slice 1c binds the peer's asserted storage
-/// instance to its verified admission NodeId, an admitted storage node can impersonate another's instance.
+/// `tcp://` targets are opt-in. Slice 1c binds the instance a `tcp://` peer asserts at HELLO_ACK to its verified
+/// decision's key 39 (absent: `ID_ADMISSION_MISSING`; another instance: `ID_ROLE_MISMATCH`), and the lb routes by the
+/// decision's instance, so an admitted storage node cannot impersonate another's instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StorageTarget {
     Unix(PathBuf),

@@ -1348,6 +1348,8 @@ struct VerifiedStorage {
     admission_id: [u8; 16],
     admission_generation: u64,
     not_after_ms: u64,
+    /// Key 39 of its verified decision (S5.6-3a slice 1c): the instance it admits, if any.
+    decision_instance: Option<[u8; 16]>,
     /// What the lb's capability issuer needs of its holder (P5-3d-3), all verified here.
     facts: StorageFacts,
 }
@@ -1355,12 +1357,13 @@ struct VerifiedStorage {
 /// Storage as the session verified it at HELLO_ACK, kept on [`Ready`] for P5-3d-3's capability holder (SEAM-14 §3.15:
 /// the holder's `InstanceRef`, `AdmissionRef` and the inputs of `device_context_digest`). The decision's values come
 /// from the verified decision (§3.10 keys 7, 30 and 33), never from the HELLO_ACK message; the `AdmissionRef` is the
-/// HELLO_ACK's only after it was checked to name that decision. The `InstanceRef` is the HELLO_ACK's: storage's proof
-/// binds only its instance generation (in the transcript's acceptor endpoint), not `InstanceRef.id` (#652 review,
-/// nv-stx7).
+/// HELLO_ACK's only after it was checked to name that decision. On a Unix session the `InstanceRef` is the HELLO_ACK's:
+/// storage's proof binds only its instance generation (in the transcript's acceptor endpoint), not `InstanceRef.id`
+/// (#652 review, nv-stx7). On a TCP session (S5.6-3a slice 1c) its id is the verified decision's key 39, which the
+/// HELLO_ACK's must equal ([`bind_decision_instance`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StorageFacts {
-    /// Storage's instance, from its validated HELLO_ACK.
+    /// Storage's instance: over TCP the decision's key 39; over a Unix socket its validated HELLO_ACK's.
     pub(crate) instance: InstanceRef,
     /// Storage's `admission_ref`, equal to its verified decision (id, generation, node) and role `Storage`.
     pub(crate) admission_ref: AdmissionRef,
@@ -1477,6 +1480,33 @@ fn mtls_names_decision(chain: &[Vec<u8>], s: &VerifiedStorage) -> Result<(), IdR
     Ok(())
 }
 
+/// S5.6-3a slice 1c (SEAM-13 decision key 39; nv-stx7's terms, XO ruling of 13 November 2026), on a TCP session only,
+/// after the kind-2 verify: storage's verified decision must admit an instance, the HELLO_ACK's `instance.id` must be
+/// that instance, and the session routes by the decision's value, never by the one the peer asserts. Key absent:
+/// `ID_ADMISSION_MISSING`; another instance (a node asserting another node's instance): `ID_ROLE_MISMATCH`.
+fn bind_decision_instance(mut s: VerifiedStorage) -> Result<VerifiedStorage, IdRefusal> {
+    let Some(admitted) = s.decision_instance else {
+        return Err((
+            "storage's decision admits no instance (key 39), required over TCP",
+            registered(IdCode::AdmissionMissing),
+        ));
+    };
+    if s.facts.instance.id.as_bytes() != &admitted {
+        return Err((
+            "storage's HELLO_ACK instance is not the instance its decision admits",
+            id_codes::ID_ROLE_MISMATCH,
+        ));
+    }
+    // SEAM-13 INV-ID-55: the routed instance comes from the verified decision, never from the message
+    s.facts.instance.id = nv_stx_types::id::InstanceId::from_bytes(admitted).map_err(|_| {
+        (
+            "storage's decision names no instance",
+            registered(IdCode::AdmissionMissing),
+        )
+    })?;
+    Ok(s)
+}
+
 /// [`verify_storage`] over `chain`: the HELLO_ACK's (a Unix session) or the TLS session's (mTLS).
 fn verify_storage_with(
     ack: &ValidHelloAck,
@@ -1554,6 +1584,7 @@ fn verify_storage_with(
         admission_id: c.admission_id,
         admission_generation: c.generation,
         not_after_ms: c.not_after_ms,
+        decision_instance: svc.instance_id,
     })
 }
 
@@ -2194,8 +2225,9 @@ impl Ready {
     reason = "read by WP-D0-16 P5-3d-3's capability holder; asserted by the session tests"
 )]
 impl Ready {
-    /// Storage's `InstanceRef`, from its validated HELLO_ACK. The proof's transcript covers the instance generation; the
-    /// instance id is what the authenticated peer asserts there, not a value the proof itself binds.
+    /// Storage's `InstanceRef`. Over TCP (S5.6-3a slice 1c) its id is the verified decision's key 39, which the
+    /// HELLO_ACK's had to equal; over a Unix socket it is what the authenticated peer asserts in its HELLO_ACK (the
+    /// proof's transcript covers only the instance generation).
     pub(crate) fn storage_instance(&self) -> InstanceRef {
         self.storage.instance
     }
@@ -2678,11 +2710,13 @@ async fn handshake(
     let now = identity_clock(me)?;
     // S5.6-3a: over mTLS storage's chain is the one its TLS handshake proved, and its leaf's identity and admission
     // URIs must name the node and admission of its verified decision: the expected node is the admitted record's,
-    // never a configured pin
+    // never a configured pin; then (slice 1c) its asserted instance must be its decision's key 39. A Unix session is
+    // unchanged.
     let verified = match conn.sock.tls() {
         None => verify_storage(&ack, me, &inputs.anchors, now),
         Some(t) => verify_storage_with(&ack, t.peer_chain(), me, &inputs.anchors, now)
-            .and_then(|s| mtls_names_decision(t.peer_chain(), &s).map(|()| s)),
+            .and_then(|s| mtls_names_decision(t.peer_chain(), &s).map(|()| s))
+            .and_then(bind_decision_instance),
     };
     let storage = match verified {
         Ok(s) => s,

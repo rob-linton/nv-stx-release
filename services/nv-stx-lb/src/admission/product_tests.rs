@@ -171,6 +171,7 @@ impl World {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         }
     }
@@ -316,7 +317,8 @@ impl World {
     /// S5.6-3a: storage's `storage.rpc` identity for the in-process acceptor: a §3.12 `svc` leaf from `ca` for the P-256
     /// `point`, its identity URI naming `leaf_node` and `role`, its admission URI naming `admission_id`; valid from
     /// [`TLS_NB`] (rustls judges validity at the system clock, the session at [`NOW_S`]). Its production decision, signed
-    /// by `signer`, is bound to that leaf and names the acceptor's `node`, `admission_id` and `generation`.
+    /// by `signer`, is bound to that leaf and names the acceptor's `node`, `admission_id` and `generation`, and (slice 1c)
+    /// carries key 39 `instance` when given.
     #[cfg(not(feature = "bed-file-identity"))]
     #[allow(
         clippy::too_many_arguments,
@@ -331,6 +333,7 @@ impl World {
         node: [u8; 16],
         admission_id: [u8; 16],
         generation: u64,
+        instance: Option<[u8; 16]>,
     ) -> (Vec<u8>, Vec<u8>) {
         let admission = format!(
             "nvstx://{TD}/{}/admission/{}",
@@ -355,6 +358,9 @@ impl World {
         );
         d.common.admission_id = admission_id;
         d.common.generation = generation;
+        if let Some(s) = d.service.as_mut() {
+            s.instance_id = instance;
+        }
         (leaf, self.sign(signer, &d))
     }
 }
