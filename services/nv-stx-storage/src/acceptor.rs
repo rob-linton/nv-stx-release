@@ -5344,7 +5344,7 @@ mod tests {
         let mount = std::env::temp_dir().join(format!("nvstx-meta-spans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&mount);
         let sink = Arc::new(crate::exec::spans::ExecSpans::default());
-        sink.attach(&mount);
+        sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
         let (me, peer) = pair("meta-spans");
         let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
         let calls = [
