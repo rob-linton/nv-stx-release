@@ -1556,7 +1556,27 @@ macro_rules! publication_record {
 }
 
 publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
-publication_record!(ObjectVersion, ObjectVersionKey, FAMILY_OBJECT_VERSION);
+impl Record for ObjectVersion {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_VERSION;
+    const SCHEMA_ID: u16 = <ObjectVersion as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = ObjectVersionKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage travels with field 24, so a reader that predates the field refuses
+        // a derived version instead of serving it as an ordinary one; an ordinary version's header is unchanged
+        ObjectVersion::required_caps(self)
+    }
+}
+
 publication_record!(
     ObjectVersionOrder,
     ObjectVersionOrderKey,
@@ -2156,6 +2176,61 @@ impl crate::records::destination_grant::DestinationGrant {
                 MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
             })?,
         })
+    }
+}
+
+/// The DerivedArtifact family tag (§3.4.4 `0x17`; SEAM-16 §3.17; S3.5 slice 2).
+pub const FAMILY_DERIVED_ARTIFACT: u8 = 0x17;
+
+/// DerivedArtifact `0x17` key (§3.4.4): `(bucket_id, key:esc, generation, artifact_id)`, the derived output version's
+/// own object and generation and the `DerivedArtifactId` its ObjectVersion field 24 names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedArtifactKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+    pub artifact: nv_stx_types::id::DerivedArtifactId,
+}
+
+impl ReadSetKey for DerivedArtifactKey {
+    const FAMILY: u8 = FAMILY_DERIVED_ARTIFACT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?
+            .id(self.artifact.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(DerivedArtifactKey);
+
+impl Record for crate::records::derived_artifact::DerivedArtifact {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DERIVED_ARTIFACT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::derived_artifact::DERIVED_ARTIFACT_SCHEMA_VERSION;
+    type Key = DerivedArtifactKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::derived_artifact::DERIVED_ARTIFACT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9's rule, the body names the artifact it is stored under (the key's last 16 bytes), so a
+        // version's lineage_ref never finds another output's lineage row
+        let id: [u8; 16] = self
+            .artifact_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("artifact_id is not 16 bytes"))?;
+        Ok(key.ends_with(&id))
     }
 }
 
@@ -4235,6 +4310,9 @@ pub struct VersionRecordView {
     /// B4: the object's whole bytes when the version carries them inline (ObjectVersion field 22; then
     /// `manifest_root` is `None` and `payload_sha256` is `Some`), else `None`.
     pub inline_payload: Option<Vec<u8>>,
+    /// S3.5 slice 2: ObjectVersion field 24, the `DerivedArtifactId` of a derived output's lineage row; `None` for an
+    /// ordinary version. A reader serves a version with `Some` only through its lineage check (SEAM-16 INV-EXT-27).
+    pub lineage: Option<nv_stx_types::id::DerivedArtifactId>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
@@ -4889,6 +4967,8 @@ snapshot_record!(
     ManifestPageBody,
     RecordDirectoryEntry,
     object_tags::ObjectTags,
+    // S3.5 slice 2: a GET of a derived version reads its lineage row in the version's snapshot (SEAM-16 INV-EXT-27)
+    crate::records::derived_artifact::DerivedArtifact,
 );
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
@@ -5106,6 +5186,7 @@ fn version_view(
         content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
         committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
         user_metadata: metadata_pairs(kind, &v.user_metadata),
+        lineage: v.lineage(),
         inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
         manifest_root: v.manifest_root,
         owner_tenant: *owner_tenant,
