@@ -88,6 +88,9 @@ mod exec;
 // S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
 #[cfg(feature = "data-path")]
 mod ec;
+// WP-M0-20 task 4c slice 1: `[kms]`, storage's data-KMS key provider over kms.local, built where the exec server is
+#[cfg(feature = "data-path")]
+mod kms;
 mod serve;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
 #[cfg(feature = "bed-config-source")]

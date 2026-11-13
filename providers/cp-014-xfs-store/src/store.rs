@@ -459,6 +459,10 @@ impl XfsStore {
         lane.set_write_load(Arc::clone(&self.load));
         // S6.27 c): the pool's `data_write_direct` (off: the lane writes buffered as before)
         lane.with_io(Arc::clone(&self.io), Arc::clone(&self.root));
+        // S6.28 P1 DIAGNOSTIC: the pool's zero-ahead switch (on by default; off only for the card A/B)
+        if !self.io.cfg.zero_ahead {
+            lane.disable_zero_ahead();
+        }
         Ok(lane)
     }
 
