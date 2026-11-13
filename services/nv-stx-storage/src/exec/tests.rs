@@ -5505,6 +5505,7 @@ mod delete_spans {
             removed_event_id: None,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         };

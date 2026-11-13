@@ -898,6 +898,7 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
             buckets: vec![vec![b; 16]],
             epoch: 1,
             seen: 0,
+            features: 0,
         };
         let owner = nv_stx_types::NamespaceScope {
             tenant: s.tenant_id().unwrap(),

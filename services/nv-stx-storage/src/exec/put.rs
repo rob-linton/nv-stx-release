@@ -81,6 +81,10 @@ use {
     nv_stx_types::context::AdmissionRef,
 };
 
+/// q79 C4: the records of one chunk (one inline page): a chained body's link records close every chunk but the final.
+#[cfg(feature = "data-path")]
+const CHUNK_WIDTH: usize = nv_stx_object_io::pipeline::engine::MAX_INLINE_RECORDS as usize;
+
 /// SEAM-08 15 `PERMIT_MISMATCH`'s code until TR-REG registers `TR_PERMIT_MISMATCH` (the XO's Q7 interim, D9-3 plan
 /// §21.4)†. Its kind (`payload_invalid`) and retry (`no`) are `TR_PERMIT_MISMATCH`'s (SEAM-20 §3.6); the swap is owed.
 pub(crate) const PERMIT_MISMATCH_INTERIM: ErrorCode = dm::DM_MALFORMED_ENCODING;
@@ -123,6 +127,19 @@ pub(crate) trait Publish {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError>;
+    /// q79 C4: [`Self::reconcile`] for an answered chained body, whose withdrawal (an `Abandoned` marker over the absent
+    /// one) hands `chunks` to CP-017 in the same transaction (C3b, lane nv-stx's ruling, condition 2). A port without it
+    /// refuses (nothing is withdrawn).
+    async fn reconcile_chunked(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks,
+    ) -> Result<Reconciled, NvStxError> {
+        let _ = (ctx, put, commit_id, chunks);
+        Err(code(err::ERR_UNSUPPORTED))
+    }
     /// Option (A): `commit_id`'s marker, read only (an absent one is never withdrawn). A port without it
     /// refuses.
     #[cfg(feature = "data-path")]
@@ -687,6 +704,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// listing the earlier records, and the stream takes no early place while it streams ([`Self::early_candidate`]).
     #[cfg(feature = "data-path")]
     deferring_last: bool,
+    /// q79 C4: a body of more than 16 records held as a chain (C2's link records): its chunks' identities, minted by
+    /// the kernel at admit (SEAM-02 INV-DM-32), named by its link records and its OBJECT_META v6, and published under
+    /// (never re-minted, so a replay resumes them). Empty for every other PUT.
+    chain_ids: Vec<ChunkIds>,
     /// S4.12: the ingest took the PUT's EC plan ([`Self::set_ec`]); a coded PUT is never answered early, so it never
     /// holds an early place either ([`Self::early_candidate`]).
     #[cfg(feature = "data-path")]
@@ -822,7 +843,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
-        // its leaf pages under an Interior root (two syncs: no hold takes a part over one record, `defer_for_bench`).
+        // its leaf pages under an Interior root (two syncs), unless q79 C8b's `object_meta_one_sync_chained` holds it as a
+        // chain (`defer_for_bench`; the key is on by default since C10).
         // One whose leaves would not fit one Interior root (`MAX_PART_LEAVES`, far above S3's 5 GiB part) is refused
         // here, before any byte, rather than by its commit's guard after every record is written
         if part.is_some() && !part_leaves_admitted(declared_len, limits) {
@@ -898,6 +920,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             deferring: false,
             #[cfg(feature = "data-path")]
             deferring_last: false,
+            chain_ids: Vec::new(),
             #[cfg(feature = "data-path")]
             coded: false,
             #[cfg(feature = "data-path")]
@@ -1893,7 +1916,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // and manifest (SEAM-02 INV-DM-32: object-io mints nothing)
         let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
         let mut chunks = Vec::new();
-        if self.part.is_none() {
+        // q79 C4: a chained body's link records name the identities minted at admit: it publishes under those
+        if self.part.is_none() && !self.chain_ids.is_empty() {
+            if self.chain_ids.len() != chunk_count(records) {
+                let r = internal(PutCheck::Engine);
+                return PutAnswer::Refused(self.abandon(r));
+            }
+            chunks.clone_from(&self.chain_ids);
+        } else if self.part.is_none() {
             for _ in 0..chunk_count(records) {
                 match (
                     ids::mint::<Storage, CommitKind>(&mut self.entropy),
@@ -1913,7 +1943,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // q79 C7: a part of more than one page's records is staged as leaf pages of its own manifest, each under its own
         // kernel-minted commit identity
         let mut leaves = Vec::new();
-        if self.part.is_some() {
+        // q79 C8b: a chained part's leaves are its chain's chunk commits (its link records name them), so a crash after
+        // a leaf resumes under the identities its carrier's chain carries
+        if self.part.is_some() && !self.chain_ids.is_empty() {
+            if self.chain_ids.len() != chunk_count(records) {
+                let r = internal(PutCheck::Engine);
+                return PutAnswer::Refused(self.abandon(r));
+            }
+            leaves.extend(self.chain_ids.iter().map(|c| c.commit_id));
+        } else if self.part.is_some() {
             for _ in 0..chunk_count(records) {
                 match ids::mint::<Storage, CommitKind>(&mut self.entropy) {
                     Ok(c) => leaves.push(c),
@@ -1987,6 +2025,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 outbox_event_id,
                 handoff_event_id,
                 staged_event_id: part_staged_event,
+                answered: false,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
                 // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field
@@ -2112,6 +2151,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             outbox_event_id,
             handoff_event_id,
             staged_event_id,
+            // the foreground PUT publishes before its answer (q79 C3b)
+            answered: false,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
             // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`)
@@ -2482,6 +2523,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let meta_ok = self.deferred.is_some() || self.object_meta.is_none();
         #[cfg(not(feature = "data-path"))]
         let meta_ok = true;
+        // q79 C4: a chunked body is answered early only when held as a chain (its v6 carrier names the chain)
+        #[cfg(feature = "data-path")]
+        let chained = self.chained();
+        #[cfg(not(feature = "data-path"))]
+        let chained = false;
         // SEAM-21 INV-ADM-03: (R6) a PUT holding a durable reservation (or admitted with a commit-time recheck)
         // publishes in the request, so a refusal at E8 is answered and its reservation released; only an in-process
         // admission or an unlimited bucket may be answered early
@@ -2509,7 +2555,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
             && (ready.inline().is_none() || self.holds_deferred())
-            && chunk_count(ready.receipts().len()) == 0
+            && (chunk_count(ready.receipts().len()) == 0 || chained)
             && raw
             && meta_ok
             && ungated
@@ -2551,6 +2597,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         self.abandon(r)
     }
 
+    /// q79 C4: the earlier records a chained body's v6 value lists: the final chunk's, every record of the body past the
+    /// last full chunk but the final record itself (0 when the final chunk is the final record alone).
+    #[cfg(feature = "data-path")]
+    fn final_earlier(planned: usize) -> usize {
+        let full = chunk_count(planned)
+            .saturating_sub(1)
+            .saturating_mul(CHUNK_WIDTH);
+        planned.saturating_sub(1).saturating_sub(full)
+    }
+
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
     /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
     /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
@@ -2560,7 +2616,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
     /// `object_meta::MAX_TAG_KEY` (a held PUT whose value does not encode is refused, `permit_early`).
     #[cfg(feature = "data-path")]
-    fn object_meta_fits(&self, earlier: usize) -> bool {
+    fn object_meta_fits(&self, earlier: usize, chain: bool) -> bool {
         use nv_stx_format::object_meta::{MAX_TAG_KEY, MAX_TAG_VALUE, MAX_TAGS};
         let m = &self.req.metadata;
         if m.tags.len() > MAX_TAGS
@@ -2590,8 +2646,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             + m.content_type.len()
             + entries
             + tags
-            + if earlier > 0 {
+            + if earlier > 0 || chain {
                 1 + nv_stx_format::object_meta::EARLIER_ENTRY_LEN * earlier
+            } else {
+                0
+            }
+            // q79 C4: v6's chain section (chunk count, the final chunk's identities, the last link)
+            + if chain {
+                nv_stx_format::object_meta::CHAIN_SECTION_LEN
             } else {
                 0
             };
@@ -2607,7 +2669,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// value fits holds its LAST record instead, written with its OBJECT_META v5 once every earlier record is durable
     /// (SEAM-05 ruling (a) of lane nv-stx on #2169). An UploadPart keeps the single-record rule.
     #[cfg(feature = "data-path")]
-    pub(crate) fn defer_for_bench(&mut self, multi_record: bool) -> bool {
+    pub(crate) fn defer_for_bench(&mut self, multi_record: bool, chained: bool) -> bool {
         let raw = self.ctx.bucket().is_some_and(|b| {
             matches!(b.deduplication, nv_stx_types::profile::Selection::None)
                 && matches!(b.compression, nv_stx_types::profile::Selection::None)
@@ -2619,7 +2681,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
         if matches!(self.req.conditional, PutCondition::None)
             && raw
-            && self.object_meta_fits(0)
+            && self.object_meta_fits(0, false)
             && let Some(ingest) = self.ingest.as_mut()
         {
             self.deferring = ingest.defer_single_record();
@@ -2634,13 +2696,54 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && earlier >= 1
             && matches!(self.req.conditional, PutCondition::None)
             && raw
-            && self.object_meta_fits(earlier)
+            && self.object_meta_fits(earlier, false)
             && let Some(ingest) = self.ingest.as_mut()
         {
             self.deferring = ingest.defer_last_record();
             self.deferring_last = self.deferring;
         }
+        // q79 C4 (design note S6.19-q79-design-chunked): a stream-lane body of more than 16 records is held as a chain
+        // (its link records written as its chunks complete, its final record held), its chunk identities minted here,
+        // at admit; its v6 value lists only the final chunk's earlier records, plus the chain section
+        // q79 C8b: an UploadPart too (its v6 value with the part section); its chunk commits become its leaves
+        let planned = earlier.saturating_add(1);
+        let chunks = chunk_count(planned);
+        if !self.deferring
+            && chained
+            && chunks > 0
+            && matches!(self.req.conditional, PutCondition::None)
+            && raw
+            && self.object_meta_fits(Self::final_earlier(planned), true)
+            && let Some(ids) = self.mint_chunk_ids(chunks)
+            && let Some(ingest) = self.ingest.as_mut()
+            && ingest.defer_chained(ids.clone())
+        {
+            self.deferring = true;
+            self.deferring_last = true;
+            self.chain_ids = ids;
+        }
         self.deferring
+    }
+
+    /// q79 C4: `n` chunk identities, kernel-minted; `None` on an entropy failure (the PUT is then not held, never a
+    /// substitute ID, SEAM-02 INV-DM-24).
+    #[cfg(feature = "data-path")]
+    fn mint_chunk_ids(&mut self, n: usize) -> Option<Vec<ChunkIds>> {
+        (0..n)
+            .map(|_| {
+                Some(ChunkIds {
+                    commit_id: ids::mint::<Storage, CommitKind>(&mut self.entropy).ok()?,
+                    manifest_id: ids::mint::<Storage, ManifestKind>(&mut self.entropy).ok()?,
+                })
+            })
+            .collect()
+    }
+
+    /// q79 C4: whether this PUT's held tail is a chain (C2): its chunk identities were minted at admit and the ingest
+    /// handed the final record over with the chain's tail.
+    #[cfg(feature = "data-path")]
+    fn chained(&self) -> bool {
+        !self.chain_ids.is_empty() && self.deferred.as_ref().is_some_and(|d| d.chain().is_some())
     }
 
     /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise).
@@ -2801,7 +2904,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         committed_at_ns: i64,
         audit_event_id: AuditEventId,
     ) -> Option<Vec<u8>> {
-        use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, MetaPart, ObjectMetaV1};
+        use nv_stx_format::object_meta::{
+            MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
+        };
         let ready = self.ready.as_ref()?;
         // q79 slice 3: a held last record names every earlier record (all durable, their receipts in object order) with
         // its own digest, so the replay can rebuild and check the body from its blocks; a held single record is the
@@ -2810,12 +2915,21 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .deferred
             .as_ref()
             .map_or(&[][..], |d| d.earlier_sha256());
-        if self.deferring_last && digests.len() != ready.receipts().len() {
+        // q79 C4: a chained body's v6 lists only its final chunk's earlier records; the rest are named along the chain
+        let chain = self.deferred.as_ref().and_then(|d| d.chain());
+        let start = match chain {
+            Some(c) => usize::try_from(c.chunks)
+                .ok()?
+                .checked_sub(1)?
+                .checked_mul(CHUNK_WIDTH)?,
+            None => 0,
+        };
+        let listed = ready.receipts().get(start..)?;
+        if self.deferring_last && digests.len() != listed.len() {
             return None;
         }
         let earlier: Vec<MetaEarlierRecord> = if self.deferring_last {
-            ready
-                .receipts()
+            listed
                 .iter()
                 .zip(digests)
                 .map(|(r, sha256)| MetaEarlierRecord {
@@ -2872,7 +2986,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
             complete: None,
             earlier,
-            chain: None,
+            chain: chain.map(|c| MetaChain {
+                chunks: c.chunks,
+                final_commit_id: *c.final_ids.commit_id.as_bytes(),
+                final_manifest_id: *c.final_ids.manifest_id.as_bytes(),
+                prev: c.prev.clone(),
+            }),
         };
         meta.encode().ok()
     }
@@ -3088,6 +3207,18 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             let r = internal(PutCheck::Engine);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
+        // q79 C4: a chained body's first chunk transaction commits its CP-017 handoff under this ID
+        let staged_event_id = if self.chain_ids.is_empty() {
+            None
+        } else {
+            match ids::mint::<Storage, OutboxEventKind>(&mut self.entropy) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    let r = internal(PutCheck::Engine);
+                    return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+                }
+            }
+        };
         // S6.20 E3b-2 (B4): a carrier record (the held one-sync record, which will hold this event's MetaAudit) under a
         // settling start (C1) is answered with the T1 carried ref; with no carrier (OBJECT_META off: the bench ceiling)
         // the caller's required:false stays, never a claim. A ref that does not encode refuses the PUT, never a fallback
@@ -3255,6 +3386,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         audit_event_id,
                         outbox_event_id,
                         handoff_event_id,
+                        // q79 C4: a chained body publishes chunked under its admit identities (never in a group)
+                        chunks: self.chain_ids.clone(),
+                        staged_event_id,
                         part: job_part,
                         complete: None,
                     }),
