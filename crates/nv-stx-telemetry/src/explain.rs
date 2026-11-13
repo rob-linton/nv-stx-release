@@ -117,8 +117,60 @@ pub struct SpanLine {
     pub failed: Option<u64>,
     /// The hook a provider answered (`ext.hook`).
     pub hook: Option<HookRef>,
+    /// The namespace policy generation an authorization step decided at ([`SpanAttr::PolicyGeneration`]).
+    pub policy_generation: Option<u64>,
+    /// The quota reservation's outcome ([`SpanAttr::Quota`]).
+    pub quota: Option<String>,
     /// A GET root's inline classes.
     pub inline: Vec<InlineChild>,
+}
+
+/// The W1 quota reservation's outcome a `kernel.quota.reserve` line names (S2.10 c; SEAM-18 §3.14 "reservation ID,
+/// outcome": the outcome only, never the reservation's ID or the bucket).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaOutcome {
+    /// The bucket is unlimited: nothing was reserved.
+    Unlimited,
+    /// A durable reservation was taken.
+    Reserved,
+    /// The PUT was admitted against the in-process gate (one-sync).
+    AdmittedLocal,
+    /// The reservation was refused (over quota, or the store unavailable).
+    Refused,
+}
+
+impl QuotaOutcome {
+    /// The wire name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unlimited => "unlimited",
+            Self::Reserved => "reserved",
+            Self::AdmittedLocal => "admitted_local",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// The one attribute a child span line may carry beyond its class, counts and timing (S2.10 c; SEAM-18 §3.14's
+/// required attributes): the writers append [`SpanAttr::push_json`], the reader parses the same keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanAttr {
+    /// `"policy_generation":<n>`: the namespace policy generation an authorization step decided at (`lb.authz`,
+    /// `exec.admit`).
+    PolicyGeneration(u64),
+    /// `"quota":"<outcome>"`: the W1 reservation's outcome (`kernel.quota.reserve`).
+    Quota(QuotaOutcome),
+}
+
+impl SpanAttr {
+    /// Appends `,"<key>":<value>` to `o` (no value needs JSON escaping).
+    pub fn push_json(self, o: &mut String) {
+        let _ = match self {
+            Self::PolicyGeneration(g) => write!(o, ",\"policy_generation\":{g}"),
+            Self::Quota(q) => write!(o, ",\"quota\":\"{}\"", q.name()),
+        };
+    }
 }
 
 /// What the caller could read of one service's span spool.
@@ -155,6 +207,9 @@ pub enum GapReason {
     Unlinked,
     /// A write left no publication span (storage's only), so its publication state is unknown.
     PublicationUnrecorded,
+    /// Its span writer dropped lines (queue full) within the request's time window ([`SpanLoss`]): some of its spans
+    /// may be missing.
+    SpansDropped,
 }
 
 impl GapReason {
@@ -165,7 +220,42 @@ impl GapReason {
             Self::NoSpans => "no_spans",
             Self::Unlinked => "unlinked",
             Self::PublicationUnrecorded => "publication_unrecorded",
+            Self::SpansDropped => "spans_dropped",
         }
+    }
+}
+
+/// The `op` of a span writer's loss marker (S2.10 b1; SEAM-18 §3.14 "ring overwrite is counted ... and reported as a
+/// coverage gap"): a line with no request, written by the writer thread itself (never queued, so never dropped) once
+/// the lines it dropped since its last batch are known.
+pub const SPAN_LOSS_OP: &str = "span.loss";
+
+/// One loss marker: `dropped` span lines of `svc` were dropped between `first_unix_ns` and `last_unix_ns` (the writer's
+/// previous batch and the one that saw the drops; a line dropped is a line sent, at its request's end, in between).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanLoss {
+    /// The writer.
+    pub svc: SpanService,
+    /// The window's start (unix ns).
+    pub first_unix_ns: u64,
+    /// The window's end (unix ns).
+    pub last_unix_ns: u64,
+    /// The lines dropped in it.
+    pub dropped: u64,
+}
+
+impl SpanLoss {
+    /// The marker's `nv-stx.span.v1` line (no newline): `start_unix_ns` the window's start, `duration_ns` its length.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "{{\"schema\":\"{SPAN_SCHEMA}\",\"svc\":\"{}\",\"op\":\"{SPAN_LOSS_OP}\",\"start_unix_ns\":{},\
+             \"duration_ns\":{},\"dropped\":{},\"status\":\"FAILED\"}}",
+            self.svc.name(),
+            self.first_unix_ns,
+            self.last_unix_ns.saturating_sub(self.first_unix_ns),
+            self.dropped
+        )
     }
 }
 
@@ -184,6 +274,8 @@ pub enum StepKind {
     Publication,
     /// A device completion (RDMA writes).
     DeviceCompletion,
+    /// The W1 quota reservation (S2.10 c).
+    Quota,
 }
 
 impl StepKind {
@@ -195,6 +287,7 @@ impl StepKind {
             Self::Persistence => "persistence",
             Self::Publication => "publication",
             Self::DeviceCompletion => "device_completion",
+            Self::Quota => "quota",
         }
     }
 }
@@ -222,9 +315,16 @@ pub fn step_kind(op: &str) -> Option<StepKind> {
         | "cp019.commit_part"
         | "cp019.delete" => StepKind::Publication,
         "rdma.write" => StepKind::DeviceCompletion,
+        "kernel.quota.reserve"
+        | "cp019.quota_ceiling"
+        | "cp019.quota_reserve"
+        | "cp019.quota_release" => StepKind::Quota,
         _ => return None,
     })
 }
+
+/// The `RpcStatus` name a storage Dispatch line carries when its outcome is not known (SEAM-08 `OutcomeUnknown`).
+const OUTCOME_UNKNOWN: &str = "OUTCOME_UNKNOWN";
 
 /// The lb root operations that publish (a write without a publication step is `uncommitted`).
 const WRITE_OPS: &[&str] = &[
@@ -242,7 +342,7 @@ const WRITE_OPS: &[&str] = &[
 pub enum Publication {
     /// No publication was attempted.
     Uncommitted,
-    /// A publication call failed: its outcome is not known.
+    /// A publication call failed, or a storage Dispatch answered `OUTCOME_UNKNOWN`: its outcome is not known.
     Ambiguous,
     /// Every publication call answered OK.
     Confirmed,
@@ -287,6 +387,10 @@ pub struct ExplainStep {
     pub failed: Option<u64>,
     /// The hook.
     pub hook: Option<HookRef>,
+    /// The policy generation an authorization step decided at.
+    pub policy_generation: Option<u64>,
+    /// The quota reservation's outcome.
+    pub quota: Option<String>,
 }
 
 impl ExplainStep {
@@ -447,6 +551,10 @@ fn step_json(o: &mut String, s: &ExplainStep) {
             o.push('}');
         }
     }
+    o.push_str(",\"policy_generation\":");
+    opt_u64(o, s.policy_generation);
+    o.push_str(",\"quota\":");
+    opt_str(o, s.quota.as_deref());
     o.push('}');
 }
 
@@ -465,6 +573,8 @@ fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
         calls: l.calls,
         failed: l.failed,
         hook: l.hook.clone(),
+        policy_generation: l.policy_generation,
+        quota: l.quota.clone(),
     }
 }
 
@@ -474,6 +584,19 @@ fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
 pub fn explain(
     request_id: &str,
     lines: &[SpanLine],
+    sources: &[(SpanService, SourceRead)],
+) -> CausalExplanation {
+    explain_with_losses(request_id, lines, &[], sources)
+}
+
+/// [`explain`], also reading the spools' loss markers: a marker of a service whose window overlaps the request's (its
+/// lines' earliest start to latest end) is a [`GapReason::SpansDropped`] gap for that service, and rules out
+/// `uncommitted` (the dropped line may have been the dispatch or the publication).
+#[must_use]
+pub fn explain_with_losses(
+    request_id: &str,
+    lines: &[SpanLine],
+    losses: &[SpanLoss],
     sources: &[(SpanService, SourceRead)],
 ) -> CausalExplanation {
     let read_of = |svc: SpanService| {
@@ -535,18 +658,41 @@ pub fn explain(
             }
         }
     }
+    // the request's window: its lines' earliest start to their latest end
+    let from = lines.iter().map(|l| l.start_unix_ns).min();
+    let to = lines
+        .iter()
+        .map(|l| l.start_unix_ns.saturating_add(l.duration_ns))
+        .max();
+    if let (Some(from), Some(to)) = (from, to) {
+        for g in losses {
+            if g.dropped > 0 && g.first_unix_ns <= to && g.last_unix_ns >= from {
+                missing.push((g.svc, GapReason::SpansDropped));
+            }
+        }
+    }
+    let lossy = missing.iter().any(|(_, r)| *r == GapReason::SpansDropped);
     let pubs: Vec<&ExplainStep> = steps
         .iter()
         .filter(|s| s.kind == Some(StepKind::Publication))
         .collect();
     let write = root.is_some_and(|r| WRITE_OPS.contains(&r.op.as_str()));
-    let publication = if !pubs.is_empty() {
+    // S2.10 c: a storage Dispatch answered `OUTCOME_UNKNOWN` (SEAM-08 `RpcStatus`; `IO_COMMIT_AMBIGUOUS` or an inline
+    // publication that failed) is ambiguous whatever its publication lines say: a commit can land after its call
+    // returned an error, and one that left no line is not thereby uncommitted
+    let outcome_unknown = lines.iter().any(|l| {
+        l.svc == SpanService::Storage && l.span_id.is_some() && l.status == OUTCOME_UNKNOWN
+    });
+    let publication = if outcome_unknown {
+        Some(Publication::Ambiguous)
+    } else if !pubs.is_empty() {
         Some(if pubs.iter().any(|s| s.failed_any()) {
             Publication::Ambiguous
         } else {
             Publication::Confirmed
         })
     } else if write
+        && !lossy
         && lb_detail
         && !dispatched
         && !has(SpanService::Storage)
@@ -614,6 +760,8 @@ fn place<'a>(
             calls: Some(c.calls),
             failed: Some(c.failed),
             hook: None,
+            policy_generation: None,
+            quota: None,
         });
     }
     let Some(id) = l.span_id.as_deref() else {

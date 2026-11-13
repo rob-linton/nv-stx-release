@@ -267,6 +267,13 @@ def opt_len(b, n):
     return len(b) in (0, n)
 
 
+def failpoint_name(s):
+    """SEAM-17 §3.18.6: 1-128 bytes, three dot-separated parts of 1-64 [a-z0-9_] each starting with a letter."""
+    parts = s.split(".")
+    return (1 <= len(s.encode()) <= 128 and len(parts) == 3
+            and all(re.fullmatch(r"[a-z][a-z0-9_]{0,63}", p) for p in parts))
+
+
 def need(ok, field):
     if not ok:
         raise Reject(f"Invalid({field})")
@@ -582,6 +589,13 @@ def validate_member(name, m):
         k = m.get("key_id", "")
         need(k.startswith("sha256:") and len(k) == 71 and all(c in "0123456789abcdef" for c in k[7:]),
              "details.key_id")
+    elif name == "mgt_namespace_security_profile_updated":
+        # KMS 2e (ii-a2): the old and new versions (appended, never skipped), the new default's mode only (1 none, 2
+        # selected), and the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        need(m.get("to_version", 0) == m.get("from_version", 0) + 1, "details.to_version")
+        need(m.get("encryption_kind", 0) in (1, 2), "details.encryption_kind")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -766,6 +780,12 @@ def validate_member(name, m):
         s = m.get("seq")
         need(s is None or s >= 1, "details.seq")
         need(opt_len(m.get("digest", b""), 32), "details.digest")
+    elif name == "con_dev_session_fault":
+        need(id16(m.get("session_id", b"")), "details.session_id")
+        need(m.get("op", 0) in (1, 2), "details.op")
+        need(m.get("seq", 0) >= 1, "details.seq")
+        need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
+        need(id16(m.get("node_id", b"")), "details.node_id")
     elif name == "con_store_recovered":
         p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
         need(id16(p), "details.poisoned_boot_id")
@@ -895,6 +915,8 @@ K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: 
 K_RECOVERY_POLICY_SET, LOCAL_RECOVERY_POLICY_UPDATE = 0x0007000C, 38  # WP-D1-18 slice 1a: agent.mgmt.local
 K_RECOVERY_RESUMED, RECOVERY_RESUME = 0x0007000F, 83  # WP-D1-18 slice 3: agent.recovery.local
 K_RECOVERY_JOURNAL_REBUILT, RECOVERY_JOURNAL_REBUILD = 0x00070010, 88  # WP-D1-18 S2.18: agent.recovery.local
+# KMS 2e (ii-a2): PATCH /v1/namespaces/{namespace_id}/security-profile's T1 record, action 93 (SEAM-17 MGT audit_code)
+K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -999,6 +1021,8 @@ K_ENROLLMENT_DENIED, K_ENROLLMENT_REDEEMED = 0x000B0019, 0x000B001A
 K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
+K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
 DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 56, 57
 DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 58, 59
 REGISTERED_DEVICES_UPDATE, DEPLOYMENT_JOBS_CREATE, DEV_SESSIONS_CREATE = 60, 61, 62
@@ -1473,6 +1497,20 @@ def goldens():
         "common": common("recovery.journal.rebuild", origin=5), "truncated_bytes": 96, "unacknowledged_frames": 1,
         "key_id": "sha256:" + "c4" * 32}}
     g["kind-mgt-recovery-journal-rebuilt"] = ev
+    # KMS 2e (ii-a2): CP-019 commits a namespace's security profile v2 (explicit none) for PATCH
+    # /v1/namespaces/{namespace_id}/security-profile, its T1 record the version transaction's own audit.required event in
+    # outbox partition 0; actor the dispatch's principal, target the namespace, action 93, origin http-cluster
+    profile_ns = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    ev = base(80, K_NS_PROFILE_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=NAMESPACE_PROFILE_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_namespace_security_profile_updated": {
+        "common": common("namespaces.security_profile.update", origin=2), "from_version": 1, "to_version": 2,
+        "encryption_kind": 1, "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-namespace-security-profile-updated"] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -1709,6 +1747,16 @@ def goldens():
         ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(actor), action=action,
                   request_id=REQ, claim_class=3, target=dict(device), outcome=outcome, details=details)
         g[name] = ev
+    # S2.13: a D/faults arm and its disarm, each relayed to the card (nv-stx3's condition 4: ds, seq, failpoint)
+    for n, name, action, op in ((77, "kind-con-dev-session-fault-arm", DEV_SESSIONS_FAULTS_CREATE, 1),
+                                (78, "kind-con-dev-session-fault-disarm", DEV_SESSIONS_FAULTS_REMOVE, 2)):
+        ev = base(n, K_DEV_SESSION_FAULT)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=action,
+                  request_id=REQ, claim_class=3, target=dict(dev_session),
+                  details={"con_dev_session_fault": {"session_id": DEV_SESSION, "op": op, "seq": 3,
+                                                     "failpoint": "mgt.journal.after_persist_before_reply",
+                                                     "node_id": NODE}})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1835,6 +1883,16 @@ def refusals(g):
     mutate("refuse-recovery-journal-rebuilt-key-id-without-prefix", "kind-mgt-recovery-journal-rebuilt",
            "Invalid(details.key_id)",
            lambda e: e["details"]["mgt_recovery_journal_rebuilt"].update(key_id="c4" * 32))
+    # KMS 2e (ii-a2): a profile record skipping a version, naming a mode outside none/selected, or carrying anything but
+    # the key's 8-byte fingerprint
+    nsp = "mgt_namespace_security_profile_updated"
+    mutate("refuse-namespace-profile-skipped-version", "kind-mgt-namespace-security-profile-updated",
+           "Invalid(details.to_version)", lambda e: e["details"][nsp].update(to_version=3))
+    mutate("refuse-namespace-profile-kind-3", "kind-mgt-namespace-security-profile-updated",
+           "Invalid(details.encryption_kind)", lambda e: e["details"][nsp].update(encryption_kind=3))
+    mutate("refuse-namespace-profile-key-not-fingerprint", "kind-mgt-namespace-security-profile-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][nsp].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
@@ -2036,7 +2094,16 @@ def refusals(g):
             ("expired-observer-zero", "kind-con-enrollment-expired", "con_enrollment_expired", "observed_by", 0),
             ("expired-observer-four", "kind-con-enrollment-expired", "con_enrollment_expired", "observed_by", 4),
             ("expired-node-short", "kind-con-enrollment-expired", "con_enrollment_expired", "node_id",
-             b"\x01" * 15)):
+             b"\x01" * 15),
+            ("fault-op-zero", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "op", 0),
+            ("fault-op-three", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "op", 3),
+            ("fault-seq-zero", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "seq", 0),
+            ("fault-failpoint-two-parts", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
+             "mgt.journal"),
+            ("fault-failpoint-long", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
+             "a" * 64 + "." + "b" * 62 + ".c"),
+            ("fault-node-zero", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "node_id",
+             bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))

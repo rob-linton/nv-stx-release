@@ -256,6 +256,7 @@ fn resolve_absent() -> Vec<u8> {
         version: PublicVersionSelector::Current,
         range: None,
         window_pages: 1,
+        lineage_aware: true,
     })
     .unwrap()
 }
@@ -615,6 +616,7 @@ impl crate::acceptor::ExecServe for HoldOpen {
         _cap_key: nv_stx_auth::capability::SessionCapKey,
         _permit_key: nv_stx_rpc::permit::PermitKey,
         _instance: ([u8; 16], u64),
+        _own: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
     ) -> Option<Box<dyn crate::acceptor::ExecConn>> {
         Some(Box::new(HeldConn(Arc::clone(&self.0))))
     }

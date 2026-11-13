@@ -103,6 +103,8 @@
 //!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 //! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/runs` scenario-run records, which the runner moves on.
+//! - `console dev faults create|list|show|remove <ds> …` (S2.13, [`dev_faults`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/faults` records, which the console relays to the card's `dev.faults.arm` and `disarm`.
 
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -221,6 +223,8 @@ pub(crate) enum ConsoleCommand {
     DevBuilds(dev_builds::DevBuildsCommand),
     /// `console dev runs …` (WP-D1-04; [`dev_runs`]).
     DevRuns(dev_runs::DevRunsCommand),
+    /// `console dev faults …` (WP-D1-04; [`dev_faults`]).
+    DevFaults(dev_faults::DevFaultsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console trust show|set` (WP-D3-29 task 4, [`trust`]).
@@ -523,7 +527,8 @@ pub(crate) fn parse_argv_with(
                 || dev_bundles::FLAGS.contains(&a)
                 || dev_core_bootstraps::FLAGS.contains(&a)
                 || dev_builds::FLAGS.contains(&a)
-                || dev_runs::FLAGS.contains(&a) =>
+                || dev_runs::FLAGS.contains(&a)
+                || dev_faults::FLAGS.contains(&a) =>
             {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
@@ -614,6 +619,9 @@ pub(crate) fn parse_argv_with(
         }
         ["console", "dev", "runs", rest @ ..] => {
             ConsoleCommand::DevRuns(dev_runs::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "faults", rest @ ..] => {
+            ConsoleCommand::DevFaults(dev_faults::parse(rest, &dev_flags)?)
         }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
         ["console", "devices", "revoke", id] => {
@@ -755,8 +763,8 @@ pub(crate) fn parse_argv_with(
                  create|list|show|readiness|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev builds request|list|show|cancel`, `console dev runs \
-                 submit|list|show|cancel`, `login --username <name> [--password-file <path>]` and `logout`; \
-                 node verbs need node authority"
+                 submit|list|show|cancel`, `console dev faults create|list|show|remove`, `login --username \
+                 <name> [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -798,12 +806,13 @@ pub(crate) fn parse_argv_with(
                 | ConsoleCommand::DevCoreBootstraps(_)
                 | ConsoleCommand::DevBuilds(_)
                 | ConsoleCommand::DevRuns(_)
+                | ConsoleCommand::DevFaults(_)
         ),
     ) {
         return Err(format!(
             "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
              artifacts record`, `console dev bundles create`, `console dev core-bootstraps record`, `console dev \
-             builds request` or `console dev runs submit` only"
+             builds request`, `console dev runs submit` or `console dev faults create` only"
         ));
     }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
@@ -1251,6 +1260,9 @@ pub(crate) fn run(
         ConsoleCommand::DevRuns(d) => {
             return dev_runs::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevFaults(d) => {
+            return dev_faults::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::Trust(t) => return trust::run(c, t, &host, token.as_deref(), out, err),
         ConsoleCommand::DevicesSet(s) => {
@@ -1374,6 +1386,7 @@ mod dev_artifacts;
 mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
+mod dev_faults;
 mod dev_os_actions;
 mod dev_runs;
 mod dev_sessions;

@@ -161,7 +161,7 @@ pub const MK_CERT_NOT_AFTER_UNIX_S: u64 = 253_402_300_799;
 
 /// DER prefix of an ECDSA P-256 SubjectPublicKeyInfo (`id-ecPublicKey`, `prime256v1`, then the BIT STRING header of a
 /// 65-byte uncompressed point), the only form `ServiceKeyStore` produces.
-pub(crate) const P256_SPKI_PREFIX: [u8; 26] = [
+pub const P256_SPKI_PREFIX: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];

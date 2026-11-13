@@ -53,6 +53,15 @@ mod product {
 
         /// Records nothing (no sink).
         pub(crate) fn end(self, _op: &'static str, _ok: bool) {}
+
+        /// Records nothing (no sink).
+        pub(crate) fn end_with(
+            self,
+            _op: &'static str,
+            _ok: bool,
+            _attr: Option<nv_stx_telemetry::explain::SpanAttr>,
+        ) {
+        }
     }
 
     /// Whole seconds since the first sampling decision (the sampler caps' clock), as the bed's.

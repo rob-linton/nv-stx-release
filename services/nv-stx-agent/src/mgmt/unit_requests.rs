@@ -16,6 +16,9 @@
 //!   nothing is enqueued (fail closed).
 //! - **Write.** `nv_stx_config::helper::enqueue`: `<id>.json.tmp` 0600, `fsync`, rename to `<id>.json`, the
 //!   directory `fsync`ed. The result is `results/<id>.json`, read with `nv_stx_config::helper::read_result`.
+//! - **Preset drop-in first** (S1.4 (a)). A `Start` of a row whose service the admitted preset budgets is preceded by
+//!   the helper's `install_unit` of that service's `50-nv-stx-preset.conf` ([`Producer::request`]); the `Start` is
+//!   sent only after the helper executed it.
 //! - It runs on its own thread and never on the async runtime; the outcome of each request is logged, nothing else
 //!   depends on it (the broker and the supervisor dial whatever is up).
 //! - **Only for an instance the journal has never recorded** (the merged rule of #1931 with #1808, XO, 11 November
@@ -25,6 +28,7 @@
 //!   A host journal that is read-only or holds a `0x8032` frame that does not decode enqueues nothing (fail closed:
 //!   which instances it decides is unknown).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -33,6 +37,7 @@ use nv_stx_config::bootstrap::{INTERIM_PROVIDER_UNITS, InterimProviderUnit};
 use nv_stx_config::helper::{
     self as hq, HelperAction, HelperRequest, Outcome, UnitOp, read_result,
 };
+use nv_stx_config::preset::PresetDropIn;
 use nv_stx_config::provider_run;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
@@ -76,6 +81,20 @@ pub(crate) struct Producer {
     pub(crate) node: NodeId,
     pub(crate) wait: Duration,
     pub(crate) retry: Duration,
+    /// S1.4 (a): the admitted preset's drop-ins by unit; a `Start` of a row whose service has one sends it first.
+    pub(crate) dropins: PresetDropins,
+}
+
+/// The `50-nv-stx-preset.conf` drop-in of each `.service` unit the admitted preset budgets, keyed by unit
+/// (`ResourcePreset::dropins`); empty for an unbudgeted preset.
+pub(crate) type PresetDropins = std::sync::Arc<BTreeMap<String, PresetDropIn>>;
+
+/// The `install_unit` request of `service`'s preset drop-in, if the admitted preset budgets it (S1.4 (a); SEAM-19
+/// §3.5: a role's limits come only from that drop-in). `None` when the preset does not budget the unit.
+pub(crate) fn install_unit_action(dropins: &PresetDropins, service: &str) -> Option<HelperAction> {
+    let dropin = dropins.get(service)?.clone();
+    let unit = service.parse().ok()?;
+    Some(HelperAction::InstallUnit { unit, dropin })
 }
 
 impl Producer {
@@ -87,10 +106,20 @@ impl Producer {
             node,
             wait: RESULT_WAIT,
             retry: RETRY_PAUSE,
+            dropins: PresetDropins::default(),
         }
     }
 
-    /// Enqueues one `UnitControl` and waits for its result.
+    /// The same producer, sending `dropins` before each `Start` it asks for.
+    #[must_use]
+    pub(crate) fn with_dropins(self, dropins: PresetDropins) -> Self {
+        Self { dropins, ..self }
+    }
+
+    /// Enqueues one `UnitControl` and waits for its result. A `Start` of a row whose service the admitted preset
+    /// budgets first gets that service's `install_unit` (its `50-nv-stx-preset.conf`) under the same `journal_seq` and
+    /// epoch, and only after the helper executed it the `Start`: a drop-in refused or with no result is this request's
+    /// answer and nothing is started (the unit never runs without its limits).
     pub(crate) fn request(
         &self,
         unit: &InterimProviderUnit,
@@ -99,23 +128,42 @@ impl Producer {
         journal_seq: u64,
         epoch: DevelopmentEpoch,
     ) -> Answered {
-        let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
-            return Answered::NoResult("the CSPRNG failed".into());
-        };
+        if op == UnitOp::Start
+            && let Some(action) = install_unit_action(&self.dropins, unit.service)
+        {
+            let a = self.ask(action, journal_seq, epoch);
+            if a != Answered::Executed {
+                tracing::warn!(unit = unit.service, outcome = ?a,
+                    "unit control: the preset drop-in was not installed; the unit is not started");
+                return a;
+            }
+        }
         let Ok(unit_name) = unit.socket.parse() else {
             return Answered::NoResult("the compiled unit name does not parse".into());
+        };
+        self.ask(
+            HelperAction::UnitControl {
+                unit: unit_name,
+                op,
+                expected_release: release,
+                instance_token: None,
+            },
+            journal_seq,
+            epoch,
+        )
+    }
+
+    /// Enqueues one request of `action` and waits for its result.
+    fn ask(&self, action: HelperAction, journal_seq: u64, epoch: DevelopmentEpoch) -> Answered {
+        let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
+            return Answered::NoResult("the CSPRNG failed".into());
         };
         let req = HelperRequest {
             request_id,
             node_id: self.node,
             journal_seq,
             expected_development_epoch: epoch,
-            action: HelperAction::UnitControl {
-                unit: unit_name,
-                op,
-                expected_release: release,
-                instance_token: None,
-            },
+            action,
         };
         if let Err(e) = hq::enqueue(&self.queue, &req) {
             return Answered::NoResult(format!("the request was not written: {}", e.kind()));
@@ -328,12 +376,14 @@ pub(crate) fn run_bound(
 /// nothing is enqueued (fail closed); a production card still enqueues its hosted Starts. The requests are routed by
 /// the merged rule ([`route`]): never-recorded rows by node.toml, then the record-bound ones. When the journal cannot
 /// say which instances it decides, only the plan's Stops run (the helper stops a provider on an unreadable journal).
+/// Returns the request thread, `None` when nothing is enqueued: another producer that queues without the queue's lock
+/// beside these requests joins it first (the KMS launch at start).
 pub(crate) fn start(
     producer: Producer,
     plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
     journal: &std::sync::Mutex<dyn crate::bootstrap_store::Journal>,
     devmode: Option<&crate::devmode::DevMode>,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     let routed = {
         let j = journal
             .lock()
@@ -353,7 +403,7 @@ pub(crate) fn start(
         }
     };
     if plan.is_empty() && bound.is_empty() {
-        return;
+        return None;
     }
     let (seq, epoch) = inputs(journal, devmode);
     let spawned = std::thread::Builder::new()
@@ -365,8 +415,12 @@ pub(crate) fn start(
                 drop(run_bound(&producer, &bound, epoch));
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "unit control: the request thread did not start; nothing enqueued");
+    match spawned {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!(error = %e, "unit control: the request thread did not start; nothing enqueued");
+            None
+        }
     }
 }
 

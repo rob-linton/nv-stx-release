@@ -470,6 +470,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             marker_generation: None,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             removed_event_id: None,
         },
     ));

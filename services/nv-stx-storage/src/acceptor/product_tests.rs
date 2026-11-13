@@ -174,6 +174,7 @@ impl World {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         }
     }
@@ -725,7 +726,10 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
 
     let (_w, checked, ident, _) = p6_bed("p6-revoked");
     let own = ident.own_admission();
-    let target = (ident.admission_id, ident.admission_generation);
+    let target = {
+        let d = ident.held.current();
+        (d.admission_id, d.generation)
+    };
     // the probe's own check (`admitted_at` over the start's decision and inputs) under revocation source `revoked`
     let probe_under = |revoked: &dyn Fn(&[u8; 16], u64) -> bool| {
         let keys = own.peers.member_keys();
@@ -737,7 +741,7 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
             presented_spki_sha256: own.presented_spki_sha256,
         };
         admitted_at(
-            &own.admission_result,
+            &own.held.current().bytes,
             &inputs,
             NOW_MS,
             Revocation::ById(revoked),
@@ -1471,6 +1475,7 @@ impl super::ExecServe for FakeExec {
         _cap_key: nv_stx_auth::capability::SessionCapKey,
         _permit_key: nv_stx_rpc::permit::PermitKey,
         instance: ([u8; 16], u64),
+        _own: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
     ) -> Option<Box<dyn super::ExecConn>> {
         self.0.opened.lock().unwrap().push(instance);
         Some(Box::new(FakeConn(Arc::clone(&self.0))))
@@ -1583,4 +1588,1005 @@ pub(crate) fn product_replay_admission(
     let expired = ident.own_admission();
     let _ = fs::remove_dir_all(&w.dir);
     (local, current, expired)
+}
+
+// ---- WP-D3-17 L2a: storage's agent-served decision, its reload, and its expiry bound (scaled to seconds) -------------
+
+/// The scaled service TTL of the bound tests: 2 s.
+const L2_TTL_MS: u64 = 2_000;
+
+/// Three seconds on: past [`L2_TTL_MS`], well inside every certificate and the day-long provisioned decisions.
+fn three_s_on() -> (u64, UnixTime) {
+    let ms = NOW_MS + 3_000;
+    (
+        ms,
+        UnixTime::since_unix_epoch(core::time::Duration::from_millis(ms)),
+    )
+}
+
+/// Storage's leaf in `s`'s chain file, DER.
+fn storage_leaf(s: &IdentityStore) -> Vec<u8> {
+    let pem = fs::read(&s.service_cert_chain).unwrap();
+    nv_stx_identity::cert::pem_certificates(&pem).unwrap()[0]
+        .as_ref()
+        .to_vec()
+}
+
+/// A served decision for storage's store `s`: its production decision with admission `[0xA2; 16]`, generation 2, valid
+/// from one second before `NOW_MS` for 10 minutes, then `edit`, signed by `signer`.
+fn served_for(
+    w: &World,
+    s: &IdentityStore,
+    signer: &EcdsaKeyPair,
+    edit: impl FnOnce(&mut AdmissionDecision),
+) -> Vec<u8> {
+    let mut d = w.decision(
+        super::STORAGE_ROLE,
+        leaf_spki_sha256(&storage_leaf(s)).unwrap(),
+        STORAGE_NODE,
+        DecisionMode::Production,
+    );
+    d.common.admission_id = [0xA2; 16];
+    d.common.generation = 2;
+    d.common.issued_at_ms = NOW_MS - 1_000;
+    d.common.not_after_ms = NOW_MS + 600_000;
+    edit(&mut d);
+    w.sign(signer, &d)
+}
+
+/// WP-D3-17 L2, storage's reload (the lead's ruling 3). ALLOW: storage, started on its provisioned decision (generation
+/// 1), takes the agent's decision (generation 2) without a restart: the current copy, the `not_after` the per-Dispatch
+/// check reads, the HELLO `admission_ref` and the own-admission probe all name generation 2. DENY, one input each, every
+/// one keeping generation 2 exactly as it was: a decision signed by a key outside the bundle, one for role `Lb`, one
+/// naming another node, one bound to another key, one whose `not_after` is 1 ms past the TTL cap (`SERVICE_TTL_MAX_MS` +
+/// `SERVICE_TTL_SKEW_SLACK_MS` ahead of the identity's clock), and bytes that are no decision. PRESERVE: a decision at
+/// exactly the cap is taken.
+#[test]
+fn l2_reload_swaps_in_only_a_decision_that_passes_the_full_check() {
+    use nv_stx_identity::svcadmit::{SERVICE_TTL_MAX_MS, SERVICE_TTL_SKEW_SLACK_MS};
+    let w = World::new("l2-reload");
+    let s = w.storage(&w.content());
+    let ident = Identity::load_product(&s, at_now, "test").unwrap();
+    assert_eq!(ident.held.current().generation, 1);
+    assert!(
+        !ident.held.current().served,
+        "the provisioned file at start"
+    );
+    // ALLOW
+    let good = served_for(&w, &s, &w.member, |_| {});
+    assert_eq!(ident.accept_served(&good), Ok(2));
+    let cur = ident.held.current();
+    assert!(cur.served);
+    assert_eq!(cur.bytes, good);
+    assert_eq!(ident.held.not_after_ms(), NOW_MS + 600_000);
+    let hello = ident.admission_ref(&cur);
+    assert_eq!(
+        (hello.admission_id.as_slice(), hello.generation),
+        (&[0xA2; 16][..], 2)
+    );
+    let own = ident.own_admission().admitted_now().unwrap();
+    assert_eq!(
+        (own.admission.as_bytes(), own.generation.get()),
+        (&[0xA2; 16], 2)
+    );
+    // DENY, one input each
+    let stranger = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let cap = NOW_MS + SERVICE_TTL_MAX_MS + SERVICE_TTL_SKEW_SLACK_MS;
+    let bad: [(&str, Vec<u8>); 6] = [
+        (
+            "a signer outside the bundle",
+            served_for(&w, &s, &stranger, |d| d.common.generation = 3),
+        ),
+        (
+            "role lb",
+            served_for(&w, &s, &w.member, |d| {
+                d.common.generation = 3;
+                d.service.as_mut().unwrap().role = u64::from(super::LB_ROLE);
+            }),
+        ),
+        (
+            "another node",
+            served_for(&w, &s, &w.member, |d| {
+                d.common.generation = 3;
+                d.common.node_id = LB_NODE;
+            }),
+        ),
+        (
+            "another key",
+            served_for(&w, &s, &w.member, |d| {
+                d.common.generation = 3;
+                d.service.as_mut().unwrap().service_key_spki_sha256 = [0x77; 32];
+            }),
+        ),
+        (
+            "past the TTL cap",
+            served_for(&w, &s, &w.member, |d| {
+                d.common.generation = 3;
+                d.common.not_after_ms = cap + 1;
+            }),
+        ),
+        ("no decision", b"not a decision".to_vec()),
+    ];
+    for (what, bytes) in bad {
+        assert!(ident.accept_served(&bytes).is_err(), "{what}: taken");
+        let cur = ident.held.current();
+        assert_eq!(cur.generation, 2, "{what}");
+        assert_eq!(cur.bytes, good, "{what}");
+        assert_eq!(ident.held.not_after_ms(), NOW_MS + 600_000, "{what}");
+        assert_eq!(
+            ident
+                .own_admission()
+                .admitted_now()
+                .unwrap()
+                .generation
+                .get(),
+            2,
+            "{what}"
+        );
+    }
+    // PRESERVE: exactly at the cap
+    let edge = served_for(&w, &s, &w.member, |d| {
+        d.common.generation = 4;
+        d.common.not_after_ms = cap;
+    });
+    assert_eq!(ident.accept_served(&edge), Ok(4));
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2, the reload over the agent's socket (`acceptor::refresh_once` on a fake agent). ALLOW: the agent's
+/// decision is fetched (the role's proof verifies over the agent's parameters) and swapped in; the same bytes again
+/// change nothing. DENY: an agent answering `ID_ADMISSION_REVOKED`, then one that is gone, serves nothing: storage keeps
+/// its current decision, which then expires on its own (the provisioned file is never read again).
+#[test]
+fn l2_reload_through_the_agent_socket_and_a_stopped_delivery() {
+    use crate::svcadmit_client::fake::FakeAgent;
+    use crate::svcadmit_client::{Fetched, Fetcher};
+    use nv_stx_identity::svcadmit::RefusalCode;
+    let w = World::new("l2-sock");
+    let s = w.storage(&w.content());
+    let ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let good = served_for(&w, &s, &w.member, |_| {});
+    let agent = FakeAgent::start(
+        &w.dir,
+        "agent.sock",
+        TD,
+        NodeId::from_bytes(STORAGE_NODE).unwrap(),
+        [0xD1; 16],
+        Ok(good.clone()),
+    );
+    let spki = nv_stx_identity::peer_binding::leaf_spki(&storage_leaf(&s)).unwrap();
+    let fetcher = Fetcher::new(agent.socket.clone(), &spki).unwrap();
+    assert_eq!(
+        super::refresh_once(&ident, &fetcher),
+        Fetched::Decision(good.clone())
+    );
+    assert_eq!(ident.held.current().generation, 2);
+    assert!(ident.held.current().served);
+    assert_eq!(
+        super::refresh_once(&ident, &fetcher),
+        Fetched::Decision(good.clone())
+    );
+    assert_eq!(agent.served(), 2);
+    // DENY: delivery stops (revoked), then the agent is gone; the current decision stays, unextended
+    agent.set(Err(RefusalCode::AdmissionRevoked));
+    assert_eq!(
+        super::refresh_once(&ident, &fetcher),
+        Fetched::Refused(RefusalCode::AdmissionRevoked)
+    );
+    let socket = agent.socket.clone();
+    drop(agent);
+    let gone = Fetcher::new(socket, &spki).unwrap();
+    assert_eq!(super::refresh_once(&ident, &gone), Fetched::NoAgent);
+    let cur = ident.held.current();
+    assert_eq!((cur.generation, cur.bytes.clone()), (2, good));
+    assert_eq!(ident.held.not_after_ms(), NOW_MS + 600_000);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2, the bound's storage-start piece (TTL scaled to [`L2_TTL_MS`]): a revoked card's last agent-served
+/// decision. ALLOW: inside its lifetime storage starts on it. DENY: past its `not_after` the start is refused, and the
+/// own-admission probe of a storage started inside it refuses once it has passed.
+#[test]
+fn l2_bound_storage_start_refuses_an_expired_decision() {
+    let w = World::new("l2-start");
+    let s = w.storage(&w.content());
+    let last = served_for(&w, &s, &w.member, |d| {
+        d.common.not_after_ms = NOW_MS + L2_TTL_MS;
+    });
+    let (mut ident, _) = Identity::load_product_from(&s, at_now, "test", Some(&last)).unwrap();
+    assert!(ident.held.current().served);
+    assert!(ident.own_admission().admitted_now().is_ok());
+    let late = Identity::load_product_from(&s, three_s_on, "test", Some(&last)).unwrap_err();
+    assert!(
+        late.0
+            .starts_with("identity.store.admission_result (agent-served)"),
+        "{late}"
+    );
+    ident.clock = three_s_on;
+    assert_eq!(
+        ident.own_admission().admitted_now(),
+        Err(crate::own_admission::NotAdmitted::Expired)
+    );
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2, the bound's storage-peer-HELLO piece (TTL scaled): the HELLO check of a peer whose last decision came
+/// from a revoked card. ALLOW: inside its lifetime the peer's decision is accepted. DENY: past its `not_after` the same
+/// HELLO is refused `ID_ADMISSION_EXPIRED`.
+#[test]
+fn l2_bound_the_storage_peer_hello_refuses_an_expired_peer_decision() {
+    let w = World::new("l2-peer");
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let leaf = w
+        .svc_ca
+        .issue_leaf(
+            key.public_key().as_ref(),
+            "lb",
+            Some(&uri(LB_NODE, "lb")),
+            NOW_S - 300,
+            NOW_S + 86_400,
+        )
+        .unwrap();
+    let mut d = w.decision(
+        super::LB_ROLE,
+        leaf_spki_sha256(&leaf).unwrap(),
+        LB_NODE,
+        DecisionMode::Production,
+    );
+    d.common.not_after_ms = NOW_MS + L2_TTL_MS;
+    let peer = w.sign(&w.member, &d);
+    let chain = vec![leaf];
+    assert_eq!(
+        id_code(verify_lb_credentials(&ident, &chain, &peer)),
+        "accepted"
+    );
+    ident.clock = three_s_on;
+    assert_eq!(
+        id_code(verify_lb_credentials(&ident, &chain, &peer)),
+        code(IdCode::AdmissionExpired)
+    );
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2a, the per-Dispatch check (SEAM-13 INV-ID-31: one load and a clock read). ALLOW: 1 ms before storage's
+/// own `not_after`. DENY: at it (its decision stopped refreshing) and past it. The lb-peer half is L2b's (the lead's
+/// L2a ruling).
+#[test]
+fn l2_bound_the_per_dispatch_check_refuses_an_expired_own_decision() {
+    use super::{ExecExpired, exec_admitted_at};
+    let own = NOW_MS + L2_TTL_MS;
+    assert_eq!(exec_admitted_at(own, own - 1), Ok(()));
+    assert_eq!(exec_admitted_at(own, own), Err(ExecExpired::Own));
+    assert_eq!(exec_admitted_at(own, u64::MAX), Err(ExecExpired::Own));
+}
+
+/// L2a review M2 (fail closed), the per-Dispatch check on the identity's clock (`ExecAdmission::check`, the call
+/// `answer_exec` makes) over storage's real verified own decision (valid from `NOW_MS` for a day). DENY: the product
+/// clock's unsynchronised answer (0, `product_start::synced_clock`) is no trusted time and refuses, though the
+/// decision is otherwise valid, with `ID_TIME_UNTRUSTED`; the same for a decision that never expires. ALLOW: a synced
+/// clock before `not_after` is accepted. A check that ever passed at 0 (`0 < not_after`) fails the DENY half.
+#[test]
+fn l2_m2_the_per_dispatch_check_refuses_an_unsynchronised_clock() {
+    use super::{ExecAdmission, ExecExpired, exec_admitted_at};
+    let w = World::new("l2-m2-unsynced");
+    let s = w.storage(&w.content());
+    let ident = Identity::load_product(&s, at_now, "test").unwrap();
+    assert!(
+        ident.held.not_after_ms() > NOW_MS,
+        "an otherwise valid decision"
+    );
+    let with = |clock: super::Clock| ExecAdmission {
+        own: Arc::clone(&ident.held),
+        clock,
+    };
+    // DENY
+    assert_eq!(with(unsynced).check(), Err(ExecExpired::NoTrustedTime));
+    assert_eq!(
+        ExecExpired::NoTrustedTime.code(),
+        IdCode::TimeUntrusted,
+        "the registered retryable code, never a pass"
+    );
+    assert_eq!(
+        exec_admitted_at(u64::MAX, 0),
+        Err(ExecExpired::NoTrustedTime)
+    );
+    // ALLOW
+    assert_eq!(with(at_now).check(), Ok(()));
+    assert_eq!(exec_admitted_at(u64::MAX, 1), Ok(()));
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2, the bound's lb-storage.rpc piece end to end on the product acceptor (TTL scaled): the lb's session is
+/// established on a storage whose last agent-served decision lasts [`L2_TTL_MS`]. DENY: once that decision passed its
+/// `not_after` (the identity's clock three seconds on), the Dispatch on the established session is refused `FAILED`
+/// and never reaches the exec server. ALLOW, the same session flow: a refreshed decision (taken by `accept_served`
+/// without a restart) keeps storage.rpc served, and the session presents it in HELLO_ACK (the lb verifies it).
+#[cfg(feature = "data-path")]
+#[test]
+fn l2_bound_storage_rpc_on_an_established_session_follows_storage_s_decision() {
+    let run = |tag: &str, refresh: bool| {
+        let seen = Arc::new(ExecSeen::default());
+        let fake = Arc::new(FakeExec(Arc::clone(&seen)));
+        let instance = nv_stx_types::topology::InstanceRef {
+            id: nv_stx_types::id::InstanceId::from_bytes([0x49; 16]).unwrap(),
+            generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+        };
+        let ctx = |w: &World, path: &std::path::Path| {
+            let s = w.storage(&w.content());
+            let last = served_for(w, &s, &w.member, |d| {
+                d.common.not_after_ms = NOW_MS + L2_TTL_MS;
+            });
+            let (mut ident, _) =
+                Identity::load_product_from(&s, at_now, "test", Some(&last)).unwrap();
+            ident.clock = three_s_on;
+            if refresh {
+                let fresh = served_for(w, &s, &w.member, |d| d.common.generation = 3);
+                assert_eq!(ident.accept_served(&fresh), Ok(3));
+            }
+            crate::serve::product_process_ctx(
+                ident,
+                path,
+                topology(),
+                None,
+                u32::MAX - 1,
+                Some((fake as Arc<dyn super::ExecServe>, instance)),
+            )
+            .unwrap()
+        };
+        let saw = one_session_with(
+            tag,
+            false,
+            super::LB_ROLE,
+            ctx,
+            &[crate::exec::tests::get(0x02, "token-get-a", 7)],
+        );
+        (
+            saw,
+            seen.dispatched.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    let failed = nv_stx_rpc::status::RpcStatus::Failed.to_wire();
+    let ok = nv_stx_rpc::status::RpcStatus::Ok.to_wire();
+    assert_eq!(
+        run("l2-rpc-expired", false),
+        (
+            Saw::Ready {
+                statuses: vec![failed]
+            },
+            0
+        ),
+        "an expired own decision refuses the Dispatch"
+    );
+    assert_eq!(
+        run("l2-rpc-fresh", true),
+        (Saw::Ready { statuses: vec![ok] }, 1),
+        "a refreshed decision keeps it served"
+    );
+}
+
+// ---- S5.6-3a slice 1a: storage.rpc (SEAM-12 0x0020) over TCP and tls.service mTLS ------------------------------------
+
+use std::io::{Read as _, Write as _};
+
+use nv_stx_identity::service_peer::{
+    DEFAULT_MAX_STALENESS_MS, NVRPC_ALPN, ServicePeerPolicy, ServicePeerServerVerifier,
+    service_peer_client_config,
+};
+use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_types::id::AdmissionId;
+
+/// Valid from 2023 on: rustls judges certificate validity at the system clock during the TLS handshake, the nvrpc/1
+/// handshake at the identity's injected `NOW_S`; these certificates are valid at both.
+const TLS_NB: u64 = 1_700_000_000;
+/// The admission every decision here names (`World::decision`'s key 3).
+const ADMISSION: [u8; 16] = [0xA1; 16];
+
+fn adm_uri() -> String {
+    format!(
+        "nvstx://{TD}/{}/admission/{}",
+        ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+        AdmissionId::from_bytes(ADMISSION).unwrap().to_text()
+    )
+}
+
+/// An lb for `storage.rpc`: its key-store key, a §3.12 leaf (identity and admission URIs) and its decision.
+struct TlsLb {
+    store: Arc<FileKeyStore>,
+    chain: Vec<Vec<u8>>,
+    decision: Vec<u8>,
+}
+
+impl World {
+    /// [`World::new`] with every certificate valid from [`TLS_NB`].
+    fn new_tls(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("nvstx-tcp-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = pki::new_root(TLS_NB, NOW_S + 86_400 * 365).unwrap();
+        let svc_ca = root
+            .issue_ca(pki::SVC_CA_CN, TLS_NB, NOW_S + 86_400 * 30)
+            .unwrap();
+        let next_ca = root
+            .issue_ca("svc-next", TLS_NB, NOW_S + 86_400 * 30)
+            .unwrap();
+        let member = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let member_cert = root
+            .issue_leaf(
+                member.public_key().as_ref(),
+                "member",
+                None,
+                TLS_NB,
+                NOW_S + 86_400 * 30,
+            )
+            .unwrap();
+        Self {
+            root,
+            svc_ca,
+            next_ca,
+            member,
+            member_cert,
+            dir,
+        }
+    }
+
+    /// [`World::storage`] with a §3.12 leaf: the identity URI and the admission URI the decision names.
+    fn storage_tls(&self, content: &TrustBundleContent) -> IdentityStore {
+        let s = self.storage(content);
+        let store = FileKeyStore::open(&s.key_store).unwrap();
+        let spki = store.public_key_spki(KEY_NAME).unwrap();
+        let point = pki::p256_point(&spki).unwrap().to_vec();
+        let leaf = self
+            .svc_ca
+            .issue_leaf_with_uris(
+                &point,
+                "storage",
+                &[&uri(STORAGE_NODE, "storage"), &adm_uri()],
+                (TLS_NB, NOW_S + 86_400),
+            )
+            .unwrap();
+        fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();
+        let d = self.decision(
+            super::STORAGE_ROLE,
+            leaf_spki_sha256(&leaf).unwrap(),
+            STORAGE_NODE,
+            DecisionMode::Production,
+        );
+        fs::write(&s.admission_result, self.sign(&self.member, &d)).unwrap();
+        s
+    }
+
+    /// An lb whose leaf (from `ca`) names `leaf_node` as `leaf_role`, with a decision for `decision_role` naming
+    /// `LB_NODE`, signed by `signer`.
+    fn lb_tls(
+        &self,
+        tag: &str,
+        ca: &pki::Ca,
+        (leaf_node, leaf_role): ([u8; 16], &str),
+        decision_role: u16,
+        signer: &EcdsaKeyPair,
+    ) -> TlsLb {
+        let store = FileKeyStore::create(self.dir.join(format!("lb-keys-{tag}"))).unwrap();
+        let spki = store.generate(LB_KEY).unwrap();
+        let leaf = ca
+            .issue_leaf_with_uris(
+                pki::p256_point(&spki).unwrap(),
+                "lb",
+                &[&uri(leaf_node, leaf_role), &adm_uri()],
+                (TLS_NB, NOW_S + 86_400),
+            )
+            .unwrap();
+        let d = self.decision(
+            decision_role,
+            leaf_spki_sha256(&leaf).unwrap(),
+            LB_NODE,
+            DecisionMode::Production,
+        );
+        TlsLb {
+            store: Arc::new(store),
+            chain: vec![leaf],
+            decision: self.sign(signer, &d),
+        }
+    }
+
+    /// The lb's client configuration: its leaf, storage judged by nv-stx-identity's `ServicePeerServerVerifier`
+    /// (svc CA, `prod`, the cluster, role Storage), early data offered when `early_data` (CT-NET-13's client).
+    fn lb_client(&self, lb: &TlsLb, early_data: bool) -> Arc<rustls::ClientConfig> {
+        let key = KeyStoreTlsKey::new(
+            Arc::clone(&lb.store) as Arc<dyn ServiceKeyStore + Send + Sync>,
+            LB_KEY,
+        )
+        .unwrap();
+        let certs = lb
+            .chain
+            .iter()
+            .map(|c| CertificateDer::from(c.clone()))
+            .collect();
+        let leaf = Arc::new(rustls::sign::CertifiedKey::new(certs, Arc::new(key)));
+        let cluster = ClusterId::from_bytes(CLUSTER).unwrap();
+        let point = self.member.public_key().as_ref().to_vec();
+        let policy = ServicePeerPolicy::new(
+            TD,
+            cluster,
+            cluster,
+            vec![CertificateDer::from(self.svc_ca.cert_der().to_vec())],
+            &[MemberKey {
+                member_id: MEMBER_ID,
+                public_key: &point,
+            }],
+            vec![(ServiceRole::Storage, None)],
+            DEFAULT_MAX_STALENESS_MS,
+        )
+        .unwrap();
+        let mut cfg = service_peer_client_config(
+            leaf,
+            Arc::new(ServicePeerServerVerifier::new(Arc::new(policy))),
+            NVRPC_ALPN,
+        )
+        .unwrap();
+        if early_data {
+            cfg.enable_early_data = true;
+            cfg.resumption = rustls::client::Resumption::in_memory_sessions(8);
+        }
+        Arc::new(cfg)
+    }
+}
+
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>;
+
+/// A TLS client connection to `addr`, its handshake driven to the end (the client's end: a refusal of its certificate
+/// arrives after, as a close).
+fn dial(addr: std::net::SocketAddr, cfg: Arc<rustls::ClientConfig>) -> Option<TlsStream> {
+    let tcp = std::net::TcpStream::connect(addr).ok()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+    let conn = rustls::ClientConnection::new(cfg, name).ok()?;
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock).ok()?;
+    }
+    Some(s)
+}
+
+fn tsend(s: &mut TlsStream, t: FrameType, flags: u16, stream: u64, body: &[u8]) {
+    let h = FrameHeader::new(
+        t,
+        flags,
+        stream,
+        u32::try_from(body.len()).unwrap(),
+        DecodeLimits::PRE_HELLO,
+    )
+    .unwrap();
+    let mut p = h.encode().to_vec();
+    p.extend_from_slice(body);
+    // a write to a peer that already closed fails; the next read reports the close
+    let _ = s.write_all(&p).and_then(|()| s.flush());
+}
+
+/// The next frame (header, then exactly its body); `None` when the peer closed.
+fn trecv(s: &mut TlsStream) -> Option<(FrameHeader, Vec<u8>)> {
+    let mut head = [0u8; nv_stx_rpc::frame::HEADER_LEN];
+    s.read_exact(&mut head).ok()?;
+    let h = FrameHeader::decode(
+        &head,
+        DecodeLimits {
+            max_body: 1 << 20,
+            inline_payload: true,
+        },
+    )
+    .ok()?;
+    let mut body = vec![0u8; usize::try_from(h.body_len()).unwrap()];
+    s.read_exact(&mut body).ok()?;
+    Some((h, body))
+}
+
+/// What the lb saw of one `storage.rpc` session.
+#[derive(Debug, PartialEq, Eq)]
+enum TcpSaw {
+    /// Ready: each REQUEST answered with these statuses; storage offered neither bit 19 nor a payload transport.
+    Ready { statuses: Vec<u32> },
+    /// One SESSION_ERROR with this code, then the close.
+    Refused(u32),
+    /// Closed with no nvrpc/1 byte (the TLS handshake refused the lb's certificate).
+    Closed,
+}
+
+/// The lb's half of one `storage.rpc` session at `addr`: TLS with `lb`'s leaf, then HELLO (no chain, no key share),
+/// HELLO_ACK checked as the lb checks it over mTLS (storage's TLS leaf, its decision bound to that leaf, its proof over
+/// this TLS session's peer-binding exporter), HELLO_FINISH with the lb's proof over `finish_binding` (this session's
+/// exporter when `None`), a PING and one REQUEST.
+fn tcp_session(
+    w: &World,
+    lb: &TlsLb,
+    addr: std::net::SocketAddr,
+    finish_binding: Option<[u8; 32]>,
+) -> TcpSaw {
+    let Some(mut s) = dial(addr, w.lb_client(lb, false)) else {
+        return TcpSaw::Closed;
+    };
+    let binding = peer_binding::mtls_transport_binding(&*s.conn).unwrap();
+    let nonce = [0x6E; 32];
+    let hello_body = proto::Hello {
+        protocol_major_min: 1,
+        protocol_major_max: 1,
+        protocol_minor: 0,
+        schema_bundle_digest: vec![0u8; 32],
+        features_supported: Some(
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::TRANSPORT_LOCAL_OWNED)
+                .with(Feature::PERMIT_SHA256)
+                // offered by the lb: storage must never agree to it over TCP
+                .with(Feature::TRANSPORT_LOCAL_RELAY)
+                .into(),
+        ),
+        features_required: Some(FeatureSet::EMPTY.with(Feature::CORE_V1).into()),
+        role: u32::from(super::LB_ROLE),
+        instance: Some(proto::InstanceRef {
+            instance_id: vec![0x1C; 16],
+            generation: 1,
+        }),
+        topology: Some(proto::Topology {
+            site: "s1".into(),
+            rack: "r1".into(),
+            server: "lb-0".into(),
+            topology_generation: 1,
+        }),
+        admission_result: lb.decision.clone(),
+        admission_ref: Some(proto::AdmissionRef {
+            admission_id: ADMISSION.to_vec(),
+            generation: 1,
+            service: Some(proto::ServiceInstanceRef {
+                node_id: LB_NODE.to_vec(),
+                role: u32::from(super::LB_ROLE),
+            }),
+        }),
+        authorized_namespaces_generation: 1,
+        max_frame_body: 65_536,
+        max_streams: 64,
+        initial_event_credits: 16,
+        payload_transports: Vec::new(),
+        nonce: nonce.to_vec(),
+        channel_binding_proof: Vec::new(),
+        trust_bundle_generation: 3,
+        service_cert_chain: Vec::new(),
+        cap_key_share: Vec::new(),
+        max_early_windows: 0,
+    }
+    .encode_to_vec();
+    tsend(&mut s, FrameType::Hello, 0, 0, &hello_body);
+    let Some((h, body)) = trecv(&mut s) else {
+        return TcpSaw::Closed;
+    };
+    if h.frame_type() == FrameType::SessionError {
+        let e = proto::SessionError::decode(body.as_slice()).unwrap();
+        assert!(trecv(&mut s).is_none(), "closed after the SESSION_ERROR");
+        return TcpSaw::Refused(e.error.map_or(0, |s| s.code));
+    }
+    assert_eq!(h.frame_type(), FrameType::HelloAck);
+    let ack = hello::validate_hello_ack(
+        hello::decode_hello_ack(&body).unwrap(),
+        hello::Transport::Mtls,
+        ServiceRole::Lb,
+    )
+    .expect("a valid mTLS HELLO_ACK (no chain, no key share)");
+    let a = &ack.hello;
+    assert!(
+        !a.features_supported
+            .contains(Feature::TRANSPORT_LOCAL_RELAY),
+        "storage offered bit 19 over TCP"
+    );
+    assert!(a.payload_transports.is_empty());
+    // the lb's half: storage's TLS leaf, its decision bound to it, its proof over this TLS session's exporter
+    let leaf = s.conn.peer_certificates().unwrap()[0].as_ref().to_vec();
+    let member_point = w.member.public_key().as_ref().to_vec();
+    let keys = [MemberKey {
+        member_id: MEMBER_ID,
+        public_key: &member_point,
+    }];
+    let never = |_: &[u8; 16], _: u64| false;
+    let v = verify_decision(
+        &a.admission_result,
+        &VerifyContext {
+            trust_domain: TD,
+            cluster_id: CLUSTER,
+            audience: "peers",
+            expected_kind: DecisionKind::Service,
+            now_ms: NOW_MS,
+            member_keys: &keys,
+            require_production: true,
+            is_revoked: &never,
+            presented_spki_sha256: peer_binding::leaf_spki_sha256(&leaf),
+        },
+    )
+    .expect("storage's decision verifies bound to its TLS leaf");
+    assert_eq!(v.decision.common.node_id, STORAGE_NODE);
+    let mut fields = TranscriptFields {
+        transport: BindingTransport::Mtls,
+        initiator: Endpoint {
+            node_id: LB_NODE,
+            role: super::LB_ROLE,
+            instance_generation: 1,
+        },
+        acceptor: Endpoint {
+            node_id: STORAGE_NODE,
+            role: super::STORAGE_ROLE,
+            instance_generation: a.instance.generation.get(),
+        },
+        initiator_nonce: nonce,
+        acceptor_nonce: a.nonce,
+        transport_binding: binding,
+        cap_key_shares_digest: peer_binding::MTLS_CAP_KEY_SHARES_DIGEST,
+    };
+    peer_binding::verify_proof(
+        &peer_binding::leaf_spki(&leaf).unwrap(),
+        &fields,
+        SignerSide::Acceptor,
+        a.trust_bundle_generation.get(),
+        &a.channel_binding_proof,
+    )
+    .expect("storage's proof verifies over this TLS session's peer-binding exporter");
+    fields.transport_binding = finish_binding.unwrap_or(binding);
+    let proof =
+        peer_binding::sign_proof(&*lb.store, LB_KEY, &fields, SignerSide::Initiator, 3).unwrap();
+    tsend(
+        &mut s,
+        FrameType::HelloFinish,
+        0,
+        0,
+        &proto::HelloFinish {
+            channel_binding_proof: proof,
+        }
+        .encode_to_vec(),
+    );
+    tsend(
+        &mut s,
+        FrameType::Ping,
+        0,
+        0,
+        &proto::Ping { nonce: 9 }.encode_to_vec(),
+    );
+    loop {
+        let Some((h, body)) = trecv(&mut s) else {
+            return TcpSaw::Closed;
+        };
+        match h.frame_type() {
+            FrameType::Pong => break,
+            FrameType::Ping => tsend(&mut s, FrameType::Pong, 0, 0, &body),
+            FrameType::SessionError => {
+                let e = proto::SessionError::decode(body.as_slice()).unwrap();
+                return TcpSaw::Refused(e.error.map_or(0, |s| s.code));
+            }
+            t => panic!("expected PONG, got {t:?}"),
+        }
+    }
+    tsend(
+        &mut s,
+        FrameType::Request,
+        END_STREAM,
+        1,
+        &proto::Envelope::default().encode_to_vec(),
+    );
+    let (h, body) = loop {
+        let (h, body) = trecv(&mut s).expect("an answer to the REQUEST");
+        if h.frame_type() == FrameType::Ping {
+            tsend(&mut s, FrameType::Pong, 0, 0, &body);
+            continue;
+        }
+        break (h, body);
+    };
+    assert_eq!(h.frame_type(), FrameType::Response);
+    TcpSaw::Ready {
+        statuses: vec![
+            proto::ResponseEnvelope::decode(body.as_slice())
+                .unwrap()
+                .status,
+        ],
+    }
+}
+
+/// Storage's `storage.rpc` acceptor on 127.0.0.1 (an ephemeral port: the plan's port rule is `plan`'s test), its
+/// identity from `w`'s product store with the §3.12 leaf, the compat profile declared when `declared`.
+fn tcp_acceptor(w: &World, declared: bool) -> (super::tcp::TcpAcceptor, std::net::SocketAddr) {
+    let ident = Identity::load_product(&w.storage_tls(&w.content()), at_now, "test").unwrap();
+    let cfg = ident.rpc_tls_config().unwrap();
+    let path = w.dir.join("rpc.sock");
+    let ctx = Arc::new(product_ctx_from(ident, &path));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let a = super::tcp::TcpAcceptor::spawn(listener, ctx, cfg, declared).unwrap();
+    (a, addr)
+}
+
+fn product_ctx_from(ident: Identity, path: &std::path::Path) -> ProcessCtx {
+    ProcessCtx::new(
+        ident,
+        path,
+        topology(),
+        None,
+        PeerRule::Account { lb: u32::MAX - 1 },
+    )
+    .unwrap()
+}
+
+/// S5.6-3a slice 1a, ALLOW: an admitted lb completes the nvrpc/1 handshake with the real `storage.rpc` acceptor over
+/// loopback TCP and `tls.service` mTLS: no chain or key share in the HELLOs, each side's proof over this TLS session's
+/// `EXPORTER-nv-stx-peer-binding-v1`, storage's decision bound to its TLS leaf, no bit 19 and no payload transport
+/// offered (the declared compat profile); Ready, and a REQUEST of no served service answered `METHOD_UNSUPPORTED`.
+/// The bed's `rpc.sock` path is `a_product_lb_completes_hello_against_the_product_acceptor` (PRESERVE).
+#[test]
+fn an_admitted_lb_completes_hello_over_storage_rpc_mtls() {
+    let w = World::new_tls("tcp-ok");
+    let (acceptor, addr) = tcp_acceptor(&w, true);
+    let lb = w.lb_tls("ok", &w.svc_ca, (LB_NODE, "lb"), super::LB_ROLE, &w.member);
+    assert_eq!(
+        tcp_session(&w, &lb, addr, None),
+        TcpSaw::Ready {
+            statuses: vec![nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire()]
+        }
+    );
+    drop(acceptor);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// S5.6-3a slice 1a, DENY, one input each from the ALLOW above:
+/// * the lb's TLS leaf names another node than its decision (a certificate for the wrong node identity): refused at
+///   HELLO, `ID_ADMISSION_MISSING`, never Ready;
+/// * a leaf of role `agent` or `kms` (not lb or storage, SEAM-12 §3.3 row 0x0020): the TLS handshake refuses it, closed
+///   with no nvrpc/1 byte;
+/// * a decision signed by a key outside the bundle's admission members (a peer not in the admitted record): refused;
+/// * an lb leaf from a CA outside the bundle: TLS refuses it, closed;
+/// * a HELLO_FINISH proof made over another connection's exporter (a replayed channel binding): `ID_KEY_POSSESSION_FAILED`.
+#[test]
+fn storage_rpc_refuses_a_wrong_node_role_member_ca_or_replayed_binding() {
+    let w = World::new_tls("tcp-deny");
+    let (acceptor, addr) = tcp_acceptor(&w, true);
+    let other_node = [0x3C; 16];
+    let wrong_node = w.lb_tls(
+        "node",
+        &w.svc_ca,
+        (other_node, "lb"),
+        super::LB_ROLE,
+        &w.member,
+    );
+    assert_eq!(
+        tcp_session(&w, &wrong_node, addr, None),
+        TcpSaw::Refused(nv_stx_errors::id::ID_ADMISSION_MISSING.get())
+    );
+    for role in ["agent", "kms"] {
+        let r = w.lb_tls(role, &w.svc_ca, (LB_NODE, role), super::LB_ROLE, &w.member);
+        assert_eq!(tcp_session(&w, &r, addr, None), TcpSaw::Closed, "{role}");
+    }
+    let stranger = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let not_member = w.lb_tls(
+        "member",
+        &w.svc_ca,
+        (LB_NODE, "lb"),
+        super::LB_ROLE,
+        &stranger,
+    );
+    assert!(matches!(
+        tcp_session(&w, &not_member, addr, None),
+        TcpSaw::Refused(_)
+    ));
+    let foreign = pki::new_root(TLS_NB, NOW_S + 86_400)
+        .unwrap()
+        .issue_ca("foreign svc", TLS_NB, NOW_S + 86_400)
+        .unwrap();
+    let foreign_lb = w.lb_tls(
+        "foreign",
+        &foreign,
+        (LB_NODE, "lb"),
+        super::LB_ROLE,
+        &w.member,
+    );
+    assert_eq!(tcp_session(&w, &foreign_lb, addr, None), TcpSaw::Closed);
+    // the replay: a binding from a completed TLS session of its own, then used on another connection
+    let lb = w.lb_tls(
+        "replay",
+        &w.svc_ca,
+        (LB_NODE, "lb"),
+        super::LB_ROLE,
+        &w.member,
+    );
+    let earlier = dial(addr, w.lb_client(&lb, false)).unwrap();
+    let replayed = peer_binding::mtls_transport_binding(&*earlier.conn).unwrap();
+    drop(earlier);
+    assert_eq!(
+        tcp_session(&w, &lb, addr, Some(replayed)),
+        TcpSaw::Refused(nv_stx_errors::id::ID_KEY_POSSESSION_FAILED.get())
+    );
+    // PRESERVE: the same lb with its own session's binding is served
+    assert!(matches!(
+        tcp_session(&w, &lb, addr, None),
+        TcpSaw::Ready { .. }
+    ));
+    drop(acceptor);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// S5.6-3a slice 1a, DENY (XO ruling Q1): a storage that has not declared the compat profile refuses every TCP
+/// session, before the lb's HELLO is acted on (`RPC_DECLINED_INELIGIBLE`), never a silent inline fallback. PRESERVE:
+/// [`an_admitted_lb_completes_hello_over_storage_rpc_mtls`] (declared).
+#[test]
+fn storage_rpc_without_the_declared_profile_refuses_the_session() {
+    let w = World::new_tls("tcp-undeclared");
+    let (acceptor, addr) = tcp_acceptor(&w, false);
+    let lb = w.lb_tls(
+        "undeclared",
+        &w.svc_ca,
+        (LB_NODE, "lb"),
+        super::LB_ROLE,
+        &w.member,
+    );
+    assert_eq!(
+        tcp_session(&w, &lb, addr, None),
+        TcpSaw::Refused(nv_stx_errors::rpc::RPC_DECLINED_INELIGIBLE.get())
+    );
+    drop(acceptor);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// CT-NET-13 (`storage.rpc` case), DENY: 0-RTT is never accepted. Storage's `tls.service` configuration takes no early
+/// data and issues no ticket, and a client that offers early data with a session cache gets no resumption to offer it
+/// on: its second connection is a full handshake with early data not accepted. ALLOW: both connections complete.
+#[test]
+fn ct_net_13_storage_rpc_refuses_0_rtt() {
+    let c = World::new_tls("tcp-0rtt-cfg");
+    let ident = Identity::load_product(&c.storage_tls(&c.content()), at_now, "test").unwrap();
+    let cfg = ident.rpc_tls_config().unwrap();
+    assert_eq!(cfg.max_early_data_size, 0);
+    assert_eq!(cfg.send_tls13_tickets, 0);
+    assert_eq!(cfg.alpn_protocols, vec![b"nvrpc/1".to_vec()]);
+    drop(ident);
+    let _ = fs::remove_dir_all(&c.dir);
+    let w = World::new_tls("tcp-0rtt");
+    let (acceptor, addr) = tcp_acceptor(&w, true);
+    let lb = w.lb_tls(
+        "0rtt",
+        &w.svc_ca,
+        (LB_NODE, "lb"),
+        super::LB_ROLE,
+        &w.member,
+    );
+    let client = w.lb_client(&lb, true);
+    let first = dial(addr, Arc::clone(&client)).expect("first handshake");
+    drop(first);
+    let mut second = dial(addr, client).expect("second handshake");
+    assert!(!second.conn.is_early_data_accepted());
+    assert_eq!(
+        second.conn.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    let _ = second.flush();
+    drop(acceptor);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// S5.6-3a slice 1a: `storage.rpc`'s bind plan is SEAM-12 `plan_bind` on row 0x0020. ALLOW: the Control-plane address
+/// at 7450, or the override port. DENY: a wildcard address, and a Platform (`tmfifo_net*`) interface.
+#[test]
+fn the_storage_rpc_plan_binds_the_control_address_only() {
+    use crate::config::RpcTcp;
+    use nv_stx_net::plane::{IfName, NetProfile};
+    let node = NodeId::from_bytes(STORAGE_NODE).unwrap();
+    let rpc = |i: &str, a: &str, port| RpcTcp {
+        interface: IfName::new(i).unwrap(),
+        address: a.parse().unwrap(),
+        port,
+    };
+    let plan = |r: &RpcTcp| super::tcp::plan(r, node, NetProfile::Production);
+    assert_eq!(
+        plan(&rpc("eth1", "10.0.0.5", None)),
+        Ok("10.0.0.5:7450".parse().unwrap())
+    );
+    assert_eq!(
+        plan(&rpc("eth1", "10.0.0.5", Some(17450))),
+        Ok("10.0.0.5:17450".parse().unwrap())
+    );
+    assert!(plan(&rpc("eth1", "0.0.0.0", None)).is_err());
+    assert!(plan(&rpc("eth1", "::", None)).is_err());
+    assert!(plan(&rpc("tmfifo_net0", "192.168.100.2", None)).is_err());
 }
