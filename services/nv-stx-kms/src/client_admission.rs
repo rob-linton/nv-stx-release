@@ -301,7 +301,7 @@ pub(crate) fn verify(admission: &Admission, p: &Presented<'_>) -> Result<Verifie
         member_keys: &keys,
         require_production: inputs.require_production,
         is_revoked: &never,
-        // SEAM-13 INV-ID-08, SEAM-22 INV-KMS-39: the key this TLS session proved, never a bearer decision
+        // SEAM-13 INV-ID-08: the key this TLS session proved, never a bearer decision (also SEAM-22 INV-KMS-39)
         presented_spki_sha256: Some(p.client_spki_sha256),
     };
     let v = verify_decision(p.decision, &ctx).map_err(Refused::Decision)?;
