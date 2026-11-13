@@ -291,6 +291,91 @@ fn dev_v1_on_a_production_console_is_the_unknown_paths_404_and_served_on_a_pdk_c
     });
 }
 
+/// S2.13 condition (1): a production-role console has no `D/faults` route. DENY: each of the four answers the unknown
+/// path's concealed 404, byte for byte but the request ID, and none writes a journal byte (so nothing is relayed to a
+/// card: the relay follows the record). ALLOW (paired): on a pdk console the same create reaches its handler (the
+/// unknown session's concealed 404 there comes from the owner check, so the list of an unknown session is used: the
+/// pdk router routes it, the production router never does).
+#[test]
+fn d_faults_on_a_production_console_is_the_unknown_paths_404_and_writes_nothing() {
+    rt().block_on(async {
+        let prod = Bed::new("role-faults-prod", ROLE_PRODUCTION).await;
+        let pdk = Bed::new("role-faults-pdk", ROLE_PDK).await;
+        let ds = "ds_".to_owned() + &"a".repeat(26);
+        let fault = r#"{"failpoint":"mgt.journal.after_persist_before_reply","target":{"node_id":"x","service":"nv-stx-agent"},"action":"crash","trigger":"always","lifetime":{"max_hits":1,"expires_ms":1000}}"#;
+        let routes = [
+            ("POST", format!("/dev/v1/sessions/{ds}/faults"), fault),
+            ("GET", format!("/dev/v1/sessions/{ds}/faults"), ""),
+            ("GET", format!("/dev/v1/sessions/{ds}/faults/1"), ""),
+            ("DELETE", format!("/dev/v1/sessions/{ds}/faults/1"), ""),
+        ];
+        let journal = prod.dir.join(crate::store::JOURNAL_FILE);
+        let before = std::fs::metadata(&journal).unwrap().len();
+        let mut answers = Vec::new();
+        for (method, path, body) in &routes {
+            answers.push(prod.ask(raw(method, path, Some(&prod.token), body)).await);
+        }
+        assert_eq!(
+            std::fs::metadata(&journal).unwrap().len(),
+            before,
+            "a production D/faults request writes nothing"
+        );
+        for ((method, path, body), (st, dbody)) in routes.iter().zip(answers) {
+            let (ust, ubody) = prod
+                .ask(raw(method, "/v1/no/such/route/x", Some(&prod.token), body))
+                .await;
+            assert_eq!((st, ust), (404, 404), "{method} {path}: {dbody}");
+            assert_eq!(
+                without_request_id(&dbody),
+                without_request_id(&ubody),
+                "{method} {path}"
+            );
+        }
+        // ALLOW: the pdk console serves D/faults for its session's creator: the list answers 200, and a create reaches
+        // its handler (a created session pins no card yet, so the card is CON_TARGET_MISMATCH, nothing armed)
+        let card = nv_stx_types::id::NodeId::from_bytes([0x5c; 16])
+            .unwrap()
+            .to_text();
+        let seeded: Result<(), crate::store::TxnError<()>> = pdk.console.store().transact(|_| {
+            Ok((
+                vec![crate::store::Rec::Device(super::dev::device(&card, &["dev"]))],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+        let session = serde_json::json!({
+            "cards": [card], "workspace": "ws-faults", "permitted_operations": ["faults"],
+        })
+        .to_string();
+        let (st, b) = pdk
+            .ask(raw("POST", "/dev/v1/sessions", Some(&pdk.token), &session))
+            .await;
+        assert_eq!(st, 201, "{b}");
+        let pds = val(&b)["session_id"].as_str().unwrap().to_owned();
+        let (st, b) = pdk
+            .ask(raw(
+                "GET",
+                &format!("/dev/v1/sessions/{pds}/faults"),
+                Some(&pdk.token),
+                "",
+            ))
+            .await;
+        assert_eq!((st, val(&b)["items"].clone()), (200, serde_json::json!([])));
+        let fault = fault.replace("\"x\"", &format!("\"{card}\""));
+        let (st, b) = pdk
+            .ask(raw(
+                "POST",
+                &format!("/dev/v1/sessions/{pds}/faults"),
+                Some(&pdk.token),
+                &fault,
+            ))
+            .await;
+        assert_eq!((st, code(&b)), (403, "CON_TARGET_MISMATCH".to_owned()), "{b}");
+        prod.end();
+        pdk.end();
+    });
+}
+
 /// The card's create on `bed`: the authorization ID, the device code and the create body.
 async fn create(bed: &Bed, card: &Card) -> (String, String, serde_json::Value) {
     let (st, body) = bed

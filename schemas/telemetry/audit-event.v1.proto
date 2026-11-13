@@ -333,6 +333,7 @@ message AuditDetails {
     ConStoreRecovered con_store_recovered = 720927;                   // 0x000B001F, SEAM-23
     ConEnrollmentMismatch con_enrollment_mismatch = 720928;           // 0x000B0020, SEAM-23
     ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
+    ConDevSessionFault con_dev_session_fault = 720930;                // 0x000B0022, SEAM-23 (S2.13)
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
@@ -672,6 +673,16 @@ message ConEnrollmentExpired {
   bytes authorization_id = 1;                   // 16 B (dz)
   bytes node_id = 2;                            // 16 B
   uint32 observed_by = 3;                       // the route that observed it: 1 approve, 2 deny, 3 redeem
+}
+
+// con.dev_session.fault: a D/faults arm or disarm the PDK console relays to the card (S2.13), recorded before the card
+// is asked. Never the action's arguments or a payload.
+message ConDevSessionFault {
+  bytes session_id = 1;                         // 16 B (ds)
+  uint32 op = 2;                                // 1 arm, 2 disarm
+  uint64 seq = 3;                               // >= 1, the fault's seq in the session
+  string failpoint = 4;                         // 1-128 B, <domain>.<step>.<point>
+  bytes node_id = 5;                            // 16 B, the target card
 }
 
 // --- SEAM-06 members ---
