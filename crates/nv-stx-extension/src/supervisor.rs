@@ -55,6 +55,21 @@ pub struct WorkerKey {
     pub digest: [u8; 32],
 }
 
+/// The committed object an `object.committed` observer is invoked on (S3.4; SEAM-16 `CommittedInput`).
+#[derive(Clone, Copy, Debug)]
+pub struct ObservedObject<'a> {
+    /// The bucket's name.
+    pub bucket: &'a [u8],
+    /// The object key.
+    pub key: &'a [u8],
+    /// Its length in bytes.
+    pub size: u64,
+    /// Its `Content-Type`; empty when none was sent.
+    pub content_type: &'a [u8],
+    /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
+    pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+}
+
 /// A running worker process with its checked session.
 pub trait LiveWorker: Send {
     /// The SHA-256 of the bytes the process was executed from.
@@ -68,6 +83,19 @@ pub trait LiveWorker: Send {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError>;
+    /// Delivers one `object.committed` event (S3.4), as a job under `lease` when one is given (the invocation may then
+    /// heartbeat and checkpoint). `Ok` is the observer's `Ack`. A worker whose wire cannot carry it answers
+    /// `EXT_PROVIDER_UNAVAILABLE` (the default: the production unit worker delivers no event yet).
+    fn observe(
+        &mut self,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        let _ = (hook, object, deadline, lease);
+        Err(ExtError::ProviderUnavailable)
+    }
     /// Kills and reaps the process now. Idempotent.
     fn kill(&mut self);
 }
@@ -154,6 +182,31 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
+        self.serve(key, |w| w.gate(hook, input, deadline))
+    }
+
+    /// Delivers one `object.committed` event on the worker for `key` (S3.4), as a job under `lease` when one is given,
+    /// starting or replacing the worker first when needed, as [`Self::gate`] does.
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` leaves the event undelivered.
+    pub fn observe(
+        &self,
+        key: &WorkerKey,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        self.serve(key, |w| w.observe(hook, object, deadline, lease))
+    }
+
+    /// Runs `call` on the worker for `key`, starting or replacing it first when needed (module rules).
+    fn serve<O>(
+        &self,
+        key: &WorkerKey,
+        call: impl FnOnce(&mut dyn LiveWorker) -> Result<O, ExtError>,
+    ) -> Result<O, ExtError> {
         let mut s = self
             .state
             .lock()
@@ -185,7 +238,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             }
         }
         let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
-        let out = w.gate(hook, input, deadline);
+        let out = call(w.as_mut());
         // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
         match &out {
             Err(e) if worker_failed(e) => {
@@ -262,6 +315,21 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
     ) -> Result<GateOutcome, ExtError> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
         self.supervisor.gate(&key, hook, input, deadline)
+    }
+
+    /// Delivers one `object.committed` event on the bound worker (S3.4), as a job under `lease` when one is given.
+    ///
+    /// # Errors
+    /// As [`WorkerSupervisor::observe`].
+    pub fn observe(
+        &self,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.observe(&key, hook, object, deadline, lease)
     }
 }
 
@@ -382,6 +450,36 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         }
         let content_type = text(input.content_type)?;
         self.invoke(hook, md, &content_type, deadline)
+    }
+
+    fn observe(
+        &mut self,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        // as for a gate: text that is not UTF-8 is refused, never passed through altered
+        let text =
+            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+        let mut user_metadata = std::collections::BTreeMap::new();
+        for (k, v) in object.user_metadata {
+            user_metadata.insert(text(k)?, text(v)?);
+        }
+        let input = crate::rpc::proto::CommittedInput {
+            bucket: text(object.bucket)?,
+            key: text(object.key)?,
+            size: object.size,
+            content_type: text(object.content_type)?,
+            user_metadata,
+            // the broker session issues the handles (S3.2, S3.4)
+            source_handle: Vec::new(),
+            job_handle: Vec::new(),
+        };
+        match lease {
+            Some(lease) => self.notify_job(hook, input, deadline, lease),
+            None => self.notify(hook, input, deadline),
+        }
     }
 
     fn kill(&mut self) {

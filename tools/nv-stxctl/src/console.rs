@@ -61,7 +61,8 @@
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]`, its
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade|service_upgrade] [--idempotency-key
+//!   <key>]` (`service_upgrade`: S1.10 slice 2, a cached native dependency through the card's S/service-upgrades), its
 //!   plugin-installation actions `--action install --instance <name>`, `--action update --instance <name>
 //!   --expected-generation <n>` and `--action set_state --installation <in_…> --desired enabled|disabled --if-match
 //!   <rev>` (WP-D1-14, S2.14), and `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23
@@ -736,7 +737,8 @@ pub(crate) fn parse_argv_with(
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
-                 stage|core_upgrade|install|update|set_state] [--instance <name>] [--expected-generation <n>] \
+                 stage|core_upgrade|service_upgrade|install|update|set_state] [--instance <name>] \
+                 [--expected-generation <n>] \
                  [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
                  --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`, `console profile show \
