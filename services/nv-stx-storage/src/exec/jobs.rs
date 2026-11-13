@@ -515,11 +515,16 @@ impl Jobs {
     /// record, whatever the worker saw (owner constraint §1a). Refused (`MD_LEASE_FENCED`, nothing written) for a job
     /// of another binding or with no binding, a generation not later than the job's, or a job that already ended.
     ///
-    /// Slice 4c (slice 4's review M1): `idempotency` is the job's [`idempotency_key`] under `generation` (the caller
-    /// derives it from the same namespace, source generation, revision and action). The same transaction maps it to
+    /// Slice 4c (slice 4's review M1): the same transaction maps the job's [`idempotency_key`] under `generation` to
     /// this job and makes it the job's key, so a re-drive of the event under the new generation resolves to this job
     /// instead of enqueuing a second one; the old generation's entry stays, so a late re-drive under it resolves here
-    /// too. Refused, nothing written, when another job already holds `idempotency`.
+    /// too. Refused, nothing written, when another job already holds the new key.
+    ///
+    /// Slice 4d (4c's review M1): the coordinator derives the new key itself, from `scope`'s namespace, `binding`,
+    /// `generation`, the job's `hook` and the caller's `source_generation` and `processing_revision` (the inputs the
+    /// record does not keep). Those two are checked first: the key they give under the job's current generation must
+    /// be the job's stored key, so another event's inputs, a wrong revision or a job with no key are refused (nothing
+    /// written), never mapped.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn rebind<M: MetadataAuthority>(
         &self,
@@ -529,16 +534,38 @@ impl Jobs {
         job: JobId,
         binding: &[u8; 16],
         generation: u64,
-        idempotency: [u8; 32],
+        source_generation: Option<&[u8; 16]>,
+        processing_revision: u64,
     ) -> Result<(), NvStxError> {
-        self.step_keyed(md, scope, bucket, job, Some(idempotency), |b, now| {
-            b.idempotency_key = idempotency.to_vec();
+        let namespace = *scope
+            .namespace_id()
+            .ok_or_else(|| internal("a rebind outside a namespace scope"))?
+            .as_bytes();
+        self.step_keyed(md, scope, bucket, job, |b, now| {
             if b.binding_id.as_slice() != binding.as_slice() || generation <= b.binding_generation {
                 return Err(fenced(
                     job,
                     "the job is not on this binding at an earlier generation",
                 ));
             }
+            let key_under = |g: u64| {
+                idempotency_key(
+                    &namespace,
+                    Some((binding, g)),
+                    source_generation,
+                    processing_revision,
+                    &b.hook,
+                )
+                .ok_or_else(|| internal("the job's action does not fit an idempotency key"))
+            };
+            if key_under(b.binding_generation)?.as_slice() != b.idempotency_key.as_slice() {
+                return Err(fenced(
+                    job,
+                    "the rebind's source generation or revision is not the job's own",
+                ));
+            }
+            let idempotency = key_under(generation)?;
+            b.idempotency_key = idempotency.to_vec();
             match b.job_state() {
                 Some(JobState::Queued) => {}
                 Some(JobState::Leased | JobState::Running | JobState::Retryable) => {
@@ -552,7 +579,7 @@ impl Jobs {
             b.binding_generation = generation;
             b.state = u32::from(JobState::Queued.code());
             b.next_due_ms = now;
-            Ok(())
+            Ok(Some(idempotency))
         })
         .await
         .map(|_| ())
@@ -709,23 +736,24 @@ impl Jobs {
         M: MetadataAuthority,
         F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
     {
-        self.step_keyed(md, scope, bucket, job, None, f).await
+        self.step_keyed(md, scope, bucket, job, |b, now| f(b, now).map(|()| None))
+            .await
     }
 
-    /// [`Self::step`], and (slice 4c) in the same transaction the idempotency entry `idem` names `job`: written when
-    /// absent, kept when it already names `job`, and the step refused (nothing written) when it names another job.
+    /// [`Self::step`], where `f` may also name an idempotency key (slice 4c): in the same transaction its entry names
+    /// `job`, written when absent, kept when it already names `job`, and the step refused (nothing written) when it
+    /// names another job.
     async fn step_keyed<M, F>(
         &self,
         md: &M,
         scope: &MetadataScope,
         bucket: BucketId,
         job: JobId,
-        idem: Option<[u8; 32]>,
         f: F,
     ) -> Result<Job, NvStxError>
     where
         M: MetadataAuthority,
-        F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
+        F: FnOnce(&mut Job, u64) -> Result<Option<[u8; 32]>, NvStxError>,
     {
         let now = self.now()?;
         let mut t = md
@@ -737,7 +765,7 @@ impl Jobs {
                 return Err(internal("no such job"));
             };
             let mut b = cur.record.clone();
-            f(&mut b, now)?;
+            let idem = f(&mut b, now)?;
             if let Some(k) = idem {
                 let ik = JobIdempotencyKey { key: k };
                 match t.get_for_update::<JobIdempotencyEntry>(&ik).await? {

@@ -32,10 +32,11 @@ fn input() -> JobInput {
     }
 }
 
-/// The job key of source generation `src` under binding `[0xBD; 16]` at `generation` (slice 4c's rebind input).
-fn rk_src(src: u8, generation: u64) -> [u8; 32] {
+/// The key of the event of source generation `[src; 16]` (revision 0, action `object.committed`) under binding
+/// `[0xBD; 16]` at `generation`, in `s`'s namespace: the key slice 4d's rebind derives for it.
+fn rk_src(s: &MetadataScope, src: u8, generation: u64) -> [u8; 32] {
     idempotency_key(
-        &[0x07; 16],
+        s.namespace_id().expect("a namespace scope").as_bytes(),
         Some((&[0xBD; 16], generation)),
         Some(&[src; 16]),
         0,
@@ -44,8 +45,8 @@ fn rk_src(src: u8, generation: u64) -> [u8; 32] {
     .expect("a short action")
 }
 
-fn rk(generation: u64) -> [u8; 32] {
-    rk_src(0x03, generation)
+fn rk(s: &MetadataScope, generation: u64) -> [u8; 32] {
+    rk_src(s, 0x03, generation)
 }
 
 fn job(mem: &Mem, s: &MetadataScope, j: JobId) -> Job {
@@ -250,6 +251,7 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
     let old = Jobs::with_holder(A, now);
     let bound = JobInput {
         binding: Some((BD, 4)),
+        idempotency: rk(&s, 4),
         ..input()
     };
     let j = block_on(old.enqueue(&mem, &s, bucket(), bound)).unwrap();
@@ -264,8 +266,26 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
 
     // DENY: a rebind to a generation not later than the job's, or for another binding, writes nothing
     let before = job(&mem, &s, j);
-    fenced_code(block_on(old.rebind(&mem, &s, bucket(), j, &BD, 4, rk(4))));
-    fenced_code(block_on(old.rebind(&mem, &s, bucket(), j, &BD, 3, rk(3))));
+    fenced_code(block_on(old.rebind(
+        &mem,
+        &s,
+        bucket(),
+        j,
+        &BD,
+        4,
+        Some(&[0x03; 16]),
+        0,
+    )));
+    fenced_code(block_on(old.rebind(
+        &mem,
+        &s,
+        bucket(),
+        j,
+        &BD,
+        3,
+        Some(&[0x03; 16]),
+        0,
+    )));
     fenced_code(block_on(old.rebind(
         &mem,
         &s,
@@ -273,12 +293,14 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
         j,
         &[0xEE; 16],
         9,
-        rk(9),
+        Some(&[0x03; 16]),
+        0,
     )));
     assert_eq!(job(&mem, &s, j), before, "refused rebinds write nothing");
 
     // the binding moves to generation 5 while the old worker still runs
-    block_on(Jobs::with_holder(B, now).rebind(&mem, &s, bucket(), j, &BD, 5, rk(5))).unwrap();
+    block_on(Jobs::with_holder(B, now).rebind(&mem, &s, bucket(), j, &BD, 5, Some(&[0x03; 16]), 0))
+        .unwrap();
     let r = job(&mem, &s, j);
     assert_eq!(r.job_state(), Some(JobState::Queued));
     assert_eq!((r.binding_generation, r.fence), (5, 2));
@@ -306,12 +328,30 @@ fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
     block_on(fresh.finish(&mem, &s, bucket(), &l5, Finish::Done)).unwrap();
     assert_eq!(job(&mem, &s, j).job_state(), Some(JobState::Succeeded));
     // DENY: an ended job is never rebound
-    fenced_code(block_on(fresh.rebind(&mem, &s, bucket(), j, &BD, 6, rk(6))));
+    fenced_code(block_on(fresh.rebind(
+        &mem,
+        &s,
+        bucket(),
+        j,
+        &BD,
+        6,
+        Some(&[0x03; 16]),
+        0,
+    )));
 
     // DENY: a job with no binding (the dev feeds today) is never rebound
     let u = block_on(old.enqueue(&mem, &s, bucket(), input())).unwrap();
     assert_eq!(job(&mem, &s, u).binding_generation, 0);
-    fenced_code(block_on(old.rebind(&mem, &s, bucket(), u, &BD, 1, rk(1))));
+    fenced_code(block_on(old.rebind(
+        &mem,
+        &s,
+        bucket(),
+        u,
+        &BD,
+        1,
+        Some(&[0x03; 16]),
+        0,
+    )));
 }
 
 /// Slice 5 (XO Q3, owed since slice 1): DENY a hostile heartbeat flood. A worker heartbeating a running job in a tight
@@ -399,6 +439,7 @@ fn a_checkpoint_flood_writes_the_job_at_most_once_per_interval() {
     let w = Jobs::with_holder(A, now);
     let bound = JobInput {
         binding: Some((BD, 1)),
+        idempotency: rk(&s, 1),
         ..input()
     };
     let j = block_on(w.enqueue(&mem, &s, bucket(), bound)).unwrap();
@@ -471,7 +512,7 @@ fn a_checkpoint_flood_writes_the_job_at_most_once_per_interval() {
         &lease,
         b"p2",
     )));
-    block_on(w.rebind(&mem, &s, bucket(), j, &BD, 2, rk(2))).unwrap();
+    block_on(w.rebind(&mem, &s, bucket(), j, &BD, 2, Some(&[0x03; 16]), 0)).unwrap();
     let l2 = block_on(w.claim(&mem, &s, bucket(), j)).unwrap();
     assert_ne!(l2.fence, lease.fence);
     block_on(w.heartbeat(&mem, &s, bucket(), &l2)).unwrap();
@@ -511,32 +552,32 @@ fn a_re_drive_after_a_rebind_resolves_to_the_rebound_job() {
         idempotency: key,
         ..input()
     };
-    let j = block_on(w.enqueue(&mem, &s, bucket(), under(1, rk(1)))).unwrap();
+    let j = block_on(w.enqueue(&mem, &s, bucket(), under(1, rk(&s, 1)))).unwrap();
     let lease = block_on(w.claim(&mem, &s, bucket(), j)).unwrap();
     block_on(w.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
-    block_on(w.rebind(&mem, &s, bucket(), j, &BD, 2, rk(2))).unwrap();
+    block_on(w.rebind(&mem, &s, bucket(), j, &BD, 2, Some(&[0x03; 16]), 0)).unwrap();
     let r = job(&mem, &s, j);
     assert_eq!(
         (r.binding_generation, r.idempotency_key.as_slice()),
-        (2, &rk(2)[..])
+        (2, &rk(&s, 2)[..])
     );
 
     // ALLOW: the re-drive under generation 2, and a late one under generation 1, both resolve to the rebound job
     let _ = mem.counts();
     assert_eq!(
-        block_on(w.enqueue(&mem, &s, bucket(), under(2, rk(2)))).unwrap(),
+        block_on(w.enqueue(&mem, &s, bucket(), under(2, rk(&s, 2)))).unwrap(),
         j
     );
     assert_eq!(
-        block_on(w.enqueue(&mem, &s, bucket(), under(1, rk(1)))).unwrap(),
+        block_on(w.enqueue(&mem, &s, bucket(), under(1, rk(&s, 1)))).unwrap(),
         j
     );
     assert_eq!(mem.counts().1, 0, "the re-drives write nothing");
     assert_eq!(mem.rows_of::<Job>().len(), 1, "one job, never two");
 
     // DENY: job x (source 0x04) cannot be rebound to generation 3 while job y already holds x's generation-3 key
-    let x = block_on(w.enqueue(&mem, &s, bucket(), under(1, rk_src(0x04, 1)))).unwrap();
-    let y = block_on(w.enqueue(&mem, &s, bucket(), under(3, rk_src(0x04, 3)))).unwrap();
+    let x = block_on(w.enqueue(&mem, &s, bucket(), under(1, rk_src(&s, 0x04, 1)))).unwrap();
+    let y = block_on(w.enqueue(&mem, &s, bucket(), under(3, rk_src(&s, 0x04, 3)))).unwrap();
     assert_ne!(x, y);
     let before = job(&mem, &s, x);
     let _ = mem.counts();
@@ -547,10 +588,69 @@ fn a_re_drive_after_a_rebind_resolves_to_the_rebound_job() {
         x,
         &BD,
         3,
-        rk_src(0x04, 3),
+        Some(&[0x04; 16]),
+        0,
     )));
     assert_eq!(mem.counts().1, 0);
     assert_eq!(job(&mem, &s, x), before, "the refused rebind wrote nothing");
+
+    // DENY (slice 4d): the coordinator derives the key; the caller's inputs must be the job's own. Another event's
+    // source generation (j's), another revision, no source generation: each refused, nothing written
+    let _ = mem.counts();
+    fenced_code(block_on(w.rebind(
+        &mem,
+        &s,
+        bucket(),
+        x,
+        &BD,
+        4,
+        Some(&[0x03; 16]),
+        0,
+    )));
+    fenced_code(block_on(w.rebind(
+        &mem,
+        &s,
+        bucket(),
+        x,
+        &BD,
+        4,
+        Some(&[0x04; 16]),
+        1,
+    )));
+    fenced_code(block_on(w.rebind(&mem, &s, bucket(), x, &BD, 4, None, 0)));
+    assert_eq!(mem.counts().1, 0);
+    assert_eq!(job(&mem, &s, x), before);
+    // and a job whose stored key is not the derived one is never rebound
+    let z = block_on(w.enqueue(
+        &mem,
+        &s,
+        bucket(),
+        JobInput {
+            binding: Some((BD, 1)),
+            ..input()
+        },
+    ))
+    .unwrap();
+    fenced_code(block_on(w.rebind(
+        &mem,
+        &s,
+        bucket(),
+        z,
+        &BD,
+        2,
+        Some(&[0x03; 16]),
+        0,
+    )));
+    // ALLOW: x's own inputs rebind it to generation 4, whose key is free, and x now holds it
+    block_on(w.rebind(&mem, &s, bucket(), x, &BD, 4, Some(&[0x04; 16]), 0)).unwrap();
+    assert_eq!(
+        job(&mem, &s, x).idempotency_key.as_slice(),
+        &rk_src(&s, 0x04, 4)[..]
+    );
+    assert_eq!(
+        block_on(w.enqueue(&mem, &s, bucket(), under(4, rk_src(&s, 0x04, 4)))).unwrap(),
+        x
+    );
 }
 
 /// Slice 4: a refusal for good ends the job `dead-letter` at once with its code as the recorded outcome (never
