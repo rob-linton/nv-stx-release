@@ -11,7 +11,8 @@
 //! - **Launch proof.** [`check_hello_ack`] is the agent's pure check of a role's `HelloAck`: protocol major, role,
 //!   pid, the per-launch [`InstanceToken`] (constant-time), digest, release and capability forms.
 //! - **KMS relay.** [`may_relay_kms_admin`]: the agent relays `KmsAdmin` only to a KMS role that offered
-//!   [`CAP_KMS_ADMIN_V1`].
+//!   [`CAP_KMS_ADMIN_V1`]. [`relay_kms_admin`] is the agent's whole session for one request over an
+//!   [`SccTransport`] the caller supplies: `Hello`, the checked `HelloAck`, one `KmsAdmin`, its `KmsAdminResult`.
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -371,6 +372,93 @@ pub fn check_hello_ack(
 #[must_use]
 pub fn may_relay_kms_admin(ack: &CheckedHelloAck) -> bool {
     ack.role == Role::Kms && ack.kms_admin_v1
+}
+
+/// The agent's end of one SCC session, one packet per call (SEAM-19 §3.7: one message per `SOCK_SEQPACKET` packet).
+/// The agent implements it over its supervisor-socket connection; this crate does no I/O.
+pub trait SccTransport {
+    /// Sends one packet.
+    ///
+    /// # Errors
+    /// The socket's error.
+    fn send(&mut self, packet: &[u8]) -> std::io::Result<()>;
+    /// Receives one packet; `Ok(None)` when the role closed the connection.
+    ///
+    /// # Errors
+    /// The socket's error (a timeout included).
+    fn recv(&mut self) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+/// Why [`relay_kms_admin`] relayed nothing, or got no answer. Carries no request or token byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayError {
+    /// The request does not fit one SCC packet; nothing was sent.
+    Oversize,
+    /// The role's `HelloAck` failed [`check_hello_ack`]; no `KmsAdmin` was sent.
+    Refused(SccRefusal),
+    /// The checked role is not a KMS role offering [`CAP_KMS_ADMIN_V1`]; no `KmsAdmin` was sent.
+    NotOffered,
+    /// The socket failed or timed out, the role closed, or it answered with another message or bytes that do not
+    /// decode.
+    Unavailable,
+}
+
+impl fmt::Display for RelayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Oversize => f.write_str("the KmsAdmin request does not fit one SCC packet"),
+            Self::Refused(r) => write!(f, "the role's HelloAck was refused: {r}"),
+            Self::NotOffered => f.write_str("the role did not offer kms-admin.v1"),
+            Self::Unavailable => f.write_str("the SCC session failed or got no KmsAdminResult"),
+        }
+    }
+}
+
+impl std::error::Error for RelayError {}
+
+/// The agent's relay of one SEAM-22 §3.19 `KmsAdminRequest` over a fresh SCC session `t` (SEAM-17 §3.21.3): `Hello`,
+/// the role's `HelloAck` checked against `token` (the current launch's) with [`check_hello_ack`] as [`Role::Kms`],
+/// [`may_relay_kms_admin`], then exactly one `KmsAdmin` carrying `request` unchanged, and the role's
+/// `KmsAdminResult.result` returned unchanged. The relay adds no authority: it never decodes `request` or the result,
+/// and nv-stx-kms verifies the assertion inside the request itself.
+///
+/// # Errors
+/// [`RelayError`]; every error before the `KmsAdmin` send means nothing of `request` left this process.
+pub fn relay_kms_admin<T: SccTransport + ?Sized>(
+    t: &mut T,
+    token: &InstanceToken,
+    request: &[u8],
+) -> Result<Vec<u8>, RelayError> {
+    // encoded first, so an oversize request is refused before the session opens
+    let admin = encode_packet(ScBody::KmsAdmin(KmsAdmin {
+        request: request.to_vec(),
+    }))
+    .map_err(|_| RelayError::Oversize)?;
+    let hello = encode_packet(ScBody::Hello(Hello::current())).map_err(|_| RelayError::Oversize)?;
+    t.send(&hello).map_err(|_| RelayError::Unavailable)?;
+    let ack = match next(t)? {
+        ScBody::HelloAck(ack) => ack,
+        _ => return Err(RelayError::Unavailable),
+    };
+    let checked = check_hello_ack(token, Role::Kms, &ack).map_err(RelayError::Refused)?;
+    // SEAM-17 OD-MGT-08: KmsAdmin goes only to the KMS role that offered it on this session (§3.21.1)
+    if !may_relay_kms_admin(&checked) {
+        return Err(RelayError::NotOffered);
+    }
+    t.send(&admin).map_err(|_| RelayError::Unavailable)?;
+    match next(t)? {
+        ScBody::KmsAdminResult(r) => Ok(r.result),
+        _ => Err(RelayError::Unavailable),
+    }
+}
+
+/// The next packet of `t`, decoded; a close, a socket error or an undecodable packet is [`RelayError::Unavailable`].
+fn next<T: SccTransport + ?Sized>(t: &mut T) -> Result<ScBody, RelayError> {
+    let packet = t
+        .recv()
+        .map_err(|_| RelayError::Unavailable)?
+        .ok_or(RelayError::Unavailable)?;
+    decode_packet(&packet).map_err(|_| RelayError::Unavailable)
 }
 
 fn all_zero(bytes: &[u8]) -> bool {
