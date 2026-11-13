@@ -1599,6 +1599,11 @@ mod principal_admin;
 #[path = "first_tenant_tests.rs"]
 mod first_tenant;
 
+// The shared tenant-create write's unit half reuses it too (P9 9b-3)
+#[cfg(test)]
+#[path = "tenant_create_tests.rs"]
+mod tenant_create;
+
 /// S4.6 Object Lock slice 2 (owner ruling D3 (ii)): the store's backstop on a BucketRecord rewrite. DENY: a lock-enabled
 /// record (field 64 present) rewritten without it is MD_VALUE_MALFORMED. ALLOW: the same attachment rewritten, a new
 /// one in its place (a new default rule), and an unlocked record made lock-enabled.
