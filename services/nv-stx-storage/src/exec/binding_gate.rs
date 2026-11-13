@@ -75,9 +75,30 @@ pub(crate) async fn put_admit_plan<M: MetadataAuthority>(
     read
 }
 
+/// (S4.23 slice 1b) The binding an `object.committed` delivery runs under: the worker key's binding and generation, and
+/// the binding's validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the
+/// settings' length only (tenant data).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) binding: [u8; 16],
+    pub(crate) generation: u64,
+    pub(crate) settings: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for Bound {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Bound")
+            .field("binding", &self.binding)
+            .field("generation", &self.generation)
+            .field("settings_len", &self.settings.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
 /// Part 2: what `bucket`'s records say about delivering one `object.committed` event (module doc), read in the
 /// caller's transaction `t`: `Run` delivers it through this process's provider (`package`), `Empty` consumes it
-/// undelivered, `Refuse` holds it.
+/// undelivered, `Refuse` holds it. With `Run`, the one binding it runs under (S4.23 slice 1b): the worker is launched
+/// with that binding's settings.
 ///
 /// # Errors
 /// The read's own failure; the caller holds the event.
@@ -85,8 +106,45 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     t: &mut T,
     bucket: BucketId,
     package: Option<[u8; 32]>,
-) -> Result<Plan, MdError> {
-    plan_in(t, bucket, package, OBJECT_COMMITTED).await
+) -> Result<(Plan, Option<Bound>), MdError> {
+    Ok(match read_bindings(t, bucket).await? {
+        None => (Plan::NoRecords, None),
+        // more bindings than one page: the plan is never guessed from part of them
+        Some((_, true)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+        Some((bindings, false)) => committed_from(&bindings, package),
+    })
+}
+
+/// The `object.committed` plan of one page of a bucket's bindings, with the binding a `Run` runs under. Two active
+/// bindings of this release on one bucket would need two settings in one worker: the event is held
+/// (`EXT_PROVIDER_UNAVAILABLE`), never delivered under another binding's settings (SEAM-16 INV-EXT-18, INV-EXT-29).
+fn committed_from(bindings: &[PluginBinding], package: Option<[u8; 32]>) -> (Plan, Option<Bound>) {
+    let plan = fold(OBJECT_COMMITTED, bindings, package);
+    if plan != Plan::Run {
+        return (plan, None);
+    }
+    let mut runs = bindings.iter().filter(|b| {
+        b.subscription(OBJECT_COMMITTED).is_some()
+            && matches!(
+                (b.desired(), b.effective(), b.release()),
+                (Ok(DesiredState::Enabled), Ok(EffectiveState::Active), Ok(r)) if package == Some(r)
+            )
+    });
+    match (runs.next(), runs.next()) {
+        (Some(b), None) => match <[u8; 16]>::try_from(b.binding_id.as_slice()) {
+            Ok(binding) => (
+                Plan::Run,
+                Some(Bound {
+                    binding,
+                    generation: b.generation,
+                    settings: b.settings.clone(),
+                }),
+            ),
+            // every stored binding passed R22 on read, so this never fails; a failure holds rather than guesses
+            Err(_) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+        },
+        _ => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+    }
 }
 
 async fn plan_in<T: GuardedTxn>(
@@ -350,5 +408,41 @@ mod tests {
         store(&mem, &s, &PluginBindingKey::head(bucket()), &head);
         let p = block_on(put_admit_plan(&mem, &s, bucket(), Some(DEV))).unwrap();
         assert_eq!(p, Plan::Run);
+    }
+
+    /// S4.23 slice 1b: an `object.committed` Run carries the one binding it runs under, with its stored settings, so
+    /// the worker is launched with them. A second active binding of the same release on the bucket holds the event
+    /// (never delivered under the other binding's settings); a binding of another release is not this worker's.
+    #[test]
+    fn s423_a_committed_run_carries_its_bindings_settings() {
+        let bound = |n: u8, settings: Option<&[u8]>| PluginBinding {
+            release_digest: DEV.to_vec(),
+            generation: 3,
+            settings: settings.map(<[u8]>::to_vec),
+            ..observer(n)
+        };
+        let (plan, b) = committed_from(&[bound(1, Some(br#"{"key_prefix":"in/"}"#))], Some(DEV));
+        assert_eq!(plan, Plan::Run);
+        assert_eq!(
+            b,
+            Some(Bound {
+                binding: [1; 16],
+                generation: 3,
+                settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+            })
+        );
+        // a configless binding: no settings (the worker gets `{}`)
+        let (_, b) = committed_from(&[bound(1, None)], Some(DEV));
+        assert_eq!(b.map(|b| b.settings), Some(None));
+        // two bindings of this release: held
+        assert_eq!(
+            committed_from(&[bound(1, None), bound(2, Some(b"{}"))], Some(DEV)),
+            (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None)
+        );
+        // nothing observes: no binding
+        assert_eq!(
+            committed_from(&[gate(1, DEV, false)], Some(DEV)),
+            (Plan::Empty, None)
+        );
     }
 }
