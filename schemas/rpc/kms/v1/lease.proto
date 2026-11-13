@@ -51,7 +51,10 @@ message Recipient {
 }
 
 // Released key material (§3.13), protected by the admitted TLS channel only. Sent only in a SECRET_BODY frame;
-// received straight into locked memory and wiped (INV-KEY-12).
+// on the client the frame body is read into a locked, non-dumpable buffer and each DEK ends in a locked arena slot
+// (INV-KEY-12). Not locked on the way: the TLS stack's plaintext buffers on both ends (never wiped), the server's
+// encode buffer, and the codec's decode and canonical re-encode copies, which are ordinary heap, wiped on drop and
+// live only until the DEKs are copied into their slots.
 message Material {
   oneof kind {
     bytes working_key = 1;                // 32 bytes, or 48 for manifest-auth (§3.4 Size column)
@@ -78,7 +81,8 @@ message DekBatch {
 }
 
 message DekItem {
-  bytes dek = 1;                          // 32 bytes; received straight into locked memory and wiped (INV-KEY-12)
+  bytes dek = 1;                          // 32 bytes; ends in a locked arena slot; passes through wiped, unlocked
+                                          // copies on the way (see Material)
   bytes wrapped_dek_value = 2;            // WRAPPED_DEK (§3.7.1): aes256-kwp-ctx-v1 under the grant's key version,
                                           // RELEASE_MODE prewrapped-pool
 }

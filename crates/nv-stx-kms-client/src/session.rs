@@ -831,8 +831,10 @@ impl KmsSession {
 
     /// Reads one frame: the header is checked before the body is read or allocated. A `SECRET_BODY` frame is refused
     /// before its body is read unless `secret_ok` (the answer to `IssueDekBatch` or `UnwrapDeks`); then its body is
-    /// read straight into a locked, non-dumpable buffer, decoded from there (the codec's own decode buffer is wiped),
-    /// and the buffer is wiped when it drops.
+    /// read into a locked, non-dumpable buffer, which is wiped when it drops. Decoding copies it into the codec's own
+    /// buffers (the decode copy and the canonical re-encode check): ordinary, unlocked heap, wiped on drop and live
+    /// only until the caller copies the DEKs into arena slots. The TLS stack's plaintext buffers are neither locked
+    /// nor wiped.
     fn recv_frame(&mut self, secret_ok: bool) -> Result<(FrameHeader, Message), ClientError> {
         let mut head = [0u8; HEADER_LEN];
         self.tls.read_exact(&mut head)?;
@@ -840,7 +842,7 @@ impl KmsSession {
         let len =
             usize::try_from(header.body_len).map_err(|_| ClientError::Unexpected("body length"))?;
         if header.flags.contains(Flags::SECRET_BODY) {
-            // SEAM-15 INV-KEY-12: key material is decoded only on the calls that carry it, into locked memory
+            // SEAM-15 INV-KEY-12: key material is read only on the calls that carry it, into a locked buffer
             if !secret_ok || len == 0 {
                 return Err(ClientError::SecretBody);
             }
