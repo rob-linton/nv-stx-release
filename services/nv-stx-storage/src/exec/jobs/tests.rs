@@ -23,6 +23,7 @@ fn input() -> JobInput {
     let mut idempotency = [0x1D; 32];
     idempotency[..8].copy_from_slice(&N.fetch_add(1, Ordering::SeqCst).to_be_bytes());
     JobInput {
+        binding: None,
         hook: "object.committed",
         partition: 9,
         order: 3,
@@ -214,6 +215,79 @@ fn a_cancel_is_durable_fences_the_holder_and_refuses_an_ended_job() {
         Finish::Done,
     )));
     assert_eq!(job(&mem, &s, r), jr);
+}
+
+/// S3.4 slice 4 (CT-EXT-34): a job on a binding records its `(id, generation)`, and a lease carries the generation.
+/// ALLOW: a binding bump while the job runs rebinds it, queued and claimable at once, and a fresh claimer serves it
+/// under the new generation to `succeeded`. DENY: the old generation's worker is fenced from the coordinator's record,
+/// so its heartbeat and its late `finish` are refused with nothing written, and a stale, equal, foreign or unbound
+/// rebind is refused too.
+#[test]
+fn a_binding_bump_while_the_job_runs_refuses_the_old_worker_s_late_finish() {
+    static NOW: AtomicU64 = AtomicU64::new(12_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    const BD: [u8; 16] = [0xBD; 16];
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let old = Jobs::with_holder(A, now);
+    let bound = JobInput {
+        binding: Some((BD, 4)),
+        ..input()
+    };
+    let j = block_on(old.enqueue(&mem, &s, bucket(), bound)).unwrap();
+    let q = job(&mem, &s, j);
+    assert_eq!(
+        (q.binding_id.as_slice(), q.binding_generation),
+        (&BD[..], 4)
+    );
+    let lease = block_on(old.claim(&mem, &s, bucket(), j)).unwrap();
+    assert_eq!(lease.binding_generation, 4);
+    block_on(old.heartbeat(&mem, &s, bucket(), &lease)).unwrap();
+
+    // DENY: a rebind to a generation not later than the job's, or for another binding, writes nothing
+    let before = job(&mem, &s, j);
+    fenced_code(block_on(old.rebind(&mem, &s, bucket(), j, &BD, 4)));
+    fenced_code(block_on(old.rebind(&mem, &s, bucket(), j, &BD, 3)));
+    fenced_code(block_on(old.rebind(&mem, &s, bucket(), j, &[0xEE; 16], 9)));
+    assert_eq!(job(&mem, &s, j), before, "refused rebinds write nothing");
+
+    // the binding moves to generation 5 while the old worker still runs
+    block_on(Jobs::with_holder(B, now).rebind(&mem, &s, bucket(), j, &BD, 5)).unwrap();
+    let r = job(&mem, &s, j);
+    assert_eq!(r.job_state(), Some(JobState::Queued));
+    assert_eq!((r.binding_generation, r.fence), (5, 2));
+    assert!(
+        entry(&mem, &s, JobState::Queued, now(), j).is_some(),
+        "claimable at once"
+    );
+
+    // DENY: the old generation's worker never saw the bump; its steps are refused from the record alone
+    fenced_code(block_on(old.heartbeat(&mem, &s, bucket(), &lease)));
+    fenced_code(block_on(old.finish(
+        &mem,
+        &s,
+        bucket(),
+        &lease,
+        Finish::Done,
+    )));
+    assert_eq!(job(&mem, &s, j), r, "the late finish wrote nothing");
+
+    // ALLOW: a fresh worker of generation 5 claims and finishes the job
+    let fresh = Jobs::with_holder(B, now);
+    let l5 = block_on(fresh.claim(&mem, &s, bucket(), j)).unwrap();
+    assert_eq!((l5.binding_generation, l5.fence), (5, 3));
+    block_on(fresh.heartbeat(&mem, &s, bucket(), &l5)).unwrap();
+    block_on(fresh.finish(&mem, &s, bucket(), &l5, Finish::Done)).unwrap();
+    assert_eq!(job(&mem, &s, j).job_state(), Some(JobState::Succeeded));
+    // DENY: an ended job is never rebound
+    fenced_code(block_on(fresh.rebind(&mem, &s, bucket(), j, &BD, 6)));
+
+    // DENY: a job with no binding (the dev feeds today) is never rebound
+    let u = block_on(old.enqueue(&mem, &s, bucket(), input())).unwrap();
+    assert_eq!(job(&mem, &s, u).binding_generation, 0);
+    fenced_code(block_on(old.rebind(&mem, &s, bucket(), u, &BD, 1)));
 }
 
 /// Slice 4: a refusal for good ends the job `dead-letter` at once with its code as the recorded outcome (never
