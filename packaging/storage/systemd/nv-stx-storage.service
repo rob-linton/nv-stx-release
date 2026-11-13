@@ -1,0 +1,55 @@
+# Data-service release (the storage role): /usr/local/lib/systemd/system/nv-stx-storage.service (SEAM-19 §3.2, §3.5;
+# q115, WP-D0-04 task 6 slice 1). The helper installs it, digest-checked, only where the storage role is assigned (§3.2
+# "Storage + extension host" row). It is a role unit, not a core unit: it lives under packaging/storage/, never under
+# packaging/core/, whose systemd/ files all ship in the core-only package (tools/xtask package_core).
+# The §3.5 role-unit sketch, each comment on its own line because systemd reads "#" only at the start of a line. CPU,
+# memory, LimitMEMLOCK, TasksMax and IOWeight come from the rendered 50-nv-stx-preset.conf drop-in, never from this file.
+[Unit]
+Description=nv-stx storage role
+# ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
+After=nv-stx-agent.service nv-stx-tikv.service
+# the storage release's own root oneshot that writes its worker slots' /run/userdb records (§3.4): a unit of this
+# release, not another role, so INV-DEP-23 allows the Requires= (as the lb release's nv-stx-lbworker-slots.service)
+Requires=nv-stx-worker-slots.service
+After=nv-stx-worker-slots.service
+
+[Service]
+# READY=1 is local start-up only; the role's data readiness is its own signal (SEAM-19 INV-DEP-31)
+Type=notify
+NotifyAccess=main
+User=nvstx-storage
+Group=nvstx-storage
+Slice=nvstx-data.slice
+# no Delegate=: workers are nvstx-worker@<uid> units in nvstx-data-workers.slice, not sub-cgroups of storage (D-9)
+ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
+Restart=on-failure
+RestartSec=5s
+# usage, platform unsupported, config invalid: an explicit failure, never a restart loop
+RestartPreventExitStatus=64 69 78
+# >= the drain bound + the DMA fence bound (§3.13)
+TimeoutStopSec=180s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+# empty: storage holds no capability (D-9, INV-DEP-55; CT-DEP-67). No AmbientCapabilities=: systemd sets each worker's
+# uid when it starts nvstx-worker@<uid> (§3.4 slot map)
+CapabilityBoundingSet=
+ProtectSystem=strict
+# its pools, state, keys and producer epoch counter (§3.9). The S1 spool <pool mount>/nv-stx-spool/storage/ is under
+# /srv/nv-stx/pools, so this line grants no separate spool path
+ReadWritePaths=/srv/nv-stx/pools /var/lib/nv-stx/storage /var/lib/nv-stx/keys/storage /var/lib/nv-stx/producers/nvstx-storage
+# its sockets (§3.9, §3.4 broker sockets); ProtectSystem=strict leaves /run read-only. The release's tmpfiles fragment
+# creates each one, since RuntimeDirectory= cannot assign a foreign group
+ReadWritePaths=/run/nv-stx/storage /run/nv-stx/mdbroker /run/nv-stx/supervisor/storage /run/nv-stx/workers
+ProtectHome=yes
+PrivateTmp=yes
+SystemCallArchitectures=native
+LimitNOFILE=262144
+# production: no core dumps of key-holding roles (§3.5 rules)
+LimitCORE=0
+# IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
+IPAccounting=yes
+# No SystemCallFilter=, ProtectClock=, PrivateDevices= or RestrictAddressFamilies=, as the §3.5 sketch has none:
+# storage's qualified time is a read-only adjtimex(2) per stamp (nv-stx-kernel-clock), which @clock filtering would
+# refuse, and on the card its RDMA and DOCA paths need /dev/infiniband and netlink
+# No [Install]: as nv-stx-lb.service, the role unit is started where the role is assigned, never enabled by the package

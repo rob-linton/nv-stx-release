@@ -12,8 +12,9 @@
 //! runs the PUT exactly once on the least-loaded session of another node not cached ineligible, at `route_attempt` 2
 //! ([`RouteTry::ALTERNATE`]); a decline there is a retryable overload (503), never a client 4xx and never a third
 //! worker. Known limit: a pair cached eligible whose node loses the namespace's allocation within [`PAIR_TTL`] is not
-//! probed, and its PUTs answer the decline as a retryable 503 (main's behaviour before this change) until the pair
-//! lapses or a session is re-established.
+//! probed, and its PUTs get main's behaviour before this change until the pair lapses or a session is re-established:
+//! storage refuses the PUT before `Accepted` and the client gets HTTP 501 `ERR_NOT_AVAILABLE` (SEAM-20 retry class
+//! `after_change`), not a retryable 503 (S6.29 lp5 bench run, 12 Nov 2026).
 //!
 //! **Locality (`put_local_preference`, default off: unmeasured, so off until measured).** When on, a single-shot
 //! PutObject prefers the least-loaded session whose storage worker is on the lb's own node (the session's verified
@@ -78,7 +79,7 @@ pub(crate) enum PutReason {
     /// The preference is off and the pick's node declined the probe ineligible: the single alternate runs it.
     OffDeclinedAlternate,
     /// The preference is off and every live session's node is cached ineligible for the namespace: any session, as
-    /// before, no probe (its decline is the retryable 503).
+    /// before, no probe (its decline is main's HTTP 501 `ERR_NOT_AVAILABLE`, retry class `after_change`).
     OffAllIneligible,
 }
 
