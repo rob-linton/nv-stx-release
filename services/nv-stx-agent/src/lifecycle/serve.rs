@@ -837,7 +837,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         tracing::info!(
             route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
-            closed = relay.closed_reason().unwrap_or("no"),
+            closed = relay
+                .closed_reason(devmode.as_deref().is_some_and(|d| {
+                    d.state().mode == nv_stx_config::devmode::NodeMode::Development
+                }))
+                .unwrap_or("no"),
             "KMS card: the KmsAdmin relay is served"
         );
         std::sync::Arc::new(relay)

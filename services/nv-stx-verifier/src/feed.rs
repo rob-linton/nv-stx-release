@@ -108,6 +108,11 @@ impl FeedLog {
         }
     }
 
+    /// Whether an entry in force revokes `d` (S4.17: the admission an `MK` session's feed read is judged against).
+    pub(crate) fn revokes(&self, d: &nv_stx_identity::decision::AdmissionDecision) -> bool {
+        self.current.iter().any(|e| e.subject.revokes(d))
+    }
+
     /// The feed's generation.
     #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {

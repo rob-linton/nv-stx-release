@@ -36,8 +36,14 @@
 //!   possession, which the keyless worker checks and the development root checks again before it issues the leaf.
 //!   The service decision binds the leaf's key and serial and is signed only through `AdmissionSigner::sign_service`.
 //!
-//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), the revocation feed,
-//! qualified services and hardware formats.
+//! * **The feed on an `MK` session** (S4.17, XO ruling of 13 November 2026). An `MK` session may also call the two
+//!   feed reads (`mk_feed_method`, an exact allowlist), and only while its node is admitted by this member's own state
+//!   (`mk_admitted`: the newest device decision this member signed for the node, unexpired, revoked by no entry of
+//!   this member's feed). A node never admitted, expired or revoked is `ID_ROLE_MISMATCH`, as is every other method.
+//!   The feed itself is integrity-protected by the member's signature. An open watch is not re-judged.
+//!
+//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), qualified services and
+//! hardware formats.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -325,6 +331,35 @@ struct State {
     /// The current service decision per `(node, role)`, for the idempotent retry (review MED-4). Locked only while the
     /// feed lock is held, so a retry and a re-admission are ordered with the feed.
     admitted: Mutex<HashMap<([u8; 16], u16), Admitted>>,
+    /// S4.17: the newest device decision this member signed per node, the verifier's own admission state that an `MK`
+    /// session's feed read is judged against ([`mk_admitted`]).
+    devices: Mutex<HashMap<[u8; 16], AdmissionDecision>>,
+}
+
+/// S4.17 (XO ruling, 13 November 2026): the methods an `MK` session may call beyond `OpenChallenge` and
+/// `SubmitEvidence`, an exact allowlist: the two revocation-feed reads, and only for an admitted node
+/// ([`mk_admitted`]). Every other method stays `ID_ROLE_MISMATCH` on an `MK` session.
+fn mk_feed_method(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::GetRevocationSnapshot(_) | Message::WatchRevocations(_)
+    )
+}
+
+/// Whether a node whose newest device decision from this member is `device` is admitted at `now_ms`, by this
+/// verifier's own state: there is one, it is unexpired, and no entry of this member's `feed` revokes it.
+fn mk_admitted(device: Option<&AdmissionDecision>, feed: &FeedLog, now_ms: u64) -> bool {
+    // SEAM-13 INV-ID-44: an MK session reads the feed only for a node this member admitted, still current and unrevoked
+    device.is_some_and(|d| d.common.not_after_ms > now_ms && !feed.revokes(d))
+}
+
+/// [`mk_admitted`] for `node` over `state`'s locks (the device map, released, then the feed; never both at once).
+fn mk_admitted_now(state: &State, node: &[u8; 16]) -> bool {
+    let device = state.devices.lock().ok().and_then(|m| m.get(node).cloned());
+    state
+        .feed
+        .lock()
+        .is_ok_and(|f| mk_admitted(device.as_ref(), &f, now_ms()))
 }
 
 /// A service decision as `RequestServiceAdmission` returned it, and what makes a retry the same request.
@@ -450,6 +485,7 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         feed_cluster,
         watches: Arc::new(Semaphore::new(MAX_WATCHES)),
         admitted: Mutex::new(HashMap::new()),
+        devices: Mutex::new(HashMap::new()),
     });
     // SEAM-12 INV-NET-05: interim, as the lb's lb.s3 until the Binder's IP half, a tokio listener on the one
     // configured address of the Management plane.
@@ -565,10 +601,18 @@ async fn connection(
             .await
             .map_err(|_| "body timeout")?
             .map_err(|_| "body read")?;
-        // SEAM-13 INV-ID-44: an MK session makes only OpenChallenge and SubmitEvidence; an agent-leaf session
-        // RequestServiceAdmission (XO ruling (i)) and the feed; an lb, storage or kms leaf only the feed
-        // (FEED_READER_ROLES). Every other pairing is ID_ROLE_MISMATCH.
-        let reply = match (decode_body(&header, &body), &caller.kind) {
+        // SEAM-13 INV-ID-44: an MK session makes OpenChallenge and SubmitEvidence, and (S4.17) the feed reads of
+        // mk_feed_method only while its node is admitted (mk_admitted); an agent-leaf session RequestServiceAdmission
+        // (XO ruling (i)) and the feed; an lb, storage or kms leaf only the feed (FEED_READER_ROLES). Every other
+        // pairing is ID_ROLE_MISMATCH.
+        let decoded = decode_body(&header, &body);
+        let feed_reader = match &caller.kind {
+            CallerKind::Agent | CallerKind::FeedReader => true,
+            CallerKind::Mk(_) => {
+                decoded.as_ref().is_ok_and(mk_feed_method) && mk_admitted_now(&state, &caller.node)
+            }
+        };
+        let reply = match (decoded, &caller.kind) {
             (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_)) => {
                 open_challenge(&state, &caller, &r)
             }
@@ -578,11 +622,11 @@ async fn connection(
             (Ok(Message::ServiceAdmission(r)), CallerKind::Agent) => {
                 request_service_admission(Arc::clone(&state), &caller, r).await
             }
-            // §3.16/§3.17 task 2: the feed is served to `svc` identities only
-            (Ok(Message::GetRevocationSnapshot(_)), CallerKind::Agent | CallerKind::FeedReader) => {
+            // §3.16/§3.17 task 2: the feed is served to `svc` identities, and (S4.17) to an admitted node's MK
+            (Ok(Message::GetRevocationSnapshot(_)), _) if feed_reader => {
                 revocation_snapshot(&state)
             }
-            (Ok(Message::WatchRevocations(w)), CallerKind::Agent | CallerKind::FeedReader) => {
+            (Ok(Message::WatchRevocations(w)), _) if feed_reader => {
                 // review MED-1: the session becomes the watch stream in the watch pool and gives its request slot
                 // back; with the watch pool full it is refused and stays a request session
                 match Arc::clone(&state.watches).try_acquire_owned() {
@@ -883,7 +927,13 @@ async fn submit_evidence(
         .signer
         .sign_device(&d, &(caller.node, Role::Agent), &(state.host, Role::Worker))
     {
-        Ok(decision) => Message::Decision(SubmitEvidenceResponse { decision }),
+        Ok(decision) => {
+            // S4.17: the node's newest admission, which its MK session's feed read is judged against
+            if let Ok(mut m) = state.devices.lock() {
+                m.insert(caller.node, d);
+            }
+            Message::Decision(SubmitEvidenceResponse { decision })
+        }
         Err(e) => refusal(e.code()),
     }
 }
@@ -1168,6 +1218,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use nv_stx_identity::verifier_rpc::{GetRevocationSnapshotRequest, WatchRevocationsRequest};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
@@ -1251,6 +1302,63 @@ mod tests {
             Some(IdCode::AdmissionMissing),
             "a key that did not sign it"
         );
+    }
+
+    /// S4.17, the admission an `MK` session's feed read is judged against (`mk_admitted`, the verifier's own state).
+    /// ALLOW: this member's current device decision for the node. DENY: no decision (never admitted), at or past its
+    /// `not_after`, and revoked by an entry of this member's feed (the node, then the device lineage); PRESERVE: another
+    /// node's entry revokes nothing here. No verifier route revokes a node or a device lineage yet, so the revoked case
+    /// is tested here, on the feed log the route reads. The allowlist is exactly the two feed reads.
+    #[test]
+    fn s4_17_an_mk_reads_the_feed_only_for_an_admitted_unrevoked_node() {
+        let (node, host) = ([0x21; 16], [0x11; 16]);
+        let (member, public, bytes) = device_decision(node, host, 5_000);
+        let d = current_device_decision(TD, member, &public, &bytes, &node, 1_000).unwrap();
+        let entry = |subject: Subject, g: u64| RevocationEntry {
+            id: [0x99; 16],
+            subject,
+            reason: REASON_SUPERSEDED,
+            effective_generation: g,
+            effective_from_ms: 2_000,
+            issued_by: member,
+        };
+        let mut feed = FeedLog::new(TD, [0xC1; 16], 1_000);
+        assert!(mk_admitted(Some(&d), &feed, 4_999), "ALLOW");
+        assert!(!mk_admitted(None, &feed, 4_999), "never admitted");
+        assert!(!mk_admitted(Some(&d), &feed, 5_000), "expired");
+        let g = feed.draw(2_000);
+        feed.append(entry(
+            Subject::Node {
+                node_id: [0x31; 16],
+                below_key_epoch: None,
+            },
+            g,
+        ));
+        assert!(mk_admitted(Some(&d), &feed, 4_999), "another node's entry");
+        for subject in [
+            Subject::Node {
+                node_id: node,
+                below_key_epoch: None,
+            },
+            Subject::DeviceDecision {
+                admission_id: d.common.admission_id,
+                below_generation: d.common.generation + 1,
+            },
+        ] {
+            let mut f = FeedLog::new(TD, [0xC1; 16], 1_000);
+            let g = f.draw(2_000);
+            f.append(entry(subject.clone(), g));
+            assert!(!mk_admitted(Some(&d), &f, 4_999), "revoked: {subject:?}");
+        }
+        let snap = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+        let watch = Message::WatchRevocations(WatchRevocationsRequest { from_generation: 0 });
+        assert!(mk_feed_method(&snap) && mk_feed_method(&watch));
+        let other = Message::OpenChallenge(OpenChallengeRequest {
+            node_id: node.to_vec(),
+            purpose: 1,
+            formats_supported: Vec::new(),
+        });
+        assert!(!mk_feed_method(&other));
     }
 
     #[test]

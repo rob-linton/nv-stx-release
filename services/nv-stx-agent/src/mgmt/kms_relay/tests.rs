@@ -827,7 +827,7 @@ fn s4_17_kms_relay_deny_no_feed_or_a_stale_feed() {
             let b = bed("stale");
             let rec = Recorder::new(Ok(b"ok".to_vec()));
             let relay = KmsRelay::new(Some(b.trust()), rec.clone()).with_feed(feed, STALENESS_MS);
-            assert_eq!(relay.closed_reason(), Some(reason), "{who}");
+            assert_eq!(relay.closed_reason(false), Some(reason), "{who}");
             let (addr, h) = b.serve(Some(Arc::new(relay))).await;
             let resp = ask(addr, b.pin(), Some(b.cp023()), &post(b"", 100_000, None)).await;
             assert_eq!(
@@ -882,54 +882,86 @@ fn s4_17_kms_relay_deny_a_dev_bundle_on_a_production_node() {
         let rec = Recorder::new(Ok(b"never".to_vec()));
         let relay = KmsRelay::new(Some(trust), rec.clone())
             .with_feed(Some(Arc::new(Feed::default())), STALENESS_MS);
-        let (addr, _h) = b.serve(Some(Arc::new(relay))).await;
+        let (addr, h) = b.serve(Some(Arc::new(relay))).await;
         let resp = ask(addr, b.pin(), Some(dev_leaf), &post(b"", 100_000, None)).await;
         assert_eq!(problem(&resp), (403, "ID_ROLE_MISMATCH".to_owned()));
         assert!(rec.seen().is_empty());
+        // review M1 (cause a): readiness names the cause while the relay refuses
+        let r = crate::mgmt::session::readiness_body(&h).unwrap();
+        assert!(
+            r.data
+                .reasons
+                .iter()
+                .any(|x| x == "kms_relay_dev_bundle_on_production_node"),
+            "{:?}",
+            r.data.reasons
+        );
     });
 }
 
 /// S4.17 (the SEAM-19 owner's rule 2): the floor is read, never advanced. DENY: a bundle below the `0x8013`
-/// `trust_bundle_generation` floor is refused at load (naming `identity.store.trust_bundle`), and a loaded bundle the
-/// floor has since passed is `ID_FLOOR_ROLLBACK` at the route, before the body; an unreadable floor refuses too.
-/// ALLOW: at the floor it relays. The bed's journal floors are unchanged by all of it.
+/// `trust_bundle_generation` floor is refused at load (naming `identity.store.trust_bundle`). On one served relay whose
+/// bundle is generation 2: ALLOW at floor 2 (200, no relay reason); the floor rising to 3 after start is 409
+/// `ID_FLOOR_ROLLBACK` before the body with readiness reason `kms_relay_bundle_below_floor` (review M1 cause b); an
+/// unreadable floor is a retryable 503 `ERR_DEPENDENCY_UNAVAILABLE` (review LOW) with `kms_relay_floor_unavailable`
+/// (cause c). The bed's journal floors are unchanged by all of it.
 #[test]
 fn s4_17_kms_relay_deny_a_bundle_below_the_floor() {
     use nv_stx_identity::floors::FloorStore as _;
     rt().block_on(async {
         let b = bed("floor");
-        let c = source::load_trust(&b.store_of("g2.cbor", "prod", 2, false), 3).unwrap_err();
+        let c = source::load_trust(&b.store_of("g1.cbor", "prod", 2, false), 3).unwrap_err();
         assert_eq!(c.key, "identity.store.trust_bundle");
         assert!(c.reason.contains("ID_FLOOR_ROLLBACK"), "{c:?}");
-        for (floor, want) in [
-            (Some(3), Some("ID_FLOOR_ROLLBACK")),
-            (None, Some("ERR_INTERNAL")),
-            (Some(2), None),
-        ] {
-            let b = bed("floor");
-            let before = b.id.floors.load().unwrap();
-            let trust = source::load_trust(&b.store_of("g2.cbor", "prod", 2, false), 0)
+        let before = b.id.floors.load().unwrap();
+        let trust = source::load_trust(&b.store_of("g2.cbor", "prod", 2, false), 0)
+            .unwrap()
+            .0;
+        let floor = Arc::new(Mutex::new(Some(2u64)));
+        let read = Arc::clone(&floor);
+        let rec = Recorder::new(Ok(b"ok".to_vec()));
+        let relay = KmsRelay::new(Some(trust), rec.clone())
+            .with_feed(Some(Arc::new(Feed::default())), STALENESS_MS)
+            .with_floor(Arc::new(move || *read.lock().unwrap()));
+        let (addr, h) = b.serve(Some(Arc::new(relay))).await;
+        let reasons = || {
+            crate::mgmt::session::readiness_body(&h)
                 .unwrap()
-                .0;
-            let rec = Recorder::new(Ok(b"ok".to_vec()));
-            let relay = KmsRelay::new(Some(trust), rec.clone())
-                .with_feed(Some(Arc::new(Feed::default())), STALENESS_MS)
-                .with_floor(Arc::new(move || floor));
-            let (addr, _h) = b.serve(Some(Arc::new(relay))).await;
-            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
-            match want {
-                Some(code) => {
-                    assert_eq!(problem(&resp).1, code, "{floor:?}");
-                    assert!(rec.seen().is_empty());
-                }
-                None => assert_eq!(parse(&resp).0, 200),
-            }
-            assert_eq!(
-                b.id.floors.load().unwrap(),
-                before,
-                "the floor is never advanced"
-            );
+                .data
+                .reasons
+                .into_iter()
+                .filter(|x| x.starts_with("kms_relay_"))
+                .collect::<Vec<_>>()
+        };
+        // ALLOW at the floor
+        let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
+        assert_eq!(parse(&resp).0, 200);
+        assert!(reasons().is_empty(), "{:?}", reasons());
+        for (now, status, code, reason) in [
+            (
+                Some(3),
+                409,
+                "ID_FLOOR_ROLLBACK",
+                "kms_relay_bundle_below_floor",
+            ),
+            (
+                None,
+                503,
+                "ERR_DEPENDENCY_UNAVAILABLE",
+                "kms_relay_floor_unavailable",
+            ),
+        ] {
+            *floor.lock().unwrap() = now;
+            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(b"", 100_000, None)).await;
+            assert_eq!(problem(&resp), (status, code.to_owned()), "{now:?}");
+            assert_eq!(reasons(), [reason], "{now:?}");
         }
+        assert_eq!(rec.seen().len(), 1, "only the ALLOW reached the SCC");
+        assert_eq!(
+            b.id.floors.load().unwrap(),
+            before,
+            "the floor is never advanced"
+        );
     });
 }
 
@@ -1019,7 +1051,7 @@ fn s4_17_kms_relay_bad_identity_store_closes_the_relay_never_the_host() {
                 rec.clone(),
             );
             assert_eq!(
-                relay.closed_reason(),
+                relay.closed_reason(false),
                 Some("kms_relay_identity_store_unavailable")
             );
             let (addr, h) = b.serve(Some(Arc::new(relay))).await;
@@ -1090,3 +1122,6 @@ fn s4_17_l4_a_non_chaining_client_cert_reaches_session_routes_never_the_relay() 
         assert_eq!(parse(&resp).0, 200);
     });
 }
+
+/// S4.17: the feed from a real `nv-stx-verifier serve` opens the relay.
+mod e2e;

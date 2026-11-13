@@ -124,6 +124,46 @@ impl BedCa {
         self.issue(common_name, usage, Some(uri), not_before_s, not_after_s)
     }
 
+    /// A certificate signed by this CA for a P-256 public key held elsewhere (`point`, uncompressed, 65 bytes), named
+    /// `common_name`, valid `[not_before_s, not_after_s]`. For a trust bundle's member entry naming a key whose
+    /// private half another process holds (the S4.17 agent e2e: the live verifier's published member key).
+    ///
+    /// # Errors
+    /// [`CertError`] when `point` is not 65 bytes or the certificate cannot be encoded.
+    pub fn issue_for_point(
+        &self,
+        common_name: &str,
+        point: &[u8],
+        not_before_s: u64,
+        not_after_s: u64,
+    ) -> Result<Vec<u8>, CertError> {
+        struct Point<'a>(&'a [u8]);
+        impl rcgen::PublicKeyData for Point<'_> {
+            fn der_bytes(&self) -> &[u8] {
+                self.0
+            }
+            fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+                &PKCS_ECDSA_P256_SHA256
+            }
+        }
+        if point.len() != 65 {
+            return Err(CertError::Encode("not a P-256 point".to_owned()));
+        }
+        let mut p = CertificateParams::default();
+        set_validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, common_name);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&Point(point), &issuer)
+            .map_err(encode)?
+            .der()
+            .to_vec())
+    }
+
     fn issue(
         &self,
         common_name: &str,

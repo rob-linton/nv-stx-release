@@ -302,6 +302,24 @@ pub(crate) struct KmsRelay {
     max_staleness_ms: u64,
     floor: FloorRead,
     scc: Arc<dyn KmsScc>,
+    /// The closed cause last logged ([`KmsRelay::closed_reason`] WARNs once per change).
+    warned: Mutex<Option<&'static str>>,
+}
+
+/// The readiness reasons of a closed relay (`data.reasons`, the SEAM-19 owner's rule 1), one per cause.
+pub(crate) mod reason {
+    /// `[identity.store]` absent, refused or unverifiable.
+    pub(crate) const STORE_UNAVAILABLE: &str = "kms_relay_identity_store_unavailable";
+    /// A `dev-*` bundle while the node is not in development (SEAM-13 INV-ID-17).
+    pub(crate) const DEV_BUNDLE_ON_PRODUCTION: &str = "kms_relay_dev_bundle_on_production_node";
+    /// The `0x8013` floor cannot be read.
+    pub(crate) const FLOOR_UNAVAILABLE: &str = "kms_relay_floor_unavailable";
+    /// The `0x8013` floor rose above the loaded bundle's generation after start.
+    pub(crate) const BUNDLE_BELOW_FLOOR: &str = "kms_relay_bundle_below_floor";
+    /// `[identity.feed]` absent, refused or not started.
+    pub(crate) const FEED_UNAVAILABLE: &str = "kms_relay_identity_feed_unavailable";
+    /// The feed holds no snapshot or is older than its bound.
+    pub(crate) const FEED_STALE: &str = "kms_relay_identity_feed_stale";
 }
 
 impl KmsRelay {
@@ -313,6 +331,7 @@ impl KmsRelay {
             max_staleness_ms: 0,
             floor: Arc::new(|| Some(0)),
             scc,
+            warned: Mutex::new(None),
         }
     }
 
@@ -337,16 +356,43 @@ impl KmsRelay {
             .map(|_| Arc::new(ServiceClientVerifier::new()) as Arc<dyn ClientCertVerifier>)
     }
 
-    /// Why the relay refuses every caller now, as a stable readiness reason (`data.reasons`, the SEAM-19 owner's rule
-    /// 1); `None` while it can admit CP-023.
-    pub(crate) fn closed_reason(&self) -> Option<&'static str> {
-        if self.trust.is_none() {
-            return Some("kms_relay_identity_store_unavailable");
+    /// Why the relay refuses every caller now, on a node in development or not, as a stable readiness reason
+    /// ([`reason`]; `data.reasons`, the SEAM-19 owner's rule 1); `None` while it can admit CP-023. A change of cause is
+    /// logged once: a WARN naming the new cause, or an INFO when the relay opens.
+    pub(crate) fn closed_reason(&self, development: bool) -> Option<&'static str> {
+        let now = self.cause(development);
+        let mut last = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != now {
+            match now {
+                Some(cause) => tracing::warn!(
+                    cause,
+                    route = ADMIN_REQUESTS_PATH,
+                    "kms relay: closed, every caller is refused"
+                ),
+                None => tracing::info!(route = ADMIN_REQUESTS_PATH, "kms relay: open"),
+            }
+            *last = now;
+        }
+        now
+    }
+
+    /// [`KmsRelay::closed_reason`]'s cause, in the route's check order.
+    fn cause(&self, development: bool) -> Option<&'static str> {
+        let Some(trust) = &self.trust else {
+            return Some(reason::STORE_UNAVAILABLE);
+        };
+        if is_dev_trust_domain(&trust.trust_domain) && !development {
+            return Some(reason::DEV_BUNDLE_ON_PRODUCTION);
+        }
+        match (self.floor)() {
+            None => return Some(reason::FLOOR_UNAVAILABLE),
+            Some(f) if trust.generation < f => return Some(reason::BUNDLE_BELOW_FLOOR),
+            Some(_) => {}
         }
         match &self.feed {
-            None => Some("kms_relay_identity_feed_unavailable"),
+            None => Some(reason::FEED_UNAVAILABLE),
             Some(f) if !f.is_fresh(source::wall_ms(), self.max_staleness_ms) => {
-                Some("kms_relay_identity_feed_stale")
+                Some(reason::FEED_STALE)
             }
             Some(_) => None,
         }
@@ -361,7 +407,8 @@ impl KmsRelay {
     ) -> Result<(), ErrorCode> {
         // SEAM-13 INV-ID-12: a bundle below the held trust_bundle_generation floor anchors nothing; read, never advanced
         match (self.floor)() {
-            None => return Err(err::ERR_INTERNAL),
+            // the floor store is a dependency that may come back: a retryable 503, never a 500
+            None => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
             Some(f) if trust.generation < f => return Err(id::ID_FLOOR_ROLLBACK),
             Some(_) => {}
         }
@@ -391,6 +438,8 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     development: bool,
     relay: &Arc<KmsRelay>,
 ) -> Answer {
+    // a change of closed cause is logged once, whoever asks first (readiness or a caller)
+    let _ = relay.closed_reason(development);
     // the caller first, before a byte of the body: CP-023's svc leaf only (SEAM-13 §3.13.1 rule 2)
     let now_ms = source::wall_ms();
     let now = UnixTime::since_unix_epoch(Duration::from_millis(now_ms));
