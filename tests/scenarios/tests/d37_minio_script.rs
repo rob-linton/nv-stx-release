@@ -299,6 +299,10 @@ fn d37_usage_gates_exit_2_before_any_tool() {
     let i = parity.iter().position(|x| x == "--parity").unwrap();
     parity[i + 1] = "3".into();
     cases.push(parity);
+    // DENY: the S4.12 EC A/B's start health wait outside 1..600 s, or not a plain decimal
+    for bad in ["0", "601", "010", "abc", "-5", "1e3", ""] {
+        cases.push(with(b.start_args(), &["--start-timeout", bad]));
+    }
     for args in cases {
         let o = b.run(&args, |_| {});
         assert_eq!(
@@ -557,6 +561,11 @@ fn d37_health_needs_cluster_not_just_live() {
             .unwrap()
             .starts_with("not-healthy-within-")
     );
+    assert!(!b.run.join("minio.pid").exists());
+    // ALLOW: --start-timeout sets the wait (here over the test's D37_START_TIMEOUT of 5 s) and names it in the cause
+    let o = b.run(&with(b.start_args(), &["--start-timeout", "1"]), |_| {});
+    assert_eq!(code(&o), 3);
+    assert_eq!(b.record("start", 3)["cause"], "not-healthy-within-1s");
     assert!(!b.run.join("minio.pid").exists());
 }
 

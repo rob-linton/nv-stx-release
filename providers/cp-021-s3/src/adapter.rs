@@ -419,6 +419,9 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::GetIdentityMapping => S3OperationId::GetIdentityMapping,
         Op::DeleteIdentityMapping => S3OperationId::DeleteIdentityMapping,
         Op::ListIdentityMappings => S3OperationId::ListIdentityMappings,
+        Op::PutFolderSecurity => S3OperationId::PutFolderSecurity,
+        Op::GetFolderSecurity => S3OperationId::GetFolderSecurity,
+        Op::DeleteFolderSecurity => S3OperationId::DeleteFolderSecurity,
     }
 }
 
@@ -2146,11 +2149,24 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 headers,
                 crate::identity::list_document(mappings, max_keys, start_after, truncated),
             ),
+            // S4.7 (WP-D3-07, pilot; SEAM-07 text owed in the docs PR): the two generations as headers, a get's stored
+            // canonical bytes as the body; a value outside its form is a 500 with no body, never a partial answer
+            SuccessOutcome::FolderSecurity {
+                descriptor,
+                descriptor_generation,
+                guard_generation,
+            } => crate::folder::folder_response(
+                headers,
+                descriptor,
+                descriptor_generation,
+                guard_generation,
+            ),
             SuccessOutcome::DeleteBucket
             | SuccessOutcome::PutBucketPolicy
             | SuccessOutcome::DeleteBucketPolicy
             | SuccessOutcome::RevokeDestinationGrant
-            | SuccessOutcome::DeleteIdentityMapping => S3Response {
+            | SuccessOutcome::DeleteIdentityMapping
+            | SuccessOutcome::DeleteFolderSecurity => S3Response {
                 status: 204,
                 headers,
                 meta_headers: Vec::new(),

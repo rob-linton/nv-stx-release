@@ -3,7 +3,9 @@
 //!
 //! 1. the `kms-mtls-v1` handshake (`nv_stx_identity::tls::kms_server_config`), then `verify_negotiated` before the
 //!    first frame is read (SEAM-15 INV-KEY-15);
-//! 2. `HELLO` → `HELLO_ACK` (or `SESSION_ERROR` and close);
+//! 2. `HELLO` → `HELLO_ACK` (or `SESSION_ERROR` and close): the `admission_result` is verified as the client's SEAM-13
+//!    service decision, bound to this session's client leaf, before any state is read
+//!    ([`crate::client_admission`]); any failure is `SESSION_ERROR` `DENIED_ADMISSION` with no detail;
 //! 3. `REQUEST` `AcquireLease` → `decide_lease` (SEAM-22 §3.10) over the state store's view at the next entry
 //!    (`Store::view`, a `StateView` of persisted state) → on `Granted`, `Store::record_lease` at that entry, then
 //!    `RESPONSE` with the `LeaseGrant`; otherwise a refusal status and its `ErrorStatus`, until the client closes.
@@ -24,11 +26,14 @@
 //! carries no material and its frame never sets `SECRET_BODY`. Nothing is committed through consensus and no K1 audit
 //! record is written: `audit_ref` names the entry's audit index.
 //!
-//! **Development stand-ins** (no source exists for them yet): the admission result is not verified (SEAM-13 check
-//! owed), so the session's admission ID is a digest of the presented result and its admitted role is `Storage`; the
-//! session must name a node and instance the store assigns to its namespace; admission and evidence run to one hour
-//! past receipt; the audit reserve tier is `Normal` (no K1 store); time is the wall clock ± 1 s; lease IDs come from
-//! `SystemRandom`.
+//! **Admission.** The session's admission ID, generation, admitted role and admission expiry are the verified
+//! decision's ([`crate::client_admission`]); the session must also name a node and instance the store assigns to its
+//! namespace under that role.
+//!
+//! **Development stand-ins** (no source exists for them yet): no revocation feed is read on this path (no decision is
+//! revoked here; owed); evidence runs to one hour past receipt and the admission feed generation is 1; the audit
+//! reserve tier is `Normal` (no K1 store); time, for the decision's expiry as for every lease, is the wall clock ± 1 s;
+//! lease IDs come from `SystemRandom`.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -70,6 +75,8 @@ use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceRole;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
+use crate::client_admission::{self, Admission, Presented};
+
 /// Bound on the handshake and on every later read and write of a session (an idle client is closed).
 pub(crate) const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest lease the development genesis policy grants (`kms-feasibility genesis`), announced in `HELLO_ACK`; the
@@ -77,9 +84,7 @@ pub(crate) const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEV_MAX_TTL_MS: u32 = 900_000;
 /// The transport profile of every `kms-mtls-v1` session (SEAM-15 §3.12.2).
 const SESSION_PROFILE: &str = "hybrid-kms";
-/// Domain separation of the stand-in admission ID (a digest of the unverified admission result).
-const DEV_ADMISSION_LABEL: &[u8] = b"nv-stx-kms/dev-admission-id/v1";
-/// The development admission, evidence and feed horizon past receipt (stand-in: no verifier).
+/// The development evidence horizon past receipt (stand-in: no verifier evidence expiry reaches the session).
 const DEV_FACTS_MS: u64 = 3_600_000;
 /// Half-width of the development time interval (stand-in for SEAM-06 trusted time).
 const CLOCK_UNCERTAINTY_MS: i64 = 1_000;
@@ -193,17 +198,6 @@ impl Authority {
             audit_tier: AuditReserveTier::Normal,
         }
     }
-}
-
-/// The stand-in admission ID of a session (module docs): the first 16 bytes of SHA-256 over a label and the presented
-/// admission result, which is not verified yet.
-fn dev_admission_id(admission_result: &[u8]) -> Option<AdmissionId> {
-    let mut input = Vec::with_capacity(DEV_ADMISSION_LABEL.len() + admission_result.len());
-    input.extend_from_slice(DEV_ADMISSION_LABEL);
-    input.extend_from_slice(admission_result);
-    let d = digest(&SHA256, &input);
-    let bytes: [u8; 16] = d.as_ref().get(..16)?.try_into().ok()?;
-    AdmissionId::from_bytes(bytes).ok()
 }
 
 fn session_profile() -> Result<ProfileRef, String> {
@@ -371,7 +365,10 @@ struct Admitted {
     instance_generation: InstanceGeneration,
     node: NodeId,
     instance: InstanceId,
+    /// The verified decision's admission ID, the role it admits and its `not_after_ms`.
     admission: AdmissionId,
+    admitted_role: ServiceRole,
+    admission_expires: UnixMillis,
     report: KeyTransportReport,
     max_body: u32,
 }
@@ -420,7 +417,9 @@ fn transport_report(
 
 struct Session<'a> {
     auth: &'a Authority,
+    admission: &'a Admission,
     neg: NegotiatedSecurity,
+    /// SHA-256 of the SPKI of this TLS session's client leaf (computed from the handshake, never sent by the client).
     client_spki_sha256: [u8; 32],
 }
 
@@ -448,10 +447,33 @@ impl Session<'_> {
         let instance = id16(&hello.instance_id)
             .and_then(|b| InstanceId::from_bytes(b).ok())
             .ok_or(KeyStatus::ProtocolViolation)?;
-        let admission =
-            dev_admission_id(&hello.admission_result).ok_or(KeyStatus::DeniedAdmission)?;
-        // Stand-in for the SEAM-13 admission check (owed): the admission result is not verified, and the session must
-        // name a node and instance the store assigns to its namespace, as storage.
+        let at = qualified_now(node).map_err(|e| {
+            tracing::error!(error = %e, "HELLO refused: no time");
+            KeyStatus::KeyUnavailable
+        })?;
+        let now_ms = u64::try_from(at.upper().as_millis()).map_err(|_| {
+            tracing::error!("HELLO refused: the time is before 1970");
+            KeyStatus::KeyUnavailable
+        })?;
+        // SEAM-22 INV-KMS-39: the admission result is verified as a service decision bound to this session's client
+        // leaf (also SEAM-13 INV-ID-08), before any state is read; a refusal says DENIED_ADMISSION and nothing more
+        let verified = client_admission::verify(
+            self.admission,
+            &Presented {
+                decision: &hello.admission_result,
+                client_spki_sha256: self.client_spki_sha256,
+                role,
+                node,
+                now_ms,
+            },
+        )
+        .map_err(|why| {
+            tracing::warn!(refusal = ?why, "HELLO refused: the admission result is not a current decision");
+            KeyStatus::DeniedAdmission
+        })?;
+        let admission_expires =
+            UnixMillis::from_millis(i64::try_from(verified.not_after_ms).unwrap_or(i64::MAX));
+        // the session must also name a node and instance the store assigns to its namespace, as storage
         let Some(scope) = hello
             .scope
             .as_ref()
@@ -462,10 +484,6 @@ impl Session<'_> {
         };
         let applied = *self.auth.applied.lock().map_err(|_| {
             tracing::error!("HELLO refused: the entry lock is poisoned");
-            KeyStatus::KeyUnavailable
-        })?;
-        let at = qualified_now(node).map_err(|e| {
-            tracing::error!(error = %e, "HELLO refused: no time");
             KeyStatus::KeyUnavailable
         })?;
         let store = self.auth.store().map_err(|e| {
@@ -480,11 +498,11 @@ impl Session<'_> {
             })?;
         let recipient = Recipient {
             node_id: node,
-            admitted_role: ServiceRole::Storage,
+            admitted_role: verified.role,
             role,
             instance_id: instance,
             instance_generation,
-            admission_id: admission,
+            admission_id: verified.admission,
             client_spki_sha256: self.client_spki_sha256,
         };
         let assigned = view.instance_assigned(&scope, &recipient);
@@ -533,10 +551,18 @@ impl Session<'_> {
             instance_generation,
             node,
             instance,
-            admission,
+            admission: verified.admission,
+            admitted_role: verified.role,
+            admission_expires,
             report,
             max_body: hello.max_body.min(LIMITS.max_body),
         };
+        tracing::info!(
+            admission = %verified.admission,
+            admission_generation = verified.generation.get(),
+            admitted_role = ?verified.role,
+            "HELLO admitted on a verified service decision"
+        );
         Ok((ack, admitted))
     }
 
@@ -587,15 +613,16 @@ impl Session<'_> {
         let session = SessionFacts {
             recipient: Recipient {
                 node_id: a.node,
-                // stand-in: the development recipient is admitted as storage (no SEAM-13 decision is read yet)
-                admitted_role: ServiceRole::Storage,
+                admitted_role: a.admitted_role,
                 role: a.role,
                 instance_id: a.instance,
                 instance_generation: a.instance_generation,
                 admission_id: a.admission,
                 client_spki_sha256: self.client_spki_sha256,
             },
-            admission_expires: until,
+            // SEAM-13 INV-ID-09: the verified decision's not_after_ms; decide_lease refuses once it is possibly reached
+            // and never grants past it
+            admission_expires: a.admission_expires,
             evidence_expires: until,
             admission_feed_generation: 1,
             scope,
@@ -832,10 +859,12 @@ pub(crate) fn run_sealed(cfg: Arc<ServerConfig>, sock: UnixStream) -> Result<End
 /// frame protocol (handshake, negotiated security, I/O): it is closed, never answered.
 pub(crate) fn run(
     auth: &Authority,
+    admission: &Admission,
     cfg: Arc<ServerConfig>,
     sock: UnixStream,
 ) -> Result<Ended, String> {
     let (mut tls, neg) = handshake(cfg, sock)?;
+    // SEAM-13 INV-ID-08: the key the admission decision must bind is the one this handshake proved
     let client_spki_sha256 = tls
         .conn
         .peer_certificates()
@@ -844,6 +873,7 @@ pub(crate) fn run(
         .ok_or("the client presented no readable leaf")?;
     let s = Session {
         auth,
+        admission,
         neg,
         client_spki_sha256,
     };
