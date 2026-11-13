@@ -872,9 +872,6 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
-    if kms_relay.is_none() {
-        mgmt::kms_relay::source::warn_unused(&identity);
-    }
     // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
