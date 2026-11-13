@@ -1973,6 +1973,102 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
     );
 }
 
+/// q79 C7 (nv-stx's SEAM-05 ruling Q3: walk the root): [`mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload`]
+/// with part 1 a 40-record part (three leaf pages under an Interior root). The DELETE of the Complete's version hands
+/// off its upload (`CompletionRemoved`), and the upload-level gate walks part 1's root to its leaf pages and retires
+/// all 40 of its records, and part 2's. DENY: with leaf page 2 missing, the same gate retires nothing of the upload
+/// (the handoff stays for a later pass) and counts it.
+#[test]
+fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::c7::{RECORDS, big_case, commit_big, leaf_commits};
+    use crate::pipeline::multipart::tests::{
+        E1, E2, T0, create, head_current, ordered, page_key_in, part_with, plan, seed_bucket,
+    };
+    use crate::pipeline::publication::tests::context_naming;
+    use crate::pipeline::reclaim::{LiveLeases, PART_LEAVES_UNREADABLE, consume_handoffs};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    for missing_leaf in [false, true] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let case = big_case();
+        commit_big(&md, &ctx, &case, 1, &leaf_commits(3, 0xD4)).unwrap();
+        // generation 0x26: its record numbers start past part 1's 40
+        part_with(&md, &ctx, 2, (0x26, 0x36), 7, E2).unwrap();
+        let first = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+        ordered(&md, &ctx, &first, 0xD1, 100).unwrap();
+        let completed = [0xD1 ^ 0x0F; 16];
+        assert_eq!(head_current(&md, &ctx), completed.to_vec());
+        if missing_leaf {
+            let k = page_key_in(KEY, case.manifest, 2)
+                .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                .unwrap();
+            assert!(
+                md.0.lock().unwrap().rows.remove(&k).is_some(),
+                "harness: page 2"
+            );
+        }
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let named = context_naming(nv_stx_types::PublicVersionSelector::Null);
+        block_on(delete_current(
+            &md,
+            &DeleteRequest {
+                ctx: &named,
+                bucket: bucket_ctx().bucket,
+                key: &key,
+                generation: InternalGenerationId::from_bytes(completed).unwrap(),
+                commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
+                handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+                now_ns: T0 + 300,
+                removed_event_id: None,
+                marker_generation: None,
+                versioning: None,
+                withdraw: &[],
+                withdraw_ids: &[],
+            },
+        ))
+        .unwrap();
+        let unreadable = PART_LEAVES_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed);
+        let consumed = block_on(consume_handoffs(
+            &md,
+            &maintenance(&ctx),
+            partition(bucket_ctx().bucket, &key),
+            bucket_ctx().bucket,
+            &LiveLeases::default(),
+            u64::MAX,
+            RETIRED_AT,
+            mint(),
+        ));
+        let part1: Vec<ProtectionState> = case
+            .receipts
+            .iter()
+            .map(|r| state(&md, &ctx, r.record_id))
+            .collect();
+        assert_eq!(part1.len(), RECORDS);
+        let part2 = state(&md, &ctx, record_of(0x26));
+        if missing_leaf {
+            assert!(
+                PART_LEAVES_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) > unreadable,
+                "counted"
+            );
+            assert!(
+                part1.iter().all(|s| *s == ProtectionState::Protected)
+                    && part2 == ProtectionState::Protected,
+                "nothing of the upload retired: {consumed:?}"
+            );
+        } else {
+            consumed.unwrap();
+            assert!(
+                part1.iter().all(|s| *s == ProtectionState::Retiring),
+                "every leaf record of the paged part"
+            );
+            assert_eq!(part2, ProtectionState::Retiring);
+        }
+    }
+}
+
 /// S4.12 M3: names `record` (a data member, its row already published) as member 0 of a k = 1, m = 1 stripe `stripe`
 /// whose descriptor lists `data` as its data member and `parity` as its parity member, and writes the parity's
 /// directory entry (a copy of `record`'s, member 1) and the descriptor row, as an erasure-coded publication would.

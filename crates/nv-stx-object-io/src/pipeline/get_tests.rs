@@ -4608,6 +4608,11 @@ async fn s6_27_deny_read_scopes_that_are_not_the_requests_own() {
 
 // ---- q79 C7: a part over 16 records (leaf pages of its own manifest under an Interior root)
 
+/// q79 C7: a paged part's manifest, root page bytes, leaf pages' bytes and records ([`paged_part_manifest`]).
+type PagedPart = ([u8; 16], Vec<u8>, Vec<Vec<u8>>, Vec<[u8; 16]>);
+/// q79 C7: rewrites a paged part's root (its manifest and root bytes) before the assembly names it.
+type RootEdit<'a> = &'a dyn Fn([u8; 16], &[u8]) -> Vec<u8>;
+
 /// q79 C7: the manifest of one part over `bytes` in records of `o.record` bytes, as `commit_part` stages it: leaf pages
 /// 1..=n of at most `per_page` records each (level 0, not the root, entries at part offsets) under an Interior root
 /// (page 0, level 1) naming each page's number, range and SHA-256. Returns the manifest, the root page's bytes, each
@@ -4619,7 +4624,7 @@ fn paged_part_manifest(
     bytes: &[u8],
     per_page: usize,
     o: &Opts,
-) -> ([u8; 16], Vec<u8>, Vec<Vec<u8>>, Vec<[u8; 16]>) {
+) -> PagedPart {
     let scope = md_scope(ctx);
     let s = ctx.scope();
     let n = s.namespace.as_bytes()[0];
@@ -4733,7 +4738,7 @@ fn put_c7_assembly(
     big: &[u8],
     small: &[u8],
     o: &Opts,
-    root: Option<&dyn Fn([u8; 16], &[u8]) -> Vec<u8>>,
+    root: Option<RootEdit<'_>>,
 ) -> (Written, [u8; 16], Vec<Vec<u8>>) {
     let s = ctx.scope();
     let (m1, mut root1, leaves, mut records) =

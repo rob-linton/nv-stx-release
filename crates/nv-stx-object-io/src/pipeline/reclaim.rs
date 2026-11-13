@@ -536,16 +536,90 @@ async fn level0_records<T: GuardedTxn>(
                     &sha256,
                 )
                 .map_err(|_| bad())?;
-                let Entries::Leaf(leaves) = &part_page.entries else {
+                // q79 C7: a part over 16 records is walked from its Interior root to its leaf pages
+                if !part_leaf_records(txn, obj, pm, part_page, out).await? {
                     return Ok(false);
-                };
-                for l in leaves {
-                    out.push(RecordId::from_bytes(l.record_id).map_err(|_| bad())?);
                 }
             }
         }
         _ => return Err(bad()),
     }
+    Ok(true)
+}
+
+/// q79 C7: part roots whose leaf pages could not be read or checked (a missing page, or one its root entry's digest
+/// does not name): nothing of the part was retired, and the handoff stays for a later pass (nv-stx's ruling Q2/Q3).
+pub static PART_LEAVES_UNREADABLE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q79 C7 (nv-stx's SEAM-05 ruling, 13 November 2026, Q3: walk the root, never carry the list): appends the records of
+/// the part manifest `manifest` whose root page `root` was already checked (against its ASSEMBLY entry, or as its
+/// staged root): a root leaf page's own leaves, or, for an Interior root at level 1 (one level only), every leaf page's,
+/// each checked by `verify_child` against the root's entry before it is read. `false` when a leaf page is missing or
+/// fails its check: nothing is appended (the caller retires nothing of the part), and it is counted
+/// ([`PART_LEAVES_UNREADABLE`]). Any other root form is `ERR_INTERNAL`.
+async fn part_leaf_records<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    manifest: ManifestId,
+    root: ManifestPageV1,
+    out: &mut Vec<RecordId>,
+) -> Result<bool, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    let leaves = match &root.entries {
+        Entries::Leaf(leaves) if !root.assembly => {
+            for l in leaves {
+                out.push(RecordId::from_bytes(l.record_id).map_err(|_| bad())?);
+            }
+            return Ok(true);
+        }
+        Entries::Interior(es) if root.page_level == 1 && !root.assembly => es.len(),
+        _ => return Err(bad()),
+    };
+    let unreadable = |page: u32| {
+        PART_LEAVES_UNREADABLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            origin = ORIGIN,
+            manifest = ?manifest.as_bytes(),
+            page,
+            "io.reclaim: a part's leaf page is missing or not the one its root names; nothing of the part retired"
+        );
+        Ok(false)
+    };
+    let pages = u32::try_from(leaves)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(bad)?;
+    let mut walk = Descent::new(root, pages, None).map_err(|_| bad())?;
+    let mut found = Vec::new();
+    loop {
+        if let Some(level0) = walk.take_level0() {
+            let Entries::Leaf(leaves) = &level0.entries else {
+                return Err(bad());
+            };
+            for l in leaves {
+                found.push(RecordId::from_bytes(l.record_id).map_err(|_| bad())?);
+            }
+        }
+        match walk.next().map_err(|_| bad())? {
+            Next::Done => break,
+            Next::Fetch(child) => {
+                let Some(bytes) = txn
+                    .get::<ManifestPageBody>(&obj.page(manifest, child))
+                    .await?
+                else {
+                    return unreadable(child);
+                };
+                if walk
+                    .child(bytes.record.as_bytes(), AuthTagPolicy::Absent, &sha256)
+                    .is_err()
+                {
+                    return unreadable(child);
+                }
+            }
+        }
+    }
+    out.extend(found);
     Ok(true)
 }
 
@@ -1014,13 +1088,13 @@ async fn staged_page_records<T: GuardedTxn>(
     {
         return Err(bad());
     }
-    let Entries::Leaf(leaves) = &decoded.entries else {
+    // q79 C7: a part over 16 records is walked from its Interior root to its leaf pages; a leaf that does not read
+    // back retires nothing of it (the item stays for a later pass)
+    let mut out = Vec::new();
+    if !part_leaf_records(txn, obj, manifest, decoded, &mut out).await? {
         return Err(bad());
-    };
-    leaves
-        .iter()
-        .map(|l| RecordId::from_bytes(l.record_id).map_err(|_| bad()))
-        .collect()
+    }
+    Ok(out)
 }
 
 /// q87 MP2c (design v2 §3.5): what the transaction that flips a batch of an upload's part records rechecks first.

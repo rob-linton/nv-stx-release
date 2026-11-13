@@ -567,7 +567,7 @@ const ETAG_E1: &[u8] = b"\"4662bdea8654776d486072ff7074945e-1\"";
 
 /// Commits part `n` from a one-record candidate of `len` bytes, generation `g` (manifest `g + 0x60`), commit `c`,
 /// whose stored ETag is `etag`.
-fn part_with(
+pub(crate) fn part_with(
     md: &Mem,
     ctx: &RequestContext,
     n: u16,
@@ -3000,4 +3000,4 @@ fn s625_a_superseded_ordered_complete_writes_no_record() {
 
 // q79 C7: parts over 16 records (leaf pages under an Interior root)
 #[path = "multipart_c7_tests.rs"]
-mod c7;
+pub(crate) mod c7;

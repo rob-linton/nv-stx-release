@@ -8,24 +8,24 @@ use crate::pipeline::publication::{MAX_PART_LEAVES, chunk_count, part_leaves_fit
 use nv_stx_format::manifest::InteriorEntry;
 
 /// 5 MiB in 40 records of 128 KiB: the smallest non-final part, three leaf pages (16, 16, 8 records).
-const REC: u64 = 131_072;
-const RECORDS: usize = 40;
+pub(crate) const REC: u64 = 131_072;
+pub(crate) const RECORDS: usize = 40;
 /// Part 1's generation and commit (records numbered from its generation, as every case's).
 const G: u8 = 0x21;
 const C: u8 = 0x31;
 
-fn leaf_commits(n: usize, from: u8) -> Vec<CommitId> {
+pub(crate) fn leaf_commits(n: usize, from: u8) -> Vec<CommitId> {
     (0..n)
         .map(|i| CommitId::from_bytes([from + u8::try_from(i).unwrap(); 16]).unwrap())
         .collect()
 }
 
-fn big_case() -> Case {
+pub(crate) fn big_case() -> Case {
     Case::new(G, C, &[REC; RECORDS])
 }
 
 /// Commits part `n` of `case` with `leaves`.
-fn commit_big(
+pub(crate) fn commit_big(
     md: &Mem,
     ctx: &RequestContext,
     case: &Case,
