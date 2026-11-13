@@ -10,13 +10,14 @@
 //! another receipt's success for that same gate (SEAM-05 §3.13; MVP §20 L1509, CPD §3 L135). With no required gate
 //! (the cached empty plan) the candidate is released.
 //!
-//! M1 scope: one publication profile (`validate-before-publication`), so the decision carries no profile, and nothing
-//! persists it yet (SEAM-03 ProcessingState `0x81`). The caller supplies the receipts' facts. The receipt type itself is
+//! M1 scope: one publication profile (`validate-before-publication`), so the decision carries no profile. Since S3.3 it
+//! carries its counted receipts as [`ReceiptRef`]s, which the publication persists in the version release row (SEAM-03
+//! ProcessingState `0x81`). The caller supplies the receipts' facts. The receipt type itself is
 //! SEAM-16's (`nv-stx-extension-api::receipts`), which the kernel does not link.
 
 use nv_stx_types::generation::BindingSetGeneration;
 use nv_stx_types::id::{BindingId, InternalGenerationId, ReceiptId};
-use nv_stx_types::processing::{EvidenceState, ReleaseState};
+use nv_stx_types::processing::{EvidenceState, ReceiptRef, ReleaseState};
 
 /// One gate the plan requires: a binding's hook (SEAM-16 §3.9 code).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,10 +63,34 @@ pub struct ReleaseDecision {
     pub required: RequiredReceiptSet,
     /// The receipts that counted, in gate order.
     pub receipts: Vec<ReceiptId>,
+    /// S3.3 (WP-D2-03): the same receipts as the references the version release row persists, in gate order, each with
+    /// the evidence it counted as (a clean receipt past or without its expiry counted as `Expired`).
+    pub refs: Vec<ReceiptRef>,
     /// The aggregate evidence over the required gates.
     pub evidence: EvidenceState,
     /// The release state.
     pub state: ReleaseState,
+}
+
+impl ReleaseDecision {
+    /// The binding-set generation the decision was taken at (the required set's).
+    pub fn binding_set_generation(&self) -> BindingSetGeneration {
+        self.required.binding_set_generation
+    }
+}
+
+// SEAM-16 OD-EXT-02: default (a); the persisted ref is the receipt's facts less the candidate (the row's key names it) and the
+// generation (the row carries it)
+impl From<&GateReceipt> for ReceiptRef {
+    fn from(r: &GateReceipt) -> Self {
+        Self {
+            receipt: r.receipt,
+            binding: r.binding,
+            hook: r.hook,
+            evidence: r.evidence,
+            expires_at_ms: r.expires_at_ms,
+        }
+    }
 }
 
 /// How much an evidence state outweighs others when aggregated: a denial over a failure over an indeterminate answer
@@ -106,6 +131,7 @@ pub fn decide(
 ) -> ReleaseDecision {
     let mut evidence = EvidenceState::Clean;
     let mut counted = Vec::new();
+    let mut refs = Vec::new();
     for gate in &required.gates {
         // SEAM-16 INV-EXT-18: a gate with no receipt for this exact candidate and plan generation stays pending
         let mut gate_evidence: Option<EvidenceState> = None;
@@ -123,12 +149,17 @@ pub fn decide(
             };
             gate_evidence = Some(gate_evidence.map_or(e, |g| worst(g, e)));
             counted.push(r.receipt);
+            refs.push(ReceiptRef {
+                evidence: e,
+                ..ReceiptRef::from(r)
+            });
         }
         evidence = worst(evidence, gate_evidence.unwrap_or(EvidenceState::Pending));
     }
     ReleaseDecision {
         required,
         receipts: counted,
+        refs,
         evidence,
         state: release_state(evidence),
     }
@@ -257,5 +288,51 @@ mod tests {
             (ReleaseState::Denied, EvidenceState::Malicious)
         );
         assert_eq!(d.receipts, vec![id(1), id(2), id(3)]);
+    }
+
+    // S3.3: a gate receipt's ref keeps its receipt, binding, hook, evidence and expiry, and nothing else
+    #[test]
+    fn a_receipt_ref_is_the_gate_receipt_less_candidate_and_generation() {
+        let r = receipt(1, 0xB1, PRE, EvidenceState::Malicious);
+        assert_eq!(
+            ReceiptRef::from(&r),
+            ReceiptRef {
+                receipt: id(1),
+                binding: id(0xB1),
+                hook: PRE,
+                evidence: EvidenceState::Malicious,
+                expires_at_ms: Some(NOW + 1),
+            }
+        );
+    }
+
+    // S3.3: the decision carries the counted receipts as refs, in gate order, with the evidence each counted as, and
+    // its binding-set generation
+    #[test]
+    fn the_decision_carries_its_counted_receipts_as_refs() {
+        let mut late = receipt(2, 0xB2, PRE, EvidenceState::Clean);
+        late.expires_at_ms = Some(NOW);
+        let rs = [receipt(1, 0xB1, VALIDATE, EvidenceState::Clean), late];
+        let d = decide(set(&[(0xB1, VALIDATE), (0xB2, PRE)]), id(0xCA), &rs, NOW);
+        assert_eq!(d.state, ReleaseState::Expired);
+        assert_eq!(
+            d.refs,
+            vec![
+                ReceiptRef::from(&rs[0]),
+                ReceiptRef {
+                    evidence: EvidenceState::Expired,
+                    ..ReceiptRef::from(&late)
+                },
+            ]
+        );
+        assert_eq!(d.binding_set_generation().get(), 2);
+        // a receipt that did not count (another candidate) has no ref
+        let mut other = receipt(3, 0xB1, VALIDATE, EvidenceState::Clean);
+        other.candidate = id(0xCB);
+        assert!(
+            decide(set(&[(0xB1, VALIDATE)]), id(0xCA), &[other], NOW)
+                .refs
+                .is_empty()
+        );
     }
 }

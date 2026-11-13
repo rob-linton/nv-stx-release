@@ -303,6 +303,7 @@ impl Fake {
                 },
                 config_generation: r.config_generation,
                 development_epoch: 1,
+                instance_id: None,
             }),
         };
         let key = if bad == Bad::StrangerKey {
