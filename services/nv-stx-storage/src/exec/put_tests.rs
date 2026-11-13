@@ -3470,6 +3470,98 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
+            /// q79 slice 3 (SEAM-05 ruling (a) of lane nv-stx on #2169), with `object_meta_one_sync_multi_record` on:
+            /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META v5
+            /// that lists them in order (record ID, locator, and each one's own SHA-256: FIPS 180-2 / `hashlib`
+            /// literals of "a" and "b"), before the answer; it is published in the background.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q79_a_multi_record_put_is_answered_one_sync_with_its_last_record_carrying_v5() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                const SHA_A: &str =
+                    "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+                const SHA_B: &str =
+                    "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_multi_record(true);
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let one_byte = nv_stx_object_io::pipeline::engine::EngineLimits {
+                    record_size: 1,
+                    ..RECORD_PATH
+                };
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    one_byte,
+                    &store,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let written = store.written.lock().unwrap().clone();
+                let metas = store.metas.lock().unwrap().clone();
+                let payloads: Vec<Vec<u8>> = written.iter().map(|w| w.1.clone()).collect();
+                assert_eq!(payloads, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+                assert_eq!(metas.len(), 1);
+                assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(!m.carrier_is_object && m.records.is_empty(), "a v5 carrier");
+                let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
+                assert_eq!(
+                    ids,
+                    vec![*written[0].0.as_bytes(), *written[1].0.as_bytes()]
+                );
+                let digests: Vec<String> = m.earlier.iter().map(|e| hex(&e.sha256)).collect();
+                assert_eq!(digests, vec![SHA_A.to_owned(), SHA_B.to_owned()]);
+                assert_eq!((m.logical_length, &m.etag), (3, &answered.etag));
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same
+            /// three-record PUT holds nothing and takes the synchronous publication: no record carries a mark and
+            /// nothing is answered early.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q79_with_the_key_off_a_multi_record_put_takes_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                assert!(!ack.multi_record(), "off until the start turns it on");
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let one_byte = nv_stx_object_io::pipeline::engine::EngineLimits {
+                    record_size: 1,
+                    ..RECORD_PATH
+                };
+                serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    one_byte,
+                    &store,
+                )
+                .unwrap();
+                assert!(store.metas.lock().unwrap().is_empty(), "no mark");
+                assert_eq!(store.written.lock().unwrap().len(), 3);
+                assert!(held.seen().is_empty(), "nothing answered early");
+                assert_eq!(sync.count(), 1, "the synchronous publication");
+            }
+
             /// S6.20 E3, ALLOW (SEAM-18 INV-TEL-02): unarmed, a one-sync PUT's background publication writes exactly
             /// one T1 event, whose event ID and request ID are the ones its durable OBJECT_META (v2) carries; and the
             /// request ID is the admitted request's own.
@@ -8776,6 +8868,78 @@ mod bed_rerun {
                 }
             }
 
+            /// q79 slice 3 (SEAM-05 ruling (a) condition 4): a held LAST record whose carrier write fails its
+            /// `fdatasync` leaves the mark's durability unknown, so the PUT is never refused definitely for the write
+            /// itself: the route withdraws the commit through its marker, and a withdrawal that cannot settle answers
+            /// outcome-unknown with the PUT's `CommitId` (ERR_OUTCOME_UNKNOWN class, `IO_COMMIT_AMBIGUOUS`); one that
+            /// settles (`Withdrawn`) is a definite refusal. Either way nothing is answered early or published.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn q79_a_failed_carrier_sync_answers_outcome_unknown_until_withdrawn() {
+                for mark in [Mark::Absent, Mark::Withdrawn] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_multi_record(true);
+                    let sync = Pub::new(Then::Ambiguous(mark));
+                    let store = MemStore::default();
+                    store
+                        .fail_marked
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let one_byte = nv_stx_object_io::pipeline::engine::EngineLimits {
+                        record_size: 1,
+                        ..RECORD_PATH
+                    };
+                    let f = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        one_byte,
+                        &store,
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        store.written.lock().unwrap().len(),
+                        2,
+                        "the earlier records"
+                    );
+                    assert!(
+                        store.metas.lock().unwrap().is_empty(),
+                        "no carrier became durable"
+                    );
+                    let reconciled: Vec<CommitId> =
+                        sync.reads.borrow().iter().map(|r| r.4).collect();
+                    assert_eq!(
+                        reconciled.len(),
+                        1,
+                        "{mark:?}: the commit is withdrawn once"
+                    );
+                    if matches!(mark, Mark::Absent) {
+                        assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                        assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                        assert_eq!(f.error.effect(), Effect::Unknown);
+                        assert_eq!(
+                            f.error.reconcile(),
+                            Some(&ReconcileRef::Commit {
+                                commit_id: u128::from_be_bytes(*reconciled[0].as_bytes()),
+                            })
+                        );
+                    } else {
+                        assert_eq!(f.status, RpcStatus::Internal, "settled: a definite refusal");
+                    }
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert!(
+                        held.seen().is_empty(),
+                        "{mark:?}: no background publication"
+                    );
+                    assert_eq!(sync.count(), 0);
+                }
+            }
+
             /// An eligible one-sync PUT over `store` whose step after the marked write fails (the caller arms the
             /// fault): its answer, and the `CommitId` its durable mark carries.
             #[cfg(feature = "bed-config-source")]
@@ -10905,7 +11069,7 @@ mod bed_rerun {
                 let mut fx = Fx::std();
                 let data = MemStore::default();
                 let mut put = open_part(&mut fx, &data);
-                assert!(put.defer_for_bench(), "the part's one record is held");
+                assert!(put.defer_for_bench(false), "the part's one record is held");
                 send(&fx, &mut put, b"abc");
                 assert!(put.early_eligible());
                 let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
@@ -10952,7 +11116,7 @@ mod bed_rerun {
                     let mut fx = Fx::std();
                     let data = MemStore::default();
                     let mut put = open_part(&mut fx, &data);
-                    assert!(put.defer_for_bench());
+                    assert!(put.defer_for_bench(false));
                     send(&fx, &mut put, b"abc");
                     let p = part_permit(2);
                     let early = bed_view::block(put.permit_early(
@@ -12563,7 +12727,7 @@ mod part_ready_gate {
         let store = MemStore::default();
         let mut put = open_part(&mut fx, &store);
         assert!(
-            put.defer_for_bench(),
+            put.defer_for_bench(false),
             "harness: the part's one record is held"
         );
         put.set_part_ready(gate.map(|gate| PrePublishGate {

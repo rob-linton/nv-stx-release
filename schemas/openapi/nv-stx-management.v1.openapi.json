@@ -2754,6 +2754,17 @@
         "required": ["artifact_digest", "signature_status", "provenance_status", "abi_basis"],
         "type": "object"
       },
+      "VersionCounts": {
+        "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts (S4.2 C2, API-B09): nv-stx-mgmt-api `version_counts::VersionCountsView`, one bucket's whole ObjectVersionOrder counts at one metadata timestamp (SEAM-03 §3.7 count_bucket_versions). Counts only. A response view: clients ignore members they do not know",
+        "properties": {
+          "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "delete_markers": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "versions": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+        },
+        "required": ["bucket_id", "snapshot_ts", "versions", "delete_markers"],
+        "type": "object"
+      },
       "Warning": {
         "additionalProperties": false,
         "properties": { "code": { "type": "string" }, "text": { "type": "string" } },
@@ -3050,6 +3061,59 @@
         "security": [{ "session": [] }],
         "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable is 503",
         "x-nv-stx-action": "mgmt:namespaces.buckets.metadata_indexes.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B09",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts": {
+      "get": {
+        "operationId": "namespaces.buckets.version_counts.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": true,
+            "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/VersionCounts" } }
+            },
+            "description": "The bucket's version counts"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" },
+          "504": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One bucket's whole version counts (S4.2 C2; SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a), through the CP-019 broker, OD-MD-09): the number of object versions and of delete markers, read at one fresh metadata timestamp under a namespace snapshot lease the broker registers and releases. Counts only: no key, version ID or resume position. Admitted as B/metadata-indexes is, but for s3:ListBucketVersions: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucketVersions on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable, or a store that cannot protect the read, is 503; a count that outruns its bound is 504",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.version_counts.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
