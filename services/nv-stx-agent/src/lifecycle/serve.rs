@@ -858,6 +858,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if kms_relay.is_none() {
         mgmt::kms_relay::source::warn_unused(&identity);
     }
+    // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write
+    let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
+        runtime_dir.join("supervisor/storage/supervisor.sock"),
+    ));
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
@@ -869,11 +873,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             // token until the role supervisor launches storage (WP-D3-14 task 0), so every cluster request answers
             // 503 (mgmt::cluster_session module docs)
             .with_cluster_verifier(Some(std::sync::Arc::new(
-                mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::new(
-                    mgmt::cluster_session::SupervisorStorageScc::new(
-                        runtime_dir.join("supervisor/storage/supervisor.sock"),
-                    ),
-                )),
+                mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::clone(&storage_scc)
+                    as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+            )))
+            // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
+            // nested metadata.dispatch relayed over the same storage SCC
+            .with_cluster_dispatch(Some(std::sync::Arc::new(
+                mgmt::cluster_dispatch::ClusterDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    storage_scc,
+                ),
             ))),
     );
     // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)

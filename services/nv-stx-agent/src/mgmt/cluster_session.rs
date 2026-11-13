@@ -33,6 +33,7 @@
 //! - *Read-only.* The idle deadline is never extended here (the issuer/refresh slice's CAS write).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -43,7 +44,9 @@ use nv_stx_auth::token::TokenHash;
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_errors::{ErrorCode, auz};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
-use nv_stx_mgmt_api::scc::{self, HandlerRole, ProductDispatchError, SccTransport};
+use nv_stx_mgmt_api::scc::{
+    HandlerRole, ProductDispatchError, ProviderOrigin, Role, SccSession, SccTransport,
+};
 use nv_stx_types::id::RequestId;
 
 /// The host-internal Authorization-role operation storage answers (`nv-stx-storage` `scc_session`).
@@ -187,36 +190,107 @@ pub(crate) fn judge(time: Option<wire::ServedTime>, elapsed: Duration) -> Result
     Ok(t.upper_ms.saturating_add(elapsed_ms))
 }
 
-/// Storage's Authorization role over the SCC: one dispatch, its answer.
+/// Why storage gave no answer over the SCC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SccFailure {
+    /// The queue for the one storage session is full: nothing was sent (503, retry).
+    Busy,
+    /// Nothing was sent: no launch, the dial or `HELLO` failed, or the request was refused before any part left.
+    NotSent,
+    /// A part was sent and no answer came: storage may have acted.
+    Unknown,
+}
+
+impl std::fmt::Display for SccFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "the storage SCC queue is full; nothing sent",
+            Self::NotSent => "storage was not reached over the SCC; nothing sent",
+            Self::Unknown => "storage did not answer after the dispatch was sent",
+        })
+    }
+}
+
+/// Storage over the SCC: the agent's own dispatches, and a provider's request relayed byte for byte.
 pub(crate) trait StorageScc: Send + Sync {
-    /// Sends `request` over a fresh SCC session.
+    /// Sends `request` to `handler` under the agent's own (host) origin.
     ///
     /// # Errors
-    /// [`ProductDispatchError`].
-    fn dispatch(&self, request: &DispatchRequest)
-    -> Result<DispatchResponse, ProductDispatchError>;
+    /// [`SccFailure`].
+    fn dispatch(
+        &self,
+        handler: HandlerRole,
+        request: &DispatchRequest,
+    ) -> Result<DispatchResponse, SccFailure>;
+
+    /// Relays `encoded`, a provider's request with ID `id`, to `handler` byte for byte under `origin` (SEAM-16
+    /// §3.19.5 host method `0x0101` `metadata.dispatch`).
+    ///
+    /// # Errors
+    /// [`SccFailure`].
+    fn forward(
+        &self,
+        handler: HandlerRole,
+        id: &[u8; 16],
+        encoded: &[u8],
+        origin: ProviderOrigin,
+    ) -> Result<DispatchResponse, SccFailure>;
 }
 
 /// Opens one SCC session to the storage role.
 type Dial = dyn Fn() -> std::io::Result<Box<dyn SccTransport + Send>> + Send + Sync;
 
+/// The one open session and the launch it was checked against.
+type Shared = Option<(Arc<InstanceToken>, SccSession<Box<dyn SccTransport + Send>>)>;
+
+/// (#2250 review M1) How many requests may wait for, or use, the one storage session at once; one more is answered
+/// [`SccFailure::Busy`] (503) with nothing sent. Each exchange is bounded by [`SCC_TIMEOUT`] per packet, so a request's
+/// wait is bounded too.
+pub(crate) const MAX_SCC_QUEUE: usize = 8;
+
 /// The storage role's supervisor socket (SEAM-12 0x0005, `<runtime>/supervisor/storage/supervisor.sock`) and the
 /// instance token of its current launch, which the role supervisor sets when it launches nv-stx-storage (SEAM-19
 /// §3.6); without one nothing is dialled.
+///
+/// (#2250 review M1) Storage serves at most two agent SCC connections (`scc_metadata` `MAX_AGENT_CONNECTIONS`), so
+/// the agent keeps one: opened on first use, shared by every cluster request (the session check and the security
+/// profile's relayed write alike), used by one at a time under a lock with at most [`MAX_SCC_QUEUE`] waiting. A
+/// session whose exchange failed after a part was sent is dropped and the next request opens another; so is one
+/// checked against an earlier launch.
 pub(crate) struct SupervisorStorageScc {
     dial: Box<Dial>,
     launch: Mutex<Option<Arc<InstanceToken>>>,
+    shared: Mutex<Shared>,
+    queued: AtomicUsize,
+}
+
+/// One place in the queue, given back on drop.
+struct Queued<'a>(&'a AtomicUsize);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl SupervisorStorageScc {
     pub(crate) fn new(socket: PathBuf) -> Self {
-        Self {
-            dial: Box::new(move || {
+        Self::with_dial(
+            Box::new(move || {
                 nv_stx_net::bind::connect_unix_seqpacket(&socket, SCC_TIMEOUT)
                     .map(|c| Box::new(super::kms_relay::Dialled(c)) as Box<dyn SccTransport + Send>)
                     .map_err(|e| std::io::Error::other(format!("{e:?}")))
             }),
-            launch: Mutex::new(None),
+            None,
+        )
+    }
+
+    fn with_dial(dial: Box<Dial>, launch: Option<Arc<InstanceToken>>) -> Self {
+        Self {
+            dial,
+            launch: Mutex::new(launch),
+            shared: Mutex::new(None),
+            queued: AtomicUsize::new(0),
         }
     }
 
@@ -226,9 +300,63 @@ impl SupervisorStorageScc {
         token: InstanceToken,
         dial: impl Fn() -> std::io::Result<Box<dyn SccTransport + Send>> + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            dial: Box::new(dial),
-            launch: Mutex::new(Some(Arc::new(token))),
+        Self::with_dial(Box::new(dial), Some(Arc::new(token)))
+    }
+
+    /// Runs `exchange` on the shared session (opening one if there is none, or it broke, or it was checked against
+    /// another launch), after a place in the bounded queue.
+    fn on_session(
+        &self,
+        exchange: impl FnOnce(
+            &mut SccSession<Box<dyn SccTransport + Send>>,
+        ) -> Result<DispatchResponse, ProductDispatchError>,
+    ) -> Result<DispatchResponse, SccFailure> {
+        // #2250 review M1: a bounded queue, never an unbounded pile-up behind one slow exchange
+        if self.queued.fetch_add(1, Ordering::SeqCst) >= MAX_SCC_QUEUE {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            tracing::warn!(
+                queue = MAX_SCC_QUEUE,
+                "storage SCC: queue full; answered 503 with nothing sent"
+            );
+            return Err(SccFailure::Busy);
+        }
+        let _place = Queued(&self.queued);
+        // no launch this agent supervises: there is no token to hold the role to, so nothing is dialled
+        let token = self
+            .launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(SccFailure::NotSent)?;
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let usable = shared
+            .as_ref()
+            .is_some_and(|(t, s)| Arc::ptr_eq(t, &token) && !s.broken());
+        if !usable {
+            *shared = None;
+            let t = (self.dial)().map_err(|_| SccFailure::NotSent)?;
+            let s = SccSession::open(t, &token, Role::Storage).map_err(|e| {
+                tracing::warn!(error = %e, "storage SCC: the session did not open");
+                SccFailure::NotSent
+            })?;
+            *shared = Some((Arc::clone(&token), s));
+        }
+        let Some((_, s)) = shared.as_mut() else {
+            return Err(SccFailure::NotSent);
+        };
+        match exchange(s) {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                // a part left only if the session broke; a refusal before sending keeps it
+                let sent = s.broken();
+                tracing::warn!(error = %e, sent, "storage SCC: no answer");
+                if sent {
+                    *shared = None;
+                    Err(SccFailure::Unknown)
+                } else {
+                    Err(SccFailure::NotSent)
+                }
+            }
         }
     }
 }
@@ -236,17 +364,35 @@ impl SupervisorStorageScc {
 impl StorageScc for SupervisorStorageScc {
     fn dispatch(
         &self,
+        handler: HandlerRole,
         request: &DispatchRequest,
-    ) -> Result<DispatchResponse, ProductDispatchError> {
-        // no launch this agent supervises: there is no token to hold the role to, so nothing is dialled
-        let token = self
-            .launch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or(ProductDispatchError::Unavailable)?;
-        let mut t = (self.dial)().map_err(|_| ProductDispatchError::Unavailable)?;
-        scc::product_dispatch(&mut *t, &token, HandlerRole::Authorization, request)
+    ) -> Result<DispatchResponse, SccFailure> {
+        self.on_session(|s| s.dispatch(handler, request))
+    }
+
+    fn forward(
+        &self,
+        handler: HandlerRole,
+        id: &[u8; 16],
+        encoded: &[u8],
+        origin: ProviderOrigin,
+    ) -> Result<DispatchResponse, SccFailure> {
+        self.on_session(|s| s.forward(handler, id, encoded, origin))
+    }
+}
+
+/// The request ID of the session check of HTTP request `request` (KMS 2e (ii-a2), with #2250 review M1): the first 16
+/// bytes of SHA-256("nv-stx/agent/session-resolve/v1" 0x00 ‖ request ID). One shared SCC session refuses a request
+/// ID it has already seen (`DispatchAssembler`, `ClosedRequest`), and the route's own dispatch keeps the request's ID
+/// (the T1 audit row names it), so the check takes its own, derived so a log line of either names the other. Never
+/// all zero (a zero digest prefix is replaced by the request's own ID, which is never zero).
+pub(crate) fn resolve_id(request: &RequestId) -> [u8; 16] {
+    let mut input = b"nv-stx/agent/session-resolve/v1\x00".to_vec();
+    input.extend_from_slice(request.as_bytes());
+    let digest = nv_stx_package::sha256(&input);
+    match digest.first_chunk::<16>() {
+        Some(id) if *id != [0; 16] => *id,
+        _ => *request.as_bytes(),
     }
 }
 
@@ -308,7 +454,7 @@ impl ClusterVerifier {
     /// One lookup by `hash`, and the trusted time its answer brings.
     fn resolve(&self, hash: &TokenHash, request: &RequestId) -> Result<ResolveAnswer, StoreError> {
         let rq = DispatchRequest {
-            request_id: request.as_bytes().to_vec(),
+            request_id: resolve_id(request).to_vec(),
             operation: OP_SESSION_RESOLVE.to_owned(),
             // the hash only, never the token text; nothing here logs it (DispatchRequest's Debug prints its length)
             body: hash.as_bytes().to_vec(),
@@ -320,7 +466,7 @@ impl ClusterVerifier {
         // nv-stx7's TT-A1 condition: elapsed time is measured from the send (taken before the dial), never from the
         // answer's arrival, so it can only overstate
         let sent = self.mono.now_ns();
-        let answer = self.scc.dispatch(&rq).map_err(|e| {
+        let answer = self.scc.dispatch(HandlerRole::Authorization, &rq).map_err(|e| {
             tracing::warn!(error = %e, "cluster session: storage's resolve is unavailable over the SCC");
             StoreError::Unavailable
         })?;

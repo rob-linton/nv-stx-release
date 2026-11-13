@@ -176,6 +176,9 @@ pub(crate) struct ClaimHost {
     /// The cluster bearer check of `agent.mgmt.cluster` (S1.18); `None` until attached, and every request there is
     /// refused 503 `AUZ_DEPENDENCY_UNAVAILABLE` before anything is read.
     pub(crate) cluster_verifier: Option<Arc<super::cluster_session::ClusterVerifier>>,
+    /// The ProductDispatch routes of a verified cluster session (KMS 2e (ii-a2)): CP-023's session and storage's SCC;
+    /// `None` until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
+    pub(crate) cluster_dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
     /// The node realm's provider-mechanism login broker behind `POST /v1/auth/challenges` (WP-D3-07 slice 4b); `None`
     /// when node.toml does not host `authn-reference`, and the routes then offer no mechanism.
     pub(crate) authn: Option<Arc<super::authn::AuthnBroker>>,
@@ -322,6 +325,7 @@ impl ClaimHost {
                 broker: None,
                 kms_relay: None,
                 cluster_verifier: None,
+                cluster_dispatch: None,
                 authn: None,
                 log_dir: None,
                 event_streams: super::events::EventStreams::new(
@@ -546,6 +550,15 @@ impl ClaimHost {
         verifier: Option<Arc<super::cluster_session::ClusterVerifier>>,
     ) -> Self {
         self.cluster_verifier = verifier;
+        self
+    }
+
+    /// The dispatch of `agent.mgmt.cluster`'s ProductDispatch routes (KMS 2e (ii-a2)).
+    pub(crate) fn with_cluster_dispatch(
+        mut self,
+        dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
+    ) -> Self {
+        self.cluster_dispatch = dispatch;
         self
     }
 
