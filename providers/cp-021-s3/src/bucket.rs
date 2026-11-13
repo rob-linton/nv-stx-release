@@ -545,7 +545,7 @@ pub fn render_object_lock_configuration(config: &ObjectLockConfiguration) -> Vec
 /// A bucket-configuration write's shared head checks: a valid bucket name; no header this version cannot honour; a
 /// plain body of 1..=`max` bytes (`over` past it, from the declared length); at most one body digest, and an
 /// `x-amz-sdk-checksum-algorithm` only naming the checksum header sent.
-fn config_body_head(
+pub(crate) fn config_body_head(
     req: &ParsedRequest<'_>,
     max: u64,
     over: nv_stx_errors::ErrorCode,

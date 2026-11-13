@@ -15,6 +15,8 @@
 //! management API.
 //! S4.7 adds `s3 identity-mappings set|show|delete|list` ([`s3::identity`]): the namespace owner's SID mappings over
 //! S3 likewise.
+//! S4.7 (WP-D3-07) adds `s3 folder-security put|get|delete` ([`s3::folder`]): the namespace owner's folder security
+//! descriptors over S3 likewise.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
@@ -106,6 +108,13 @@ fn main() -> ExitCode {
         .filter(|a| s3::identity::is_identity_mappings(a))
     {
         return ExitCode::from(s3::identity::cli(argv, &mut stdout, &mut stderr));
+    }
+    // S4.7 (WP-D3-07): `s3 folder-security put|get|delete`, the namespace owner's folder descriptors over S3 likewise
+    if let Some(argv) = argv
+        .as_deref()
+        .filter(|a| s3::folder::is_folder_security(a))
+    {
+        return ExitCode::from(s3::folder::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.6 task 7: the profile verbs, or a remote command with its profile applied; the environment is read only here
     let env = |k: &str| std::env::var_os(k);

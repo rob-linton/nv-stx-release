@@ -24,6 +24,10 @@ use super::*;
 #[path = "identity_tests.rs"]
 mod identity_tests;
 
+// S4.7 (WP-D3-07): `s3 folder-security`, likewise a child of this module
+#[path = "folder_tests.rs"]
+mod folder_tests;
+
 /// AWS's documented example credential (the SigV4 test suite's), never a real one.
 const AKID: &str = "AKIDEXAMPLE";
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
@@ -320,6 +324,7 @@ fn answer(status: u16, code: Option<&str>, body: &str) -> Answer {
         status,
         error_code: code.map(str::to_owned),
         body: body.as_bytes().to_vec(),
+        headers: Vec::new(),
     }
 }
 
@@ -423,7 +428,17 @@ fn a_response_is_cut_to_its_content_length() {
         b"HTTP/1.1 403 Forbidden\r\nX-Nv-Stx-Error-Code: AUZ_DENIED\r\nContent-Length: 3\r\n\r\nabcdef",
     )
     .unwrap();
-    assert_eq!(a, answer(403, Some("AUZ_DENIED"), "abc"));
+    // (S4.7) the answer also carries every header line, names lowercased and values trimmed
+    assert_eq!(
+        a,
+        Answer {
+            headers: vec![
+                ("x-nv-stx-error-code".to_owned(), "AUZ_DENIED".to_owned()),
+                ("content-length".to_owned(), "3".to_owned()),
+            ],
+            ..answer(403, Some("AUZ_DENIED"), "abc")
+        }
+    );
     assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc").is_none());
     assert!(parse_response(b"HTTP/1.1 200 OK\r\n").is_none());
 }

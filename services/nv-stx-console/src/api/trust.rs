@@ -12,13 +12,25 @@
 //!   `DEP_ROLLBACK_REFUSED`. The checks and the append are one step under the store lock, and the record and its
 //!   interim `con.trust.changed` audit record are one durable batch before the 200 (the card's `update_trust`
 //!   semantics, `services/nv-stx-agent/src/mgmt/package.rs`).
-//! - Every view member is server-owned; `trust_synced_at` is this console's clock at the accepted PUT, and
-//!   `fresh`/`stale_after` come from [`crate::store::trust::freshness`].
+//! - The `freshness` block comes only from a trust-root-signed timestamp (finding F3 of #2150; SEAM-23 INV-CON-53). The
+//!   envelope (`application/vnd.nv-stx.trust-timestamp.v1+json`) travels in [`TIMESTAMP_HEADER`] as unpadded base64url
+//!   of its JSON bytes; the body stays the bare policy, so `GET`, the record and `policy_sha256` do not see it. When
+//!   there is no policy yet or `freshness` differs from the stored one, the header is required: it must verify under
+//!   [`verify_trust_timestamp`] against the STORED policy's roots (the new policy's own roots for the first policy, the
+//!   operator anchor), the verified block must equal the body's `freshness` exactly, its `sequence` must be above the
+//!   stored one (else `DEP_ROLLBACK_REFUSED`), and its `issued_at_s` at most [`MAX_ISSUED_AHEAD_S`] ahead of this
+//!   console's clock. A missing, repeated, undecodable or unverifiable header, or a mismatch, is the field problem
+//!   `freshness`, with nothing written. When `freshness` is unchanged (a publisher-only edit, say) no header is needed;
+//!   one sent anyway must still verify and match.
+//! - Every view member is server-owned; `trust_synced_at` is the verified timestamp's `issued_at_s` (kept as stored when
+//!   `freshness` did not change), never this console's clock, and `fresh`/`stale_after` come from
+//!   [`crate::store::trust::freshness`].
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, dep, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_package::trust::{PolicyClass, TrustPolicy};
+use nv_stx_mgmt_api::recovery::b64url_decode;
+use nv_stx_package::trust::{PolicyClass, TrustPolicy, verify_trust_timestamp};
 use nv_stx_types::id::PrincipalId;
 use serde::Serialize;
 
@@ -31,6 +43,12 @@ use crate::store::{AuditRecord, ROLE_PRODUCTION};
 
 /// The route.
 pub(crate) const TRUST_PATH: &str = "/v1/system/trust";
+
+/// The request header carrying the trust timestamp envelope (lowercase, as the head parser stores names).
+pub(crate) const TIMESTAMP_HEADER: &str = "x-nv-stx-trust-timestamp";
+
+/// How far ahead of this console's clock a timestamp's `issued_at_s` may be.
+pub(crate) const MAX_ISSUED_AHEAD_S: u64 = 300;
 
 /// The audit kind of every accepted PUT (nv-stx3: kind 0x000B0011 once the C1 path carries it).
 pub(crate) const AUDIT_TRUST_CHANGED: &str = "con.trust.changed";
@@ -100,6 +118,10 @@ fn field_problem(field: &'static str) -> Answer {
         "policy_class" => {
             "production or pre-release on a production console; unchanged once a policy exists"
         }
+        "freshness" => {
+            "unchanged, or exactly the block of a trust timestamp signed by a stored trust root, sent in \
+             X-Nv-Stx-Trust-Timestamp"
+        }
         _ => "a trust-policy.v1 document that lists no key of this console's own",
     };
     super::field_invalid(field, pointer, constraint)
@@ -125,6 +147,62 @@ fn audit(actor: PrincipalId, from: u64, next: &StoredTrust, at_unix_ms: u64) -> 
     }
 }
 
+/// The trust-timestamp rule of the module doc for the parsed body `next` over `current`, with the [`TIMESTAMP_HEADER`]
+/// values `headers`, at `now_ms` (Unix ms): the `synced_at_ms` to store, or the refusal. Logs each refusal, never the
+/// envelope's bytes.
+// SEAM-23 INV-CON-53: trust_synced_at is the root-signed issue time, and the revocation sequence never goes back
+fn timestamp_synced_at(
+    headers: &[&str],
+    current: Option<&StoredTrust>,
+    next: &TrustPolicy,
+    now_ms: u64,
+    actor: PrincipalId,
+) -> Result<u64, Refusal> {
+    let refuse = |reason: &'static str| {
+        tracing::warn!(
+            f.principal_id = %actor.to_text(),
+            f.reason = reason,
+            "console trust policy refused: its freshness is not a trust-root-signed timestamp"
+        );
+        Refusal::Field("freshness")
+    };
+    let kept = current.filter(|c| c.policy.freshness == next.freshness);
+    let text = match (headers, kept) {
+        ([], Some(c)) => return Ok(c.synced_at_ms),
+        ([], None) => return Err(refuse("timestamp_missing")),
+        ([one], _) => *one,
+        _ => return Err(refuse("timestamp_repeated")),
+    };
+    let Some(envelope) = b64url_decode(text) else {
+        return Err(refuse("timestamp_not_base64url"));
+    };
+    // the stored roots sign every later timestamp; the first policy is the operator anchor, verified by its own roots
+    let roots = current.map_or(next.roots.as_slice(), |c| c.policy.roots.as_slice());
+    let verified = verify_trust_timestamp(&envelope, roots).map_err(|e| refuse(e.reason()))?;
+    if verified != next.freshness {
+        return Err(refuse("timestamp_mismatch"));
+    }
+    // a publisher-only edit with the stored timestamp sent anyway: verified, and the stored sync time kept
+    if let Some(c) = kept {
+        return Ok(c.synced_at_ms);
+    }
+    if let Some(c) = current
+        && verified.sequence <= c.policy.freshness.sequence
+    {
+        tracing::warn!(
+            f.principal_id = %actor.to_text(),
+            f.seq = verified.sequence,
+            "console trust policy refused: the timestamp sequence is not above the stored sequence"
+        );
+        return Err(Refusal::Code(dep::DEP_ROLLBACK_REFUSED));
+    }
+    let issued_ms = verified.issued_at_s.saturating_mul(1000);
+    if issued_ms > now_ms.saturating_add(MAX_ISSUED_AHEAD_S.saturating_mul(1000)) {
+        return Err(refuse("timestamp_issued_in_future"));
+    }
+    Ok(issued_ms)
+}
+
 /// `GET /v1/system/trust`.
 pub(crate) fn get(console: &Console) -> Answer {
     match console.store.trust() {
@@ -136,9 +214,10 @@ pub(crate) fn get(console: &Console) -> Answer {
     }
 }
 
-/// `PUT /v1/system/trust`.
+/// `PUT /v1/system/trust`, with every [`TIMESTAMP_HEADER`] value sent in `timestamp`.
 pub(crate) fn put(
     if_match: Option<&str>,
+    timestamp: &[&str],
     body: &[u8],
     session: &VerifiedSession,
     console: &Console,
@@ -185,7 +264,9 @@ pub(crate) fn put(
         if next.generation <= from {
             return Err(Refusal::Code(dep::DEP_ROLLBACK_REFUSED));
         }
-        let next = StoredTrust::new(body.to_vec(), next, now);
+        // F3 of #2150: a changed freshness block only from a root-signed timestamp, and synced at its issue time
+        let synced_at_ms = timestamp_synced_at(timestamp, current, &next, now, actor)?;
+        let next = StoredTrust::new(body.to_vec(), next, synced_at_ms);
         let record = audit(actor, from, &next, now);
         Ok((next, record))
     });
