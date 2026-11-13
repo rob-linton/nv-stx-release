@@ -404,6 +404,7 @@ fn page(a: BrokerAnswer) -> SearchPage {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(c) => panic!("refused {c:?}"),
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
+        BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
     }
 }
 
@@ -412,6 +413,7 @@ fn refused(a: BrokerAnswer) -> ErrorCode {
         BrokerAnswer::Refused(c) => c,
         BrokerAnswer::Page(p) => panic!("answered {} hits", p.hits.len()),
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
+        BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
     }
 }
 

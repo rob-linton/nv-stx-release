@@ -989,6 +989,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
                 "details.policy_class",
+            )?;
+            ensure(
+                m.freshness_sequence.is_none_or(|s| s >= 1),
+                "details.freshness_sequence",
+            )?;
+            ensure(
+                m.timestamp_sha256.as_ref().is_none_or(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }),
+                "details.timestamp_sha256",
             )
         }
         Details::MgtTrustReprovisioned(m) => {

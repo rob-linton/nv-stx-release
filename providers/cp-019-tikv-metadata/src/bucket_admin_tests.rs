@@ -1938,3 +1938,8 @@ fn a_lock_enabled_bucket_is_never_suspended() {
 #[cfg(test)]
 #[path = "identity_admin_tests.rs"]
 mod identity_admin;
+
+// The folder-security unit half reuses it too (S4.7, WP-D3-07)
+#[cfg(test)]
+#[path = "folder_admin_tests.rs"]
+mod folder_admin;

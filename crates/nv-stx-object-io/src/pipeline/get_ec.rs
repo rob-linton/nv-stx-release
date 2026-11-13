@@ -30,8 +30,9 @@ use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomain
 use super::super::ec::{CoderBufs, ParityCoder};
 use super::super::engine::GetRequest;
 use super::{
-    GetError, Integrity, PlannedRead, Served, Unsupported, Window, expected_from_directory, fetch,
-    md, record_check, reported, verify_now,
+    CheckRange, GetError, Integrity, MAX_READ_WINDOW, PlannedRead, RecordCheck, Served,
+    Unsupported, VerifyError, Window, expected_from_directory, fetch, md, record_check, reported,
+    verify_now,
 };
 
 /// One member of a stripe: how to read it and what it must be.
@@ -489,7 +490,8 @@ async fn read_member<S: EncodedStore>(
 }
 
 /// A rebuilt record's window: the whole record into a lease of the window's own request, through the sealed record
-/// verifier against the directory's `payload_crc32c` (SEAM-05 INV-IO-12), then narrowed to the window's part.
+/// verifier against the directory's `payload_crc32c` (SEAM-05 INV-IO-12), then narrowed to the window's part. An S6.9
+/// piece of a whole record takes only its piece ([`serve_rebuilt_piece`]).
 fn serve_rebuilt(pool: &HostPool, win: Window, bytes: &[u8]) -> Result<Served, GetError> {
     if !win.live.load(std::sync::atomic::Ordering::Acquire) {
         return Err(GetError::Backpressure);
@@ -504,6 +506,9 @@ fn serve_rebuilt(pool: &HostPool, win: Window, bytes: &[u8]) -> Result<Served, G
     };
     if u64::try_from(bytes.len()).ok() != Some(stored) {
         return Err(report(Integrity::Stripe));
+    }
+    if win.whole.is_some() {
+        return serve_rebuilt_piece(pool, win, bytes);
     }
     // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
     let mut lease = match &win.slot {
@@ -522,26 +527,88 @@ fn serve_rebuilt(pool: &HostPool, win: Window, bytes: &[u8]) -> Result<Served, G
     let verified = lease
         .into_verified(win.expected.facts(), &check)
         .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
+    let lease = verified.narrow(win.start, win.len).map_err(|(lease, _)| {
+        lease.discard();
+        GetError::Internal
+    })?;
+    Ok(Served { lease, wire: None })
+}
+
+/// S4.12 C6: a rebuilt record's S6.9 piece. Only the piece goes into the window's lease, as a read piece does: the
+/// lease may be one of the relay's slots, which hold one read window (`MAX_READ_WINDOW`, 1 MiB) and so never the whole
+/// record of a pieced read (bind_slots admits a pieced GET for its pieces), where writing the whole record refused every
+/// rebuilt window with `RecordLargerThanSlot` (501 before the first byte, a reset after it). The whole rebuilt record is
+/// first checked against the directory's `payload_crc32c` (SEAM-05 INV-IO-12), before any of its pieces is released;
+/// the piece then goes on only as the sealed verifier's output over the piece, one block of the read window at the
+/// piece's place (pieces start on read-window boundaries and tile the record), and counts toward the record's whole
+/// check as a read piece does.
+fn serve_rebuilt_piece(pool: &HostPool, win: Window, bytes: &[u8]) -> Result<Served, GetError> {
+    let report = |k: Integrity| {
+        reported(
+            GetError::Integrity(k),
+            &win.generation,
+            Some(&win.expected.facts().record_id),
+        )
+    };
+    let Some((pieces, i)) = win.whole.as_ref() else {
+        return Err(GetError::Internal);
+    };
+    let expected = win.expected.payload_crc32c();
+    // SEAM-05 INV-IO-12: the rebuilt record is the directory's record before any piece of it goes on
+    let actual = crc32c(bytes);
+    if actual != expected {
+        return Err(report(Integrity::Record(VerifyError::Crc {
+            block: None,
+            expected,
+            actual,
+        })));
+    }
     let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
     let end = start
         .checked_add(usize::try_from(win.len).map_err(|_| GetError::Internal)?)
         .ok_or(GetError::Internal)?;
-    // S6.9: a piece of a whole record counts toward the record's whole check as a read piece does
-    if let Some((pieces, i)) = win.whole.as_ref() {
-        let piece = bytes.get(start..end).ok_or(GetError::Internal)?;
-        let failed = match pieces.record(*i, crc32c(piece)) {
-            Some(None) => Some(report(Integrity::WindowMismatch)),
-            Some(Some(actual)) if actual != win.expected.payload_crc32c() => {
-                Some(report(Integrity::WindowMismatch))
-            }
-            _ => None,
-        };
-        if let Some(e) = failed {
-            verified.discard();
-            return Err(e);
-        }
+    let piece = bytes.get(start..end).ok_or(GetError::Internal)?;
+    let block = u32::try_from(MAX_READ_WINDOW).map_err(|_| GetError::Internal)?;
+    if !win.start.is_multiple_of(MAX_READ_WINDOW) || win.len > MAX_READ_WINDOW {
+        return Err(GetError::Internal);
     }
-    let lease = verified.narrow(win.start, win.len).map_err(|(lease, _)| {
+    // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
+    let mut lease = match &win.slot {
+        Some((slots, index)) => slots
+            .grant_slot(*index, &win.ctx, win.exec)
+            .map_err(|_| GetError::Internal)?,
+        None => pool
+            .grant(&win.ctx, win.exec)
+            .map_err(|_| GetError::Backpressure)?,
+    };
+    lease
+        .write(piece)
+        .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+    let crcs = [crc32c(piece)];
+    let check = RecordCheck {
+        directory: *win.expected.facts(),
+        payload_crc32c: expected,
+        range: CheckRange::Blocks {
+            check_block_size: block,
+            first_block: win.start / MAX_READ_WINDOW,
+            block_crcs: &crcs,
+        },
+    };
+    // SEAM-05 INV-IO-12: the piece goes on only as the verifier's output
+    let verified = lease
+        .into_verified(win.expected.facts(), &check)
+        .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
+    // S6.9: the piece counts toward the record's whole check as a read piece does
+    let failed = match pieces.record(*i, crcs[0]) {
+        Some(None) => Some(report(Integrity::WindowMismatch)),
+        Some(Some(actual)) if actual != expected => Some(report(Integrity::WindowMismatch)),
+        _ => None,
+    };
+    if let Some(e) = failed {
+        verified.discard();
+        return Err(e);
+    }
+    let lease = verified.narrow(0, win.len).map_err(|(lease, _)| {
         lease.discard();
         GetError::Internal
     })?;

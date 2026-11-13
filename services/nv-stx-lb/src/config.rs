@@ -247,10 +247,69 @@ pub(crate) const fn storage_max_sessions(generic_host: bool) -> u32 {
     if generic_host { 56 } else { 40 }
 }
 
-/// D9-4c PILOT: the most storage sessions the lb's exec path opens, and its default ([`max_exec_sessions`] of this
-/// build's profile; storage accepts [`STORAGE_MAX_SESSIONS`]). A product build always opens this many (S1.23: the
-/// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
+/// D9-4c PILOT: the most storage sessions the lb's exec path opens ([`max_exec_sessions`] of this build's profile;
+/// storage accepts [`STORAGE_MAX_SESSIONS`]): the bed's `exec_sessions` key's ceiling (S1.23: a bed tunable, not a
+/// SEAM-19 key). The pool a start opens without that key is [`default_exec_sessions`].
 pub(crate) const MAX_EXEC_SESSIONS: u32 = max_exec_sessions(GENERIC_HOST);
+
+/// q114's size class ("48 on big hosts only"): the host the 48-session evidence measured, aisf2, an i8ge.24xlarge
+/// (96 vCPU, 768 GiB). A host at or above both bounds is "big"; 700 GiB leaves room for the memory the kernel and
+/// firmware keep out of `MemTotal` on a 768 GiB host.
+pub(crate) const BIG_HOST_MIN_CPUS: usize = 96;
+/// `MemTotal` in KiB at or above which a host is big (with [`BIG_HOST_MIN_CPUS`]).
+pub(crate) const BIG_HOST_MIN_MEM_KIB: u64 = 700 * 1024 * 1024;
+
+/// Whether a host of `cpus` usable CPUs and `mem_kib` KiB of `MemTotal` is in q114's big size class. Pure.
+pub(crate) const fn host_is_big(cpus: usize, mem_kib: u64) -> bool {
+    cpus >= BIG_HOST_MIN_CPUS && mem_kib >= BIG_HOST_MIN_MEM_KIB
+}
+
+/// The exec pool a start opens without the bed's `exec_sessions` key: 48 only on a generic host of q114's big size
+/// class, 32 on every smaller generic host and always on the card (whose build never has the `generic` feature).
+pub(crate) const fn exec_sessions_default(generic_host: bool, big_host: bool) -> u32 {
+    if generic_host && big_host {
+        max_exec_sessions(true)
+    } else {
+        max_exec_sessions(false)
+    }
+}
+
+/// This host's size, read once at start: the CPUs this process may use (`available_parallelism`: affinity and cgroup
+/// quota) and `/proc/meminfo`'s `MemTotal`. A value that cannot be read counts as small (0), so an unreadable host
+/// never gets the larger pool.
+fn host_size() -> (usize, u64) {
+    let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.trim().strip_suffix("kB"))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    (cpus, mem_kib)
+}
+
+/// [`exec_sessions_default`] for this build on this host, read once (the first start that needs it); the decision is
+/// logged with the values it read.
+pub(crate) fn default_exec_sessions() -> u32 {
+    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let (cpus, mem_kib) = host_size();
+        let big = host_is_big(cpus, mem_kib);
+        let n = exec_sessions_default(GENERIC_HOST, big);
+        tracing::info!(
+            generic_host = GENERIC_HOST,
+            cpus,
+            mem_kib,
+            big_host = big,
+            exec_sessions = n,
+            "q114: exec pool by host size class"
+        );
+        n
+    })
+}
 
 // SEAM-08 INV-RPC-16: storage holds at most this many sessions (nv-stx-storage `acceptor::MAX_SESSIONS`) and closes a
 // further connection at once, with no wire signal; every lb that dials it shares them
@@ -649,8 +708,9 @@ pub(crate) struct LbConfig {
     pub(crate) catalog: Option<CatalogConfig>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
     pub(crate) topology: Topology,
-    /// D9-4c PILOT: the exec path's storage sessions per target (the bed's `exec_sessions`, 1..=32, default 32; a
-    /// product build's is [`MAX_EXEC_SESSIONS`]), at most [`exec_sessions_for`] `lbs_per_storage`: the smaller wins.
+    /// D9-4c PILOT: the exec path's storage sessions per target (the bed's `exec_sessions`, 1..=[`MAX_EXEC_SESSIONS`],
+    /// default [`default_exec_sessions`]; a product build's is that default), at most [`exec_sessions_for`]
+    /// `lbs_per_storage`: the smaller wins.
     pub(crate) exec_sessions: u32,
     /// S6.29-AIS-L1 option C: whether a single-shot PutObject prefers the lb's own node (the `put_local_preference`
     /// key, every build, default off).
@@ -989,7 +1049,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(feature = "bed-file-identity")]
     let exec_sessions = match v.exec_sessions {
-        None => MAX_EXEC_SESSIONS,
+        None => default_exec_sessions(),
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", EXEC_SESSIONS_RANGE)),
     };
@@ -1015,7 +1075,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
     };
     #[cfg(not(feature = "bed-file-identity"))]
-    let exec_sessions = MAX_EXEC_SESSIONS;
+    let exec_sessions = default_exec_sessions();
     // S6.29-AIS-L1 option C: off unless the file turns it on (measure first)
     let put_local_preference = v.put_local_preference.unwrap_or(false);
     // SEAM-08 INV-RPC-16: every lb on one storage within its share of storage's sessions, or the last to start is
