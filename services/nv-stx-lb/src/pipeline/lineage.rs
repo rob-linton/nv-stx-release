@@ -105,6 +105,27 @@ fn over_bucket_cap(sources: &[LineageSource]) -> bool {
     false
 }
 
+/// The most distinct (source bucket, folder chain) policy evaluations one guard call makes (SEAM-05 owner's ruling, 13
+/// November 2026, the M1 bound): each costs at most `authz::POLICY_READS` reads, so a derived read is bounded at 16 × 4.
+pub(super) const MAX_LINEAGE_POLICY_READS: usize = 16;
+
+/// Whether `sources` need more than [`MAX_LINEAGE_POLICY_READS`] distinct (bucket, folder chain) evaluations: the same
+/// slot key `source_readable` caches on (a bounded scan of at most 64 sources).
+fn over_read_cap(sources: &[LineageSource]) -> bool {
+    let mut seen: Vec<ReadSlot> = Vec::with_capacity(MAX_LINEAGE_POLICY_READS);
+    for s in sources {
+        let (_, too_long) = authz::folder_chain_of(&s.key);
+        let slot: ReadSlot = (s.bucket, folder_of(&s.key).to_vec(), too_long);
+        if !seen.contains(&slot) {
+            if seen.len() == MAX_LINEAGE_POLICY_READS {
+                return true;
+            }
+            seen.push(slot);
+        }
+    }
+    false
+}
+
 /// The longest candidate folder of `key` (through its last `/` that is not the key's own last byte; empty for none):
 /// with the key's `too_long`, it fixes the folder chain a policy read sends ([`authz::folder_chain_of`]), so two sources
 /// with equal values here send the same read.
@@ -158,6 +179,18 @@ impl<C: MonotonicClock> Pipeline<C> {
                 err.code = ext::EXT_LINEAGE_DENIED.name(),
                 reason = "source buckets over the cap",
                 cap = MAX_LINEAGE_SOURCE_BUCKETS,
+                "lineage: a derived version's read refused"
+            );
+            return Err(denied());
+        }
+        // (SEAM-05 owner's ruling, 13 November 2026: the M1 bound) at most MAX_LINEAGE_POLICY_READS distinct
+        // (bucket, folder chain) evaluations per guard call, so a derived read costs a bounded number of policy reads
+        // whatever its sources' folders; over it is refused before any source is read
+        if over_read_cap(&plan.lineage_sources) {
+            tracing::info!(
+                err.code = ext::EXT_LINEAGE_DENIED.name(),
+                reason = "source policy reads over the cap",
+                cap = MAX_LINEAGE_POLICY_READS,
                 "lineage: a derived version's read refused"
             );
             return Err(denied());

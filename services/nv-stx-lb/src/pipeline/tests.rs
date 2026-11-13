@@ -12715,6 +12715,37 @@ fn s35_b_nine_source_buckets_are_refused_and_eight_are_evaluated() {
     );
 }
 
+/// The M1 bound across folders (SEAM-05 owner's ruling, 13 November 2026): ALLOW at 16 distinct (bucket, folder chain)
+/// evaluations, each read once; DENY at 17, refused 403 `EXT_LINEAGE_DENIED` before any source's policy read, however
+/// few buckets they span.
+#[test]
+fn s35_b_seventeen_source_folders_are_refused_and_sixteen_are_evaluated() {
+    assert_eq!(super::lineage::MAX_LINEAGE_POLICY_READS, 16);
+    let folders = |n: usize| {
+        lineage_world(
+            (0..n)
+                .map(|i| lineage_source(b"own", &format!("f{i}/a.jpg"), None))
+                .collect(),
+        )
+    };
+    let (a, one_source) = lineage_head_reads("lin4-fold-1", folders(1));
+    assert_head_served(&a, "ALLOW one folder");
+    let (a, sixteen) = lineage_head_reads("lin4-fold-16", folders(16));
+    assert_head_served(&a, "ALLOW 16 folders in one bucket");
+    assert_eq!(
+        sixteen,
+        one_source + 2 * 15,
+        "each of the 16 folders read once"
+    );
+    let (a, seventeen) = lineage_head_reads("lin4-fold-17", folders(17));
+    assert_lineage_denied_quietly(&a, "17 source folders");
+    assert_eq!(
+        seventeen,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
+}
+
 /// GetObjectTagging reads the version: ALLOW with readable sources (200, its TagSet), DENY with an unreadable one or
 /// none (403, no TagSet, no source named).
 #[test]
