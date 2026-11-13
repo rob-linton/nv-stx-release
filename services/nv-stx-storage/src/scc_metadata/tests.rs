@@ -283,12 +283,12 @@ fn session_order_is_enforced() {
     assert!(matches!(s.on_packet(&[0xff, 0xff]), Next::Close(_)));
     // Deny: a Hello of another protocol major.
     let mut s = Session::new(&l, &h);
-    let h2 = Hello {
+    let major_two = Hello {
         protocol_major: 2,
         protocol_minor: 0,
     };
     assert!(matches!(
-        s.on_packet(&packet(ScBody::Hello(h2))),
+        s.on_packet(&packet(ScBody::Hello(major_two))),
         Next::Close(_)
     ));
     assert_eq!(h.count(), 0);
