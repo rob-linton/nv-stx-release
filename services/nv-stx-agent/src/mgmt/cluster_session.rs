@@ -160,6 +160,18 @@ impl SupervisorStorageScc {
             launch: Mutex::new(None),
         }
     }
+
+    /// A test's launch: the storage role behind `dial` was started with `token`.
+    #[cfg(test)]
+    pub(crate) fn launched(
+        token: InstanceToken,
+        dial: impl Fn() -> std::io::Result<Box<dyn SccTransport + Send>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            dial: Box::new(dial),
+            launch: Mutex::new(Some(Arc::new(token))),
+        }
+    }
 }
 
 impl StorageScc for SupervisorStorageScc {
