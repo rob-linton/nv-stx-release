@@ -108,6 +108,8 @@ pub(crate) enum Call {
     StartSocket(&'static InterimProviderUnit),
     StopSocket(&'static InterimProviderUnit),
     StopService(&'static InterimProviderUnit),
+    /// Restarts the service only if it runs (systemd's `try-restart`): a Start whose service drop-in changed.
+    TryRestartService(&'static InterimProviderUnit),
 }
 
 impl Call {
@@ -118,6 +120,7 @@ impl Call {
             Self::StartSocket(u) => vec![SYSTEMCTL, "start", u.socket],
             Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
             Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
+            Self::TryRestartService(u) => vec![SYSTEMCTL, "try-restart", u.service],
         }
     }
 }
@@ -899,6 +902,23 @@ fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
     queue::write_atomic(&dir, DROPIN, text.as_bytes(), 0o644, None)
 }
 
+/// Reads the current `<unit>.d/50-nv-stx.conf`, or `None` when there is none yet.
+fn read_dropin(h: &Host, unit: &str) -> Result<Option<Vec<u8>>, Refusal> {
+    const MAX: u64 = 64 * 1024;
+    let units = unit_dir(h)?;
+    let rel = format!("{unit}.d/{DROPIN}");
+    let fd = match fsview::open_file(&units, &rel) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(errno(&rel, e)),
+    };
+    let bytes = fsview::read_bounded(fd, MAX).map_err(|e| errno(&rel, e))?;
+    if bytes.len() as u64 > MAX {
+        return Err(Refusal::refused(format!("{rel} is over {MAX} bytes")));
+    }
+    Ok(Some(bytes))
+}
+
 fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
     match s? {
         ChildStatus::Exited(0) => Ok(()),
@@ -920,14 +940,31 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             group,
         } => {
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
+            let service = service_dropin(unit, release, *host_uid, user, group);
+            // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
+            // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
+            // drop-in unchanged (a socket repair) never bounces a running provider.
+            let changed = match read_dropin(h, unit.service) {
+                Ok(Some(old)) => old != service.as_bytes(),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = unit.service,
+                        f.detail = %e.detail, "drain-queue: the service drop-in cannot be read; Start treats it as changed");
+                    true
+                }
+            };
             write_dropin(h, unit.socket, &socket_dropin(unit))?;
-            write_dropin(
-                h,
-                unit.service,
-                &service_dropin(unit, release, *host_uid, user, group),
-            )?;
+            write_dropin(h, unit.service, &service)?;
             ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
             ran(sys.run(Call::StartSocket(unit)), Call::StartSocket(unit))?;
+            if changed {
+                let call = Call::TryRestartService(unit);
+                ran(sys.run(call), call)?;
+                return Ok(format!(
+                    "{} started for release {release}; {} restarted if it was running (its drop-in changed)",
+                    unit.socket, unit.service
+                ));
+            }
             Ok(format!("{} started for release {release}", unit.socket))
         }
         Plan::Stop(unit) => {

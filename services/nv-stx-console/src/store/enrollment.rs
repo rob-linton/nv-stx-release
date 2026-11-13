@@ -1001,12 +1001,13 @@ pub(crate) struct DeviceRollout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staged_unix_ms: Option<u64>,
     /// `core_upgrade`: the card's `CoreUpgrade` operation, `op_…` (canonical text only), once `POST S/upgrades`
-    /// answered it (SEAM-17 §3.15, OD-MGT-18).
+    /// answered it (SEAM-17 §3.15, OD-MGT-18). `service_upgrade` (S1.10 slice 2): the card's `service_upgrade`
+    /// operation, once `POST S/service-upgrades` answered it (SEAM-17 §3.12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) upgrade_id: Option<String>,
-    /// `core_upgrade`: whether the card accepted `POST S/upgrades/{id}/start`, or its answer was lost after it was
-    /// sent (the card's record then decides; the start is replayed under the same key only while the record is
-    /// `planned`).
+    /// `core_upgrade` (`service_upgrade` alike, on `S/service-upgrades`): whether the card accepted
+    /// `POST S/upgrades/{id}/start`, or its answer was lost after it was sent (the card's record then decides; the
+    /// start is replayed under the same key only while the record is `planned`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) upgrade_started: bool,
     /// `core_upgrade`: the loaded core digest the card reported after its restart (`sha256:…`), once read.
@@ -1025,7 +1026,8 @@ pub(crate) struct DeviceRollout {
     /// `install`, `update`: the installation generation the card reported active (`n + 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) effective_generation: Option<u64>,
-    /// The warning codes the card's installation answer carried (SEAM-23 INV-CON-50: copied, never acknowledged).
+    /// The warning codes the card's installation (or service-upgrade) answer carried (SEAM-23 INV-CON-50: copied, never
+    /// acknowledged).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) warnings: Vec<String>,
 }

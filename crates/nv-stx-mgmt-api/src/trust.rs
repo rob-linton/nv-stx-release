@@ -12,6 +12,14 @@ use crate::meta::{AuthorityScopeWire, Rfc3339Millis};
 /// `GET /v1/system/trust` (`system.trust.get`).
 pub const TRUST_PATH: &str = "/v1/system/trust";
 
+/// The `PUT /v1/system/trust` request header carrying the trust-root-signed timestamp envelope
+/// (`application/vnd.nv-stx.trust-timestamp.v1+json`) as unpadded base64url of its JSON bytes (finding F3 of #2150):
+/// required whenever the body's `freshness` block differs from the stored policy's. The body stays the bare policy.
+pub const TRUST_TIMESTAMP_HEADER: &str = "X-Nv-Stx-Trust-Timestamp";
+
+/// The largest [`TRUST_TIMESTAMP_HEADER`] value taken, in bytes, before any base64 or JSON work.
+pub const MAX_TRUST_TIMESTAMP_HEADER_BYTES: usize = 16 * 1024;
+
 /// `unavailable_reason` when the node has no admissible policy (none provisioned, or an operator file that is
 /// unreadable, unparseable or inadmissible: verification fails closed and so does the view).
 pub const NO_ADMISSIBLE_POLICY: &str = "no_admissible_policy";
