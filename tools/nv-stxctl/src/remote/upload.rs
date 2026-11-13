@@ -18,14 +18,14 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::digest::{Context, SHA256, digest};
 use nv_stx_errors::map::cli::{EXIT_ACCEPTED, exit_code};
 use nv_stx_errors::{Effect, mgt, registry};
 use nv_stx_identity::tls::mgmt::MgmtPin;
 use nv_stx_mgmt_api::health::RequestError;
 use nv_stx_mgmt_api::package::{
-    MAX_TOTAL_SIZE, ReleaseIdentity, UploadClient, UploadReservation, UploadSession, UploadState,
-    complete_idempotency_key, missing_chunks, reserve_idempotency_key,
+    MAX_TOTAL_SIZE, ReleaseIdentity, UploadBytes, UploadClient, UploadReservation, UploadSession,
+    UploadState, complete_idempotency_key, missing_chunks, reserve_idempotency_key,
 };
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 
@@ -79,6 +79,23 @@ const CHUNK_CAP: u32 = 8 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a `completing` session is waited for.
 pub(crate) const POLL_CAP: Duration = Duration::from_secs(300);
+
+/// SHA-256 of the first `total` bytes of `file`, which must be exactly that long; `None` if it cannot be read.
+fn stream_sha256(file: &File, total: u64) -> Option<[u8; 32]> {
+    let mut ctx = Context::new(&SHA256);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0u64;
+    while at < total {
+        let n = usize::try_from((total - at).min(1 << 20)).ok()?;
+        let piece = buf.get_mut(..n)?;
+        file.read_exact_at(piece, at).ok()?;
+        ctx.update(piece);
+        at += u64::try_from(n).ok()?;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    Some(out)
+}
 
 /// SHA-256 of `b`.
 fn sha256(b: &[u8]) -> [u8; 32] {
@@ -277,6 +294,16 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
     fn go(&mut self, file: &File, want: &UploadReservation, resume: Option<&str>) -> Step<u8> {
         let digest = want.expected_digest;
         let total = want.total_size;
+        // S4.26 F1: the keys bind these very bytes, not only the artifact digest the signed and unsigned builds share
+        let Some(stream) = stream_sha256(file, total) else {
+            let _ = writeln!(self.err, "nv-stxctl: cannot read the artifact");
+            return Err(EXIT_USAGE);
+        };
+        let bytes = UploadBytes {
+            digest: &digest,
+            total_size: total,
+            stream_sha256: &stream,
+        };
         let (mut session, mut body) = match resume {
             Some(id) => {
                 let req = self.built(self.client.session(id))?;
@@ -294,11 +321,10 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
             }
             None => {
                 let json = serde_json::to_string(want).map_err(|_| EXIT_INTERNAL)?;
-                // SEAM-20 INV-ERR-14: the key is the artifact's, so a retried run replays the same reservation
-                let req = self.built(
-                    self.client
-                        .reserve(&reserve_idempotency_key(&digest), &json),
-                )?;
+                // SEAM-20 INV-ERR-14: the key is these bytes', so a retried run replays the same reservation and another
+                // build of the same artifact digest gets its own (S4.26 F1, F2)
+                let req =
+                    self.built(self.client.reserve(&reserve_idempotency_key(&bytes), &json))?;
                 self.ask(&[req.as_bytes()], true)?
             }
         };
@@ -340,10 +366,8 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
                             range.start, range.end
                         );
                     }
-                    let req = self.built(
-                        self.client
-                            .complete(&id, &complete_idempotency_key(&digest)),
-                    )?;
+                    let req =
+                        self.built(self.client.complete(&id, &complete_idempotency_key(&bytes)))?;
                     (session, body) = self.ask(&[req.as_bytes()], true)?;
                     completed = true;
                     let _ = writeln!(

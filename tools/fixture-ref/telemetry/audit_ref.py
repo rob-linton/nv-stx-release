@@ -758,7 +758,7 @@ def validate_member(name, m):
              "details.node_ids")
     elif name == "con_dev_session_operation":
         need(id16(m.get("session_id", b"")), "details.session_id")
-        need(m.get("op", 0) in range(1, 10), "details.op")
+        need(m.get("op", 0) in range(1, 12), "details.op")
         s = m.get("seq")
         need(s is None or s >= 1, "details.seq")
         need(opt_len(m.get("digest", b""), 32), "details.digest")
@@ -1994,7 +1994,7 @@ def refusals(g):
             ("dev-created-cards-ragged", "kind-con-dev-session-created", "con_dev_session_created", "node_ids",
              NODE + b"\x01"),
             ("dev-op-zero", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 0),
-            ("dev-op-ten", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 10),
+            ("dev-op-twelve", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 12),
             ("dev-op-seq-zero", "kind-con-dev-session-operation-build", "con_dev_session_operation", "seq", 0),
             ("dev-op-digest-short", "kind-con-dev-session-operation-core-bootstrap", "con_dev_session_operation",
              "digest", b"\x01" * 31),

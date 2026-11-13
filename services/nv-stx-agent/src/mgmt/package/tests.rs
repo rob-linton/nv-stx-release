@@ -4044,7 +4044,8 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
 #[test]
 fn the_cli_requests_drive_an_upload_through_the_router() {
     use nv_stx_mgmt_api::package::{
-        UploadClient, complete_idempotency_key, missing_chunks, reserve_idempotency_key,
+        UploadBytes, UploadClient, complete_idempotency_key, missing_chunks,
+        reserve_idempotency_key,
     };
     let bed = cfg!(feature = "bed-probe-root");
     let (facts, name, digest) = if bed {
@@ -4058,6 +4059,14 @@ fn the_cli_requests_drive_an_upload_through_the_router() {
     let artifact = fixture(name);
     let total = artifact.len() as u64;
     let digest = ArtifactDigest::from_str(digest).unwrap();
+    let mut stream = [0u8; 32];
+    stream
+        .copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &artifact).as_ref());
+    let bytes = UploadBytes {
+        digest: &digest,
+        total_size: total,
+        stream_sha256: &stream,
+    };
     let c = UploadClient {
         host_header: "node:7443",
         bearer: Some(&admin),
@@ -4082,7 +4091,7 @@ fn the_cli_requests_drive_an_upload_through_the_router() {
         expires_in_s: None,
     })
     .unwrap();
-    let key = reserve_idempotency_key(&digest);
+    let key = reserve_idempotency_key(&bytes);
     let (s, b) = send(c.reserve(&key, &reservation).unwrap(), b"");
     assert_eq!(s, 201, "{b}");
     let open = session(&b);
@@ -4131,7 +4140,7 @@ fn the_cli_requests_drive_an_upload_through_the_router() {
     );
 
     let (s, b) = send(
-        c.complete(&id, &complete_idempotency_key(&digest)).unwrap(),
+        c.complete(&id, &complete_idempotency_key(&bytes)).unwrap(),
         b"",
     );
     assert_eq!(s, 202, "{b}");
