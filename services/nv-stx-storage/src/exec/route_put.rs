@@ -944,6 +944,10 @@ where
         a.lb,
         Timeouts::default(),
         &limits,
+        // q79 C8b: a part over one page is admitted only with chained one-sync on (OFF until C10)
+        a.bench
+            .as_ref()
+            .is_some_and(|b| b.ack.one_sync() && b.ack.chained()),
         entropy,
         Instant::now(),
     )?;

@@ -762,6 +762,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         peer: proto::InstanceRef,
         timeouts: Timeouts,
         limits: &EngineLimits,
+        parts_chained: bool,
         mut entropy: E,
         at: Instant,
     ) -> Result<Self, PutRefused> {
@@ -836,10 +837,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
         // here before any byte rather than at its commit
+        // q79 C8b: unless `parts_chained` (`object_meta_one_sync_chained`, OFF until C10): a part of more than one page is
+        // then held as a chain (`defer_for_bench`) or, when it cannot be held, staged as C7's leaf pages (two syncs)
         let one_page = limits
             .record_size
             .saturating_mul(u64::from(limits.max_inline_records));
-        if part.is_some() && declared_len > one_page {
+        if part.is_some() && declared_len > one_page && !parts_chained {
             return Err(engine(code(err::ERR_UNSUPPORTED)));
         }
         let minted = |e: DomainError| engine(NvStxError::from(e));
@@ -1929,7 +1932,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // q79 C7: a part of more than one page's records is staged as leaf pages of its own manifest, each under its own
         // kernel-minted commit identity
         let mut leaves = Vec::new();
-        if self.part.is_some() {
+        // q79 C8b: a chained part's leaves are its chain's chunk commits (its link records name them), so a crash after
+        // a leaf resumes under the identities its carrier's chain carries
+        if self.part.is_some() && !self.chain_ids.is_empty() {
+            if self.chain_ids.len() != chunk_count(records) {
+                let r = internal(PutCheck::Engine);
+                return PutAnswer::Refused(self.abandon(r));
+            }
+            leaves.extend(self.chain_ids.iter().map(|c| c.commit_id));
+        } else if self.part.is_some() {
             for _ in 0..chunk_count(records) {
                 match ids::mint::<Storage, CommitKind>(&mut self.entropy) {
                     Ok(c) => leaves.push(c),
@@ -2680,11 +2691,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // q79 C4 (design note S6.19-q79-design-chunked): a stream-lane body of more than 16 records is held as a chain
         // (its link records written as its chunks complete, its final record held), its chunk identities minted here,
         // at admit; its v6 value lists only the final chunk's earlier records, plus the chain section
+        // q79 C8b: an UploadPart too (its v6 value with the part section); its chunk commits become its leaves
         let planned = earlier.saturating_add(1);
         let chunks = chunk_count(planned);
         if !self.deferring
             && chained
-            && self.part.is_none()
             && chunks > 0
             && matches!(self.req.conditional, PutCondition::None)
             && raw

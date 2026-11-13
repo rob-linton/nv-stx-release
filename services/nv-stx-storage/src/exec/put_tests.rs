@@ -720,6 +720,7 @@ fn accept_limits<'s>(
         lb_peer(),
         Timeouts::default(),
         limits,
+        false,
         entropy,
         fx.at(1),
     )
@@ -1701,6 +1702,7 @@ fn open_chunked<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
             // the record path (B4's inline bodies are proven in object-io and `put_abc_inline_*`)
             inline_max: 0,
         },
+        false,
         Seq(0xC1),
         fx.at(1),
     )
@@ -11448,6 +11450,120 @@ mod bed_rerun {
                 send(&fx, &mut put, b"abc");
                 assert!(!put.early_eligible(), "one-sync off: a part is never early");
             }
+
+            /// q79 C8b DENY: with `object_meta_one_sync_chained` off (its default until C10) an UploadPart of more than
+            /// one page (40 16-byte records) is refused at accept with `ERR_UNSUPPORTED`, before any byte. ALLOW: with it
+            /// on, the same part is held as a chain (3 chunks) and answered `PartStaged` one-sync: its carrier's
+            /// OBJECT_META is v6 with the part section, and its job carries the part, the chain's admit identities and a
+            /// staged event ID (so its background commit stages the chain's chunk commits as the part's leaves, kind 9).
+            #[test]
+            fn c8b_a_part_over_one_page_is_held_as_a_chain_only_with_the_chained_key() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_metadata::records::multipart::UploadState;
+                const LEN: usize = 640;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                bed_view::with_upload(&mut store, UploadState::Initiated, 0);
+                let reads = ExecReads::new(store, &stand_ins);
+                let admit = |fx: &mut Fx| {
+                    let g = reserve_write(fx, A, 1);
+                    admitted(fx.admit(
+                        &part_with(A, "token-part-stage-a", Some(LEN as u64), g),
+                        fx.at(1),
+                    ))
+                };
+                // DENY: the key off
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let a = admit(&mut fx);
+                let r = PutExec::accept(
+                    &fx.s,
+                    a,
+                    &data,
+                    store_scope(),
+                    lb_peer(),
+                    Timeouts::default(),
+                    &limits,
+                    false,
+                    Seq(0xC1),
+                    fx.at(1),
+                )
+                .unwrap_err();
+                assert_eq!(r.error.code(), err::ERR_UNSUPPORTED);
+                assert!(data.written.lock().unwrap().is_empty(), "nothing written");
+                // ALLOW: the key on
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let a = admit(&mut fx);
+                let mut put = PutExec::accept(
+                    &fx.s,
+                    a,
+                    &data,
+                    store_scope(),
+                    lb_peer(),
+                    Timeouts::default(),
+                    &limits,
+                    true,
+                    Seq(0xC1),
+                    fx.at(1),
+                )
+                .unwrap();
+                assert!(put.defer_for_bench(false, true), "held as a chain");
+                send_windows(&fx, &mut put, &[&body]);
+                assert!(put.early_eligible());
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &p,
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Acked(c, job) => {
+                        assert!(
+                            matches!(
+                                c.outcome.as_ref().and_then(|o| o.kind.as_ref()),
+                                Some(px::outcome::Kind::PartStaged(_))
+                            ),
+                            "{c:?}"
+                        );
+                        let part = job.part.as_ref().expect("a part job");
+                        assert_eq!(part.part_number, 2);
+                        assert_eq!(job.chunks.len(), 3, "the chain's admit identities");
+                        assert!(job.staged_event_id.is_some(), "a staged event ID");
+                        assert_eq!(job.ready.receipts().len(), 40);
+                    }
+                    other => panic!("not answered: {other:?}"),
+                }
+                assert_eq!(
+                    data.written.lock().unwrap().len(),
+                    40,
+                    "every record written"
+                );
+                let metas = data.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "one carrier");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert_eq!(m.chain.expect("a v6 carrier").chunks, 3);
+                assert_eq!(m.part.expect("the part section").part_number, 2);
+            }
         }
     }
 }
@@ -11705,6 +11821,7 @@ fn deny_an_entropy_failure_writes_nothing() {
         lb_peer(),
         Timeouts::default(),
         &EngineLimits::DEFAULT,
+        false,
         Dry,
         fx.at(1),
     )
@@ -12463,6 +12580,7 @@ fn a_client_put_into_the_plugin_metadata_namespace_is_refused_without_a_gate() {
             lb_peer(),
             Timeouts::default(),
             &RECORD_PATH,
+            false,
             Seq(0xC1),
             fx.at(1),
         )
