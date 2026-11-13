@@ -147,7 +147,8 @@ pub struct PublishRequest<'a> {
     pub outbox_event_id: OutboxEventId,
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event an unversioned overwrite (or a Suspended bucket's PUT
     /// replacing the previous null version) writes with its version (SEAM-02 0x0022), kernel-minted by the caller;
-    /// unused when nothing is superseded.
+    /// unused when nothing is superseded. A part commit, which commits no version, uses it for a re-upload's
+    /// `PartReplaced` handoff (q79 C8a).
     pub handoff_event_id: OutboxEventId,
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` event the first chunk-staging transaction of a chunked PUT writes,
     /// kernel-minted by the caller: required exactly when [`PublishRequest::chunks`] is not empty (`ERR_INTERNAL`
