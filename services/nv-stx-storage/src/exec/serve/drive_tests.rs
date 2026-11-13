@@ -1028,7 +1028,7 @@ async fn e2_case(
     fault: E2Fault,
     body: &[u8],
 ) -> (bool, bool, bool, E2Left) {
-    e2_case_with(case, rs, step, fault, body, None).await
+    e2_case_with(case, rs, step, fault, body, None, false).await
 }
 
 /// [`e2_case`], with the body held as a chain under `chunks` (q79 C6: OBJECT_META v6, every chunk's link record written
@@ -1041,9 +1041,12 @@ async fn e2_case_with(
     fault: E2Fault,
     body: &[u8],
     chunks: Option<Vec<nv_stx_object_io::pipeline::publication::ChunkIds>>,
+    part: bool,
 ) -> (bool, bool, bool, E2Left) {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    use nv_stx_format::object_meta::{MetaAudit, MetaChain, MetaEarlierRecord, ObjectMetaV1};
+    use nv_stx_format::object_meta::{
+        MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
+    };
     let chained = chunks.is_some();
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let [hi, lo] = case.to_be_bytes();
@@ -1169,7 +1172,13 @@ async fn e2_case_with(
                     request_id: [0x25; 16],
                     audit_event_id: [0x26; 16],
                 }),
-                part: None,
+                // q79 C8b: an UploadPart's v6 carrier (the chain writer is the same)
+                part: part.then(|| MetaPart {
+                    upload_id: [0x55; 16],
+                    part_number: 3,
+                    checksum_alg: 0,
+                    checksum: Vec::new(),
+                }),
                 complete: None,
                 earlier,
                 chain: chain.map(|c| MetaChain {
@@ -1222,6 +1231,7 @@ async fn e2_case_with(
         .map(|((st, _), p)| (st, p.allocations.as_slice()))
         .collect();
     assert_eq!(m.chain.is_some(), chained, "case {case}");
+    assert_eq!(m.part.is_some(), part, "case {case}: the part section");
     let earlier = match &m.chain {
         // the replay's own chain walk: every link record and every chunk's earlier records, each checked
         Some(chain) => {
@@ -1354,6 +1364,23 @@ async fn q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_wh
 #[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn q79_c6_every_chunk_boundary_of_a_chained_8_mib_put_leaves_it_whole_or_absent() {
+    e2_chained_sweep(1000, false).await;
+}
+
+/// q79 C8b (design note 2, C8's E2): the same chained 8 MiB body as
+/// [`q79_c6_every_chunk_boundary_of_a_chained_8_mib_put_leaves_it_whole_or_absent`] held as a chained one-sync
+/// UploadPart (its v6 carrier carries the part section): a fault at every chunk boundary leaves it whole or absent, never
+/// short, an answered part always whole, one that failed before its carrier always absent.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c8b_every_chunk_boundary_of_a_chained_8_mib_part_leaves_it_whole_or_absent() {
+    // case numbers past the chained PUT's, so no two cases share a pool directory
+    e2_chained_sweep(2000, true).await;
+}
+
+/// The chained E2 sweep (q79 C6, and C8b's part with `part`): the clean case, then every fault before every step.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+async fn e2_chained_sweep(first_case: u16, part: bool) {
     use nv_stx_object_io::pipeline::publication::ChunkIds;
     /// `hashlib.sha256(bytes(((i % 251) ^ (i >> 20)) & 0xff for i in range(8 << 20)))`
     const SHA_ALL: &str = "b4099d13545ce6a46251ef46fb9a206b67734f89bd9ef224cc373315a2314e08";
@@ -1380,16 +1407,16 @@ async fn q79_c6_every_chunk_boundary_of_a_chained_8_mib_put_leaves_it_whole_or_a
         E2Fault::Crash,
     ];
     // case numbers past the 8 MiB test's, so no two cases share a pool directory
-    let mut case = 1000u16;
+    let mut case = first_case;
     let (answered, _, _, left) =
-        e2_case_with(case, rs, 10, E2Fault::Crash, &body, Some(ids())).await;
+        e2_case_with(case, rs, 10, E2Fault::Crash, &body, Some(ids()), part).await;
     assert!(answered && left == E2Left::Whole, "the clean chained PUT");
     let (mut synced, mut torn, mut absent, mut whole, mut unknown) = (0, 0, 0, 0, 0);
     for step in 0..10 {
         for fault in faults {
             case += 1;
             let (answered, failed_early, fired, left) =
-                e2_case_with(case, rs, step, fault, &body, Some(ids())).await;
+                e2_case_with(case, rs, step, fault, &body, Some(ids()), part).await;
             let at = format!("case {case}: chained, {fault:?} before step {step}");
             if answered {
                 assert_eq!(left, E2Left::Whole, "{at}: an answered PUT is whole");

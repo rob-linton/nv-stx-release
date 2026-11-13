@@ -627,8 +627,16 @@ pub(crate) struct GivenUp(
     std::sync::Mutex<GivenUpChunks>,
 );
 
-/// q79 C5: a given-up chained PUT's commit → its staging lease and chunk manifests, in chunk order.
-type GivenUpChunks = HashMap<CommitId, (nv_stx_types::id::StagingLeaseId, Vec<ManifestId>)>;
+/// q79 C5: a given-up chained PUT's commit → its staging lease and chunk manifests, in chunk order. q79 C8b: a chained
+/// part's → its lease, its one manifest and its part.
+type GivenUpChunks = HashMap<
+    CommitId,
+    (
+        nv_stx_types::id::StagingLeaseId,
+        Vec<ManifestId>,
+        Option<nv_stx_object_io::pipeline::gc_handoff::AnsweredPart>,
+    ),
+>;
 
 /// (bucket, key bytes) → the key's given-up `(CommitId, generation, upload)`s, in the order noted; `upload` is a
 /// given-up Complete's (q79 C8c), whose withdrawal wakes the upload's reclaim gate.
@@ -670,11 +678,12 @@ impl GivenUp {
         commit: CommitId,
         lease: nv_stx_types::id::StagingLeaseId,
         chunks: Vec<ManifestId>,
+        part: Option<nv_stx_object_io::pipeline::gc_handoff::AnsweredPart>,
     ) {
         self.1
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(commit, (lease, chunks));
+            .insert(commit, (lease, chunks, part));
     }
 
     /// q79 C5: the noted chunks of each of `commits` that has them (the DELETE's `withdraw_chunks`, before its event
@@ -682,14 +691,19 @@ impl GivenUp {
     pub(crate) fn chunks_of(
         &self,
         commits: &[(CommitId, InternalGenerationId)],
-    ) -> Vec<(CommitId, nv_stx_types::id::StagingLeaseId, Vec<ManifestId>)> {
+    ) -> Vec<(
+        CommitId,
+        nv_stx_types::id::StagingLeaseId,
+        Vec<ManifestId>,
+        Option<nv_stx_object_io::pipeline::gc_handoff::AnsweredPart>,
+    )> {
         let m = self
             .1
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         commits
             .iter()
-            .filter_map(|(c, _)| m.get(c).map(|(l, ch)| (*c, *l, ch.clone())))
+            .filter_map(|(c, _)| m.get(c).map(|(l, ch, p)| (*c, *l, ch.clone(), *p)))
             .collect()
     }
 
@@ -1701,11 +1715,24 @@ impl ReplayPort for MdReplay<'_> {
         match self.chain(chain, &m.earlier, carrier) {
             Ok((receipts, chunks)) => {
                 if let Some(r) = receipts.first() {
-                    self.given_up.note_chunks(
-                        n.commit_id,
-                        r.staging_lease_id,
-                        chunks.iter().map(|c| c.manifest_id).collect(),
-                    );
+                    // q79 C8b: a chained part's leaves are pages of its one manifest (the final manifest ID)
+                    let part = m.part.as_ref().and_then(|p| {
+                        Some(nv_stx_object_io::pipeline::gc_handoff::AnsweredPart {
+                            upload: nv_stx_types::id::UploadId::from_bytes(p.upload_id).ok()?,
+                            part_number: u16::try_from(p.part_number).ok()?,
+                            leaves: u16::try_from(chain.chunks).ok()?,
+                        })
+                    });
+                    let manifests = match part {
+                        Some(_) => vec![n.manifest_id],
+                        None => chunks.iter().map(|c| c.manifest_id).collect(),
+                    };
+                    if m.part.is_some() && part.is_none() {
+                        // a part section that does not decode: a leak, never a loss (its first leaf's kind 9 stays)
+                        return;
+                    }
+                    self.given_up
+                        .note_chunks(n.commit_id, r.staging_lease_id, manifests, part);
                 }
             }
             // a leak, never a loss: chunk 0's own kind-6 handoff still names every chunk it staged

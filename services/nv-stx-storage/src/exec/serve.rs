@@ -2262,13 +2262,14 @@ fn answered_chunks(
     given_up
         .chunks_of(withdraw)
         .into_iter()
-        .map(|(commit, lease, chunks)| {
+        .map(|(commit, lease, chunks, part)| {
             Some(nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks {
                 commit,
                 lease,
                 chunks,
                 event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()).ok()?,
                 time_ns: now_ns,
+                part,
             })
         })
         .collect()

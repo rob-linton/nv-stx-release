@@ -951,6 +951,10 @@ enum Recheck<'a> {
     PartPages(&'a PartStagedPages),
     /// q79 C8a: as `PartPages`, for the manifest a re-upload's part row replaced.
     PartReplaced(&'a PartReplaced),
+    /// q79 C8b (lane nv-stx's SEAM-05 ruling, 13 November 2026): an answered part's own marker is terminal (Abandoned,
+    /// or Committed for this part's object), read locked, and nothing names its manifest ([`part_names_manifest`]'s
+    /// predicate: Free, so neither Named nor Held), in the flip's own transaction.
+    AnsweredPart(&'a PartStagedPages, CommitId),
 }
 
 impl<'a> Recheck<'a> {
@@ -969,7 +973,7 @@ impl<'a> Recheck<'a> {
                 bucket: c.bucket,
                 key: &c.key,
             },
-            Self::PartPages(p) => Obj {
+            Self::PartPages(p) | Self::AnsweredPart(p, _) => Obj {
                 bucket: p.bucket,
                 key: &p.key,
             },
@@ -1002,6 +1006,8 @@ impl<'a> Recheck<'a> {
             }
             Self::PartPages(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
             Self::PartReplaced(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
+            Self::AnsweredPart(p, commit) => Ok(answered_part_settled(txn, p, commit).await?
+                && part_names_manifest(txn, p.at()).await? == PartRef::Free),
         }
     }
 
@@ -1017,7 +1023,7 @@ impl<'a> Recheck<'a> {
                 generation: c.generation.as_bytes().to_vec(),
                 expires_after_ns: 0,
             },
-            Self::PartPages(p) => PublicationMarker {
+            Self::PartPages(p) | Self::AnsweredPart(p, _) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
                 bucket_id: p.bucket.as_bytes().to_vec(),
@@ -2821,6 +2827,126 @@ async fn part_pages_step<M: MetadataAuthority>(
     Ok(Step::Flipped(flipped))
 }
 
+/// q79 C8b: whether the answered part `commit`'s own marker is terminal, read locked: `Abandoned` (withdrawn), or
+/// `Committed` for this part's bucket, key and generation (an ordered part commit, whose `Stored` fate writes its part
+/// row in that same transaction, so a Committed part with no row naming its manifest was superseded or orphaned).
+/// Absent is `false`.
+async fn answered_part_settled<T: GuardedTxn>(
+    txn: &mut T,
+    p: &PartStagedPages,
+    commit: CommitId,
+) -> Result<bool, NvStxError> {
+    let m = txn
+        .get_for_update::<PublicationMarker>(&PublicationMarkerKey::Object {
+            bucket: p.bucket,
+            key: p.key.clone(),
+            commit,
+        })
+        .await?;
+    Ok(m.is_some_and(|m| {
+        m.record.outcome == MarkerOutcome::Abandoned as i32
+            || (m.record.outcome == MarkerOutcome::Committed as i32
+                && m.record.bucket_id.as_slice() == p.bucket.as_bytes()
+                && m.record.key.as_slice() == p.key.as_bytes()
+                && m.record.generation.as_slice() == p.generation.as_bytes())
+    }))
+}
+
+/// q79 C8b: kind 9 handoffs consumed as a skip, their answered part's marker not yet terminal (the writer of that
+/// marker emits its own kind 9). Process-wide.
+pub static ANSWERED_PART_SKIPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q79 C8b (lane nv-stx's SEAM-05 ruling of 13 November 2026): marks the records of the leaf pages an ANSWERED part
+/// `commit` staged `Retiring` at `now_ms` once its own marker is terminal and nothing names its manifest, both read
+/// locked in each flip transaction ([`Recheck::AnsweredPart`]). Never waits on the lease (a replay may commit an answered
+/// part after its lease is gone) and never stops the cursor on an unsettled part: a marker not yet terminal is consumed
+/// as a skip ([`ANSWERED_PART_SKIPS`]), and every writer of that marker emits its own kind 9. `None` only while a
+/// one-sync Complete of the upload is pending here or on another node (C8a (iii), C8d). Named: `Some(0)`; Held: recorded
+/// on the upload row for its gate ([`record_held_attempt`]); otherwise the rows flipped.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged leaf page (`ERR_INTERNAL`).
+pub async fn retire_answered_part_pages<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartStagedPages,
+    commit: CommitId,
+    live: &LiveLeases,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
+        return Ok(None);
+    }
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !answered_part_settled(&mut txn, p, commit).await? {
+                return Ok(None);
+            }
+            match part_names_manifest(&mut txn, p.at()).await? {
+                PartRef::Named => Ok(Some(Kept::Named)),
+                PartRef::Held => Ok(Some(Kept::Held)),
+                PartRef::Free => part_page_records(&mut txn, scope, p)
+                    .await
+                    .map(|r| Some(Kept::Free(r))),
+            }
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            None => {
+                ANSWERED_PART_SKIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    commit_id = %commit.to_text(),
+                    origin = ORIGIN,
+                    "io.reclaim: an answered part is not settled; its leaves stay (handoff skipped)"
+                );
+                return Ok(Some(0));
+            }
+            Some(Kept::Named) => return Ok(Some(0)),
+            Some(Kept::Held) => {
+                // q79 C8c: settled but held, so recorded for the upload gate (its kind 7 step: the marker is terminal)
+                let a = HeldAttempt {
+                    kind: HELD_ATTEMPT_STAGED_PAGES,
+                    part_number: u32::from(p.part_number),
+                    manifest_id: p.manifest.as_bytes().to_vec(),
+                    generation: p.generation.as_bytes().to_vec(),
+                    staging_lease: p.lease.as_bytes().to_vec(),
+                    leaves: u32::from(p.leaves),
+                    root_sha256: Vec::new(),
+                };
+                return record_held_attempt(md, scope, p.at(), a, &mut mint).await;
+            }
+            Some(Kept::Free(mut r)) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+        }
+    };
+    let flipped = flip(
+        md,
+        scope,
+        &records,
+        now_ms,
+        &mut mint,
+        Recheck::AnsweredPart(p, commit),
+    )
+    .await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a settled answered part's unreferenced staged leaf records are retiring"
+        );
+    }
+    Ok(Some(flipped))
+}
+
 /// q79 C8c: what one part-level retire step decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -3113,6 +3239,30 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 retire_answered_chunks(md, scope, &c, commit, now_ms, &mut mint)
                     .await
                     .map(Some)
+            }
+            // q79 C8b: an answered part's staged leaf pages, retired only once its own marker is terminal
+            Handoff::AnsweredPartStagedPages {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                lease,
+                leaves,
+                commit,
+            } => {
+                let p = PartStagedPages {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    lease,
+                    leaves,
+                };
+                retire_answered_part_pages(md, scope, &p, commit, live, now_ms, &mut mint).await
             }
             // q79 C8a: the manifest a part re-upload replaced
             Handoff::PartReplaced {

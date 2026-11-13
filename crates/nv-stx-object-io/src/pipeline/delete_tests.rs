@@ -2265,6 +2265,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -2290,6 +2291,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             now_ns: 1_762_000_000_000_000_001,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -2308,6 +2310,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             key: &key,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             now_ns: 1_762_000_000_000_000_000,
         },
     ))

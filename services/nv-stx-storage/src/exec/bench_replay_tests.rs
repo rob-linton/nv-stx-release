@@ -2914,6 +2914,8 @@ struct PartsMd {
     fate: nv_stx_object_io::pipeline::multipart::PartFate,
     /// (part number, checksum, unguarded) of each part commit.
     seen: std::sync::Mutex<Vec<SeenPart>>,
+    /// (leaf commits, chunks named, answered) of each part commit.
+    leaves: std::sync::Mutex<Vec<(Vec<nv_stx_types::id::CommitId>, usize, bool)>>,
 }
 
 type SeenPart = (u16, Option<Vec<u8>>, bool);
@@ -2941,6 +2943,11 @@ impl super::put::Publish for PartsMd {
             req.part_number,
             req.checksum.map(<[u8]>::to_vec),
             matches!(req.staged.put.conditional, PutCondition::None),
+        ));
+        self.leaves.lock().unwrap().push((
+            req.leaves.to_vec(),
+            req.staged.chunks.len(),
+            req.staged.answered,
         ));
         Ok((
             nv_stx_object_io::pipeline::multipart::PartOutcome {
@@ -3001,6 +3008,7 @@ fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
     let orphan = PartsMd {
         fate: PartFate::Orphaned,
         seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
     };
     let before = ORPHANED_PARTS.load(Ordering::Relaxed);
     publish_settled(&orphan, rt.handle(), &job).expect("an orphan settles");
@@ -3013,6 +3021,7 @@ fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
     let stored = PartsMd {
         fate: PartFate::Stored,
         seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
     };
     publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
     assert_eq!(stored.seen.lock().unwrap().len(), 1);
@@ -3812,6 +3821,46 @@ fn q79_c5_a_v6_carrier_whose_chain_fails_is_held_and_a_settled_one_is_not_walked
     assert_eq!((md.chain_reads.get(), n.published, n.settled), (0, 0, 1));
 }
 
+/// q79 C8b ALLOW (nv-stx ruling: the part's leaves are its chain's chunk commits): a replayed chained part (a v6
+/// part carrier, more than 16 records) commits once as its part, its leaves the chain's chunk commit IDs in chunk
+/// order, its request naming no chunk (the chunk manifests are unused) and answered (so its staging hands over kind 9);
+/// CONTRAST: a one-page part names no leaf.
+#[test]
+fn c8b_a_replayed_chained_part_commits_its_chains_chunk_commits_as_its_leaves() {
+    use super::bench_ack::publish_settled;
+    use nv_stx_format::object_meta::MetaPart;
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (mut m, r) = meta(BUCKET, b"k", 6, 100);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 4,
+        checksum_alg: 0,
+        checksum: Vec::new(),
+    });
+    let ids = vec![chunk_ids(0), chunk_ids(1), chunk_ids(2)];
+    let one_page = job_of((m.clone(), r.clone()));
+    let chained = Job {
+        chunks: ids.clone(),
+        ..job_of((m, r))
+    };
+    let md = PartsMd {
+        fate: PartFate::Stored,
+        seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
+    };
+    publish_settled(&md, rt.handle(), &chained).expect("a stored part settles");
+    publish_settled(&md, rt.handle(), &one_page).expect("a stored part settles");
+    let want: Vec<_> = ids.iter().map(|i| i.commit_id).collect();
+    assert_eq!(
+        *md.leaves.lock().unwrap(),
+        vec![(want, 0, true), (Vec::new(), 0, true)],
+        "the chain's chunk commits as leaves, no chunk named; a one-page part names none"
+    );
+}
+
 /// q79 C5 (C3b condition 2): the chunks noted for a given-up chained PUT are what its DELETE's withdrawal hands over,
 /// only for the commits it withdraws.
 #[test]
@@ -3820,10 +3869,21 @@ fn q79_c5_given_up_chunks_are_returned_only_for_the_withdrawn_commits() {
     let c1 = chunk_ids(0).commit_id;
     let c2 = chunk_ids(1).commit_id;
     let generation: nv_stx_types::id::InternalGenerationId = tid(9);
-    g.note_chunks(c1, tid(0x70), vec![chunk_ids(0).manifest_id]);
+    g.note_chunks(c1, tid(0x70), vec![chunk_ids(0).manifest_id], None);
     assert_eq!(
         g.chunks_of(&[(c1, generation), (c2, generation)]),
-        vec![(c1, tid(0x70), vec![chunk_ids(0).manifest_id])]
+        vec![(c1, tid(0x70), vec![chunk_ids(0).manifest_id], None)]
     );
     assert!(g.chunks_of(&[(c2, generation)]).is_empty());
+    // q79 C8b: a given-up chained part keeps its part, so its DELETE emits kind 9 for its one manifest
+    let part = nv_stx_object_io::pipeline::gc_handoff::AnsweredPart {
+        upload: tid(0x5E),
+        part_number: 3,
+        leaves: 2,
+    };
+    g.note_chunks(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part));
+    assert_eq!(
+        g.chunks_of(&[(c2, generation)]),
+        vec![(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part))]
+    );
 }
