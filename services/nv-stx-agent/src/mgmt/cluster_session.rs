@@ -87,7 +87,9 @@ impl KernelClock for NoKernelClock {
 pub(crate) fn cluster_now(clock: &dyn KernelClock) -> Option<u64> {
     // SEAM-14 OD-AUZ-05: cluster expiry is judged on trusted time only, never the local wall clock; until SEAM-06
     // TrustedClock this one call site reads the synchronised kernel clock's upper bound (R-A), and nothing extends,
-    // skips or treats a missing reading as "no expiry"
+    // skips or treats a missing reading as "no expiry". SEAM-01 owners' ruling (c), 13 November 2026: the agent never
+    // links nv-stx-kernel-clock (INV-WS-09, layers.toml); production has no source, so this answers 503
+    // AUZ_TIME_UNTRUSTED (refused, never forged) until TrustedClock replaces the source here
     let Some(r) = clock.read() else {
         tracing::warn!(
             clock_state = "unreadable",
