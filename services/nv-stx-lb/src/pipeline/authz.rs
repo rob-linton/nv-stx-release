@@ -31,7 +31,9 @@ use nv_stx_kernel::authority::{
     EndpointFacts, PolicyViewParts, S3AuthorityInput, S3EvidenceFacts, accept_decision,
 };
 use nv_stx_metadata::authority::{stripe_from_digest, stripe_hash_input};
-use nv_stx_metadata::lb_adapter::{GuardRead, ListedBucket, PolicyStateAnswer, ReadPolicyState};
+use nv_stx_metadata::lb_adapter::{
+    FolderChain, FolderRead, GuardRead, ListedBucket, PolicyStateAnswer, ReadPolicyState,
+};
 use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
 use nv_stx_types::context::StorageFormatVersion;
@@ -276,14 +278,17 @@ async fn read(
 }
 
 /// One attempt: read #1, the stripe, read #2, the comparison. `Ok(None)`: the bucket is absent in this namespace.
+/// `folders` (S4.7): the key's candidate folder chain, sent on read #2 only (a GetObject, a HeadObject or a copy's
+/// source read; empty for every other request, whose read set is then exactly today's).
 async fn attempt(
     meta: &MetaClient,
     header: &MetaHeader,
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
+    folders: &FolderChain,
 ) -> Result<Option<PolicyStateAnswer>, Failed> {
-    let request = |guard_keys| ReadPolicyState {
+    let request = |guard_keys, folder_chain| ReadPolicyState {
         endpoint: ev.endpoint,
         endpoint_generation: ev.endpoint_generation,
         credential: CredentialRef {
@@ -292,8 +297,15 @@ async fn attempt(
         },
         guard_keys,
         bucket: Some(bucket.to_vec()),
+        folder_chain,
     };
-    let first = read(meta, header, &request(discovery_keys(ev)), 1).await?;
+    let first = read(
+        meta,
+        header,
+        &request(discovery_keys(ev), FolderChain::default()),
+        1,
+    )
+    .await?;
     // SEAM-07 INV-S3-14: absent in this namespace, byte for byte as a bucket that exists nowhere
     let Some(found) = first.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
@@ -301,7 +313,7 @@ async fn attempt(
     // Per SEAM-14 §3.12, every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
     // write set conflicts there), so a bucket operation (LIST, no key, no write set) binds stripe 0, the one CP-019 reads
     let stripe = key.map_or(0, |k| stripe_of(&found, k));
-    let req2 = request(decision_keys(ev, found, stripe));
+    let req2 = request(decision_keys(ev, found, stripe), folders.clone());
     let second = read(meta, header, &req2, 2).await?;
     let Some(answered) = second.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
@@ -327,11 +339,12 @@ pub(crate) async fn read_policy_state(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
+    folders: &FolderChain,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {
         // SEAM-14 INV-AUZ-62 OD-AUZ-19: one retry in total, whatever its cause, never unbounded
-        match attempt(meta, header, ev, bucket, key).await {
+        match attempt(meta, header, ev, bucket, key, folders).await {
             Ok(Some(read)) => return Ok(read),
             Ok(None) => return Err(err::ERR_CONCEALED_NOT_FOUND),
             Err(Failed::Final(code)) => return Err(client_code(code)),
@@ -400,21 +413,22 @@ pub(crate) async fn read_policy_state_hinted(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
+    folders: &FolderChain,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let slot = slot_key(ev, bucket);
     let Some(id) = hints.get(&slot) else {
-        let answer = read_policy_state(meta, header, ev, bucket, key).await?;
+        let answer = read_policy_state(meta, header, ev, bucket, key, folders).await?;
         if let Some(b) = answer.bucket.as_ref() {
             hints.put(slot, b.bucket);
         }
         return Ok(answer);
     };
-    if let Some(answer) = read_known(meta, header, ev, bucket, id, key).await {
+    if let Some(answer) = read_known(meta, header, ev, bucket, id, key, folders).await {
         return Ok(answer);
     }
     tracing::debug!("the bucket hint did not hold: one full attempt");
     hints.forget(&slot);
-    match attempt(meta, header, ev, bucket, key).await {
+    match attempt(meta, header, ev, bucket, key, folders).await {
         Ok(Some(answer)) => {
             if let Some(b) = answer.bucket.as_ref() {
                 hints.put(slot, b.bucket);
@@ -436,6 +450,7 @@ async fn read_known(
     bucket: &[u8],
     id: BucketId,
     key: Option<&[u8]>,
+    folders: &FolderChain,
 ) -> Option<PolicyStateAnswer> {
     let stripe = key.map_or(0, |k| stripe_of(&id, k));
     let req = ReadPolicyState {
@@ -447,6 +462,7 @@ async fn read_known(
         },
         guard_keys: decision_keys(ev, id, stripe),
         bucket: Some(bucket.to_vec()),
+        folder_chain: folders.clone(),
     };
     // SEAM-14 INV-AUZ-29: the known ID decides nothing; only an answer naming that bucket is read #2's answer
     read(meta, header, &req, 2)
@@ -667,7 +683,9 @@ impl PolicyCache {
         Some((e.answer.clone(), refresh))
     }
 
-    /// Keeps read #2's `answer` for object `key` in slot `k`, read at `now`; an answer without a bucket is never kept.
+    /// Keeps read #2's `answer` for object `key` in slot `k`, read at `now`; an answer without a bucket is never kept,
+    /// nor (S4.7) one whose bucket has ever had a folder: its Windows layer depends on the key's own folder chain, which
+    /// a slot shared by every key of the bucket cannot hold, so such a bucket is read on every request.
     pub(crate) fn put(
         &self,
         k: SlotKey,
@@ -678,6 +696,10 @@ impl PolicyCache {
         let Some(id) = answer.bucket.as_ref().map(|b| b.bucket) else {
             return;
         };
+        // SEAM-14 INV-AUZ-29: (S4.7) only an answer with bucket_has_folders == false is ever cached
+        if answer.bucket_has_folders {
+            return;
+        }
         let stripe = stripe_of(&id, key);
         let mut slots = self.slots();
         if !slots.map.contains_key(&k) && slots.map.len() >= POLICY_CACHE_SLOTS {
@@ -697,10 +719,23 @@ impl PolicyCache {
     }
 
     /// Lands refresh `r`'s `answer`: only on the entry it was claimed for, still in the same slot incarnation with
-    /// its flag set, and only when the answer names the slot's bucket. Whether it landed.
+    /// its flag set, and only when the answer names the slot's bucket. Whether it landed. (S4.7) A refresh finding the
+    /// bucket now has folders lands nothing and drops the slot: its no-folder answers no longer hold.
     pub(crate) fn refreshed(&self, r: Refresh, answer: &PolicyStateAnswer) -> bool {
         if answer.bucket.as_ref().map(|b| b.bucket) != Some(r.bucket) {
             self.refresh_failed(r);
+            return false;
+        }
+        // SEAM-14 INV-AUZ-29: (S4.7) never a folder bucket's answer in the cache, also not by a refresh
+        if answer.bucket_has_folders {
+            let mut slots = self.slots();
+            if slots
+                .map
+                .get(&r.slot)
+                .is_some_and(|s| s.epoch == r.epoch && s.bucket == r.bucket)
+            {
+                slots.map.remove(&r.slot);
+            }
             return false;
         }
         let mut slots = self.slots();
@@ -789,7 +824,8 @@ fn spawn_refresh(
     let (cache, meta, header, ev) = (cache.shared(), meta.clone(), header.clone(), ev.clone());
     let (bucket, key) = (bucket.to_vec(), key.to_vec());
     drop(rt.spawn(async move {
-        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key)).await {
+        // (S4.7) no prefixes: the refresh only needs the gate (bucket_has_folders), which every bucketed answer carries
+        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key), &FolderChain::default()).await {
             Some(answer) => {
                 cache.refreshed(r, &answer);
             }
@@ -813,6 +849,10 @@ fn spawn_refresh(
 ///
 /// # Errors
 /// As [`read_policy_state`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "S4.7: the folder prefixes beside the request facts; each a borrowed input of one read"
+)]
 pub(crate) async fn read_policy_state_via(
     cache: Option<&PolicyCache>,
     hints: Option<&BucketHints>,
@@ -821,10 +861,11 @@ pub(crate) async fn read_policy_state_via(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
+    folders: &FolderChain,
 ) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
     let fresh = async || match hints {
-        Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key).await,
-        None => read_policy_state(meta, header, ev, bucket, key).await,
+        Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key, folders).await,
+        None => read_policy_state(meta, header, ev, bucket, key, folders).await,
     };
     let (Some(cache), Some(k)) = (cache, key) else {
         return Ok((fresh().await?, false));
@@ -947,7 +988,8 @@ fn admitted(
 
 /// The snapshot's guard pairs: exactly the answer's `Present` pairs. Any other answer is an error, never a default
 /// generation; `PolicyStateAnswer::check_against` already refused `Absent` on every non-folder kind at decode (SEAM-14
-/// OD-AUZ-28 (b)), and the lb requests no folder key.
+/// OD-AUZ-28 (b)), and the lb requests no folder guard key (S4.7: folders are answered in `folders`, and a Present
+/// folder's guard is added by the Windows layer only).
 ///
 /// # Errors
 /// `ERR_INTERNAL` (logged) for an `Absent` pair or a set `PolicyGuardSet` refuses.
@@ -1070,6 +1112,228 @@ pub(crate) struct DecideParts<'a> {
     /// (S4.6 Object Lock slice 2) A PutObjectRetention carrying `x-amz-bypass-governance-retention: true`, as CP-021
     /// read it once (`retention::bypass_governance`); false for every other request.
     pub(crate) bypass_requested: bool,
+    /// (S4.7) A GetObject's or HeadObject's Windows-layer inputs; `None` for every other request (no layer applies).
+    pub(crate) windows: Option<WindowsInputs<'a>>,
+}
+
+/// (S4.7) The candidate folder chain read #2 sends for object `key`, and whether the key has more candidates than one
+/// read names (`ChainTooLong`): then nothing is sent, and [`windows_layer`] refuses the request only if the answered
+/// bucket has folders (pilot M1: a bucket that never had one serves the key as before S4.7).
+pub(crate) fn folder_chain_of(key: &[u8]) -> (FolderChain, bool) {
+    match FolderChain::of(key) {
+        Ok(c) => (c, false),
+        Err(nv_stx_metadata::lb_adapter::ChainTooLong) => (FolderChain::default(), true),
+    }
+}
+
+/// (S4.7, SEAM-14 §3.10 L3) What the Windows layer of a GetObject, a HeadObject or a copy's source read needs beside
+/// read #2's answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowsInputs<'a> {
+    /// The key's candidate folder chain, exactly as read #2 sent it (`FolderChain::of(key)`), shortest first; empty
+    /// when `too_long`.
+    pub(crate) chain: &'a FolderChain,
+    /// The key has more candidate folders than one read names (`ChainTooLong`), so read #2 sent none. The request is
+    /// refused only when the answered bucket has folders; in a bucket that never had one it is served as before S4.7.
+    pub(crate) too_long: bool,
+    /// Trusted time's lower bound (SEAM-06 `QualifiedNow::lower`).
+    pub(crate) lower_ms: u64,
+    /// Trusted time's upper bound (`QualifiedNow::upper`).
+    pub(crate) upper_ms: u64,
+}
+
+/// (S4.7) The Windows layer of one GetObject, HeadObject or copy source read, applied to the product `decision` over `snapshot` (the
+/// decision snapshot's pairs). It applies iff some candidate folder is Present in `answer` (SEAM-03 §3.16 fields 8-10).
+/// Then CP-018's pure `windows_get` decides L2 ∧ L3, and an allowed decision binds every Present folder's guard at its
+/// `guard_generation`, added to both the snapshot and the decision's binding (the kernel accepts only pairs read).
+/// `None`: the layer changes nothing (no folder applies, or the product decision denied).
+///
+/// # Errors
+/// `AUZ_DENIED` for a Windows deny or refusal, a binding over the guard-set bound, or a key with more candidate folders
+/// than one read names in a bucket with folders (each rendered as the evaluator's deny); `ERR_INTERNAL` for an answer
+/// whose folders do not match the prefixes sent.
+fn windows_layer(
+    w: WindowsInputs<'_>,
+    key: &[u8],
+    answer: &PolicyStateAnswer,
+    snapshot: &PolicyGuardSet,
+    decision: &nv_stx_auth::decision::AuthzDecision,
+) -> Result<Option<(PolicyGuardSet, nv_stx_auth::decision::AuthzDecision)>, ErrorCode> {
+    // (SEAM-14 §3.10) bucket_has_folders false is WindowsLayer::NotApplicable, with nothing more read
+    if !answer.bucket_has_folders {
+        return Ok(None);
+    }
+    // (SEAM-14 §3.14) in a bucket with folders the decision never rests on a partial ancestor set: a key with more
+    // candidates than one read names is refused (rendered as the evaluator's deny), never decided without them
+    if w.too_long {
+        tracing::debug!(
+            "authz: a key with more candidate folders than one read names, in a bucket with folders; denied"
+        );
+        return Err(auz::AUZ_DENIED);
+    }
+    if answer.folders.len() != w.chain.len() {
+        tracing::error!("a folder answer does not match the prefixes read #2 sent");
+        return Err(err::ERR_INTERNAL);
+    }
+    let Some(bucket) = answer.bucket.as_ref().map(|b| b.bucket) else {
+        return Err(err::ERR_INTERNAL);
+    };
+    let present: Vec<(usize, u64)> = answer
+        .folders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| match f.read {
+            FolderRead::Present {
+                guard_generation, ..
+            } => Some((i, guard_generation.get())),
+            FolderRead::Absent => None,
+        })
+        .collect();
+    // no explicit ancestor folder: the layer does not apply
+    let Some(&(nearest, _)) = present.last() else {
+        return Ok(None);
+    };
+    let (Some(&prefix_len), Some(descriptor)) = (
+        w.chain.lengths().get(nearest),
+        answer
+            .folders
+            .get(nearest)
+            .and_then(|f| f.descriptor.as_ref()),
+    ) else {
+        tracing::error!("the nearest Present folder carries no descriptor");
+        return Err(err::ERR_INTERNAL);
+    };
+    let depth = depth_below(key, usize::from(prefix_len));
+    let stands = windows_lets_stand(
+        decision.effect,
+        &descriptor.canonical,
+        depth,
+        answer.caller_mapping.as_ref(),
+        w,
+    );
+    if !stands {
+        // SEAM-07 INV-S3-03: a Windows deny renders exactly as the evaluator's: AccessDenied, no detail
+        return Err(auz::AUZ_DENIED);
+    }
+    if decision.effect != nv_stx_auth::decision::DecisionEffect::Allow {
+        // a product deny stands (the kernel refuses it NotAllowed); nothing more is bound
+        return Ok(None);
+    }
+    // SEAM-14 OD-AUZ-28: every Present folder's guard is bound at its guard_generation; Absent ones never. A Present
+    // folder whose prefix or generation cannot be formed is never left unbound: the request fails
+    let folder_pairs = present
+        .iter()
+        .map(|&(i, g)| {
+            Some((
+                PolicyGuardKey::Folder {
+                    bucket,
+                    prefix: w.chain.prefix(i)?,
+                },
+                core::num::NonZeroU64::new(g)?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            tracing::error!("a Present folder's guard key cannot be formed");
+            err::ERR_INTERNAL
+        })?;
+    let extend = |set: &PolicyGuardSet| {
+        let mut pairs: Vec<(PolicyGuardKey, core::num::NonZeroU64)> =
+            set.pairs().map(|(k, g)| (k.clone(), g)).collect();
+        pairs.extend(folder_pairs.iter().cloned());
+        PolicyGuardSet::new(pairs)
+    };
+    // the accepted set the Dispatch and the ResolveRead context carry: the binding's pairs and Credential(c), which
+    // accept_decision adds (SEAM-08 Dispatch.policy_guards: at most MAX_POLICY_GUARD_PAIRS)
+    let carried = |b: &PolicyGuardSet| {
+        b.pairs()
+            .filter(|(k, _)| !matches!(k, PolicyGuardKey::Credential { .. }))
+            .count()
+            .saturating_add(1)
+    };
+    match (extend(snapshot), extend(&decision.binding.guards)) {
+        (Ok(s), Ok(b)) if carried(&b) <= nv_stx_rpc::exec::MAX_POLICY_GUARD_PAIRS => {
+            let mut bound = decision.clone();
+            bound.binding.guards = b;
+            Ok(Some((s, bound)))
+        }
+        _ => {
+            // (SEAM-14 §3.15) a guard set over its bound (32 pairs) is never cut short: the request is denied
+            tracing::warn!(
+                folders = present.len(),
+                "authz: a read under more Present folders than one guard set binds; denied"
+            );
+            Err(auz::AUZ_DENIED)
+        }
+    }
+}
+
+/// (S4.7, SEAM-14 §3.14) The depth of object `key` below the folder whose prefix is its first `prefix_len` bytes: the
+/// separators after the prefix, excluding one at the key's very end, so a directory-marker key's own trailing '/' is no
+/// level (`a/b/` under `a/` is 0, `a/b/c` under `a/` is 1). `inherit::object_descriptor` reads 0 as a direct child,
+/// where a NO_PROPAGATE ACE still applies.
+pub(crate) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
+    let below = key.get(prefix_len..).unwrap_or_default();
+    let below = below.strip_suffix(b"/").unwrap_or(below);
+    u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
+}
+
+/// (S4.7) Whether the Windows layer lets the product decision stand (L2 ∧ L3 through CP-018's pure `windows_get`: an
+/// allow both layers grant, or a product deny, which the kernel then refuses); false is the Windows layer's deny.
+#[cfg(feature = "provider-cp-018")]
+fn windows_lets_stand(
+    product: nv_stx_auth::decision::DecisionEffect,
+    canonical: &[u8],
+    depth: u32,
+    caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    w: WindowsInputs<'_>,
+) -> bool {
+    use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
+    use nv_stx_cp_018_authz::windows_get::{NearestFolder, TrustedWindow, windows_get};
+    use nv_stx_metadata::lb_adapter::SidRowState;
+    let mapped = caller.map(|c| MappedSid {
+        sid: &c.sid,
+        sid_row: match c.sid_row {
+            SidRowState::Active => SidRow::Active,
+            SidRowState::Retired => SidRow::Retired,
+            SidRowState::OtherSubject => SidRow::OtherSubject,
+            SidRowState::Absent => SidRow::Absent,
+        },
+        valid_from_ms: c.valid_from_ms,
+        valid_until_ms: c.valid_until_ms,
+    });
+    let (composed, refused) = windows_get(
+        product,
+        Some(NearestFolder { canonical, depth }),
+        mapped.as_ref(),
+        TrustedWindow {
+            lower_ms: w.lower_ms,
+            upper_ms: w.upper_ms,
+        },
+    );
+    match composed {
+        nv_stx_cp_018_authz::compose::Composed::Allowed => true,
+        // a product deny is the evaluator's own (the kernel refuses it); never reported as the Windows layer's
+        nv_stx_cp_018_authz::compose::Composed::ProductDenied(_) => true,
+        nv_stx_cp_018_authz::compose::Composed::WindowsDenied { ungranted } => {
+            // SEAM-18 INV-TEL-10: the reason and the bits only; never a key, prefix, SID or descriptor byte
+            tracing::debug!(ungranted, refused = ?refused, "authz: the folder ACL layer denied a read");
+            false
+        }
+    }
+}
+
+/// (S4.7) Without CP-018 linked no descriptor can be checked: a read under a Present folder fails closed.
+#[cfg(not(feature = "provider-cp-018"))]
+fn windows_lets_stand(
+    _product: nv_stx_auth::decision::DecisionEffect,
+    _canonical: &[u8],
+    _depth: u32,
+    _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    _w: WindowsInputs<'_>,
+) -> bool {
+    tracing::warn!("authz: a read under a folder ACL with no Windows layer linked; denied");
+    false
 }
 
 /// Steps 6-8 over read #2's `answer`.
@@ -1148,9 +1412,18 @@ pub(crate) fn decide(
         guards,
     };
     let decision = evaluate(evaluator.as_ref(), &req, &snap)?;
+    // S4.7 (SEAM-14 §3.10 L3): a GetObject's or HeadObject's folder ACL layer, composed with the product decision; an
+    // allow under a Present folder binds its guards (every other request, and a bucket with no folder, is unchanged)
+    let windowed = match (parts.windows, parts.key) {
+        (Some(w), Some(k)) => windows_layer(w, k, answer, &snap.guards, &decision)?,
+        _ => None,
+    };
+    let (accept_guards, accept_of) = windowed
+        .as_ref()
+        .map_or((&snap.guards, &decision), |(g, d)| (g, d));
     // SEAM-14 INV-AUZ-21: the kernel accepts the decision before any request context exists
     let accepted =
-        accept_decision(&input, &snap.guards, &target, &action, &decision).map_err(accept_code)?;
+        accept_decision(&input, accept_guards, &target, &action, accept_of).map_err(accept_code)?;
     // S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 conditions): the bypass is a second decision, only when asked
     let bypass_governance =
         if parts.bypass_requested && parts.op == S3OperationId::PutObjectRetention {
@@ -1382,6 +1655,7 @@ pub(crate) async fn read_namespace_policy_state(
         },
         guard_keys: namespace_keys(ev),
         bucket: None,
+        folder_chain: FolderChain::default(),
     };
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {

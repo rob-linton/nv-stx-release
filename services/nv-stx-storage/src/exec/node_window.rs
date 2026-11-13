@@ -884,6 +884,119 @@ pub(crate) fn own_rows_clear(
     Ok(true)
 }
 
+/// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): CP-017's cross-node barrier for every upload-level retire
+/// (object-io `RemoteWindows`). It reads every node's row of the namespace at one fresh snapshot at call time, so a node
+/// that joined after this start is seen, and answers pending while another node's row lists the bucket and has not
+/// settled past that snapshot (the q90 barrier's rule, `NodeWindow::holds`). Fail closed: unreadable rows are pending,
+/// and with no node identity of its own every listing row counts. Installed on every bed start, whatever the holder
+/// count; with one storage node it costs one row read and passes.
+pub(crate) struct RemoteReclaimWindows {
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
+    pub(crate) own: Option<NodeId>,
+}
+
+impl core::fmt::Debug for RemoteReclaimWindows {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RemoteReclaimWindows")
+            .field("own", &self.own)
+            .finish_non_exhaustive()
+    }
+}
+
+impl nv_stx_object_io::pipeline::reclaim::RemoteWindows for RemoteReclaimWindows {
+    fn pending<'a>(
+        &'a self,
+        ns: NamespaceScope,
+        bucket: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let (meta, ns) = (&self.meta, &ns);
+            let read = move || async move { meta.authority().bed_node_windows(ns).await };
+            settled_wait(
+                read,
+                self.own,
+                bucket,
+                RECLAIM_WINDOW_BOUND,
+                tokio::time::sleep,
+            )
+            .await
+        })
+    }
+}
+
+/// q79 C8d (review HIGH-1): how long one upload-level retire waits for another node's row to settle past its arrival,
+/// above [`ROW_HEARTBEAT`] (a row that lists buckets is rewritten at least that often), so a peer that is up and
+/// publishing always settles within it; past it the retire waits for a later pass (pending).
+pub(crate) const RECLAIM_WINDOW_BOUND: Duration = Duration::from_secs(3);
+
+/// q79 C8d: failed window reads of CP-017's barrier (each is pending). Process-wide.
+static RECLAIM_WINDOW_READ_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// q79 C8d (review HIGH-1: the q90 barrier's own convergence, [`NodeWindows::hold_for`]): the first read's snapshot
+/// `T_R` is the retire's arrival (after the handoff was read, so above its commit); the rows are re-read every
+/// [`ROW_PERIOD`] and judged against that SAME `T_R` until no other node's row holds the bucket (`false`, pass), or
+/// until `bound` runs out or a read fails (`true`, pending: fail closed). A fresh `T_R` per read would never see a row
+/// settled past it, and a busy peer would hold the retire for as long as it writes.
+pub(crate) async fn settled_wait<R, F, S, W>(
+    mut read: R,
+    own: Option<NodeId>,
+    bucket: BucketId,
+    bound: Duration,
+    mut sleep: S,
+) -> bool
+where
+    R: FnMut() -> F,
+    F: core::future::Future<Output = Result<(u64, Vec<NodeWindow>), NvStxError>>,
+    S: FnMut(Duration) -> W,
+    W: core::future::Future<Output = ()>,
+{
+    let failed = |e: &NvStxError| {
+        let n = RECLAIM_WINDOW_READ_FAILURES
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::warn!(
+                failures = n,
+                code = %e.code(),
+                "q79 C8d: the window rows could not be read; an upload-level retire waits"
+            );
+        }
+        true
+    };
+    let (t_r, mut rows) = match read().await {
+        Ok(first) => first,
+        Err(e) => return failed(&e),
+    };
+    let mut waited = Duration::ZERO;
+    loop {
+        if !remote_rows_hold(&rows, own, bucket, t_r) {
+            return false;
+        }
+        if waited.saturating_add(ROW_PERIOD) > bound {
+            return true;
+        }
+        sleep(ROW_PERIOD).await;
+        waited = waited.saturating_add(ROW_PERIOD);
+        match read().await {
+            Ok((_, r)) => rows = r,
+            Err(e) => return failed(&e),
+        }
+    }
+}
+
+/// q79 C8d: whether another node's row (not `own`'s) lists `bucket` and has not settled past `t_r`.
+pub(crate) fn remote_rows_hold(
+    rows: &[NodeWindow],
+    own: Option<NodeId>,
+    bucket: BucketId,
+    t_r: u64,
+) -> bool {
+    let key = *bucket.as_bytes();
+    rows.iter().any(|w| {
+        own.is_none_or(|n| w.node.as_slice() != n.as_bytes().as_slice()) && w.holds(&key, t_r)
+    })
+}
+
 /// [`WindowPort`] over the bed metadata (CP-019's bed-only calls), run to its end on `rt`.
 pub(crate) struct MdWindow {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
