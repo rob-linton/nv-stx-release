@@ -164,9 +164,9 @@
       "title": "KMS/HSM custody and lifecycle",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
+      "state": "implemented-unqualified",
+      "operations": ["system.kms.admin_requests.create"],
+      "tests": ["ct_mgt_68_kms_relay_allow_cp023_relays_unchanged", "ct_mgt_68_kms_relay_deny_other_callers_before_the_body", "binary_agent_relay_carries_the_request_and_the_result_unchanged"],
       "requirement_refs": ["COV API-B14"]
     },
     {

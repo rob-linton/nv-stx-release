@@ -792,6 +792,7 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
             state: state as i32,
             context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         })
         .unwrap()
     };

@@ -50,6 +50,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&object_io(ctx))

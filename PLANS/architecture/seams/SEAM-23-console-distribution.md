@@ -1909,6 +1909,33 @@ revive a revoked release (MKT §13 L667). [PROPOSED] The console records `trust_
 has trust evidence older than that age does not start new `Downloading` steps (`DEP_REVOCATION_STALE` carried in the
 job item), while the card still applies its own freshness check (SEAM-19 verification step 12).
 
+[PROPOSED] (#2158 13c989b41, lane nv-stx3, F3 of #2150; SEAM-23 owner ruling, 13 November 2026; INV-CON-53)
+**`S/trust` freshness comes only from a trust-root-signed timestamp.** Before #2158, the console's `PUT
+/v1/system/trust` accepted a hand-edited `freshness` block and set `trust_synced_at` from its own clock.
+- **Carriage.** The DSSE envelope `application/vnd.nv-stx.trust-timestamp.v1+json` travels in the header
+  `X-Nv-Stx-Trust-Timestamp` as unpadded base64url of its JSON bytes. The body stays the bare policy, so `GET`, the
+  record and `policy_sha256` do not see it.
+- **When it is required.** For a first policy, and whenever `freshness` differs from the stored one.
+- **What must hold.**
+  - The envelope verifies against the STORED policy's roots; for the first policy, the new policy's own roots (the
+    operator anchor).
+  - The verified block equals the body's `freshness` exactly.
+  - Its `sequence` is above the stored one, else `DEP_ROLLBACK_REFUSED`.
+  - Its `issued_at_s` is at most 300 s ahead of the console clock (`MAX_ISSUED_AHEAD_S`).
+- **Refusals.** A missing, repeated, undecodable or unverifiable header, or a mismatch, is the field problem
+  `freshness`, with nothing written.
+- **Unchanged freshness.** It needs no header (a publisher-only edit, say). One sent anyway must still verify and
+  match.
+- **The sync time.** `trust_synced_at` is the verified timestamp's `issued_at_s`, never the console's clock. It is
+  kept as stored when `freshness` did not change.
+- **CLI.** `nv-stxctl console trust set --file <policy> --if-match <generation> --timestamp <envelope>` sends the
+  header (`services/nv-stx-console/src/api/trust.rs` module notes; `tools/nv-stxctl/src/console.rs`).
+
+The trust model of SEAM-19 §3.15 (operator ruling M1, 13 November 2026) applies to `S/trust` too. Root rotation is
+authorised by whoever holds `console:trust.admin`. The timestamp guards against replay and rollback of an older trust
+snapshot, not against a hostile trust administrator. Cross-signed rotation is a recorded future hardening item with no
+code today.
+
 Offline bundles [PROPOSED] (OD-CON-08): the exported directory holds one `profile` artifact (SEAM-19 kind pinning
 exact digests), the referenced `.nvx` artifacts and a trust timestamp envelope; `nv-stxctl console packages
 import-dir` uploads each through the console's `S/plugin-packages/uploads` and the timestamp through `S/trust`.
@@ -2538,8 +2565,12 @@ SEAM-23 owner, 9-10 November 2026) **The console's C1 records as built.** The ki
 - **Registry and jobs.** The registered-device `PATCH` writes `con.device.updated` (changed fields 1 labels, 2 groups,
   3 delegated_actions). A recorded deployment job writes `con.job.created` (job kind 1 stage, 2 core_upgrade).
 - **Development sessions.** The create writes `con.dev_session.created`. Stop, OS actions, builds, build cancels,
-  artifacts, bundles and core bootstraps write `con.dev_session.operation`. `D/runs` (#1601, family `0xC017`) writes
-  no C1 record on main yet.
+  artifacts, bundles and core bootstraps write `con.dev_session.operation`. Run submits and cancels write the same kind
+  (ops 8 and 9, audit codes 71 and 72). Workspace resets and reseeds (`POST /dev/v1/sessions/{ds}/reset` and
+  `…/reseed`, WP-D1-04 task 5) write it too, as ops 10 `workspace_reset` and 11 `workspace_reseed` with audit codes 89
+  and 90 (SEAM-17 §3.2). Each raises the session's workspace generation by one and changes nothing else. The card side
+  stays `pending` until `dev.workspace.reset|reseed` is carried (console `api/dev.rs` module notes;
+  `schemas/telemetry/audit-event.v1.proto` `ConDevSessionOperation`).
 - **Recovery.** The store's open after a reboot under an earlier boot's `POISONED` marker writes `con.store.recovered`
   first, in its own batch, before the marker is removed.
 - **Common rules.** Every record is in the batch of the state it records, before the answer. None carries a user code,
