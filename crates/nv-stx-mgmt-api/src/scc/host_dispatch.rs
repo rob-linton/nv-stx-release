@@ -82,7 +82,7 @@ pub fn product_dispatch<T: SccTransport + ?Sized>(
             max: MAX_REQUEST_ENCODED_BYTES,
         }));
     }
-    // SEAM-17 §3.2.1: the agent's own dispatch, so the origin is the host's; every part carries it
+    // the agent's own dispatch (§3.2.1), so the origin is the host's; every part carries it
     let origin = DispatchOrigin {
         from: Some(OriginFrom::Host(HostOrigin {})),
     };
@@ -107,7 +107,7 @@ pub fn product_dispatch<T: SccTransport + ?Sized>(
     };
     let checked =
         check_hello_ack(token, handler.service(), &ack).map_err(ProductDispatchError::Refused)?;
-    // SEAM-17 §3.2.1: only to the role service that links the handler and offered it on this session
+    // only to the role service that links the handler and offered it on this session (§3.2.1)
     if !may_product_dispatch(&checked, handler) {
         return Err(ProductDispatchError::NotOffered);
     }
