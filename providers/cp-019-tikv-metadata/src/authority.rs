@@ -24,8 +24,8 @@
 //!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). `QuotaReservation` (SEAM-21 slice 2,
 //!   SEAM-05 G10) reads the bucket-scope QuotaReservation `0x60` record locked and refuses an absent one with
 //!   `ADM_RESERVATION_FENCED`. `RecordLive` (§3.15, S4.2 task 4) finds the record's grouped RecordDirectory `0x22`
-//!   entry through its RecordOwner `0x2B` row, reads the entry locked and admits only a `Protected` or
-//!   `UnderProtected` entry at the expected live generation (`record_live`); anything else is `MD_CONFLICT`.
+//!   entry through its RecordOwner `0x2B` row, reads the entry locked and admits only a `Protected` entry at the
+//!   expected live generation (`record_live`); anything else is `MD_CONFLICT`.
 //!   PolicyGuards, BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are
 //!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
@@ -974,10 +974,11 @@ pub(crate) fn record_entry_key(
 }
 
 /// `Guard::RecordLive` (SEAM-03 §3.15): a reuse pin is admitted only against a record whose RecordDirectory entry is
-/// present, at `expected` live generation and in a live protection state (`Protected` or `UnderProtected`). An absent
-/// entry, another generation (the record was retired or flipped since the writer read it), `Staged` (not yet
-/// published), `Retiring` or `Retired` is `MD_CONFLICT`: the writer loses the race and creates a fresh record (MVP §10
-/// L750). A stored state this build does not know is `MD_VALUE_MALFORMED`, never admitted.
+/// present, at `expected` live generation and `Protected` (SEAM-03 L1734: RecordLive fails for any record that is not
+/// `Protected`; XO ruling, 13 November 2026). An absent entry, another generation (the record was retired or flipped
+/// since the writer read it), `Staged` (not yet published), `UnderProtected` (below its target protection), `Retiring`
+/// or `Retired` is `MD_CONFLICT`: the writer loses the race and creates a fresh protected record (MVP §10 L750). A
+/// stored state this build does not know is `MD_VALUE_MALFORMED`, never admitted.
 pub(crate) fn record_live(
     entry: Option<&nv_stx_metadata::records::record_directory::RecordDirectoryEntry>,
     expected: u64,
@@ -990,11 +991,7 @@ pub(crate) fn record_live(
         .state()
         .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
     match state {
-        ProtectionState::Protected | ProtectionState::UnderProtected
-            if e.live_generation == expected =>
-        {
-            Ok(())
-        }
+        ProtectionState::Protected if e.live_generation == expected => Ok(()),
         _ => Err(conflict()),
     }
 }
@@ -3397,8 +3394,9 @@ impl GuardedTxn for TikvTxn<'_> {
                     return Err(conflict());
                 };
                 let key = record_entry_key(&owner.record, record)?;
-                // SEAM-03 INV-MD-16: the entry is read locked, so it enters the write set: a retire transaction,
-                // which writes the same key, and this pin cannot both commit
+                // SEAM-03 INV-MD-16: the entry is read locked, so it enters the write set while both are open. A pin
+                // must also write the entry (pin_count_hint + 1, §3.15): only that write makes a retire that starts
+                // after the pin commit see it
                 let entry = self
                     .read::<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>(
                         &key, true,

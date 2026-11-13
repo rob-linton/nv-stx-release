@@ -844,7 +844,7 @@
       "request_schema": "TrustPolicyDocument",
       "response_schema": "TrustView",
       "openapi": {
-        "summary": "Replace the package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R24): If-Match must be the current policy's ETag (with no current policy every If-Match is stale: the first policy comes only from operator provisioning); the body must parse, be admissible on this build, keep the current policy_class and carry a strictly greater generation. One journal batch holds the 0x8011 record and its mgt.trust.updated audit record, and the policy takes effect only after it is durable. Needs an unrestricted node.admin session; never channel-delegable",
+        "summary": "Replace the package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R24): If-Match must be the current policy's ETag (with no current policy every If-Match is stale: the first policy comes only from operator provisioning); the body must parse, be admissible on this build, keep the current policy_class and carry a strictly greater generation. A body whose freshness block differs from the current policy's needs X-Nv-Stx-Trust-Timestamp: the trust-root-signed timestamp envelope (application/vnd.nv-stx.trust-timestamp.v1+json) as unpadded base64url of its JSON bytes, at most 16384 bytes, verified against the current policy's roots, equal to the body's freshness and at a strictly greater sequence (else DEP_ROLLBACK_REFUSED); one sent with an unchanged freshness must verify and equal too; a missing, repeated, oversized, undecodable, unverifiable or different one is the field problem freshness. The Idempotency-Key binds the decoded envelope with the body. One journal batch holds the 0x8011 record and its mgt.trust.updated audit record (with the new freshness sequence and the envelope's SHA-256), and the policy takes effect only after it is durable. Needs an unrestricted node.admin session; never channel-delegable",
         "success": {
           "status": 200,
           "description": "The new trust policy view (or the replay of the same key and body, with Idempotent-Replayed: true)",
@@ -855,7 +855,8 @@
             }
           ]
         },
-        "problems": [400, 401, 403, 409, 412, 413, 428, 500, 503]
+        "problems": [400, 401, 403, 409, 412, 413, 422, 428, 500, 503],
+        "headers": [{ "name": "X-Nv-Stx-Trust-Timestamp", "required": false, "schema": { "type": "string", "maxLength": 16384, "pattern": "^[A-Za-z0-9_-]+$" } }]
       }
     },
     {

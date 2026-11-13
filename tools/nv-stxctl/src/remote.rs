@@ -109,6 +109,10 @@
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
 //!   failure after the request was built (a non-2xx answer, a lost answer at 12, no connection at 13) ends with one
 //!   stderr line naming the key and the replay command; a success prints nothing more, so stdout stays the body.
+//! - `trust update ... --timestamp <envelope.dsse.json>` (finding F3 of #2150): the trust-root-signed timestamp
+//!   envelope the policy's `freshness` block came from, its exact bytes as unpadded base64url in
+//!   `X-Nv-Stx-Trust-Timestamp` (read once, a regular file whose encoding fits the 16 KiB header bound). The node needs
+//!   it whenever `freshness` changes and binds the key to it, so a replay names it too.
 //! - `trust update ... --retry` (WP-D1-14; a bare flag, only on `trust update`): per SEAM-20 §3.10 (management mutation
 //!   lost response) and §3.12 profile `cli.mutation`, at most 3 attempts, each on its own verified connection with the
 //!   SAME key and the SAME body (the file is read once). It retries a transport failure (sent or not), a problem whose
@@ -208,7 +212,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      trust show\n          \
-     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
+     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
      operations show <op_id> [--wait[=<seconds>]]   (poll until terminal; default 300 s, 1..=3600; a timeout exits 17)\n          \
@@ -231,7 +235,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
      console trust show   (--authority console)\n          \
-     console trust set --file <policy.json> --if-match <generation>   (--authority console)\n          \
+     console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
@@ -560,6 +564,9 @@ pub(crate) enum Command {
         key: Option<String>,
         /// `--retry` (WP-D1-14): replay a retryable failure under the same key, [`idem::CLI_MUTATION`]'s attempts.
         retry: bool,
+        /// `--timestamp <envelope.dsse.json>` (F3 of #2150): the trust timestamp envelope sent in
+        /// `X-Nv-Stx-Trust-Timestamp`, which a changed `freshness` block needs.
+        timestamp: Option<PathBuf>,
     },
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
@@ -1556,6 +1563,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut file, mut if_match, mut key) = (None, None, None);
     // WP-D1-14: `trust update`'s `--retry`, a bare flag
     let mut retry = false;
+    // F3 of #2150: `trust update`'s trust timestamp envelope file
+    let mut timestamp = None;
     let mut node_flag = None;
     // S6m-R8: `system audit list`'s own options (G1-R4: and `system logs list`'s, with --min-level)
     let (mut page_size, mut cursor) = (None, None);
@@ -1634,6 +1643,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--file" => &mut file,
             "--if-match" => &mut if_match,
             "--idempotency-key" => &mut key,
+            "--timestamp" => &mut timestamp,
             "--node" => &mut node_flag,
             "--page-size" => &mut page_size,
             "--cursor" => &mut cursor,
@@ -1724,6 +1734,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
+    if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update"]) {
+        return Err("--timestamp belongs to `trust update` only".to_owned());
+    }
     let command = match (words.as_slice(), resume) {
         // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
         (["system", "observability", "validate"], None) => {
@@ -1772,6 +1785,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 if_match,
                 key,
                 retry,
+                timestamp: timestamp.map(PathBuf::from),
             }
         }
         (["health", "show"], None) => Command::HealthShow,
@@ -2964,11 +2978,20 @@ pub(crate) fn run_paced(
             if_match,
             key,
             retry,
+            timestamp,
         } => {
             payload = match std::fs::read(file) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            // F3 of #2150: the envelope's exact bytes as unpadded base64url, read once for every attempt
+            let ts = match timestamp.as_deref().map(read_trust_timestamp).transpose() {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
                     return EXIT_USAGE;
                 }
             };
@@ -2982,19 +3005,28 @@ pub(crate) fn run_paced(
             };
             // WP-D1-14: `--retry` replays a retryable failure under this same key; without it, the one exchange below
             if *retry {
-                return match client.trust_update_head(*if_match, &key, payload.len()) {
-                    Ok(req) => {
-                        trust_update_retrying(r, pin, &req, &payload, *if_match, &key, out, err)
-                    }
+                return match client.trust_update_head(*if_match, &key, ts.as_deref(), payload.len())
+                {
+                    Ok(req) => trust_update_retrying(
+                        r,
+                        pin,
+                        &req,
+                        &payload,
+                        *if_match,
+                        &key,
+                        ts.is_some(),
+                        out,
+                        err,
+                    ),
                     Err(e) => {
                         let _ = writeln!(err, "nv-stxctl: {}", request_error(e, &host));
                         EXIT_USAGE
                     }
                 };
             }
-            replay = Some(replay_line(&key, *if_match));
+            replay = Some(replay_line(&key, *if_match, ts.is_some()));
             (
-                client.trust_update_head(*if_match, &key, payload.len()),
+                client.trust_update_head(*if_match, &key, ts.as_deref(), payload.len()),
                 true,
             )
         }
@@ -3388,12 +3420,46 @@ pub(crate) fn account_create_replay_line(key: &str, login: &str, roles: &[String
     )
 }
 
+/// `trust update --timestamp <path>` (F3 of #2150): the regular file's exact bytes (the trust timestamp envelope, as
+/// `tools/signing/nvx-sign.py` writes it) as the unpadded base64url `X-Nv-Stx-Trust-Timestamp` value, at most
+/// [`nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES`] long. The CLI checks no more: the node verifies it.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn read_trust_timestamp(p: &Path) -> Result<String, String> {
+    use nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES as MAX;
+    // the largest raw envelope whose base64url form fits the header bound
+    let raw_max = u64::try_from(MAX / 4 * 3).unwrap_or(u64::MAX);
+    let f = std::fs::File::open(p).map_err(|e| format!("--timestamp: {}", e.kind()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("--timestamp: {}", e.kind()))?;
+    if !meta.is_file() {
+        return Err("--timestamp is not a regular file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    f.take(raw_max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("--timestamp: {}", e.kind()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > raw_max {
+        return Err(format!("--timestamp is over {raw_max} bytes"));
+    }
+    Ok(nv_stx_mgmt_api::recovery::b64url_encode(&bytes))
+}
+
 /// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the
-/// same file and generation under the same `key`. A fixed form: the file's path and bytes are never echoed.
-pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
+/// same file and generation (and timestamp, when one was sent) under the same `key`. A fixed form: the files' paths
+/// and bytes are never echoed.
+pub(crate) fn replay_line(key: &str, if_match: u64, timestamp: bool) -> String {
+    // F3 of #2150: the key binds the timestamp envelope too, so a replay names it
+    let ts = if timestamp {
+        " --timestamp <same envelope.dsse.json>"
+    } else {
+        ""
+    };
     format!(
-        "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
-         --idempotency-key {key})"
+        "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match}\
+         {ts} --idempotency-key {key})"
     )
 }
 
@@ -3423,6 +3489,7 @@ fn trust_update_retrying(
     payload: &[u8],
     if_match: u64,
     key: &str,
+    timestamp: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
@@ -3454,7 +3521,7 @@ fn trust_update_retrying(
         }
         let unknown =
             exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL);
-        let mut line = replay_line(key, if_match);
+        let mut line = replay_line(key, if_match, timestamp);
         if exhausted {
             line.push_str(&format!(" after {attempts} attempts"));
         }

@@ -135,9 +135,12 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
         }
     };
     for (s, k) in &keys {
+        // the release's additions leave both sides, so a sketch that later names one too still compares equal
         let mut got = tokens(&unit, s, k);
         got.retain(|t| !extra(s, k).contains(&t.as_str()));
-        assert_eq!(got, tokens(&sketch, s, k), "[{s}] {k}");
+        let mut want = tokens(&sketch, s, k);
+        want.retain(|t| !extra(s, k).contains(&t.as_str()));
+        assert_eq!(got, want, "[{s}] {k}");
     }
     // ... and the unit sets nothing the sketch does not, but those two additions
     let allowed: BTreeSet<(String, String)> = keys
@@ -212,7 +215,9 @@ fn ct_dep_storage_role_unit_holds_no_capability_and_carries_no_budget() {
     }
 }
 
-/// The unit runs as the release's own account, never root, and that account is exactly the sysusers `u` line.
+/// The unit runs as the release's own account, never root, and that account is exactly the sysusers `u` line. The one
+/// group line is nvstx-lb, the group of `/run/nv-stx/storage`, so a storage-only card still creates that directory;
+/// storage is never made a member of it (no `m` line).
 #[test]
 fn ct_dep_storage_role_unit_runs_as_nvstx_storage_matching_its_sysusers_line() {
     let unit = unit_lines(&read(UNIT), false);
@@ -224,15 +229,20 @@ fn ct_dep_storage_role_unit_runs_as_nvstx_storage_matching_its_sysusers_line() {
     let u: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "u").collect();
     assert_eq!(u.len(), 1, "exactly one account in the storage release");
     assert_eq!((u[0][1].as_str(), u[0][2].as_str()), ("nvstx-storage", "-"));
+    let g: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "g").collect();
+    assert_eq!(g.len(), 1, "one group line: {users:?}");
+    assert_eq!((g[0][1].as_str(), g[0][2].as_str()), ("nvstx-lb", "-"));
     assert!(
-        users.iter().all(|r| r[0] != "g" && r[0] != "m"),
-        "no group or membership lines: {users:?}"
+        users.iter().all(|r| matches!(r[0].as_str(), "u" | "g")),
+        "no membership or other lines: {users:?}"
     );
 }
 
 /// Every write path of the unit is created by the release's tmpfiles fragment, in order, with the §3.9 owner and mode:
-/// the socket directories carry the group that connects (nvstx-lb to rpc.sock, the core's nvstx-mdadmin to the broker,
-/// nvstx-agent to the supervisor socket), and the worker socket directory is 0711 (SEAM-16 §12.2 R-21).
+/// the pools parent is root's 0755 (storage cannot create, rename or remove a mountpoint), the socket directories carry
+/// the group that connects (nvstx-lb to rpc.sock, the core's nvstx-mdadmin to the broker, nvstx-agent to the supervisor
+/// socket), setgid where storage binds its sockets with that group, and the worker socket directory is 0711 (SEAM-16
+/// §12.2 R-21).
 #[test]
 fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
     let unit = unit_lines(&read(UNIT), false);
@@ -246,12 +256,7 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
         })
         .collect();
     let want = [
-        [
-            "/srv/nv-stx/pools",
-            "0750",
-            "nvstx-storage",
-            "nvstx-storage",
-        ],
+        ["/srv/nv-stx/pools", "0755", "root", "root"],
         [
             "/var/lib/nv-stx/storage",
             "0700",
@@ -270,10 +275,10 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
             "nvstx-storage",
             "nvstx-storage",
         ],
-        ["/run/nv-stx/storage", "0750", "nvstx-storage", "nvstx-lb"],
+        ["/run/nv-stx/storage", "2750", "nvstx-storage", "nvstx-lb"],
         [
             "/run/nv-stx/mdbroker",
-            "0750",
+            "2750",
             "nvstx-storage",
             "nvstx-mdadmin",
         ],
@@ -292,7 +297,8 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
     ];
     assert_eq!(dirs, want.map(|r| r.map(str::to_owned)).to_vec());
     assert_eq!(paths, want.map(|r| r[0].to_owned()).to_vec());
-    // the groups the fragment names exist: nvstx-lb from the lb release, the rest from the core's sysusers
+    // the groups the fragment names exist: nvstx-lb from the storage release itself (a storage-only card) and the lb
+    // release's account, the rest from the core's sysusers
     let core = fragment_rows(&read("packaging/core/sysusers.d/nv-stx.conf"));
     let lb = fragment_rows(&read("packaging/lb/sysusers.d/nv-stx-lb.conf"));
     for g in ["nvstx-mdadmin", "nvstx-agent"] {
@@ -304,6 +310,12 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
     assert!(
         lb.iter().any(|r| r[0] == "u" && r[1] == "nvstx-lb"),
         "nvstx-lb is the lb release's account"
+    );
+    assert!(
+        fragment_rows(&read(SYSUSERS))
+            .iter()
+            .any(|r| r[0] == "g" && r[1] == "nvstx-lb"),
+        "a storage-only card has the nvstx-lb group too"
     );
 }
 

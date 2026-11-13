@@ -29,10 +29,10 @@ use super::{
 };
 use crate::token_seal::TokenRootRing;
 
-/// The broker's own bound on one count's scan, checked before every read. It is below storage's 8 s host bound on a
-/// count (itself below the agent's 9 s wait and its 10 s request deadline), so a slow count ends here with
-/// `MD_DEADLINE` and releases its lease, rather than being dropped by the host with its lease row left to expire. The
-/// lease outlives it (`COUNT_LEASE_TTL`), so a count never reads below the safe point.
+/// The broker's own bound on one count: the scan and the lease's register and release, checked before every read. It
+/// is below storage's 8 s host bound on a count (itself below the agent's 9 s wait and its 10 s request deadline), so a
+/// slow count ends here with `MD_DEADLINE` and releases its lease, rather than being dropped by the host with its lease
+/// row left to expire. The lease outlives it (`COUNT_LEASE_TTL`), so a count never reads below the safe point.
 const COUNT_CALL_BUDGET: Duration = Duration::from_secs(6);
 
 impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H>

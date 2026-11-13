@@ -1154,11 +1154,25 @@ impl WholePieces {
 
     /// Records piece `i`'s CRC; `Some(whole)` from the piece that completes the set: the record's combined CRC-32C, or
     /// `None` inside it when a slot is unset or out of range (never a CRC that was not combined from every piece).
+    /// SEAM-05 INV-IO-12, INV-S3-19 (S4.12, #2211 review M1): each piece counts once. A piece recorded a second time
+    /// (the record's last piece failed the whole check, which is recoverable, and its rebuild records it again) is
+    /// `Some(None)`, the whole check's refusal: earlier pieces already went out unverified against the directory, so the
+    /// GET fails closed. It never touches `left` again, which would wrap past 0 and skip the check.
     fn record(&self, i: usize, crc: u32) -> Option<Option<u32>> {
         let Some(slot) = self.crcs.get(i) else {
             return Some(None);
         };
-        slot.store(1 << 32 | u64::from(crc), Ordering::Release);
+        if slot
+            .compare_exchange(
+                0,
+                1 << 32 | u64::from(crc),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Some(None);
+        }
         if self.left.fetch_sub(1, Ordering::AcqRel) != 1 {
             return None;
         }
