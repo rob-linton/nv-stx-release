@@ -39,6 +39,10 @@ pub struct LimitsConfigDocument {
     /// its default (the document stays, so the generation never goes back).
     #[prost(message, repeated, tag = "4")]
     pub entries: Vec<BucketLimitEntry>,
+    /// The CommitId of the transaction that wrote this generation, 16 B, non-zero: the write's reconcile identity (a
+    /// self-marked administrative commit writes no marker, so an undetermined commit is settled by reading this).
+    #[prost(bytes = "vec", tag = "5")]
+    pub commit_id: Vec<u8>,
 }
 
 impl Body for LimitsConfigDocument {
@@ -56,6 +60,10 @@ impl Body for LimitsConfigDocument {
         if self.configured_generation == 0 {
             return Err(bad("configured_generation is 0"));
         }
+        id(
+            &self.commit_id,
+            "limits commit_id is not a 16-byte non-zero id",
+        )?;
         check_entries(&self.entries)
     }
 }
@@ -77,6 +85,7 @@ mod tests {
                 guaranteed: 0,
                 burst: vec![1],
             }],
+            commit_id: vec![0x5C; 16],
         }
     }
 
@@ -103,7 +112,9 @@ mod tests {
     #[test]
     fn every_broken_rule_is_refused() {
         type Breaker = fn(&mut LimitsConfigDocument);
-        let cases: [(&str, Breaker); 8] = [
+        let cases: [(&str, Breaker); 10] = [
+            ("no commit id", |d| d.commit_id.clear()),
+            ("zero commit id", |d| d.commit_id = vec![0; 16]),
             ("scope kind 0", |d| d.scope_kind = 0),
             ("system scope", |d| d.scope_kind = 0x01),
             ("bucket scope", |d| d.scope_kind = 0x04),

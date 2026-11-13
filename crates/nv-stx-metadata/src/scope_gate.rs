@@ -43,16 +43,23 @@
 //! actor reaches none), and outbox partition 0 as `emit` writes it (OutboxEvent `0x70` insert-if-absent, its
 //! OutboxPartitionHead `0x71` get and compare-and-set). Every other family, actor or partition, every range read but
 //! `0xC0`'s, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
+//!
+//! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
+//! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
+//! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
+//! No scan, delete, plain put, marker, other family or domain; the unchecked operations are refused; its commit is
+//! self-marked (the document records the CommitId).
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
     FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_IDEMPOTENCY, FAMILY_JOB,
-    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
+    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
+    FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
+    FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING,
+    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError,
+    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
+    Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
@@ -81,6 +88,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::LimitsAdmin
     )
 }
 
@@ -100,6 +108,13 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch only (nv-stx5, Q1)
         return domain == DomainClass::Administrative
             && family == FAMILY_CLUSTER_BOOTSTRAP
+            && matches!(op, Get | Put);
+    }
+    if purpose == ScopePurpose::LimitsAdmin {
+        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) its tenant's LimitsConfig documents by point get and compare-and-set
+        // put only; `ScopeGate` narrows the keys to the target's and its tenant's, and a put to the target's
+        return domain == DomainClass::Administrative
+            && family == FAMILY_LIMITS_CONFIG
             && matches!(op, Get | Put);
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
@@ -171,6 +186,8 @@ pub struct ScopeGate {
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
     /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
     profile_idem: Option<Vec<u8>>,
+    /// `LimitsAdmin` (WP-D3-19 task 2): the encoded key of the grant's target document, the only key it may write.
+    limits_target: Option<Vec<u8>>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
@@ -215,7 +232,27 @@ impl ScopeGate {
                 k.pop();
                 k
             }
+            // (WP-D3-19 task 2) the tenant administrative header `01 20 01 tenant`
+            (Some(t), None) if scope.purpose() == ScopePurpose::LimitsAdmin => {
+                let mut k = crate::key::KeyBuf::administrative(
+                    crate::key::AdminScope::Tenant(*t.as_bytes()),
+                    FAMILY_LIMITS_CONFIG,
+                )?
+                .finish()?;
+                k.pop();
+                k
+            }
             _ => Vec::new(),
+        };
+        // a scope the key codec refuses (no product constructor builds one) gets no target, so it writes nothing
+        let limits_target = match (scope.purpose(), t) {
+            (ScopePurpose::LimitsAdmin, Some(t)) => match scope.limits_namespace() {
+                Some(n) => LimitsConfigKey::namespace(n),
+                None => LimitsConfigKey::tenant(t),
+            }
+            .encode(scope)
+            .ok(),
+            _ => None,
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
             (ScopePurpose::NamespaceProfileAdmin, Some(actor)) if !header.is_empty() => {
@@ -233,6 +270,7 @@ impl ScopeGate {
             cursors: Vec::new(),
             wrote: false,
             profile_idem,
+            limits_target,
         })
     }
 
@@ -371,6 +409,13 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a limits scope writes its target's document only, by compare-and-set
+        // (SEAM-21 INV-ADM-17: the write is checked against what this transaction read); never its parent's
+        if self.purpose == ScopePurpose::LimitsAdmin
+            && (expected.is_none() || self.limits_target.as_deref() != Some(key))
+        {
+            return Err(violation());
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
@@ -431,7 +476,8 @@ impl ScopeGate {
             ScopePurpose::OutboxScan
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
-            | ScopePurpose::NamespaceProfileAdmin => Err(violation()),
+            | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::LimitsAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

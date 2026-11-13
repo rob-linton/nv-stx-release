@@ -22,6 +22,8 @@
 //   reused.
 // - entries: the BucketLimitEntry rules of bucket-limits.v1.proto (at most 64, dimension strictly ascending, LimitValue
 //   and BurstPolicy record forms, guaranteed 0).
+// - commit_id: the CommitId of the transaction that wrote this generation, 16 bytes, not all zero. The write is a
+//   self-marked administrative commit (no publication marker), so an undetermined commit is settled by reading it.
 syntax = "proto3";
 
 package nvstx.adm.v1;
@@ -33,4 +35,5 @@ message LimitsConfigDocument {
   bytes scope_id = 2;                     // TenantId or NamespaceId
   uint64 configured_generation = 3;       // >= 1
   repeated BucketLimitEntry entries = 4;  // <= 64, dimension strictly ascending
+  bytes commit_id = 5;                    // CommitId, the write's reconcile identity
 }

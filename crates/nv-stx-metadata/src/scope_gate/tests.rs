@@ -625,6 +625,104 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
     scope_violation(refuse_grant_scope(&s), "a restricted purpose");
 }
 
+/// (WP-D3-19 task 2) The LimitsAdmin gate, against a hand-written oracle: get and put of the administrative
+/// LimitsConfig `0x09` family only. ALLOW: a namespace target's scope reads its own document and its tenant's, and
+/// compare-and-sets its own; a tenant target's reads and compare-and-sets the tenant's. DENY: a plain put, a put of the
+/// parent (tenant) document under a namespace target, another namespace's or tenant's document (the key codec refuses
+/// to build it, and a forged key under another tenant's header is refused), a delete, scan, marker or unchecked op.
+#[test]
+fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
+    use crate::authority::LimitsConfigKey;
+    use crate::key::{AdminScope, KeyBuf};
+    use crate::records::limits_config::LimitsConfigDocument;
+    use nv_stx_types::id::CommitId;
+
+    let mut admitted = 0usize;
+    for domain in DOMAINS {
+        for family in 0..=u8::MAX {
+            for op in OPS {
+                let want = domain == DomainClass::Administrative
+                    && family == 0x09
+                    && matches!(op, Get | Put);
+                assert_eq!(
+                    family_admitted(ScopePurpose::LimitsAdmin, domain, family, op),
+                    want,
+                    "{domain:?} family {family:#04x} {op:?}"
+                );
+                admitted += usize::from(want);
+            }
+        }
+    }
+    assert_eq!(admitted, 2);
+
+    let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
+    let doc = |kind: u8, id: [u8; 16]| LimitsConfigDocument {
+        scope_kind: u32::from(kind),
+        scope_id: id.to_vec(),
+        configured_generation: 1,
+        entries: vec![],
+        commit_id: vec![0xC2; 16],
+    };
+    // a namespace target
+    let s = MetadataScope::for_test_limits_admin(tenant(), Some(ns(2)), commit, deadline());
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = LimitsConfigKey::namespace(ns(2)).encode(&s).unwrap();
+    let parent = LimitsConfigKey::tenant(tenant()).encode(&s).unwrap();
+    let mut want = vec![0x01, 0x20, 0x01];
+    want.extend_from_slice(tenant().as_bytes());
+    want.extend_from_slice(&[0x09, 0x03]);
+    want.extend_from_slice(ns(2).as_bytes());
+    assert_eq!(own, want);
+    g.get::<LimitsConfigDocument>(&own).unwrap();
+    g.get::<LimitsConfigDocument>(&parent).unwrap();
+    let nd = doc(0x03, *ns(2).as_bytes());
+    g.put(&own, &nd, Some(None)).unwrap();
+    g.put(&own, &nd, Some(Some(4))).unwrap();
+    scope_violation(g.put(&own, &nd, None), "a plain put");
+    let td = doc(0x02, *tenant().as_bytes());
+    scope_violation(g.put(&parent, &td, Some(Some(1))), "the parent's document");
+    scope_violation(
+        LimitsConfigKey::namespace(ns(3)).encode(&s).map(drop),
+        "another namespace's document",
+    );
+    scope_violation(
+        LimitsConfigKey::tenant(TenantId::from_bytes([0x77; 16]).unwrap())
+            .encode(&s)
+            .map(drop),
+        "another tenant's document",
+    );
+    let mut forged = KeyBuf::administrative(AdminScope::Tenant([0x77; 16]), 0x09).unwrap();
+    forged.u8(0x03).id(ns(2).as_bytes()).unwrap();
+    let forged = forged.finish().unwrap();
+    scope_violation(
+        g.get::<LimitsConfigDocument>(&forged),
+        "a key under another tenant's header",
+    );
+    scope_violation(g.delete::<LimitsConfigDocument>(&own), "a delete");
+    scope_violation(g.scan(0x09), "a scan");
+    scope_violation(g.marker(&standalone()), "a marker row");
+    scope_violation(g.unchecked(), "an unchecked op");
+    scope_violation(refuse_grant_scope(&s), "a restricted purpose");
+
+    // a tenant target: its own document only
+    let s = MetadataScope::for_test_limits_admin(tenant(), None, commit, deadline());
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = LimitsConfigKey::tenant(tenant()).encode(&s).unwrap();
+    g.get::<LimitsConfigDocument>(&own).unwrap();
+    g.put(&own, &td, Some(Some(1))).unwrap();
+    scope_violation(
+        LimitsConfigKey::namespace(ns(2)).encode(&s).map(drop),
+        "a namespace document under a tenant target",
+    );
+    // another purpose never builds the key
+    scope_violation(
+        LimitsConfigKey::tenant(tenant())
+            .encode(&scope(ScopePurpose::ObjectIo, 2))
+            .map(drop),
+        "an ObjectIo scope",
+    );
+}
+
 /// DENY (k): the typed range read (`GuardedTxn::scan`) asks the gate by the record's own family, as the named range
 /// reads do: under either grant purpose ObjectHead 0x10, ObjectVersion 0x11 and Job 0x82 (point reads only) are
 /// `MD_SCOPE_VIOLATION`, and PluginBinding 0x80 under OutboxScan. PRESERVE: OutboxEvent 0x70 under both, JobQueueIndex
@@ -713,7 +811,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 17] = [
+const EVERY_PURPOSE: [ScopePurpose; 18] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -731,6 +829,7 @@ const EVERY_PURPOSE: [ScopePurpose; 17] = [
     ScopePurpose::IdentityAdmin,
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
+    ScopePurpose::LimitsAdmin,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -750,7 +849,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::ClusterBootstrap
         | ScopePurpose::IdentityAdmin
         | ScopePurpose::FolderSecurityAdmin
-        | ScopePurpose::NamespaceProfileAdmin => true,
+        | ScopePurpose::NamespaceProfileAdmin
+        | ScopePurpose::LimitsAdmin => true,
     }
 }
 
@@ -775,8 +875,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
             same += 1;
         }
     }
-    // harness: both answers occur, so the comparison is not vacuous
-    assert_eq!(same, 16);
+    // harness: both answers occur, so the comparison is not vacuous (LimitsAdmin refuses both)
+    assert_eq!(same, 17);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();

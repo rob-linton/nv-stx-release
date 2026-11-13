@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
-    RequestContext,
+    ClusterBootstrapGrant, LimitsAdminGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant,
+    OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -283,6 +283,12 @@ pub enum ScopePurpose {
     /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
     /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     NamespaceProfileAdmin = 17,
+    /// (WP-D3-19 task 2, S4.19 slice (b)) One forwarded tenant or namespace limits read or write under a kernel-minted
+    /// [`LimitsAdminGrant`] ([`MetadataScope::for_limits_admin`]): an administrative scope of the grant's tenant that
+    /// reaches the LimitsConfig `0x09` documents of that tenant and of the grant's namespace only, reads by point get
+    /// and writes only by compare-and-set; every other family, key, scan, delete and marker is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]). Its commit is self-marked (the document records the CommitId).
+    LimitsAdmin = 18,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -412,6 +418,9 @@ pub struct MetadataScope {
     /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert (`None`: no `0x0B` row at all). `None` for every other scope.
     profile_actor: Option<PrincipalId>,
+    /// (WP-D3-19 task 2) A `LimitsAdmin` scope's namespace target: `Some(n)` when the grant was for namespace `n`'s
+    /// document (the scope may then also read its tenant's), `None` for the tenant's own and for every other scope.
+    limits_namespace: Option<NamespaceId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -729,6 +738,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: None,
+            limits_namespace: None,
         }
     }
 
@@ -797,6 +807,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(grant.commit()),
             profile_actor: None,
+            limits_namespace: None,
         }
     }
 
@@ -856,6 +867,7 @@ impl MetadataScope {
             operation,
             self_marked: None,
             profile_actor: None,
+            limits_namespace: None,
         }
     }
 
@@ -881,6 +893,60 @@ impl MetadataScope {
     /// for every other scope.
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
+    }
+    /// (WP-D3-19 task 2) A `LimitsAdmin` scope's namespace target (`None`: the tenant's own document, or not a
+    /// `LimitsAdmin` scope).
+    pub fn limits_namespace(&self) -> Option<NamespaceId> {
+        self.limits_namespace
+    }
+
+    /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):
+    /// administrative, the grant's tenant, no namespace header (the documents live under the tenant's administrative
+    /// scope, SEAM-03 §3.4.6 `0x09`), no principal (the actor is the grant's storage instance), the grant's namespace
+    /// as its target, the grant's deadline, and `commit` as its reconcile identity (the document records it). It reaches
+    /// the target's LimitsConfig `0x09` document, and for a namespace target its tenant's too, nothing else
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_limits_admin(grant: LimitsAdminGrant, commit: CommitId) -> Self {
+        Self::limits_admin(grant.tenant(), grant.namespace(), grant.deadline(), commit)
+    }
+
+    /// (WP-D3-19 task 2) A test `LimitsAdmin` scope that no kernel minted, as [`MetadataScope::for_limits_admin`]
+    /// builds one. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_limits_admin(
+        tenant: TenantId,
+        namespace: Option<NamespaceId>,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::limits_admin(tenant, namespace, deadline, commit)
+    }
+
+    fn limits_admin(
+        tenant: TenantId,
+        namespace: Option<NamespaceId>,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: Some(tenant),
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::LimitsAdmin,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: Some(commit),
+            profile_actor: None,
+            limits_namespace: namespace,
+        }
     }
 
     /// The `(tenant, namespace)` header of a namespace scope.
@@ -2518,6 +2584,96 @@ impl crate::records::bucket_limits::BucketLimitsDocument {
             bucket: BucketId::from_bytes(id)
                 .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not a BucketId"))?,
         })
+    }
+}
+
+/// The administrative LimitsConfig family tag (§3.4.6 `0x09`, tenant scope; SEAM-21 §3.8.3, OD-ADM-10).
+pub const FAMILY_LIMITS_CONFIG: u8 = 0x09;
+
+/// (WP-D3-19 task 2) LimitsConfig `0x09` key: `01 20 01 tenant 09 scope_kind scope_id` (§3.4.6 tuple
+/// `scope_kind:u8, scope_id`), under the owning tenant's administrative scope. A tenant's document is keyed
+/// `(0x02, tenant)`, a namespace's `(0x03, namespace)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitsConfigKey {
+    pub scope_kind: u8,
+    pub scope_id: [u8; 16],
+}
+
+impl LimitsConfigKey {
+    /// The tenant's own document.
+    pub fn tenant(t: TenantId) -> Self {
+        Self {
+            scope_kind: crate::records::limits_config::LIMITS_SCOPE_TENANT,
+            scope_id: *t.as_bytes(),
+        }
+    }
+    /// A namespace's document.
+    pub fn namespace(n: NamespaceId) -> Self {
+        Self {
+            scope_kind: crate::records::limits_config::LIMITS_SCOPE_NAMESPACE,
+            scope_id: *n.as_bytes(),
+        }
+    }
+}
+
+impl RecordKey for LimitsConfigKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        use crate::records::limits_config::{LIMITS_SCOPE_NAMESPACE, LIMITS_SCOPE_TENANT};
+        // SEAM-03 INV-MD-02: only a LimitsAdmin scope builds the key, under its own tenant, and names its tenant's
+        // document or its grant's namespace's; any other document of the tenant answers MD_SCOPE_VIOLATION
+        let tenant = match (scope.purpose, scope.domain, scope.tenant, scope.namespace) {
+            (ScopePurpose::LimitsAdmin, DomainClass::Administrative, Some(t), None) => t,
+            _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+        };
+        let reachable = match self.scope_kind {
+            LIMITS_SCOPE_TENANT => self.scope_id == *tenant.as_bytes(),
+            LIMITS_SCOPE_NAMESPACE => scope
+                .limits_namespace
+                .is_some_and(|n| self.scope_id == *n.as_bytes()),
+            _ => false,
+        };
+        if !reachable {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
+            FAMILY_LIMITS_CONFIG,
+        )?;
+        k.u8(self.scope_kind).id(&self.scope_id)?;
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::limits_config::LimitsConfigDocument {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_LIMITS_CONFIG;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::limits_config::LIMITS_CONFIG_SCHEMA_VERSION;
+    type Key = LimitsConfigKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::limits_config::LIMITS_CONFIG_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<LimitsConfigKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the scope it is stored under, so another scope's document is refused
+        let kind = u8::try_from(self.scope_kind)
+            .map_err(|_| MdCodecError::ValueMalformed("limits scope_kind is not a u8"))?;
+        let id: [u8; 16] = self
+            .scope_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("limits scope_id is not 16 bytes"))?;
+        Ok(Some(LimitsConfigKey {
+            scope_kind: kind,
+            scope_id: id,
+        }))
     }
 }
 
