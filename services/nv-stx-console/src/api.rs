@@ -1159,7 +1159,13 @@ async fn route<S: AsyncRead + Unpin>(
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
         // WP-D3-29 task 4: S/trust (console:trust.admin)
         ("GET", trust::TRUST_PATH) => trust::get(console),
-        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
+        ("PUT", trust::TRUST_PATH) => trust::put(
+            if_match,
+            &head.all(trust::TIMESTAMP_HEADER),
+            &body,
+            &session,
+            console,
+        ),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
