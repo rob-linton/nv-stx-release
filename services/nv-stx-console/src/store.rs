@@ -97,7 +97,8 @@ pub(crate) use enrollment::{
     DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant,
     ExcludedTarget, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation,
     ProfileDeployment, ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice,
-    RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError,
+    RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError, WorkspaceReset,
+    WorkspaceResetKind,
 };
 
 /// The journal's file name in the state directory.
