@@ -587,6 +587,19 @@ impl Payload {
         }
     }
 
+    /// The SHA-256 of the record's bytes (q79 slice 3: an OBJECT_META v5 entry's digest).
+    #[cfg(feature = "object-meta")]
+    fn sha256(&self) -> [u8; 32] {
+        let mut c = Context::new(&SHA256);
+        match self {
+            Self::Flat(v) => c.update(v),
+            Self::Parts(p) => p.iter().for_each(|b| c.update(b)),
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(c.finish().as_ref());
+        out
+    }
+
     /// The bytes as one buffer (a copy for parts): for a record held for the caller, which a shared session never
     /// holds ([`PutSession::write_shared`]), and for an erasure-coded stripe's data fragments (S4.12 slice 1), whose
     /// parity is computed over whole buffers.
@@ -640,6 +653,10 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// q79 slice 2: the held last record, once cut.
     #[cfg(feature = "object-meta")]
     last: Option<Payload>,
+    /// q79 slice 3: every cut record's own SHA-256, in object order, while the last record is held (the OBJECT_META v5
+    /// entries the replay checks each earlier record against).
+    #[cfg(feature = "object-meta")]
+    record_sha256: Vec<[u8; 32]>,
     /// S4.12 slice 1: the stripe of an erasure-coded PUT, when [`Self::set_ec`] made one.
     #[cfg(feature = "ec-provisional")]
     ec: Option<ec_session::EcState<'s>>,
@@ -808,6 +825,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             defer_last: false,
             #[cfg(feature = "object-meta")]
             last: None,
+            #[cfg(feature = "object-meta")]
+            record_sha256: Vec::new(),
             #[cfg(feature = "ec-provisional")]
             ec: None,
         })
@@ -823,6 +842,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// streaming while a batch syncs.
     pub fn batch(&self) -> usize {
         self.batch
+    }
+
+    /// The plan's record count (q79 slice 3: storage sizes a held body's OBJECT_META v5 by it before holding).
+    pub fn planned(&self) -> usize {
+        self.planned
     }
 
     /// The receipts of the records written so far, in object order.
@@ -905,6 +929,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         ids: &mut impl RecordIds,
     ) -> Result<(), NvStxError> {
         for payload in done {
+            // q79 slice 3: each record's own digest, taken while its bytes are in hand
+            #[cfg(feature = "object-meta")]
+            if self.defer_last {
+                self.record_sha256.push(payload.sha256());
+            }
             self.pending.push(payload);
             let cut = self.issued().saturating_add(self.pending.len());
             // q79 slice 2: the last record is held, and the write that cuts it returns once every earlier one is durable
@@ -1493,6 +1522,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 Some(DeferredRecord {
                     lane,
                     payload: bytes,
+                    earlier_sha256: Vec::new(),
                 }),
             ));
         }
@@ -1524,6 +1554,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     staging_lease: self.staging_lease,
                 },
                 payload,
+                earlier_sha256: Vec::new(),
             }),
         ))
     }
@@ -1552,10 +1583,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .iter()
             .try_fold(0u64, |n, r| n.checked_add(r.logical_length));
         let total = earlier.and_then(|n| n.checked_add(u64::try_from(payload.len()).ok()?));
-        if self.receipts.len().checked_add(1) != Some(self.planned) || total != Some(logical_length)
+        if self.receipts.len().checked_add(1) != Some(self.planned)
+            || total != Some(logical_length)
+            || self.record_sha256.len() != self.planned
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // the last record's own digest is no entry: the carrier is checked by its CRCs and by the object's digest
+        self.record_sha256.truncate(self.receipts.len());
         Ok((
             PutReady {
                 logical_length,
@@ -1573,6 +1608,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     staging_lease: self.staging_lease,
                 },
                 payload,
+                earlier_sha256: self.record_sha256,
             }),
         ))
     }
@@ -1583,6 +1619,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 pub struct DeferredRecord<'s, St: EncodedStore> {
     lane: CommitLane<'s, St>,
     payload: Vec<u8>,
+    /// q79 slice 3: a held last record's earlier records' own SHA-256s, in object order (empty for a single record).
+    earlier_sha256: Vec<[u8; 32]>,
 }
 
 #[cfg(feature = "object-meta")]
@@ -1607,6 +1645,12 @@ pub struct DeferredWriteFailed {
 
 #[cfg(feature = "object-meta")]
 impl<St: EncodedStore> DeferredRecord<'_, St> {
+    /// q79 slice 3: the earlier records' own SHA-256s, in object order, for the OBJECT_META v5 entries (empty for a held
+    /// single record).
+    pub fn earlier_sha256(&self) -> &[[u8; 32]] {
+        &self.earlier_sha256
+    }
+
     /// Writes the record, with `meta` (an encoded `ObjectMetaV1` whose carrier is this record) as its critical,
     /// IN_AAD OBJECT_META TLV when `Some` (the early path: the commit mark rides the data's own `fdatasync`), or as a
     /// plain data record when `None` (a fallback to the synchronous publication, which carries no mark). The receipt
