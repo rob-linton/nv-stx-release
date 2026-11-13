@@ -342,17 +342,37 @@ pub(crate) struct MetaClient {
     sessions: std::sync::Arc<[std::sync::RwLock<Client>]>,
     /// Per place: its session is lost (set by `main` after READY, cleared by [`MetaClient::replace`]).
     lost: std::sync::Arc<[std::sync::atomic::AtomicBool]>,
+    /// D503: per place, its session task has ended ([`MetaClient::mark_lost`]); a place only `lost` is a running session
+    /// of a node another of whose sessions ended ([`MetaClient::mark_suspect`]).
+    ended: std::sync::Arc<[std::sync::atomic::AtomicBool]>,
+    /// D503: per place, the storage target (node) its session dials: a call lost before any answer is retried once on a
+    /// place of another node.
+    targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The place for turn `turn` of `n`: the turn's own place, or the next one whose session is not lost (#830 review
-/// MED-2). Only when every place is lost is the turn's own place used (its call fails: the 503 it then deserves).
-fn live_place(turn: usize, n: usize, lost: impl Fn(usize) -> bool) -> usize {
+/// MED-2). When every place is lost, the next one whose session still runs (D503: a place only suspect, [`MetaClient::
+/// mark_suspect`]); only when every session has ended is the turn's own place used (its call fails: the 503 it then
+/// deserves).
+fn live_place(
+    turn: usize,
+    n: usize,
+    lost: impl Fn(usize) -> bool,
+    ended: impl Fn(usize) -> bool,
+) -> usize {
     let n = n.max(1);
-    (0..n)
-        .map(|k| (turn.wrapping_add(k)) % n)
+    let order = || (0..n).map(|k| (turn.wrapping_add(k)) % n);
+    order()
         .find(|&i| !lost(i))
+        .or_else(|| order().find(|&i| !ended(i)))
         .unwrap_or(turn % n)
+}
+
+fn flag(flags: &[std::sync::atomic::AtomicBool], i: usize) -> bool {
+    flags
+        .get(i)
+        .is_some_and(|l| l.load(std::sync::atomic::Ordering::Acquire))
 }
 
 impl MetaClient {
@@ -362,17 +382,32 @@ impl MetaClient {
         Self::over(vec![session]).unwrap_or_else(|| unreachable!("one session"))
     }
 
-    /// A client over `sessions`, taken in turn; `None` for none.
+    /// A client over `sessions`, taken in turn, all on one storage target; `None` for none.
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn over(sessions: Vec<Client>) -> Option<MetaClient> {
+        Self::over_targets(sessions.into_iter().map(|c| (0, c)).collect())
+    }
+
+    /// D503: a client over `sessions`, each tagged with the storage target (node) it dials, taken in turn; `None` for
+    /// none.
+    pub(crate) fn over_targets(sessions: Vec<(usize, Client)>) -> Option<MetaClient> {
         if sessions.is_empty() {
             return None;
         }
-        Some(MetaClient {
-            lost: sessions
+        let flags = || {
+            sessions
                 .iter()
                 .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect()
+        };
+        Some(MetaClient {
+            lost: flags(),
+            ended: flags(),
+            targets: sessions.iter().map(|(t, _)| *t).collect(),
+            sessions: sessions
+                .into_iter()
+                .map(|(_, c)| std::sync::RwLock::new(c))
                 .collect(),
-            sessions: sessions.into_iter().map(std::sync::RwLock::new).collect(),
             next: std::sync::Arc::default(),
         })
     }
@@ -380,10 +415,35 @@ impl MetaClient {
     /// Marks place `i`'s session lost: calls pass it over until [`MetaClient::replace`] fills it again. `false` when
     /// there is no place `i`.
     pub(crate) fn mark_lost(&self, i: usize) -> bool {
+        let (Some(l), Some(e)) = (self.lost.get(i), self.ended.get(i)) else {
+            return false;
+        };
+        e.store(true, std::sync::atomic::Ordering::Release);
+        l.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// D503: marks place `i` lost while its session still runs, because another session of its node ended: calls pass
+    /// it over while another place is live, and prefer it to an ended place. [`MetaClient::mark_live`] or
+    /// [`MetaClient::replace`] clears it. `false` when there is no place `i`.
+    pub(crate) fn mark_suspect(&self, i: usize) -> bool {
         let Some(l) = self.lost.get(i) else {
             return false;
         };
         l.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// D503: place `i`'s running session is live again (its node formed a new session); a place whose session ended
+    /// stays lost until [`MetaClient::replace`]. `false` when there is no place `i` or its session ended.
+    pub(crate) fn mark_live(&self, i: usize) -> bool {
+        let Some(l) = self.lost.get(i) else {
+            return false;
+        };
+        if flag(&self.ended, i) {
+            return false;
+        }
+        l.store(false, std::sync::atomic::Ordering::Release);
         true
     }
 
@@ -403,6 +463,9 @@ impl MetaClient {
         *place
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+        if let Some(e) = self.ended.get(i) {
+            e.store(false, std::sync::atomic::Ordering::Release);
+        }
         if let Some(l) = self.lost.get(i) {
             l.store(false, std::sync::atomic::Ordering::Release);
         }
@@ -410,19 +473,40 @@ impl MetaClient {
     }
 
     /// The session for the next call, in turn, passing over lost places (a handle: cloning a [`Client`] is cheap).
+    #[cfg(all(test, feature = "bed-file-identity"))]
     fn session(&self) -> Client {
+        self.session_at().1
+    }
+
+    /// [`MetaClient::session`] and its place.
+    fn session_at(&self) -> (usize, Client) {
         let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let i = live_place(turn, self.sessions.len(), |p| {
-            self.lost
-                .get(p)
-                .is_some_and(|l| l.load(std::sync::atomic::Ordering::Acquire))
-        });
+        let i = live_place(
+            turn,
+            self.sessions.len(),
+            |p| flag(&self.lost, p),
+            |p| flag(&self.ended, p),
+        );
+        (i, self.client_at(i))
+    }
+
+    fn client_at(&self, i: usize) -> Client {
         self.sessions
             .get(i)
             .unwrap_or_else(|| unreachable!("at least one session"))
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// D503: the next live place after `place` whose storage target (node) is another than `place`'s; `None` when every
+    /// other node's places are lost, or there is no other node.
+    fn live_place_of_another_node(&self, place: usize) -> Option<usize> {
+        let n = self.sessions.len();
+        let node = self.targets.get(place).copied();
+        (1..n)
+            .map(|k| place.wrapping_add(k) % n)
+            .find(|&j| self.targets.get(j).copied() != node && !flag(&self.lost, j))
     }
 
     /// C2 `LookupCredential` (method 4): the date- and region-scoped signing key of one access key, checked against
@@ -792,6 +876,11 @@ impl MetaClient {
 
     /// [`MetaClient::call`] for a request that needs `need` negotiated on the session it goes out on (and declares it
     /// required): without it the call is refused here and never sent ([`LIST_VERSIONS_UNNEGOTIATED`]).
+    ///
+    /// D503: a call whose session was lost before any answer ([`MetaError::Lost`]: the stream did not open, or ended
+    /// before its RESPONSE) is sent once more, on the next live place of another storage node, at `route_attempt` 2.
+    /// Never twice, and never after an answer or on any other failure (a timeout, a refusal, a peer's code): the
+    /// second failure is the answer. With no live place of another node, the first failure is the answer.
     async fn call_needing(
         &self,
         h: &MetaHeader,
@@ -799,7 +888,43 @@ impl MetaClient {
         body: proto::envelope::Body,
         need: FeatureSet,
     ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
-        let session = self.session();
+        let (place, session) = self.session_at();
+        match self
+            .call_on(session, h, method, body.clone(), need, 1)
+            .await
+        {
+            Err(MetaError::Lost(ending)) => {
+                let Some(again) = self.live_place_of_another_node(place) else {
+                    return Err(MetaError::Lost(ending));
+                };
+                tracing::warn!(
+                    method,
+                    meta.place = place,
+                    target.index = self.targets.get(place).copied().unwrap_or(usize::MAX),
+                    retry.meta.place = again,
+                    retry.target.index = self.targets.get(again).copied().unwrap_or(usize::MAX),
+                    reason = "transport lost before any answer",
+                    route_attempt = 2u32,
+                    "D503: a META call's session was lost before any answer; it is sent once more on a live session \
+                     of another node"
+                );
+                self.call_on(self.client_at(again), h, method, body, need, 2)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// [`MetaClient::call_needing`] on `session`, as `route_attempt` `attempt`.
+    async fn call_on(
+        &self,
+        session: Client,
+        h: &MetaHeader,
+        method: u32,
+        body: proto::envelope::Body,
+        need: FeatureSet,
+        attempt: u32,
+    ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
         let negotiated = session.features();
         // S4.6 slice 3b review H2: a storage that did not negotiate a request's feature would ignore its fields and
         // answer another request (a head page for a versions page): refused before anything is sent
@@ -831,7 +956,7 @@ impl MetaClient {
             required: Some(required.into()),
             ids: Some(proto::RequestIds {
                 request_id: h.request_id.as_bytes().to_vec(),
-                route_attempt: 1,
+                route_attempt: attempt,
                 // SEAM-08 INV-RPC-08: lb to storage is depth 1
                 delegation_depth: 1,
                 commit_id: Vec::new(),

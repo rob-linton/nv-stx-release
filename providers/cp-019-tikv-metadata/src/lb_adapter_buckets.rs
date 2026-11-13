@@ -6,7 +6,7 @@
 //! The order, every step before the snapshot refusing without a read:
 //! 1. decode (`ERR_MALFORMED_MESSAGE`);
 //! 2. the acceptance rule of skeleton item (c) (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the context guard kinds (`Folder` is `ERR_FEATURE_DISABLED`);
+//! 3. the context guard kinds (S4.7: a `Folder` guard is re-read like the others);
 //! 4. one snapshot: the context check, then the BucketNameCatalog `0x02` scan of the namespace, each entry joined to
 //!    its BucketRecord `0x03` through `assemble_bucket` (the catalog holds only `Active` buckets, §3.6.1) and to its
 //!    bucket policy stripe 0 (the `BucketPolicy(bucket)` generation that fences the owner);
@@ -60,7 +60,6 @@ where
     /// - `ERR_MALFORMED_MESSAGE`: outside the fixed shape (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard (before any read).
     /// - `AUZ_POLICY_CHANGED`: the context's policy generation or a guard differs from the store.
     /// - `MD_BOUND_EXCEEDED`: more than [`LIST_BUCKETS_MAX`] buckets in the namespace.
     /// - the store's failure class; `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for malformed or foreign stored state.

@@ -16,7 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
+    RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -277,6 +278,11 @@ pub enum ScopePurpose {
     /// `0x41` reads and writes, the (b2) guard bump of the nearest explicit ancestor's `0x40` record or of
     /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
     FolderSecurityAdmin = 16,
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026) One forwarded NamespaceSecurityProfile
+    /// update under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_namespace_profile`]): its own
+    /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
+    /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    NamespaceProfileAdmin = 17,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -722,6 +728,33 @@ impl MetadataScope {
         }
     }
 
+    /// (KMS 2e (ii-a1)) A test `NamespaceProfileAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_namespace_profile`] builds one from a grant: `tenant`/`namespace`, no principal, the first
+    /// epoch, `commit` its reconcile identity. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_profile(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::NamespaceProfileAdmin,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s
+    }
+
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
     /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
     /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
@@ -743,6 +776,31 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(grant.commit()),
         }
+    }
+
+    /// (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling, conditions 1-3 and 5) The `NamespaceProfileAdmin` scope of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope): the grant's tenant, namespace and
+    /// epoch, no principal (the actor is the grant's storage instance), the grant's deadline (the dispatch's own, never
+    /// later), and `commit` as its reconcile identity (the commit is self-marked, as the bootstrap scope's). The store
+    /// admits under it only the namespace's own `0xC0` rows: point gets, range reads and insert-if-absent writes
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_namespace_profile(grant: NamespaceProfileGrant, commit: CommitId) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::NamespaceProfileAdmin,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -2157,6 +2215,83 @@ impl crate::records::destination_grant::DestinationGrant {
             })?,
         })
     }
+}
+
+/// The NamespaceSecurityProfile family tag (§3.4.4 `0xC0`; SEAM-02 §3.9).
+pub const FAMILY_NAMESPACE_SECURITY_PROFILE: u8 = 0xC0;
+
+/// NamespaceSecurityProfile `0xC0` key (§3.4.4): `(profile_version)`. Every version is retained (§3.6 L688).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceSecurityProfileKey {
+    pub profile_version: u64,
+}
+
+impl ReadSetKey for NamespaceSecurityProfileKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u64(self.profile_version);
+        Ok(())
+    }
+}
+
+read_set_key!(NamespaceSecurityProfileKey);
+
+impl ScanKey for NamespaceSecurityProfileKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Ok(Self {
+            profile_version: r.u64()?,
+        })
+    }
+}
+
+impl Record for crate::records::namespace_security_profile::NamespaceSecurityProfile {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::namespace_security_profile::NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION;
+    type Key = NamespaceSecurityProfileKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::namespace_security_profile::NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<NamespaceSecurityProfileKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body's profile_version is its key's (nv-stx5 condition 2), so a row stored under
+        // another version is refused, never read as the current profile
+        Ok(Some(NamespaceSecurityProfileKey {
+            profile_version: self.profile_version,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(
+            NamespaceSecurityProfileKey {
+                profile_version: self.profile_version,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
+/// The whole NamespaceSecurityProfile `0xC0` range of `scope`'s namespace: every version, in version order, so a
+/// reverse scan of limit 1 reads the current one (nv-stx5 condition 4).
+///
+/// # Errors
+/// The codec's error for a scope with no namespace.
+pub fn namespace_security_profile_range(
+    scope: &MetadataScope,
+) -> Result<crate::key::KeyRange, MdError> {
+    let start = scope.key(FAMILY_NAMESPACE_SECURITY_PROFILE)?.finish()?;
+    let end = crate::key::strinc(&start)?;
+    Ok(crate::key::KeyRange { start, end })
 }
 
 /// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).

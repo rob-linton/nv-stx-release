@@ -183,6 +183,20 @@ impl UnitSource {
         }
     }
 
+    /// Whether the account of the [`SUPERVISED_UNITS`] unit of `role` is installed in the passwd file.
+    pub(crate) fn role_installed(&self, role: ServiceRole) -> bool {
+        match self {
+            UnitSource::Passwd(path) => Self::entries(path).is_some_and(|entries| {
+                SUPERVISED_UNITS
+                    .iter()
+                    .filter(|u| u.role == role)
+                    .any(|u| entries.iter().any(|e| e.name == u.account))
+            }),
+            #[cfg(test)]
+            UnitSource::Fixed(map) => map.iter().any(|(_, u)| u.role == role),
+        }
+    }
+
     /// Whether any [`SUPERVISED_UNITS`] account is installed (the socket's enabling condition).
     fn any_installed(&self) -> bool {
         match self {

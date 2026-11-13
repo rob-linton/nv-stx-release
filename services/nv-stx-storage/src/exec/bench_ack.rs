@@ -301,7 +301,17 @@ pub(crate) struct BenchAck {
     groups: Grouper,
     /// S6.28 L1: whether [`Grouper`] is used at all (`object_meta_group_publication`; off by default).
     group_publication: std::sync::atomic::AtomicBool,
+    /// E5b tail run (bed only): the hold file ([`BenchAck::set_publication_hold`]); unset holds nothing.
+    #[cfg(feature = "bed-config-source")]
+    hold_file: std::sync::OnceLock<std::path::PathBuf>,
+    /// q79 slice 3: whether a PutObject of 2..=16 records is held one-sync (`object_meta_one_sync_multi_record`, set at
+    /// start; the process default before that is off).
+    multi_record: std::sync::atomic::AtomicBool,
 }
+
+/// E5b tail run: how often a held publication looks at its hold file again.
+#[cfg(feature = "bed-config-source")]
+const HOLD_POLL: Duration = Duration::from_millis(20);
 
 /// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
 type PublishTask = Box<dyn FnOnce() + Send>;
@@ -689,6 +699,56 @@ impl BenchAck {
                  transaction (up to 8); off by default until the card and arm64 A/Bs"
             );
         }
+    }
+
+    /// E5b tail run (XO ruling 3, 12 November 2026; `metadata.bench_publication_hold_file`, bed builds only): while
+    /// `file` exists, every answered PUT's background publication waits before it starts ([`BenchAck::hold`]). Set
+    /// once at start; one WARN when set.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_publication_hold(&self, file: Option<std::path::PathBuf>) {
+        let Some(file) = file else { return };
+        tracing::warn!(
+            key = crate::config::BENCH_PUBLICATION_HOLD_FILE_KEY,
+            file = %file.display(),
+            "BENCH HOLD: while this file exists, answered PUTs' background publications wait (a bed's power-cut test \
+             of the start-up replay; never in a product build)"
+        );
+        let _ = self.hold_file.set(file);
+    }
+
+    /// E5b tail run: waits while the hold file exists (one WARN per held publication); returns at once when no file
+    /// is set or it is absent. `true` when it waited. A product build (no `bed-config-source`) never waits.
+    pub(crate) fn hold(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        if let Some(f) = self.hold_file.get()
+            && f.exists()
+        {
+            tracing::warn!(file = %f.display(), "BENCH HOLD: an answered PUT's publication waits for the hold file");
+            while f.exists() {
+                std::thread::sleep(HOLD_POLL);
+            }
+            tracing::warn!(file = %f.display(), "BENCH HOLD: the hold file is gone; the publication goes on");
+            return true;
+        }
+        false
+    }
+
+    /// q79 slice 3: turns multi-record one-sync on or off (`object_meta_one_sync_multi_record`, read at start; on by
+    /// default since slice 4); one WARN when on.
+    pub(crate) fn set_multi_record(&self, on: bool) {
+        self.multi_record.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY,
+                "q79: a PutObject of 2 to 16 records is answered one-sync, its last record carrying the OBJECT_META v5 \
+                 once every earlier record is durable; the start's replay checks each earlier record's SHA-256"
+            );
+        }
+    }
+
+    /// q79 slice 3: whether the start turned multi-record one-sync on (with one-sync itself).
+    pub(crate) fn multi_record(&self) -> bool {
+        self.one_sync() && self.multi_record.load(Ordering::Relaxed)
     }
 }
 
@@ -2005,6 +2065,11 @@ pub(crate) struct JobComplete {
     pub(crate) root_page: Vec<u8>,
     /// The assembled object's length.
     pub(crate) logical_length: u64,
+    /// q79 C8a (nv-stx's SEAM-05 ruling (iii)): this process's hold of the answered, unpublished Complete, taken before
+    /// its plan pinned the parts and released when the job is dropped (published, given up or failed): CP-017's kind 7
+    /// and kind 8 for the upload wait meanwhile, since the pinned ASSEMBLY is not in metadata until the publication.
+    /// `None` for a replayed Complete (the replay publishes or quarantines it before the reclaimer starts).
+    pub(crate) pending: Option<Arc<nv_stx_object_io::pipeline::reclaim::CompleteHold>>,
 }
 
 /// q87 MP1: the part a [`Job`] commits.
@@ -2679,6 +2744,7 @@ fn commit_part_job(
         ..staged.clone()
     };
     let req = PartCommitRequest {
+        leaves: &[],
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,
@@ -2947,6 +3013,8 @@ impl BenchPut {
                 let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
+                // E5b tail run (bed builds only): an answered PUT, its publication held while the hold file exists
+                pending.ack.hold();
                 pending.ack.wait_turn(&pending.ticket);
                 let job: Arc<Job> = Arc::from(job);
                 // S6.28 L1: at the front of its key's queue, the job may publish in a group transaction; given back,

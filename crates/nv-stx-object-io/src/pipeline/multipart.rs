@@ -90,13 +90,13 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 
-use super::engine::PutMetadata;
+use super::engine::{MAX_INLINE_RECORDS, PutMetadata};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
     PublishRequest, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
-    commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, precheck, sha256,
-    staged_manifest, version_absent, version_rows,
+    commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, part_leaf, part_root,
+    precheck, precheck_part, sha256, staged_manifest, version_absent, version_rows,
 };
 use super::versioning::Supersede;
 
@@ -161,6 +161,10 @@ pub struct PartCommitRequest<'a> {
     /// The checksum's value the lb matched (the permit's, MAC-covered), stored with the part for the completion to
     /// compare; `None` without one.
     pub checksum: Option<&'a [u8]>,
+    /// q79 C7: for a part of more than [`MAX_INLINE_RECORDS`] records, the kernel-minted commit identity of each of its
+    /// leaf pages (one per [`MAX_INLINE_RECORDS`] records, in order), each staged in its own transaction before the
+    /// part commit writes the Interior root over them; empty for a part of one page.
+    pub leaves: &'a [CommitId],
 }
 
 /// A committed part.
@@ -523,7 +527,21 @@ async fn commit_part_with<Md: MetadataAuthority>(
     let staged = req.staged;
     // SEAM-05 INV-IO-19: the part is committed only for the verdict matched to this commit and length (G12), with the
     // publication's namespace, security-domain and record checks
-    let bucket = precheck(staged)?.bucket;
+    let bucket = if req.leaves.is_empty() {
+        precheck(staged)?.bucket
+    } else {
+        // q79 C7: an answered (ordered) part over one page is C8's; each leaf has its own fresh commit identity
+        if by_order
+            || req
+                .leaves
+                .iter()
+                .enumerate()
+                .any(|(i, c)| *c == staged.commit_id || req.leaves[..i].contains(c))
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        precheck_part(staged, req.leaves.len())?.bucket
+    };
     // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
     if staged.inline.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -535,12 +553,23 @@ async fn commit_part_with<Md: MetadataAuthority>(
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // q79 C7: a part over one page stages its leaf pages first (each its own transaction); its commit then writes the
+    // Interior root over them, and their records' entries are already written
+    let leaves = if req.leaves.is_empty() {
+        Vec::new()
+    } else {
+        stage_part_leaves(md, req, bucket).await?
+    };
     let StagedManifest {
         root: _,
         page,
         directory,
         owners,
-    } = staged_manifest(staged)?;
+    } = if leaves.is_empty() {
+        staged_manifest(staged)?
+    } else {
+        part_root(staged, leaves.clone())?
+    };
     let upload_key = MultipartUploadKey {
         bucket,
         upload: req.upload_id,
@@ -675,6 +704,18 @@ async fn commit_part_with<Md: MetadataAuthority>(
             uploaded_ns,
         };
         txn.put_if_revision(&part_key, &part, base)?;
+        // q79 C8a (review M1; nv-stx's ruling, condition 1): the replaced row's manifest is unreferenced staging once no
+        // part row names it; its durable handoff commits with the replacement (two-sync and by-order alike), never after
+        if let Some(p) = &previous
+            && p.record.staged_manifest_id != staged.manifest_id.as_bytes()
+        {
+            replaced_handoff(txn, req, bucket, &p.record.staged_manifest_id).await?;
+        }
+        // q79 C7 (nv-stx's ruling, condition (ii)): the staged leaves are exactly pages 1..=n of this manifest, each
+        // the page its root entry's digest names, and no page n + 1
+        if !leaves.is_empty() {
+            check_leaves(txn, &page_key, &leaves).await?;
+        }
         // the staged manifest: fresh IDs, so every row is expected absent
         txn.put_if_revision(&page_key, &page, None)?;
         for (k, v) in &directory {
@@ -695,6 +736,211 @@ async fn commit_part_with<Md: MetadataAuthority>(
         },
         fate,
     ))
+}
+
+/// q79 C8a: emits the `PartReplaced` handoff (kind 8) for the stored part row `req` replaces, whose manifest is
+/// `replaced`, inside the replacing transaction. The handoff carries the SHA-256 of that manifest's root (page 0, read
+/// here) for the consumer's walk, under the request's `handoff_event_id` (unused otherwise by a part, which commits no
+/// version). An invalid manifest ID or a missing root page is `ERR_INTERNAL`.
+async fn replaced_handoff<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PartCommitRequest<'_>,
+    bucket: BucketId,
+    replaced: &[u8],
+) -> Result<(), NvStxError> {
+    let staged = req.staged;
+    let bad = || refuse(err::ERR_INTERNAL);
+    // a part commits no version, so its request's overwrite handoff ID is free for this one
+    let event_id = staged.handoff_event_id;
+    let manifest = ManifestId::from_bytes(<[u8; 16]>::try_from(replaced).map_err(|_| bad())?)
+        .map_err(|_| bad())?;
+    let root = txn
+        .get::<ManifestPageBody>(&ManifestPageKey {
+            bucket,
+            key: staged.put.key.clone(),
+            manifest,
+            page: 0,
+        })
+        .await?
+        .ok_or_else(|| {
+            tracing::error!(
+                request_id = %staged.ctx.request_id(),
+                origin = ORIGIN,
+                "io.multipart: a stored part names a manifest with no root page; the re-upload is refused"
+            );
+            bad()
+        })?;
+    let root_digest: [u8; 32] = sha256(root.record.as_bytes())
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad())?;
+    let h = Handoff::PartReplaced {
+        bucket,
+        key: staged.put.key.clone(),
+        generation: staged.put.generation,
+        upload: req.upload_id,
+        part_number: req.part_number,
+        manifest,
+        root_digest,
+    };
+    let ev = gc_handoff::draft(
+        staged.ctx,
+        event_id,
+        staged.commit_id,
+        staged.committed_at_ns,
+        &h,
+    )
+    .ok_or_else(bad)?;
+    txn.emit(ev).await?;
+    Ok(())
+}
+
+/// q79 C7: stages a part's leaf pages (pages 1..=n of its manifest, [`MAX_INLINE_RECORDS`] records each, in order),
+/// one CP-019 transaction each: the page, its records' RecordDirectory entries and owners, every row expected absent
+/// (leaf page keys are create-only), and the leaf's own marker under its commit identity. Returns the Interior root's
+/// entries over them. Each transaction's key count is bounded by the page width, never by the part's size (INV-IO-04).
+/// A leaf that is not staged abandons the part with nothing committed (`IO_CANDIDATE_ABANDONED`).
+async fn stage_part_leaves<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PartCommitRequest<'_>,
+    bucket: BucketId,
+) -> Result<Vec<InteriorEntry>, NvStxError> {
+    let staged = req.staged;
+    let leaves = req.leaves;
+    let scope = MetadataScope::from_verified(staged.ctx, ScopePurpose::ObjectIo)?;
+    // q79 C7 (nv-stx's ruling Q2): the first leaf transaction also commits the part's durable handoff of every leaf it
+    // will stage, so a part whose commit fails or crashes, or that a later upload of its number replaces, leaves CP-017
+    // the event (kind 7); its leaves are unreferenced staging once no part row of the upload names this manifest
+    let mut handoff = {
+        let lease = staged
+            .receipts
+            .first()
+            .map(|r| r.staging_lease_id)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let h = Handoff::PartStagedPages {
+            bucket,
+            key: staged.put.key.clone(),
+            generation: staged.put.generation,
+            upload: req.upload_id,
+            part_number: req.part_number,
+            manifest: staged.manifest_id,
+            lease,
+            leaves: u16::try_from(leaves.len()).map_err(|_| refuse(err::ERR_INTERNAL))?,
+        };
+        let event_id = staged
+            .staged_event_id
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let first = leaves.first().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        Some(
+            gc_handoff::draft(staged.ctx, event_id, *first, staged.committed_at_ns, &h)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        )
+    };
+    let mut entries = Vec::with_capacity(leaves.len());
+    let mut start = 0u64;
+    for (index, (commit, receipts)) in leaves
+        .iter()
+        .zip(staged.receipts.chunks(MAX_INLINE_RECORDS as usize))
+        .enumerate()
+    {
+        let page_number = u32::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_add(1))
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let leaf = part_leaf(staged, page_number, start, receipts)?;
+        let page_key = ManifestPageKey {
+            bucket,
+            key: staged.put.key.clone(),
+            manifest: staged.manifest_id,
+            page: page_number,
+        };
+        let marker = marker(bucket, &staged.put.key, staged.put.generation, *commit);
+        let failed = |e: &NvStxError| {
+            tracing::warn!(
+                request_id = %staged.ctx.request_id(),
+                origin = ORIGIN,
+                leaf = page_number,
+                store.code = ?e.code(),
+                "io.multipart: a part's leaf page was not staged; the part is abandoned, nothing committed"
+            );
+            NvStxError::builder(io::IO_CANDIDATE_ABANDONED)
+                .origin(ORIGIN)
+                .build()
+        };
+        let mut txn = md
+            .begin(&scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let mut wrote = txn.put_if_revision(&page_key, &leaf.page, None);
+        for (k, v) in &leaf.directory {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        // D37 K2: the leaf's RecordOwner intents commit with its directory entries
+        for (k, v) in &leaf.owners {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        if let (Ok(()), Some(ev)) = (&wrote, handoff.take()) {
+            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06)
+            wrote = txn.emit(ev).await.map(|_| ());
+        }
+        if let Err(e) = wrote {
+            let _ = txn.rollback().await;
+            return Err(failed(&e));
+        }
+        if let Err(e) = txn.commit(Some(marker)).await {
+            return Err(failed(&e));
+        }
+        let end = start
+            .checked_add(receipts.iter().map(|r| r.logical_length).sum::<u64>())
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let child_sha256: [u8; 32] = leaf
+            .root
+            .root_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        entries.push(InteriorEntry {
+            child_page_number: page_number,
+            logical_start: start,
+            logical_end: end,
+            child_sha256,
+        });
+        start = end;
+    }
+    Ok(entries)
+}
+
+/// q79 C7 (nv-stx's ruling, condition (ii)), inside the part commit: pages 1..=n of the part's manifest (`root_key`
+/// names page 0) are exactly the leaves `entries` names, each with the SHA-256 its entry carries, and page n + 1 is
+/// absent. Anything else is `IO_INTEGRITY_FAILURE`: the part is never committed over pages it did not stage.
+async fn check_leaves<T: GuardedTxn>(
+    txn: &mut T,
+    root_key: &ManifestPageKey,
+    entries: &[InteriorEntry],
+) -> Result<(), NvStxError> {
+    let page = |n: u32| ManifestPageKey {
+        page: n,
+        ..root_key.clone()
+    };
+    for e in entries {
+        let got = txn
+            .get::<ManifestPageBody>(&page(e.child_page_number))
+            .await?;
+        if got.is_none_or(|p| sha256(p.record.as_bytes()) != e.child_sha256.to_vec()) {
+            return Err(refuse(io::IO_INTEGRITY_FAILURE));
+        }
+    }
+    let past = u32::try_from(entries.len())
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    if txn.get::<ManifestPageBody>(&page(past)).await?.is_some() {
+        return Err(refuse(io::IO_INTEGRITY_FAILURE));
+    }
+    Ok(())
 }
 
 /// The smallest non-final part (MVP §8 L578; SEAM-05 §3.17 limits).
@@ -1625,6 +1871,10 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         .bucket()
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    // q79 C8d (nv-stx's ruling (b)): this transaction begins after the caller took the key's place and its order stamp
+    // `T_c`, so its snapshot sees every part re-upload committed before it, and one committed later has a commit order
+    // above `T_c`, whose reclaim waits on this node's window row. Never hoist this read before the place: the
+    // cross-node proof that no answered Complete's pinned part is retired depends on it.
     let mut txn = md
         .begin(&scope, TxnOptions::publication(ctx.deadline()))
         .await?;

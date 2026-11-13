@@ -179,6 +179,42 @@ impl AsFd for UnixSeqpacketConn {
     }
 }
 
+/// Dials the `SOCK_SEQPACKET` socket at `path` (`SOCK_CLOEXEC`, blocking) with `timeout` on every later send and
+/// receive: the agent's end of a role's `svc.supervisor` (SEAM-12 0x0005; the role binds and the agent connects,
+/// OD-NET-21). A zero `timeout` is refused (it would mean "no timeout" to the kernel). The peer is not judged here: the
+/// caller's launch proof (SEAM-17 §3.21.1 `HelloAck.instance_token`) decides whether it is the current role.
+///
+/// # Errors
+/// [`NetError::SocketIo`] when `socket`, `connect` or a timeout option fails, or `timeout` is zero.
+pub fn connect_unix_seqpacket(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<UnixSeqpacketConn, NetError> {
+    if timeout.is_zero() {
+        return Err(NetError::SocketIo {
+            op: "SO_RCVTIMEO",
+            errno: Errno::INVAL.raw_os_error(),
+        });
+    }
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| errno("socket", e))?;
+    let addr = SocketAddrUnix::new(path).map_err(|e| errno("connect", e))?;
+    rustix::net::connect(&fd, &addr).map_err(|e| errno("connect", e))?;
+    for (op, which) in [
+        ("SO_RCVTIMEO", rustix::net::sockopt::Timeout::Recv),
+        ("SO_SNDTIMEO", rustix::net::sockopt::Timeout::Send),
+    ] {
+        rustix::net::sockopt::set_socket_timeout(&fd, which, Some(timeout))
+            .map_err(|e| errno(op, e))?;
+    }
+    Ok(UnixSeqpacketConn { fd })
+}
+
 /// The kernel's `SO_PEERCRED` answer for one accepted connection, sealed: the only place a [`PeerCred`] is built.
 fn seal_peer(conn: BorrowedFd<'_>) -> Result<PeerCred, NetError> {
     // HYPOTHESIS (not reproduced; a SEAM-12 §3.19 limit; owed by their owners: the no-PrivatePIDs rule of the
