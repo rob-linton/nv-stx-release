@@ -51,8 +51,10 @@ use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
 use nv_stx_mgmt_api::node;
 use nv_stx_mgmt_api::operation::{Operation, OperationList, OperationRecord};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
+use nv_stx_mgmt_api::recovery::ResumeReadiness;
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, OperationId, RealmId};
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::console;
@@ -266,18 +268,32 @@ pub(crate) enum Answer {
     Stream(super::events::EventStream),
 }
 
-/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
-/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
-/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged.
+/// [`respond_peer`] for a client that presented no certificate (the tests' connections).
+#[cfg(test)]
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
+    respond_peer(s, source, host, authority, None).await;
+}
+
+/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
+/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
+/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged. `peer` is the
+/// certificate chain the TLS client presented (leaf first; SEAM-13 §3.13.1 service callers): only a service caller's
+/// route reads it, and every other route ignores it.
+pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+    authority: Authority,
+    peer: Option<Vec<CertificateDer<'static>>>,
+) {
     let Ok(Some(stream)) = tokio::time::timeout(
         super::listener::HEAD_TIMEOUT,
-        respond_once(s, source, host, authority),
+        respond_once(s, source, host, authority, peer.as_deref()),
     )
     .await
     else {
@@ -295,6 +311,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
+    peer: Option<&[CertificateDer<'static>]>,
 ) -> Option<super::events::EventStream> {
     let src = source.clone();
     // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
@@ -309,7 +326,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
                 .then(|| super::authn::kind(&head.target))
                 .flatten();
             (
-                route(s, head, source, host, authority, &request).await,
+                route(s, head, source, host, authority, &request, peer).await,
                 challenge,
             )
         }
@@ -524,7 +541,17 @@ async fn route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
     request: &nv_stx_types::id::RequestId,
+    peer: Option<&[CertificateDer<'static>]>,
 ) -> Answer {
+    // SEAM-17 OD-MGT-08: the KMS relay hop (§3.21.3) is a service caller's route, served on a KMS card's agent.mgmt
+    // only and never with a session, so it is answered before any bearer is read
+    if authority == Authority::Node
+        && super::kms_relay::is_route(&head)
+        && let Some(relay) = &host.kms_relay
+    {
+        // SEAM-13 INV-ID-17: a dev-* trust bundle admits only while the node is in development
+        return super::kms_relay::route(s, head, peer, in_development(host), relay).await;
+    }
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
         return match small(s, head).await {
@@ -533,6 +560,9 @@ async fn route<S: AsyncRead + Unpin>(
         };
     }
     // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
+    // KMS 2e (ii-a2): the cluster-only ProductDispatch rows too, fail closed. No route answers before authentication
+    // (SEAM-17 OD-MGT-27), so their planned answer waits for a cluster verifier; until then nothing on this listener,
+    // including a route's existence, is told to a caller this host cannot authenticate
     if matches!(authority, Authority::Cluster) {
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
@@ -663,13 +693,19 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // SEAM-17 INV-MGT-03: a Recovery row is agent.recovery.local's (§3.19; recovery_https is not implemented), so a node
     // session asking for it here is misdirected (421), before any handler; a recovery token never reaches this point
-    if matches!(row.class, RouteClass::Recovery { .. }) {
+    // SEAM-17 INV-MGT-03: so is a row not served at node authority (KMS 2e (ii-a2): today the cluster-only
+    // ProductDispatch rows, agent.mgmt.cluster's), before any handler
+    if matches!(row.class, RouteClass::Recovery { .. }) || !row.authorities.node {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
     }
     // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
     // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
-    // a caller without the row's role learns nothing about the family.
-    if matches!(row.class, RouteClass::Reserved { .. }) {
+    // a caller without the row's role learns nothing about the family. A ProductDispatch row at node authority (none
+    // yet) has no handler either until the agent's dispatch exists, so it answers the same way.
+    if matches!(
+        row.class,
+        RouteClass::Reserved { .. } | RouteClass::ProductDispatch { .. }
+    ) {
         if let Err(r) = require_roles(row, &session, host) {
             return Answer::Refused(r);
         }
@@ -745,6 +781,28 @@ async fn route<S: AsyncRead + Unpin>(
             };
             let query = rq.target.split_once('?').map(|(_, q)| q);
             super::indexes::list(
+                param("namespace_id"),
+                param("bucket_id"),
+                query,
+                &session,
+                host,
+            )
+            .await
+        }
+        // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
+        // route is absent
+        "system.kms.admin_requests.create" => concealed(),
+        // S4.2 C2: a bucket's version counts through the CP-019 broker, admitted as the index list but for
+        // s3:ListBucketVersions (SEAM-03 §3.7 count_bucket_versions)
+        "namespaces.buckets.version_counts.get" => {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find_map(|(k, v)| (*k == name).then_some(*v))
+                    .unwrap_or_default()
+            };
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::version_counts::get(
                 param("namespace_id"),
                 param("bucket_id"),
                 query,
@@ -868,9 +926,38 @@ fn readiness(host: &ClaimHost) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
 }
 
-/// The readiness body, the one builder `GET /v1/readiness`, the support bundle's `readiness.json` and
-/// `POST /v1/recovery/resume` use; `None` when the wall clock has no RFC 3339 form.
+/// The node's installed plugin and provider count (SEAM-17 §3.11 "installed count", ADMIN §1.1 L26), the one source
+/// readiness and the node view share: the packages store's installations
+/// (`installations::installed_count`). Without a packages store nothing can be installed (every installation route
+/// needs one), so the count is 0. `None` when the store cannot count (SEAM-17 INV-MGT-04: never an invented number).
+fn installed_count(host: &ClaimHost) -> Option<u32> {
+    host.packages
+        .as_ref()
+        .map_or(Some(0), |p| p.installed_count())
+}
+
+/// The readiness body, the one builder `GET /v1/readiness` and the support bundle's `readiness.json` use; `None` when
+/// the wall clock has no RFC 3339 form or the installed count cannot be read.
 pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
+    readiness_with(host, installed_count(host)?)
+}
+
+/// The readiness `POST /v1/recovery/resume` answers with. Its audit record and reconcile request are already done when
+/// it is built, so an unreadable installed count never turns the resume into a refusal: the count is JSON `null`, never
+/// 0 (SEAM-17 owner ruling, 13 November 2026; INV-MGT-04: never an invented number), and the same response's
+/// `providers` section is `unavailable` with the reason. `None` only when the wall clock has no RFC 3339 form.
+pub(crate) fn resume_readiness_body(host: &ClaimHost) -> Option<ResumeReadiness> {
+    let installed = installed_count(host);
+    if installed.is_none() {
+        tracing::warn!(
+            "recovery resume: the installed count cannot be read; readiness reports null"
+        );
+    }
+    readiness_with(host, installed)
+}
+
+/// The readiness body with `installed` as its count, `u32` for `GET /v1/readiness` or `Option<u32>` for the resume.
+fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readiness<C>> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
@@ -880,12 +967,44 @@ pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
         listeners.push("agent.recovery.local".to_owned());
     }
     let as_of = host.wall(host.now_ms()).ok()?;
-    Some(discovery::Readiness::empty_host(
-        host.node.to_text(),
-        as_of,
-        listeners,
-        development,
-    ))
+    let mut body =
+        discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
+            .with_count(installed);
+    // WP-D1-04 task 3 (M3): `data` is the verdict the console channel's HELLO key 20.2 carries, from the agent's one
+    // data-stack sample (the role units up); not ready, or never sampled, keeps the empty host's answer
+    if host.data_stack.as_ref().and_then(|d| d.last()) == Some(true) {
+        body.data = discovery::DataReadiness {
+            ready: true,
+            state: "ready".to_owned(),
+            reasons: Vec::new(),
+        };
+    }
+    // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
+    if let Some(reason) = host
+        .kms_relay
+        .as_ref()
+        .and_then(|r| r.closed_reason(in_development(host)))
+    {
+        body.data.reasons.push(reason.to_owned());
+    }
+    // WP-D3-17 L1, the same rule: a card holding no device decision says why (attestation never stops the agent)
+    if let Some(reason) = host.attester.as_ref().and_then(|a| a.closed_reason()) {
+        body.data.reasons.push(reason.to_owned());
+    }
+    // WP-D3-17 L2a, the same rule per hosted role: a role without a current service decision, or failing to renew it
+    if let Some(d) = &host.service_decisions {
+        body.data
+            .reasons
+            .extend(d.reasons().into_iter().map(str::to_owned));
+    }
+    Some(body)
+}
+
+/// Whether the node is in development now (the development state machine's mode; production without one).
+fn in_development(host: &ClaimHost) -> bool {
+    host.devmode
+        .as_deref()
+        .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development)
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.
@@ -899,12 +1018,15 @@ fn node_view(
         Ok(own) => own,
         Err(a) => return a,
     };
-    json_200(&node_body(own, host))
+    match node_body(own, host) {
+        Some(body) => json_200(&body),
+        None => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
 }
 
 /// The node view of `own` (this node's ID text), the one builder `GET /v1/system/nodes/{node_id}` and the support
-/// bundle's `node.json` use.
-fn node_body(own: String, host: &ClaimHost) -> node::NodeView {
+/// bundle's `node.json` use; `None` when the installed count cannot be read.
+fn node_body(own: String, host: &ClaimHost) -> Option<node::NodeView> {
     let core = node::CoreBuild {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         source_revision: crate::build_info::SOURCE_REVISION.to_owned(),
@@ -926,7 +1048,11 @@ fn node_body(own: String, host: &ClaimHost) -> node::NodeView {
             doca: f.doca.clone(),
         }
     });
-    node::NodeView::empty_host(own, core, platform, development_summary(host))
+    let installed = installed_count(host)?;
+    Some(
+        node::NodeView::empty_host(own, core, platform, development_summary(host))
+            .with_installed_count(installed),
+    )
 }
 
 /// `GET /v1/system/nodes/{node_id}/inventory` (SEAM-17 §3.12; SEAM-11 §3.5, view v1; owner rulings G2-R1..R3): the
@@ -989,8 +1115,11 @@ fn support_bundle(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer 
     );
     // SEAM-18 INV-TEL-09: (§3.21) only the S1 system bodies below; no audit record, configuration or namespace data
     // SEAM-18 INV-TEL-07: no S5 value: none of the four bodies carries a secret
+    let Some(node) = node_body(own.clone(), host) else {
+        return internal();
+    };
     let (Ok(node), Ok(readiness), Ok(inventory)) = (
-        serde_json::to_vec(&node_body(own.clone(), host)),
+        serde_json::to_vec(&node),
         serde_json::to_vec(&readiness),
         inventory.as_ref().map(serde_json::to_vec).transpose(),
     ) else {

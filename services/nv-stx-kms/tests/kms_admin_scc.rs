@@ -85,8 +85,11 @@ use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+
 use test_fixtures::{
-    Fixture, Genesis, Scratch, genesis, kek_ctx, pem, random16, test_now, write_file,
+    AdmissionFixture, Fixture, Genesis, Scratch, genesis, kek_ctx, pem, random16, test_now,
+    write_file,
 };
 
 /// Genesis with version 1 revoked: a destruction request for it passes guard 1.
@@ -96,6 +99,7 @@ const REVOKED: Genesis = Genesis {
     store: true,
     revoke_v1: true,
     software: false,
+    pool: false,
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).
@@ -259,7 +263,9 @@ struct Bed {
     signer_pkcs8: Vec<u8>,
     feed: AdmissionSigner<Ty>,
     feed_file: PathBuf,
-    /// The fixed serve flags (state, TLS, sockets).
+    /// The storage leaf's valid SEAM-13 service decision (audience `kms`): what its `kms.local` HELLO presents.
+    admission: Vec<u8>,
+    /// The fixed serve flags (state, TLS, sockets, client admission).
     base_args: Vec<OsString>,
     token: Option<InstanceToken>,
     serve: Option<Serve>,
@@ -335,6 +341,19 @@ fn bed_with(tag: &str, g: Genesis) -> Bed {
         "--supervisor-socket",
         &run.join("supervisor/kms/supervisor.sock"),
     );
+    // the kms.local client admission (SEAM-13 §3.15a signers file, this KMS's domain and cluster); before the
+    // signer-check flags, which `start` may truncate
+    let adm = AdmissionFixture::new(root.trust_domain(), *cluster.as_bytes());
+    let signers = dir.join("signers.cbor");
+    write_file(&signers, &adm.signers_file(), 0o644);
+    push("--admission-signers", &signers);
+    push("--admission-trust-domain", &root.trust_domain());
+    push("--admission-cluster-id", &hex(cluster.as_bytes()));
+    let admission = adm.service(
+        fixture.node,
+        ServiceRole::Storage,
+        leaf_spki_sha256(&signer_leaf).unwrap(),
+    );
     push("--svc-ca", &ca);
     push("--trust-domain", &root.trust_domain());
     push("--cluster-id", &hex(cluster.as_bytes()));
@@ -351,6 +370,7 @@ fn bed_with(tag: &str, g: Genesis) -> Bed {
         signer_key,
         signer_pkcs8,
         feed,
+        admission,
         base_args,
         token: None,
         serve: None,
@@ -571,7 +591,7 @@ impl Bed {
             expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
                 .unwrap(),
             chain: vec![self.signer_leaf.clone().into()],
-            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())).into(),
             io_timeout: Duration::from_secs(10),
             call_deadline_ms: 5_000,
         }
@@ -586,7 +606,7 @@ impl Bed {
             node_id: self.node(),
             instance_id: InstanceId::from_bytes(f.instance).unwrap(),
             instance_generation: 1,
-            admission_result: b"development-admission".to_vec(),
+            admission_result: self.admission.clone(),
             node_mode: NODE_MODE_DEVELOPMENT,
             development_epoch: 1,
             software_digest: [7u8; 32],
@@ -1651,6 +1671,120 @@ fn binary_list_keys_over_scc_lists_only_the_callers_namespace() {
     b.assert_state(
         GENESIS_ENTRIES + 2,
         "the other namespace's list and the allowed list each wrote their nonce, no key state",
+    );
+}
+
+/// The agent's relay end over its real dial: `nv_stx_net::bind::connect_unix_seqpacket` (the agent's call) under
+/// `nv_stx_mgmt_api::scc::relay_kms_admin` (the agent's whole session), as `nv-stx-agent`'s
+/// `POST /v1/system/kms/admin-requests` composes them.
+struct Dialled(nv_stx_net::bind::UnixSeqpacketConn);
+
+impl scc::SccTransport for Dialled {
+    fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.0.send(packet)
+    }
+    fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let mut buf = vec![0u8; scc::MAX_PACKET_BYTES];
+        let n = self.0.recv(&mut buf)?;
+        buf.truncate(n);
+        Ok((n > 0).then_some(buf))
+    }
+}
+
+impl Bed {
+    /// One relayed request through the agent's dial and session code, with `token` as the launch the agent holds.
+    fn relay(&self, token: &InstanceToken, request: &[u8]) -> Result<Vec<u8>, scc::RelayError> {
+        let conn = nv_stx_net::bind::connect_unix_seqpacket(
+            &self.supervisor_socket(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        scc::relay_kms_admin(&mut Dialled(conn), token, request)
+    }
+}
+
+/// CT-MGT-68 (single-card half, real binary; SEAM-17 §3.21.3, OD-MGT-08): the agent's relay code (its dial and its
+/// SCC session, the two calls behind `POST /v1/system/kms/admin-requests`) carries a `KmsAdminRequest` to the real
+/// nv-stx-kms unchanged and returns its `KmsAdminResult` unchanged; the relay adds no authority.
+///
+/// - ALLOW: op 0x0228 `GetKey` with a valid storage-signed assertion: status 0 and the genesis lineage.
+/// - The KMS decides, not the relay: a forged assertion (a flipped signature byte) relays and comes back as the KMS's
+///   own `ID_KEY_POSSESSION_FAILED` refusal; another namespace's read comes back as exactly the packet bytes a direct
+///   SCC session gets for an unknown lineage (the relay's bytes equal the KMS's bytes).
+/// - DENY: a relay holding another launch's token refuses the `HelloAck` and sends no `KmsAdmin` (the store oracle
+///   counts no entry for it).
+///
+/// Oracle beside the answers: the state store opened after serve stopped, one entry (its nonce) per request admitted
+/// past verification: the allowed read and the two not-found reads; the forged and the refused-launch requests write
+/// nothing.
+#[test]
+fn binary_agent_relay_carries_the_request_and_the_result_unchanged() {
+    let mut b = bed("scc-relay");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let token = InstanceToken::from_wire(b.token.as_ref().unwrap().wire_bytes()).unwrap();
+    let key = b.fixture.key_id;
+
+    // ALLOW
+    let r = b
+        .relay(&token, &b.get_key_request(key, 0, b.fixture.scope, |_| {}))
+        .unwrap();
+    let r = wire::KmsAdminResult::decode_body(&r).unwrap();
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let all = GetKeyAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(all.key_id, key.as_bytes().to_vec());
+    assert_eq!((all.current_active, all.next_version), (2, 3));
+
+    // the KMS refuses a forged assertion itself
+    let op_body = GetKeyBody {
+        key_id: key.as_bytes().to_vec(),
+        after_version: 0,
+        sub_op: wire::KEY_QUERY_GET,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let mut a = b.assertion(&op_body, b.fixture.scope);
+    a.op = 0x0228;
+    let mut forged = b.sign_with(&b.signer_key, &a);
+    *forged.last_mut().unwrap() ^= 0x01;
+    let mut m = request_msg(forged, op_body, b.fixture.scope);
+    m.op = wire::OP_GET_KEY;
+    let r = b.relay(&token, m.encode_body().unwrap().as_ref()).unwrap();
+    refused(
+        &wire::KmsAdminResult::decode_body(&r).unwrap(),
+        "ID_KEY_POSSESSION_FAILED",
+    );
+
+    // the relay's bytes are the KMS's bytes
+    let relayed = b
+        .relay(&token, &b.get_key_request(key, 0, scope_b(), |_| {}))
+        .unwrap();
+    let direct = b.scc();
+    let unknown = KeyId::from_bytes(random16()).unwrap();
+    let (packet, _) = direct.admin(&b.get_key_request(unknown, 0, b.fixture.scope, |_| {}));
+    let ScBody::KmsAdminResult(d) = scc::decode_packet(&packet).unwrap() else {
+        panic!("not a KmsAdminResult");
+    };
+    assert_eq!(
+        relayed, d.result,
+        "the relayed result is the KMS's own bytes"
+    );
+    refused(
+        &wire::KmsAdminResult::decode_body(&relayed).unwrap(),
+        "AUZ_NOT_FOUND",
+    );
+    drop(direct);
+
+    // DENY: another launch's token
+    let other = InstanceToken::generate().unwrap();
+    assert_eq!(
+        b.relay(&other, &b.get_key_request(key, 0, b.fixture.scope, |_| {})),
+        Err(scc::RelayError::Refused(SccRefusal::TokenMismatch))
+    );
+    b.assert_state(
+        GENESIS_ENTRIES + 3,
+        "the allowed read and the two not-found reads wrote their nonce; nothing else reached the handler",
     );
 }
 

@@ -371,3 +371,56 @@ fn a_dangling_supersede_a_repeated_row_id_or_a_non_row_link_is_no_data() {
         assert!(err.contains("NO DATA"), "stderr: {err}");
     }
 }
+
+/// #2102 review M2 (XO, 13 November 2026): a half whose linked records all count must still not Pass while it names an
+/// owed part. DENY: counted Pass records plus a non-empty `missing` give Partial. ALLOW: the same records with nothing
+/// owed give Pass.
+#[test]
+fn a_half_that_names_an_owed_part_is_partial_even_when_every_record_counts() {
+    let d = scratch("owed");
+    let r = record(&d, "baseline", card("Pass", &[]));
+    let half = |missing: &str| {
+        json!([{"name": "bf3", "column": "development", "required_level": "real-card", "forbidden": [],
+                "records": [r.clone()], "documents": [], "missing": missing, "not_selected": ""}])
+    };
+    let m = map(&d, half("the inventory and coexistence parts"), "pass");
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-M0-08")["halves"][0];
+    assert_eq!(h["counted"].as_array().unwrap().len(), 1);
+    assert_eq!(h["result"], "Partial");
+    assert_eq!(rep["verdict"], "HOLD");
+    let m = map(&d, half(""), "pass");
+    let (_, rep, _) = check(&[&d, &m]);
+    assert_eq!(row(&rep, "EX-M0-08")["halves"][0]["result"], "Pass");
+}
+
+/// The committed map: no half that names an owed part computes Pass (#2102 review M2), and EX-M0-21's BF3 half, whose
+/// baseline records count, stays Partial while its inventory and coexistence parts are owed.
+#[test]
+fn no_committed_half_with_an_owed_part_computes_pass() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let raw: Value = serde_json::from_slice(
+        &std::fs::read(repo().join("tests/benchmarks/m0/exit/exit-map.v1.json")).unwrap(),
+    )
+    .unwrap();
+    for r in raw["rows"].as_array().unwrap() {
+        let id = r["id"].as_str().unwrap();
+        for (i, h) in r["halves"].as_array().unwrap().iter().enumerate() {
+            if !h["missing"].as_str().unwrap_or("").is_empty() {
+                let got = &row(&rep, id)["halves"][i];
+                assert_eq!(got["name"], h["name"]);
+                assert_ne!(
+                    got["result"], "Pass",
+                    "{id} {} names an owed part",
+                    h["name"]
+                );
+            }
+        }
+    }
+    let bf3 = &row(&rep, "EX-M0-21")["halves"][0];
+    assert_eq!(bf3["name"], "bf3");
+    assert_eq!(bf3["counted"].as_array().unwrap().len(), 2);
+    assert_eq!(bf3["result"], "Partial");
+}

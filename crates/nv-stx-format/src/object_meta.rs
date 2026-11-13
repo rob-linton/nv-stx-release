@@ -44,7 +44,47 @@
 //!
 //! A v3 value is an UploadPart's: `key` is the upload's key, and the replay commits the part row, never a head.
 //!
-//! A decoder accepts v1 (no audit fields, no tags: an empty tag set), v2 and v3; any other version is
+//! Value layout v5 (q79 slice 1, multi-record one-sync: Rob's ruling of 13 November 2026, plan
+//! `PLANS/implementation/notes/S6.19-q79-design-multirecord.md`): v2 with `version` = 5 and `carrier` = 2, meaning
+//! "the record carrying this TLV is the body's LAST data record". `record_count` (1..=15) counts the earlier records,
+//! and the body is those records' payloads, then the carrier's. Right after `tag_count` comes one `sections` byte: bit 0
+//! means v3's part section follows (an UploadPart over 4 MiB); the other bits are reserved and zero. Each earlier-record
+//! entry, at the end in body order, is `record_id[16] ‖ locator[80] ‖ sha256[32]`, the last being the record's payload
+//! digest that replay checks on read-back. A v5 value never carries a v4 complete section. v1-v4 readers refuse v5 (an
+//! unknown version), and this reader still decodes v1-v4 byte for byte (`golden_v1_to_v4_values_decode_byte_for_byte`).
+//!
+//! Value layout v6 (q79 C1, chunked one-sync: a body over 16 records, plan
+//! `PLANS/implementation/notes/S6.19-q79-design-chunked.md`): v5 with `version` = 6, carrier code 2 only, on the body's
+//! FINAL record. `record_count` (0..=15) counts the final chunk's earlier records (0: the final chunk is the carrier
+//! alone). Right after the `sections` byte comes the chain section (164 bytes), then v5's optional part section:
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 4 | `chunks` (2..=509): the body's chunk count; the final chunk is chunk `chunks − 1` |
+//! | 16 × 2 | the final chunk's kernel-minted `commit_id` and `manifest_id`, never all zero |
+//! | 128 | `prev`: `record_id[16] ‖ locator[80] ‖ sha256[32]` of chunk `chunks − 2`'s link record (its payload digest) |
+//!
+//! A v6 value lists no segment set (review M3 on #2200): every record's locator names its segment, so a chunk's segments
+//! are its entries' and its link record's, read one link at a time.
+//!
+//! The `CHUNK_LINK` TLV (0x000A, critical, in the AAD) rides the last record of every chunk but the final one, never
+//! beside `OBJECT_META`. Its value (48 bytes, then the entries; at most [`MAX_CHUNK_LINK_LEN`]):
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 8 | magic `NVXCLINK` |
+//! | 2 | `version` = 1 |
+//! | 2 | `earlier_count` (0..=15): the chunk's records before this one |
+//! | 4 | `chunk_index` (0..=507): never the final chunk's |
+//! | 16 × 2 | the chunk's kernel-minted `commit_id` and `manifest_id`, never all zero |
+//! | 128 | `prev`, chunk `chunk_index − 1`'s link (as v6's), present exactly when `chunk_index` > 0 |
+//! | 128 × n | the earlier entries, in body order, as v5's |
+//!
+//! A replay walks a v6 body backwards: v6's `prev` is chunk `chunks − 2`, and [`ChunkLink::step`] checks each link's
+//! index and returns its own `prev` until chunk 0. A reader without the `object-meta` feature refuses the TLV as an
+//! unknown critical TLV (INV-PF-04), never reading a link record as plain data.
+//!
+//! A decoder accepts v1 (no audit fields, no tags: an empty tag set), v2 to v6; any other version is
 //! `PF_FORMAT_UNSUPPORTED`, and so is a v2 tag section or a v3 part section out of its bounds. The codec applies no
 //! tag-set dedup or order rule (the lb refuses a duplicate key; the publication applies the tag-set rule). The writer
 //! writes v3 when [`ObjectMetaV1::part`] is `Some` (which needs the audit fields), v2 when [`ObjectMetaV1::audit`] is
@@ -60,7 +100,44 @@ const VERSION_V1: u16 = 1;
 const VERSION_V2: u16 = 2;
 const VERSION_V3: u16 = 3;
 const VERSION_V4: u16 = 4;
+const VERSION_V5: u16 = 5;
+const VERSION_V6: u16 = 6;
 const STATE_COMMITTED: u8 = 1;
+/// The `CHUNK_LINK` TLV type (q79 C1; §3.9 "reserved baseline" range, after SEGMENT_BINDING 0x0009).
+pub const TLV_CHUNK_LINK: u16 = 0x000A;
+const LINK_MAGIC: &[u8; 8] = b"NVXCLINK";
+const LINK_VERSION: u16 = 1;
+
+/// q79 C10: whether `tlvs` make a record part of a chained body, the records that carry
+/// [`crate::record::REQ_CHAINED`]: a `CHUNK_LINK` TLV, or an `OBJECT_META` TLV whose value is version 6 (read from
+/// its magic and version only; the value's own rules run where it is decoded).
+#[must_use]
+pub fn chained_tlvs(tlvs: &[crate::record::Tlv]) -> bool {
+    tlvs.iter().any(|t| {
+        t.typ == TLV_CHUNK_LINK
+            || (t.typ == TLV_OBJECT_META
+                && t.value.get(..8) == Some(MAGIC.as_slice())
+                && t.value.get(8..10) == Some(VERSION_V6.to_le_bytes().as_slice()))
+    })
+}
+/// The most chunks of one body: one ASSEMBLY root page's entries (`manifest::MAX_PAGE_ENTRIES`).
+pub const MAX_CHUNKS: u32 = 509;
+/// v6's chain section: `chunks`, the final chunk's two IDs and `prev`.
+pub const CHAIN_SECTION_LEN: usize = 4 + 16 * 2 + EARLIER_ENTRY_LEN;
+/// The fixed part of a `CHUNK_LINK` value, before `prev` and the entries.
+pub const CHUNK_LINK_FIXED: usize = 8 + 2 + 2 + 4 + 16 * 2;
+/// The largest `CHUNK_LINK` value: the fixed part, `prev` and 15 entries (2,096 bytes).
+pub const MAX_CHUNK_LINK_LEN: usize =
+    CHUNK_LINK_FIXED + EARLIER_ENTRY_LEN + MAX_EARLIER_RECORDS * EARLIER_ENTRY_LEN;
+/// v5's `carrier` code: the record carrying this TLV is the body's last data record (q79).
+const CARRIER_LAST: u8 = 2;
+/// v5's `sections` bit 0: a part section follows (the other bits are reserved, zero).
+const SECTION_PART: u8 = 1;
+/// The most earlier records a v5 value lists: a body of at most 16 records (object-io's `MAX_INLINE_RECORDS`) less
+/// the carrier.
+pub const MAX_EARLIER_RECORDS: usize = 15;
+/// One v5 earlier-record entry: `record_id[16] ‖ locator[80] ‖ sha256[32]`.
+pub const EARLIER_ENTRY_LEN: usize = 16 + LOCATOR_LEN + 32;
 /// The largest S3 part number.
 pub const MAX_PART_NUMBER: u32 = 10_000;
 /// The longest part checksum value, in bytes (SHA-256's is 32).
@@ -90,6 +167,152 @@ const MAX_CONTENT_TYPE: usize = 1024;
 pub struct MetaRecordRef {
     pub record_id: [u8; 16],
     pub locator: RecordLocatorV1,
+}
+
+/// One earlier data record of a v5 body (q79, carrier code 2), in body order: the carrier is the body's last record,
+/// so the object is these records' payloads, then the carrier's. `sha256` is the record's payload digest, which replay
+/// checks on read-back (nv-stx's SEAM-05 condition 3, 13 November 2026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaEarlierRecord {
+    /// Never all zero.
+    pub record_id: [u8; 16],
+    pub locator: RecordLocatorV1,
+    pub sha256: [u8; 32],
+}
+
+/// v6's chain section (q79 C1): the body is `chunks` chunks; this carrier closes the final one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaChain {
+    /// 2..=[`MAX_CHUNKS`].
+    pub chunks: u32,
+    /// The final chunk's kernel-minted IDs, never all zero.
+    pub final_commit_id: [u8; 16],
+    pub final_manifest_id: [u8; 16],
+    /// Chunk `chunks − 2`'s link record; `sha256` is its payload digest.
+    pub prev: MetaEarlierRecord,
+}
+
+impl MetaChain {
+    fn in_bounds(&self) -> bool {
+        (2..=MAX_CHUNKS).contains(&self.chunks)
+            && self.final_commit_id != [0; 16]
+            && self.final_manifest_id != [0; 16]
+            && self.prev.record_id != [0; 16]
+    }
+}
+
+/// The decoded `CHUNK_LINK` value: the last record of chunk `chunk_index` of a chunked one-sync body (q79 C1), never
+/// the final chunk's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkLink {
+    /// 0..=[`MAX_CHUNKS`] − 2.
+    pub chunk_index: u32,
+    /// The chunk's kernel-minted IDs, never all zero.
+    pub commit_id: [u8; 16],
+    pub manifest_id: [u8; 16],
+    /// Chunk `chunk_index − 1`'s link record: `Some` exactly when `chunk_index` > 0.
+    pub prev: Option<MetaEarlierRecord>,
+    /// The chunk's records before this one, in body order (0..=[`MAX_EARLIER_RECORDS`]).
+    pub earlier: Vec<MetaEarlierRecord>,
+}
+
+impl ChunkLink {
+    fn in_bounds(&self) -> bool {
+        self.chunk_index <= MAX_CHUNKS - 2
+            && self.commit_id != [0; 16]
+            && self.manifest_id != [0; 16]
+            && self.prev.is_some() == (self.chunk_index > 0)
+            && self.prev.as_ref().is_none_or(|p| p.record_id != [0; 16])
+            && self.earlier.len() <= MAX_EARLIER_RECORDS
+            && self.earlier.iter().all(|e| e.record_id != [0; 16])
+    }
+
+    /// The TLV value bytes.
+    ///
+    /// # Errors
+    /// `LengthOverflow` for an index past the bound, a zero ID, `prev` absent past chunk 0 or present at chunk 0, more
+    /// than 15 entries; the locator codec's errors.
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        if !self.in_bounds() {
+            return Err(FormatError::LengthOverflow("CHUNK_LINK field bound"));
+        }
+        // in_bounds caps the entries at 15, so the value is at most MAX_CHUNK_LINK_LEN
+        let mut v = Vec::with_capacity(MAX_CHUNK_LINK_LEN);
+        v.extend_from_slice(LINK_MAGIC);
+        v.extend_from_slice(&LINK_VERSION.to_le_bytes());
+        v.extend_from_slice(&len16(self.earlier.len(), "link entries")?);
+        v.extend_from_slice(&self.chunk_index.to_le_bytes());
+        v.extend_from_slice(&self.commit_id);
+        v.extend_from_slice(&self.manifest_id);
+        for e in self.prev.iter().chain(&self.earlier) {
+            put_entry(&mut v, e)?;
+        }
+        Ok(v)
+    }
+
+    /// Decodes a value from a CRC-verified header: every rule broken here was written that way (unsupported, never
+    /// torn; SEAM-04 0.3 §3.9).
+    ///
+    /// # Errors
+    /// `Unsupported` for a wrong magic or version, an index past the bound, a zero ID, `prev` absent past chunk 0, more
+    /// than 15 entries, a length that does not account for every byte; the locator codec's errors.
+    pub fn decode(b: &[u8]) -> Result<Self, FormatError> {
+        let bad = FormatError::Unsupported("malformed CHUNK_LINK");
+        if b.len() < CHUNK_LINK_FIXED || b.len() > MAX_CHUNK_LINK_LEN {
+            return Err(bad);
+        }
+        let mut r = Reader { b, at: 0 };
+        // SEAM-04 INV-PF-04: an unknown magic or version is never read as version 1
+        if r.take(8)? != LINK_MAGIC || r.u16()? != LINK_VERSION {
+            return Err(bad);
+        }
+        let n = usize::from(r.u16()?);
+        let chunk_index = u32::from_le_bytes(r.arr::<4>()?);
+        let commit_id = r.id()?;
+        let manifest_id = r.id()?;
+        if n > MAX_EARLIER_RECORDS {
+            return Err(bad);
+        }
+        let prev = if chunk_index > 0 {
+            Some(r.entry()?)
+        } else {
+            None
+        };
+        let earlier = (0..n).map(|_| r.entry()).collect::<Result<Vec<_>, _>>()?;
+        let l = Self {
+            chunk_index,
+            commit_id,
+            manifest_id,
+            prev,
+            earlier,
+        };
+        // SEAM-04 INV-PF-04: a bound broken in verified bytes is unsupported, never clamped
+        if r.at != b.len() || !l.in_bounds() {
+            return Err(bad);
+        }
+        Ok(l)
+    }
+
+    /// One step of a replay's backwards walk: this link was read at the `prev` that expected chunk `want_index`. It
+    /// returns this link's own `prev` (the next record to read), `None` once chunk 0 is reached.
+    ///
+    /// # Errors
+    /// `Unsupported` when the link is not chunk `want_index` (an index gap or a link of another body; the replay then
+    /// holds its carrier, never publishing it short).
+    pub fn step(&self, want_index: u32) -> Result<Option<&MetaEarlierRecord>, FormatError> {
+        // SEAM-04 INV-PF-04: a chain whose indices do not descend by one is refused, never read past
+        if self.chunk_index != want_index {
+            return Err(FormatError::Unsupported("CHUNK_LINK index gap"));
+        }
+        Ok(self.prev.as_ref())
+    }
+}
+
+fn put_entry(v: &mut Vec<u8>, e: &MetaEarlierRecord) -> Result<(), FormatError> {
+    v.extend_from_slice(&e.record_id);
+    v.extend_from_slice(&encode_locator(&e.locator)?);
+    v.extend_from_slice(&e.sha256);
+    Ok(())
 }
 
 /// The v2 audit fields: the inputs of the PUT's T1 `io.object.published` event that neither the record nor the node
@@ -160,6 +383,13 @@ pub struct ObjectMetaV1 {
     pub part: Option<MetaPart>,
     /// v4 only: the CompleteMultipartUpload this record is (`None`: not a Complete).
     pub complete: Option<MetaComplete>,
+    /// v5 only (q79): the body's earlier data records, 1..=[`MAX_EARLIER_RECORDS`], when the record carrying this TLV
+    /// is the body's LAST record (carrier code 2; then `records` is empty and `carrier_is_object` false). Empty for
+    /// v1-v4.
+    pub earlier: Vec<MetaEarlierRecord>,
+    /// v6 only (q79 C1): the chain section, when this carrier closes a chunked body (then `earlier` holds the final
+    /// chunk's earlier records, 0..=[`MAX_EARLIER_RECORDS`]). `None` for v1-v5.
+    pub chain: Option<MetaChain>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -173,6 +403,8 @@ impl core::fmt::Debug for ObjectMetaV1 {
             .field("v2", &self.audit.is_some())
             .field("part", &self.part)
             .field("complete", &self.complete)
+            .field("earlier", &self.earlier.len())
+            .field("chunks", &self.chain.as_ref().map(|c| c.chunks))
             .finish_non_exhaustive()
     }
 }
@@ -210,6 +442,25 @@ impl ObjectMetaV1 {
         {
             return Err(FormatError::LengthOverflow("OBJECT_META complete section"));
         }
+        // q79: a carrier-2 value rides v5 only, with v2's audit fields, never a Complete or a 2-sync record list, and
+        // lists 1..=15 earlier records with non-zero IDs
+        // q79 C1: a chain section rides v6 only, which is carrier 2 with 0..=15 earlier records
+        let v6 = self.chain.is_some();
+        let v5 = !v6 && !self.earlier.is_empty();
+        let carrier2 = v5 || v6;
+        if carrier2
+            && (self.audit.is_none()
+                || self.complete.is_some()
+                || self.carrier_is_object
+                || !self.records.is_empty()
+                || self.earlier.len() > MAX_EARLIER_RECORDS
+                || self.earlier.iter().any(|e| e.record_id == [0; 16]))
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META earlier records"));
+        }
+        if self.chain.as_ref().is_some_and(|c| !c.in_bounds()) {
+            return Err(FormatError::LengthOverflow("OBJECT_META chain section"));
+        }
         if self.tags.len() > MAX_TAGS
             || self
                 .tags
@@ -224,7 +475,7 @@ impl ObjectMetaV1 {
             || self.content_type.len() > MAX_CONTENT_TYPE
             || self.principal.is_empty()
             || self.principal.len() > MAX_PRINCIPAL
-            || self.records.is_empty() != self.carrier_is_object
+            || (!carrier2 && self.records.is_empty() != self.carrier_is_object)
             || self
                 .audit
                 .is_some_and(|a| a.request_id == [0; 16] || a.audit_event_id == [0; 16])
@@ -233,15 +484,21 @@ impl ObjectMetaV1 {
         }
         let mut v = Vec::with_capacity(FIXED + 256);
         v.extend_from_slice(MAGIC);
-        let version = match (&self.part, &self.complete, &self.audit) {
-            (_, Some(_), _) => VERSION_V4,
-            (Some(_), None, _) => VERSION_V3,
-            (None, None, Some(_)) => VERSION_V2,
-            (None, None, None) => VERSION_V1,
+        let version = match (v6, v5, &self.part, &self.complete, &self.audit) {
+            (true, _, _, _, _) => VERSION_V6,
+            (false, true, _, _, _) => VERSION_V5,
+            (false, false, _, Some(_), _) => VERSION_V4,
+            (false, false, Some(_), None, _) => VERSION_V3,
+            (false, false, None, None, Some(_)) => VERSION_V2,
+            (false, false, None, None, None) => VERSION_V1,
         };
         v.extend_from_slice(&version.to_le_bytes());
         v.push(STATE_COMMITTED);
-        v.push(u8::from(self.carrier_is_object));
+        v.push(if carrier2 {
+            CARRIER_LAST
+        } else {
+            u8::from(self.carrier_is_object)
+        });
         v.extend_from_slice(&[0; 4]);
         for id in [
             &self.bucket,
@@ -260,13 +517,30 @@ impl ObjectMetaV1 {
         v.extend_from_slice(&len16(self.key.len(), "key")?);
         v.extend_from_slice(&len16(self.content_type.len(), "content type")?);
         v.extend_from_slice(&len16(self.user_metadata.len(), "metadata count")?);
-        v.extend_from_slice(&len16(self.records.len(), "record count")?);
+        // v5 and v6: `record_count` counts the earlier-record entries
+        let listed = if carrier2 {
+            self.earlier.len()
+        } else {
+            self.records.len()
+        };
+        v.extend_from_slice(&len16(listed, "record count")?);
         v.extend_from_slice(&len16(self.principal.len(), "principal")?);
         // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync
         if let Some(a) = &self.audit {
             v.extend_from_slice(&a.request_id);
             v.extend_from_slice(&a.audit_event_id);
             v.extend_from_slice(&len16(self.tags.len(), "tag count")?);
+        }
+        // v5: the sections byte says whether a part section follows (no longer implied by the version)
+        if carrier2 {
+            v.push(if self.part.is_some() { SECTION_PART } else { 0 });
+        }
+        // v6: the chain section, before the part section
+        if let Some(c) = &self.chain {
+            v.extend_from_slice(&c.chunks.to_le_bytes());
+            v.extend_from_slice(&c.final_commit_id);
+            v.extend_from_slice(&c.final_manifest_id);
+            put_entry(&mut v, &c.prev)?;
         }
         if let Some(p) = &self.part {
             v.extend_from_slice(&p.upload_id);
@@ -299,6 +573,9 @@ impl ObjectMetaV1 {
             v.extend_from_slice(&r.record_id);
             v.extend_from_slice(&encode_locator(&r.locator)?);
         }
+        for e in &self.earlier {
+            put_entry(&mut v, e)?;
+        }
         if v.len() > MAX_OBJECT_META_LEN {
             return Err(FormatError::LengthOverflow("OBJECT_META over its bound"));
         }
@@ -309,7 +586,10 @@ impl ObjectMetaV1 {
     /// torn; SEAM-04 0.3 §3.9).
     ///
     /// # Errors
-    /// `Unsupported` for a wrong magic, a version other than 1 or 2, a wrong state, reserved bytes set, a bound
+    /// `Unsupported` for a wrong magic, a version other than 1 to 6, a carrier code its version does not allow, a v5 or
+    /// v6 sections bit that is not defined, a v5 list of 0 or more than 15 earlier records (v6: more than 15) or with a
+    /// zero ID, a v6 chain section out of bounds (`chunks` out of 2..=509, a zero chunk ID or `prev` ID), a wrong
+    /// state, reserved bytes set, a bound
     /// broken (a v2 tag section's included: more than [`MAX_TAGS`] tags, a key of 0 or more than [`MAX_TAG_KEY`]
     /// bytes, a value of more than [`MAX_TAG_VALUE`]), an all-zero v2 audit ID, a length that does not account for
     /// every byte; the locator codec's errors.
@@ -322,20 +602,26 @@ impl ObjectMetaV1 {
         if r.take(8)? != MAGIC {
             return Err(bad);
         }
-        // SEAM-04 INV-PF-04: v1 to v4 only; an unknown version is never read as any of them
-        let (v2, v3, v4) = match r.u16()? {
-            VERSION_V1 => (false, false, false),
-            VERSION_V2 => (true, false, false),
-            VERSION_V3 => (true, true, false),
-            VERSION_V4 => (true, false, true),
+        // SEAM-04 INV-PF-04: v1 to v5 only; an unknown version is never read as any of them. v1-v4 decode exactly as
+        // before v5 existed (the golden test): their part section is implied by the version, v5's by its sections byte
+        let (v2, v3, v4, v5, v6) = match r.u16()? {
+            VERSION_V1 => (false, false, false, false, false),
+            VERSION_V2 => (true, false, false, false, false),
+            VERSION_V3 => (true, true, false, false, false),
+            VERSION_V4 => (true, false, true, false, false),
+            VERSION_V5 => (true, false, false, true, false),
+            VERSION_V6 => (true, false, false, false, true),
             _ => return Err(bad),
         };
+        let carrier2 = v5 || v6;
         if r.take(1)? != [STATE_COMMITTED] {
             return Err(bad);
         }
-        let carrier_is_object = match r.take(1)? {
-            [0] => false,
-            [1] => true,
+        // SEAM-04 INV-PF-04: carrier code 2 is v5's and v6's only, and they carry nothing else; v1-v4 keep 0 and 1
+        let carrier_is_object = match (r.take(1)?, carrier2) {
+            ([0], false) => false,
+            ([1], false) => true,
+            ([CARRIER_LAST], true) => false,
             _ => return Err(bad),
         };
         if r.take(4)?.iter().any(|&x| x != 0) {
@@ -358,7 +644,9 @@ impl ObjectMetaV1 {
             || key_len == 0
             || usize::from(key_len) > MAX_KEY
             || usize::from(ct_len) > MAX_CONTENT_TYPE
-            || (record_count == 0) != carrier_is_object
+            || (!carrier2 && (record_count == 0) != carrier_is_object)
+            || (v5 && record_count == 0)
+            || (carrier2 && usize::from(record_count) > MAX_EARLIER_RECORDS)
         {
             return Err(bad);
         }
@@ -379,7 +667,32 @@ impl ObjectMetaV1 {
         } else {
             (None, 0)
         };
-        let part = if v3 {
+        // v5 and v6: the sections byte; an undefined bit is unsupported, never ignored
+        let v5_part = if carrier2 {
+            match r.take(1)? {
+                [0] => false,
+                [SECTION_PART] => true,
+                _ => return Err(bad),
+            }
+        } else {
+            false
+        };
+        let chain = if v6 {
+            let c = MetaChain {
+                chunks: u32::from_le_bytes(r.arr::<4>()?),
+                final_commit_id: r.id()?,
+                final_manifest_id: r.id()?,
+                prev: r.entry()?,
+            };
+            // SEAM-04 INV-PF-04: a chunk count out of 2..=509, a zero chunk ID or a zero `prev` is unsupported
+            if !c.in_bounds() {
+                return Err(bad);
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let part = if v3 || v5_part {
             let upload_id = r.id()?;
             let part_number = u32::from_le_bytes(r.arr::<4>()?);
             let checksum_alg = u32::from_le_bytes(r.arr::<4>()?);
@@ -432,11 +745,17 @@ impl ObjectMetaV1 {
             let key = r.take(usize::from(k))?.to_vec();
             tags.push((key, r.take(usize::from(v))?.to_vec()));
         }
-        let mut records = Vec::with_capacity(usize::from(record_count));
+        let mut records = Vec::new();
+        let mut earlier = Vec::new();
         for _ in 0..record_count {
-            let record_id = r.id()?;
-            let locator = decode_locator(r.take(LOCATOR_LEN)?)?;
-            records.push(MetaRecordRef { record_id, locator });
+            if carrier2 {
+                // SEAM-04 INV-PF-04: a zero earlier-record ID is unsupported (`entry`)
+                earlier.push(r.entry()?);
+            } else {
+                let record_id = r.id()?;
+                let locator = decode_locator(r.take(LOCATOR_LEN)?)?;
+                records.push(MetaRecordRef { record_id, locator });
+            }
         }
         if r.at != b.len() {
             return Err(bad);
@@ -462,6 +781,8 @@ impl ObjectMetaV1 {
             audit,
             part,
             complete,
+            earlier,
+            chain,
         })
     }
 }
@@ -497,6 +818,20 @@ impl<'a> Reader<'a> {
     }
     fn u64(&mut self) -> Result<u64, FormatError> {
         Ok(u64::from_le_bytes(self.arr::<8>()?))
+    }
+    /// One `record_id ‖ locator ‖ sha256` entry; a zero record ID is unsupported.
+    fn entry(&mut self) -> Result<MetaEarlierRecord, FormatError> {
+        let record_id = self.id()?;
+        let locator = decode_locator(self.take(LOCATOR_LEN)?)?;
+        let sha256 = self.arr::<32>()?;
+        if record_id == [0; 16] {
+            return Err(FormatError::Unsupported("malformed OBJECT_META"));
+        }
+        Ok(MetaEarlierRecord {
+            record_id,
+            locator,
+            sha256,
+        })
     }
 }
 
@@ -545,6 +880,8 @@ mod tests {
             }),
             part: None,
             complete: None,
+            earlier: Vec::new(),
+            chain: None,
         }
     }
 
@@ -946,13 +1283,15 @@ mod tests {
             no_audit.encode().is_err(),
             "a complete section needs the audit fields"
         );
-        // an unknown version is never read as any known one
-        let mut v5 = v.clone();
-        v5[8..10].copy_from_slice(&5u16.to_le_bytes());
-        assert!(matches!(
-            ObjectMetaV1::decode(&v5),
-            Err(FormatError::Unsupported(_))
-        ));
+        // an unknown version is never read as any known one (5 is v5 since q79, refused here by its carrier byte)
+        for version in [5u16, 6] {
+            let mut other = v.clone();
+            other[8..10].copy_from_slice(&version.to_le_bytes());
+            assert!(matches!(
+                ObjectMetaV1::decode(&other),
+                Err(FormatError::Unsupported(_))
+            ));
+        }
         // PRESERVE: a v2 and a v3 value decode with no complete section
         assert_eq!(
             ObjectMetaV1::decode(&tagged(Vec::new()).encode().unwrap())
@@ -960,5 +1299,496 @@ mod tests {
                 .complete,
             None
         );
+    }
+
+    fn earlier(n: usize) -> Vec<MetaEarlierRecord> {
+        (0..n)
+            .map(|i| MetaEarlierRecord {
+                record_id: [0x40 + u8::try_from(i).expect("small"); 16],
+                locator: loc(),
+                sha256: [0xD0 + u8::try_from(i).expect("small"); 32],
+            })
+            .collect()
+    }
+
+    /// A v5 value: the carrier is the last of `n + 1` records.
+    fn last_of(n: usize) -> ObjectMetaV1 {
+        let mut m = tagged(vec![(b"k".to_vec(), b"v".to_vec())]);
+        m.carrier_is_object = false;
+        m.earlier = earlier(n);
+        m
+    }
+
+    /// q79 slice 1 ALLOW: a v5 value (carrier code 2) round-trips with 1 and 15 earlier records, with and without a
+    /// part section; its version, carrier byte, `record_count`, sections byte and entries sit where the module table
+    /// says (read by offset, not through the decoder), each entry `record_id ‖ locator ‖ sha256` in body order.
+    #[test]
+    fn q79_a_v5_value_lists_its_earlier_records_and_round_trips() {
+        for n in [1, MAX_EARLIER_RECORDS] {
+            let m = last_of(n);
+            let v = m.encode().expect("v5 encodes");
+            assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V5);
+            assert_eq!(v[11], CARRIER_LAST);
+            // record_count is the fifth u16 of the length block, which ends at FIXED_V1
+            assert_eq!(
+                u16::from_le_bytes([v[FIXED_V1 - 4], v[FIXED_V1 - 3]]),
+                u16::try_from(n).expect("small")
+            );
+            assert_eq!(v[FIXED], 0, "sections: no part");
+            let entries = &v[v.len() - n * EARLIER_ENTRY_LEN..];
+            for (i, e) in m.earlier.iter().enumerate() {
+                let at = i * EARLIER_ENTRY_LEN;
+                assert_eq!(&entries[at..at + 16], &e.record_id);
+                assert_eq!(
+                    &entries[at + 16..at + 16 + LOCATOR_LEN],
+                    encode_locator(&e.locator).expect("locator").as_slice()
+                );
+                assert_eq!(
+                    &entries[at + 16 + LOCATOR_LEN..at + EARLIER_ENTRY_LEN],
+                    &e.sha256
+                );
+            }
+            assert_eq!(ObjectMetaV1::decode(&v).expect("v5 decodes"), m);
+        }
+        // a part over 4 MiB: v5 with the sections bit and v3's part section right after it
+        let mut p = last_of(2);
+        p.part = Some(a_part([0x11; 16], 3, 2, vec![0xC5; 4]));
+        let v = p.encode().expect("v5 part encodes");
+        assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V5);
+        assert_eq!(v[FIXED], SECTION_PART);
+        assert_eq!(&v[FIXED + 1..FIXED + 17], &[0x11; 16]);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("v5 part decodes"), p);
+        // PRESERVE: a value with no earlier records is still v1-v4 (the golden test pins their bytes)
+        assert_eq!(
+            u16::from_le_bytes(
+                tagged(Vec::new()).encode().expect("v2")[8..10]
+                    .try_into()
+                    .expect("2")
+            ),
+            VERSION_V2
+        );
+    }
+
+    /// q79 slice 1 DENY: refused at encode (no audit fields, a Complete, a 2-sync record list, the whole-object
+    /// carrier flag, 16 earlier records, a zero record ID) and unsupported at decode (carrier code 2 under v2-v4, carrier
+    /// 0 or 1 under v5, an undefined sections bit, `record_count` 0 or 16, a zero entry ID, a missing or extra byte).
+    #[test]
+    fn q79_a_malformed_v5_value_is_refused_and_unsupported() {
+        let good = last_of(2);
+        let v = good.encode().expect("v5");
+        let mut e = good.clone();
+        e.audit = None;
+        assert!(e.encode().is_err(), "no audit fields");
+        let mut e = good.clone();
+        e.complete = Some(MetaComplete {
+            upload_id: [0x12; 16],
+        });
+        assert!(e.encode().is_err(), "a Complete");
+        let mut e = good.clone();
+        e.records = vec![MetaRecordRef {
+            record_id: [9; 16],
+            locator: loc(),
+        }];
+        assert!(e.encode().is_err(), "a 2-sync record list beside it");
+        let mut e = good.clone();
+        e.carrier_is_object = true;
+        assert!(e.encode().is_err(), "the whole-object flag");
+        let mut e = good.clone();
+        e.earlier = earlier(MAX_EARLIER_RECORDS + 1);
+        assert!(e.encode().is_err(), "16 earlier records");
+        let mut e = good.clone();
+        e.earlier[1].record_id = [0; 16];
+        assert!(e.encode().is_err(), "a zero record ID");
+        let unsupported = |b: &[u8], what: &str| {
+            assert!(
+                matches!(ObjectMetaV1::decode(b), Err(FormatError::Unsupported(_))),
+                "{what}"
+            );
+        };
+        // carrier code 2 under v2, v3 and v4 (old forms never take it)
+        for version in [VERSION_V2, VERSION_V3, VERSION_V4] {
+            let mut w = tagged(Vec::new()).encode().expect("v2");
+            w[8..10].copy_from_slice(&version.to_le_bytes());
+            w[11] = CARRIER_LAST;
+            unsupported(&w, "carrier 2 under an old version");
+        }
+        for carrier in [0u8, 1, 3] {
+            let mut w = v.clone();
+            w[11] = carrier;
+            unsupported(&w, "another carrier under v5");
+        }
+        for sections in [2u8, 0x80, 0xFF] {
+            let mut w = v.clone();
+            w[FIXED] = sections;
+            unsupported(&w, "an undefined sections bit");
+        }
+        for count in [0u16, 16] {
+            let mut w = v.clone();
+            w[FIXED_V1 - 4..FIXED_V1 - 2].copy_from_slice(&count.to_le_bytes());
+            assert!(ObjectMetaV1::decode(&w).is_err(), "record_count {count}");
+        }
+        let mut w = v.clone();
+        let first = w.len() - 2 * EARLIER_ENTRY_LEN;
+        w[first..first + 16].fill(0);
+        unsupported(&w, "a zero entry ID");
+        let mut short = v.clone();
+        short.pop();
+        assert!(ObjectMetaV1::decode(&short).is_err(), "a missing byte");
+        let mut long = v;
+        long.push(0);
+        assert!(ObjectMetaV1::decode(&long).is_err(), "an extra byte");
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// The two v5 forms #2172 writes, one each: a body of three records (two earlier) with a tag, and a part over
+    /// 4 MiB (one earlier record, the part section).
+    fn golden_v5_forms() -> [ObjectMetaV1; 2] {
+        let mut p = last_of(1);
+        p.part = Some(a_part([0x11; 16], 3, 2, vec![0xC5; 4]));
+        [last_of(2), p]
+    }
+
+    /// q79 C1 PRESERVE: the v5 bytes, pinned from #2172's encoder (cbbb0d449) before v6 existed, decode to the same
+    /// values and re-encode byte for byte.
+    #[test]
+    fn golden_v5_values_decode_byte_for_byte() {
+        const GOLDEN: [&str; 2] = [
+            "4e56584f4d4554410500010200000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010002003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a301000022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131010001006b764040404040404040404040404040404001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b99d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d04141414141414141414141414141414101010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b99d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+            "4e56584f4d4554410500010200000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010001003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30100011111111111111111111111111111111103000000020000000400c5c5c5c522303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131010001006b764040404040404040404040404040404001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b99d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+        ];
+        for (m, g) in golden_v5_forms().iter().zip(GOLDEN) {
+            let bytes: Vec<u8> = (0..g.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&g[i..i + 2], 16).expect("hex"))
+                .collect();
+            let decoded = ObjectMetaV1::decode(&bytes).expect("a stored v5 value decodes");
+            assert_eq!(&decoded, m);
+            assert_eq!(decoded.chain, None);
+            assert_eq!(hex(&decoded.encode().expect("re-encodes")), g);
+        }
+    }
+
+    fn entry(tag: u8) -> MetaEarlierRecord {
+        MetaEarlierRecord {
+            record_id: [tag; 16],
+            locator: loc(),
+            sha256: [tag ^ 0xFF; 32],
+        }
+    }
+
+    /// A v6 value: the final chunk of `chunks` closes with `n` earlier records before its carrier.
+    fn chained(chunks: u32, n: usize) -> ObjectMetaV1 {
+        let mut m = last_of(n);
+        m.chain = Some(MetaChain {
+            chunks,
+            final_commit_id: [0x61; 16],
+            final_manifest_id: [0x62; 16],
+            prev: entry(0x70),
+        });
+        m
+    }
+
+    /// q79 C1 ALLOW: a v6 value round-trips with 0, 1 and 15 earlier records (L1 on #2200: the final chunk may be the
+    /// carrier alone), at 2 and 509 chunks, with and without a part section; its version, carrier byte, sections byte
+    /// and chain section sit where the module table says (read by offset).
+    #[test]
+    fn q79_c1_a_v6_value_carries_its_chain_section_and_round_trips() {
+        for (chunks, n) in [(2, 0), (2, 1), (MAX_CHUNKS, MAX_EARLIER_RECORDS)] {
+            let m = chained(chunks, n);
+            let v = m.encode().expect("v6 encodes");
+            assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V6);
+            assert_eq!(v[11], CARRIER_LAST);
+            assert_eq!(
+                u16::from_le_bytes([v[FIXED_V1 - 4], v[FIXED_V1 - 3]]),
+                u16::try_from(n).expect("small")
+            );
+            assert_eq!(v[FIXED], 0, "sections: no part");
+            let c = FIXED + 1;
+            assert_eq!(&v[c..c + 4], &chunks.to_le_bytes());
+            assert_eq!(&v[c + 4..c + 20], &[0x61; 16]);
+            assert_eq!(&v[c + 20..c + 36], &[0x62; 16]);
+            assert_eq!(&v[c + 36..c + 52], &[0x70; 16]);
+            assert_eq!(
+                &v[c + CHAIN_SECTION_LEN - 32..c + CHAIN_SECTION_LEN],
+                &[0x8F; 32]
+            );
+            assert_eq!(ObjectMetaV1::decode(&v).expect("v6 decodes"), m);
+        }
+        // a part over 16 records (C8): the part section follows the chain section
+        let mut p = chained(3, 2);
+        p.part = Some(a_part([0x11; 16], 3, 2, vec![0xC5; 4]));
+        let v = p.encode().expect("v6 part encodes");
+        assert_eq!(v[FIXED], SECTION_PART);
+        let at = FIXED + 1 + CHAIN_SECTION_LEN;
+        assert_eq!(&v[at..at + 16], &[0x11; 16]);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("v6 part decodes"), p);
+        // a 5 GiB body of 4 MiB records with a 1 KiB key and 15 earlier records fits the budget
+        let mut big = chained(80, MAX_EARLIER_RECORDS);
+        big.key = vec![b'k'; 1024];
+        assert!(big.encode().expect("fits").len() <= MAX_OBJECT_META_LEN);
+    }
+
+    /// q79 C1 DENY: refused at encode (no audit fields, a Complete, the whole-object flag, a 2-sync list, chunks 0, 1 or
+    /// 510, a zero chunk or `prev` ID, 16 earlier records, over the value budget) and unsupported at decode (carrier
+    /// 0, 1 or 3 under v6, chunks out of 2..=509, a zero chunk ID or `prev` ID, an undefined sections bit,
+    /// `record_count` 16, a missing or extra byte, version 7).
+    #[test]
+    fn q79_c1_a_malformed_v6_value_is_refused_and_unsupported() {
+        let good = chained(4, 2);
+        let v = good.encode().expect("v6");
+        let refused = |m: ObjectMetaV1, what: &str| assert!(m.encode().is_err(), "{what}");
+        let mut e = good.clone();
+        e.audit = None;
+        refused(e, "no audit fields");
+        let mut e = good.clone();
+        e.complete = Some(MetaComplete {
+            upload_id: [0x12; 16],
+        });
+        refused(e, "a Complete");
+        let mut e = good.clone();
+        e.carrier_is_object = true;
+        refused(e, "the whole-object flag");
+        let mut e = chained(4, 0);
+        e.records = vec![MetaRecordRef {
+            record_id: [9; 16],
+            locator: loc(),
+        }];
+        refused(e, "a 2-sync record list");
+        for chunks in [0, 1, MAX_CHUNKS + 1] {
+            refused(chained(chunks, 2), "chunks out of 2..=509");
+        }
+        let zeroes: [fn(&mut MetaChain); 3] = [
+            |c: &mut MetaChain| c.final_commit_id = [0; 16],
+            |c: &mut MetaChain| c.final_manifest_id = [0; 16],
+            |c: &mut MetaChain| c.prev.record_id = [0; 16],
+        ];
+        for f in zeroes {
+            let mut e = good.clone();
+            f(e.chain.as_mut().expect("chain"));
+            refused(e, "a zero chain ID");
+        }
+        let mut e = good.clone();
+        e.earlier = earlier(MAX_EARLIER_RECORDS + 1);
+        refused(e, "16 earlier records");
+        let mut e = chained(4, MAX_EARLIER_RECORDS);
+        e.key = vec![b'k'; 1024];
+        e.content_type = vec![b'c'; 1024];
+        e.user_metadata = vec![(vec![b'n'; 64], vec![b'v'; 1000]); 4];
+        refused(e, "over the value budget");
+        let unsupported = |b: &[u8], what: &str| {
+            assert!(
+                matches!(ObjectMetaV1::decode(b), Err(FormatError::Unsupported(_))),
+                "{what}"
+            );
+        };
+        for carrier in [0u8, 1, 3] {
+            let mut w = v.clone();
+            w[11] = carrier;
+            unsupported(&w, "another carrier under v6");
+        }
+        let c = FIXED + 1;
+        for chunks in [0u32, 1, MAX_CHUNKS + 1, u32::MAX] {
+            let mut w = v.clone();
+            w[c..c + 4].copy_from_slice(&chunks.to_le_bytes());
+            unsupported(&w, "chunks out of bounds");
+        }
+        for at in [c + 4, c + 20, c + 36] {
+            let mut w = v.clone();
+            w[at..at + 16].fill(0);
+            unsupported(&w, "a zero chain ID");
+        }
+        for sections in [2u8, 0x80] {
+            let mut w = v.clone();
+            w[FIXED] = sections;
+            unsupported(&w, "an undefined sections bit");
+        }
+        let mut w = v.clone();
+        w[FIXED_V1 - 4..FIXED_V1 - 2].copy_from_slice(&16u16.to_le_bytes());
+        assert!(ObjectMetaV1::decode(&w).is_err(), "record_count 16");
+        let mut w = v.clone();
+        w[8..10].copy_from_slice(&7u16.to_le_bytes());
+        unsupported(&w, "version 7");
+        let mut short = v.clone();
+        short.pop();
+        assert!(ObjectMetaV1::decode(&short).is_err(), "a missing byte");
+        let mut long = v;
+        long.push(0);
+        assert!(ObjectMetaV1::decode(&long).is_err(), "an extra byte");
+        // a v5 value with 0 earlier records is still refused: only v6 allows the carrier alone
+        let mut w = last_of(1).encode().expect("v5");
+        w[FIXED_V1 - 4..FIXED_V1 - 2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(ObjectMetaV1::decode(&w).is_err(), "v5 record_count 0");
+    }
+
+    fn link(chunk_index: u32, n: usize) -> ChunkLink {
+        ChunkLink {
+            chunk_index,
+            commit_id: [0x31; 16],
+            manifest_id: [0x32; 16],
+            prev: (chunk_index > 0)
+                .then(|| entry(0x50 + u8::try_from(chunk_index % 64).expect("small"))),
+            earlier: earlier(n),
+        }
+    }
+
+    /// q79 C1 ALLOW: a CHUNK_LINK round-trips at chunk 0 (no `prev`), chunk 1 and chunk 507 (the last link a 509-chunk
+    /// body has), with 0 and 15 entries; its fields sit where the module table says and its largest value is
+    /// [`MAX_CHUNK_LINK_LEN`].
+    #[test]
+    fn q79_c1_a_chunk_link_round_trips_and_names_its_prev_past_chunk_0() {
+        for (i, n) in [(0, 15), (0, 0), (1, 15), (MAX_CHUNKS - 2, 3)] {
+            let l = link(i, n);
+            let v = l.encode().expect("link encodes");
+            assert_eq!(&v[..8], b"NVXCLINK");
+            assert_eq!(u16::from_le_bytes([v[8], v[9]]), 1);
+            assert_eq!(usize::from(u16::from_le_bytes([v[10], v[11]])), n);
+            assert_eq!(&v[12..16], &i.to_le_bytes());
+            assert_eq!(&v[16..32], &[0x31; 16]);
+            assert_eq!(&v[32..48], &[0x32; 16]);
+            let entries = n + usize::from(i > 0);
+            assert_eq!(v.len(), CHUNK_LINK_FIXED + entries * EARLIER_ENTRY_LEN);
+            assert_eq!(ChunkLink::decode(&v).expect("link decodes"), l);
+        }
+        assert_eq!(
+            link(1, MAX_EARLIER_RECORDS).encode().expect("max").len(),
+            MAX_CHUNK_LINK_LEN
+        );
+    }
+
+    /// q79 C1 DENY: refused at encode (chunk 508, a zero chunk ID, `prev` missing past chunk 0 or present at chunk 0,
+    /// 16 entries, a zero entry ID) and unsupported at decode (magic, version, chunk 508, `earlier_count` 16, a zero
+    /// ID, a missing `prev` past chunk 0, a missing or extra byte).
+    #[test]
+    fn q79_c1_a_malformed_chunk_link_is_refused_and_unsupported() {
+        let refused = |l: ChunkLink, what: &str| assert!(l.encode().is_err(), "{what}");
+        refused(link(MAX_CHUNKS - 1, 1), "the final chunk's index");
+        let mut l = link(2, 1);
+        l.commit_id = [0; 16];
+        refused(l, "a zero commit ID");
+        let mut l = link(2, 1);
+        l.manifest_id = [0; 16];
+        refused(l, "a zero manifest ID");
+        let mut l = link(2, 1);
+        l.prev = None;
+        refused(l, "prev missing past chunk 0");
+        let mut l = link(0, 1);
+        l.prev = Some(entry(0x50));
+        refused(l, "prev at chunk 0");
+        refused(link(1, MAX_EARLIER_RECORDS + 1), "16 entries");
+        let mut l = link(1, 2);
+        l.earlier[1].record_id = [0; 16];
+        refused(l, "a zero entry ID");
+        let v = link(3, 2).encode().expect("link");
+        let unsupported = |b: &[u8], what: &str| {
+            assert!(
+                matches!(ChunkLink::decode(b), Err(FormatError::Unsupported(_))),
+                "{what}"
+            );
+        };
+        let mut w = v.clone();
+        w[0] = b'X';
+        unsupported(&w, "magic");
+        let mut w = v.clone();
+        w[8..10].copy_from_slice(&2u16.to_le_bytes());
+        unsupported(&w, "version 2");
+        let mut w = v.clone();
+        w[12..16].copy_from_slice(&(MAX_CHUNKS - 1).to_le_bytes());
+        unsupported(&w, "chunk 508");
+        let mut w = v.clone();
+        w[10..12].copy_from_slice(&16u16.to_le_bytes());
+        unsupported(&w, "earlier_count 16");
+        for at in [
+            16,
+            32,
+            CHUNK_LINK_FIXED,
+            CHUNK_LINK_FIXED + EARLIER_ENTRY_LEN,
+        ] {
+            let mut w = v.clone();
+            w[at..at + 16].fill(0);
+            unsupported(&w, "a zero ID");
+        }
+        // chunk 3 rewritten as chunk 0 leaves its prev as an extra entry the count does not account for
+        let mut w = v.clone();
+        w[12..16].copy_from_slice(&0u32.to_le_bytes());
+        unsupported(&w, "prev bytes at chunk 0");
+        // chunk 0 rewritten as chunk 1 has no prev: its entries are one short
+        let mut w = link(0, 2).encode().expect("link 0");
+        w[12..16].copy_from_slice(&1u32.to_le_bytes());
+        unsupported(&w, "prev missing past chunk 0");
+        let mut short = v.clone();
+        short.pop();
+        unsupported(&short, "a missing byte");
+        let mut long = v;
+        long.push(0);
+        unsupported(&long, "an extra byte");
+    }
+
+    /// q79 C1: the backwards walk from v6 reaches chunk 0 through `step` and refuses an index gap (a skipped link or a
+    /// link of another body read at a `prev`), never stepping past it.
+    #[test]
+    fn q79_c1_the_chain_walk_descends_by_one_to_chunk_0_and_refuses_a_gap() {
+        let m = chained(4, 1);
+        let chain = m.chain.as_ref().expect("v6");
+        let links = [link(0, 15), link(1, 15), link(2, 15)];
+        let mut want = chain.chunks - 2;
+        let mut at = Some(&chain.prev);
+        let mut walked = 0;
+        while let Some(p) = at {
+            assert!(p.record_id != [0; 16]);
+            let l = &links[usize::try_from(want).expect("small")];
+            at = l.step(want).expect("descends by one");
+            walked += 1;
+            if at.is_some() {
+                want -= 1;
+            }
+        }
+        assert_eq!((walked, want), (3, 0), "chunks 2, 1, 0");
+        // a gap: chunk 1's link read where chunk 2 was expected
+        assert!(matches!(links[1].step(2), Err(FormatError::Unsupported(_))));
+        // the end: chunk 0 names no prev
+        assert_eq!(links[0].step(0).expect("chunk 0"), None);
+    }
+
+    /// The four forms pools already hold, one each: v1 (a 2-sync list, no audit fields), v2 (the 1-sync carrier, two
+    /// tags), v3 (a part) and v4 (a Complete).
+    fn golden_forms() -> [ObjectMetaV1; 4] {
+        let mut v1 = meta();
+        v1.audit = None;
+        let v2 = tagged(vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k2".to_vec(), Vec::new()),
+        ]);
+        let mut v3 = tagged(Vec::new());
+        v3.part = Some(a_part([0x11; 16], 7, 2, vec![0xC5; 4]));
+        let mut v4 = tagged(Vec::new());
+        v4.complete = Some(MetaComplete {
+            upload_id: [0x12; 16],
+        });
+        [v1, v2, v3, v4]
+    }
+
+    /// q79 slice 1 PRESERVE (nv-stx's SEAM-05 condition, 13 November 2026): the v1-v4 bytes pools already hold, pinned
+    /// here from main's encoder before v5 existed (`cfc45902b`), decode to the same values and re-encode byte for byte.
+    #[test]
+    fn golden_v1_to_v4_values_decode_byte_for_byte() {
+        const GOLDEN: [&str; 4] = [
+            "4e56584f4d4554410100010000000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010001003b0022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0100010061310909090909090909090909090909090901010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b99",
+            "4e56584f4d4554410200010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3020022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131020002006b317631020000006b32",
+            "4e56584f4d4554410300010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300001111111111111111111111111111111107000000020000000400c5c5c5c522303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131",
+            "4e56584f4d4554410400010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300001212121212121212121212121212121222303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131",
+        ];
+        for (m, g) in golden_forms().iter().zip(GOLDEN) {
+            let bytes: Vec<u8> = (0..g.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&g[i..i + 2], 16).expect("hex"))
+                .collect();
+            // the stored bytes decode to the value, which re-encodes to the same bytes
+            let decoded = ObjectMetaV1::decode(&bytes).expect("a stored v1-v4 value decodes");
+            assert_eq!(&decoded, m);
+            assert_eq!(hex(&decoded.encode().expect("re-encodes")), g);
+        }
     }
 }

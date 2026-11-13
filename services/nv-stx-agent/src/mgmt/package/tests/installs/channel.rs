@@ -293,6 +293,7 @@ where
         development_epoch: NonZeroU64::MIN,
         loaded_core: [0; 32],
         core_generation: 0,
+        data_ready: false,
     };
     // each session its own key store and renewal journal
     let n = SESSIONS.fetch_add(1, Ordering::SeqCst);
@@ -881,4 +882,5 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
 
 mod removal;
 mod revoke;
+mod service_upgrades;
 mod staged;

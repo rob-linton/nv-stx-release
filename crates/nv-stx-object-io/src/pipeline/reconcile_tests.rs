@@ -39,6 +39,7 @@ fn reconcile(md: &Mem, ctx: &RequestContext, c: u8, g: u8) -> Result<Resolution,
         bucket: bucket_ctx().bucket,
         key: &k,
         generation: generation(g),
+        chunks: None,
     };
     block_on(reconcile_paced(
         md,
@@ -78,6 +79,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let k = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -101,6 +103,7 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -253,6 +256,7 @@ fn an_unavailable_store_is_retried_until_it_answers() {
         bucket: bucket_ctx().bucket,
         key: &k,
         generation: generation(GEN),
+        chunks: None,
     };
     let r = block_on(reconcile_paced(&md, &ctx, commit(PUT_COMMIT), &target, &p)).unwrap();
     assert!(matches!(r, Resolution::Committed { .. }));

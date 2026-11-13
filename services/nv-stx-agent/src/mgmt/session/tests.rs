@@ -859,6 +859,8 @@ const FAST_EVENTS: super::super::events::StreamTiming = super::super::events::St
 /// which still dispatches by hand (S6a): a registry row the agent does not serve fails here, whatever the registry or
 /// `coverage-manifest.json` says. The three discovery rows and the two Reserved rows have no handler until S1.6 S6b
 /// (discovery bodies; `ERR_FEATURE_PLANNED` for Reserved, INV-MGT-34), so they must still give the concealed 404.
+/// A ProductDispatch row has no handler on this host yet (KMS 2e (ii-a2)): like a Recovery row it is routed by the
+/// router's own answer, at each authority a status the document lists (421 off its authority, 501 planned at it).
 /// PRESERVE: a path no row names is the concealed 404 for the same verified caller, so the check can tell routed from
 /// unrouted.
 #[test]
@@ -889,6 +891,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .filter_map(|op| op["operationId"].as_str())
         .collect();
     let mut recovery: Vec<(String, String)> = Vec::new();
+    let mut dispatch: Vec<(String, String, nv_stx_mgmt_api::route::AuthoritySet)> = Vec::new();
+    let mut kms_card_only: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Recovery { .. }) {
@@ -944,8 +948,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             r.operation.0,
             "{method} {path}"
         );
+        // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
+        // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
+        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH) {
+            kms_card_only.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. }) {
             reserved.push((method.to_owned(), path.to_owned()));
+        } else if matches!(
+            r.class,
+            nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+        ) {
+            // KMS 2e (ii-a2): no handler on this host yet; checked below at both authorities
+            dispatch.push((method.to_owned(), path.to_owned(), r.authorities));
         } else {
             ops.push((method.to_owned(), path.to_owned()));
         }
@@ -971,7 +987,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
     // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
     // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
-    assert_eq!(ops.len(), 62, "the routes this host serves: {ops:?}");
+    // 63 = S4.2 C2's GET B/version-counts (62 + 1)
+    assert_eq!(ops.len(), 63, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -980,6 +997,22 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
+    // 1 KMS-card-only row (WP-M0-20 task 4c slice 2d): absent on this host, the concealed 404 for a verified caller, a
+    // status its document lists
+    assert_eq!(kms_card_only.len(), 1, "{kms_card_only:?}");
+    for (method, path) in &kms_card_only {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        let (status, _, body) = ask(&h, req.as_bytes());
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert!(
+            json(&body).get("detail_code").is_none(),
+            "concealed: {body}"
+        );
+        let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
+        assert!(documented.get("404").is_some(), "{method} {path}");
+    }
     for (method, path) in &recovery {
         let req = format!(
             "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
@@ -991,6 +1024,37 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             "MGT_AUTHORITY_MISMATCH",
             "{body}"
         );
+    }
+    // 1 ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile. It is in the network
+    // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
+    // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
+    // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
+    // before authentication)
+    assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
+    for (method, path, authorities) in &dispatch {
+        assert!(
+            authorities.cluster && !authorities.node,
+            "{method} {path}: a node-authority ProductDispatch row needs its own expectation here"
+        );
+        let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        for (authority, want) in [
+            (Authority::Node, (421, "MGT_AUTHORITY_MISMATCH")),
+            (Authority::Cluster, (503, "AUZ_DEPENDENCY_UNAVAILABLE")),
+        ] {
+            let (status, _, body) = ask_on(&h, authority, req.as_bytes());
+            assert_eq!(
+                (status, detail(&body).as_str()),
+                want,
+                "{method} {path} {authority:?}: {body}"
+            );
+            assert!(
+                documented.get(status.to_string()).is_some(),
+                "{method} {path} answered {status}, which the document does not list"
+            );
+        }
     }
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -1314,8 +1378,11 @@ fn seed_account(j: &Arc<Mutex<dyn Journal>>, login: &str, roles: &[&str], tag: u
 fn every_served_row_enforces_the_roles_it_declares() {
     use nv_stx_auth::node::journal::{NODE_ADMIN_ROLE, NODE_LOCAL_ROLES};
     use nv_stx_mgmt_api::route::{RouteClass, RouteSpec};
-    const RESTRICTED_REFUSED_BY_RULE: &[&str] =
-        &["search.query", "namespaces.buckets.metadata_indexes.list"];
+    const RESTRICTED_REFUSED_BY_RULE: &[&str] = &[
+        "search.query",
+        "namespaces.buckets.metadata_indexes.list",
+        "namespaces.buckets.version_counts.get",
+    ];
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
     ))
@@ -3758,7 +3825,7 @@ fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
 }
 
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
-/// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
+/// Reserved or (while the agent has no dispatch) ProductDispatch row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
 /// neither its operation nor any `/local/v1` path is in the network document.
 #[test]
 fn openapi_json_serves_only_the_non_planned_operations() {
@@ -3774,6 +3841,15 @@ fn openapi_json_serves_only_the_non_planned_operations() {
         let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
+            assert!(!body.contains(r.operation.0), "{}", r.operation.0);
+        } else if matches!(r.class, RouteClass::ProductDispatch { .. }) {
+            // KMS 2e (ii-a2): not served on this host until the agent's dispatch exists (planned, INV-MGT-34; the first
+            // row is cluster authority only, 421 here), so it is left out like a Reserved row
+            assert!(
+                op.is_null(),
+                "{} is ProductDispatch but served",
+                r.operation.0
+            );
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
         } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
             local_only += 1;
@@ -4125,6 +4201,102 @@ fn development_routes_do_not_exist_on_the_tcp_listeners() {
                 "{method} {target} {authority:?}: {resp}"
             );
         }
+    }
+}
+
+/// KMS 2e (ii-a2): the first ProductDispatch row, `PATCH /v1/namespaces/{namespace_id}/security-profile` (cluster
+/// authority only, CP-023's `product_admin`), as a well-formed request: If-Match, Idempotency-Key and a JSON body.
+fn security_profile_patch(target: &str, authorization: Option<&str>) -> Vec<u8> {
+    let body = r#"{"encryption_default":{"kind":"none"}}"#;
+    let auth = authorization.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!(
+        "PATCH {target} HTTP/1.1\r\nhost: node\r\n{auth}if-match: \"r1\"\r\n\
+         idempotency-key: ik_0123456789ABCDEFGHJKMNPQRV\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+const SECURITY_PROFILE: &str = "/v1/namespaces/ns_01h00000000000000000000035/security-profile";
+
+/// KMS 2e (ii-a2) DENY (SEAM-17 INV-MGT-03): the cluster-only ProductDispatch row reached on `agent.mgmt` is
+/// misdirected, 421 `MGT_AUTHORITY_MISMATCH`, before any handler: for the node administrator's full session and the
+/// claim's restricted one alike, with or without a query string, and the host journal is unchanged. A request with no
+/// session is still the 401 every node route gives (the session comes first).
+#[test]
+fn a_cluster_product_dispatch_row_on_agent_mgmt_is_misdirected_before_any_handler() {
+    let d = tmp("pd-node");
+    let h = host(&d.0, 16);
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let (row, _) = nv_stx_mgmt_api::route::resolve("PATCH", SECURITY_PROFILE).unwrap();
+    assert!(matches!(
+        row.class,
+        nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+    ));
+    assert!(row.authorities.cluster && !row.authorities.node);
+    let journal = journal_bytes(&d.0);
+    for (who, bearer) in [("admin", &admin), ("restricted", &restricted)] {
+        for target in [
+            SECURITY_PROFILE.to_owned(),
+            format!("{SECURITY_PROFILE}?x=1"),
+        ] {
+            let (status, _, body) = ask(&h, &security_profile_patch(&target, Some(bearer)));
+            assert_eq!(
+                (status, detail(&body).as_str()),
+                (421, "MGT_AUTHORITY_MISMATCH"),
+                "{who} {target}: {body}"
+            );
+        }
+    }
+    assert_eq!(journal_bytes(&d.0), journal, "nothing was journalled");
+    let (status, _, body) = ask(&h, &security_profile_patch(SECURITY_PROFILE, None));
+    assert_eq!(status, 401, "{body}");
+}
+
+/// KMS 2e (ii-a2) DENY (SEAM-17 OD-MGT-27, SEAM-14 INV-AUZ-04): on `agent.mgmt.cluster`, which has no session verifier
+/// on this host yet, the cluster-only ProductDispatch row fails closed with the realm's 503 `AUZ_DEPENDENCY_UNAVAILABLE`
+/// before any routing, whatever the credential (the node token, which is no cluster credential, or none): the route's
+/// existence is told to no unauthenticated caller, and nothing is journalled. Its planned answer (501) comes after
+/// authentication once a cluster verifier exists. PRESERVE: the same refusal for a node route (`GET /v1/me`) and the
+/// row's path under a method no row serves, so the row is not singled out.
+#[test]
+fn a_cluster_product_dispatch_row_on_the_cluster_listener_fails_closed() {
+    let d = tmp("pd-cluster");
+    let h = host(&d.0, 17);
+    claim(&h, "admin");
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let journal = journal_bytes(&d.0);
+    for auth in [Some(admin.as_str()), None] {
+        for target in [
+            SECURITY_PROFILE.to_owned(),
+            format!("{SECURITY_PROFILE}?x=1"),
+        ] {
+            let (status, _, body) = ask_on(
+                &h,
+                Authority::Cluster,
+                &security_profile_patch(&target, auth),
+            );
+            assert_eq!(
+                (status, detail(&body).as_str()),
+                (503, "AUZ_DEPENDENCY_UNAVAILABLE"),
+                "{auth:?} {target}: {body}"
+            );
+        }
+    }
+    assert_eq!(journal_bytes(&d.0), journal, "nothing was journalled");
+    // PRESERVE: the cluster realm still refuses everything else
+    for req in [
+        with_auth("GET", ME_PATH, Some(&admin)),
+        with_auth("GET", SECURITY_PROFILE, Some(&admin)),
+    ] {
+        let (status, _, body) = ask_on(&h, Authority::Cluster, &req);
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (503, "AUZ_DEPENDENCY_UNAVAILABLE"),
+            "{body}"
+        );
     }
 }
 
@@ -5057,6 +5229,159 @@ fn index_list_answers_503_without_a_broker_or_for_an_answer_of_the_wrong_kind() 
         &h2,
         &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
     );
+    assert_eq!(status, 503, "{body}");
+}
+
+/// S4.2 C2: `GET /v1/namespaces/{ns}/buckets/{bk}/version-counts?tenant_id=…` for the index-list tests' IDs.
+fn counts_target() -> String {
+    indexes_target().replace("/metadata-indexes?", "/version-counts?")
+}
+
+fn counts_of(bucket: u8) -> nv_stx_metadata::broker::BrokerAnswer {
+    nv_stx_metadata::broker::BrokerAnswer::Counts(nv_stx_metadata::broker::VersionCounts {
+        bucket: nv_stx_types::id::BucketId::from_bytes([bucket; 16]).unwrap(),
+        snapshot_ts: 77,
+        versions: 12,
+        delete_markers: 3,
+    })
+}
+
+#[test]
+fn version_counts_forward_the_session_principal_and_render_the_counts() {
+    use nv_stx_metadata::broker::BrokerOp;
+    let d = tmp("counts-allow");
+    let (h, seen) = search_host(&d.0, counts_of(0x42));
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    assert_eq!(
+        counts_target(),
+        nv_stx_mgmt_api::version_counts::version_counts_target(
+            indexes_target().split('/').nth(3).unwrap(),
+            &bucket_text(),
+            indexes_target().rsplit_once("tenant_id=").unwrap().1,
+        )
+    );
+    // ALLOW: an unrestricted session; its principal, never a path or query word, goes to the broker
+    let (status, _, body) = ask(&h, &with_auth("GET", &counts_target(), Some(&bearer)));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"bucket_id":"{}","snapshot_ts":"77","versions":"12","delete_markers":"3"}}"#,
+            bucket_text()
+        )
+    );
+    let seen = seen.lock().unwrap();
+    let [r] = seen.as_slice() else {
+        panic!("one broker call: {seen:?}")
+    };
+    assert_eq!(
+        r.principal.to_text(),
+        json(&me)["principal_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        (r.scope.tenant.as_bytes(), r.scope.namespace.as_bytes()),
+        (&[0x11; 16], &[0x22; 16])
+    );
+    let BrokerOp::CountVersions(c) = &r.op else {
+        panic!("not a version count: {r:?}")
+    };
+    assert_eq!(c.bucket.as_bytes(), &[0x42; 16]);
+}
+
+#[test]
+fn version_counts_refuse_before_the_broker_and_pass_its_concealed_404_through() {
+    use nv_stx_metadata::broker::BrokerAnswer;
+    let d = tmp("counts-deny");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let target = counts_target();
+    // DENY: no session 401; the restricted claim session 403; a malformed ID or query 400; none reaches the broker
+    let (status, _, _) = ask(&h, &with_auth("GET", &target, None));
+    assert_eq!(status, 401);
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &target, Some(&format!("Bearer {restricted}"))),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    let (path, query) = target.split_once('?').unwrap();
+    let bk = bucket_text();
+    for bad in [
+        path.to_owned(),
+        format!("{path}?{query}&{query}"),
+        format!("{path}?tenant_id=tn_nope"),
+        target.replace(&bk, "photos"),
+    ] {
+        let (status, _, body) = ask(&h, &with_auth("GET", &bad, Some(&bearer)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no broker call before the checks"
+    );
+    // the broker's concealed refusal is the same 404 an unknown route gets
+    let (status, _, body) = ask(&h, &with_auth("GET", &target, Some(&bearer)));
+    let (unknown, _, unknown_body) = ask(&h, &with_auth("GET", "/v1/no-such-route", Some(&bearer)));
+    assert_eq!((status, unknown), (404, 404), "{body}");
+    let strip = |b: &str| {
+        let mut v = json(b);
+        v.as_object_mut().unwrap().remove("request_id");
+        v.as_object_mut().unwrap().remove("instance");
+        v
+    };
+    assert_eq!(strip(&body), strip(&unknown_body));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn version_counts_answer_503_without_a_broker_or_for_an_answer_of_the_wrong_kind() {
+    use nv_stx_metadata::broker::{BrokerAnswer, SearchPage};
+    let ask_counts = |h: &Arc<ClaimHost>| {
+        claim(h, "admin");
+        let token = login(h, "admin");
+        ask(
+            h,
+            &with_auth("GET", &counts_target(), Some(&format!("Bearer {token}"))),
+        )
+    };
+    // a search page, an index list, or counts of another bucket: never shown, never a zero count
+    for (name, wrong) in [
+        ("counts-page", BrokerAnswer::Page(SearchPage::default())),
+        ("counts-list", ready_list()),
+        ("counts-other", counts_of(0x43)),
+    ] {
+        let d = tmp(name);
+        let (h, seen) = search_host(&d.0, wrong);
+        let (status, _, body) = ask_counts(&h);
+        assert_eq!(status, 503, "{name}: {body}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+    // a store that cannot protect the read: the broker's own 503 passes through
+    let d = tmp("counts-nogc");
+    let (h, _) = search_host(
+        &d.0,
+        BrokerAnswer::Refused(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE),
+    );
+    let (status, _, body) = ask_counts(&h);
+    assert_eq!(status, 503, "{body}");
+    // no broker attached
+    let d2 = tmp("counts-none");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d2.0, *node(63).as_bytes()).unwrap(),
+    ));
+    let h2 = Arc::new(ClaimHost::open(j, node(63), 1_762_400_000_000).unwrap().0);
+    let (status, _, body) = ask_counts(&h2);
     assert_eq!(status, 503, "{body}");
 }
 

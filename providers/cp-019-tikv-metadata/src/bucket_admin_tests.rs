@@ -82,6 +82,8 @@ pub(crate) struct Mem {
     rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     begins: AtomicUsize,
     pages: AtomicUsize,
+    /// Point reads (`get`, `get_for_update`) through a transaction.
+    reads: AtomicUsize,
 }
 
 impl Mem {
@@ -94,6 +96,9 @@ impl Mem {
     }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
+    }
+    pub(crate) fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
     pub(crate) fn get<R: Record>(&self, scope: &MetadataScope, k: &R::Key) -> Option<Versioned<R>> {
         let key = k.encode(scope).unwrap();
@@ -171,6 +176,7 @@ pub(crate) struct MemTxn<'a> {
 
 impl MemTxn<'_> {
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        self.mem.reads.fetch_add(1, Ordering::SeqCst);
         let key = k.encode(&self.scope)?;
         let bytes = self.mem.rows.lock().unwrap().get(&key).cloned();
         bytes
@@ -354,6 +360,28 @@ impl BucketAdminTxn for MemTxn<'_> {
             .take(limit as usize)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
+    }
+
+    async fn current_namespace_profile(
+        &mut self,
+    ) -> Result<Option<NamespaceSecurityProfile>, MdError> {
+        use nv_stx_metadata::authority::ScanKey as _;
+        // the TikvTxn read's shape: the highest key of this scope's own 0xC0 range, decoded (owner stamp, R4, rules)
+        // and its body's version held to its key's
+        let r = nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?;
+        let rows = self.mem.rows.lock().unwrap();
+        let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
+            return Ok(None);
+        };
+        let body = crate::authority::decode_record::<NamespaceSecurityProfile>(k, v)?.record;
+        let key = NamespaceSecurityProfileKey::decode_under(&self.scope, k)?;
+        if key.profile_version != body.profile_version {
+            return Err(MdCodecError::ValueMalformed(
+                "profile body names another version than its key",
+            )
+            .into());
+        }
+        Ok(Some(body))
     }
 }
 
@@ -870,6 +898,7 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
             buckets: vec![vec![b; 16]],
             epoch: 1,
             seen: 0,
+            features: 0,
         };
         let owner = nv_stx_types::NamespaceScope {
             tenant: s.tenant_id().unwrap(),
@@ -1938,3 +1967,18 @@ fn a_lock_enabled_bucket_is_never_suspended() {
 #[cfg(test)]
 #[path = "identity_admin_tests.rs"]
 mod identity_admin;
+
+// KMS slice 2e: CreateBucket resolving the namespace's default encryption (0xC0)
+#[cfg(test)]
+#[path = "bucket_admin_encryption_tests.rs"]
+mod encryption;
+
+// KMS slice 2e (ii-a1): the forwarded NamespaceSecurityProfile update (0xC0 append under the grant scope)
+#[cfg(test)]
+#[path = "namespace_profile_tests.rs"]
+mod namespace_profile;
+
+// The folder-security unit half reuses it too (S4.7, WP-D3-07)
+#[cfg(test)]
+#[path = "folder_admin_tests.rs"]
+mod folder_admin;

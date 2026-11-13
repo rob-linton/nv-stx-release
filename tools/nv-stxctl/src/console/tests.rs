@@ -927,6 +927,7 @@ mod dev_artifacts;
 mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
+mod dev_faults;
 mod dev_os_actions;
 mod dev_runs;
 
@@ -1030,6 +1031,93 @@ fn trust_set_puts_the_file_with_the_generation_as_if_match() {
         &["console", "devices", "list", "--file", path],
         &["console", "trust"],
         &["console", "trust", "set", "-", "--if-match", "3"],
+    ] {
+        let (code, _, err) = f.call(&f.pin, bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// ALLOW (F3 of #2150): `console trust set --timestamp <envelope>` sends the envelope file's exact bytes as unpadded
+/// base64url in `X-Nv-Stx-Trust-Timestamp`, and the body stays the policy file; without `--timestamp` no such header is
+/// sent. DENY: a directory or a missing file as `--timestamp`, and `--timestamp` on another verb, are usage errors
+/// before any connection.
+#[test]
+fn trust_set_sends_the_timestamp_envelope_in_its_header() {
+    let f = Fixture::new("tsetts");
+    let file = f.d.join("policy.json");
+    let bytes = br#"{"schema":"nv-stx.trust-policy.v1","generation":4}"#;
+    std::fs::write(&file, bytes).unwrap();
+    let ts_file = f.d.join("ts.dsse.json");
+    let envelope = br#"{"payloadType":"application/vnd.nv-stx.trust-timestamp.v1+json","payload":"e30=","signatures":[]}"#;
+    std::fs::write(&ts_file, envelope).unwrap();
+    let (path, ts) = (file.to_str().unwrap(), ts_file.to_str().unwrap());
+    let got = serve_script(&f.l, &f.cfg, vec![(200, TRUST_VIEW), (200, TRUST_VIEW)]);
+    let verb = [
+        "console",
+        "trust",
+        "set",
+        "--file",
+        path,
+        "--if-match",
+        "3",
+        "--timestamp",
+        ts,
+    ];
+    let (code, _, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 0, "{err}");
+    let sent = got.recv().unwrap();
+    let text = String::from_utf8(sent.clone()).unwrap();
+    let want = nv_stx_mgmt_api::recovery::b64url_encode(envelope);
+    assert!(!want.contains('='), "{want}");
+    assert!(
+        text.contains(&format!("\r\nX-Nv-Stx-Trust-Timestamp: {want}\r\n")),
+        "{text}"
+    );
+    assert!(text.contains("\r\nIf-Match: \"3\"\r\n"), "{text}");
+    assert!(
+        sent.ends_with(&[&b"\r\n\r\n"[..], &bytes[..]].concat()),
+        "{text}"
+    );
+    // without --timestamp, no header
+    let (code, _, err) = f.call(&f.pin, &verb[..7]);
+    assert_eq!(code, 0, "{err}");
+    let text = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        !text
+            .to_ascii_lowercase()
+            .contains("x-nv-stx-trust-timestamp"),
+        "{text}"
+    );
+    let dir = f.d.to_str().unwrap();
+    let missing = f.d.join("absent.json");
+    let missing = missing.to_str().unwrap();
+    for bad in [
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "3",
+            "--timestamp",
+            dir,
+        ][..],
+        &[
+            "console",
+            "trust",
+            "set",
+            "--file",
+            path,
+            "--if-match",
+            "3",
+            "--timestamp",
+            missing,
+        ],
+        &["console", "trust", "show", "--timestamp", ts],
+        &["console", "devices", "list", "--timestamp", ts],
     ] {
         let (code, _, err) = f.call(&f.pin, bad);
         assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");

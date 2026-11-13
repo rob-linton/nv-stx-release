@@ -1,0 +1,354 @@
+//! The storage role's unit, account and directories (SEAM-19 §3.2, §3.4, §3.5, §3.7, §3.9; q115, WP-D0-04 task 6
+//! slice 1). As the lb release's test, the CT-DEP number is assigned by the SEAM-19 owner in the docs PR; until then the
+//! test has none.
+//!
+//! The oracles are independent of this change: the §3.5 storage role-unit sketch read from the SEAM-19 document itself,
+//! the core's supervision profile (`role_units`), and the release's own sysusers and tmpfiles fragments, against the
+//! three shipped files `packaging/storage/systemd/nv-stx-storage.service`, `packaging/storage/sysusers.d/
+//! nv-stx-storage.conf` and `packaging/storage/tmpfiles.d/nv-stx-storage.conf`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn read(rel: &str) -> String {
+    let p = root().join(rel);
+    std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("harness: {} is not readable (NO DATA): {e}", p.display()))
+}
+
+const UNIT: &str = "packaging/storage/systemd/nv-stx-storage.service";
+const SYSUSERS: &str = "packaging/storage/sysusers.d/nv-stx-storage.conf";
+const TMPFILES: &str = "packaging/storage/tmpfiles.d/nv-stx-storage.conf";
+
+/// Every `(section, key, value)` assignment of a unit text; systemd reads `#` and `;` only at the start of a line.
+/// `inline` also strips a trailing `  # comment` (the seam document's sketches annotate lines that way; a shipped unit
+/// never may, since systemd would read the comment as part of the value).
+fn unit_lines(text: &str, inline: bool) -> Vec<(String, String, String)> {
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = s.to_owned();
+            continue;
+        }
+        let line = if inline {
+            line.split_once(" #").map_or(line, |(v, _)| v)
+        } else {
+            line
+        };
+        let (k, v) = line
+            .split_once('=')
+            .unwrap_or_else(|| panic!("not a key=value line: {line}"));
+        out.push((section.clone(), k.trim().to_owned(), v.trim().to_owned()));
+    }
+    out
+}
+
+/// The whitespace tokens of every `[section] key` value, in order.
+fn tokens(lines: &[(String, String, String)], section: &str, key: &str) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|(s, k, _)| s == section && k == key)
+        .flat_map(|(_, _, v)| v.split_whitespace().map(str::to_owned))
+        .collect()
+}
+
+/// The single `[Service]` value of `key`; a repeated or missing key fails.
+fn service_value<'a>(lines: &'a [(String, String, String)], key: &str) -> &'a str {
+    let found: Vec<&str> = lines
+        .iter()
+        .filter(|(s, k, _)| s == "Service" && k == key)
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    match found.as_slice() {
+        [v] => v,
+        _ => panic!("[Service] {key} set {} times, want once", found.len()),
+    }
+}
+
+/// The SEAM-19 §3.5 storage role-unit sketch, from the seam document.
+fn sketch() -> Vec<(String, String, String)> {
+    let doc = read("PLANS/architecture/seams/SEAM-19-deployment-runtime.md");
+    let start = doc
+        .find("# /usr/local/lib/systemd/system/nv-stx-storage.service  (sketch)")
+        .expect("the §3.5 storage sketch is in the seam document");
+    let block = &doc[start..];
+    let end = block.find("```").expect("the sketch's code block ends");
+    let lines = unit_lines(&block[..end], true);
+    assert!(
+        lines.len() >= 20,
+        "harness: the sketch parsed to {} lines (NO DATA)",
+        lines.len()
+    );
+    lines
+}
+
+/// Non-comment lines of a sysusers or tmpfiles fragment, split on whitespace (sysusers GECOS quoted as one field).
+fn fragment_rows(text: &str) -> Vec<Vec<String>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let mut fields = Vec::new();
+            let mut rest = l;
+            while !rest.is_empty() {
+                rest = rest.trim_start();
+                if let Some(q) = rest.strip_prefix('"') {
+                    let (f, r) = q.split_once('"').expect("closing quote");
+                    fields.push(f.to_owned());
+                    rest = r;
+                } else {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    fields.push(rest[..end].to_owned());
+                    rest = &rest[end..];
+                }
+            }
+            fields
+        })
+        .collect()
+}
+
+/// Every assignment of the §3.5 sketch is in the shipped unit with the same value. The unit adds only the release's own
+/// worker-slot oneshot (Requires=/After=, as the lb release's nv-stx-lbworker-slots.service) and `UMask=0077` (the lb
+/// unit's line); anything else would be a drift from the seam document.
+#[test]
+fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
+    let unit = unit_lines(&read(UNIT), false);
+    let sketch = sketch();
+    let keys: BTreeSet<(String, String)> = sketch
+        .iter()
+        .map(|(s, k, _)| (s.clone(), k.clone()))
+        .collect();
+    let extra = |s: &str, k: &str| -> Vec<&str> {
+        match (s, k) {
+            ("Unit", "After") => vec!["nv-stx-worker-slots.service"],
+            _ => Vec::new(),
+        }
+    };
+    for (s, k) in &keys {
+        // the release's additions leave both sides, so a sketch that later names one too still compares equal
+        let mut got = tokens(&unit, s, k);
+        got.retain(|t| !extra(s, k).contains(&t.as_str()));
+        let mut want = tokens(&sketch, s, k);
+        want.retain(|t| !extra(s, k).contains(&t.as_str()));
+        assert_eq!(got, want, "[{s}] {k}");
+    }
+    // ... and the unit sets nothing the sketch does not, but those two additions
+    let allowed: BTreeSet<(String, String)> = keys
+        .iter()
+        .cloned()
+        .chain([
+            ("Unit".to_owned(), "Requires".to_owned()),
+            ("Service".to_owned(), "UMask".to_owned()),
+        ])
+        .collect();
+    for (s, k, v) in &unit {
+        assert!(
+            allowed.contains(&(s.clone(), k.clone())),
+            "[{s}] {k}={v} is not in the §3.5 sketch"
+        );
+    }
+    assert_eq!(
+        tokens(&unit, "Unit", "Requires"),
+        ["nv-stx-worker-slots.service"]
+    );
+    assert_eq!(service_value(&unit, "UMask"), "0077");
+}
+
+/// DENY: no capability, no root, no budget in the unit text (budgets come only from the rendered preset drop-in, §3.8),
+/// no Delegate= (workers are their own units, D-9), no [Install] (a role unit starts where the role is assigned), and
+/// none of the lines that would break storage's adjtimex time read or its card RDMA devices.
+#[test]
+fn ct_dep_storage_role_unit_holds_no_capability_and_carries_no_budget() {
+    let text = read(UNIT);
+    let unit = unit_lines(&text, false);
+    assert_eq!(
+        service_value(&unit, "CapabilityBoundingSet"),
+        "",
+        "storage holds no capability (INV-DEP-55)"
+    );
+    for key in [
+        "AmbientCapabilities",
+        "Delegate",
+        "DynamicUser",
+        "AllowedCPUs",
+        "CPUQuota",
+        "MemoryHigh",
+        "MemoryMax",
+        "LimitMEMLOCK",
+        "TasksMax",
+        "IOWeight",
+        "SystemCallFilter",
+        "ProtectClock",
+        "PrivateDevices",
+        "RestrictAddressFamilies",
+    ] {
+        assert!(
+            !unit.iter().any(|(_, k, _)| k == key),
+            "{key} must not be in the role unit"
+        );
+    }
+    assert!(
+        !unit.iter().any(|(s, ..)| s == "Install"),
+        "no [Install] section"
+    );
+    // PRESERVE: the hardening the sketch keeps
+    for (key, want) in [
+        ("NoNewPrivileges", "yes"),
+        ("ProtectSystem", "strict"),
+        ("ProtectHome", "yes"),
+        ("PrivateTmp", "yes"),
+        ("SystemCallArchitectures", "native"),
+        ("LimitCORE", "0"),
+        ("IPAccounting", "yes"),
+    ] {
+        assert_eq!(service_value(&unit, key), want, "[Service] {key}");
+    }
+}
+
+/// The unit runs as the release's own account, never root, and that account is exactly the sysusers `u` line. The one
+/// group line is nvstx-lb, the group of `/run/nv-stx/storage`, so a storage-only card still creates that directory;
+/// storage is never made a member of it; its one `m` line is nvstx-svcadmit (WP-D3-17 L2a).
+#[test]
+fn ct_dep_storage_role_unit_runs_as_nvstx_storage_matching_its_sysusers_line() {
+    let unit = unit_lines(&read(UNIT), false);
+    let (user, group) = (service_value(&unit, "User"), service_value(&unit, "Group"));
+    assert!(!matches!(user, "" | "root" | "0"), "User={user}");
+    assert!(!matches!(group, "" | "root" | "0"), "Group={group}");
+    assert_eq!((user, group), ("nvstx-storage", "nvstx-storage"));
+    let users = fragment_rows(&read(SYSUSERS));
+    let u: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "u").collect();
+    assert_eq!(u.len(), 1, "exactly one account in the storage release");
+    assert_eq!((u[0][1].as_str(), u[0][2].as_str()), ("nvstx-storage", "-"));
+    let g: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "g").collect();
+    assert_eq!(g.len(), 1, "one group line: {users:?}");
+    assert_eq!((g[0][1].as_str(), g[0][2].as_str()), ("nvstx-lb", "-"));
+    assert!(
+        users
+            .iter()
+            .all(|r| matches!(r[0].as_str(), "u" | "g" | "m")),
+        "no other lines: {users:?}"
+    );
+    // WP-D3-17 L2a (review H1): exactly one membership, nvstx-svcadmit (the core's group of agent.svcadmit.local), so
+    // storage can fetch its admission decision from the agent; never nvstx-lb or any other group
+    let m: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "m").collect();
+    assert_eq!(m.len(), 1, "one membership line: {users:?}");
+    assert_eq!(
+        (m[0][1].as_str(), m[0][2].as_str()),
+        ("nvstx-storage", "nvstx-svcadmit")
+    );
+}
+
+/// Every write path of the unit is created by the release's tmpfiles fragment, in order, with the §3.9 owner and mode:
+/// the pools parent is root's 0755 (storage cannot create, rename or remove a mountpoint), the socket directories carry
+/// the group that connects (nvstx-lb to rpc.sock, the core's nvstx-mdadmin to the broker, nvstx-agent to the supervisor
+/// socket), setgid where storage binds its sockets with that group, and the worker socket directory is 0711 (SEAM-16
+/// §12.2 R-21).
+#[test]
+fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
+    let unit = unit_lines(&read(UNIT), false);
+    let paths = tokens(&unit, "Service", "ReadWritePaths");
+    let dirs: Vec<[String; 4]> = fragment_rows(&read(TMPFILES))
+        .into_iter()
+        .map(|r| {
+            assert_eq!(r[0], "d", "only directories: {r:?}");
+            assert_eq!(r[5], "-", "no age: {r:?}");
+            [r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone()]
+        })
+        .collect();
+    let want = [
+        ["/srv/nv-stx/pools", "0755", "root", "root"],
+        [
+            "/var/lib/nv-stx/storage",
+            "0700",
+            "nvstx-storage",
+            "nvstx-storage",
+        ],
+        [
+            "/var/lib/nv-stx/keys/storage",
+            "0700",
+            "nvstx-storage",
+            "nvstx-storage",
+        ],
+        [
+            "/var/lib/nv-stx/producers/nvstx-storage",
+            "0700",
+            "nvstx-storage",
+            "nvstx-storage",
+        ],
+        ["/run/nv-stx/storage", "2750", "nvstx-storage", "nvstx-lb"],
+        [
+            "/run/nv-stx/mdbroker",
+            "2750",
+            "nvstx-storage",
+            "nvstx-mdadmin",
+        ],
+        [
+            "/run/nv-stx/supervisor/storage",
+            "0750",
+            "nvstx-storage",
+            "nvstx-agent",
+        ],
+        [
+            "/run/nv-stx/workers",
+            "0711",
+            "nvstx-storage",
+            "nvstx-storage",
+        ],
+    ];
+    assert_eq!(dirs, want.map(|r| r.map(str::to_owned)).to_vec());
+    assert_eq!(paths, want.map(|r| r[0].to_owned()).to_vec());
+    // the groups the fragment names exist: nvstx-lb from the storage release itself (a storage-only card) and the lb
+    // release's account, the rest from the core's sysusers
+    let core = fragment_rows(&read("packaging/core/sysusers.d/nv-stx.conf"));
+    let lb = fragment_rows(&read("packaging/lb/sysusers.d/nv-stx-lb.conf"));
+    for g in ["nvstx-mdadmin", "nvstx-agent"] {
+        assert!(
+            core.iter().any(|r| r.get(1).is_some_and(|n| n == g)),
+            "{g} is a core account or group"
+        );
+    }
+    assert!(
+        lb.iter().any(|r| r[0] == "u" && r[1] == "nvstx-lb"),
+        "nvstx-lb is the lb release's account"
+    );
+    assert!(
+        fragment_rows(&read(SYSUSERS))
+            .iter()
+            .any(|r| r[0] == "g" && r[1] == "nvstx-lb"),
+        "a storage-only card has the nvstx-lb group too"
+    );
+}
+
+/// The unit is a role unit of the core's supervision profile: the name the agent supervises and whose state its
+/// data-stack probe reads (WP-D1-04 task 3).
+#[test]
+fn ct_dep_storage_role_unit_is_a_supervision_profile_role_unit() {
+    let profile: serde_json::Value =
+        serde_json::from_str(&read("packaging/core/share/supervision-profile.json")).unwrap();
+    let roles: Vec<&str> = profile["role_units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(roles.contains(&"nv-stx-storage.service"));
+    let name = Path::new(UNIT).file_name().unwrap().to_str().unwrap();
+    assert_eq!(name, "nv-stx-storage.service");
+    // the release's worker-slot oneshot orders itself before this unit (CT-DEP-91's line)
+    let slots = read("packaging/storage/systemd/nv-stx-worker-slots.service");
+    assert!(
+        slots
+            .lines()
+            .any(|l| l.trim() == "Before=nv-stx-storage.service")
+    );
+}

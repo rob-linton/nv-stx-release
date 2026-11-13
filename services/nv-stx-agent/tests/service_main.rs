@@ -616,6 +616,70 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     assert!(!err2.contains("activated now"), "{err2}");
 }
 
+/// S4.17, the SEAM-19 owner's rule 1: a `node.toml` whose `[identity.store]` pin is not 64 hex digits (and whose
+/// `[identity.feed]` carries storage's unknown key) still starts: READY=1, `agent.mgmt` answers `GET /v1/health` over
+/// the pinned `mgmt` TLS (401 without a session: the route is served), and the agent logs a WARN naming each key.
+/// The relay half of the rule (closed, never served) is `mgmt::kms_relay::tests`, since this bed is no KMS card.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_bad_identity_table_never_fails_the_start() {
+    use nv_stx_identity::cert::pem_certificates;
+    use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+    use std::io::Write as _;
+    healthy();
+    let b = bed::new("bad-identity");
+    let toml = format!(
+        "{}\n[identity.store]\nroot_spki_sha256 = \"not-a-pin\"\ntrust_bundle = \"/nonexistent/bundle.cbor\"\n\
+         [identity.feed]\ncluster_id = \"{}\"\nvoters = []\nmetadata_trust_bundle = \"/m\"\n",
+        b.node_toml,
+        "c1".repeat(16)
+    );
+    put(&b.dir, "node.toml", toml.as_bytes());
+    let (sock, path) = bed::notify_socket(&b);
+    let args = b.args();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = spawn(&argv, &[("NOTIFY_SOCKET", &path)]);
+    let before = bed::until(&sock, "READY=1", Duration::from_secs(10));
+    assert_eq!(
+        before,
+        ["READY=1"],
+        "a bad [identity] never stops the start"
+    );
+    let pem = std::fs::read(b.state.join("mgmt-ca.pem")).unwrap();
+    let pin = MgmtPin::from_mk_certificate(&pem_certificates(&pem).unwrap()[0]).unwrap();
+    let mut cfg = mgmt_client_config(pin).unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let conn = rustls::ClientConnection::new(
+        std::sync::Arc::new(cfg),
+        rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into()),
+    )
+    .unwrap();
+    let tcp = std::net::TcpStream::connect(("127.0.0.1", b.port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(b"GET /v1/health HTTP/1.1\r\nhost: node\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    let _ = tls.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 401 "), "{text}");
+    bed::kill(&child, "-TERM");
+    bed::until(&sock, "STOPPING=1", Duration::from_secs(5));
+    let st = wait_exit(&mut child, Duration::from_secs(5));
+    let err = stderr_of(&mut child);
+    assert_eq!(st.code(), Some(0), "{st:?} {err}");
+    let log = std::fs::read_to_string(b.state.join("log/log.v1.jsonl")).unwrap_or_default();
+    for key in [
+        "identity.store.root_spki_sha256",
+        "identity.feed.metadata_trust_bundle",
+    ] {
+        assert!(
+            log.contains(key) || err.contains(key),
+            "{key}: {err}\n{log}"
+        );
+    }
+}
+
 /// DENY: the node is not the platform the BOM qualifies (69, DEP 25), every mismatching field named, and no READY.
 #[cfg(feature = "bed-probe-root")]
 #[test]
@@ -752,6 +816,124 @@ fn an_absent_bom_exits_78_naming_it() {
     assert_eq!(code, 78, "{err}");
     assert!(
         err.contains(&format!("BOM `{digest}`")) && err.contains("not found"),
+        "{err}"
+    );
+}
+
+/// CT-DEP-26 start path (SEAM-19 §3.8, §3.12): the bed selects the budgeted fixture `id` in `node.toml`, its preset
+/// file binds the bed's BOM (only `bom` is changed from the committed fixture), and the probe root holds fsp01's node
+/// facts: MemTotal from the r3 BOM's usable RAM and the online CPUs from the committed capture of 4 November 2026
+/// (`nr_cpus=8`), never a value typed here.
+#[cfg(feature = "bed-probe-root")]
+fn budgeted_bed(tag: &str, id: &str) -> bed::Bed {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |rel: &str| {
+        std::fs::read_to_string(repo.join(rel))
+            .unwrap_or_else(|e| panic!("harness: {rel} unreadable (NO DATA): {e}"))
+    };
+    let b = bed::new(tag);
+    let toml = format!("{}\n[resources]\npreset = \"{id}\"\n", b.node_toml);
+    put(&b.dir, "node.toml", toml.as_bytes());
+    let mut preset: serde_json::Value = serde_json::from_str(&read(&format!(
+        "schemas/config/fixtures/resource-preset/{id}.json"
+    )))
+    .unwrap();
+    assert_eq!(preset["id"], id, "harness: fixture id");
+    preset["bom"] = serde_json::Value::String(bed::bound_bom().0);
+    put(
+        &b.share,
+        &format!("presets/{id}.json"),
+        preset.to_string().as_bytes(),
+    );
+    let r3: serde_json::Value =
+        serde_json::from_str(&read("evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw")).unwrap();
+    let kib = r3["card"]["usable_ram_mib"].as_u64().unwrap() * 1024;
+    put(
+        &b.probe,
+        "proc/meminfo",
+        format!("MemTotal:       {kib} kB\nMemFree: 1 kB\n").as_bytes(),
+    );
+    let capture =
+        read("evidence/runs/dcr-13-fsp01-reboot-20261104/eight-core-check-after-reboot-a.txt.raw");
+    let online = capture
+        .split_once("=== cpu_online\n")
+        .expect("harness: no cpu_online block (NO DATA)")
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(online, "0-7", "harness: the capture is fsp01's eight cores");
+    put(
+        &b.probe,
+        "sys/devices/system/cpu/online",
+        format!("{online}\n").as_bytes(),
+    );
+    b
+}
+
+/// CT-DEP-26 DENY, through the service main: the §3.8 starting table (`starting-table-16c@1`, CPUs 0-15) selected on
+/// fsp01's eight online CPUs passes the BOM preflight and then stops the start with exit 78 and `DEP_PRESET_UNFIT`
+/// (rule 3, naming the offline CPUs), and never sends `READY=1`. The ALLOW twin is
+/// `a_fitting_budgeted_preset_passes_the_fit_check_and_readies`.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn an_unfit_budgeted_preset_exits_78_dep_preset_unfit_and_never_readies() {
+    healthy();
+    let b = budgeted_bed("unfit", "starting-table-16c@1");
+    let (sock, path) = bed::notify_socket(&b);
+    let args = b.args();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = spawn(&argv, &[("NOTIFY_SOCKET", &path)]);
+    // every datagram up to the first STATUS= (the exit status on a refusal; the serving text after READY=1)
+    let msgs = bed::until(&sock, "STATUS=", Duration::from_secs(10));
+    if msgs.iter().any(|m| m == "READY=1") {
+        bed::kill(&child, "-KILL");
+        let _ = child.wait();
+        panic!("an unfit preset reached READY=1 (the fit check did not stop the start): {msgs:?}");
+    }
+    assert!(
+        msgs.last().is_some_and(|m| m.starts_with("STATUS=exit 78")),
+        "{msgs:?}"
+    );
+    let st = wait_exit(&mut child, Duration::from_secs(10));
+    let err = stderr_of(&mut child);
+    assert_eq!(st.code(), Some(78), "{st:?} {err}");
+    assert!(err.contains("DEP_PRESET_UNFIT"), "{err}");
+    assert!(
+        err.contains("rule 3 (cpu)") && err.contains("allowed_cpus 8-10"),
+        "{err}"
+    );
+    // the refusal is the fit step's: the BOM preflight before it admitted the node
+    assert!(!err.contains("DEP_PLATFORM_UNSUPPORTED"), "{err}");
+    // nothing after the preflight ran: no node identity, no agent.mgmt
+    assert!(!b.state.join("mgmt-ca.pem").exists());
+}
+
+/// CT-DEP-26 ALLOW, through the service main: the fitting 8-core fixture (`fit-bf3-8c@1`) on the same fsp01 facts is
+/// evaluated (the fit is logged as a fit, never as "not evaluated") and the agent reaches `READY=1`, then stops on
+/// `SIGTERM` with exit 0.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_fitting_budgeted_preset_passes_the_fit_check_and_readies() {
+    healthy();
+    let b = budgeted_bed("fits", "fit-bf3-8c@1");
+    let (sock, path) = bed::notify_socket(&b);
+    let args = b.args();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = spawn(&argv, &[("NOTIFY_SOCKET", &path)]);
+    let before = bed::until(&sock, "READY=1", Duration::from_secs(10));
+    assert_eq!(before, ["READY=1"], "nothing precedes READY=1");
+    bed::kill(&child, "-TERM");
+    bed::until(&sock, "STOPPING=1", Duration::from_secs(5));
+    let st = wait_exit(&mut child, Duration::from_secs(5));
+    let err = stderr_of(&mut child);
+    assert_eq!(st.code(), Some(0), "{st:?} {err}");
+    let log = std::fs::read_to_string(b.state.join("log/log.v1.jsonl")).unwrap_or_default();
+    let fits = |t: &str| t.contains("the preset fits the node") && t.contains("fit-bf3-8c@1");
+    assert!(fits(&err) || fits(&log), "no fit line: {err}\n{log}");
+    assert!(
+        !err.contains("fit not evaluated") && !log.contains("fit not evaluated"),
         "{err}"
     );
 }

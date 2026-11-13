@@ -59,7 +59,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::store::{Accounts, ConsoleStore};
+use crate::store::{Accounts, ConsoleStore, WorkspaceResetKind};
 
 pub(crate) mod actions;
 pub(crate) mod admins;
@@ -937,9 +937,29 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix(dev::START_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_reset = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| {
+            r.strip_suffix(dev::RESET_SUFFIX)
+                .map(|ds| (ds, WorkspaceResetKind::Reset))
+                .or_else(|| {
+                    r.strip_suffix(dev::RESEED_SUFFIX)
+                        .map(|ds| (ds, WorkspaceResetKind::Reseed))
+                })
+        })
+        .filter(|(n, _)| !n.is_empty() && !n.contains('/'));
+    let dev_readiness = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(dev::READINESS_SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_run = dev::run_path(&head.target);
+    let dev_fault = dev::fault_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
@@ -1159,7 +1179,13 @@ async fn route<S: AsyncRead + Unpin>(
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
         // WP-D3-29 task 4: S/trust (console:trust.admin)
         ("GET", trust::TRUST_PATH) => trust::get(console),
-        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
+        ("PUT", trust::TRUST_PATH) => trust::put(
+            if_match,
+            &head.all(trust::TIMESTAMP_HEADER),
+            &body,
+            &session,
+            console,
+        ),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -1179,7 +1205,16 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", _) if dev_start.is_some() => {
             dev::start(dev_start.unwrap_or_default(), &session, console).await
         }
+        // WP-D1-04 task 5: D/reset and D/reseed record a new workspace generation, the session's creator only
+        ("POST", _) if dev_reset.is_some() => match dev_reset {
+            Some((ds, kind)) => dev::reset_workspace(ds, kind, &body, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // T6c/T6d: D/cards/{node_id}/capabilities and /state send dev.capabilities.get or dev.state.snapshot to the card
+        // WP-D1-04 task 3: D/readiness, the session's cards' readiness projection
+        ("GET", _) if dev_readiness.is_some() => {
+            dev::readiness(dev_readiness.unwrap_or_default(), &session, console)
+        }
         ("GET", _) if dev_card_read.is_some() => match dev_card_read {
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
@@ -1229,6 +1264,18 @@ async fn route<S: AsyncRead + Unpin>(
             }
             ("GET", Some(dev::RunPath::Collection(ds))) => dev::runs(ds, console),
             ("GET", Some(dev::RunPath::Item(ds, n))) => dev::run(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/faults routes (SEAM-17 §3.18.5, §3.18.6; S2.13 WP-D1-13): relayed to the card, which decides
+        (method, _) if dev_fault.is_some() => match (method, dev_fault) {
+            ("POST", Some(dev::FaultPath::Collection(ds))) => {
+                dev::create_fault(ds, &body, &session, console).await
+            }
+            ("GET", Some(dev::FaultPath::Collection(ds))) => dev::faults(ds, console),
+            ("GET", Some(dev::FaultPath::Item(ds, n))) => dev::fault(ds, n, console),
+            ("DELETE", Some(dev::FaultPath::Item(ds, n))) => {
+                dev::remove_fault(ds, n, &body, &session, console).await
+            }
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         ("POST", _) if dev_os_actions.is_some() => {

@@ -208,7 +208,8 @@ pub(crate) const AGENT_CARD_BED_TEST_ARGS: &[&str] = &[
 
 /// The bed builds' own tests (XO directive 3, 12 November 2026: a verification covers every feature-gated component).
 /// Each invocation is one data service with the bed features its bed build ships (`tools/bench/s120/build-x86-kit.sh`:
-/// storage `bed-config-source,bed-file-identity`, lb `bed-file-identity`) on top of its default features, so no other
+/// storage `bed-config-source,bed-file-identity`, lb `bed-file-identity`, the development KMS `dev-admission-signers`,
+/// the SEAM-13 §3.15a signers-file loader and the integration tests that need it) on top of its default features, so no other
 /// package's features unify in. The feature-package step's `--all-features` masks a bed-only failure: main c256f0b74
 /// merged a storage test that passes there and in the default `test` step but fails under `bed-config-source`
 /// (`exec::bench_replay_tests::metering`, `ERR_FEATURE_NOT_INSTALLED`).
@@ -230,6 +231,15 @@ pub(crate) const BED_BUILD_TEST_ARGS: &[&[&str]] = &[
         "nv-stx-lb",
         "--features",
         "bed-file-identity",
+    ],
+    &[
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "nv-stx-kms",
+        "--features",
+        "dev-admission-signers",
     ],
 ];
 
@@ -485,6 +495,34 @@ pub fn without(
             .filter(|s| !skip.iter().any(|k| k == s))
             .collect(),
     ))
+}
+
+/// Whether a change touches what check-layers reads beyond the source: a `Cargo.toml` (a crate's dependency edges),
+/// `Cargo.lock` or `schemas/workspace/layers.toml`. `--preflight` adds check-layers for such a change (XO ruling (b),
+/// 13 November 2026: #2255 added a first-party edge, passed the pre-flight and turned a union red on INV-WS-07; the
+/// step costs about 112 s, so a change that touches none of these files does not pay it).
+pub fn layers_touched(changed: &[String]) -> bool {
+    changed.iter().any(|p| {
+        p == "Cargo.toml"
+            || p.ends_with("/Cargo.toml")
+            || p == "Cargo.lock"
+            || p == "schemas/workspace/layers.toml"
+    })
+}
+
+/// `select` with check-layers added, in [`STEPS`] order, when `touched` ([`layers_touched`]); unchanged otherwise, and
+/// `None` (every step) stays `None`.
+pub fn with_layers(select: Option<Vec<&'static str>>, touched: bool) -> Option<Vec<&'static str>> {
+    match select {
+        Some(v) if touched && !v.contains(&"check-layers") => Some(
+            STEPS
+                .iter()
+                .copied()
+                .filter(|s| *s == "check-layers" || v.contains(s))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// The steps one `ci` run executes and their results.
@@ -1553,6 +1591,56 @@ mod tests {
         assert!(!workspace.contains("bed-config-source"), "{workspace:?}");
     }
 
+    /// SEAM-13 §3.15a, INV-ID-56: no production build of the development KMS contains the unsigned admission-signers
+    /// decoder. cargo's own feature resolver is the oracle, on a product build's graph (`-e normal,build,features`: no
+    /// dev edges, so no dev-dependency features unify in): nv-stx-kms with its default features, and its `generic`
+    /// set alone, never resolve `nv-stx-identity` feature `bed-files`. Falsification: the bed build's
+    /// `dev-admission-signers` (the feature the bed build step tests) does, so the probe sees the feature when it is
+    /// there.
+    #[test]
+    fn a_product_kms_build_never_resolves_the_bed_signers_decoder() {
+        let root = crate::root();
+        let identity = |args: &[&str]| -> std::collections::BTreeSet<String> {
+            let mut c = Command::new("cargo");
+            c.current_dir(&root)
+                .args([
+                    "tree",
+                    "--locked",
+                    "-e",
+                    "normal,build,features",
+                    "-i",
+                    "nv-stx-identity",
+                    "-p",
+                    "nv-stx-kms",
+                ])
+                .args(args);
+            run_capture(&mut c)
+                .expect("cargo tree runs (harness)")
+                .lines()
+                .filter_map(|l| l.split_once("nv-stx-identity feature \""))
+                .filter_map(|(_, r)| r.split_once('"').map(|(f, _)| f.to_owned()))
+                .collect()
+        };
+        let default = identity(&[]);
+        assert!(
+            default.contains("default"),
+            "HARNESS: the probe reads nv-stx-identity's features: {default:?}"
+        );
+        assert!(!default.contains("bed-files"), "{default:?}");
+        let generic = identity(&["--no-default-features", "--features", "generic"]);
+        assert!(
+            generic.contains("default"),
+            "HARNESS: the probe reads nv-stx-identity's features: {generic:?}"
+        );
+        assert!(!generic.contains("bed-files"), "{generic:?}");
+        let kms = BED_BUILD_TEST_ARGS
+            .iter()
+            .find(|a| a[4] == "nv-stx-kms")
+            .expect("the development KMS's bed build is tested");
+        let bed = identity(&["--features", kms[6]]);
+        assert!(bed.contains("bed-files"), "{bed:?}");
+    }
+
     /// §7d item 1: under `--nextest` a test step keeps cargo test's packages, features and flags; only the runner
     /// changes, plus the doctests nextest does not run, for the packages that have a library.
     #[test]
@@ -2158,6 +2246,41 @@ mod tests {
             .filter_map(|t| t.split('"').next())
             .collect();
         assert_eq!(used, STEPS, "run() calls the steps in STEPS order");
+    }
+
+    /// XO ruling (b), 13 November 2026: `--preflight` adds check-layers, in run order, for a change to a crate's or the
+    /// root's Cargo.toml, Cargo.lock or the layer table, and leaves the static set unchanged for any other change.
+    #[test]
+    fn preflight_adds_check_layers_only_for_a_manifest_lockfile_or_layer_table_change() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let pf = selection(&[], true).expect("preflight");
+        assert!(!pf.unwrap().contains(&"check-layers"));
+        for touched in [
+            s(&["tools/nv-stxctl/Cargo.toml", "tools/nv-stxctl/src/main.rs"]),
+            s(&["Cargo.toml"]),
+            s(&["Cargo.lock"]),
+            s(&["schemas/workspace/layers.toml"]),
+        ] {
+            assert!(layers_touched(&touched), "{touched:?}");
+            let got = with_layers(selection(&[], true).expect("preflight"), true).unwrap();
+            assert!(got.contains(&"check-layers"));
+            let order: Vec<&str> = STEPS.iter().copied().filter(|x| got.contains(x)).collect();
+            assert_eq!(got, order, "STEPS order");
+            assert_eq!(got.len(), PREFLIGHT_STEPS.len() + 1);
+        }
+        for untouched in [
+            s(&["crates/nv-stx-telemetry/src/explain.rs"]),
+            s(&[
+                "schemas/workspace/unsafe-allowlist.toml",
+                "docs/Cargo.toml.md",
+            ]),
+            s(&[]),
+        ] {
+            assert!(!layers_touched(&untouched), "{untouched:?}");
+        }
+        let pf = selection(&[], true).expect("preflight");
+        assert_eq!(with_layers(pf.clone(), false), pf);
+        assert_eq!(with_layers(None, true), None);
     }
 
     /// The exact static pre-flight set (XO GO, 10 November 2026: the pilot's eight static steps and the xtask unit

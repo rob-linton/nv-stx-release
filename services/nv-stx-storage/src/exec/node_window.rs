@@ -54,7 +54,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::NvStxError;
-use nv_stx_metadata::records::node_window::{MAX_WINDOW_BUCKETS, NodeWindow};
+use nv_stx_metadata::records::node_window::{
+    MAX_WINDOW_BUCKETS, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
+};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NodeId};
 
@@ -181,7 +183,24 @@ struct Cache {
     /// Another row at the last refresh's snapshot had never published `seen` (a pre-Q4 writer, which stamps without
     /// the handshake, or a node that has not refreshed yet): no read passes from the cache (XO ruling on review L3).
     unpublished_peer: bool,
+    /// q79 C10 (XO must-fix (1)): rows at the last refresh's snapshot that advertise CP-017's cross-node barrier
+    /// ([`NODE_WINDOW_UPLOAD_BARRIER`]) and were written within [`LEASE`] of it, this node's own included.
+    barrier_rows: usize,
+    /// q79 C10: some row at that snapshot does not (an older build's, or one whose writer stopped rewriting it, such as
+    /// a node rolled back to a build that cannot decode its own row).
+    barrier_gap: bool,
 }
+
+/// q79 C10: [`LEASE`] in TSO units (PD's physical milliseconds, shifted past the 18 logical bits).
+fn lease_in_tso() -> u64 {
+    u64::try_from(LEASE.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(1 << 18)
+}
+
+/// q79 C10: what this node's rows advertise. Every bed start that keeps rows also installs CP-017's cross-node
+/// barrier (`Server::start_window` and `set_remote` run in the same bed start), so its rows carry the bit.
+const ADVERTISED: u32 = NODE_WINDOW_UPLOAD_BARRIER;
 
 /// q90 Q4b instrumentation (XO: name the PUT c32 cost from counters before any fix): cumulative, logged every
 /// [`STATS_PERIOD`] by the tick thread when anything moved. Times are microseconds of the process's monotonic clock.
@@ -466,6 +485,12 @@ impl NodeWindows {
         // after its L′ sees this node
         let present = read.iter().any(|w| w.node.as_slice() == own);
         let unpublished_peer = read.iter().any(|w| w.node.as_slice() != own && w.seen == 0);
+        // q79 C10: a row advertises the barrier only while its writer keeps rewriting it (every REFRESH)
+        let fresh_from = c.saturating_sub(lease_in_tso());
+        let advertises =
+            |w: &NodeWindow| w.features & NODE_WINDOW_UPLOAD_BARRIER != 0 && w.s >= fresh_from;
+        let barrier_rows = read.iter().filter(|w| advertises(w)).count();
+        let barrier_gap = barrier_rows < read.len();
         let others: HashSet<[u8; 16]> = read
             .iter()
             .filter(|w| w.node.as_slice() != own)
@@ -478,6 +503,8 @@ impl NodeWindows {
             let e = cache.entry(*ns).or_default();
             e.others = others;
             e.unpublished_peer = unpublished_peer;
+            e.barrier_rows = barrier_rows;
+            e.barrier_gap = barrier_gap;
         }
         let published = {
             let mut rows = self.lock();
@@ -525,6 +552,18 @@ impl NodeWindows {
                 "q90: the window read cache was not refreshed; its lease lapses and reads take the barrier"
             );
         }
+    }
+
+    /// q79 C10 (XO must-fix (1)): whether a multi-node one-sync Complete in `ns` is covered: under a live cache lease,
+    /// every row at the last refresh's snapshot advertises CP-017's cross-node barrier and was written within [`LEASE`]
+    /// of it, and at least `holders` rows do. Fail closed: no refresh yet, a lapsed lease, a row from an older build or
+    /// a stale one, or fewer advertising rows than holders answer `false` (two-sync). No metadata call: the tick
+    /// thread's refresh fills the cache.
+    pub(crate) fn holders_advertise(&self, ns: &NamespaceScope, holders: usize) -> bool {
+        let now = self.clock.now();
+        self.cache().get(ns).is_some_and(|c| {
+            c.lease_until.is_some_and(|u| now < u) && !c.barrier_gap && c.barrier_rows >= holders
+        })
     }
 
     /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live, every
@@ -730,6 +769,7 @@ impl NodeWindows {
             epoch: row.epoch,
             // read before S, so never above it (a body rule)
             seen: seen.map_or(row.seen, |c| c.max(row.seen)),
+            features: ADVERTISED,
         };
         match self.port.write(ns, &window, row.revision) {
             Ok(revision) => {
@@ -882,6 +922,119 @@ pub(crate) fn own_rows_clear(
         }
     }
     Ok(true)
+}
+
+/// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): CP-017's cross-node barrier for every upload-level retire
+/// (object-io `RemoteWindows`). It reads every node's row of the namespace at one fresh snapshot at call time, so a node
+/// that joined after this start is seen, and answers pending while another node's row lists the bucket and has not
+/// settled past that snapshot (the q90 barrier's rule, `NodeWindow::holds`). Fail closed: unreadable rows are pending,
+/// and with no node identity of its own every listing row counts. Installed on every bed start, whatever the holder
+/// count; with one storage node it costs one row read and passes.
+pub(crate) struct RemoteReclaimWindows {
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
+    pub(crate) own: Option<NodeId>,
+}
+
+impl core::fmt::Debug for RemoteReclaimWindows {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RemoteReclaimWindows")
+            .field("own", &self.own)
+            .finish_non_exhaustive()
+    }
+}
+
+impl nv_stx_object_io::pipeline::reclaim::RemoteWindows for RemoteReclaimWindows {
+    fn pending<'a>(
+        &'a self,
+        ns: NamespaceScope,
+        bucket: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let (meta, ns) = (&self.meta, &ns);
+            let read = move || async move { meta.authority().bed_node_windows(ns).await };
+            settled_wait(
+                read,
+                self.own,
+                bucket,
+                RECLAIM_WINDOW_BOUND,
+                tokio::time::sleep,
+            )
+            .await
+        })
+    }
+}
+
+/// q79 C8d (review HIGH-1): how long one upload-level retire waits for another node's row to settle past its arrival,
+/// above [`ROW_HEARTBEAT`] (a row that lists buckets is rewritten at least that often), so a peer that is up and
+/// publishing always settles within it; past it the retire waits for a later pass (pending).
+pub(crate) const RECLAIM_WINDOW_BOUND: Duration = Duration::from_secs(3);
+
+/// q79 C8d: failed window reads of CP-017's barrier (each is pending). Process-wide.
+static RECLAIM_WINDOW_READ_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// q79 C8d (review HIGH-1: the q90 barrier's own convergence, [`NodeWindows::hold_for`]): the first read's snapshot
+/// `T_R` is the retire's arrival (after the handoff was read, so above its commit); the rows are re-read every
+/// [`ROW_PERIOD`] and judged against that SAME `T_R` until no other node's row holds the bucket (`false`, pass), or
+/// until `bound` runs out or a read fails (`true`, pending: fail closed). A fresh `T_R` per read would never see a row
+/// settled past it, and a busy peer would hold the retire for as long as it writes.
+pub(crate) async fn settled_wait<R, F, S, W>(
+    mut read: R,
+    own: Option<NodeId>,
+    bucket: BucketId,
+    bound: Duration,
+    mut sleep: S,
+) -> bool
+where
+    R: FnMut() -> F,
+    F: core::future::Future<Output = Result<(u64, Vec<NodeWindow>), NvStxError>>,
+    S: FnMut(Duration) -> W,
+    W: core::future::Future<Output = ()>,
+{
+    let failed = |e: &NvStxError| {
+        let n = RECLAIM_WINDOW_READ_FAILURES
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::warn!(
+                failures = n,
+                code = %e.code(),
+                "q79 C8d: the window rows could not be read; an upload-level retire waits"
+            );
+        }
+        true
+    };
+    let (t_r, mut rows) = match read().await {
+        Ok(first) => first,
+        Err(e) => return failed(&e),
+    };
+    let mut waited = Duration::ZERO;
+    loop {
+        if !remote_rows_hold(&rows, own, bucket, t_r) {
+            return false;
+        }
+        if waited.saturating_add(ROW_PERIOD) > bound {
+            return true;
+        }
+        sleep(ROW_PERIOD).await;
+        waited = waited.saturating_add(ROW_PERIOD);
+        match read().await {
+            Ok((_, r)) => rows = r,
+            Err(e) => return failed(&e),
+        }
+    }
+}
+
+/// q79 C8d: whether another node's row (not `own`'s) lists `bucket` and has not settled past `t_r`.
+pub(crate) fn remote_rows_hold(
+    rows: &[NodeWindow],
+    own: Option<NodeId>,
+    bucket: BucketId,
+    t_r: u64,
+) -> bool {
+    let key = *bucket.as_bytes();
+    rows.iter().any(|w| {
+        own.is_none_or(|n| w.node.as_slice() != n.as_bytes().as_slice()) && w.holds(&key, t_r)
+    })
 }
 
 /// [`WindowPort`] over the bed metadata (CP-019's bed-only calls), run to its end on `rt`.

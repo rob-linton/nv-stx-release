@@ -6,14 +6,15 @@ resolver = "3"
 members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are nested workspaces
   # L0 base
   "crates/nv-stx-errors", "crates/nv-stx-types", "crates/nv-stx-mint-seal", "crates/nv-stx-buffer-seal",
-  "crates/nv-stx-peer-seal", "crates/nv-stx-kernel-clock",
+  "crates/nv-stx-peer-seal", "crates/nv-stx-kernel-clock", "crates/nv-stx-malloc-trim",
   # L1 codecs and schemas
   "crates/nv-stx-format", "crates/nv-stx-rpc", "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto",
   "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
   "crates/nv-stx-md5x",
   "crates/nv-stx-dcbor",
-  # L2 contracts (nv-stx-secret-mem is conditional and not created: SEAM-15 OD-KEY-07; nv-stx-provider-abi is
-  # provisional since SEAM-01 0.47, the CT-EXT-46 prototype, while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open)
+  "crates/nv-stx-secret-mem",                            # the shared locked arena (SEAM-15 OD-KEY-07 interim ruling (b))
+  # L2 contracts (nv-stx-provider-abi is provisional since SEAM-01 0.47, the CT-EXT-46 prototype, while SEAM-01
+  # OD-WS-04 / SEAM-16 OD-EXT-03 are open)
   "crates/nv-stx-metadata", "crates/nv-stx-encoded-store", "crates/nv-stx-locks", "crates/nv-stx-s3",
   "crates/nv-stx-transport", "crates/nv-stx-topology", "crates/nv-stx-net", "crates/nv-stx-identity",
   "crates/nv-stx-auth", "crates/nv-stx-kms-client", "crates/nv-stx-admission", "crates/nv-stx-extension-api",
@@ -67,6 +68,8 @@ nv-stx-mint-seal               = { path = "crates/nv-stx-mint-seal", version = "
 # SEAM-12 0.8: confined to nv-stx-net (dependency-policy.toml [first-party.confined]; check-layers CT-WS-72)
 nv-stx-peer-seal               = { path = "crates/nv-stx-peer-seal", version = "=0.1.0" }
 nv-stx-kernel-clock            = { path = "crates/nv-stx-kernel-clock", version = "=0.1.0" }
+# S6.27 (operator decision q116, 13 Nov 2026): one malloc_trim(0), nv-stx-storage's idle trim; nv-stx-storage only
+nv-stx-malloc-trim             = { path = "crates/nv-stx-malloc-trim", version = "=0.1.0" }
 # S6.27 b1: the lb's PUT-ETag MD5 block function with run-time AVX2/AVX-512 dispatch; nv-stx-lb only
 nv-stx-md5x                    = { path = "crates/nv-stx-md5x", version = "=0.1.0" }
 # SEAM-09 0.14 / SEAM-01 0.69 (CT-WS-66): confined to nv-stx-transport and nv-stx-kernel-buffers
@@ -81,6 +84,9 @@ nv-stx-telemetry               = { path = "crates/nv-stx-telemetry", version = "
 nv-stx-config                  = { path = "crates/nv-stx-config", version = "=0.1.0" }
 nv-stx-billing                 = { path = "crates/nv-stx-billing", version = "=0.1.0" }
 nv-stx-dcbor                   = { path = "crates/nv-stx-dcbor", version = "=0.1.0" }
+# SEAM-15 OD-KEY-07 (b): the shared locked arena of nv-stx-kms-core and nv-stx-kms-client. No features here: its
+# `inherited-fd` (the KMS's share-descriptor read) is granted to nv-stx-kms-core alone (check-deps)
+nv-stx-secret-mem              = { path = "crates/nv-stx-secret-mem", version = "=0.1.0" }
 nv-stx-mgmt-api                = { path = "crates/nv-stx-mgmt-api", version = "=0.1.0" }
 nv-stx-metadata                = { path = "crates/nv-stx-metadata", version = "=0.1.0" }
 nv-stx-encoded-store           = { path = "crates/nv-stx-encoded-store", version = "=0.1.0" }

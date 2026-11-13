@@ -345,7 +345,8 @@ fn ct_con_slice3b_4_an_import_over_the_cache_capacity_is_err_limit_exceeded() {
         total_size: staged.size,
         release: None,
     };
-    let mut filler = packages::verify(1, &staged.staged, &x, true, "upload", &b.owner).unwrap();
+    let mut filler =
+        packages::verify(1, &staged.staged, &x, true, None, "upload", &b.owner).unwrap();
     filler.artifact = format!("sha256:{}", "ab".repeat(32));
     filler.size = CAPACITY;
     fill(&b, &filler);

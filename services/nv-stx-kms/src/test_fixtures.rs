@@ -32,7 +32,7 @@ use nv_stx_kms_core::seal::unseal::SekKeys;
 use nv_stx_kms_core::secret_memory::SecretArena;
 use nv_stx_kms_core::state::ausk::AUSK_SLOT_LEN;
 use nv_stx_kms_core::state::records::{
-    AdmissionFeedRecord, AssignmentRecord, AuthorityRecord, KeyClass, KeyMaterialRef,
+    AdmissionFeedRecord, AssignmentRecord, AuthorityRecord, BepRecord, KeyClass, KeyMaterialRef,
     KeyPolicyRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
     RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
 };
@@ -47,8 +47,8 @@ use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KmsClientRole, ReleaseMode,
 use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_types::generation::{KeyPolicyGeneration, RecoveryGeneration, TimePolicyGeneration};
 use nv_stx_types::id::{
-    CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId, KmsApprovalId,
-    KmsMemberId, NamespaceId, NodeId, SecurityDomainId, TenantId,
+    BucketEncryptionProfileId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId,
+    KeyId, KmsApprovalId, KmsMemberId, NamespaceId, NodeId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -163,7 +163,29 @@ pub(crate) struct Fixture {
     pub(crate) ausk_public: Vec<u8>,
     /// The encoded officer shares (`x ‖ y`).
     pub(crate) shares: Vec<Vec<u8>>,
+    /// The pool-DEK facts of a [`Genesis::pool`] genesis.
+    pub(crate) pool: Option<PoolFixture>,
 }
+
+/// What a [`Genesis::pool`] genesis adds (WP-M0-20 task 4c slice 2a): a BEP of [`Fixture::domain`], and a second
+/// namespace B in the same `local-software` custody with its own domain, BEP, policy, assignment of the genesis
+/// instance, and key (version 1 active, a KEK under B's NRK).
+#[derive(Clone, Copy)]
+pub(crate) struct PoolFixture {
+    /// The BEP of [`Fixture::domain`] (suite [`POOL_SUITE`]).
+    pub(crate) bep: BucketEncryptionProfileId,
+    /// Namespace B's scope.
+    pub(crate) other_scope: NamespaceScope,
+    /// Namespace B's `object-record` domain.
+    pub(crate) other_domain: KeyDomain,
+    /// Namespace B's key.
+    pub(crate) other_key_id: KeyId,
+    /// Namespace B's BEP (suite [`POOL_SUITE`]).
+    pub(crate) other_bep: BucketEncryptionProfileId,
+}
+
+/// The record suite of a pool genesis's BEPs (a payload suite: not `none` 0x0201, not invalid 0x0000), version 1.
+pub(crate) const POOL_SUITE: (u16, u16) = (0x0202, 1);
 
 impl Fixture {
     pub(crate) fn shares(&self, idx: &[usize]) -> Vec<Share> {
@@ -190,16 +212,25 @@ pub(crate) struct Genesis {
     /// `local-software` custody (S4.14 CP-022): the domain is created with its roots under the genesis ARR, and every
     /// version holds a fresh KEK wrapped under the NRK (`Software` material) instead of the decision-only reference.
     pub(crate) software: bool,
+    /// Pool DEKs (needs `software`): after the entries above, the domain's BEP and namespace B ([`PoolFixture`]), in
+    /// [`POOL_ENTRIES`] more entries.
+    pub(crate) pool: bool,
 }
 
-/// The development genesis: 1-of-1, a store, version 1 active. It writes entries 1..=8 (10 with `revoke_v1`).
+/// The development genesis: 1-of-1, a store, version 1 active. It writes entries 1..=8 (10 with `revoke_v1`, and
+/// [`POOL_ENTRIES`] more with `pool`).
 pub(crate) const DEV: Genesis = Genesis {
     k: 1,
     n: 1,
     store: true,
     revoke_v1: false,
     software: false,
+    pool: false,
 };
+
+/// The entries a `pool` genesis adds: the domain's BEP, then namespace B's domain, policy, assignment, lineage,
+/// version and BEP.
+pub(crate) const POOL_ENTRIES: u64 = 7;
 
 /// Writes `unseal/manifest.v1` (AuSK-signed, k-of-n escrow) and, with `g.store`, the state store under `state/` with
 /// the development facts (`kms-feasibility genesis_store`).
@@ -315,7 +346,30 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         key_id: KeyId::from_bytes(random16()).unwrap(),
         ausk_public: ausk.public_key().as_ref().to_vec(),
         shares: shares.iter().map(|s| s.encode().to_vec()).collect(),
+        pool: None,
     };
+    if g.pool {
+        assert!(
+            g.store && g.software,
+            "harness: a pool genesis needs a software store"
+        );
+        let other_scope = NamespaceScope {
+            tenant: TenantId::from_bytes(random16()).unwrap(),
+            namespace: NamespaceId::from_bytes(random16()).unwrap(),
+        };
+        f.pool = Some(PoolFixture {
+            bep: BucketEncryptionProfileId::from_bytes(random16()).unwrap(),
+            other_scope,
+            other_domain: KeyDomain::new(
+                other_scope,
+                Some(SecurityDomainId::from_bytes(random16()).unwrap()),
+                KeyPurpose::ObjectRecord,
+            )
+            .unwrap(),
+            other_key_id: KeyId::from_bytes(random16()).unwrap(),
+            other_bep: BucketEncryptionProfileId::from_bytes(random16()).unwrap(),
+        });
+    }
     if g.store {
         f.member = random16();
         let arena = SecretArena::new(4096, AUSK_SLOT_LEN).unwrap();
@@ -478,7 +532,6 @@ fn populate_store(
     assert!(store.ensure_key_domain(&e3, &domain, custody).unwrap());
     // version n's material: decision-only, or (software) a fresh KEK wrapped under the NRK
     let nrk = software.map(|arr| genesis_nrk(&store, arr, &domain));
-    let rng = SystemRandom::new();
     let version = |n: u64| match nrk {
         None => VersionCreate {
             material: KeyMaterialRef::Provider {
@@ -489,66 +542,31 @@ fn populate_store(
             wrapped_under: None,
             export_permitted: true,
         },
-        Some(root) => {
-            let kek_ref = KeyRef::new(authority, f.domain, f.key_id, KeyVersion::new(n).unwrap());
-            let mut kek = Zeroizing::new([0u8; KEY_LEN]);
-            rng.fill(kek.as_mut_slice()).unwrap();
-            VersionCreate {
-                material: KeyMaterialRef::Software {
-                    blob: kwp_ctx_v1_wrap(&root, &kek_ctx(&kek_ref, &domain.nrk), kek.as_slice())
-                        .unwrap(),
-                },
-                wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
-                wrapped_under: Some(domain.nrk),
-                export_permitted: true,
-            }
-        }
+        Some(root) => software_version(
+            &root,
+            KeyRef::new(authority, f.domain, f.key_id, KeyVersion::new(n).unwrap()),
+            domain.nrk,
+        ),
     };
     let e4 = e(4);
     store
-        .put_policy(
-            &e4,
-            &KeyPolicyRecord {
-                domain: f.domain,
-                policy_generation: KeyPolicyGeneration::new(1).unwrap(),
-                allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
-                modes: vec![ReleaseMode::PrewrappedPool],
-                export_permitted: true,
-                all_secrets_in_hsm: false,
-                max_ttl_ms: 900_000,
-                revocation_class: RevocationClass::Standard,
-                confirm_within_ms: 0,
-                rate: PolicyRate {
-                    leases_per_s: 200,
-                    unwraps_per_s: 2000,
-                    burst: 800,
-                },
-                pool: PolicyPool {
-                    target: 64,
-                    refill_at: 16,
-                    max_batch: 256,
-                },
-                required_transport: hybrid,
-                wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
-                destroy_approvals: 2,
-                not_before: e4.now.lower(),
-                not_after: e4.now.upper().checked_add_ms(86_400_000).unwrap(),
-                signatures: Vec::new(),
-            },
-        )
+        .put_policy(&e4, &dev_policy(f.domain, &e4, hybrid.clone()))
         .unwrap();
-    store
-        .put_assignment(
-            &e(5),
-            &f.scope,
-            &NodeId::from_bytes(f.node).unwrap(),
-            &InstanceId::from_bytes(f.instance).unwrap(),
-            &AssignmentRecord {
-                admitted_role: ServiceRole::Storage,
-                lb_purposes: BTreeSet::new(),
-            },
-        )
-        .unwrap();
+    let assign = |e: &EntryContext, scope: &NamespaceScope| {
+        store
+            .put_assignment(
+                e,
+                scope,
+                &NodeId::from_bytes(f.node).unwrap(),
+                &InstanceId::from_bytes(f.instance).unwrap(),
+                &AssignmentRecord {
+                    admitted_role: ServiceRole::Storage,
+                    lb_purposes: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+    };
+    assign(&e(5), &f.scope);
     let e6 = e(6);
     store
         .ingest_admission_feed(
@@ -590,6 +608,305 @@ fn populate_store(
                 Some(RevocationReason::OperatorRequest),
             )
             .unwrap();
+    }
+    let Some(pool) = f.pool else { return };
+    let arr = software.expect("harness: a pool genesis is in local-software custody");
+    let mut index = if revoke_v1 { 10 } else { 8 };
+    let mut next = || {
+        index += 1;
+        e(index)
+    };
+    let bep = |security_domain| BepRecord {
+        security_domain,
+        suite_code: POOL_SUITE.0,
+        suite_version: POOL_SUITE.1,
+    };
+    store
+        .put_bep(
+            &next(),
+            &f.scope,
+            &pool.bep,
+            &bep(f.domain.security_domain().unwrap()),
+        )
+        .unwrap();
+    // namespace B: its own roots under the genesis ARR, policy, assignment of the genesis instance, and key
+    let eb = next();
+    let other = NamespaceKeyDomainRecord {
+        scope: pool.other_scope,
+        hierarchy_id: KeyHierarchyId::from_bytes(random16()).unwrap(),
+        state: DomainState::Active,
+        custody: profile("kms-custody-colocated-dev"),
+        required_transport: hybrid.clone(),
+        revocation_class: RevocationClass::Standard,
+        recovery_generation: one,
+        nrk: KeyRef::new(
+            authority,
+            pool.other_domain,
+            KeyId::from_bytes(random16()).unwrap(),
+            KeyVersion::new(1).unwrap(),
+        ),
+        nrsk: KeyRef::new(
+            authority,
+            pool.other_domain,
+            KeyId::from_bytes(random16()).unwrap(),
+            KeyVersion::new(1).unwrap(),
+        ),
+        security_domains: pool.other_domain.security_domain().into_iter().collect(),
+        provider,
+        restore: None,
+        created: eb.audit,
+        state_stamp: eb.stamp,
+    };
+    assert!(
+        store
+            .ensure_key_domain(&eb, &other, DomainCustody::LocalSoftware { arr: Some(arr) })
+            .unwrap()
+    );
+    let other_nrk = genesis_nrk(&store, arr, &other);
+    let ep = next();
+    store
+        .put_policy(&ep, &dev_policy(pool.other_domain, &ep, hybrid))
+        .unwrap();
+    assign(&next(), &pool.other_scope);
+    store
+        .create_lineage(
+            &next(),
+            &LineageCreate {
+                key_id: pool.other_key_id,
+                domain: pool.other_domain,
+                class: KeyClass::Kek,
+                parent: None,
+                provider,
+                rotation: None,
+            },
+        )
+        .unwrap();
+    let other_v1 = software_version(
+        &other_nrk,
+        KeyRef::new(
+            authority,
+            pool.other_domain,
+            pool.other_key_id,
+            KeyVersion::new(1).unwrap(),
+        ),
+        other.nrk,
+    );
+    store
+        .add_version(&next(), &pool.other_scope, &pool.other_key_id, &other_v1)
+        .unwrap();
+    store
+        .put_bep(
+            &next(),
+            &pool.other_scope,
+            &pool.other_bep,
+            &bep(pool.other_domain.security_domain().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        index,
+        if revoke_v1 { 10 } else { 8 } + POOL_ENTRIES,
+        "harness: POOL_ENTRIES counts the pool entries"
+    );
+}
+
+/// A version whose material is a fresh KEK wrapped under `root` (the NRK `nrk`) for `kek` (`Software` material).
+fn software_version(root: &[u8; KEY_LEN], kek: KeyRef, nrk: KeyRef) -> VersionCreate {
+    let mut material = Zeroizing::new([0u8; KEY_LEN]);
+    SystemRandom::new().fill(material.as_mut_slice()).unwrap();
+    VersionCreate {
+        material: KeyMaterialRef::Software {
+            blob: kwp_ctx_v1_wrap(root, &kek_ctx(&kek, &nrk), material.as_slice()).unwrap(),
+        },
+        wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+        wrapped_under: Some(nrk),
+        export_permitted: true,
+    }
+}
+
+/// The development policy of `domain`: storage may use every op in pool mode, leases up to 900 s, batches up to 256.
+fn dev_policy(domain: KeyDomain, e: &EntryContext, hybrid: ProfileRef) -> KeyPolicyRecord {
+    KeyPolicyRecord {
+        domain,
+        policy_generation: KeyPolicyGeneration::new(1).unwrap(),
+        allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
+        modes: vec![ReleaseMode::PrewrappedPool],
+        export_permitted: true,
+        all_secrets_in_hsm: false,
+        max_ttl_ms: 900_000,
+        revocation_class: RevocationClass::Standard,
+        confirm_within_ms: 0,
+        rate: PolicyRate {
+            leases_per_s: 200,
+            unwraps_per_s: 2000,
+            burst: 800,
+        },
+        pool: PolicyPool {
+            target: 64,
+            refill_at: 16,
+            max_batch: 256,
+        },
+        required_transport: hybrid,
+        wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
+        destroy_approvals: 2,
+        not_before: e.now.lower(),
+        not_after: e.now.upper().checked_add_ms(86_400_000).unwrap(),
+        signatures: Vec::new(),
+    }
+}
+
+// ---- SEAM-13 admission decisions (a fixture verifier member)
+
+/// The `IdentityTypes` of the fixture signer's self-approval guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmTy;
+
+impl nv_stx_identity::evidence::IdentityTypes for AdmTy {
+    type NodeId = [u8; 16];
+    type ChallengeId = u64;
+    type EvidenceId = u64;
+    type VerifierMemberId = [u8; 16];
+    type KeyEpoch = u32;
+    type PolicyGeneration = u64;
+    type HardwareClass = String;
+    type Requester = ([u8; 16], &'static str);
+
+    fn is_verifier_on(requester: &Self::Requester, node: &[u8; 16]) -> bool {
+        requester.0 == *node && requester.1 == "verifier"
+    }
+
+    fn class_profile(_: &String) -> nv_stx_identity::evidence::DeploymentProfile {
+        nv_stx_identity::evidence::DeploymentProfile::Bluefield
+    }
+}
+
+/// One fixture admission-signer member of `trust_domain` and `cluster_id`, signing through the identity crate's
+/// `AdmissionSigner` (the guarded signer, on a verifier host node of its own), and the SEAM-13 §3.15a signers file
+/// naming it (`encode_admission_signers`).
+pub(crate) struct AdmissionFixture {
+    signer: nv_stx_identity::decision::signer::AdmissionSigner<AdmTy>,
+    host: [u8; 16],
+    public: [u8; 65],
+    pub(crate) trust_domain: String,
+    pub(crate) cluster_id: [u8; 16],
+}
+
+impl AdmissionFixture {
+    pub(crate) fn new(trust_domain: &str, cluster_id: [u8; 16]) -> AdmissionFixture {
+        use aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+        let public: [u8; 65] = key.public_key().as_ref().try_into().unwrap();
+        let host = random16();
+        let signer = nv_stx_identity::decision::signer::AdmissionSigner::new(
+            nv_stx_identity::decision::SelfApprovalGuard::new(
+                host,
+                (host, "verifier"),
+                (host, "worker"),
+            ),
+            random16(),
+            key,
+        );
+        AdmissionFixture {
+            signer,
+            host,
+            public,
+            trust_domain: trust_domain.to_owned(),
+            cluster_id,
+        }
+    }
+
+    /// This member's ID and public key, as a signers file or the signed trust bundle would name it.
+    pub(crate) fn member_key(&self) -> ([u8; 16], [u8; 65]) {
+        (self.signer.member_id(), self.public)
+    }
+
+    /// The signers file naming this member. Only in builds with the package feature `dev-admission-signers`, the
+    /// only builds whose `nv-stx-identity` edge has `bed-files` (SEAM-13 §3.15a, INV-ID-56).
+    #[cfg(feature = "dev-admission-signers")]
+    pub(crate) fn signers_file(&self) -> Vec<u8> {
+        use nv_stx_identity::decision::signers::{AdmissionSigners, encode_admission_signers};
+        let s = AdmissionSigners::new(
+            &self.trust_domain,
+            self.cluster_id,
+            vec![(self.signer.member_id(), self.public)],
+        )
+        .unwrap();
+        encode_admission_signers(&s).unwrap()
+    }
+
+    /// A current development service decision for `role` on `node`, bound to the key whose SPKI hashes to `spki`,
+    /// for the `kms` audience, in this member's domain and cluster, valid from a minute ago for an hour.
+    pub(crate) fn decision(
+        &self,
+        node: [u8; 16],
+        role: ServiceRole,
+        spki: [u8; 32],
+    ) -> nv_stx_identity::decision::AdmissionDecision {
+        use nv_stx_identity::decision::codec::{
+            NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms,
+        };
+        use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode};
+        let now = u64::try_from(wall_ms()).unwrap();
+        AdmissionDecision {
+            common: DecisionCommon {
+                admission_id: random16(),
+                generation: 1,
+                trust_domain: self.trust_domain.clone(),
+                cluster_id: self.cluster_id,
+                node_id: node,
+                key_epoch: 1,
+                hardware_class: "dev-bed".to_owned(),
+                evidence_digest: [0; 32],
+                challenge_id: random16(),
+                claims: Vec::new(),
+                policy: (random16(), 1),
+                reference_set: (random16(), 1),
+                collateral_generation: 1,
+                verifier: (self.signer.member_id(), "kms-fixture".to_owned()),
+                issued_at_ms: now - 60_000,
+                not_after_ms: now + 3_600_000,
+                audience: vec!["kms".to_owned()],
+                mode: DecisionMode::Development,
+                extensions: Vec::new(),
+                separation: Separation::Dpu,
+                trust_root: None,
+            },
+            service: Some(ServiceTerms {
+                device_decision: (random16(), 1),
+                role: u64::from(role.code()),
+                qualifier: None,
+                service_key_spki_sha256: spki,
+                cert_serial: Vec::new(),
+                software: Vec::new(),
+                scope: ServiceScope {
+                    pools: Vec::new(),
+                    namespaces: DecisionNamespaces::Pool,
+                    scope_generation: 1,
+                },
+                config_generation: 1,
+                development_epoch: 1,
+                instance_id: None,
+            }),
+        }
+    }
+
+    /// `d` signed by this member: as a service decision, or (no service terms) as a device decision.
+    pub(crate) fn sign(&self, d: &nv_stx_identity::decision::AdmissionDecision) -> Vec<u8> {
+        // requested by the subject node's agent, never by the member itself; the verdict is the member's own worker's
+        let requester = (d.common.node_id, "agent");
+        let origin = (self.host, "worker");
+        if d.service.is_some() {
+            self.signer.sign_service(d, &requester, &origin).unwrap()
+        } else {
+            self.signer.sign_device(d, &requester, &origin).unwrap()
+        }
+    }
+
+    /// [`Self::decision`], signed.
+    pub(crate) fn service(&self, node: [u8; 16], role: ServiceRole, spki: [u8; 32]) -> Vec<u8> {
+        self.sign(&self.decision(node, role, spki))
     }
 }
 

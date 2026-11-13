@@ -80,3 +80,12 @@ message RecordOwner {
   bytes generation = 4;     // InternalGenerationId
   bytes staging_lease = 5;  // StagingLeaseId
 }
+
+// S4.2 task 4 (SEAM-03 §3.15): the RecordPin `0x23` body v1 (`schema_id` 0x032C, `schema_version` 1), key `0x23 ‖
+// record_id ‖ pin_kind:u8 ‖ holder:id128`; pin_kind 1 Version, 2 Upload, 3 Staging, 4 Backup, 5 Snapshot (0 and any
+// other code refused). Written beside the RecordDirectory entry's pin_count_hint + 1 under Guard::RecordLive.
+message RecordPin {
+  uint64 live_generation_at_pin = 1;  // the entry's live_generation the pin was admitted against; >= 1
+  int64 created_ns = 2;               // writer clock, ns since the Unix epoch; >= 0; informational, never ordering
+  optional int64 expires_ns = 3;      // absent = held until released; when present, > created_ns
+}

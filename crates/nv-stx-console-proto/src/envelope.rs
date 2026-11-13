@@ -66,6 +66,14 @@ const DEV_STATE_LAST: u64 = 8;
 const DEV_FAULT_ARM_LAST: u64 = 7;
 /// The `dev.faults.arm` answer's highest key.
 const DEV_FAULT_ARMED_LAST: u64 = 3;
+/// The `dev.faults.disarm` request body's highest key.
+const DEV_FAULT_DISARM_LAST: u64 = 1;
+/// The `dev.faults.disarm` answer's highest key.
+const DEV_FAULT_DISARMED_LAST: u64 = 2;
+/// The `dev.workspace.reset|reseed` request body's highest key.
+const DEV_WORKSPACE_RESET_LAST: u64 = 1;
+/// The `dev.workspace.reset|reseed` answer's highest key.
+const DEV_WORKSPACE_RESULT_LAST: u64 = 3;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -116,6 +124,15 @@ pub const DEV_STATE_SNAPSHOT_OP: &str = "dev.state.snapshot";
 /// SEAM-17 §3.18.4 (WP-D1-11): arm one named failpoint (§3.18.6) on this card. A mutation (it carries an
 /// `operation_key`); its body is [`DevFaultArm`], its 200 body [`DevFaultArmed`].
 pub const DEV_FAULTS_ARM_OP: &str = "dev.faults.arm";
+/// SEAM-17 §3.18.4 (S2.13 WP-D1-13): disarm the failpoint the development session (key 14.4) armed under one `seq`. A
+/// mutation; its body is [`DevFaultDisarm`], its 200 body [`DevFaultDisarmed`].
+pub const DEV_FAULTS_DISARM_OP: &str = "dev.faults.disarm";
+/// SEAM-17 §3.18.4 (WP-D1-04 task 5): replace the development session's disposable workspace on this card, keeping
+/// its identity, binding and revocation floors. A mutation; its body is [`DevWorkspaceReset`], its 200 body
+/// [`DevWorkspaceResult`].
+pub const DEV_WORKSPACE_RESET_OP: &str = "dev.workspace.reset";
+/// As [`DEV_WORKSPACE_RESET_OP`], and the workspace's synthetic fixtures are reseeded.
+pub const DEV_WORKSPACE_RESEED_OP: &str = "dev.workspace.reseed";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -123,9 +140,12 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
     match name {
         DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
-        DEV_CAPABILITIES_GET_OP | DEV_STATE_SNAPSHOT_OP | DEV_FAULTS_ARM_OP => {
-            Some(ActionGroup::Dev)
-        }
+        DEV_CAPABILITIES_GET_OP
+        | DEV_STATE_SNAPSHOT_OP
+        | DEV_FAULTS_ARM_OP
+        | DEV_FAULTS_DISARM_OP
+        | DEV_WORKSPACE_RESET_OP
+        | DEV_WORKSPACE_RESEED_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -2372,6 +2392,263 @@ impl DevFaultArmed {
                 "key 3 state is not a uint",
             )?)
             .ok_or(BodyError::Rule("key 3 state is not 1 (armed)"))?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+// ---- dev.faults.disarm (S2.13 WP-D1-13)
+//
+// The request body: `{1: seq uint 1..=u32::MAX}`, the console's `D/faults` `seq` the development session (key 14.4)
+// armed. The 200 body: `{1: state uint, 2: hits uint}`: state 1 `disarmed` (the entry was live and is gone now), 2
+// `ended` (it had already ended at its `max_hits` or its deadline; the card kept its count), 3 `absent` (the card holds
+// no entry under that key: never armed on this card, already disarmed, or dropped by a mode change, a workspace reset or
+// a restart); `hits` is the entry's hit count (0 when absent).
+
+/// The `dev.faults.disarm` request body (see the section comment above).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevFaultDisarm {
+    /// Key 1: the console's `D/faults` `seq` within the development session.
+    pub seq: std::num::NonZeroU32,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevFaultDisarm {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![(u(1), u(u64::from(self.seq.get())))],
+            &self.critical_keys,
+            DEV_FAULT_DISARM_LAST,
+        )
+    }
+
+    /// Decode a `dev.faults.disarm` request body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a `seq` of 0 or above `u32::MAX`).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevFaultDisarm, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_FAULT_DISARM_LAST,
+            "the fault disarm body is not a map",
+        )?;
+        let seq = u32::try_from(uint(
+            b.need(1, "key 1 seq is missing")?,
+            "key 1 seq is not a uint",
+        )?)
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or(BodyError::Rule("key 1 seq is not 1..=u32::MAX"))?;
+        Ok(DevFaultDisarm {
+            seq,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// The `dev.faults.disarm` answer's `state` (key 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultDisarmState {
+    /// Code 1: the entry was live; it is gone now.
+    Disarmed,
+    /// Code 2: the entry had already ended (its `max_hits` or its deadline); its record is gone now.
+    Ended,
+    /// Code 3: the card holds no entry under the key.
+    Absent,
+}
+
+impl FaultDisarmState {
+    /// The wire code.
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Disarmed => 1,
+            Self::Ended => 2,
+            Self::Absent => 3,
+        }
+    }
+
+    /// The state of wire code `c`.
+    pub fn from_code(c: u64) -> Option<Self> {
+        match c {
+            1 => Some(Self::Disarmed),
+            2 => Some(Self::Ended),
+            3 => Some(Self::Absent),
+            _ => None,
+        }
+    }
+}
+
+/// The `dev.faults.disarm` 200 body: `{1: state, 2: hits}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevFaultDisarmed {
+    /// Key 1.
+    pub state: FaultDisarmState,
+    /// Key 2: the entry's hits (0 when [`FaultDisarmState::Absent`]).
+    pub hits: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevFaultDisarmed {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for hits on an absent entry; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        if self.state == FaultDisarmState::Absent && self.hits != 0 {
+            return Err(BodyError::Rule("key 2 hits is not 0 for an absent entry"));
+        }
+        encode_body(
+            vec![(u(1), u(self.state.code())), (u(2), u(self.hits))],
+            &self.critical_keys,
+            DEV_FAULT_DISARMED_LAST,
+        )
+    }
+
+    /// Decode a `dev.faults.disarm` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, an unknown state, hits on an absent entry).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevFaultDisarmed, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_FAULT_DISARMED_LAST,
+            "the fault disarm answer is not a map",
+        )?;
+        let state = FaultDisarmState::from_code(uint(
+            b.need(1, "key 1 state is missing")?,
+            "key 1 state is not a uint",
+        )?)
+        .ok_or(BodyError::Rule("key 1 state is not 1-3"))?;
+        let hits = uint(
+            b.need(2, "key 2 hits is missing")?,
+            "key 2 hits is not a uint",
+        )?;
+        if state == FaultDisarmState::Absent && hits != 0 {
+            return Err(BodyError::Rule("key 2 hits is not 0 for an absent entry"));
+        }
+        Ok(DevFaultDisarmed {
+            state,
+            hits,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// The `dev.workspace.reset|reseed` request body: `{1: generation}`, the console's new workspace generation of the
+/// development session (key 14.4), at least 2 (generation 1 is a session's first workspace).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevWorkspaceReset {
+    /// Key 1.
+    pub generation: NonZeroU64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevWorkspaceReset {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a generation below 2; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        if self.generation.get() < 2 {
+            return Err(BodyError::Rule("key 1 generation is below 2"));
+        }
+        encode_body(
+            vec![(u(1), u(self.generation.get()))],
+            &self.critical_keys,
+            DEV_WORKSPACE_RESET_LAST,
+        )
+    }
+
+    /// Decode a `dev.workspace.reset|reseed` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key or a generation below 2).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevWorkspaceReset, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_WORKSPACE_RESET_LAST,
+            "the workspace reset body is not a map",
+        )?;
+        let generation = nonzero(
+            b.need(1, "key 1 generation is missing")?,
+            "key 1 generation is not a uint >= 1",
+        )?;
+        if generation.get() < 2 {
+            return Err(BodyError::Rule("key 1 generation is below 2"));
+        }
+        Ok(DevWorkspaceReset {
+            generation,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+/// The `dev.workspace.reset|reseed` 200 body: `{1: generation, 2: faults_cleared, 3: fixtures_reseeded}`. The card
+/// applied `generation`: it dropped the session's `faults_cleared` armed failpoints (its disposable state on the card)
+/// and reseeded `fixtures_reseeded` synthetic fixtures (always 0 for `reset`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevWorkspaceResult {
+    /// Key 1: the generation applied, the request's.
+    pub generation: NonZeroU64,
+    /// Key 2.
+    pub faults_cleared: u64,
+    /// Key 3.
+    pub fixtures_reseeded: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevWorkspaceResult {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![
+                (u(1), u(self.generation.get())),
+                (u(2), u(self.faults_cleared)),
+                (u(3), u(self.fixtures_reseeded)),
+            ],
+            &self.critical_keys,
+            DEV_WORKSPACE_RESULT_LAST,
+        )
+    }
+
+    /// Decode a `dev.workspace.reset|reseed` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key or a generation of 0).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevWorkspaceResult, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_WORKSPACE_RESULT_LAST,
+            "the workspace reset answer is not a map",
+        )?;
+        Ok(DevWorkspaceResult {
+            generation: nonzero(
+                b.need(1, "key 1 generation is missing")?,
+                "key 1 generation is not a uint >= 1",
+            )?,
+            faults_cleared: uint(
+                b.need(2, "key 2 faults_cleared is missing")?,
+                "key 2 faults_cleared is not a uint",
+            )?,
+            fixtures_reseeded: uint(
+                b.need(3, "key 3 fixtures_reseeded is missing")?,
+                "key 3 fixtures_reseeded is not a uint",
+            )?,
             critical_keys: b.critical.clone(),
         })
     }

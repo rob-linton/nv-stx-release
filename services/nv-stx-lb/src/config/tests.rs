@@ -170,35 +170,68 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     }
 }
 
-/// The second lb on one storage: `lbs_per_storage` sizes each lb's part of storage's 40 sessions, so every lb on it
-/// forms its whole pool; a share no exec session fits is refused at load (78), never a start storage closes at once.
+/// The second lb on one storage: `lbs_per_storage` sizes each lb's part of storage's sessions (40 on a card, 56 on a
+/// generic host), so every lb on it forms its whole pool; a share no exec session fits, or past 7, is refused at load
+/// (78), never a start storage closes at once.
 #[test]
 fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
-    // the sizing, hand-computed: (40 - 1) / share, less the 4 META-only sessions, at most 32
-    for (share, exec) in [(1, 32), (2, 15), (3, 9), (4, 5), (5, 3), (6, 2), (7, 1)] {
-        assert_eq!(exec_sessions_for(share), Some(exec), "share {share}");
-        // the start's own rule (main `meta_sessions`): a lone session carries META, so it gets no META-only ones
-        let meta = if exec > 1 { 4 } else { 0 };
-        assert!(
-            share * (exec + meta) < 40,
-            "share {share}: {share} lbs × {} sessions leave storage no slot for a re-established one",
-            exec + meta
-        );
+    // the sizing, hand-computed: (storage - 1) / share, less the 4 META-only sessions, at most the profile's pool
+    let card = [(1, 32), (2, 15), (3, 9), (4, 5), (5, 3), (6, 2), (7, 1)];
+    let generic = [(1, 48), (2, 23), (3, 14), (4, 9), (5, 7), (6, 5), (7, 3)];
+    for (storage, pool, table) in [(40, 32, card), (56, 48, generic)] {
+        for (share, exec) in table {
+            assert_eq!(
+                exec_sessions_sized(share, storage, pool),
+                Some(exec),
+                "{storage}: share {share}"
+            );
+            // the start's own rule (main `meta_sessions`): a lone session carries META, so it gets no META-only ones
+            let meta = if exec > 1 { 4 } else { 0 };
+            assert!(
+                share * (exec + meta) < storage,
+                "{storage}: share {share}: {share} lbs × {} sessions leave storage no slot for a re-established one",
+                exec + meta
+            );
+        }
+        // DENY: no exec session fits 0 lbs, and the key stops at 7 in both profiles
+        for share in [0, 8, 9, 39, 40, u32::MAX] {
+            assert_eq!(
+                exec_sessions_sized(share, storage, pool),
+                None,
+                "{storage}: share {share}"
+            );
+        }
     }
-    // DENY: no exec session fits 0 or 8 and more lbs
-    for share in [0, 8, 9, 39, 40, u32::MAX] {
+    // this build sizes as its own profile
+    let (storage, pool, table) = if GENERIC_HOST {
+        (56, 48, generic)
+    } else {
+        (40, 32, card)
+    };
+    assert_eq!((STORAGE_MAX_SESSIONS, MAX_EXEC_SESSIONS), (storage, pool));
+    for (share, exec) in table {
+        assert_eq!(exec_sessions_for(share), Some(exec), "share {share}");
+    }
+    for share in [0, 8, u32::MAX] {
         assert_eq!(exec_sessions_for(share), None, "share {share}");
     }
     // PRESERVE: absent is one lb per storage, the pool unchanged
     let c = parse_mapped(&file(values("share-absent"), ROLE)).expect("valid");
-    assert_eq!((c.lbs_per_storage, c.exec_sessions), (1, MAX_EXEC_SESSIONS));
+    assert_eq!(
+        (c.lbs_per_storage, c.exec_sessions),
+        (1, default_exec_sessions())
+    );
     // ALLOW: every share 1-7 is carried, with its pool
     for share in 1..=MAX_LBS_PER_STORAGE {
         let mut v = values(&format!("share-{share}"));
         v["lbs_per_storage"] = json!(share);
         let c = parse_mapped(&file(v, ROLE)).expect("lbs_per_storage 1-7");
         assert_eq!(c.lbs_per_storage, share);
-        assert_eq!(Some(c.exec_sessions), exec_sessions_for(share), "{share}");
+        assert_eq!(
+            Some(c.exec_sessions),
+            exec_sessions_for(share).map(|s| s.min(default_exec_sessions())),
+            "{share}"
+        );
     }
     // DENY: the refusal names the key and its range
     for share in [0, 8] {
@@ -213,7 +246,8 @@ fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
     }
     // the bed's `exec_sessions` and the share: the smaller wins
     #[cfg(feature = "bed-file-identity")]
-    for (exec_key, share, want) in [(8, 2, 8), (32, 3, 9), (1, 7, 1), (20, 1, 20)] {
+    for (exec_key, share) in [(8, 2), (32, 3), (1, 7), (20, 1)] {
+        let want = exec_key.min(exec_sessions_for(share).unwrap());
         let mut v = values(&format!("share-exec-{exec_key}-{share}"));
         v["exec_sessions"] = json!(exec_key);
         v["lbs_per_storage"] = json!(share);
@@ -1066,6 +1100,149 @@ fn e4b_storage_targets_name_each_nodes_socket() {
     }
 }
 
+/// S5.6-3a slice 1a, ALLOW: `storage_targets` takes `unix:/abs/path`, the bare absolute path (as before) and, with the
+/// compat profile declared, `tcp://host:port` (IPv4, bracketed IPv6, a DNS name lowercased); a `tcp://` target carries
+/// the address only, and its label is the URL.
+#[test]
+fn s56_storage_targets_take_unix_and_tcp_with_the_declared_profile() {
+    use crate::config::{StorageTarget, TcpHost};
+    let mut v = values("targets-tcp-ok");
+    v["storage_targets"] = json!([
+        "unix:/run/a/storage/rpc.sock",
+        "/run/b/storage/rpc.sock",
+        "tcp://10.0.0.5:7450",
+        "tcp://[fd00::5]:7450"
+    ]);
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    assert!(c.compat_profile);
+    assert_eq!(
+        c.storage_targets,
+        vec![
+            StorageTarget::Unix("/run/a/storage/rpc.sock".into()),
+            StorageTarget::Unix("/run/b/storage/rpc.sock".into()),
+            StorageTarget::Tcp {
+                host: TcpHost::Ip("10.0.0.5".parse().expect("ip")),
+                port: 7450
+            },
+            StorageTarget::Tcp {
+                host: TcpHost::Ip("fd00::5".parse().expect("ip")),
+                port: 7450
+            },
+        ]
+    );
+    assert_eq!(
+        c.storage_rpc_sockets()[2],
+        std::path::PathBuf::from("tcp://10.0.0.5:7450")
+    );
+    assert_eq!(
+        StorageTarget::parse("tcp://Storage-1.Example:17450"),
+        Ok(StorageTarget::Tcp {
+            host: TcpHost::Name("storage-1.example".into()),
+            port: 17450
+        })
+    );
+}
+
+/// S5.6-3a slice 1a, DENY: a `tcp://` target without the declared profile (XO ruling Q1), another profile name, a bad
+/// host (a wildcard, a host with a path, an underscore, an unbracketed IPv6), a bad port (absent, 0, over 65535,
+/// 7451 `storage.xfer.compat`), and mixed duplicates (`unix:/x` beside `/x`, one host in two cases).
+#[test]
+fn s56_storage_targets_refuse_bad_tcp_and_mixed_duplicates() {
+    let declared = json!({ "fallback_profile": "compat-only" });
+    let cases: Vec<(&str, Value, Option<Value>, &str)> = vec![
+        (
+            "undeclared",
+            json!(["tcp://10.0.0.5:7450"]),
+            None,
+            "transport.fallback_profile",
+        ),
+        (
+            "profile",
+            json!(["tcp://10.0.0.5:7450"]),
+            Some(json!({ "fallback_profile": "generic" })),
+            "transport.fallback_profile",
+        ),
+        (
+            "wildcard",
+            json!(["tcp://0.0.0.0:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "path",
+            json!(["tcp://10.0.0.5:7450/x"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "underscore",
+            json!(["tcp://st_1:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "v6-bare",
+            json!(["tcp://fd00::5:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "no-port",
+            json!(["tcp://10.0.0.5"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-0",
+            json!(["tcp://10.0.0.5:0"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-big",
+            json!(["tcp://10.0.0.5:65536"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-7451",
+            json!(["tcp://10.0.0.5:7451"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "dup-unix",
+            json!(["unix:/run/a/rpc.sock", "/run/a/rpc.sock"]),
+            None,
+            "storage_targets",
+        ),
+        (
+            "dup-tcp",
+            json!(["tcp://st.example:7450", "tcp://ST.example:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "scheme",
+            json!(["http://10.0.0.5:7450"]),
+            Some(declared),
+            "storage_targets",
+        ),
+    ];
+    for (tag, targets, transport, want) in cases {
+        let mut v = values(&format!("targets-tcp-{tag}"));
+        v["storage_targets"] = targets;
+        if let Some(t) = transport {
+            v["transport"] = t;
+        }
+        match refused(v) {
+            LbConfigError::Field { key, .. } => assert_eq!(key, want, "{tag}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+    }
+}
+
 /// S2.7 `[dev_worker]` (dev-worker builds): ALLOW absolute paths and a 64-digit lower-case hex digest, which reach the
 /// config as given; absent is no worker (the zero-plugin gate). DENY a relative path, an upper-case, short or non-hex
 /// digest, and an unknown key.
@@ -1297,10 +1474,69 @@ fn product_config(
     let mut cfg = parse_mapped(&file(v, ROLE)).expect("harness: a valid product configuration");
     // the store's parse is `a_production_build_takes_the_endpoint_keys_all_or_none`'s; here its files are the world's
     cfg.identity_store = Some(store);
-    // harness: the acceptor serves one connection; a product build's own pool is MAX_EXEC_SESSIONS
-    assert_eq!(cfg.exec_sessions, MAX_EXEC_SESSIONS);
+    // harness: the acceptor serves one connection; a product build's own pool is this host's default
+    assert_eq!(cfg.exec_sessions, default_exec_sessions());
     cfg.exec_sessions = 1;
     (cfg, held, w)
+}
+
+/// WP-D3-17 L2: a fake agent on `cfg`'s runtime directory serving the world's production Lb decision for `cfg`'s
+/// store (the start's agent fetch, in place of the provisioned file a `prod` bundle no longer accepts).
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2_agent_for(
+    cfg: &LbConfig,
+    w: &crate::admission::product_tests::World,
+) -> crate::agent_admission::tests::FakeAgent {
+    use crate::agent_admission::tests::{FakeAgent, Reply};
+    let s = cfg.identity_store.as_ref().expect("harness: a store");
+    let served = w.served_with(s, None, |_| {});
+    FakeAgent::spawn(&cfg.runtime_dir, move |_| Reply::Decision(served.clone()))
+}
+
+/// WP-D3-17 L2 DENY (the XO's condition: a provisioned `admission_result` bypasses the agent's revocation-checked
+/// renewal, so it is never a production source), through the real product start: a `prod` bundle with a provisioned production
+/// decision that verifies on its own (the file path loads it), and no agent: exit 75, one WARN naming the readiness
+/// reason `service_admission_lb_missing`, no storage session, no bind, never READY. ALLOW pairs: the two product starts
+/// above with a fake agent (a `prod` agent-served decision reaches the bind), and the bed starts (`lb_ready`, the
+/// `od_lk_25_*` PRESERVE half), whose `dev-*` provisioned file is still accepted.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2_a_prod_bundle_with_a_provisioned_file_and_no_agent_does_not_serve_storage_rpc() {
+    use crate::admission::product_tests::at_now;
+    let (cfg, _held, _w) = product_config("l2-no-agent");
+    let store = cfg.identity_store.as_ref().expect("harness: a store");
+    assert!(
+        crate::admission::load_product(store, at_now, "test").is_ok(),
+        "harness: the provisioned production file verifies on its own"
+    );
+    let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+    assert!(
+        lines.iter().any(
+            |l| l.contains("no service decision from the agent at start")
+                && l.contains("outcome=\"no_agent\"")
+        ),
+        "harness: NO DATA, the capture missed the start's agent fetch; {lines:#?}"
+    );
+    assert_eq!(
+        code, 75,
+        "DENY: restartable, before any session; {lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("WARN ")
+                && l.contains("reason=\"service_admission_lb_missing\"")
+                && l.contains("trust_domain=\"prod\""))
+            .count(),
+        1,
+        "DENY: one WARN naming the reason; {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("storage session")
+            || l.contains("lb.s3 bound")
+            || l.contains("READY=1")),
+        "DENY: no session, no bind, never READY; {lines:#?}"
+    );
 }
 
 /// The body of the item that starts at `marker` in `src`, up to the first line that is `end` (its closing brace).
@@ -1331,6 +1567,8 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
     use crate::admission::product_tests::at_now;
     use crate::session::product_tests::{acceptor, product_storage};
     let (cfg, _held, w) = product_config("allow");
+    // WP-D3-17 L2 (the XO's condition): a `prod` bundle takes its decision from the agent, never the provisioned file
+    let agent = l2_agent_for(&cfg, &w);
     let storage = product_storage(&w);
     let mut script = acceptor::Script::conformant(&storage);
     // the world's bundle generation, which both sides send and sign with
@@ -1338,7 +1576,12 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
     let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
     let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
     let r = h.join().expect("harness: the acceptor thread");
+    agent.stop();
     let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    assert!(
+        has("the lb's service decision is the agent's"),
+        "L2 ALLOW: a prod agent-served decision; {lines:#?}"
+    );
     assert!(
         has("configuration") || has("product identity"),
         "harness: NO DATA, the capture missed the start path; {lines:#?}"
@@ -1715,12 +1958,15 @@ fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
             min_generation: core::num::NonZeroU64::MIN,
             floor: floor.clone(),
         });
+        // WP-D3-17 L2 (the XO's condition): a `prod` bundle takes its decision from the agent
+        let agent = l2_agent_for(&cfg, &w);
         let storage = product_storage(&w);
         let mut script = acceptor::Script::conformant(&storage);
         script.trust_bundle_generation = 3;
         let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
         let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
         let _ = h.join().expect("harness: the acceptor thread");
+        agent.stop();
         let has = |what: &str| lines.iter().any(|l| l.contains(what));
         assert!(
             has("product identity"),
@@ -1781,5 +2027,79 @@ fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
             );
             assert!(!floor.exists(), "DENY: no floor file");
         }
+    }
+}
+
+/// q114 (operator decision, 12 November 2026: "48 on big hosts only"): the exec pool per deployment profile. A generic
+/// host's build opens 48 exec sessions to a storage of 56; the BlueField card's stays at 32 to a storage of 40, until a
+/// card A/B (which resizes the RDMA locked-memory limit first). Both profiles are pinned in every build, and this build
+/// is pinned to its own (the `generic` feature).
+#[test]
+fn the_generic_host_profile_opens_48_exec_sessions_and_the_card_32() {
+    // generic host (x86_64 and arm64 generic builds)
+    assert_eq!(
+        (max_exec_sessions(true), storage_max_sessions(true)),
+        (48, 56)
+    );
+    assert_eq!(
+        exec_sessions_sized(1, storage_max_sessions(true), max_exec_sessions(true)),
+        Some(48)
+    );
+    // BlueField card
+    assert_eq!(
+        (max_exec_sessions(false), storage_max_sessions(false)),
+        (32, 40)
+    );
+    assert_eq!(
+        exec_sessions_sized(1, storage_max_sessions(false), max_exec_sessions(false)),
+        Some(32)
+    );
+    // this build
+    assert_eq!(GENERIC_HOST, cfg!(feature = "generic"));
+    assert_eq!(
+        MAX_EXEC_SESSIONS,
+        if cfg!(feature = "generic") { 48 } else { 32 }
+    );
+    // a product start opens this host's default pool (absent lbs_per_storage: 1)
+    let c = parse_mapped(&file(values("profile-pool"), ROLE)).expect("valid");
+    assert_eq!(c.exec_sessions, default_exec_sessions());
+}
+
+/// q114 (Rob: "48 on big hosts only"; option text "Raise to 48 for large generic hosts; the BF3 card stays at 32"):
+/// the 48-session pool is a generic host's default only at or above the measured size class (aisf2, i8ge.24xlarge:
+/// 96 vCPU, 768 GiB); every smaller host and the card open 32.
+#[test]
+fn q114_only_a_big_generic_host_defaults_to_48_exec_sessions() {
+    let gib = 1024 * 1024;
+    // ALLOW: the measured class and above, on a generic build
+    for (cpus, mem_kib) in [
+        (96, 755 * gib),
+        (96, BIG_HOST_MIN_MEM_KIB),
+        (192, 1536 * gib),
+    ] {
+        assert!(host_is_big(cpus, mem_kib), "{cpus} CPUs, {mem_kib} KiB");
+        assert_eq!(exec_sessions_default(true, host_is_big(cpus, mem_kib)), 48);
+    }
+    // DENY: a smaller generic host (fewer CPUs, less memory, either one short, or unreadable as 0) keeps 32
+    for (cpus, mem_kib) in [
+        (72, 576 * gib),
+        (64, 512 * gib),
+        (95, 768 * gib),
+        (96, BIG_HOST_MIN_MEM_KIB - 1),
+        (0, 0),
+        (96, 0),
+        (0, 768 * gib),
+    ] {
+        assert!(!host_is_big(cpus, mem_kib), "{cpus} CPUs, {mem_kib} KiB");
+        assert_eq!(exec_sessions_default(true, host_is_big(cpus, mem_kib)), 32);
+    }
+    // DENY: the card's build never takes 48, however big the host reads
+    assert_eq!(exec_sessions_default(false, true), 32);
+    assert_eq!(exec_sessions_default(false, false), 32);
+    // the default never exceeds the build's ceiling (the bed key's range)
+    assert!(default_exec_sessions() <= MAX_EXEC_SESSIONS);
+    assert!(matches!(default_exec_sessions(), 32 | 48));
+    if !GENERIC_HOST {
+        assert_eq!(default_exec_sessions(), 32);
     }
 }

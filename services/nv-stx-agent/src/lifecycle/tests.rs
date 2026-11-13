@@ -250,7 +250,11 @@ fn the_shipped_default_preset_admits_fsp01_and_refuses_another_card_or_a_changed
     let selected = load(&p).unwrap().config.resources.preset;
     let _ = std::fs::remove_file(p);
     assert_eq!(selected.to_string(), "empty-core@2");
-    let bom = super::preset::resolve(&share, &selected).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    let resolved =
+        super::preset::resolve(&share, &selected).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    // the shipped default carries no budget: unbudgeted, never a fit, and no node fact is read for it
+    assert!(!resolved.preset.is_budgeted());
+    let bom = resolved.bom;
     // the independent oracle: the committed evidence record, never the shipped copy
     assert_eq!(bom, fsp01_bom());
     let digest = "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a";

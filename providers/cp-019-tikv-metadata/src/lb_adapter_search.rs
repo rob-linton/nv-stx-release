@@ -269,6 +269,9 @@ where
         match &req.op {
             BrokerOp::Search(search) => self.search(&req, search).await.map(BrokerAnswer::Page),
             BrokerOp::ListIndexes(l) => self.list_indexes(&req, l).await.map(BrokerAnswer::Indexes),
+            BrokerOp::CountVersions(c) => {
+                self.count_versions(&req, c).await.map(BrokerAnswer::Counts)
+            }
         }
     }
 
@@ -329,6 +332,7 @@ where
                 &req.principal,
                 BucketSel::Name(&s.bucket, name_key),
                 &authority,
+                "s3:ListBucket",
             )
             .await
             .inspect_err(|e| {
@@ -520,7 +524,8 @@ where
     /// Step 5's admission, in the search's own snapshot: stripe 0, the principal's membership, the bucket and the
     /// `s3:ListBucket` decision. Every refusal is the one concealed answer. The list of a bucket's indexes is admitted
     /// by the same function (its bucket by ID, read after the membership as a name is), so both answer a denied,
-    /// foreign or absent bucket alike.
+    /// foreign or absent bucket alike. `action` is the decision's bucket action: `s3:ListBucket` for both of those, and
+    /// `s3:ListBucketVersions` for a bucket's version counts (S4.2 C1).
     pub(super) async fn admit<Q: PolicySnapshot>(
         &self,
         snap: &mut Q,
@@ -528,6 +533,7 @@ where
         principal: &PrincipalId,
         bucket: BucketSel<'_>,
         authority: &super::NamespaceAuthorityStandIn,
+        action: &'static str,
     ) -> Result<Admitted, NvStxError> {
         // SEAM-03 INV-MD-16: NsPolicy stripe 0 is structural; a namespace without it is not served (concealed)
         let Some(stripe0) = stripe_generation(
@@ -570,7 +576,7 @@ where
             BucketSel::Name(name, name_key) => {
                 read_bucket(snap, scope, name.as_str().as_bytes(), name_key)
                     .await?
-                    .map(|(bucket, policy, _versioning)| (bucket, policy))
+                    .map(|(bucket, policy, _versioning, _folders_ever)| (bucket, policy))
             }
             BucketSel::Id(id) => read_bucket_by_id(snap, scope, id).await?,
         };
@@ -595,7 +601,7 @@ where
             );
             error(auz::AUZ_EVALUATOR_UNAVAILABLE)
         })?;
-        let action = ActionId::from_str("s3:ListBucket").map_err(|_| error(err::ERR_INTERNAL))?;
+        let action = ActionId::from_str(action).map_err(|_| error(err::ERR_INTERNAL))?;
         let policy_generation = nv_stx_types::generation::PolicyGeneration::new(stripe0.get())
             .ok_or_else(|| error(md::MD_VALUE_MALFORMED))?;
         let snapshot = AuthzSnapshot {

@@ -109,6 +109,10 @@
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
 //!   failure after the request was built (a non-2xx answer, a lost answer at 12, no connection at 13) ends with one
 //!   stderr line naming the key and the replay command; a success prints nothing more, so stdout stays the body.
+//! - `trust update ... --timestamp <envelope.dsse.json>` (finding F3 of #2150): the trust-root-signed timestamp
+//!   envelope the policy's `freshness` block came from, its exact bytes as unpadded base64url in
+//!   `X-Nv-Stx-Trust-Timestamp` (read once, a regular file whose encoding fits the 16 KiB header bound). The node needs
+//!   it whenever `freshness` changes and binds the key to it, so a replay names it too.
 //! - `trust update ... --retry` (WP-D1-14; a bare flag, only on `trust update`): per SEAM-20 §3.10 (management mutation
 //!   lost response) and §3.12 profile `cli.mutation`, at most 3 attempts, each on its own verified connection with the
 //!   SAME key and the SAME body (the file is read once). It retries a transport failure (sent or not), a problem whose
@@ -206,8 +210,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
+     bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      trust show\n          \
-     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
+     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
      operations show <op_id> [--wait[=<seconds>]]   (poll until terminal; default 300 s, 1..=3600; a timeout exits 17)\n          \
@@ -230,7 +235,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
      console trust show   (--authority console)\n          \
-     console trust set --file <policy.json> --if-match <generation>   (--authority console)\n          \
+     console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
@@ -309,6 +314,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("me show", "me.get"),
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
+    ("bucket versions", "namespaces.buckets.version_counts.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -539,6 +545,14 @@ pub(crate) enum Command {
         namespace: String,
         bucket_id: String,
     },
+    /// `bucket versions --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 C2; SEAM-03 §3.7
+    /// `count_bucket_versions`): `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts?tenant_id=<id>`,
+    /// each a checked SEAM-02 ID text. The table is BUCKET SNAPSHOT-TS VERSIONS DELETE-MARKERS.
+    BucketVersions {
+        tenant: String,
+        namespace: String,
+        bucket_id: String,
+    },
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
@@ -550,6 +564,9 @@ pub(crate) enum Command {
         key: Option<String>,
         /// `--retry` (WP-D1-14): replay a retryable failure under the same key, [`idem::CLI_MUTATION`]'s attempts.
         retry: bool,
+        /// `--timestamp <envelope.dsse.json>` (F3 of #2150): the trust timestamp envelope sent in
+        /// `X-Nv-Stx-Trust-Timestamp`, which a changed `freshness` block needs.
+        timestamp: Option<PathBuf>,
     },
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
@@ -1215,6 +1232,13 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         } => Some(nv_stx_mgmt_api::indexes::indexes_target(
             namespace, bucket_id, tenant,
         )),
+        Command::BucketVersions {
+            tenant,
+            namespace,
+            bucket_id,
+        } => Some(nv_stx_mgmt_api::version_counts::version_counts_target(
+            namespace, bucket_id, tenant,
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -1302,6 +1326,35 @@ fn columns<const N: usize>(header: [String; N], rows: impl Iterator<Item = [Stri
         s.push('\n');
     }
     s
+}
+
+/// The `bucket versions` table: BUCKET SNAPSHOT-TS VERSIONS DELETE-MARKERS, one row; `None` when the body is not a
+/// version count, and the raw body is printed instead.
+pub(crate) fn versions_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::version_counts::VersionCountsView =
+        serde_json::from_slice(body).ok()?;
+    let rows = [
+        [
+            "BUCKET".to_owned(),
+            "SNAPSHOT-TS".to_owned(),
+            "VERSIONS".to_owned(),
+            "DELETE-MARKERS".to_owned(),
+        ],
+        [v.bucket_id, v.snapshot_ts, v.versions, v.delete_markers],
+    ];
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
 }
 
 /// The `index list` table: FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER, one row per index (`-` for no
@@ -1510,6 +1563,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut file, mut if_match, mut key) = (None, None, None);
     // WP-D1-14: `trust update`'s `--retry`, a bare flag
     let mut retry = false;
+    // F3 of #2150: `trust update`'s trust timestamp envelope file
+    let mut timestamp = None;
     let mut node_flag = None;
     // S6m-R8: `system audit list`'s own options (G1-R4: and `system logs list`'s, with --min-level)
     let (mut page_size, mut cursor) = (None, None);
@@ -1588,6 +1643,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--file" => &mut file,
             "--if-match" => &mut if_match,
             "--idempotency-key" => &mut key,
+            "--timestamp" => &mut timestamp,
             "--node" => &mut node_flag,
             "--page-size" => &mut page_size,
             "--cursor" => &mut cursor,
@@ -1678,6 +1734,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
+    if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update"]) {
+        return Err("--timestamp belongs to `trust update` only".to_owned());
+    }
     let command = match (words.as_slice(), resume) {
         // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
         (["system", "observability", "validate"], None) => {
@@ -1726,6 +1785,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 if_match,
                 key,
                 retry,
+                timestamp: timestamp.map(PathBuf::from),
             }
         }
         (["health", "show"], None) => Command::HealthShow,
@@ -1848,6 +1908,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             BucketId::parse_text(b)
                 .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
             Command::IndexList {
+                tenant: t.to_owned(),
+                namespace: n.to_owned(),
+                bucket_id: b.to_owned(),
+            }
+        }
+        (["bucket", "versions"], None) => {
+            // as `index list`: the bucket by its ID, never resolved here
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket_id) else {
+                return Err(
+                    "bucket versions needs --tenant, --namespace and --bucket-id".to_owned(),
+                );
+            };
+            // each value goes into the request target: only checked text, never percent-encoded
+            TenantId::parse_text(t)
+                .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+            Command::BucketVersions {
                 tenant: t.to_owned(),
                 namespace: n.to_owned(),
                 bucket_id: b.to_owned(),
@@ -2005,7 +2085,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
-                 `index list --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
@@ -2034,9 +2115,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
     if (tenant.is_some() || namespace.is_some())
-        && !matches!(command, Command::Search(_) | Command::IndexList { .. })
+        && !matches!(
+            command,
+            Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
+        )
     {
-        return Err("--tenant and --namespace belong to `search` and `index list` only".to_owned());
+        return Err(
+            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only"
+                .to_owned(),
+        );
     }
     if (bucket.is_some()
         || prefix.is_some()
@@ -2052,8 +2139,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
-    if bucket_id.is_some() && !matches!(command, Command::IndexList { .. }) {
-        return Err("--bucket-id belongs to `index list` only".to_owned());
+    if bucket_id.is_some()
+        && !matches!(
+            command,
+            Command::IndexList { .. } | Command::BucketVersions { .. }
+        )
+    {
+        return Err("--bucket-id belongs to `index list` and `bucket versions` only".to_owned());
     }
     if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
         return Err("--subject and --key-file belong to `login` only".to_owned());
@@ -2886,11 +2978,20 @@ pub(crate) fn run_paced(
             if_match,
             key,
             retry,
+            timestamp,
         } => {
             payload = match std::fs::read(file) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            // F3 of #2150: the envelope's exact bytes as unpadded base64url, read once for every attempt
+            let ts = match timestamp.as_deref().map(read_trust_timestamp).transpose() {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
                     return EXIT_USAGE;
                 }
             };
@@ -2904,19 +3005,28 @@ pub(crate) fn run_paced(
             };
             // WP-D1-14: `--retry` replays a retryable failure under this same key; without it, the one exchange below
             if *retry {
-                return match client.trust_update_head(*if_match, &key, payload.len()) {
-                    Ok(req) => {
-                        trust_update_retrying(r, pin, &req, &payload, *if_match, &key, out, err)
-                    }
+                return match client.trust_update_head(*if_match, &key, ts.as_deref(), payload.len())
+                {
+                    Ok(req) => trust_update_retrying(
+                        r,
+                        pin,
+                        &req,
+                        &payload,
+                        *if_match,
+                        &key,
+                        ts.is_some(),
+                        out,
+                        err,
+                    ),
                     Err(e) => {
                         let _ = writeln!(err, "nv-stxctl: {}", request_error(e, &host));
                         EXIT_USAGE
                     }
                 };
             }
-            replay = Some(replay_line(&key, *if_match));
+            replay = Some(replay_line(&key, *if_match, ts.is_some()));
             (
-                client.trust_update_head(*if_match, &key, payload.len()),
+                client.trust_update_head(*if_match, &key, ts.as_deref(), payload.len()),
                 true,
             )
         }
@@ -3166,6 +3276,7 @@ pub(crate) fn run_paced(
                     Command::MeShow => me_table(&body),
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
+                    Command::BucketVersions { .. } => versions_table(&body),
                     _ => None,
                 })
                 .flatten();
@@ -3309,12 +3420,46 @@ pub(crate) fn account_create_replay_line(key: &str, login: &str, roles: &[String
     )
 }
 
+/// `trust update --timestamp <path>` (F3 of #2150): the regular file's exact bytes (the trust timestamp envelope, as
+/// `tools/signing/nvx-sign.py` writes it) as the unpadded base64url `X-Nv-Stx-Trust-Timestamp` value, at most
+/// [`nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES`] long. The CLI checks no more: the node verifies it.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn read_trust_timestamp(p: &Path) -> Result<String, String> {
+    use nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES as MAX;
+    // the largest raw envelope whose base64url form fits the header bound
+    let raw_max = u64::try_from(MAX / 4 * 3).unwrap_or(u64::MAX);
+    let f = std::fs::File::open(p).map_err(|e| format!("--timestamp: {}", e.kind()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("--timestamp: {}", e.kind()))?;
+    if !meta.is_file() {
+        return Err("--timestamp is not a regular file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    f.take(raw_max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("--timestamp: {}", e.kind()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > raw_max {
+        return Err(format!("--timestamp is over {raw_max} bytes"));
+    }
+    Ok(nv_stx_mgmt_api::recovery::b64url_encode(&bytes))
+}
+
 /// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the
-/// same file and generation under the same `key`. A fixed form: the file's path and bytes are never echoed.
-pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
+/// same file and generation (and timestamp, when one was sent) under the same `key`. A fixed form: the files' paths
+/// and bytes are never echoed.
+pub(crate) fn replay_line(key: &str, if_match: u64, timestamp: bool) -> String {
+    // F3 of #2150: the key binds the timestamp envelope too, so a replay names it
+    let ts = if timestamp {
+        " --timestamp <same envelope.dsse.json>"
+    } else {
+        ""
+    };
     format!(
-        "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
-         --idempotency-key {key})"
+        "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match}\
+         {ts} --idempotency-key {key})"
     )
 }
 
@@ -3344,6 +3489,7 @@ fn trust_update_retrying(
     payload: &[u8],
     if_match: u64,
     key: &str,
+    timestamp: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
@@ -3375,7 +3521,7 @@ fn trust_update_retrying(
         }
         let unknown =
             exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL);
-        let mut line = replay_line(key, if_match);
+        let mut line = replay_line(key, if_match, timestamp);
         if exhausted {
             line.push_str(&format!(" after {attempts} attempts"));
         }

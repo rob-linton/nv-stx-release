@@ -296,6 +296,7 @@ fn q90_the_start_settles_the_crashed_processs_row_at_the_next_epoch() {
         buckets: vec![vec![7; 16]],
         epoch: 3,
         seen: 0,
+        features: 0,
     };
     let port = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (stale.clone(), 9));
@@ -337,6 +338,7 @@ fn q90_a_row_another_process_moved_is_never_overwritten_blind() {
         buckets: vec![vec![9; 16]],
         epoch: 8,
         seen: 0,
+        features: 0,
     };
     port.0
         .lock()
@@ -405,6 +407,7 @@ fn q90_a_failed_settle_is_retried_by_the_ticks() {
         buckets: vec![vec![7; 16]],
         epoch: 3,
         seen: 0,
+        features: 0,
     };
     let port = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (stale.clone(), 9));
@@ -503,6 +506,7 @@ fn q90_a_namespace_read_that_cannot_be_whole_fails_the_barrier_closed() {
                 buckets: vec![vec![1; 16]],
                 epoch: 1,
                 seen: 0,
+                features: 0,
             }],
         );
     }));
@@ -610,6 +614,7 @@ fn e4c_a_pool_less_node_serves_only_when_its_own_rows_list_nothing() {
         buckets,
         epoch: 3,
         seen: 0,
+        features: 0,
     };
     let drained = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (row(vec![]), 4));
@@ -635,4 +640,144 @@ fn e4c_only_a_pool_less_node_of_a_multi_holder_bed_skips_the_replay() {
     assert!(!pool_less_start(false, 0));
     assert!(!pool_less_start(true, 2));
     assert!(!pool_less_start(true, 1));
+}
+
+/// q79 C8d (nv-stx's SEAM-05 ruling, conditions 1 and 3): the verdict of CP-017's cross-node barrier over one read of
+/// the rows. Pending: another node's row lists the bucket and has not settled past the read (`mark <= T_R`); a node
+/// absent from this start's holders (joined later) counts the same; a failed read is pending (fail closed); with no
+/// identity of its own, every listing row counts. Not pending: only this node's own row lists it (one storage node),
+/// another node's row settled past the read, or lists only other buckets.
+#[test]
+fn c8d_the_cross_node_reclaim_barrier_waits_on_any_other_nodes_unsettled_listing() {
+    use super::node_window::{ROW_PERIOD, remote_rows_hold, settled_wait};
+    let (own, peer, joined) = (
+        NodeId::from_bytes([0x0A; 16]).unwrap(),
+        NodeId::from_bytes([0x0B; 16]).unwrap(),
+        NodeId::from_bytes([0x0C; 16]).unwrap(),
+    );
+    let row = |n: NodeId, mark: u64, b: &[u8]| NodeWindow {
+        node: n.as_bytes().to_vec(),
+        s: mark,
+        mark,
+        buckets: b.iter().map(|x| bucket(*x).as_bytes().to_vec()).collect(),
+        ..NodeWindow::default()
+    };
+    let t_r = 100;
+    // pending: a peer's unsettled listing, a node that joined after the start, no identity of our own
+    assert!(remote_rows_hold(
+        &[row(peer, 90, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(remote_rows_hold(
+        &[row(own, 90, &[]), row(joined, 50, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(remote_rows_hold(
+        &[row(own, 90, &[1])],
+        None,
+        bucket(1),
+        t_r
+    ));
+    // not pending: own row only (one storage node), a peer settled past T_R on a later re-read, another bucket
+    assert!(!remote_rows_hold(
+        &[row(own, 90, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(!remote_rows_hold(
+        &[row(peer, 101, &[1])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(!remote_rows_hold(
+        &[row(peer, 90, &[2])],
+        Some(own),
+        bucket(1),
+        t_r
+    ));
+    assert!(!remote_rows_hold(&[], Some(own), bucket(1), t_r));
+
+    // review HIGH-1: every read's own snapshot is above every row it returns, so the verdict must judge re-reads
+    // against the FIRST read's T_R. A peer that settles past it on a re-read passes; one that never does is pending
+    // once the bound runs out; an unreadable first read or re-read is pending (fail closed).
+    let run = |reads: Vec<Result<(u64, Vec<NodeWindow>), NvStxError>>, bound: Duration| {
+        let reads = std::sync::Mutex::new(std::collections::VecDeque::from(reads));
+        let slept = std::sync::Mutex::new(Duration::ZERO);
+        let pending = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(settled_wait(
+                || {
+                    let next = reads.lock().unwrap().pop_front().expect("a scripted read");
+                    async move { next }
+                },
+                Some(own),
+                bucket(1),
+                bound,
+                |d| {
+                    *slept.lock().unwrap() += d;
+                    async {}
+                },
+            ));
+        (pending, *slept.lock().unwrap())
+    };
+    let bound = Duration::from_secs(3);
+    // each read's snapshot is above its rows: 100 > 90, then 200 > 150
+    let (pending, slept) = run(
+        vec![
+            Ok((100, vec![row(peer, 90, &[1])])),
+            Ok((200, vec![row(peer, 150, &[1])])),
+        ],
+        bound,
+    );
+    assert!(!pending, "a peer that settled past the first T_R passes");
+    assert_eq!(slept, ROW_PERIOD);
+    let rounds = (bound.as_millis() / ROW_PERIOD.as_millis()) as u64;
+    let never = (0..=rounds)
+        .map(|i| Ok((100 + i * 10, vec![row(peer, 90, &[1])])))
+        .collect();
+    let (pending, slept) = run(never, bound);
+    assert!(
+        pending,
+        "a peer that never settles past T_R is pending after the bound"
+    );
+    assert!(slept <= bound && slept + ROW_PERIOD > bound, "{slept:?}");
+    let failed = || Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+    assert!(run(vec![failed()], bound).0);
+    assert!(run(vec![Ok((100, vec![row(peer, 90, &[1])])), failed()], bound).0);
+    assert_eq!(
+        run(vec![Ok((100, vec![row(own, 90, &[1])]))], bound),
+        (false, Duration::ZERO)
+    );
+}
+
+/// q79 C8d (condition 3), pinned in the source (the start has no in-process harness): the start installs the barrier
+/// on every bed start, unconditionally (never behind the holder count), and before the reclaimer thread spawns.
+#[test]
+fn c8d_every_bed_start_installs_the_barrier_before_the_reclaimer() {
+    let src = include_str!("serve.rs");
+    let at = |needle: &str| {
+        src.find(needle)
+            .unwrap_or_else(|| panic!("{needle} not found"))
+    };
+    let install = at("let _ = self.reclaim.live().set_remote(remote);");
+    assert!(
+        install < at("        spawn_reclaimer(\n"),
+        "installed before the reclaimer spawns"
+    );
+    let before = &src[install.saturating_sub(400)..install];
+    assert!(
+        before.contains("#[cfg(feature = \"bed-config-source\")]\n        {\n            let own"),
+        "installed unconditionally in a bed build"
+    );
+    assert!(
+        !before.contains("window_source") && !before.contains("holder"),
+        "never behind the holder count"
+    );
 }

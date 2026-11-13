@@ -1961,6 +1961,73 @@ fn s22_5db1_allow_start_creates_a_missing_unit_directory() {
     assert_eq!(result(&b)["outcome"], "executed");
 }
 
+/// Provider upgrade (DCR-01 finding, XO ruling 13 Nov 2026): a Start whose service drop-in replaces a different one (an
+/// upgrade or reinstall: its `ExecStart=` names another release) restarts the service if it runs, after the socket
+/// start, so the running process cannot keep serving the old release.
+#[test]
+fn upgrade_start_with_a_changed_service_dropin_try_restarts_the_service() {
+    let b = bed();
+    let old = dropin(&b, SERVICE);
+    let d = old.parent().unwrap();
+    std::fs::create_dir_all(d).unwrap();
+    mode(d, 0o755);
+    let previous = "[Service]\nExecStart=/var/lib/nv-stx/releases/0000-the-previous-release/bin/nv-stx-cp-023-admin\n";
+    std::fs::write(&old, previous).unwrap();
+    mode(&old, 0o644);
+    put(&b, &start(&b));
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(
+        r.calls,
+        [
+            Call::DaemonReload,
+            Call::StartSocket(cp023()),
+            Call::TryRestartService(cp023())
+        ]
+    );
+    assert_eq!(
+        Call::TryRestartService(cp023()).argv(),
+        ["/usr/bin/systemctl", "try-restart", SERVICE]
+    );
+    let now = std::fs::read_to_string(&old).unwrap();
+    assert!(
+        now.contains(&exec_start_of(&b, &format!("bin/{EP}"))),
+        "{now}"
+    );
+    assert_eq!(result(&b)["outcome"], "executed");
+}
+
+/// A Start that rewrites the same service drop-in (a socket repair the agent re-issues) never restarts a running
+/// service; nor does the first Start, which has no drop-in to replace.
+#[test]
+fn start_with_an_unchanged_or_absent_service_dropin_never_restarts() {
+    let b = bed();
+    put(&b, &start(&b));
+    let mut first = rec(&b);
+    assert_eq!(run(&b, &mut first), Ok(Done::Executed));
+    assert_eq!(
+        first.calls,
+        [Call::DaemonReload, Call::StartSocket(cp023())]
+    );
+    let before = std::fs::read(dropin(&b, SERVICE)).unwrap();
+
+    let mut v = start(&b);
+    v["request_id"] = serde_json::json!("op_01h00000000000000000000003");
+    put_bytes(
+        &b,
+        "op_01h00000000000000000000003.json",
+        &serde_json::to_vec(&v).unwrap(),
+        0o600,
+    );
+    let mut again = rec(&b);
+    assert_eq!(run(&b, &mut again), Ok(Done::Executed));
+    assert_eq!(
+        again.calls,
+        [Call::DaemonReload, Call::StartSocket(cp023())]
+    );
+    assert_eq!(std::fs::read(dropin(&b, SERVICE)).unwrap(), before);
+}
+
 /// S2.2 5d-b-1 DENY: an existing component of the unit directory that is a symlink (even to a trusted directory) is
 /// refused and never followed: nothing is created through it and systemctl never runs.
 #[test]
@@ -1982,6 +2049,10 @@ fn s22_5db1_deny_a_unit_directory_component_that_is_a_symlink() {
         "a drop-in was written through the symlink"
     );
 }
+
+/// S1.4 (a): `install_unit` in this suite's card bed.
+#[path = "preset_dropin_tests.rs"]
+mod preset_dropin;
 
 /// S2.2 5d-b-1 DENY: an existing group-writable component, a parent or the unit directory itself, is refused.
 #[test]

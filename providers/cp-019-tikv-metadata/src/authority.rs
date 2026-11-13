@@ -23,9 +23,11 @@
 //!   fence with `LK_NAMESPACE_EPOCH_STALE`. `NoWriterLock` locks the WriterLock `0x12` key in `apply`'s one batch and
 //!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). `QuotaReservation` (SEAM-21 slice 2,
 //!   SEAM-05 G10) reads the bucket-scope QuotaReservation `0x60` record locked and refuses an absent one with
-//!   `ADM_RESERVATION_FENCED`. PolicyGuards, BindingGeneration, ProviderProfile and RecordLive need record bodies
-//!   SEAM-03 does not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted
-//!   silently.
+//!   `ADM_RESERVATION_FENCED`. `RecordLive` (§3.15, S4.2 task 4) finds the record's grouped RecordDirectory `0x22`
+//!   entry through its RecordOwner `0x2B` row, reads the entry locked and admits only a `Protected` entry at the
+//!   expected live generation (`record_live`); anything else is `MD_CONFLICT`.
+//!   PolicyGuards, BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are
+//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -50,11 +52,11 @@ use nv_stx_errors::{NvStxError, err, lk, md};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
-    AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_PLUGIN_BINDING, Guard, GuardedTxn,
-    HeadCondition, IndexDefinitionKey, MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority,
-    MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector, ObjectVersionKey,
-    OutboxEventKey, Record, RecordKey, ScanKey, ScanRows, ScopedRange, TxnOptions,
-    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
+    AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_OBJECT_VERSION, FAMILY_PLUGIN_BINDING,
+    Guard, GuardedTxn, HeadCondition, IndexDefinitionKey, MAX_OUTBOX_READ, MarkerPut, MdError,
+    MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
+    ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey, ScanRows, ScopedRange,
+    TxnOptions, VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
     check_outbox_run, check_scan_limit, check_withdrawal, conflict, feed_gap, heads_after_range,
     index_definitions_after_range, outbox_after_range, outbox_leading_gap,
 };
@@ -62,7 +64,9 @@ use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
-use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, check_caps};
+use nv_stx_metadata::records::binding_settings::{
+    BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
+};
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
@@ -75,6 +79,7 @@ use nv_stx_metadata::records::policy_state::{
 };
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, decode_object_head,
+    lineage_field_present,
 };
 use nv_stx_metadata::scope_gate::{ScopeGate, refuse_grant_scope};
 use nv_stx_metadata::value::{
@@ -83,7 +88,9 @@ use nv_stx_metadata::value::{
 use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
-use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
+#[cfg(any(test, feature = "test-doubles", feature = "bed-config-source"))]
+use tikv_client::Transaction;
+use tikv_client::{CheckLevel, TimestampExt, TransactionClient, TransactionOptions};
 
 /// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
 /// inside SEAM-03's 256 mutations, INV-MD-08).
@@ -951,6 +958,10 @@ pub(crate) fn fence_admits(
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
 }
 
+// `Guard::RecordLive`'s entry key and admission rule (SEAM-03 §3.15) are the metadata crate's, shared with its pin
+// transaction (`nv_stx_metadata::record_pins::pin_record`), so the guard and the pin decide alike
+pub(crate) use nv_stx_metadata::record_pins::{record_entry_key, record_live};
+
 /// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
 /// conditions of 9 November 2026): `released` admits (the tombstone keeps only the counter); `active` is
 /// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`; a `format_version`,
@@ -1071,6 +1082,17 @@ fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
     // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
     // refuses the record instead of running a binding without its settings (C2 condition 1)
     check_caps(&header.required_caps, has_settings)?;
+    // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
+    // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
+    let has_lineage = if header.family == FAMILY_OBJECT_VERSION
+        && header.schema_id
+            == <ObjectVersion as nv_stx_metadata::records::publication::Body>::SCHEMA_ID
+    {
+        Some(lineage_field_present(body)?)
+    } else {
+        None
+    };
+    check_lineage_caps(&header.required_caps, has_lineage)?;
     Ok(())
 }
 
@@ -1443,6 +1465,16 @@ impl PolicyStateStore for TikvAuthority {
         // SEAM-03 INV-MD-34 OD-MD-30: one snapshot at one timestamp; a Snapshot has no write, lock or commit API
         Ok(self.snapshot_at(None).await?.1)
     }
+
+    async fn count_versions_now(
+        &self,
+        ns: &nv_stx_types::NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<crate::count_versions::BucketVersionCount, MdError> {
+        self.counted_now(&ns.tenant, &ns.namespace, deadline, bucket)
+            .await
+    }
 }
 
 impl crate::read_snapshot::SnapshotSource for TikvAuthority {
@@ -1542,7 +1574,7 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
 /// name (§3.5; INV-MD-39): `md.binding-settings` (C2). A record requiring any other code is unreadable here, never
 /// stripped or downgraded.
-pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP];
+pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP];
 
 /// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
 #[cfg(feature = "bed-config-source")]
@@ -2628,6 +2660,7 @@ impl MetadataAuthority for TikvAuthority {
             content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
             committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
             user_metadata: nv_stx_metadata::authority::metadata_pairs(kind, &v.user_metadata),
+            lineage: v.lineage(),
             inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
@@ -2642,6 +2675,23 @@ impl MetadataAuthority for TikvAuthority {
             l.settled(*commit.as_bytes());
         }
     }
+}
+
+/// SEAM-05 OD-IO-05 (G2): the commits a policy writer's drain waits for when a commit's outcome is undetermined, until
+/// a reconcile settles each (`commit_settled`): every publication's own CommitId, one per marker, and nothing else.
+///
+/// A self-marked scope's commit with no marker (the NamespaceProfileAdmin `0xC0` append, the ClusterBootstrap latch)
+/// is never held (nv-stx5's SEAM-03 ruling (a), 13 November 2026): G2 stops an old-generation publication committing
+/// after a policy change, and such a commit is not one; its own create-only or version compare-and-set serialises it,
+/// and with no marker row nothing would ever settle it, so every later drain would wait to `MD_DEADLINE`. A
+/// self-marked scope must therefore never be a publication that reads a policy generation; if one ever is, it needs
+/// (b) instead: settle itself by a fresh read of its key and `commit_settled`, never this exclusion.
+// SEAM-03 INV-MD-60: only a marker-reconciled commit is held for the drain; an unmarked one would never be settled
+pub(crate) fn drain_held(markers: &[MarkerPut], _self_marked: Option<&CommitId>) -> Vec<[u8; 16]> {
+    markers
+        .iter()
+        .map(|m| *m.key().commit().as_bytes())
+        .collect()
 }
 
 fn not_found() -> MdError {
@@ -3321,6 +3371,34 @@ impl GuardedTxn for TikvTxn<'_> {
                 self.absent.push(k);
                 Ok(())
             }
+            Guard::RecordLive {
+                record,
+                live_generation,
+            } => {
+                // SEAM-03 INV-MD-16: since D37 K2 the RecordDirectory 0x22 entry (§3.15, S4.2 task 4 slice 1) is grouped
+                // under its object, so the record's RecordOwner 0x2B intent row (written before the entry and never
+                // deleted) names the group; a snapshot read, as the row never changes once written
+                let owner = self
+                    .read::<nv_stx_metadata::records::record_directory::RecordOwner>(
+                        &nv_stx_metadata::authority::RecordOwnerKey { record },
+                        false,
+                    )
+                    .await?;
+                let Some(owner) = owner else {
+                    // no such record in this namespace: the writer loses the race and creates a fresh record
+                    return Err(conflict());
+                };
+                let key = record_entry_key(&owner.record, record)?;
+                // SEAM-03 INV-MD-16: the entry is read locked, so it enters the write set while both are open. A pin
+                // must also write the entry (pin_count_hint + 1, §3.15): only that write makes a retire that starts
+                // after the pin commit see it
+                let entry = self
+                    .read::<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>(
+                        &key, true,
+                    )
+                    .await?;
+                record_live(entry.as_ref().map(|e| &e.record), live_generation)
+            }
             _ => Err(unsupported()),
         }
     }
@@ -3673,15 +3751,12 @@ impl GuardedTxn for TikvTxn<'_> {
             }),
             Err(e) => {
                 let mapped = map_client_error(e, commit_id.as_ref());
-                if let (tikv_client::Error::UndeterminedError(_), Some(a), Some(id)) =
-                    (e, &self._active, commit_id.as_ref())
-                {
+                if let (tikv_client::Error::UndeterminedError(_), Some(a)) = (e, &self._active) {
                     // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
                     // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it. S6.28 L1:
                     // so does every other member of a group, each until its own reconcile
-                    a.undetermined(*id.as_bytes());
-                    for m in markers.iter().skip(1) {
-                        a.undetermined(*m.key().commit().as_bytes());
+                    for c in drain_held(&markers, self.scope.self_marked_commit()) {
+                        a.undetermined(c);
                     }
                 }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
@@ -3741,6 +3816,38 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
                 (Vec::<u8>::from(k), v)
             })
             .collect())
+    }
+
+    async fn current_namespace_profile(
+        &mut self,
+    ) -> Result<
+        Option<nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile>,
+        MdError,
+    > {
+        use nv_stx_metadata::authority::{NamespaceSecurityProfileKey, ScanKey as _};
+        use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
+        // KMS slice 2e (nv-stx5 condition 4): one reverse scan of limit 1 over this transaction's own 0xC0 range, at the
+        // transaction's start timestamp, the same snapshot as the create's other reads. A snapshot read is enough: a
+        // later profile append never changes a bucket already created (SEAM-02 §3.9, never retroactive)
+        // S6.25 (F) D3: a range read of 0xC0, which the gate admits only to unrestricted scopes and (KMS 2e (ii-a1)) the
+        // NamespaceProfileAdmin grant scope; every other grant scope is refused, as before
+        self.gate
+            .scan(nv_stx_metadata::authority::FAMILY_NAMESPACE_SECURITY_PROFILE)?;
+        let r = nv_stx_metadata::authority::namespace_security_profile_range(&self.scope)?;
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(p) = pairs.next() else {
+            return Ok(None);
+        };
+        let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+        let k = Vec::<u8>::from(k);
+        // SEAM-03 INV-MD-05: the §3.5 owner check, and R9 (the body's version equal to its key's), fail closed
+        let body = decode::<NamespaceSecurityProfile>(&self.scope, &k, &v)?.record;
+        NamespaceSecurityProfileKey::decode_under(&self.scope, &k)?;
+        Ok(Some(body))
     }
 }
 

@@ -210,7 +210,7 @@ pub fn dev_package_from_dist(
         .get(..12)
         .ok_or_else(|| AssembleError::Record("source.revision shorter than 12".into()))?;
     let entry_path = format!("bin/{artifact}");
-    let manifest_value = json!({
+    let mut manifest_value = json!({
         "schema": "nv-stx.artifact.v1",
         "artifact_kind": o.artifact_kind,
         "name": package,
@@ -248,6 +248,25 @@ pub fn dev_package_from_dist(
         "security_version": o.security_version,
         "total_size_bytes": 0
     });
+    // Per SEAM-19 §3.28, the manifest's `target.deployment_profile` is the build record's (absent in both = `bluefield`),
+    // which the verifier requires equal at step 4 (`build record deployment_profile differs from the manifest`); a
+    // generic-host record therefore packs a generic-host artifact, as `xtask package-core` does for the core
+    match rec.get("deployment_profile") {
+        None => {}
+        Some(Value::String(p)) => {
+            if let Some(t) = manifest_value
+                .get_mut("target")
+                .and_then(Value::as_object_mut)
+            {
+                t.insert("deployment_profile".to_owned(), json!(p));
+            }
+        }
+        Some(_) => {
+            return Err(AssembleError::Record(
+                "deployment_profile is not a string".into(),
+            ));
+        }
+    }
     let manifest: ArtifactManifest = serde_json::from_value(manifest_value)
         .map_err(|e| AssembleError::Manifest(e.to_string()))?;
     let files = vec![

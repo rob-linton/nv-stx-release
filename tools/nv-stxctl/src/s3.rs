@@ -415,6 +415,17 @@ pub(crate) struct Answer {
     pub(crate) status: u16,
     pub(crate) error_code: Option<String>,
     pub(crate) body: Vec<u8>,
+    /// (S4.7 folder security) Every header line, the name lowercased and the value trimmed, in order.
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+impl Answer {
+    /// The one value of header `name` (lowercase); `None` when it is absent or repeated.
+    pub(crate) fn one_header(&self, name: &str) -> Option<&str> {
+        let mut it = self.headers.iter().filter(|(n, _)| n == name);
+        let (_, v) = it.next()?;
+        it.next().is_none().then_some(v.as_str())
+    }
 }
 
 /// One request over a new connection to `host:port`, verified by `cfg` for `sni`; the handshake completes before
@@ -481,8 +492,10 @@ pub(crate) fn parse_response(resp: &[u8]) -> Option<Answer> {
         .filter(|_| status_line.starts_with("HTTP/1."))?;
     let mut body = resp.get(at.saturating_add(4)..)?.to_vec();
     let mut error_code = None;
+    let mut headers = Vec::new();
     for line in lines {
         let (n, v) = line.split_once(':')?;
+        headers.push((n.to_ascii_lowercase(), v.trim().to_owned()));
         if n.eq_ignore_ascii_case("x-nv-stx-error-code") {
             error_code = Some(v.trim().to_owned());
         } else if n.eq_ignore_ascii_case("content-length") {
@@ -494,6 +507,7 @@ pub(crate) fn parse_response(resp: &[u8]) -> Option<Answer> {
         status,
         error_code,
         body,
+        headers,
     })
 }
 
@@ -668,6 +682,9 @@ pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> 
 
 /// S4.7: `s3 identity-mappings set|show|delete|list`, on this module's client.
 pub(crate) mod identity;
+
+/// S4.7 (WP-D3-07): `s3 folder-security put|get|delete`, on this module's client.
+pub(crate) mod folder;
 
 #[cfg(test)]
 mod tests;

@@ -9,7 +9,13 @@
 //!
 //! ```text
 //! nv-stx-verifier serve --dir DEV_ROOT_DIR --node NODE_ID --listen IP[:PORT] --associations FILE [--run-file FILE]
+//!     [--member-key FILE] [--time-source host|none] [--heartbeat-ms N] [--device-ttl-ms N] [--service-ttl-ms N]
 //! ```
+//!
+//! `--device-ttl-ms` and `--service-ttl-ms` (each 1000..=259200000, default 72 h; WP-D3-17 L2a, operator ruling q122:
+//! the set is `nv_stx_identity::decision::ttl`) are a device and a service decision's validity: a test run's short
+//! decisions make the agent's renewal observable (WP-D3-17 L1, L2a). A service decision is also never valid past its
+//! device decision or its leaf (INV-ID-09).
 //!
 //! * **Identity.** `--dir` is a WP-D0-08 development root ([`DevRoot::load`]). At start the verifier draws a fresh
 //!   P-256 key and has the root issue its `svc` leaf of role `verifier` for `--node`, the node it runs on. The root, not
@@ -24,8 +30,8 @@
 //!   `SubmitEvidence` takes the challenge (single use), hands the bundle to a fresh keyless `worker` child, and signs
 //!   the device decision only through `AdmissionSigner`, whose guard refuses the verifier's own node and any verdict
 //!   that is not this member's worker's. No request field carries a verdict.
-//! * **Keys.** The leaf key and the member's decision-signing key are drawn at start and held only in this process's
-//!   memory; the worker never sees either. `--run-file` (written after the bind) publishes the bound address, the
+//! * **Keys.** The leaf key is drawn at start and the member's decision-signing key is drawn at start or read from
+//!   `--member-key`; both are held only in this process's memory, and the worker never sees either. `--run-file` (written after the bind) publishes the bound address, the
 //!   member ID and the member public key a consumer verifies decisions with.
 //! * **Time.** The system clock, as the bed does (development trust domain only; SEAM-06 trusted time is owed).
 //!
@@ -36,8 +42,19 @@
 //!   possession, which the keyless worker checks and the development root checks again before it issues the leaf.
 //!   The service decision binds the leaf's key and serial and is signed only through `AdmissionSigner::sign_service`.
 //!
-//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), the revocation feed,
-//! qualified services and hardware formats.
+//! * **The feed on an `MK` session** (S4.17, XO rulings of 13 November 2026). An `MK` session may also call the two
+//!   feed reads (`mk_feed_method`, an exact allowlist), and only while its node is associated and unrevoked
+//!   (`mk_associated`): the node is in `--associations` (the pin the handshake already enforced) and no entry of this
+//!   member's feed revokes it, by node (at the association's `MK` key epoch) or by its device lineage
+//!   (`device_lineage`, derived from the trust domain, the node and the key epoch, so every member names the same
+//!   lineage with no per-member record). A revoked node is `ID_ROLE_MISMATCH`, as is every other method. The feed
+//!   itself is integrity-protected by the member's signature. An open watch is not re-judged.
+//! * **Member key.** `--member-key FILE` keeps the decision- and feed-signing key across restarts (PKCS#8, created
+//!   0600 when absent, refused unless owned by this process and private), so a bundle naming the member stays valid;
+//!   without it the key is drawn at start. The member ID is derived from the public key either way.
+//!
+//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), qualified services and
+//! hardware formats.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -46,6 +63,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
@@ -53,6 +71,7 @@ use aws_lc_rs::signature::{
 use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::dev_root::{DevRoot, DevRootError, dev_cluster, pop_message};
 use nv_stx_identity::decision::signer::AdmissionSigner;
+use nv_stx_identity::decision::ttl;
 use nv_stx_identity::decision::{
     AdmissionDecision, DecisionCommon, DecisionKind, DecisionMode, MemberKey, NamespaceScope,
     SelfApprovalGuard, Separation, ServiceScope, ServiceTerms, VerifyContext, verify_decision,
@@ -111,8 +130,6 @@ const CHALLENGE_BURST: usize = 6;
 const CHALLENGE_WINDOW_MS: u64 = 60_000;
 /// SEAM-13 §3.25 `identity.verifier.queue_max_count`: challenges held at once.
 const CHALLENGE_CAPACITY: usize = 512;
-/// A development device decision's validity.
-const DEVICE_DECISION_TTL_MS: u64 = 86_400_000;
 /// SEAM-13 §3.17 `WatchRevocations`: the default heartbeat interval (15 s), and the bounds `--heartbeat-ms` takes.
 const HEARTBEAT_MS: u64 = 15_000;
 const HEARTBEAT_MS_MIN: u64 = 100;
@@ -130,8 +147,11 @@ pub(crate) struct ServeArgs {
     listen: SocketAddr,
     associations: PathBuf,
     run_file: Option<PathBuf>,
+    member_key: Option<PathBuf>,
     time: TimeSource,
     heartbeat: Duration,
+    device_ttl_ms: u64,
+    service_ttl_ms: u64,
 }
 
 /// Where the verifier's challenge and decision times come from (SEAM-13 §6.1 `ID_TIME_UNTRUSTED`, CT-ID-37).
@@ -175,8 +195,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             "--listen",
             "--associations",
             "--run-file",
+            "--member-key",
             "--time-source",
             "--heartbeat-ms",
+            "--device-ttl-ms",
+            "--service-ttl-ms",
         ]
         .contains(&k.as_str())
         {
@@ -210,16 +233,39 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                 format!("--heartbeat-ms {v}: not {HEARTBEAT_MS_MIN}..={HEARTBEAT_MS_MAX}")
             })?,
     };
+    let ttl = |flag: &str, default: u64, min: u64, max: u64| match kv.get(flag) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| format!("{flag} {v}: not {min}..={max}")),
+    };
+    let device_ttl_ms = ttl(
+        "--device-ttl-ms",
+        ttl::DEVICE_TTL_DEFAULT_MS,
+        ttl::DEVICE_TTL_MIN_MS,
+        ttl::DEVICE_TTL_MAX_MS,
+    )?;
+    let service_ttl_ms = ttl(
+        "--service-ttl-ms",
+        ttl::SERVICE_TTL_DEFAULT_MS,
+        ttl::SERVICE_TTL_MIN_MS,
+        ttl::SERVICE_TTL_MAX_MS,
+    )?;
     Ok(ServeArgs {
         dir: PathBuf::from(need("--dir")?),
         node: NodeId::parse_text(need("--node")?).map_err(|_| "--node: not a NodeId".to_owned())?,
         listen,
         associations: PathBuf::from(need("--associations")?),
         run_file: kv.get("--run-file").map(PathBuf::from),
+        member_key: kv.get("--member-key").map(PathBuf::from),
         time: kv
             .get("--time-source")
             .map_or(Ok(TimeSource::Host), |s| TimeSource::parse(s))?,
         heartbeat: Duration::from_millis(heartbeat),
+        device_ttl_ms,
+        service_ttl_ms,
     })
 }
 
@@ -317,6 +363,10 @@ struct State {
     /// Woken after every feed append, for `WatchRevocations`.
     feed_changed: Notify,
     heartbeat: Duration,
+    /// A device decision's validity (`--device-ttl-ms`, default 72 h).
+    device_ttl_ms: u64,
+    /// A service decision's longest validity (`--service-ttl-ms`, default 72 h).
+    service_ttl_ms: u64,
     /// The feed's `cluster_id`: the development cluster of this verifier's node (each development card is its own
     /// cluster, OD-ID-17 Q4, so the trust domain's one feed names the verifier's).
     feed_cluster: [u8; 16],
@@ -327,6 +377,59 @@ struct State {
     admitted: Mutex<HashMap<([u8; 16], u16), Admitted>>,
 }
 
+/// S4.17 (XO rulings, 13 November 2026): the methods an `MK` session may call beyond `OpenChallenge` and
+/// `SubmitEvidence`, an exact allowlist: the two revocation-feed reads, and only for an associated, unrevoked node
+/// ([`mk_associated`]). Every other method stays `ID_ROLE_MISMATCH` on an `MK` session.
+fn mk_feed_method(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::GetRevocationSnapshot(_) | Message::WatchRevocations(_)
+    )
+}
+
+/// The device lineage (SEAM-13 §3.10 key 3) of `node` under `MK` key epoch `key_epoch` in `trust_domain`: one per
+/// device, stable across renewals, new on an `MK` rotation (the epoch) or a domain change, and the same at every member
+/// (derived, never drawn), so the `MK` feed gate reads a lineage revocation from the shared association alone.
+fn device_lineage(trust_domain: &str, node: &[u8; 16], key_epoch: u64) -> [u8; 16] {
+    let mut c = digest::Context::new(&digest::SHA256);
+    c.update(b"nv-stx/dev-device-lineage/v1\0");
+    c.update(trust_domain.as_bytes());
+    c.update(&[0]);
+    c.update(node);
+    c.update(&key_epoch.to_be_bytes());
+    let d = c.finish();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(d.as_ref().get(..16).unwrap_or(&[1; 16]));
+    // an AdmissionId is never all zero (random16's rule)
+    if id == [0; 16] {
+        id[15] = 1;
+    }
+    id
+}
+
+/// Whether an `MK` session for `node` may read the feed: `node` is associated (its key epoch is in `epochs`, the
+/// `--associations` pin the handshake enforced) and no entry of `feed` revokes it, by node at that epoch or by its
+/// device lineage. No per-member admission state is consulted, so every member of a multi-voter feed answers alike.
+fn mk_associated(
+    trust_domain: &str,
+    epochs: &HashMap<[u8; 16], u64>,
+    feed: &FeedLog,
+    node: &[u8; 16],
+) -> bool {
+    // SEAM-13 INV-ID-44: an MK session reads the feed only for an administrator-associated node no feed entry revokes
+    epochs.get(node).is_some_and(|&epoch| {
+        !feed.revokes_node(node, epoch, &device_lineage(trust_domain, node, epoch))
+    })
+}
+
+/// [`mk_associated`] for `node` over `state`'s feed lock.
+fn mk_associated_now(state: &State, node: &[u8; 16]) -> bool {
+    state
+        .feed
+        .lock()
+        .is_ok_and(|f| mk_associated(&state.trust_domain, &state.epochs, &f, node))
+}
+
 /// A service decision as `RequestServiceAdmission` returned it, and what makes a retry the same request.
 struct Admitted {
     service_key: Vec<u8>,
@@ -334,7 +437,55 @@ struct Admitted {
     config_generation: u64,
     generation: u64,
     not_after_ms: u64,
+    /// Until when an identical request is a retry answered with this decision ([`retry_until`]).
+    retry_until_ms: u64,
     reply: ServiceAdmissionResponse,
+}
+
+/// Until when an identical request is a retry of the one that made a decision issued at `issued_at_ms` and valid until
+/// `not_after_ms` (review MED-4), so it gets that decision again: the first half of its lifetime. A renewal (the agent's,
+/// at 2/3, WP-D3-17 L2a) is past it and gets a new decision.
+fn retry_until(issued_at_ms: u64, not_after_ms: u64) -> u64 {
+    issued_at_ms.saturating_add(not_after_ms.saturating_sub(issued_at_ms) / 2)
+}
+
+/// A service decision's `not_after` (SEAM-13 INV-ID-09): `now_ms` + the service TTL, never past the device decision's
+/// `not_after` or the leaf's (`leaf_not_after_s`, seconds).
+fn service_not_after(
+    now_ms: u64,
+    ttl_ms: u64,
+    device_not_after_ms: u64,
+    leaf_not_after_s: u64,
+) -> u64 {
+    now_ms
+        .saturating_add(ttl_ms)
+        .min(device_not_after_ms)
+        .min(leaf_not_after_s.saturating_mul(1000))
+}
+
+/// WP-D3-17 L2a (the lead's ruling on the supersede finding): whether a new decision for a `(node, role)` whose remembered
+/// decision is `prev` supersedes the earlier ones (a `Service` feed entry below the new generation). Only a new key does:
+/// a renewal of the same key appends nothing, so a role (or a peer) still holding the previous decision is not refused
+/// before it adopts the renewal, and the previous decision runs out at its own not_after. With nothing remembered (the
+/// first admission, or after a restart: the memory is not journalled, OD-ID-03) nothing is superseded either; an older
+/// decision then runs out at its own not_after.
+fn supersedes(prev: Option<&Admitted>, service_key: &[u8]) -> bool {
+    prev.is_some_and(|a| a.service_key != service_key)
+}
+
+/// WP-D3-17 L2a: no service decision for a node the feed revokes at its `MK` key epoch, or in a device lineage it
+/// revokes (§3.10 key 3); `ID_ADMISSION_REVOKED`.
+fn service_admission_revoked(
+    feed: &FeedLog,
+    node: &[u8; 16],
+    key_epoch: u64,
+    lineage: &[u8; 16],
+) -> Result<(), IdCode> {
+    // SEAM-13 INV-ID-11: a revoked node or lineage gets no new service decision, so its held ones run out
+    if feed.revokes_node(node, key_epoch, lineage) {
+        return Err(IdCode::AdmissionRevoked);
+    }
+    Ok(())
 }
 
 /// The verifier's own `verifier` leaf from the development root, with its in-memory key.
@@ -363,6 +514,73 @@ fn issue_leaf(root: &DevRoot, host: &NodeId, rng: &SystemRandom) -> Result<Certi
     ))
     .map_err(|e| format!("leaf key: {e}"))?;
     Ok(CertifiedKey::new(vec![leaf.cert_der], signing))
+}
+
+/// The member ID a public key names: SHA-256 over a label and the key, its first 16 bytes (never all zero), so a member
+/// restarted with its `--member-key` is the same member a bundle lists.
+fn member_id_of(public: &[u8]) -> [u8; 16] {
+    let mut c = digest::Context::new(&digest::SHA256);
+    c.update(b"nv-stx/dev-verifier-member-id/v1\0");
+    c.update(public);
+    let d = c.finish();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(d.as_ref().get(..16).unwrap_or(&[1; 16]));
+    if id == [0; 16] {
+        id[15] = 1;
+    }
+    id
+}
+
+/// Upper bound on a member key file (a P-256 PKCS#8 document is about 140 bytes).
+const MEMBER_KEY_MAX: u64 = 4096;
+
+/// The member signing key at `path`: read when the file exists (a regular file, never a symlink, owned by this process
+/// and not readable by group or others), otherwise drawn and written there 0600 with `create_new` (a racing creator
+/// or a planted link fails the start).
+fn load_member_key(path: &Path, rng: &SystemRandom) -> Result<EcdsaKeyPair, String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let err = |what: &str| format!("member key {}: {what}", path.display());
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let doc = EcdsaKeyPair::generate_pkcs8(alg, rng).map_err(|_| err("generate"))?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| err(&e.to_string()))?;
+            f.write_all(doc.as_ref())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| err(&e.to_string()))?;
+            EcdsaKeyPair::from_pkcs8(alg, doc.as_ref()).map_err(|_| err("generated key"))
+        }
+        Err(e) => Err(err(&e.to_string())),
+        Ok(l) if !l.file_type().is_file() => Err(err("not a regular file")),
+        Ok(l) => {
+            let f = std::fs::File::open(path).map_err(|e| err(&e.to_string()))?;
+            let m = f.metadata().map_err(|e| err(&e.to_string()))?;
+            // the opened file is the one checked (no swap between the lstat and the open)
+            if (m.dev(), m.ino()) != (l.dev(), l.ino()) || !m.is_file() {
+                return Err(err("changed while opening"));
+            }
+            // SEAM-13 INV-ID-58: a private key file is used only when this process owns it, through the store's rule
+            nv_stx_identity::keystore::check_owned_by_process(&m)
+                .map_err(|e| err(&e.to_string()))?;
+            if m.mode() & 0o077 != 0 {
+                return Err(err("readable by group or others"));
+            }
+            let mut bytes = Vec::new();
+            f.take(MEMBER_KEY_MAX + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| err(&e.to_string()))?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MEMBER_KEY_MAX {
+                return Err(err("too large"));
+            }
+            EcdsaKeyPair::from_pkcs8(alg, &bytes).map_err(|_| err("not a P-256 PKCS#8 key"))
+        }
+    }
 }
 
 fn write_run_file(
@@ -412,10 +630,13 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
     );
     let tls =
         verifier_api_server_config(leaf, Arc::clone(&callers)).map_err(|e| format!("tls: {e}"))?;
-    let member_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
-        .map_err(|_| "member key".to_owned())?;
+    let member_key = match &args.member_key {
+        Some(p) => load_member_key(p, &rng)?,
+        None => EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+            .map_err(|_| "member key".to_owned())?,
+    };
     let member_public = member_key.public_key().as_ref().to_vec();
-    let member_id = random16(&rng)?;
+    let member_id = member_id_of(&member_public);
     let host = *args.node.as_bytes();
     let feed_cluster = *dev_cluster(&args.node)
         .map_err(|e| format!("feed cluster: {e}"))?
@@ -447,6 +668,8 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         feed: Mutex::new(feed),
         feed_changed: Notify::new(),
         heartbeat: args.heartbeat,
+        device_ttl_ms: args.device_ttl_ms,
+        service_ttl_ms: args.service_ttl_ms,
         feed_cluster,
         watches: Arc::new(Semaphore::new(MAX_WATCHES)),
         admitted: Mutex::new(HashMap::new()),
@@ -565,10 +788,19 @@ async fn connection(
             .await
             .map_err(|_| "body timeout")?
             .map_err(|_| "body read")?;
-        // SEAM-13 INV-ID-44: an MK session makes only OpenChallenge and SubmitEvidence; an agent-leaf session
+        // SEAM-13 INV-ID-44: an MK session makes OpenChallenge and SubmitEvidence, and (S4.17) the feed reads of
+        // mk_feed_method only while its node is associated and unrevoked (mk_associated); an agent-leaf session
         // RequestServiceAdmission (XO ruling (i)) and the feed; an lb, storage or kms leaf only the feed
         // (FEED_READER_ROLES). Every other pairing is ID_ROLE_MISMATCH.
-        let reply = match (decode_body(&header, &body), &caller.kind) {
+        let decoded = decode_body(&header, &body);
+        let feed_reader = match &caller.kind {
+            CallerKind::Agent | CallerKind::FeedReader => true,
+            CallerKind::Mk(_) => {
+                decoded.as_ref().is_ok_and(mk_feed_method)
+                    && mk_associated_now(&state, &caller.node)
+            }
+        };
+        let reply = match (decoded, &caller.kind) {
             (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_)) => {
                 open_challenge(&state, &caller, &r)
             }
@@ -578,11 +810,11 @@ async fn connection(
             (Ok(Message::ServiceAdmission(r)), CallerKind::Agent) => {
                 request_service_admission(Arc::clone(&state), &caller, r).await
             }
-            // §3.16/§3.17 task 2: the feed is served to `svc` identities only
-            (Ok(Message::GetRevocationSnapshot(_)), CallerKind::Agent | CallerKind::FeedReader) => {
+            // §3.16/§3.17 task 2: the feed is served to `svc` identities, and (S4.17) to an associated node's MK
+            (Ok(Message::GetRevocationSnapshot(_)), _) if feed_reader => {
                 revocation_snapshot(&state)
             }
-            (Ok(Message::WatchRevocations(w)), CallerKind::Agent | CallerKind::FeedReader) => {
+            (Ok(Message::WatchRevocations(w)), _) if feed_reader => {
                 // review MED-1: the session becomes the watch stream in the watch pool and gives its request slot
                 // back; with the watch pool full it is refused and stays a request session
                 match Arc::clone(&state.watches).try_acquire_owned() {
@@ -836,16 +1068,23 @@ async fn submit_evidence(
     let Ok(evidence_digest) = <[u8; 32]>::try_from(reply.evidence_digest.as_slice()) else {
         return refusal(IdCode::VerifierOverloaded);
     };
-    let (Ok(admission_id), Ok(node)) = (random16(&state.rng), NodeId::from_bytes(caller.node))
-    else {
+    let Ok(node) = NodeId::from_bytes(caller.node) else {
         return refusal(IdCode::VerifierOverloaded);
     };
     let Ok(cluster) = dev_cluster(&node) else {
         return refusal(IdCode::VerifierOverloaded);
     };
-    // every generation is drawn from the feed's clock: above every earlier one, across restarts too (feed.rs)
-    let Ok(generation) = state.feed.lock().map(|mut f| f.draw(now)) else {
-        return refusal(IdCode::VerifierOverloaded);
+    // S4.17: the node's one device lineage (§3.10 key 3), the one the MK feed gate checks
+    let admission_id = device_lineage(&state.trust_domain, &caller.node, key_epoch);
+    // every generation is drawn from the feed's clock: above every earlier one, across restarts too (feed.rs). A node
+    // or lineage the feed revokes gets no new decision in that lineage (§3.10 key 3: a new lineage starts after
+    // revocation, here only through a new MK key epoch).
+    let generation = match state.feed.lock() {
+        Ok(f) if f.revokes_node(&caller.node, key_epoch, &admission_id) => {
+            return refusal(IdCode::AdmissionRevoked);
+        }
+        Ok(mut f) => f.draw(now),
+        Err(_) => return refusal(IdCode::VerifierOverloaded),
     };
     let d = AdmissionDecision {
         common: DecisionCommon {
@@ -868,7 +1107,7 @@ async fn submit_evidence(
                 format!("nv-stx-verifier {}", env!("CARGO_PKG_VERSION")),
             ),
             issued_at_ms: now,
-            not_after_ms: now.saturating_add(DEVICE_DECISION_TTL_MS),
+            not_after_ms: now.saturating_add(state.device_ttl_ms),
             audience: vec![DEVICE_AUDIENCE.to_owned()],
             mode: DecisionMode::Development,
             extensions: Vec::new(),
@@ -997,7 +1236,22 @@ async fn request_service_admission(
             && a.device_admission_id == device.common.admission_id
             && a.config_generation == r.config_generation
             && a.not_after_ms > now
+            && now < a.retry_until_ms
     };
+    // WP-D3-17 L2a: a node or lineage the feed revokes gets no service decision (checked again under the lock below)
+    let Some(&key_epoch) = state.epochs.get(&caller.node) else {
+        return refusal(IdCode::VerifierOverloaded);
+    };
+    match state.feed.lock() {
+        Ok(f) => {
+            if let Err(code) =
+                service_admission_revoked(&f, &caller.node, key_epoch, &device.common.admission_id)
+            {
+                return refusal(code);
+            }
+        }
+        Err(_) => return refusal(IdCode::VerifierOverloaded),
+    }
     if let Some(reply) = state.feed.lock().ok().and_then(|_feed| {
         let admitted = state.admitted.lock().ok()?;
         admitted
@@ -1007,11 +1261,8 @@ async fn request_service_admission(
     }) {
         return Message::ServiceDecision(reply);
     }
-    let (Ok(node), Ok(admission_id), Some(&key_epoch)) = (
-        NodeId::from_bytes(caller.node),
-        random16(&state.rng),
-        state.epochs.get(&caller.node),
-    ) else {
+    let (Ok(node), Ok(admission_id)) = (NodeId::from_bytes(caller.node), random16(&state.rng))
+    else {
         return refusal(IdCode::VerifierOverloaded);
     };
     // SEAM-13 INV-ID-08: the development root (never this member's signer, INV-ID-41) issues the leaf, after checking
@@ -1038,10 +1289,12 @@ async fn request_service_admission(
     let Some(spki_sha256) = leaf_spki_sha256(leaf.cert_der.as_ref()) else {
         return refusal(IdCode::VerifierOverloaded);
     };
-    let not_after = device
-        .common
-        .not_after_ms
-        .min(leaf.not_after.saturating_mul(1000));
+    let not_after = service_not_after(
+        now,
+        state.service_ttl_ms,
+        device.common.not_after_ms,
+        leaf.not_after,
+    );
     let Ok(entry_id) = random16(&state.rng) else {
         return refusal(IdCode::VerifierOverloaded);
     };
@@ -1087,11 +1340,17 @@ async fn request_service_admission(
             },
             config_generation: r.config_generation,
             development_epoch: 1,
+            // S5.6-3a slice 1c: key 39 comes only from the authoritative Instance record (MD 0x20) for (node, role),
+            // never from the requester. The verifier has no metadata read path (and must not need TiKV/PD for its
+            // own session), so it omits the key, and nv-stx-lb refuses a TCP storage.rpc peer without it.
+            instance_id: None,
         }),
     };
     // §3.16 (SEAM-13 task 2, XO check 1): the new decision and the entry revoking every earlier `(node, role)` lineage
     // are one step under the feed lock. The generation is drawn, the entry's room checked, the decision signed, then
-    // the entry appended; the decision bytes leave only after. A refusal in between leaves neither.
+    // the entry appended; the decision bytes leave only after. A refusal in between leaves neither. WP-D3-17 L2a: the
+    // entry is appended only when the request replaces the remembered decision's key ([`supersedes`]); a renewal of the
+    // same key appends none, and the previous decision runs out at its own not_after.
     let reply = {
         let Ok(mut feed) = state.feed.lock() else {
             return refusal(IdCode::VerifierOverloaded);
@@ -1103,6 +1362,12 @@ async fn request_service_admission(
         if let Some(a) = admitted.get(&slot).filter(|a| same(a)) {
             return Message::ServiceDecision(a.reply.clone());
         }
+        // a revocation appended since the check above (one lock with the decision)
+        if let Err(code) =
+            service_admission_revoked(&feed, &caller.node, key_epoch, &device.common.admission_id)
+        {
+            return refusal(code);
+        }
         let generation = feed.draw(now);
         d.common.generation = generation;
         let subject = Subject::Service {
@@ -1111,7 +1376,8 @@ async fn request_service_admission(
             qualifier: None,
             below_generation: generation,
         };
-        if !feed.has_room(&subject) {
+        let supersede = supersedes(admitted.get(&slot), &r.service_key);
+        if supersede && !feed.has_room(&subject) {
             return refusal(IdCode::VerifierOverloaded);
         }
         // SEAM-13 INV-ID-02: requested by the card's agent, verdict from this member's worker; the guard refuses the
@@ -1124,14 +1390,16 @@ async fn request_service_admission(
             Ok(b) => b,
             Err(e) => return refusal(e.code()),
         };
-        feed.append(RevocationEntry {
-            id: entry_id,
-            subject,
-            reason: REASON_SUPERSEDED,
-            effective_generation: generation,
-            effective_from_ms: now,
-            issued_by: state.member_id,
-        });
+        if supersede {
+            feed.append(RevocationEntry {
+                id: entry_id,
+                subject,
+                reason: REASON_SUPERSEDED,
+                effective_generation: generation,
+                effective_from_ms: now,
+                issued_by: state.member_id,
+            });
+        }
         let reply = ServiceAdmissionResponse {
             decision,
             chain: vec![leaf.cert_der.to_vec()],
@@ -1154,6 +1422,7 @@ async fn request_service_admission(
                 config_generation: r.config_generation,
                 generation,
                 not_after_ms: not_after,
+                retry_until_ms: retry_until(now, not_after),
                 reply: reply.clone(),
             },
         );
@@ -1168,6 +1437,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use nv_stx_identity::verifier_rpc::{GetRevocationSnapshotRequest, WatchRevocationsRequest};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
@@ -1253,6 +1523,131 @@ mod tests {
         );
     }
 
+    /// S4.17 (XO ruling, 13 November 2026), the gate an `MK` session's feed read passes (`mk_associated`): the shared
+    /// association plus this member's feed, no per-member admission record. ALLOW: an associated node no entry
+    /// revokes, with no device decision at all. DENY: a node not in the association; an associated node revoked by a
+    /// `Node` entry (no epoch bound, and a bound above its key epoch); one revoked by a `DeviceDecision` entry naming
+    /// its device lineage. PRESERVE: another node's entry, a `Node` entry bounded at or below its epoch, and a lineage
+    /// entry for another key epoch revoke nothing here. No verifier route revokes a node or a device lineage yet, so
+    /// the revoked cases are tested here, on the feed log the route reads (the session-level non-associated DENY and the
+    /// ALLOW are in `tests/verifier_serve_e2e.rs`). The allowlist is exactly the two feed reads.
+    #[test]
+    fn s4_17_an_mk_reads_the_feed_only_for_an_associated_unrevoked_node() {
+        let (node, stranger) = ([0x21; 16], [0x31; 16]);
+        let epochs: HashMap<[u8; 16], u64> = [(node, 2)].into_iter().collect();
+        let lineage = device_lineage(TD, &node, 2);
+        // the lineage is one per (domain, node, epoch): stable, and new for another epoch, node or domain
+        assert_eq!(lineage, device_lineage(TD, &node, 2));
+        assert_ne!(lineage, device_lineage(TD, &node, 3));
+        assert_ne!(lineage, device_lineage(TD, &stranger, 2));
+        assert_ne!(lineage, device_lineage("dev-other", &node, 2));
+        let entry = |subject: Subject, g: u64| RevocationEntry {
+            id: [0x99; 16],
+            subject,
+            reason: REASON_SUPERSEDED,
+            effective_generation: g,
+            effective_from_ms: 2_000,
+            issued_by: [0x44; 16],
+        };
+        let with = |subject: Subject| {
+            let mut f = FeedLog::new(TD, [0xC1; 16], 1_000);
+            let g = f.draw(2_000);
+            f.append(entry(subject, g));
+            f
+        };
+        let empty = FeedLog::new(TD, [0xC1; 16], 1_000);
+        assert!(mk_associated(TD, &epochs, &empty, &node), "ALLOW");
+        assert!(
+            !mk_associated(TD, &epochs, &empty, &stranger),
+            "not associated"
+        );
+        for (subject, why) in [
+            (
+                Subject::Node {
+                    node_id: node,
+                    below_key_epoch: None,
+                },
+                "revoked by node",
+            ),
+            (
+                Subject::Node {
+                    node_id: node,
+                    below_key_epoch: Some(3),
+                },
+                "revoked by node below a higher epoch",
+            ),
+            (
+                Subject::DeviceDecision {
+                    admission_id: lineage,
+                    below_generation: 1,
+                },
+                "revoked by lineage",
+            ),
+        ] {
+            assert!(!mk_associated(TD, &epochs, &with(subject), &node), "{why}");
+        }
+        for (subject, why) in [
+            (
+                Subject::Node {
+                    node_id: stranger,
+                    below_key_epoch: None,
+                },
+                "another node's entry",
+            ),
+            (
+                Subject::Node {
+                    node_id: node,
+                    below_key_epoch: Some(2),
+                },
+                "a node entry at the current epoch",
+            ),
+            (
+                Subject::DeviceDecision {
+                    admission_id: device_lineage(TD, &node, 1),
+                    below_generation: u64::MAX,
+                },
+                "an earlier epoch's lineage",
+            ),
+        ] {
+            assert!(mk_associated(TD, &epochs, &with(subject), &node), "{why}");
+        }
+        let snap = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+        let watch = Message::WatchRevocations(WatchRevocationsRequest { from_generation: 0 });
+        assert!(mk_feed_method(&snap) && mk_feed_method(&watch));
+        let other = Message::OpenChallenge(OpenChallengeRequest {
+            node_id: node.to_vec(),
+            purpose: 1,
+            formats_supported: Vec::new(),
+        });
+        assert!(!mk_feed_method(&other));
+    }
+
+    /// S4.17 `--member-key`: ALLOW: an absent file is created 0600 and a restart reads the same key (so the same
+    /// member ID). DENY: a key file readable by group or others, and a symlink, are refused.
+    #[test]
+    fn s4_17_member_key_survives_a_restart_and_refuses_an_exposed_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("nvstx-member-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rng, p) = (SystemRandom::new(), dir.join("member.key"));
+        let first = load_member_key(&p, &rng).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let again = load_member_key(&p, &rng).unwrap();
+        assert_eq!(first.public_key().as_ref(), again.public_key().as_ref());
+        assert_eq!(
+            member_id_of(first.public_key().as_ref()),
+            member_id_of(again.public_key().as_ref())
+        );
+        let link = dir.join("link.key");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(load_member_key(&link, &rng).is_err(), "a symlink");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_member_key(&p, &rng).is_err(), "group-readable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn args_refuse_a_wildcard_and_default_the_port() {
         let node = NodeId::from_bytes([1; 16]).unwrap().to_text();
@@ -1273,5 +1668,123 @@ mod tests {
         assert!(parse_args(&base("0.0.0.0:7470")).is_err());
         assert!(parse_args(&base("[::]:7470")).is_err());
         assert!(parse_args(&s(&["--dir", "/d"])).is_err());
+    }
+
+    /// WP-D3-17 L1, L2a (operator ruling q122): `--device-ttl-ms` and `--service-ttl-ms` default to 72 h and take only
+    /// 1000..=259200000 (the `decision::ttl` set).
+    #[test]
+    fn args_bound_the_device_ttl() {
+        let node = NodeId::from_bytes([1; 16]).unwrap().to_text();
+        for (flag, default) in [
+            ("--device-ttl-ms", ttl::DEVICE_TTL_DEFAULT_MS),
+            ("--service-ttl-ms", ttl::SERVICE_TTL_DEFAULT_MS),
+        ] {
+            let with = |v: Option<&str>| {
+                let mut a = vec![
+                    "--dir",
+                    "/d",
+                    "--node",
+                    node.as_str(),
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--associations",
+                    "/a",
+                ];
+                if let Some(t) = v {
+                    a.extend([flag, t]);
+                }
+                parse_args(&s(&a)).map(|a| {
+                    if flag == "--device-ttl-ms" {
+                        a.device_ttl_ms
+                    } else {
+                        a.service_ttl_ms
+                    }
+                })
+            };
+            assert_eq!(with(None), Ok(default), "{flag}");
+            assert_eq!(default, 259_200_000, "{flag}: 72 h");
+            assert_eq!(with(Some("1000")), Ok(1_000), "{flag}");
+            assert_eq!(with(Some("259200000")), Ok(259_200_000), "{flag}");
+            for bad in ["999", "259200001", "0", "x"] {
+                assert!(with(Some(bad)).is_err(), "{flag} {bad}");
+            }
+        }
+    }
+
+    /// WP-D3-17 L2a, the service decision's lifetime (SEAM-13 INV-ID-09) and the idempotent retry window (review
+    /// MED-4). ALLOW: `now` + the TTL when the device decision and the leaf outlive it. DENY: never past the device
+    /// decision or the leaf. The retry window is the first half of the lifetime, so a renewal at 2/3 is a new request.
+    #[test]
+    fn l2a_a_service_decision_lives_its_ttl_never_past_its_device_decision_or_leaf() {
+        let now = 1_000_000;
+        assert_eq!(
+            service_not_after(now, 60_000, u64::MAX, u64::MAX / 1000),
+            now + 60_000
+        );
+        assert_eq!(
+            service_not_after(now, 60_000, now + 5, u64::MAX / 1000),
+            now + 5,
+            "device"
+        );
+        assert_eq!(
+            service_not_after(now, 60_000, u64::MAX, (now + 9_000) / 1000),
+            now + 9_000,
+            "leaf"
+        );
+        let until = retry_until(now, now + 60_000);
+        assert_eq!(until, now + 30_000);
+        assert!(
+            until < now + 40_000,
+            "a 2/3 renewal is past the retry window"
+        );
+        assert_eq!(
+            retry_until(now, now),
+            now,
+            "an empty lifetime retries nothing"
+        );
+    }
+
+    /// WP-D3-17 L2a: `RequestServiceAdmission`'s revocation gate, on the feed log the route reads, revoked through the
+    /// test-only hook `feed::test_revoke_node` (no verifier route revokes yet). ALLOW: an unrevoked node and lineage.
+    /// DENY (`ID_ADMISSION_REVOKED`): the node revoked at its key epoch; its device lineage revoked. PRESERVE: a node
+    /// revocation bounded at or below its epoch, and another node's entry, revoke nothing.
+    #[test]
+    fn l2a_a_service_admission_is_refused_for_a_revoked_node_or_lineage() {
+        let (node, other) = ([0x21; 16], [0x31; 16]);
+        let lineage = device_lineage(TD, &node, 2);
+        let fresh = || FeedLog::new(TD, [0xC1; 16], 1_000);
+        assert_eq!(
+            service_admission_revoked(&fresh(), &node, 2, &lineage),
+            Ok(()),
+            "ALLOW"
+        );
+        let mut f = fresh();
+        crate::feed::test_revoke_node(&mut f, &node, None, 2_000);
+        assert_eq!(
+            service_admission_revoked(&f, &node, 2, &lineage),
+            Err(IdCode::AdmissionRevoked),
+            "node"
+        );
+        let mut f = fresh();
+        crate::feed::test_revoke_lineage(&mut f, &lineage, 2_000);
+        assert_eq!(
+            service_admission_revoked(&f, &node, 2, &lineage),
+            Err(IdCode::AdmissionRevoked),
+            "lineage"
+        );
+        let mut f = fresh();
+        crate::feed::test_revoke_node(&mut f, &node, Some(2), 2_000);
+        assert_eq!(
+            service_admission_revoked(&f, &node, 2, &lineage),
+            Ok(()),
+            "bounded at the epoch"
+        );
+        let mut f = fresh();
+        crate::feed::test_revoke_node(&mut f, &other, None, 2_000);
+        assert_eq!(
+            service_admission_revoked(&f, &node, 2, &lineage),
+            Ok(()),
+            "another node"
+        );
     }
 }

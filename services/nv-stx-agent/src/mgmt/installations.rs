@@ -936,6 +936,37 @@ pub(crate) fn indexed_records(
 /// which reads the journal itself in its own binary, decide by the same rule as the routes here.
 pub(crate) use nv_stx_config::provider_run::current_installation;
 
+/// The `installed_count` of `GET /v1/readiness` and the node view (SEAM-17 §3.11 "installed count", ADMIN §1.1 L26:
+/// "Installed plugin and provider count"): the hostable instances whose deciding `0x8032` record
+/// (`provider_run::Fold::deciding`, the run set's and the stop set's own rule) is `active`, desired enabled or
+/// disabled. SEAM-16 §3.7.2 separates staged, active, failed and removed (ADMIN §1.1 L36) and §3.31.3 counts
+/// "installed but inactive" as installed (ADMIN §5 L158), so a disabled installation counts; `activating` (not yet installed),
+/// `failed`, `removed` and `revoked` do not. An instance counts once: a replaced installation never counts beside its
+/// successor. Only providers install on this node (a `plugin` release is refused at create), so this is the plugin and
+/// provider count.
+///
+/// # Errors
+/// A `0x8032` frame that does not decode (A1, SEAM-19 INV-DEP-62): no count, never an invented one.
+pub(crate) fn installed_count(frames: &[Frame]) -> Result<u32, provider_run::FoldError> {
+    let fold = provider_run::fold(frames.iter().map(|f| {
+        (
+            f.seq,
+            f.record_type,
+            f.payload_version,
+            f.payload.as_slice(),
+        )
+    }))?;
+    let n = nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
+        .iter()
+        .filter(|i| {
+            fold.deciding(i)
+                .is_some_and(|(_, r)| r.state == InstallationState::Active)
+        })
+        .count();
+    // at most HOSTABLE_PROVIDERS' length (four), so the conversion never saturates
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 // The XO's security ruling (a revoked installation never starts at boot) is the run set's rule since 5d-b-1:
 // `provider_run::Fold::deciding` decides through the current installation's own latest record, so a revoked current
 // installation neither runs nor falls back to node.toml, and is stopped (5d-b).
@@ -1483,6 +1514,7 @@ fn stop_unsupervised(p: &PackageHost, instance: HostedInstance, seq: u64) {
         node,
         wait,
         retry: super::unit_requests::RETRY_PAUSE,
+        dropins: p.preset_dropins(),
     };
     let spawned = std::thread::Builder::new()
         .name("revoke-unit-stop".into())
@@ -2363,6 +2395,18 @@ fn start_unit(
     instance: HostedInstance,
     artifact: ArtifactDigest,
 ) -> Step {
+    // S1.4 (a), SEAM-19 §3.5: the service's preset drop-in, when the admitted preset budgets it, is in place before
+    // the socket can activate the service; a drop-in not installed starts nothing
+    let service = format!("nv-stx-provider@{}.service", instance.as_str());
+    if let Some(action) = super::unit_requests::install_unit_action(&p.preset_dropins(), &service) {
+        let step = ask(p, b, action);
+        if step != Step::Executed {
+            tracing::warn!(f.installation_id = %b.installation_id.to_text(), f.instance = instance.as_str(),
+                f.journal_seq = b.seq, outcome = ?step,
+                "plugin installation: the preset drop-in was not installed; the provider socket is not started");
+            return step;
+        }
+    }
     let unit = provider_run::provider_socket(instance);
     let Ok(unit) = unit.parse() else {
         tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");

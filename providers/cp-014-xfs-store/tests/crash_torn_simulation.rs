@@ -223,6 +223,8 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         audit: None,
         part: None,
         complete: None,
+        earlier: Vec::new(),
+        chain: None,
         carrier_is_object: true,
     }
 }

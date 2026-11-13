@@ -260,6 +260,8 @@ struct Obj {
     records: Vec<RecordDirectoryEntry>,
     /// B4: the version carries these bytes inline (then `page` is `None`).
     inline: Option<Vec<u8>>,
+    /// S3.5 slice 3a: ObjectVersion field 24 as stored (empty: an ordinary version).
+    lineage: Vec<u8>,
 }
 
 fn object(owner: NamespaceScope) -> Obj {
@@ -281,6 +283,7 @@ fn object(owner: NamespaceScope) -> Obj {
             directory(RECORD_2, &[0x5A], 2_048, ProtectionState::Protected),
         ],
         inline: None,
+        lineage: Vec::new(),
     }
 }
 
@@ -409,6 +412,7 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                     .map(|b| sha(b).to_vec())
                     .unwrap_or_default(),
                 inline_payload: o.inline.clone().unwrap_or_default(),
+                lineage_ref: o.lineage.clone(),
                 ..Default::default()
             },
         );
@@ -519,6 +523,7 @@ fn req_with(c: LbVerifiedContext, key: &[u8], version: PublicVersionSelector) ->
         version,
         range: None,
         window_pages: 1,
+        lineage_aware: false,
     }
 }
 
@@ -546,6 +551,53 @@ fn lb() -> ServiceInstanceRef {
         node: node(0x4C),
         role: ServiceRole::Lb,
     }
+}
+
+/// S3.5 slice 3a, security-relevant (SEAM-16 INV-EXT-27). The request names no purpose, so CP-019 decides on
+/// `lineage_aware` alone.
+/// DENY: a lineage version (ObjectVersion field 24) asked for by a lineage-unaware caller is `EXT_LINEAGE_DENIED` for
+/// the current and a named version alike, with nothing sealed.
+/// ALLOW: the same version asked for by an aware caller (the lb, which guards GET, HEAD and COPY source itself and sends
+/// this for its DELETE too) is planned with `lineage_ref` = field 24, so a DELETE of it is never blocked here.
+/// PRESERVE: an ordinary version is planned for an unaware caller as before, with no `lineage_ref`.
+#[test]
+fn s35_a_lineage_version_is_refused_unless_lineage_aware_and_planned_for_delete() {
+    let fx = fixture();
+    let link = [0x51; 16];
+    let derived = || {
+        let mut o = object(a());
+        o.lineage = link.to_vec();
+        o
+    };
+    for selector in [
+        PublicVersionSelector::Current,
+        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+    ] {
+        let ad = adapter(&fx, store_with(&[derived()]));
+        let mut r = req();
+        r.version = selector;
+        assert_eq!(
+            ask(&ad, &lb(), &r).map(|p| p.generation),
+            Err(nv_stx_errors::ext::EXT_LINEAGE_DENIED),
+            "DENY {selector:?}"
+        );
+        assert_eq!(
+            ad.sealer().counted_keys(),
+            0,
+            "nothing sealed: {selector:?}"
+        );
+        r.lineage_aware = true;
+        let p = ask(&ad, &lb(), &r).expect("ALLOW the aware caller's plan");
+        assert_eq!(
+            p.lineage_ref.map(|l| *l.as_bytes()),
+            Some(link),
+            "{selector:?}"
+        );
+        assert_eq!(p.kind, VersionKind::Object);
+    }
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let p = ask(&ad, &lb(), &req()).expect("PRESERVE an ordinary version, unaware caller");
+    assert_eq!(p.lineage_ref, None);
 }
 
 /// S4.6: ALLOW, the version's ObjectTags `0x15` row comes back as `LbReadPlan` field 16, in stored order, and an
@@ -829,20 +881,9 @@ fn deny_the_acceptance_rule_and_bad_requests_before_any_read() {
     ] {
         assert_eq!(ask(&ad, peer, &r), Err(nsa), "{what}");
     }
-    // a Folder guard, an administrative kind and a stripe >= 16 are refused before any read (an Id selector resolves
-    // since S4.6 slice 3a: `version_reads_resolve_under_the_exact_key_only`)
-    let folder = req_with(
-        ctx(vec![(
-            PolicyGuardKey::Folder {
-                bucket: bucket(),
-                prefix: nv_stx_types::FolderPrefix::new(b"photos/").unwrap(),
-            },
-            1,
-        )]),
-        KEY,
-        PublicVersionSelector::Current,
-    );
-    assert_eq!(ask(&ad, &lb(), &folder), Err(err::ERR_FEATURE_DISABLED));
+    // an administrative kind and a stripe >= 16 are refused before any read (an Id selector resolves since S4.6 slice
+    // 3a: `version_reads_resolve_under_the_exact_key_only`; a Folder guard is re-read since S4.7:
+    // `s47_a_bound_folder_guard_is_re_read_and_a_deleted_folder_is_policy_changed`)
     let admin = req_with(
         ctx(vec![(PolicyGuardKey::System, 1)]),
         KEY,
@@ -912,6 +953,69 @@ fn deny_a_changed_context_is_policy_changed_and_structural_absence_is_malformed(
         ask(&ad, &lb(), &mirror),
         Err(md::MD_VALUE_MALFORMED),
         "absent tenant mirror"
+    );
+}
+
+/// S4.7 (SEAM-03 §3.16, SEAM-14 OD-AUZ-28): a HEAD's context may bind a `Folder` guard at the 0x40 row's
+/// `guard_generation`; ResolveRead re-reads it in its snapshot like any other guard.
+#[test]
+fn s47_a_bound_folder_guard_is_re_read_and_a_deleted_folder_is_policy_changed() {
+    use nv_stx_metadata::authority::FolderSecurityKey;
+    use nv_stx_metadata::records::folder_security::FolderSecurity;
+    let fx = fixture();
+    let prefix = nv_stx_types::FolderPrefix::new(b"photos/").unwrap();
+    let guard = PolicyGuardKey::Folder {
+        bucket: bucket(),
+        prefix: prefix.clone(),
+    };
+    let with_folder = |owner: &NamespaceScope| {
+        let mut m = store_with(&[object(a())]);
+        put(
+            &mut m,
+            owner,
+            FolderSecurityKey {
+                bucket: bucket(),
+                prefix: b"photos/".to_vec(),
+            }
+            .encode_in(owner)
+            .unwrap(),
+            &FolderSecurity {
+                descriptor_id: vec![0x5D; 16],
+                descriptor_generation: 2,
+                guard_generation: 4,
+            },
+        );
+        m
+    };
+    let bound = |g: u64| {
+        req_with(
+            ctx(vec![(guard.clone(), g)]),
+            KEY,
+            PublicVersionSelector::Current,
+        )
+    };
+    // ALLOW: the folder row stands at the bound guard generation
+    let ad = adapter(&fx, with_folder(&a()));
+    assert!(ask(&ad, &lb(), &bound(4)).is_ok(), "current folder guard");
+    // DENY: the folder's guard moved under the decision (a nested create or delete bumped it)
+    assert_eq!(
+        ask(&ad, &lb(), &bound(5)),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        "moved folder guard"
+    );
+    // DENY: the folder was deleted under the decision; a missing folder is changed, never malformed
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &bound(4)),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        "deleted folder"
+    );
+    // DENY (tenancy): namespace B's folder of the same bucket ID and prefix is another key, so A's guard is absent
+    let ad = adapter(&fx, with_folder(&b()));
+    assert_eq!(
+        ask(&ad, &lb(), &bound(4)),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        "another namespace's folder"
     );
 }
 
@@ -1333,6 +1437,7 @@ fn deny_m9_a_named_namespace_stripe_with_no_record_is_malformed_as_read_policy_s
             },
             guard_keys: vec![PolicyGuardKey::NsPolicy { stripe }],
             bucket: None,
+            folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
         })
         .unwrap();
         run(ad.read_policy_state(&lb(), &bytes))
@@ -1655,6 +1760,47 @@ fn preserve_an_assembled_object_resolves_through_its_parts() {
             "{what}"
         );
     }
+}
+
+/// q79 C7 (review H1; nv-stx's SEAM-05 ruling Q1, one level only): an assembled object whose part 1 is a part over 16
+/// records (an Interior root at level 1 over leaf pages of its own manifest) resolves as a multi-page manifest does:
+/// its head fields, one page-0 summary with no candidates and confidence 0 (HEAD, DELETE and a versioned GET reach
+/// storage, which descends the part). DENY: a part root above level 1 stays `ERR_FEATURE_DISABLED`, never a deeper read.
+#[test]
+fn c7_an_assembled_object_with_a_paged_part_resolves_with_page_0_hints_only() {
+    let fx = fixture();
+    let p2 = part_page(&a(), [0x42; 16], RECORD_2, 1_500);
+    let paged = |level: u8| {
+        encode_manifest_page(
+            &ManifestPageV1 {
+                manifest_id: [0x41; 16],
+                page_level: level,
+                ..interior_root(&a(), 2_500)
+            },
+            AuthTagPolicy::Absent,
+        )
+        .unwrap()
+    };
+    let p1 = paged(1);
+    let (o, parts) = assembled(&[p1.clone(), p2.clone()], &[Some(p1), Some(p2.clone())]);
+    let plan = ask(&adapter(&fx, store_with_parts(o, parts)), &lb(), &req()).unwrap();
+    assert_eq!(plan.logical_length, 4_000);
+    assert_eq!(plan.pages.len(), 1);
+    let pg = &plan.pages[0];
+    assert_eq!((pg.page, pg.logical_start, pg.logical_len), (0, 0, 4_000));
+    assert!(
+        pg.candidates.is_empty(),
+        "no placement hints for a paged part"
+    );
+    assert_eq!(plan.confidence, 0);
+
+    let deep = paged(2);
+    let (o, parts) = assembled(&[deep.clone(), p2.clone()], &[Some(deep), Some(p2)]);
+    assert_eq!(
+        ask(&adapter(&fx, store_with_parts(o, parts)), &lb(), &req()),
+        Err(err::ERR_FEATURE_DISABLED),
+        "a part root above level 1"
+    );
 }
 
 /// D37: an assembled object's read plan takes 5 store round trips: the context, head, version and release row in two
@@ -2264,6 +2410,7 @@ fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolic
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     );
     m

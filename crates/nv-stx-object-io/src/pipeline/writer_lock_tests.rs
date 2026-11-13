@@ -32,6 +32,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -366,6 +367,7 @@ fn window_row(
         buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
         epoch: 1,
         seen: 0,
+        features: 0,
     };
     let mut body = Vec::new();
     row.encode_body(&mut body).unwrap();

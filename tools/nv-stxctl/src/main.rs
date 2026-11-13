@@ -15,6 +15,8 @@
 //! management API.
 //! S4.7 adds `s3 identity-mappings set|show|delete|list` ([`s3::identity`]): the namespace owner's SID mappings over
 //! S3 likewise.
+//! S4.7 (WP-D3-07) adds `s3 folder-security put|get|delete` ([`s3::folder`]): the namespace owner's folder security
+//! descriptors over S3 likewise.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
@@ -22,6 +24,8 @@ mod console;
 mod core;
 mod core_update;
 mod development;
+// WP-D1-10 task 4 (S2.10 a1): `development explain`, a request's causal explanation from the span spools
+mod explain;
 mod local;
 mod profile;
 // WP-D1-18 slice 1a: `recovery policy set|show` over agent.mgmt.local
@@ -62,6 +66,10 @@ fn main() -> ExitCode {
             &mut stdout,
             &mut stderr,
         ));
+    }
+    // WP-D1-10 task 4 (S2.10 a1): `development explain`, read-only from the local span spools
+    if let Some(argv) = argv.as_deref().filter(|a| explain::is_explain(a)) {
+        return ExitCode::from(explain::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.8 task 2: `development enable|disable|status`, the local sockets only
     if let Some(argv) = argv.as_deref().filter(|a| development::is_development(a)) {
@@ -106,6 +114,13 @@ fn main() -> ExitCode {
         .filter(|a| s3::identity::is_identity_mappings(a))
     {
         return ExitCode::from(s3::identity::cli(argv, &mut stdout, &mut stderr));
+    }
+    // S4.7 (WP-D3-07): `s3 folder-security put|get|delete`, the namespace owner's folder descriptors over S3 likewise
+    if let Some(argv) = argv
+        .as_deref()
+        .filter(|a| s3::folder::is_folder_security(a))
+    {
+        return ExitCode::from(s3::folder::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.6 task 7: the profile verbs, or a remote command with its profile applied; the environment is read only here
     let env = |k: &str| std::env::var_os(k);
