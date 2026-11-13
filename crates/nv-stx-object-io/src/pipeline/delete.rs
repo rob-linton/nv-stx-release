@@ -114,6 +114,33 @@ pub struct WithdrawalIds {
     pub audit_event_id: AuditEventId,
     /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022).
     pub outbox_event_id: OutboxEventId,
+    /// q79 C8c (nv-stx's SEAM-05 ruling (b)): for a given-up Complete, its upload and the ID of the `gc.handoff`
+    /// (`CompletionRemoved`) that wakes the upload's reclaim gate in the withdrawal's own transaction, so the gate drops
+    /// the hold the withdrawal's `Abandoned` marker settled. `None` for a PUT.
+    pub wake: Option<(UploadId, OutboxEventId)>,
+}
+
+/// q79 C8c: the reclaim gate's wake for withdrawal `p` (a given-up Complete of an upload), committed under `commit`.
+fn wake_of(
+    ctx: &RequestContext,
+    commit: CommitId,
+    now_ns: i64,
+    bucket: BucketId,
+    key: &ObjectKey,
+    p: &Pending,
+) -> Result<Option<OutboxEventDraft>, NvStxError> {
+    let Some((upload, id)) = p.ids.wake else {
+        return Ok(None);
+    };
+    let h = Handoff::CompletionRemoved {
+        bucket,
+        key: key.clone(),
+        generation: p.generation,
+        upload,
+    };
+    gc_handoff::draft(ctx, id, commit, now_ns, &h)
+        .map(Some)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))
 }
 
 /// S6.23 D2-2: `ids` must pair one-to-one with `list`; a caller that mints a different number is a wiring fault, refused
@@ -901,6 +928,14 @@ async fn withdraw_given_up<T: GuardedTxn>(
         if let Some(ev) = p.chunks_draft(req.ctx, req.commit_id, req.bucket, req.key)? {
             events.push(ev);
         }
+        events.extend(wake_of(
+            req.ctx,
+            req.commit_id,
+            req.now_ns,
+            req.bucket,
+            req.key,
+            &p,
+        )?);
         txn.withdraw(p.marker)?;
     }
     Ok(())
@@ -1101,11 +1136,14 @@ async fn withdraw_batch<Md: MetadataAuthority>(
         let mut withdrawn = vec![first.commit];
         let mut events = Vec::new();
         // q79 C3b: each answered chunked PUT's withdrawal hands its chunks to CP-017 in this transaction
+        // q79 C8c: and a given-up Complete's withdrawal wakes its upload's reclaim gate
         let txn_commit = first.commit;
+        let wake = |p: &Pending| wake_of(req.ctx, txn_commit, req.now_ns, req.bucket, req.key, p);
         let mut queued = withdrawn_audit::draft(&by, &first)
             .map(|ev| events.push(ev))
             .and_then(|()| first.chunks_draft(req.ctx, txn_commit, req.bucket, req.key))
-            .map(|h| events.extend(h));
+            .map(|h| events.extend(h))
+            .and_then(|()| wake(&first).map(|w| events.extend(w)));
         let own = first.marker;
         if queued.is_ok() {
             for p in rest {
@@ -1114,6 +1152,7 @@ async fn withdraw_batch<Md: MetadataAuthority>(
                     .map(|ev| events.push(ev))
                     .and_then(|()| p.chunks_draft(req.ctx, txn_commit, req.bucket, req.key))
                     .map(|h| events.extend(h))
+                    .and_then(|()| wake(&p).map(|w| events.extend(w)))
                     .and_then(|()| txn.withdraw(p.marker));
                 if queued.is_err() {
                     break;

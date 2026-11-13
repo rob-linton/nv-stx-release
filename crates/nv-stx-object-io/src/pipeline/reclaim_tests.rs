@@ -2966,3 +2966,167 @@ fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
         ProtectionState::Protected
     );
 }
+
+/// q79 C8c (nv-stx's SEAM-05 rulings (a)-(c) and the direct-retire rules of 13 November 2026): an Aborted upload holding
+/// a given-up ordered Complete records a paged part attempt no row names (kind 7 meets Held) on its own row; the gate
+/// drops the hold only on a terminal marker and then retires the recorded attempt directly.
+/// - DENY (c): an absent marker keeps the hold; nothing retires and the attempt stays listed.
+/// - DENY (a): `Committed` with no completion of that commit recorded keeps the hold, is counted, retires nothing.
+/// - DENY rule 3: the last hold dropped and a new hold added before the attempts pass: nothing retires, the attempt
+///   stays listed, and the pass answers the wake (`HeldAgain`).
+/// - ALLOW: `Abandoned` (the S6.23 DELETE withdrawal) drops the hold; the attempt's 40 leaf records retire and it is
+///   unlisted; a published version of the same key (another write) survives: only the upload's own list is read.
+///
+/// Before C8c a hold was never dropped, so these leaves stayed `Protected` for good.
+#[test]
+fn c8c_a_terminal_marker_clears_the_hold_and_the_gate_retires_the_attempts_recorded_while_held() {
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big, leaf_commits};
+    use crate::pipeline::multipart::tests::{abort, create, page_key_in, seed_bucket, upload_id};
+    use crate::pipeline::reclaim::{HOLDS_COMMITTED_UNRECORDED, LiveLeases};
+    use nv_stx_metadata::authority::{MultipartUploadKey, PublicationMarkerKey, Record};
+    use nv_stx_metadata::records::multipart::{MultipartUpload, UploadHold};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    let ctx = context();
+    let md = Mem::default();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let big = big_case();
+    // the part commit fails after its leaves are staged: no row names them (a page in the way of leaf 4)
+    let stray = crate::pipeline::publication::staged_manifest(
+        &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+    )
+    .unwrap()
+    .page;
+    let k = page_key_in(KEY, big.manifest, 4).encode(&scope).unwrap();
+    let mut body = Vec::new();
+    stray.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    assert!(commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).is_err());
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let uk = MultipartUploadKey {
+        bucket: bucket_ctx().bucket,
+        upload: upload_id(),
+    };
+    let raw = |k: Vec<u8>, body: Vec<u8>| {
+        let mut st = md.0.lock().unwrap();
+        let rev = st.rows.get(&k).map_or(1, |(_, r)| r + 1);
+        st.rows.insert(k, (body, rev));
+    };
+    let upload = || read::<MultipartUpload>(&md, &ctx, &uk).unwrap().record;
+    let set_holds = |holds: Vec<UploadHold>| {
+        let mut u = upload();
+        u.holds = holds;
+        let mut body = Vec::new();
+        u.encode_body(&mut body).unwrap();
+        raw(uk.encode(&scope).unwrap(), body);
+    };
+    let held = CommitId::from_bytes([0xC9; 16]).unwrap();
+    let hold = |c: CommitId| UploadHold {
+        commit_id: c.as_bytes().to_vec(),
+        order_ts: 50,
+    };
+    let set_marker = |outcome: MarkerOutcome| {
+        let m = PublicationMarker {
+            commit_id: held.as_bytes().to_vec(),
+            outcome: outcome as i32,
+            bucket_id: bucket_ctx().bucket.as_bytes().to_vec(),
+            key: KEY.to_vec(),
+            generation: vec![0x6A; 16],
+            expires_after_ns: 0,
+        };
+        let k = PublicationMarkerKey::Object {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            commit: held,
+        };
+        let mut body = Vec::new();
+        m.encode_body(&mut body).unwrap();
+        raw(k.encode(&scope).unwrap(), body);
+    };
+    set_holds(vec![hold(held)]);
+    // another write of the key: a published version, which no gate pass of this upload may touch
+    put(&md, &ctx, 0x6C);
+    let leaves = |md: &Mem| -> Vec<ProtectionState> {
+        big.receipts
+            .iter()
+            .map(|r| state(md, &ctx, r.record_id))
+            .collect()
+    };
+    // kind 7 meets Held: recorded on the upload's own row, consumed
+    let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    assert!(!done.stopped);
+    assert_eq!(upload().held_attempts.len(), 1, "the attempt is recorded");
+    assert_eq!(
+        upload().held_attempts[0].manifest_id,
+        big.manifest.as_bytes()
+    );
+    let u = aborted_upload(0xA1);
+    let gate = |md: &Mem| {
+        block_on(reclaim_upload(
+            md,
+            &maintenance(&ctx),
+            &u,
+            &LiveLeases::default(),
+            u64::MAX,
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    let kept = |why: &str| {
+        assert_eq!(upload().holds.len(), 1, "{why}: the hold is kept");
+        assert_eq!(
+            upload().held_attempts.len(),
+            1,
+            "{why}: the attempt stays listed"
+        );
+        assert!(
+            leaves(&md).iter().all(|s| *s == ProtectionState::Protected),
+            "{why}: nothing retires"
+        );
+    };
+    // DENY (c): no marker
+    assert_eq!(gate(&md), Some(0));
+    kept("absent marker");
+    // DENY (a): Committed, no completion recorded
+    set_marker(MarkerOutcome::Committed);
+    let faults = HOLDS_COMMITTED_UNRECORDED.load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(gate(&md), Some(0));
+    kept("committed without its completion");
+    assert!(HOLDS_COMMITTED_UNRECORDED.load(core::sync::atomic::Ordering::Relaxed) > faults);
+    // DENY rule 3: the hold dropped, a new one taken before the attempts pass (the pass's list read before it)
+    set_marker(MarkerOutcome::Abandoned);
+    set_holds(Vec::new());
+    let listed = upload().held_attempts;
+    set_holds(vec![hold(CommitId::from_bytes([0xCA; 16]).unwrap())]);
+    let again = block_on(retire_held_attempts(
+        &md,
+        &maintenance(&ctx),
+        &u,
+        &listed,
+        &LiveLeases::default(),
+        RETIRED_AT,
+        &mut mint(),
+    ))
+    .unwrap();
+    assert_eq!(again, Attempts::HeldAgain);
+    kept("held again");
+    // ALLOW: Abandoned clears the hold, and the gate retires the recorded attempt
+    set_holds(vec![hold(held)]);
+    let flipped = gate(&md);
+    assert!(flipped.is_some(), "{flipped:?}");
+    assert!(upload().holds.is_empty(), "the Abandoned hold is dropped");
+    assert!(upload().held_attempts.is_empty(), "the attempt is unlisted");
+    assert!(
+        leaves(&md).iter().all(|s| *s == ProtectionState::Retiring),
+        "the attempt's 40 leaf records retire: {:?}",
+        leaves(&md)
+    );
+    assert_eq!(
+        state(&md, &ctx, record_of(0x6C)),
+        ProtectionState::Protected,
+        "another write of the key survives"
+    );
+}

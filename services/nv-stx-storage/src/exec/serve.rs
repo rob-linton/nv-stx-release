@@ -2277,13 +2277,26 @@ fn answered_chunks(
 /// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
 /// kernel-minted (SEAM-02 0x00A3, 0x0022); `None` on an entropy failure, which refuses the DELETE, never a substitute
 /// ID (SEAM-02 INV-DM-24).
-fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
-    (0..n)
-        .map(|_| {
+/// q79 C8c: with each withdrawn given-up Complete's upload (`uploads`, parallel to the list), the ID of the `gc.handoff`
+/// that wakes the upload's reclaim gate in the withdrawal's transaction (SEAM-02 0x0022).
+fn mint_withdrawal_ids(
+    uploads: &[Option<nv_stx_types::id::UploadId>],
+) -> Option<Vec<WithdrawalIds>> {
+    uploads
+        .iter()
+        .map(|u| {
+            let wake = match u {
+                Some(u) => Some((
+                    *u,
+                    ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()).ok()?,
+                )),
+                None => None,
+            };
             Some(WithdrawalIds {
                 audit_event_id: ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()).ok()?,
                 outbox_event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
                     .ok()?,
+                wake,
             })
         })
         .collect()
@@ -4806,7 +4819,8 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
-        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+        let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
+        let Some(withdraw_ids) = mint_withdrawal_ids(&uploads) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
@@ -4934,7 +4948,8 @@ impl<S: ExecSource> SessionExec<S> {
             return failure(engine_status(&gone), &gone);
         }
         // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
-        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+        let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
+        let Some(withdraw_ids) = mint_withdrawal_ids(&uploads) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         // P3b-2 S2: the record time from the trusted stamp, as the key DELETE's (SEAM-06 INV-LK-31)
