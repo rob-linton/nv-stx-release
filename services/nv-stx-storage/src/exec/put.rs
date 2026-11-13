@@ -2761,6 +2761,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             complete: None,
             // q79: a held single record is the whole object (multi-record carriers come with slice 2)
             earlier: Vec::new(),
+            chain: None,
         };
         meta.encode().ok()
     }
