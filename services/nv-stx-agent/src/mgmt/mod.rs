@@ -19,6 +19,8 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+// WP-D1-04 task 3: HELLO key 20.2 from the data-stack role units
+pub(crate) mod data_stack;
 // GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
 pub(crate) mod events;
 pub(crate) mod idempotency;

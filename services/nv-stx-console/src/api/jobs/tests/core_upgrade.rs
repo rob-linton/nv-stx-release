@@ -133,6 +133,7 @@ impl CoreCard {
             core_generation: self.core_generation,
             pending_operations: self.pending.clone(),
             receipts: false,
+            data_ready: false,
         }
     }
 

@@ -92,13 +92,13 @@ pub(crate) mod sources;
 pub(crate) mod trust;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
-    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
-    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevRun,
-    DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant,
-    ExcludedTarget, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation,
-    ProfileDeployment, ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice,
-    RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError, WorkspaceReset,
-    WorkspaceResetKind,
+    CacheEntry, CacheStep, CardWorkspace, CardWorkspaceOutcome, CoreBootstrap, CorePrecheck,
+    DeploymentJob, DesiredInstallation, DesiredNodeConfig, DesiredReceipt, DesiredState,
+    DevArtifact, DevBuild, DevBundle, DevRun, DevSession, DevSessionState, DeviceAuthorization,
+    DeviceRollout, Enrollment, EnrollmentGrant, ExcludedTarget, GrantState, HeartbeatSource,
+    OsAction, OsActionKind, PendingDelegation, ProfileDeployment, ProfileFailure, ProfileStep, Rec,
+    ReceiptState, RegisteredDevice, RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError,
+    WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The journal's file name in the state directory.
