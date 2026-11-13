@@ -4004,6 +4004,10 @@ mod principal_tests;
 #[path = "identity_mapping_tests.rs"]
 mod identity_mapping_tests;
 
+// S4.7 (WP-D3-07): admission of a FolderSecurity Dispatch and the operations after it
+#[path = "folder_security_tests.rs"]
+mod folder_security_tests;
+
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
     DedupeTerms {

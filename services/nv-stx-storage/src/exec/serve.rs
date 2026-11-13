@@ -1874,6 +1874,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
+        // q79 C8d (nv-stx's ruling, condition 3): every bed start installs the cross-node barrier of CP-017's upload-level
+        // retires, whatever its holder count now (a node may join later); a product start runs no multi-node one-sync
+        #[cfg(feature = "bed-config-source")]
+        {
+            let own =
+                nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();
+            let meta = self.meta.clone();
+            let remote = Arc::new(super::node_window::RemoteReclaimWindows { meta, own });
+            let _ = self.reclaim.live().set_remote(remote);
+        }
         spawn_reclaimer(
             self.reclaim.clone(),
             self.meta.clone(),
@@ -2267,13 +2277,26 @@ fn answered_chunks(
 /// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
 /// kernel-minted (SEAM-02 0x00A3, 0x0022); `None` on an entropy failure, which refuses the DELETE, never a substitute
 /// ID (SEAM-02 INV-DM-24).
-fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
-    (0..n)
-        .map(|_| {
+/// q79 C8c: with each withdrawn given-up Complete's upload (`uploads`, parallel to the list), the ID of the `gc.handoff`
+/// that wakes the upload's reclaim gate in the withdrawal's transaction (SEAM-02 0x0022).
+fn mint_withdrawal_ids(
+    uploads: &[Option<nv_stx_types::id::UploadId>],
+) -> Option<Vec<WithdrawalIds>> {
+    uploads
+        .iter()
+        .map(|u| {
+            let wake = match u {
+                Some(u) => Some((
+                    *u,
+                    ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()).ok()?,
+                )),
+                None => None,
+            };
             Some(WithdrawalIds {
                 audit_event_id: ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()).ok()?,
                 outbox_event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
                     .ok()?,
+                wake,
             })
         })
         .collect()
@@ -3528,7 +3551,8 @@ impl<S: ExecSource> SessionExec<S> {
             Ok(
                 BucketAdminTarget::Create { .. }
                 | BucketAdminTarget::CreatePrincipal
-                | BucketAdminTarget::IdentityAdmin,
+                | BucketAdminTarget::IdentityAdmin
+                | BucketAdminTarget::FolderSecurity,
             ) => None,
             Err(r) => return r.to_response(),
         };
@@ -3560,7 +3584,9 @@ impl<S: ExecSource> SessionExec<S> {
             BucketAdminTarget::Create { name } => name,
             // a Bucket target never verifies as a principal create or an identity-mapping operation (`target_of` never
             // names one, and step 5 compares)
-            BucketAdminTarget::CreatePrincipal | BucketAdminTarget::IdentityAdmin => {
+            BucketAdminTarget::CreatePrincipal
+            | BucketAdminTarget::IdentityAdmin
+            | BucketAdminTarget::FolderSecurity => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
             }
             // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
@@ -3807,6 +3833,58 @@ impl<S: ExecSource> SessionExec<S> {
                 let status = engine_status(&e);
                 // SEAM-18 INV-TEL-10: the code only, never the subject or the SID
                 tracing::info!(status = status.name(), code = %e.code(), "exec: identity-mapping operation refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.7 (WP-D3-07): the unary Put/Get/DeleteFolderSecurity. Admission ([`super::bucket::admit_folder_security`])
+    /// verifies the kind 13 token (target `FolderSecurity`, the target's operation) and re-mints the context, as for an
+    /// identity-mapping operation; the `FolderSecurityAdmin` metadata scope comes from that context alone
+    /// (`MetadataScope::for_folder_security_admin`); then [`super::folder_security::serve`] mints a write's `CommitId`
+    /// and a put's `DescriptorId` and runs CP-019's `folder_admin` call.
+    fn folder_security(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::FolderSecurityTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_folder_security(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: folder-security Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let md_scope = match MetadataScope::for_folder_security_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let host = &self.host;
+        let store = super::folder_security::Cp019Store {
+            authority: host.meta.authority(),
+            rt: &host.rt,
+        };
+        match super::folder_security::serve(&md_scope, t, &store) {
+            Ok(completed) => ok_with(proto::response_envelope::Body::Completed(completed)),
+            Err(e) => {
+                let status = engine_status(&e);
+                // SEAM-18 INV-TEL-10: the code only, never the bucket name, the prefix or the descriptor
+                tracing::info!(status = status.name(), code = %e.code(), "exec: folder-security operation refused");
                 failure(status, &e)
             }
         }
@@ -4741,7 +4819,8 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
-        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+        let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
+        let Some(withdraw_ids) = mint_withdrawal_ids(&uploads) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
@@ -4869,7 +4948,8 @@ impl<S: ExecSource> SessionExec<S> {
             return failure(engine_status(&gone), &gone);
         }
         // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
-        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+        let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
+        let Some(withdraw_ids) = mint_withdrawal_ids(&uploads) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         // P3b-2 S2: the record time from the trusted stamp, as the key DELETE's (SEAM-06 INV-LK-31)
@@ -5821,6 +5901,9 @@ impl<S: ExecSource> SessionExec<S> {
             audit_event_id,
             outbox_event_id,
         };
+        // q79 C8a (nv-stx's SEAM-05 ruling (iii)): held before the plan pins the parts, until the job is dropped: a part
+        // manifest the answered Complete names is not in metadata until its publication, so CP-017 waits meanwhile
+        let pending = Arc::new(self.host.reclaim.live().hold_complete(req.upload_id));
         let Some(decided) = serving(io, || complete_early(&ports, &req, ids)) else {
             return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
         };
@@ -5831,7 +5914,10 @@ impl<S: ExecSource> SessionExec<S> {
                 drop(slot);
                 two_sync()
             }
-            EarlyComplete::Acked(outcome, job) => {
+            EarlyComplete::Acked(outcome, mut job) => {
+                if let Some(c) = job.complete.as_mut() {
+                    c.pending = Some(pending);
+                }
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(
@@ -6225,6 +6311,10 @@ impl<S: ExecSource> SessionExec<S> {
         if let Some(px::target_identity::Kind::IdentityMapping(t)) = target {
             return self.identity_mapping(env, d, t, scope, received_at);
         }
+        // S4.7 (WP-D3-07): nor does a folder-security operation (the namespace's folder records)
+        if let Some(px::target_identity::Kind::FolderSecurity(t)) = target {
+            return self.folder_security(env, d, t, scope, received_at);
+        }
         // S4.6 writer locks: a kind 15 token has its own admission (verify_writer_lock), never the object rows
         if let Some(px::target_identity::Kind::WriterLock(t)) = target {
             return self.writer_lock(env, d, t, scope, received_at);
@@ -6242,7 +6332,8 @@ impl<S: ExecSource> SessionExec<S> {
                 px::target_identity::Kind::Bucket(_)
                 | px::target_identity::Kind::Principal(_)
                 | px::target_identity::Kind::WriterLock(_)
-                | px::target_identity::Kind::IdentityMapping(_),
+                | px::target_identity::Kind::IdentityMapping(_)
+                | px::target_identity::Kind::FolderSecurity(_),
             )
             | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);

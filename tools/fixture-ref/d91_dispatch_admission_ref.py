@@ -151,10 +151,11 @@ BUCKET_NAME = b"new-bucket"
 
 OP_CREATE_PRINCIPAL = 55                                         # S1.14 task 3 (pilot): CreateTenantPrincipal
 OP_PUT_IDENTITY_MAPPING, OP_LIST_IDENTITY_MAPPINGS = 65, 68      # S4.7 (pilot): two of the identity-mapping operations
+OP_PUT_FOLDER_SECURITY, OP_GET_FOLDER_SECURITY = 69, 70          # S4.7 (WP-D3-07): two of the folder-security operations
 
 
 def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None,
-                 create_principal=False, identity=False):
+                 create_principal=False, identity=False, folder=False):
     # Bucket ops PR2b: a kind 13 BucketAdmin token; its body binds BucketAdminBinding v1 (SEAM-14 block 0x1403):
     # NamespaceScope, target Create { name } (tag 1, bytes16) or, with `bucket` (PR2c), Delete { bucket } (tag 2,
     # BucketId), operation, worker, policy
@@ -167,6 +168,8 @@ def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINC
     binding = u16(0x1403) + u16(1) + TENANT + ns
     if identity:
         binding += u8(4)                                         # S4.7: target IdentityAdmin (no payload)
+    elif folder:
+        binding += u8(5)                                         # S4.7 (WP-D3-07): target FolderSecurity (no payload)
     elif create_principal:
         binding += u8(3)                                         # S1.14 task 3: target CreatePrincipal (no payload)
     elif bucket is None:
@@ -240,6 +243,10 @@ def render():
         "token-identity-put-a=" + bucket_token(op=OP_PUT_IDENTITY_MAPPING, identity=True).hex(),
         "token-identity-put-b=" + bucket_token(ns=NS_B, op=OP_PUT_IDENTITY_MAPPING, identity=True).hex(),
         "token-identity-list-a=" + bucket_token(op=OP_LIST_IDENTITY_MAPPINGS, identity=True).hex(),
+        # S4.7 (WP-D3-07): A's (and B's) PutFolderSecurity token and A's GetFolderSecurity token, target FolderSecurity
+        "token-folder-put-a=" + bucket_token(op=OP_PUT_FOLDER_SECURITY, folder=True).hex(),
+        "token-folder-put-b=" + bucket_token(ns=NS_B, op=OP_PUT_FOLDER_SECURITY, folder=True).hex(),
+        "token-folder-get-a=" + bucket_token(op=OP_GET_FOLDER_SECURITY, folder=True).hex(),
         # B3 (SEAM-02 §3.13): A's ObjectRead GET of the current version, unresolved (all-zero generation), range
         # [0, 2^64 - 1); and an ObjectDelete token carrying the same zero generation (S6.23 D2-3: the blind DELETE's
         # withdraw-only token; every other non-ObjectRead decoder refuses it)
