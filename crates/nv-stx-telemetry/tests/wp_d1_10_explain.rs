@@ -98,6 +98,57 @@ fn a_deep_chain_is_bounded() {
     );
 }
 
+/// Pilot review HIGH 1: a dispatched PutObject whose publication left no span (one-sync publishes on a pool thread)
+/// is never `uncommitted` and never complete.
+#[test]
+fn a_put_without_a_publication_span_is_unknown_not_uncommitted() {
+    let lines = [
+        span(SpanService::Lb, "PutObject", Some("aa"), ROOT_PARENT, 1),
+        span(SpanService::Lb, "exec.dispatch", None, "aa", 2),
+        span(SpanService::Storage, "put", Some("bb"), "aa", 3),
+        span(SpanService::Storage, "cp014.write", None, "bb", 4),
+    ];
+    let x = explain(RQ, &lines, &READ);
+    assert!(!x.complete());
+    assert_eq!(
+        x.missing,
+        vec![(SpanService::Storage, GapReason::PublicationUnrecorded)]
+    );
+    assert_eq!(x.publication, None);
+    // the same request with a `publish_group` line is confirmed
+    let mut with = lines.to_vec();
+    with.push(span(
+        SpanService::Storage,
+        "cp019.publish_group",
+        None,
+        "bb",
+        5,
+    ));
+    let y = explain(RQ, &with, &READ);
+    assert!(y.complete(), "{:?}", y.missing);
+    assert_eq!(y.publication, Some(Publication::Confirmed));
+}
+
+/// Pilot review HIGH 2: a write the lb records as a root line only (DeleteObject) whose storage spans are gone is a
+/// storage `no_spans` gap, never complete.
+#[test]
+fn a_root_only_write_without_storage_spans_is_a_gap() {
+    let x = explain(
+        RQ,
+        &[span(
+            SpanService::Lb,
+            "DeleteObject",
+            Some("aa"),
+            ROOT_PARENT,
+            1,
+        )],
+        &READ,
+    );
+    assert!(!x.complete());
+    assert_eq!(x.missing, vec![(SpanService::Storage, GapReason::NoSpans)]);
+    assert_eq!(x.publication, None);
+}
+
 /// Every string is escaped: the output is one JSON object even when a spool line carries quotes and control bytes.
 #[test]
 fn json_escapes_spool_strings() {

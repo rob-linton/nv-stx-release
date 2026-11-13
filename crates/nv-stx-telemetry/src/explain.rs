@@ -10,13 +10,16 @@
 //!   the lb's spans) become steps under it with no start of their own. A span whose parent is not among the lines is
 //!   listed after the tree and reported as an `unlinked` gap.
 //! - **Coverage** is `complete` only when every service the request reached left spans: a spool that is missing or
-//!   unreadable, an lb root that is absent, or an lb that dispatched to storage (`exec.dispatch`) with no storage span
-//!   for the request, is a gap naming the service and the reason. Missing evidence is never reported as success
-//!   (SEAM-18 §6, COV NO DATA).
-//! - **Publication** (PDE §5 L121): `confirmed` when every publication step (`cp019.publish`, `cp019.commit_part`,
-//!   `cp019.delete`) answered OK; `ambiguous` when one failed (a failed commit call does not prove nothing was
-//!   written); `uncommitted` when a write operation has no publication step and storage's coverage is complete; absent
-//!   for a read or when storage's spans are missing.
+//!   unreadable, an lb root that is absent, storage with no span of a request the lb dispatched (`exec.dispatch`) or
+//!   whose lb steps were not recorded (only `PutObject` and `GetObject` record them, so any other root expects storage
+//!   spans), or a write with no publication span, is a gap naming the service and the reason. Missing evidence is
+//!   never reported as success (SEAM-18 §6, COV NO DATA); a false gap is the safe error.
+//! - **Publication** (PDE §5 L121): `confirmed` when every publication step (`cp019.publish`, `cp019.publish_group`,
+//!   `cp019.complete_ordered`, `cp019.commit_part`, `cp019.delete`) answered OK; `ambiguous` when one failed (a failed
+//!   commit call does not prove nothing was written); `uncommitted` only on positive evidence: a write whose lb steps
+//!   were recorded without an `exec.dispatch` and of which storage's read spool holds nothing. Any other write with no
+//!   publication step is absent with a `publication_unrecorded` gap: one-sync publishes on a pool thread that records no
+//!   span. Absent for a read.
 //! - **Kinds** come from one closed table ([`step_kind`]) mapping span names to §3.14's `StepKind`s; a span with no
 //!   kind is still listed, with `kind` null, so nothing is hidden.
 //! - Every string comes from a spool and is escaped on output; the spools carry no object key, bucket, principal,
@@ -150,6 +153,8 @@ pub enum GapReason {
     NoSpans,
     /// One of its spans names a parent that is not among the lines.
     Unlinked,
+    /// A write left no publication span (storage's only), so its publication state is unknown.
+    PublicationUnrecorded,
 }
 
 impl GapReason {
@@ -159,6 +164,7 @@ impl GapReason {
             Self::SourceUnreadable => "source_unreadable",
             Self::NoSpans => "no_spans",
             Self::Unlinked => "unlinked",
+            Self::PublicationUnrecorded => "publication_unrecorded",
         }
     }
 }
@@ -210,7 +216,11 @@ pub fn step_kind(op: &str) -> Option<StepKind> {
         | "exec.admit" => StepKind::Authz,
         "ext.hook" => StepKind::Hook,
         "cp014.read" | "cp014.write" | "cp014.release" => StepKind::Persistence,
-        "cp019.publish" | "cp019.commit_part" | "cp019.delete" => StepKind::Publication,
+        "cp019.publish"
+        | "cp019.publish_group"
+        | "cp019.complete_ordered"
+        | "cp019.commit_part"
+        | "cp019.delete" => StepKind::Publication,
         "rdma.write" => StepKind::DeviceCompletion,
         _ => return None,
     })
@@ -504,6 +514,12 @@ pub fn explain(
         l.svc == SpanService::Lb
             && (l.op == "exec.dispatch" || l.inline.iter().any(|c| c.op == "exec.dispatch"))
     });
+    // Whether the lb recorded its own steps for the request (child lines for a PutObject, inline classes for a
+    // GetObject); without them (DeleteObject, UploadPart, CompleteMultipartUpload, CopyObject, ...) a missing
+    // `exec.dispatch` proves nothing, so storage's spans are expected whenever an lb root exists.
+    let lb_detail = lines.iter().any(|l| {
+        l.svc == SpanService::Lb && (l.parent_span_id != ROOT_PARENT || !l.inline.is_empty())
+    });
     for svc in SpanService::ALL {
         match read_of(svc) {
             SourceRead::Missing => missing.push((svc, GapReason::SourceMissing)),
@@ -511,7 +527,7 @@ pub fn explain(
             SourceRead::Read => {
                 let expected = match svc {
                     SpanService::Lb => true,
-                    SpanService::Storage => dispatched,
+                    SpanService::Storage => dispatched || (root.is_some() && !lb_detail),
                 };
                 if expected && !has(svc) {
                     missing.push((svc, GapReason::NoSpans));
@@ -519,24 +535,35 @@ pub fn explain(
             }
         }
     }
-    missing.sort();
-    missing.dedup();
-    let storage_whole = !missing.iter().any(|(s, _)| *s == SpanService::Storage);
     let pubs: Vec<&ExplainStep> = steps
         .iter()
         .filter(|s| s.kind == Some(StepKind::Publication))
         .collect();
+    let write = root.is_some_and(|r| WRITE_OPS.contains(&r.op.as_str()));
     let publication = if !pubs.is_empty() {
         Some(if pubs.iter().any(|s| s.failed_any()) {
             Publication::Ambiguous
         } else {
             Publication::Confirmed
         })
-    } else if root.is_some_and(|r| WRITE_OPS.contains(&r.op.as_str())) && storage_whole {
+    } else if write
+        && lb_detail
+        && !dispatched
+        && !has(SpanService::Storage)
+        && read_of(SpanService::Storage) == SourceRead::Read
+    {
+        // positive evidence only: the lb recorded its steps and never dispatched, and storage holds nothing of it
         Some(Publication::Uncommitted)
     } else {
+        if write && !missing.iter().any(|(s, _)| *s == SpanService::Storage) {
+            // a write whose publication left no span (one-sync publishes on a pool thread with no span collector):
+            // its state is unknown, never `uncommitted`, and the explanation is not complete
+            missing.push((SpanService::Storage, GapReason::PublicationUnrecorded));
+        }
         None
     };
+    missing.sort();
+    missing.dedup();
     CausalExplanation {
         request_id: request_id.to_owned(),
         trace_id: root
