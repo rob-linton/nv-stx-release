@@ -246,8 +246,8 @@ pub fn admission_uri_of(leaf_der: &[u8]) -> Result<AdmissionId, IdCode> {
 /// The admission lineages a leaf names (every SAN URI 2, §3.12 L1065), as 16-byte `AdmissionId`s; empty when it names
 /// none or does not parse. For the §3.13.1 and §3.19.1 revocation step, which checks the lineage without decision
 /// bytes; call it only on a leaf [`VerifiedLeaf::verify`] accepted (which already refused an `adm-uri` of another
-/// domain or cluster).
-pub(crate) fn lineage_of(leaf_der: &[u8]) -> Vec<[u8; 16]> {
+/// domain or cluster). Public for the agent's `KmsAdmin` relay (S4.17), which runs the §3.13.1 step on a CP-023 leaf.
+pub fn lineage_of(leaf_der: &[u8]) -> Vec<[u8; 16]> {
     let der = CertificateDer::from(leaf_der);
     let Ok(cert) = webpki::EndEntityCert::try_from(&der) else {
         return Vec::new();

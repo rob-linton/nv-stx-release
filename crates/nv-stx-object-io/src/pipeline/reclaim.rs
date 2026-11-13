@@ -99,9 +99,59 @@ pub struct DeadSegment {
 /// before its first record is written until it returns (committed, so its rows exist, or failed); storage is the pool's
 /// one writer (SEAM-04 INV-PF-36), so a lease not held here belongs to no live upload. In memory: no request outlives a
 /// restart, so an empty set after one is exact.
+///
+/// q79 C8a (nv-stx's SEAM-05 ruling of 13 November 2026, (iii)): it also counts, per upload, the one-sync Completes this
+/// process answered and has not yet published (or given up). Their pinned ASSEMBLY lives only in the carrier record until
+/// the publication writes the completion, so a part manifest such a Complete names is not yet visible in metadata; kind
+/// 7 and kind 8 wait while one is pending (bounded: the publication ends, or the Complete is quarantined and held).
+///
+/// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): and, where storage can run more than one storage node, the
+/// hook ([`RemoteWindows`]) through which every upload-level retire asks whether another node may hold an answered,
+/// unpublished one-sync write of the bucket (a Complete whose pinned ASSEMBLY no metadata names yet).
 #[derive(Debug, Default)]
 pub struct LiveLeases {
     held: Mutex<HashMap<[u8; 16], usize>>,
+    completes: std::sync::Arc<Mutex<HashMap<[u8; 16], usize>>>,
+    remote: std::sync::OnceLock<std::sync::Arc<dyn RemoteWindows>>,
+}
+
+/// q79 C8d: another storage node's answered, unpublished one-sync writes, as its q90 NodeWindow row lists their buckets.
+/// Storage installs one wherever it can run more than one storage node; it reads the rows at call time (a node joining
+/// later is seen), and answers `true` (wait) whenever it cannot prove otherwise: rows unreadable, a scope it cannot
+/// name, or another node's row listing the bucket and not settled past the call's own fresh snapshot.
+pub trait RemoteWindows: Send + Sync + core::fmt::Debug {
+    /// Whether another node may hold an answered, unpublished one-sync write of `bucket` in `ns` (fail closed).
+    fn pending<'a>(
+        &'a self,
+        ns: nv_stx_types::NamespaceScope,
+        bucket: BucketId,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = bool> + Send + 'a>>;
+}
+
+/// q79 C8d: upload-level retires (kinds 3, 5, 7 and 8, and the upload gate) that waited on another node's window: a
+/// stuck or down peer shows here. Process-wide.
+pub static REMOTE_WINDOW_WAITS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q79 C8a: a pending one-sync Complete of an upload, held from before its answer until its publication ends (published,
+/// given up or failed); dropping it releases it. Owned, so it travels with the background job.
+#[derive(Debug)]
+pub struct CompleteHold {
+    completes: std::sync::Arc<Mutex<HashMap<[u8; 16], usize>>>,
+    upload: [u8; 16],
+}
+
+impl Drop for CompleteHold {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.completes.lock()
+            && let Some(n) = m.get_mut(&self.upload)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.upload);
+            }
+        }
+    }
 }
 
 /// A [`LiveLeases`] hold; dropping it releases the lease.
@@ -130,6 +180,63 @@ impl LiveLeases {
         self.held
             .lock()
             .map_or(true, |held| held.contains_key(lease.as_bytes()))
+    }
+
+    /// q79 C8d: installs the cross-node hook (once; a second is ignored and answered `false`).
+    pub fn set_remote(&self, remote: std::sync::Arc<dyn RemoteWindows>) -> bool {
+        self.remote.set(remote).is_ok()
+    }
+
+    /// q79 C8d: whether an upload-level retire of `bucket` must wait for another node's window: `false` with no hook
+    /// (one storage node, or a product start, whose multi-node start takes two-sync), else the hook's answer, and `true`
+    /// for a scope that names no tenant or namespace (fail closed). Each wait is counted ([`REMOTE_WINDOW_WAITS`]).
+    pub async fn remote_pending(&self, scope: &MetadataScope, bucket: BucketId) -> bool {
+        let Some(remote) = self.remote.get() else {
+            return false;
+        };
+        let pending = match (scope.tenant_id(), scope.namespace_id()) {
+            (Some(tenant), Some(namespace)) => {
+                remote
+                    .pending(nv_stx_types::NamespaceScope { tenant, namespace }, bucket)
+                    .await
+            }
+            _ => true,
+        };
+        if pending {
+            let n = REMOTE_WINDOW_WAITS
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            if n == 1 || n.is_multiple_of(100) {
+                tracing::warn!(
+                    waits = n,
+                    origin = ORIGIN,
+                    "io.reclaim: an upload-level retire waits on another storage node's window (an answered, \
+                     unpublished one-sync write of its bucket there)"
+                );
+            }
+        }
+        pending
+    }
+
+    /// q79 C8a: holds `upload` as having an answered, unpublished one-sync Complete until the returned hold drops.
+    pub fn hold_complete(&self, upload: UploadId) -> CompleteHold {
+        let upload = *upload.as_bytes();
+        if let Ok(mut m) = self.completes.lock() {
+            let n = m.entry(upload).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        CompleteHold {
+            completes: std::sync::Arc::clone(&self.completes),
+            upload,
+        }
+    }
+
+    /// q79 C8a: whether this process holds an answered, unpublished one-sync Complete of `upload`. A poisoned set
+    /// answers `true`: fail closed, the part reclaim waits.
+    pub fn completes_pending(&self, upload: UploadId) -> bool {
+        self.completes
+            .lock()
+            .map_or(true, |m| m.contains_key(upload.as_bytes()))
     }
 }
 
@@ -839,6 +946,8 @@ enum Recheck<'a> {
     /// q79 C7: no part row of the upload names the part's manifest, or the upload is aborted, reclaimed or gone; the
     /// upload and the part row read locked, so a part commit naming the manifest conflicts with the flip.
     PartPages(&'a PartStagedPages),
+    /// q79 C8a: as `PartPages`, for the manifest a re-upload's part row replaced.
+    PartReplaced(&'a PartReplaced),
 }
 
 impl<'a> Recheck<'a> {
@@ -858,6 +967,10 @@ impl<'a> Recheck<'a> {
                 key: &c.key,
             },
             Self::PartPages(p) => Obj {
+                bucket: p.bucket,
+                key: &p.key,
+            },
+            Self::PartReplaced(p) => Obj {
                 bucket: p.bucket,
                 key: &p.key,
             },
@@ -884,7 +997,8 @@ impl<'a> Recheck<'a> {
                 }
                 no_version(txn, c).await
             }
-            Self::PartPages(p) => Ok(part_names_manifest(txn, p).await? == PartRef::Free),
+            Self::PartPages(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
+            Self::PartReplaced(p) => Ok(part_names_manifest(txn, p.at()).await? == PartRef::Free),
         }
     }
 
@@ -901,6 +1015,14 @@ impl<'a> Recheck<'a> {
                 expires_after_ns: 0,
             },
             Self::PartPages(p) => PublicationMarker {
+                commit_id: commit_id.as_bytes().to_vec(),
+                outcome: MarkerOutcome::Committed as i32,
+                bucket_id: p.bucket.as_bytes().to_vec(),
+                key: p.key.as_bytes().to_vec(),
+                generation: p.generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+            Self::PartReplaced(p) => PublicationMarker {
                 commit_id: commit_id.as_bytes().to_vec(),
                 outcome: MarkerOutcome::Committed as i32,
                 bucket_id: p.bucket.as_bytes().to_vec(),
@@ -1543,7 +1665,8 @@ const GATE_PASSES: usize = 4;
 ///   completion references retires ([`referenced_parts`]), each batch rechecking the upload as planned. Run again
 ///   whenever one of its completions stops being live (MP2a: a Complete's version is retired without its parts).
 /// - A hold (a given-up acked Complete, design v2 H3), a `Completed` upload with no recorded completion (completed
-///   before MP2), or a live completion whose ASSEMBLY cannot be read reclaims nothing. `Initiated`, `Expired` or an
+///   before MP2), or a live completion whose ASSEMBLY cannot be read reclaims nothing. q79 C8d: `None` (not due)
+///   while another storage node's window lists the bucket ([`LiveLeases::remote_pending`]). `Initiated`, `Expired` or an
 ///   absent upload: nothing.
 ///
 /// # Errors
@@ -1553,10 +1676,16 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     u: &AbortedUpload,
+    live: &LiveLeases,
     lwm: u64,
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    // q79 C8d (nv-stx's ruling (c)): another node may hold an answered, unpublished Complete of the upload, whose pinned
+    // parts no metadata names yet: wait (`None`) before any locked read, so the gate's snapshot follows the barrier
+    if live.remote_pending(scope, u.bucket).await {
+        return Ok(None);
+    }
     for _ in 0..GATE_PASSES {
         let row = {
             let mut txn = md
@@ -1915,7 +2044,7 @@ pub struct PartStagedPages {
 /// settled and may reference any of its parts, so a held upload is live in every state.
 async fn part_names_manifest<T: GuardedTxn>(
     txn: &mut T,
-    p: &PartStagedPages,
+    p: PartAt<'_>,
 ) -> Result<PartRef, NvStxError> {
     let upload = txn
         .get_for_update::<MultipartUpload>(&MultipartUploadKey {
@@ -1926,6 +2055,21 @@ async fn part_names_manifest<T: GuardedTxn>(
     let Some(u) = upload.filter(|u| u.record.key == p.key.as_bytes()) else {
         return Ok(PartRef::Free);
     };
+    // q79 C8a (nv-stx's ruling, the completions guard): a published Complete pins its parts in its ASSEMBLY, never by
+    // re-reading the part rows (an ordered Complete publishes the root it pinned before its answer), so a manifest a
+    // live completion's ASSEMBLY names is referenced in any upload state; one that cannot be read is too (fail closed)
+    if !u.record.completions.is_empty() {
+        let au = AbortedUpload {
+            bucket: p.bucket,
+            key: p.key.clone(),
+            upload: p.upload,
+            generation: p.generation,
+        };
+        match referenced_parts(txn, &au, &u.record).await? {
+            Some(keep) if !keep.contains(p.manifest.as_bytes()) => {}
+            _ => return Ok(PartRef::Named),
+        }
+    }
     let held = !u.record.holds.is_empty();
     let live = held
         || u.record.state == UploadState::Initiated as i32
@@ -1947,6 +2091,187 @@ async fn part_names_manifest<T: GuardedTxn>(
             false => PartRef::Free,
         },
     )
+}
+
+/// q79 C7/C8a: the part a handoff names, for [`part_names_manifest`].
+#[derive(Clone, Copy)]
+struct PartAt<'a> {
+    bucket: BucketId,
+    key: &'a ObjectKey,
+    generation: InternalGenerationId,
+    upload: UploadId,
+    part_number: u16,
+    manifest: ManifestId,
+}
+
+impl PartStagedPages {
+    fn at(&self) -> PartAt<'_> {
+        PartAt {
+            bucket: self.bucket,
+            key: &self.key,
+            generation: self.generation,
+            upload: self.upload,
+            part_number: self.part_number,
+            manifest: self.manifest,
+        }
+    }
+}
+
+/// q79 C8a (review M1): the manifest a re-upload's part row replaced, as its [`Handoff::PartReplaced`] names it, with
+/// the SHA-256 of its root (page 0) read in the replacing transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartReplaced {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+    pub upload: UploadId,
+    pub part_number: u16,
+    pub manifest: ManifestId,
+    pub root_digest: [u8; 32],
+}
+
+impl PartReplaced {
+    fn at(&self) -> PartAt<'_> {
+        PartAt {
+            bucket: self.bucket,
+            key: &self.key,
+            generation: self.generation,
+            upload: self.upload,
+            part_number: self.part_number,
+            manifest: self.manifest,
+        }
+    }
+}
+
+/// q79 C8a (review M1; nv-stx's ruling of 13 November 2026, conditions 2 and 3): marks every record of the manifest a
+/// re-upload replaced `Retiring` at `now_ms` once no part row of the upload names it, rechecked locked in each flip
+/// transaction. The walk starts at the root (page 0), checked against the digest the handoff carries and as this
+/// manifest's own root in this namespace: a Leaf root gives its records, a level-1 Interior root its leaf pages' (C7);
+/// anything else, or an unreadable or mismatching root or leaf, retires nothing, is warned and counted
+/// ([`PART_LEAVES_UNREADABLE`]) and is `ERR_INTERNAL` (the cursor waits before it, as kind 7's integrity path). `None`
+/// while this process holds an answered, unpublished one-sync Complete of the upload ([`LiveLeases::completes_pending`]).
+/// A manifest a live completion's ASSEMBLY names is Named in any upload state (the completions guard). `Some(0)`
+/// while a part row still names the manifest (a replay or an idempotent re-commit) and for a held upload (ruling (c):
+/// consumed, left in place, counted in [`PART_PAGES_HELD`]); otherwise the rows flipped.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged root or leaf (`ERR_INTERNAL`).
+pub async fn retire_replaced_part<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    p: &PartReplaced,
+    live: &LiveLeases,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    // q79 C8a (iii): an answered one-sync Complete of the upload this process has not yet published may name the
+    // manifest; its completion is not in metadata yet, so wait (bounded: it publishes, or is quarantined and held)
+    // q79 C8d: and another node's (its window lists the bucket), before the locked recheck
+    if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
+        return Ok(None);
+    }
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            match part_names_manifest(&mut txn, p.at()).await? {
+                PartRef::Named => Ok(Kept::Named),
+                PartRef::Held => Ok(Kept::Held),
+                PartRef::Free => replaced_records(&mut txn, scope, p).await.map(Kept::Free),
+            }
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Kept::Free(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            Kept::Named => return Ok(Some(0)),
+            Kept::Held => {
+                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    origin = ORIGIN,
+                    upload = ?p.upload.as_bytes(),
+                    part_number = p.part_number,
+                    manifest = ?p.manifest.as_bytes(),
+                    "io.reclaim: a held upload's replaced part is left in place; the handoff is consumed"
+                );
+                return Ok(Some(0));
+            }
+        }
+    };
+    let flipped = flip(
+        md,
+        scope,
+        &records,
+        now_ms,
+        &mut mint,
+        Recheck::PartReplaced(p),
+    )
+    .await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a replaced multipart part's records are retiring"
+        );
+    }
+    Ok(Some(flipped))
+}
+
+/// q79 C8a: the records of the replaced manifest `p` names, walked from its digest-checked root (see
+/// [`retire_replaced_part`]); `ERR_INTERNAL` (warned and counted) for anything that is not a whole part manifest.
+async fn replaced_records<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    p: &PartReplaced,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let obj = Recheck::PartReplaced(p).obj();
+    let unreadable = |why: &'static str| {
+        PART_LEAVES_UNREADABLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            origin = ORIGIN,
+            upload = ?p.upload.as_bytes(),
+            part_number = p.part_number,
+            manifest = ?p.manifest.as_bytes(),
+            why,
+            "io.reclaim: a replaced part's manifest is not whole; nothing retired"
+        );
+        refuse(err::ERR_INTERNAL)
+    };
+    let Some(root) = txn
+        .get::<ManifestPageBody>(&obj.page(p.manifest, 0))
+        .await?
+    else {
+        return Err(unreadable("no root page"));
+    };
+    if sha256(root.record.as_bytes()) != p.root_digest {
+        return Err(unreadable("root digest"));
+    }
+    let Ok(d) = decode_manifest_page(root.record.as_bytes(), AuthTagPolicy::Absent) else {
+        return Err(unreadable("root does not decode"));
+    };
+    let own = (
+        scope.tenant_id().map(|t| *t.as_bytes()),
+        scope.namespace_id().map(|n| *n.as_bytes()),
+    );
+    if !d.root
+        || d.assembly
+        || d.page_number != 0
+        || d.manifest_id != *p.manifest.as_bytes()
+        || own != (Some(d.tenant_id), Some(d.namespace_id))
+    {
+        return Err(unreadable("not this part's root"));
+    }
+    let mut out = Vec::new();
+    match part_leaf_records(txn, obj, p.manifest, d, &mut out).await {
+        Ok(true) => Ok(out),
+        Ok(false) => Err(refuse(err::ERR_INTERNAL)),
+        Err(_) => Err(unreadable("not a leaf or level-1 Interior root")),
+    }
 }
 
 /// q79 C7: what one locked read of [`retire_part_pages`] decided.
@@ -2086,7 +2411,11 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
-    if live.is_live(p.lease) {
+    // q79 C8d: before the locked recheck, whose snapshot is then taken after the barrier
+    if live.is_live(p.lease)
+        || live.completes_pending(p.upload)
+        || live.remote_pending(scope, p.bucket).await
+    {
         return Ok(None);
     }
     let records = {
@@ -2094,7 +2423,7 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let found = async {
-            match part_names_manifest(&mut txn, p).await? {
+            match part_names_manifest(&mut txn, p.at()).await? {
                 PartRef::Named if referenced_part_is_whole(&mut txn, p).await? => Ok(Kept::Named),
                 PartRef::Named => Err(refuse(err::ERR_INTERNAL)),
                 PartRef::Held => Ok(Kept::Held),
@@ -2310,7 +2639,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 // q87 MP2c: a Complete's version (linked, field 23) retires nothing itself; its upload's gate runs
                 match retire(md, scope, &s, now_ms, &mut mint).await {
                     Ok(n) => match linked_upload(md, scope, &s).await {
-                        Ok(Some(u)) => reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint)
+                        Ok(Some(u)) => reclaim_upload(md, scope, &u, live, lwm, now_ms, &mut mint)
                             .await
                             .map(|r| r.map(|m| m + n)),
                         Ok(None) => Ok(Some(n)),
@@ -2346,7 +2675,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     generation,
                 };
                 // q87 MP2c: through the upload gate, never at once (design v2 §3.5)
-                reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
+                reclaim_upload(md, scope, &u, live, lwm, now_ms, &mut mint).await
             }
             // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and the
             // upload-level gate (MP2c) reclaims what no live completion references
@@ -2362,7 +2691,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     upload,
                     generation,
                 };
-                reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
+                reclaim_upload(md, scope, &u, live, lwm, now_ms, &mut mint).await
             }
             Handoff::StagedChunks {
                 bucket,
@@ -2422,6 +2751,27 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 retire_answered_chunks(md, scope, &c, commit, now_ms, &mut mint)
                     .await
                     .map(Some)
+            }
+            // q79 C8a: the manifest a part re-upload replaced
+            Handoff::PartReplaced {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                root_digest,
+            } => {
+                let p = PartReplaced {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    root_digest,
+                };
+                retire_replaced_part(md, scope, &p, live, now_ms, &mut mint).await
             }
         };
         handoffs += 1;

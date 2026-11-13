@@ -3514,6 +3514,7 @@ mod bed_view {
             state: state as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         }
     }
 
@@ -3547,6 +3548,7 @@ mod bed_view {
         .unwrap();
         let record = BucketRecord {
             provider_attachment: field64,
+            folders_ever: false,
             ..bucket_record(BucketState::Active)
         };
         m.insert(key.clone(), encode_owned(&ns(A), &key, &record).unwrap());
@@ -3757,6 +3759,7 @@ mod bed_view {
             state: BucketState::Active as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         };
         let b_value = encode_owned(&ns(B), &key_of(B), &record).unwrap();
         m.insert(key_of(A), b_value);
@@ -4744,6 +4747,7 @@ mod put_admit_gate {
                 state: BucketState::Active as i32,
                 context: bucket_ctx(BUCKET).to_cbe_vec(),
                 provider_attachment: Vec::new(),
+                folders_ever: false,
             };
             let mut body = Vec::new();
             record.encode_body(&mut body).unwrap();

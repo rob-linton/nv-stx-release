@@ -164,9 +164,9 @@
       "title": "KMS/HSM custody and lifecycle",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
+      "state": "implemented-unqualified",
+      "operations": ["system.kms.admin_requests.create"],
+      "tests": ["ct_mgt_68_kms_relay_allow_cp023_relays_unchanged", "ct_mgt_68_kms_relay_deny_other_callers_before_the_body", "binary_agent_relay_carries_the_request_and_the_result_unchanged"],
       "requirement_refs": ["COV API-B14"]
     },
     {
@@ -462,7 +462,8 @@
       "state": "implemented-unqualified",
       "operations": [
         "dev.sessions.create", "dev.sessions.list", "dev.sessions.get", "dev.sessions.start", "dev.sessions.stop",
-        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
+        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.readiness.get",
+        "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
         "dev.sessions.os_actions.create", "dev.sessions.os_actions.list", "dev.sessions.builds.create",
         "dev.sessions.builds.list", "dev.sessions.builds.get", "dev.sessions.builds.cancel",
         "dev.sessions.artifacts.create", "dev.sessions.artifacts.list", "dev.sessions.artifacts.get",

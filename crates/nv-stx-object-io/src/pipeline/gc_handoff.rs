@@ -22,6 +22,9 @@
 //! - (q79 C7) a multipart part over 16 records' first leaf-page transaction: [`Handoff::PartStagedPages`], naming the
 //!   part's manifest, its leaf count and its staging lease; a consumer retires the leaves only once no part row of
 //!   its upload names that manifest.
+//! - (q79 C8a, review M1) a part re-upload's row-replacing transaction: [`Handoff::PartReplaced`], naming the replaced
+//!   row's manifest and the SHA-256 of its root (page 0); a consumer retires the whole manifest once no part row of the
+//!   upload names it.
 //!
 //! Payload v1 (namespace-private, never rendered; [`MAX_OUTBOX_DATA_LEN`] bounds it): big-endian, in this order, no
 //! trailing byte. `version` `0x01`; `kind` (1 superseded, 2 deleted, 3 aborted, 4 staged chunks); `bucket` 16 B;
@@ -30,8 +33,9 @@
 //! `staging_lease` 16 B, `count` u16 (1..=509) and `count` manifest IDs of 16 B (4), or `upload` 16 B (5, completion
 //! removed), or kind 4's fields then the PUT's `commit_id` 16 B (6, answered staged chunks; an older build decodes it as
 //! `None` and skips it: a leak, never a loss), or (7, q79 C7, part staged pages) `upload` 16 B,
-//! `part_number` u16 (1..=10,000), `manifest` 16 B, `staging_lease` 16 B and `leaves` u16 (1..=509: pages 1..=leaves). Every ID is a non-zero SEAM-02
-//! ID; anything else decodes as `None`, never as a default.
+//! `part_number` u16 (1..=10,000), `manifest` 16 B, `staging_lease` 16 B and `leaves` u16 (1..=509: pages 1..=leaves), or
+//! (8, q79 C8a, part replaced) `upload` 16 B, `part_number` u16 (1..=10,000), `manifest` 16 B and `root_digest` 32 B.
+//! Every ID is a non-zero SEAM-02 ID; anything else decodes as `None`, never as a default.
 use nv_stx_metadata::authority::{
     OutboxEventDraft, outbox_partition_from_digest, stripe_hash_input,
 };
@@ -111,6 +115,18 @@ pub enum Handoff {
         chunks: Vec<ManifestId>,
         commit: CommitId,
     },
+    /// (q79 C8a, review M1) A re-upload of `part_number` of `upload` (staged as `generation`) replaced the part row that
+    /// named `manifest`, whose root (page 0) had the SHA-256 `root_digest`; its records are unreferenced staging once no
+    /// part row of the upload names `manifest`.
+    PartReplaced {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+        upload: UploadId,
+        part_number: u16,
+        manifest: ManifestId,
+        root_digest: [u8; 32],
+    },
     /// (q87 MP2) A DELETE removed `generation`, the version a Complete of `upload` published; the version owned no
     /// record, so nothing is retired from it, and the upload-level gate decides its parts.
     CompletionRemoved {
@@ -131,6 +147,7 @@ impl Handoff {
             Self::CompletionRemoved { .. } => 5,
             Self::AnsweredStagedChunks { .. } => 6,
             Self::PartStagedPages { .. } => 7,
+            Self::PartReplaced { .. } => 8,
         }
     }
 
@@ -172,6 +189,12 @@ impl Handoff {
                 ..
             }
             | Self::PartStagedPages {
+                bucket,
+                key,
+                generation,
+                ..
+            }
+            | Self::PartReplaced {
                 bucket,
                 key,
                 generation,
@@ -243,6 +266,21 @@ impl Handoff {
                 out.extend_from_slice(manifest.as_bytes());
                 out.extend_from_slice(lease.as_bytes());
                 out.extend_from_slice(&leaves.to_be_bytes());
+            }
+            Self::PartReplaced {
+                upload,
+                part_number,
+                manifest,
+                root_digest,
+                ..
+            } => {
+                if !(1..=10_000).contains(part_number) {
+                    return None;
+                }
+                out.extend_from_slice(upload.as_bytes());
+                out.extend_from_slice(&part_number.to_be_bytes());
+                out.extend_from_slice(manifest.as_bytes());
+                out.extend_from_slice(root_digest);
             }
         }
         (out.len() <= MAX_OUTBOX_DATA_LEN).then_some(out)
@@ -341,6 +379,24 @@ impl Handoff {
                     manifest,
                     lease,
                     leaves,
+                }
+            }
+            8 => {
+                let upload = UploadId::from_bytes(r.id()?).ok()?;
+                let part_number = r.u16()?;
+                let manifest = ManifestId::from_bytes(r.id()?).ok()?;
+                let root_digest: [u8; 32] = r.take(32)?.try_into().ok()?;
+                if !(1..=10_000).contains(&part_number) {
+                    return None;
+                }
+                Self::PartReplaced {
+                    bucket,
+                    key,
+                    generation,
+                    upload,
+                    part_number,
+                    manifest,
+                    root_digest,
                 }
             }
             _ => return None,

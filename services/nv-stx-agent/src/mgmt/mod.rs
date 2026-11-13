@@ -19,6 +19,8 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+// WP-D1-04 task 3: HELLO key 20.2 from the data-stack role units
+pub(crate) mod data_stack;
 // GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
 pub(crate) mod events;
 pub(crate) mod idempotency;
@@ -29,6 +31,8 @@ pub(crate) mod indexes;
 pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod installations;
+// WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
+pub(crate) mod kms_relay;
 pub(crate) mod listener;
 pub(crate) mod local;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
