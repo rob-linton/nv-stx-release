@@ -1651,6 +1651,8 @@ fn the_consoles_audit_codes_are_distinct() {
         ACTION_STORE_RECOVER,
         ACTION_DEV_RUNS_CREATE,
         ACTION_DEV_RUNS_CANCEL,
+        ACTION_DEV_SESSIONS_RESET,
+        ACTION_DEV_SESSIONS_RESEED,
         trust::AUDIT_TRUST_CHANGED_ACTION,
         groups::AUDIT_DEVICE_GROUP_CHANGED_ACTION,
         sources::AUDIT_SOURCE_CHANGED_ACTION,
@@ -1663,7 +1665,7 @@ fn the_consoles_audit_codes_are_distinct() {
             panic!("audit code {code} is both {other} and {name}");
         }
     }
-    assert_eq!(seen.len(), 34);
+    assert_eq!(seen.len(), 36);
     assert_eq!(
         (seen[&71], seen[&72]),
         ("ACTION_DEV_RUNS_CREATE", "ACTION_DEV_RUNS_CANCEL")

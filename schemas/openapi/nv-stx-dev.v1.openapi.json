@@ -403,7 +403,9 @@
           "permitted_operations",
           "session_id",
           "state",
-          "workspace"
+          "workspace",
+          "workspace_generation",
+          "workspace_reset"
         ],
         "properties": {
           "cards": {"type": "array", "items": {"description": "SEAM-02 NodeId text form", "type": "string"}},
@@ -414,8 +416,26 @@
           "permitted_operations": {"type": "array", "items": {"type": "string"}},
           "session_id": {"description": "SEAM-02 DevSessionId `ds_...`", "type": "string"},
           "state": {"type": "string", "enum": ["created", "active", "stopping", "stopped", "invalidated"]},
-          "workspace": {"type": "string"}
+          "workspace": {"type": "string"},
+          "workspace_generation": {"description": "u64, decimal string: 1, then one more per D/reset or D/reseed", "type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+          "workspace_reset": {"description": "The last D/reset or D/reseed; null before the first", "anyOf": [{"$ref": "#/components/schemas/WorkspaceResetView"}, {"type": "null"}]}
         }
+      },
+      "WorkspaceResetView": {
+        "description": "A workspace replacement the console recorded. card_state is pending until the cards apply it (dev.workspace.reset|reseed, not carried yet): the console never reports the card's workspace as replaced",
+        "type": "object",
+        "required": ["card_state", "kind", "requested_at"],
+        "properties": {
+          "card_state": {"type": "string", "enum": ["pending"]},
+          "kind": {"type": "string", "enum": ["reset", "reseed"]},
+          "requested_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]}
+        },
+        "additionalProperties": false
+      },
+      "NoFields": {
+        "description": "An object with no members",
+        "type": "object",
+        "additionalProperties": false
       },
       "StateView": {
         "description": "The card's dev.state.snapshot answer (SEAM-17 §3.18.5 JSON): every u64 a decimal string",
@@ -565,36 +585,48 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.reset",
-        "summary": "Reset the session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset)",
+        "summary": "Reset the caller's session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset): a created or active session gets the next workspace_generation, and its pins, cards, card binding, floors and registry record are unchanged. The card applies it with dev.workspace.reset, not carried yet, so workspace_reset.card_state is pending. No request body, or an object with no members; every request is a new generation. Another principal's, an unknown, expired, stopping, stopped or invalidated session is the concealed 404",
+        "requestBody": {
+          "required": false,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NoFields"}}}
+        },
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionView"}}},
+            "description": "The session, with its new workspace_generation and workspace_reset.kind reset"
+          },
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
-          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-feature": "API-P06"
       }
     },
     "/dev/v1/sessions/{session_id}/reseed": {
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.reseed",
-        "summary": "Reseed the session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset)",
+        "summary": "Reseed the caller's session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset): as D/reset, and the card also reseeds the workspace's synthetic fixtures through product APIs when it applies it with dev.workspace.reseed, not carried yet, so workspace_reset.card_state is pending",
+        "requestBody": {
+          "required": false,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NoFields"}}}
+        },
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionView"}}},
+            "description": "The session, with its new workspace_generation and workspace_reset.kind reseed"
+          },
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
-          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-feature": "API-P06"
       }
     },
     "/dev/v1/sessions/{session_id}/cards/{node_id}/capabilities": {
