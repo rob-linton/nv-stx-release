@@ -59,7 +59,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::store::{Accounts, ConsoleStore};
+use crate::store::{Accounts, ConsoleStore, WorkspaceResetKind};
 
 pub(crate) mod actions;
 pub(crate) mod admins;
@@ -937,6 +937,19 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix(dev::START_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_reset = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| {
+            r.strip_suffix(dev::RESET_SUFFIX)
+                .map(|ds| (ds, WorkspaceResetKind::Reset))
+                .or_else(|| {
+                    r.strip_suffix(dev::RESEED_SUFFIX)
+                        .map(|ds| (ds, WorkspaceResetKind::Reseed))
+                })
+        })
+        .filter(|(n, _)| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_run = dev::run_path(&head.target);
@@ -1159,7 +1172,13 @@ async fn route<S: AsyncRead + Unpin>(
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
         // WP-D3-29 task 4: S/trust (console:trust.admin)
         ("GET", trust::TRUST_PATH) => trust::get(console),
-        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
+        ("PUT", trust::TRUST_PATH) => trust::put(
+            if_match,
+            &head.all(trust::TIMESTAMP_HEADER),
+            &body,
+            &session,
+            console,
+        ),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -1179,6 +1198,11 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", _) if dev_start.is_some() => {
             dev::start(dev_start.unwrap_or_default(), &session, console).await
         }
+        // WP-D1-04 task 5: D/reset and D/reseed record a new workspace generation, the session's creator only
+        ("POST", _) if dev_reset.is_some() => match dev_reset {
+            Some((ds, kind)) => dev::reset_workspace(ds, kind, &body, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // T6c/T6d: D/cards/{node_id}/capabilities and /state send dev.capabilities.get or dev.state.snapshot to the card
         ("GET", _) if dev_card_read.is_some() => match dev_card_read {
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,

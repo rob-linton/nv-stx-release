@@ -4,6 +4,7 @@
 
 pub mod allowlist;
 pub mod handles;
+pub mod job;
 pub mod metrics;
 pub mod receipts;
 pub mod state;

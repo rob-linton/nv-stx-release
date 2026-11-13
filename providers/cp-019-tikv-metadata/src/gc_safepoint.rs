@@ -193,6 +193,73 @@ fn random_id() -> Result<[u8; 16], MdError> {
     }
 }
 
+/// (S4.2 C1) A namespace snapshot lease this broker registered: its id and the timestamp it protects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceLease {
+    pub lease_id: [u8; 16],
+    pub protected_ts: u64,
+}
+
+/// (S4.2 C1) The Active ProtectedTimestampLease row a namespace registration at start timestamp `t` writes, owned by
+/// `Namespace{tenant, namespace}` and held by `holder`, protecting `t` for `ttl_ms` (its hard bound, `max_until`, is
+/// the same: nothing renews it).
+///
+/// # Errors
+/// `MD_SNAPSHOT_TOO_OLD` for `t` at or below the SafePoint `safe_point` (SEAM-03 INV-MD-21); `MD_VALUE_MALFORMED` for
+/// a row its own codec refuses (a zero ttl, a broker kind).
+#[allow(clippy::too_many_arguments)]
+pub fn namespace_lease(
+    lease_id: [u8; 16],
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    kind: LeaseKind,
+    t: u64,
+    safe_point: u64,
+    ttl_ms: u64,
+    holder: InstanceRef,
+) -> Result<ProtectedTimestampLease, MdError> {
+    // SEAM-03 INV-MD-21: registration reads SafePoint and refuses a timestamp it already passed
+    if t <= safe_point {
+        return Err(too_old());
+    }
+    let expires = physical_ms(t).saturating_add(ttl_ms);
+    let row = ProtectedTimestampLease {
+        lease_id: lease_id.to_vec(),
+        owner_scope: OwnerScopeKind::Namespace as i32,
+        owner_tenant: tenant.to_vec(),
+        owner_namespace: namespace.to_vec(),
+        kind: kind as i32,
+        protected_ts: t,
+        registered_ts: t,
+        expires_at_tso_ms: expires,
+        max_until_tso_ms: expires,
+        holder_instance: Some(holder),
+        holder_epoch: 1,
+        state: LeaseState::Active as i32,
+        ..ProtectedTimestampLease::default()
+    };
+    if ttl_ms == 0 || kind == LeaseKind::BrokerInstance {
+        return Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build());
+    }
+    // the row's own codec rules (encode_record checks the body), before it is written
+    dg::encode_record(&dg::lease_key(&lease_id)?, &row, 1)?;
+    Ok(row)
+}
+
+/// (S4.2 C1) Whether `l` is a namespace lease of `(tenant, namespace)` held by `holder`, which may release it.
+#[must_use]
+pub fn releasable(
+    l: &ProtectedTimestampLease,
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    holder: &InstanceRef,
+) -> bool {
+    l.owner_scope == OwnerScopeKind::Namespace as i32
+        && l.owner_tenant.as_slice() == tenant.as_slice()
+        && l.owner_namespace.as_slice() == namespace.as_slice()
+        && l.holder_instance.as_ref() == Some(holder)
+}
+
 fn optimistic() -> TransactionOptions {
     // a dropped GC transaction is logged, never a panic in the storage process
     TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn)
@@ -543,6 +610,129 @@ impl BrokerLease {
     #[must_use]
     pub fn known_safe_point(&self) -> u64 {
         self.st().safe_point
+    }
+
+    /// (S4.2 C1) Registers a snapshot lease owned by namespace `(tenant, namespace)`, held by this broker instance,
+    /// at one fresh TiKV timestamp: §3.14 step 1 for a namespace reader. One optimistic transaction reads SafePoint and
+    /// refuses a timestamp it already passed (`MD_SNAPSHOT_TOO_OLD`). It writes RegistrationEpoch, so it serialises
+    /// with every advancement as the broker lease's registration does, and writes the Active row ([`namespace_lease`]).
+    /// Nothing renews it: a holder that dies leaves a row the coordinator fences after its expiry and sweeps.
+    ///
+    /// # Errors
+    /// `MD_SNAPSHOT_TOO_OLD`; the client's class (a conflict with an advancement included: retry).
+    pub async fn register_namespace(
+        &self,
+        client: &TransactionClient,
+        tenant: &[u8; 16],
+        namespace: &[u8; 16],
+        kind: LeaseKind,
+        ttl: Duration,
+    ) -> Result<NamespaceLease, MdError> {
+        let lease_id = random_id()?;
+        let holder = self.instance();
+        let mut txn = client
+            .begin_with_options(optimistic())
+            .await
+            .map_err(|e| client_err(&e))?;
+        let r = async {
+            let t = txn.start_timestamp().version();
+            let sp_key = dg::safe_point_key()?;
+            let sp = match txn.get(sp_key.clone()).await.map_err(|e| client_err(&e))? {
+                Some(v) => dg::decode_record::<SafePoint>(&sp_key, &v)?.0.safe_point_ts,
+                None => 0,
+            };
+            let row = namespace_lease(
+                lease_id,
+                tenant,
+                namespace,
+                kind,
+                t,
+                sp,
+                GcConfig::ms(ttl),
+                holder,
+            )?;
+            let re_key = dg::registration_epoch_key()?;
+            let (counter, re_rev) =
+                match txn.get(re_key.clone()).await.map_err(|e| client_err(&e))? {
+                    Some(v) => {
+                        let (r, rev) = dg::decode_record::<RegistrationEpoch>(&re_key, &v)?;
+                        (r.counter, rev)
+                    }
+                    None => (0, 0),
+                };
+            let next = RegistrationEpoch {
+                counter: counter.checked_add(1).ok_or_else(unavailable)?,
+            };
+            txn.put(
+                re_key.clone(),
+                dg::encode_record(&re_key, &next, re_rev + 1)?,
+            )
+            .await
+            .map_err(|e| client_err(&e))?;
+            let key = dg::lease_key(&lease_id)?;
+            txn.put(key.clone(), dg::encode_record(&key, &row, 1)?)
+                .await
+                .map_err(|e| client_err(&e))?;
+            Ok::<_, MdError>(t)
+        }
+        .await;
+        match r {
+            Ok(t) => {
+                txn.commit().await.map_err(|e| client_err(&e))?;
+                Ok(NamespaceLease {
+                    lease_id,
+                    protected_ts: t,
+                })
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// (S4.2 C1) Ends a namespace lease this instance registered: its row is deleted (a Released row would never be
+    /// swept, and enough of them would pause advancement at [`MAX_LEASES`]). A row already gone (fenced and swept) is
+    /// done. A row of another holder or owner is refused, and kept.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for another holder's or owner's row; the client's class.
+    pub async fn release_namespace(
+        &self,
+        client: &TransactionClient,
+        tenant: &[u8; 16],
+        namespace: &[u8; 16],
+        lease: &NamespaceLease,
+    ) -> Result<(), MdError> {
+        let holder = self.instance();
+        let key = dg::lease_key(&lease.lease_id)?;
+        let mut txn = client
+            .begin_with_options(optimistic())
+            .await
+            .map_err(|e| client_err(&e))?;
+        let r = async {
+            let Some(v) = txn.get(key.clone()).await.map_err(|e| client_err(&e))? else {
+                return Ok(false);
+            };
+            let (l, _) = dg::decode_lease(&key, &v)?;
+            if !releasable(&l, tenant, namespace, &holder) {
+                return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+            }
+            txn.delete(key.clone()).await.map_err(|e| client_err(&e))?;
+            Ok::<_, MdError>(true)
+        }
+        .await;
+        match r {
+            Ok(true) => txn.commit().await.map(|_| ()).map_err(|e| client_err(&e)),
+            Ok(false) => {
+                let _ = txn.rollback().await;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// One renewal (the first one registers): §3.14 steps 1-2.

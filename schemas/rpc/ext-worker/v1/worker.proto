@@ -100,6 +100,7 @@ message CommittedInput {
   string content_type = 4;
   map<string, string> user_metadata = 5;
   bytes source_handle = 6;  // S3.2 describe: this object's Source handle (HandleRef), or empty (see DescribeArgs)
+  bytes job_handle = 7;     // S3.4: this delivery's Job handle (HandleRef kind 3), or empty: not a job (see HeartbeatArgs)
 }
 
 // What an `object.pre-publish` gate sees of the exact candidate (WP-D2-02 slice 1, SEAM-16 §3.9 0x0006, W5 before
@@ -212,7 +213,7 @@ message HostCall {
   uint32 method = 2;        // u16 range, SEAM-16 §3.12.4
   bytes args = 3;           // the method's argument message, encoded (ReadRangeArgs for 0x0001, DescribeArgs for
                             // 0x0002, LogRecord for 0x000B, StateGetArgs for 0x0006, StateCasArgs for 0x0007,
-                            // EmitMetricArgs for 0x000A)
+                            // EmitMetricArgs for 0x000A, CheckpointArgs for 0x0008, HeartbeatArgs for 0x0009)
   map<string, Extension> extensions = 100;
 }
 
@@ -345,5 +346,30 @@ message EmitMetricArgs {
   string name = 1;   // a declared extension.metrics[].name
   sint64 value = 2;  // counter: a delta >= 0; gauge: any i64 (integers only, so always finite)
   uint32 kind = 3;   // 1 counter, 2 gauge; must equal the declared kind (0 and every other value are refused)
+  map<string, Extension> extensions = 100;
+}
+
+// Job context (S3.4, WP-D2-04 slice 1; SEAM-16 §3.12.4 0x0008 checkpoint and 0x0009 heartbeat, "job context", §3.18).
+// When an object.committed delivery runs as a job, the broker issues one Job handle for it in CommittedInput.job_handle:
+// a HandleRef as for describe with kind 3 (job). Only an invocation that carries a Job handle may call these methods
+// (the allowlist holds them only then); any other is EXT_CAPABILITY_DENIED. The handle must be this invocation's Job
+// handle: a Source handle, a handle of another session or invocation, or a forged, malformed or absent one is
+// EXT_HANDLE_INVALID. The broker answers each call from the job coordinator's durable record, which checks the holder,
+// fence and lease on every heartbeat, checkpoint and finish: a lease the coordinator no longer holds (a cancel or a
+// takeover advanced the fence, or the lease expired) is EXT_LEASE_FENCED, and nothing is written; the worker should stop
+// working on the job. A heartbeat renews the lease (60 s from the call); the worker heartbeats at least every lease/4
+// (the SDK suggests 15 s). Args over a bound, or that do not read or carry an unknown critical extension:
+// EXT_WORKER_RESOURCE_EXCEEDED. The OK answer is a HostResult with status "" and an empty value.
+
+// 0x0009 heartbeat's args: at most 64 bytes encoded.
+message HeartbeatArgs {
+  bytes job_handle = 1;  // the Job HandleRef of this invocation
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0008 checkpoint's args: progress at most 4 KiB.
+message CheckpointArgs {
+  bytes job_handle = 1;  // the Job HandleRef of this invocation
+  bytes progress = 2;    // at most 4096 bytes; replaces the job's last checkpoint
   map<string, Extension> extensions = 100;
 }
