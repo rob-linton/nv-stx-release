@@ -2116,6 +2116,83 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The NamespaceSecurityProfile family tag (§3.4.4 `0xC0`; SEAM-02 §3.9).
+pub const FAMILY_NAMESPACE_SECURITY_PROFILE: u8 = 0xC0;
+
+/// NamespaceSecurityProfile `0xC0` key (§3.4.4): `(profile_version)`. Every version is retained (§3.6 L688).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceSecurityProfileKey {
+    pub profile_version: u64,
+}
+
+impl ReadSetKey for NamespaceSecurityProfileKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u64(self.profile_version);
+        Ok(())
+    }
+}
+
+read_set_key!(NamespaceSecurityProfileKey);
+
+impl ScanKey for NamespaceSecurityProfileKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Ok(Self {
+            profile_version: r.u64()?,
+        })
+    }
+}
+
+impl Record for crate::records::namespace_security_profile::NamespaceSecurityProfile {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_NAMESPACE_SECURITY_PROFILE;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::namespace_security_profile::NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION;
+    type Key = NamespaceSecurityProfileKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::namespace_security_profile::NAMESPACE_SECURITY_PROFILE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<NamespaceSecurityProfileKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body's profile_version is its key's (nv-stx5 condition 2), so a row stored under
+        // another version is refused, never read as the current profile
+        Ok(Some(NamespaceSecurityProfileKey {
+            profile_version: self.profile_version,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(
+            NamespaceSecurityProfileKey {
+                profile_version: self.profile_version,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
+/// The whole NamespaceSecurityProfile `0xC0` range of `scope`'s namespace: every version, in version order, so a
+/// reverse scan of limit 1 reads the current one (nv-stx5 condition 4).
+///
+/// # Errors
+/// The codec's error for a scope with no namespace.
+pub fn namespace_security_profile_range(
+    scope: &MetadataScope,
+) -> Result<crate::key::KeyRange, MdError> {
+    let start = scope.key(FAMILY_NAMESPACE_SECURITY_PROFILE)?.finish()?;
+    let end = crate::key::strinc(&start)?;
+    Ok(crate::key::KeyRange { start, end })
+}
+
 /// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
 pub const FAMILY_BUCKET_CONFIG_DOCUMENT: u8 = 0x0A;
 
