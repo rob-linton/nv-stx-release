@@ -1470,12 +1470,7 @@ impl<S: ExecSource> ExecHost<S> {
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
-            // the carriers' own segments and every segment their `records` name (S6.27: on any pool; review H1 of lane
-            // nv-stx on cd3564762), so a refused carrier's data records are held with it, never swept as orphans
-            let meta_segments = super::bench_replay::carrier_segments(&metas);
-            // q79 C5: a v6 carrier's chain sits on segments and pools no scanned meta names (its v6 lists only its final
-            // chunk); while one is unpublished its namespace's row-less records are held (C0b), with no read
-            let chained = metas.iter().any(|(m, _)| m.chain.is_some());
+            let holds = Unpublished::of(&metas);
             let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
             let n = replay_namespace_quarantining(
@@ -1500,11 +1495,7 @@ impl<S: ExecSource> ExecHost<S> {
                 settle_floor(store, &read, &scanned, "start");
             } else {
                 // their records have no metadata row, so the sweep would take them as orphans: kept
-                self.reclaim.hold(meta_segments);
-                if chained {
-                    self.reclaim
-                        .hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
-                }
+                holds.hold(&self.reclaim, &scope);
                 tracing::warn!(
                     namespace = %scope.namespace,
                     refused = n.refused,
@@ -2291,6 +2282,41 @@ fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
 fn segment_hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a start's replay of one namespace's metas makes the reclaimer keep when it leaves any of them unpublished
+/// (refused or quarantined): their records have no metadata row, so the sweep would take them as orphans.
+pub(super) struct Unpublished {
+    /// The carriers' own segments and every segment their `records` and `earlier` name (S6.27: on any pool; review H1
+    /// of lane nv-stx on cd3564762), and a v6 carrier's last link record's.
+    segments: std::collections::HashSet<[u8; 16]>,
+    /// q79 C5: a v6 carrier's chain sits on segments and pools no scanned meta names (its v6 lists only its final
+    /// chunk and its last link), so while one is unpublished its namespace's row-less records are held (C0b), with no
+    /// read.
+    chained: bool,
+}
+
+impl Unpublished {
+    /// The holds of `metas`, taken before the replay consumes them.
+    pub(super) fn of(
+        metas: &[(
+            nv_stx_format::object_meta::ObjectMetaV1,
+            nv_stx_encoded_store::receipt::DurabilityReceipt,
+        )],
+    ) -> Self {
+        Self {
+            segments: super::bench_replay::carrier_segments(metas),
+            chained: metas.iter().any(|(m, _)| m.chain.is_some()),
+        }
+    }
+
+    /// Makes `reclaim` keep them, for namespace `scope`.
+    pub(super) fn hold(self, reclaim: &Reclaimer, scope: &NamespaceScope) {
+        reclaim.hold(self.segments);
+        if self.chained {
+            reclaim.hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+        }
+    }
 }
 
 /// What the start's scan of one allocation of `scope` makes the reclaimer keep:

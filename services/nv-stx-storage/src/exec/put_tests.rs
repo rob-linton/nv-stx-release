@@ -4612,6 +4612,113 @@ mod bed_rerun {
                 }
             }
 
+            /// q79 C6 (XO condition on C5 review M1: merges before C10 turns chained answers on). A start that leaves an
+            /// OBJECT_META v6 carrier unpublished (refused or quarantined) keeps its whole chain from the sweep: the
+            /// carrier's v6 names only its final chunk and its last link record, so the rest of the chain's records,
+            /// row-less on other segments, are held by the namespace's orphan hold that the start's
+            /// [`crate::exec::serve::Unpublished`] takes. DENY: with the v6 carrier unpublished, the product reclaimer at a
+            /// zero delay unlinks none of the row-less records on segments the v6 does not name, over four passes.
+            /// ALLOW: the same start with the same carrier unchained (a v1 meta) holds only the segments it names, and
+            /// the same reclaimer reclaims those records.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn q79_c6_an_unpublished_v6_carriers_chain_survives_the_sweep() {
+                use crate::exec::reclaim::Reclaimer;
+                use nv_stx_format::object_meta::{MetaChain, MetaEarlierRecord, ObjectMetaV1};
+                let crash = tagged_crash(&[]);
+                let ctx = Arc::clone(&crash.job.ctx);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                // three stand-ins for the chain's records before its final chunk, each its own record (row-less: the
+                // reclaimer's metadata names none)
+                let stand_ins: Vec<(RecordId, Vec<u8>)> = (1..=3u8)
+                    .map(|k| {
+                        let mut n = m.clone();
+                        n.key = vec![b'l', b'0' + k];
+                        n.generation[15] ^= k;
+                        n.commit_id[15] ^= k;
+                        let mut id = *main_id.as_bytes();
+                        id[14] ^= k;
+                        (RecordId::from_bytes(id).unwrap(), n.encode().unwrap())
+                    })
+                    .collect();
+                for chained in [true, false] {
+                    let tag = if chained { "c6-v6" } else { "c6-v1" };
+                    let mut records: Vec<(RecordId, &[u8])> =
+                        stand_ins.iter().map(|(id, b)| (*id, &b[..])).collect();
+                    records.push((main_id, &v[..]));
+                    let (_pool, st, read, at) = real_carriers_on(&crash.store, &records, tag, 4);
+                    // the carrier as the start's scan lists it: its receipt at its own place
+                    let mut r = crash.store.meta_receipts.lock().unwrap()[0].clone();
+                    r.locator.segment_id = at[3].0;
+                    r.locator.offset = at[3].1;
+                    let mut carrier = m.clone();
+                    if chained {
+                        // the v6 names stand-in 0 as its last link record; the other two only the chain reaches
+                        let mut prev = r.locator;
+                        prev.segment_id = at[0].0;
+                        prev.offset = at[0].1;
+                        carrier.carrier_is_object = false;
+                        carrier.chain = Some(MetaChain {
+                            chunks: 2,
+                            final_commit_id: [0xD1; 16],
+                            final_manifest_id: [0xE1; 16],
+                            prev: MetaEarlierRecord {
+                                record_id: *stand_ins[0].0.as_bytes(),
+                                locator: prev,
+                                sha256: [1; 32],
+                            },
+                        });
+                    }
+                    let named = [at[3].0, at[0].0];
+                    let elsewhere: Vec<RecordId> = stand_ins
+                        .iter()
+                        .zip(&at)
+                        .filter(|(_, a)| !named.contains(&a.0))
+                        .map(|((id, _), _)| *id)
+                        .collect();
+                    assert!(
+                        !elsewhere.is_empty(),
+                        "harness: {tag}: a stand-in sits on a segment the carrier does not name"
+                    );
+                    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+                    crate::exec::serve::Unpublished::of(&[(carrier, r)])
+                        .hold(&reclaim, &crash.live.scope);
+                    reclaim.note(&ctx, *read.capability.as_bytes());
+                    let md = crate::exec::audit_sealer::run_tests::Mem::default();
+                    let sweep = StoreScope {
+                        ops: StoreOps::RECLAIM,
+                        ..read.clone()
+                    };
+                    let mut unlinked = 0;
+                    for _ in 0..4 {
+                        unlinked += block_on(
+                            reclaim.run_once(&md, &st, |_, _| vec![(read.clone(), sweep.clone())]),
+                        )
+                        .unlinked_segments;
+                    }
+                    let on: Vec<RecordId> = block_on(st.scan_segments(&read))
+                        .unwrap()
+                        .iter()
+                        .flat_map(|g| g.records.iter().map(|r| r.record_id))
+                        .collect();
+                    if chained {
+                        assert_eq!(unlinked, 0, "{tag}: nothing unlinked");
+                        assert!(
+                            elsewhere.iter().all(|id| on.contains(id)),
+                            "{tag}: every row-less chain record survives the delay"
+                        );
+                    } else {
+                        assert!(unlinked > 0, "{tag}: the sweep runs");
+                        assert!(
+                            elsewhere.iter().all(|id| !on.contains(id)),
+                            "{tag}: unchained, those records are reclaimed"
+                        );
+                    }
+                }
+            }
+
             /// One start attempt's result: the replay's counts, and from the scan the quarantined regions, the carriers
             /// it listed (by segment and offset) and the segments it would settle on the replay floor.
             #[cfg(feature = "dev-failpoints")]
