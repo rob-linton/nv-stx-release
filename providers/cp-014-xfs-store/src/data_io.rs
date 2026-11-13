@@ -119,12 +119,8 @@ impl Default for DataIo {
             read_mode: ReadMode::Buffered,
             write_dontneed: true,
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
-<<<<<<< HEAD
-            write_direct: false,
-            zero_ahead: true,
-=======
             write_direct: true,
->>>>>>> origin/main
+            zero_ahead: true,
         }
     }
 }
