@@ -63,7 +63,7 @@ fn fail(code: ErrorCode) -> S3Error {
 }
 
 /// Every value of `name` in the raw query, each decoded once (`None` for a parameter with no `=`).
-fn values(raw: &[u8], name: &[u8]) -> Result<Vec<Option<Vec<u8>>>, S3Error> {
+pub(crate) fn values(raw: &[u8], name: &[u8]) -> Result<Vec<Option<Vec<u8>>>, S3Error> {
     let mut out = Vec::new();
     for p in raw.split(|b| *b == b'&').filter(|p| !p.is_empty()) {
         let (n, v) = match p.iter().position(|b| *b == b'=') {

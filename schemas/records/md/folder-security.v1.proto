@@ -1,0 +1,33 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6.10 record bodies for SEAM-14 §3.14 `folder-security.v1` and `security-descriptor.v1` (S4.7, WP-D3-07;
+// the XO's format ruling of 13 November 2026): FolderSecurity `0x40` (`schema_id` 0x032A) keyed by `(bucket_id,
+// exact_prefix:esc)`, and SecurityDescriptor `0x41` (`schema_id` 0x032B) keyed by `descriptor_id:id128`; both pilot
+// allocations in MD's 0x03xx range, `schema_version` 1. Exact prefixes `a`, `a/` and `a/b` are distinct records (MVP §13
+// L985). MD never interprets ACEs (MVP §20 L1440): `canonical` is the SEAM-14 0.23 canonical self-relative descriptor
+// exactly as `SecurityDescriptor::from_self_relative` accepted it (binary, never SDDL), at most 61,440 bytes (SEAM-03
+// §3.6.10; SEAM-14 §3.14 says 64 KiB, and the daily docs PR settles the number). Decode rules R1, R2 and R4 (§3.6.11);
+// every refusal is MD_VALUE_MALFORMED, a reserved tag included (R4: never stripped). Ownership (tenant, namespace) is
+// in the §3.5 value header, never in the body (INV-MD-05). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x032A, family 0x40.
+message FolderSecurity {
+  bytes descriptor_id = 1;          // DescriptorId (SEAM-02 0x00D7 `sx`), 16 B, never all-zero: the 0x41 record named
+  uint64 descriptor_generation = 2; // that record's generation, >= 1
+  uint64 guard_generation = 3;      // the Folder(ns, bucket, prefix) guard (SEAM-14 §3.12), >= 1; + 1 on every change
+                                    // and on every SEAM-03 §3.8 (b2) bump a descendant's create or delete makes
+  reserved 4, 5;                    // 4 nearest_explicit_ancestor, 5 inherited_from (SEAM-14 §3.14), a later slice
+}
+
+// 0x032B, family 0x41.
+message SecurityDescriptor {
+  bytes descriptor_id = 1;          // DescriptorId (SEAM-02 0x00D7), 16 B, never all-zero; equal to the key's
+  uint64 generation = 2;            // 1 on create, + 1 on every replace
+  bytes canonical = 3;              // the canonical self-relative descriptor, 1..=61440 bytes
+  reserved 4 to 9;                  // owner, digest, descriptor_version, inherited_from, inherited_generation,
+                                    // materialization_state (SEAM-03 §3.6.10), a later slice
+}

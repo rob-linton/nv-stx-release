@@ -5,8 +5,10 @@
 //! Two hooks:
 //! - `put.admit` admits a PUT only when it carries non-empty `probe-id` user metadata. `Continue` means "no
 //!   additional veto" and never grants anything (SEAM-16 INV-EXT-16).
-//! - `object.committed` acknowledges a committed object that carries `probe-id`, and answers a typed author error for
-//!   one that does not. Neither answer changes the acknowledged PUT (SEAM-16 INV-EXT-24).
+//! - `object.committed` acknowledges a committed object that carries `probe-id`, after adding 1 to its one approved
+//!   counter and logging one bounded line (WP-D1-08 task 3), and answers a typed author error for one that does not.
+//!   Neither answer changes the acknowledged PUT (SEAM-16 INV-EXT-24), and a host that refuses the telemetry calls
+//!   never turns the acknowledgement into an error.
 //!
 //! The worker sees request metadata only, never object bytes (SEAM-16 INV-EXT-32). `plugin!` generates `main`, which
 //! speaks `nvwk/1` to the broker on fd 3.
@@ -66,11 +68,33 @@ fn require_probe_id(ctx: &MetadataContext) -> Decision {
     }
 }
 
-/// Acknowledges a committed object that carries `probe-id`; any other is an author error.
+/// The probe's one approved metric: the counter `nv-stx-plugin.toml` declares in `[[metrics]]` (WP-D1-08 task 3).
+const OBJECTS_COMMITTED: &str = "objects_committed";
+
+/// The message of the probe's one log line per observed object: fixed text, never built from request data.
+const COMMITTED_LOG: &str = "pdk-probe observed a committed object";
+
+/// Reports one observed object: adds 1 to the declared counter and logs one bounded line, whose one field is the
+/// object's length in decimal (at most 20 bytes). It carries no key, bucket or metadata value. Telemetry is
+/// observability only and never fails the observer (SEAM-18 INV-TEL-36): a host that does not grant `metric.emit` or
+/// `log.emit`, or refuses either call, is answered by acknowledging the event anyway.
+fn report_committed(ev: &CommittedEvent) {
+    let size = ev.size().to_string();
+    // a refusal is the host's to count and report (it counts refused metric calls into its next accepted event); the
+    // probe has no second channel to report it on, so each answer is dropped here
+    let _ = ev.emit_counter(OBJECTS_COMMITTED, 1);
+    let _ = ev.log_fields(Level::Info, COMMITTED_LOG, &[("size", size.as_str())]);
+}
+
+/// Acknowledges a committed object that carries `probe-id`, after reporting it ([`report_committed`]); any other is
+/// an author error.
 #[hook("object.committed")]
 fn observe_committed(ev: &CommittedEvent) -> Result<(), Reason> {
     match ev.user_metadata(PROBE_KEY) {
-        Some(id) if !id.is_empty() => Ok(()),
+        Some(id) if !id.is_empty() => {
+            report_committed(ev);
+            Ok(())
+        }
         _ => Err(Reason::new("committed without probe-id metadata")),
     }
 }
@@ -153,6 +177,20 @@ mod author_unit_tests {
     #[test]
     fn unit_object_committed_ack_with_probe_id() {
         assert_eq!(committed(&[("probe-id", "p-1")]), Ok(()));
+    }
+
+    /// A fixture event has no running handler, so the host refuses both telemetry calls (`no_invocation`); the
+    /// observer still acknowledges, as it must on a host that grants neither `metric.emit` nor `log.emit`.
+    #[test]
+    fn unit_object_committed_acks_when_the_host_refuses_telemetry() {
+        let ev = CommittedEvent::new("b1", "k/1", 4096, md(&[("probe-id", "p-1")]), "text/csv");
+        assert_eq!(
+            ev.emit_counter(OBJECTS_COMMITTED, 1)
+                .map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
+        assert!(ev.log_fields(Level::Info, COMMITTED_LOG, &[]).is_err());
+        assert_eq!(observe_committed(&ev), Ok(()));
     }
 
     #[test]

@@ -1693,7 +1693,7 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
             tracing::info!(
                 records = dead_segment.records.len(),
                 origin = ORIGIN,
-                "io.reclaim: a dead segment was unlinked"
+                "io.reclaim: a dead segment was reclaimed (unlinked, or kept on the store's free list for reuse)"
             );
             Ok(true)
         }

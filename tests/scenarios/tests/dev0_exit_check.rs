@@ -171,6 +171,57 @@ fn a_failure_is_superseded_only_by_a_named_linked_pass() {
 }
 
 #[test]
+fn a_clause_list_passes_a_half_only_when_every_clause_is_covered() {
+    let d = scratch("clauses");
+    let a = record(&d, "fsp01-a", card("Pass"));
+    let nd = record(&d, "fsp01-nd", card("NoData"));
+    let with = |clauses: Value| {
+        let m = map(&d, &[], &[&a, &nd], json!([]));
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&m).unwrap()).unwrap();
+        v["rows"][2]["halves"][1]["clauses"] = clauses;
+        std::fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
+        check(&[&d, &m])
+    };
+    // every clause covered by a counted record: Pass
+    let (rc, rep, err) = with(json!([{"clause": "x", "by": [a]}, {"clause": "y", "by": [a]}]));
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["result"], "Pass");
+    // one clause covered by nothing: Partial, and the owed clause is named
+    let (_, rep, _) = with(json!([{"clause": "x", "by": [a]}, {"clause": "y", "by": []}]));
+    let h = &row(&rep, "EX-D0-03")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    assert_eq!(h["why"], "clauses owed: y");
+    // a clause covered only by a NoData record is owed (the counted Pass keeps the half Partial)
+    let (_, rep, _) = with(json!([{"clause": "x", "by": [nd]}]));
+    assert_eq!(row(&rep, "EX-D0-03")["halves"][1]["result"], "Partial");
+    // `by` naming a record the half does not link, or an empty clause: NO DATA
+    let other = record(&d, "fsp01-other", card("Pass"));
+    assert_eq!(with(json!([{"clause": "x", "by": [other]}])).0, 3);
+    assert_eq!(with(json!([{"clause": " ", "by": [a]}])).0, 3);
+    assert_eq!(with(json!([])).0, 3);
+}
+
+#[test]
+fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-01")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let covered: Vec<&Value> = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["covered"] == true)
+        .collect();
+    assert_eq!(covered.len(), 1);
+    assert_eq!(
+        covered[0]["clause"],
+        "one package-manager install on the existing OS"
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
+}
+
+#[test]
 fn a_record_that_declares_a_row_the_map_does_not_link_makes_the_map_stale() {
     let d = scratch("stale");
     // declared through `qualifies`
