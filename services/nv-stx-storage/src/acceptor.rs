@@ -297,9 +297,30 @@ pub(crate) struct Identity {
     device_admission: [u8; 16],
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
+    /// WP-M0-20 task 4c: storage's own verified decision's mode (key 20) and `development_epoch` (key 38), the node
+    /// mode its data-KMS `HELLO` sends.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    decision_mode: nv_stx_identity::decision::DecisionMode,
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    development_epoch: u64,
     /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
     /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
     feed: Option<Arc<BedFeed>>,
+}
+
+/// WP-M0-20 task 4c: what storage's data-KMS client presents ([`Identity::kms_client`]).
+#[cfg(feature = "data-path")]
+pub(crate) struct KmsClientIdentity {
+    /// Storage's own `svc` chain, DER, leaf first.
+    pub(crate) chain: Vec<Vec<u8>>,
+    /// The TLS signer over storage's role key store.
+    pub(crate) signer: nv_stx_identity::tls::mgmt::KeyStoreTlsKey,
+    /// Storage's own signed admission result.
+    pub(crate) admission_result: Vec<u8>,
+    /// That decision's mode (key 20), verified at load: the node mode the `HELLO` sends.
+    pub(crate) mode: nv_stx_identity::decision::DecisionMode,
+    /// That decision's `development_epoch` (key 38).
+    pub(crate) development_epoch: u64,
 }
 
 /// The running feed client and its rule 3 bound.
@@ -565,11 +586,14 @@ impl Identity {
                 "not a Storage decision",
             ));
         };
-        let (device_admission, service_key_spki_sha256) =
-            (svc.device_decision.0, svc.service_key_spki_sha256);
+        let (device_admission, service_key_spki_sha256, development_epoch) = (
+            svc.device_decision.0,
+            svc.service_key_spki_sha256,
+            svc.development_epoch,
+        );
         let c = &v.decision.common;
-        let (admission_id, admission_generation, node_id) =
-            (c.admission_id, c.generation, c.node_id);
+        let (admission_id, admission_generation, node_id, decision_mode) =
+            (c.admission_id, c.generation, c.node_id, c.mode);
         drop(keys);
         tracing::info!(
             generation = admission_generation,
@@ -593,6 +617,8 @@ impl Identity {
             node_id,
             device_admission,
             service_key_spki_sha256,
+            decision_mode,
+            development_epoch,
             feed: None,
         })
     }
@@ -696,6 +722,8 @@ impl Identity {
             node_id: *si.node_id().as_bytes(),
             device_admission: si.device_admission(),
             service_key_spki_sha256: si.service_key_spki_sha256(),
+            decision_mode: si.mode(),
+            development_epoch: si.development_epoch(),
             feed: None,
             chain,
         };
@@ -832,6 +860,27 @@ impl Identity {
             self.chain.first()?.clone(),
             self.service_key_spki_sha256,
         )
+    }
+
+    /// WP-M0-20 task 4c: what storage's data-KMS client presents (SEAM-15 §3.12): its own `svc` chain (DER, leaf
+    /// first; the leaf it presents to peers), a TLS signer over its own role key store, and its own signed admission
+    /// result with that verified decision's mode and development epoch for the `HELLO`. The private key never leaves
+    /// the store (SEAM-13 INV-ID-14).
+    ///
+    /// # Errors
+    /// The store's refusal to read the key's public half.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn kms_client(&self) -> Result<KmsClientIdentity, IdentityRefused> {
+        let signer =
+            nv_stx_identity::tls::mgmt::KeyStoreTlsKey::new(Arc::clone(&self.keystore), KEY_NAME)
+                .map_err(|e| refused("kms: the service key", e))?;
+        Ok(KmsClientIdentity {
+            chain: self.chain.clone(),
+            signer,
+            admission_result: self.admission_result.clone(),
+            mode: self.decision_mode,
+            development_epoch: self.development_epoch,
+        })
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
@@ -2707,6 +2756,13 @@ fn meta_outcome(
 /// Step 4 of [`meta_response`]: the encoded `ResponseEnvelope`, in a zeroizing buffer.
 fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroizing<Vec<u8>> {
     use proto::response_envelope::Body;
+    // SEAM-08 INV-RPC-28: (S4.7) a response is held to its request kind's bound on send as the lb holds it on receive:
+    // 128 KiB for a ReadPolicyState answer, 64 KiB for every other kind (`exec::response_body_max`)
+    let bound = match &outcome {
+        Ok((method, _)) => nv_stx_rpc::exec::response_body_max(service::META, *method),
+        Err(_) => nv_stx_rpc::exec::FRAME_BODY_MAX,
+    };
+    let bound = usize::try_from(bound).unwrap_or(usize::MAX);
     let mut resp = match outcome {
         Ok((method, mut answer)) => {
             // the answer's allocation moves into the body (no copy); `Body` wipes a CredentialAnswer on drop
@@ -2745,6 +2801,26 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
     let encoded = Zeroizing::new(resp.encode_to_vec());
     if let Some(b) = resp.body.as_mut() {
         b.wipe_secrets();
+    }
+    if encoded.len() > bound {
+        // our own fault, never sent: the lb would end the session on it. SEAM-18 INV-TEL-10: sizes only
+        tracing::error!(
+            len = encoded.len(),
+            bound,
+            "meta: an answer over its kind's frame bound; refused"
+        );
+        let refused = proto::ResponseEnvelope {
+            status: RpcStatus::Internal.to_wire(),
+            error: Some(
+                NvStxError::builder(err::ERR_INTERNAL)
+                    .build()
+                    .to_status()
+                    .into(),
+            ),
+            required: None,
+            body: None,
+        };
+        return Zeroizing::new(refused.encode_to_vec());
     }
     encoded
 }
@@ -4012,6 +4088,48 @@ mod tests {
             assert_eq!(u32::from(*m), method);
             assert_eq!(body.as_slice(), b"request");
             assert_eq!(*budget, Duration::from_millis(2_000));
+        }
+    }
+
+    /// S4.7 (SEAM-08 §3.3, shape (B)): storage holds each META answer to its kind's frame bound before it sends it, as
+    /// the lb holds it on receive. ALLOW: a `PolicyStateAnswer` of the 87,903-byte worst case and one whose response
+    /// is exactly 128 KiB; another kind at 64 KiB. DENY: a `PolicyStateAnswer` response of 128 KiB + 1, and another
+    /// kind's (`ListObjects`) of 64 KiB + 1: each becomes an `INTERNAL` refusal with no body, never sent oversized.
+    #[test]
+    fn a_meta_answer_over_its_kinds_frame_bound_is_refused_not_sent() {
+        let max = |b: u32| usize::try_from(b).unwrap();
+        let (psa, frame_max) = (
+            max(nv_stx_rpc::exec::POLICY_STATE_BODY_MAX),
+            max(nv_stx_rpc::exec::FRAME_BODY_MAX),
+        );
+        let encode = |method: u32, n: usize| {
+            meta_encode(Ok((method, Zeroizing::new(vec![0x5A; n])))).to_vec()
+        };
+        // the answer length whose response is exactly `len` bytes
+        let exactly = |method: u32, len: usize| {
+            (len - 16..len)
+                .find(|n| encode(method, *n).len() == len)
+                .expect("an answer of that response length")
+        };
+        let rps = meta::method::READ_POLICY_STATE;
+        let list = meta::method::LIST_OBJECTS;
+        let refused = |r: &proto::ResponseEnvelope| {
+            r.status == RpcStatus::Internal.to_wire() && r.body.is_none() && r.error.is_some()
+        };
+        for (what, method, n) in [
+            ("worst-case policy state", rps, 87_903),
+            ("policy state at 128 KiB", rps, exactly(rps, psa)),
+            ("list at 64 KiB", list, exactly(list, frame_max)),
+        ] {
+            let r = decode(&encode(method, n));
+            assert_eq!(r.status, RpcStatus::Ok.to_wire(), "ALLOW {what}");
+        }
+        for (what, method, n) in [
+            ("policy state at 128 KiB + 1", rps, exactly(rps, psa) + 1),
+            ("list at 64 KiB + 1", list, exactly(list, frame_max) + 1),
+        ] {
+            let r = decode(&encode(method, n));
+            assert!(refused(&r), "DENY {what}: {:?}", r.status);
         }
     }
 

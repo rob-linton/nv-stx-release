@@ -36,6 +36,10 @@
         "type": "http",
         "scheme": "bearer",
         "description": "A recovery token `nvx1v_...` for this node (SEAM-17 §3.19), on agent.recovery.local only; the socket's uid confers nothing (§3.10.4)."
+      },
+      "serviceClient": {
+        "type": "mutualTLS",
+        "description": "A service caller's svc leaf over mutual TLS (SEAM-13 §3.13.1 service-client sub-profile), never a session: on the KMS relay route, CP-023's plugin-worker/q/cp-023 (SEAM-17 §3.21.3)."
       }
     },
     "schemas": {

@@ -47,8 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
-    chunk_count,
+    ChunkIds, GateFacts, MAX_PART_LEAVES, PublishGate, PublishOutcome, PublishRequest,
+    RetentionJudgement, chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -468,6 +468,14 @@ fn permit_refusal(e: ExecError) -> PutRefused {
     refusal(check, status, code(error), false)
 }
 
+/// q79 C7: whether a part of `declared_len` bytes, cut at `limits`' record size, has its leaf pages under one Interior
+/// root ([`MAX_PART_LEAVES`]).
+pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> bool {
+    let records =
+        usize::try_from(declared_len.div_ceil(limits.record_size.max(1))).unwrap_or(usize::MAX);
+    chunk_count(records) <= MAX_PART_LEAVES
+}
+
 /// The answer to a `WorkerPut` abandonment.
 fn abandoned(reason: AbandonReason) -> PutRefused {
     match reason {
@@ -813,12 +821,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             metadata,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
-        // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
-        // here before any byte rather than at its commit
-        let one_page = limits
-            .record_size
-            .saturating_mul(u64::from(limits.max_inline_records));
-        if part.is_some() && declared_len > one_page {
+        // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
+        // its leaf pages under an Interior root (two syncs: no hold takes a part over one record, `defer_for_bench`).
+        // One whose leaves would not fit one Interior root (`MAX_PART_LEAVES`, far above S3's 5 GiB part) is refused
+        // here, before any byte, rather than by its commit's guard after every record is written
+        if part.is_some() && !part_leaves_admitted(declared_len, limits) {
             return Err(engine(code(err::ERR_UNSUPPORTED)));
         }
         let minted = |e: DomainError| engine(NvStxError::from(e));
@@ -1856,6 +1863,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // WP-D2-02 slice 2, W5 (SEAM-16 §3.9 0x0006, INV-EXT-17): the exact candidate goes to the bed's pre-publish gate
         // before the commit transaction opens. A required gate under the `deny` policy (§3.10.4): every answer but an
         // accepted proposal abandons the PUT with nothing published, and the version stores the rechecked metadata.
+        // S3.3 (WP-D2-03): the kernel's release decision on a gated PUT, for its version release row; none, no gate
+        #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
+        let mut release: Option<nv_stx_object_io::pipeline::publication::ReleaseRecord> = None;
         #[cfg(feature = "data-path")]
         if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
             // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest
@@ -1863,13 +1873,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 .ready
                 .as_ref()
                 .map(|r| (self.req.generation, *r.sha256()));
-            match super::pre_publish::run(
+            match super::pre_publish::run_released(
                 g,
                 &self.ctx,
                 &super::pre_publish::Candidate::put(&self.req),
                 content,
             ) {
-                Ok(md) => self.req.metadata = md,
+                Ok((md, decided)) => {
+                    self.req.metadata = md;
+                    release = decided;
+                }
                 Err((status, c)) => {
                     let r = refusal(PutCheck::PrePublish, status, code(c), false);
                     return PutAnswer::Refused(self.abandon(r));
@@ -1988,6 +2001,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
                 ec: None,
+                release: None,
             };
             let req = PartCommitRequest {
                 leaves: &leaves,
@@ -2114,6 +2128,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             writer: self.writer,
             // S4.12 slice 1: an erasure-coded PUT's descriptor and parity rows commit with its version
             ec: ready.ec(),
+            // S3.3: the gate's release decision, written into the version release row
+            release: release.as_ref(),
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -2856,6 +2872,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
             complete: None,
             earlier,
+            chain: None,
         };
         meta.encode().ok()
     }

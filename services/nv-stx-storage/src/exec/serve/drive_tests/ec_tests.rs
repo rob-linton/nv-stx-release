@@ -86,6 +86,29 @@ fn bed_sized(tag: &str, target: u64) -> Bed {
 /// generation `placement`, with `drive_writers` on: the drive set as its store, the home pool's WRITE scope (`h = 0`),
 /// the EC plan under `ec_layout = "4+2"` with the test coder injected (`None`: the key off) and the stripe plan, each
 /// built as the arm builds it. The route test in `exec::tests::put_tests` drives the real `route_put_with` over it.
+impl Bed {
+    /// The same pools reopened from their roots on disk, as a restart reopens them: the drive set and every store are
+    /// dropped first, so only what the pools synced is read back (q79 C7: a paged part kept after its ack).
+    pub(in crate::exec) fn reopen(self) -> Bed {
+        let Bed { roots, set, pools } = self;
+        drop(set);
+        // segment IDs past the first run's, so a write after the restart never reuses one
+        let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
+        let stores = roots
+            .iter()
+            .zip(&pools)
+            .map(|(r, p)| open_store(&r.0, p.id, &ids, 1 << 26))
+            .collect();
+        let set = Arc::new(DriveSet::new(stores, DriveConfig::GENERIC).unwrap());
+        for p in &pools {
+            for a in &p.allocations {
+                set.bind_allocation(a.id, p.id).unwrap();
+            }
+        }
+        Bed { roots, set, pools }
+    }
+}
+
 pub(in crate::exec) fn route_wiring<'a>(
     bed: &'a Bed,
     ctx: &nv_stx_types::context::RequestContext,
@@ -277,6 +300,7 @@ async fn put_fed_held(
             quota: None,
             retention: Default::default(),
             ec: ready.ec(),
+            release: None,
         },
     )
     .await
@@ -926,6 +950,7 @@ fn seed_unversioned_bucket(md: &Mem) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let scope = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -1021,6 +1046,7 @@ async fn put_into(
             quota: None,
             retention: Default::default(),
             ec: ready.ec(),
+            release: None,
         },
     )
     .await
