@@ -94,6 +94,7 @@ fn committed(bucket: &str, key: &str, size: u64) -> bp::CommittedInput {
         content_type: "text/plain".to_owned(),
         user_metadata: BTreeMap::new(),
         source_handle: Vec::new(),
+        job_handle: Vec::new(),
     }
 }
 
