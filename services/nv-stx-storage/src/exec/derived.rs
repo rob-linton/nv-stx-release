@@ -445,7 +445,7 @@ fn admit_job(
     service: &LocalService,
     source: &RequestContext,
     ext: &ExtensionRef,
-    keys: KeyProviderHandle,
+    keys: &KeyProviderHandle,
     fresh: JobAuthorityRead,
     request_id: nv_stx_types::id::RequestId,
 ) -> Result<Arc<RequestContext>, PublishFailure> {
@@ -528,7 +528,7 @@ impl DerivedSink {
             &self.service,
             source,
             &self.ext,
-            self.keys,
+            &self.keys,
             fresh,
             request_id,
         )?;

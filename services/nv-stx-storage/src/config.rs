@@ -78,6 +78,14 @@ pub(crate) struct Values {
     /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
     #[serde(default)]
     placement: nv_stx_config::placement::PlacementValues,
+    /// S5.6-3a slice 1a: `[net]`, the TCP `storage.rpc` listener (SEAM-12 0x0020) on the Control plane. Absent: no TCP
+    /// listener (the default; `rpc.sock` only).
+    #[serde(default)]
+    net: Option<NetValues>,
+    /// SEAM-08 §3.15 `transport.fallback_profile` (default none; an explicit named profile only). S5.6-3a: `compat-only`
+    /// declares that a `storage.rpc` TCP session carries its payload inline in nvrpc frames; `[net]` requires it.
+    #[serde(default)]
+    transport: Option<TransportValues>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
@@ -168,6 +176,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_write_direct: Option<bool>,
+    /// S6.28 P1 DIAGNOSTIC (`data_zero_ahead_off`; XO GO of 13 November 2026, a measurement switch, not a lever):
+    /// `true` turns CP-014's zero-ahead off on every pool for the card's on/off A/B. OFF when absent (zero-ahead on,
+    /// unchanged). `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_zero_ahead_off: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -197,6 +211,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_provider: Option<EcProviderValues>,
+    /// WP-M0-20 task 4c ([`KMS_KEY`]): the colocated data-KMS storage's key provider dials. Only a `data-path` build
+    /// accepts it (every other build: unknown key, exit 78); absent, the provider is `Absent` and the data-KMS is
+    /// `not_used`.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    kms: Option<KmsValues>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -364,6 +384,7 @@ fn data_io(
     write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
     write_direct: Option<bool>,
+    zero_ahead_off: bool,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -390,6 +411,7 @@ fn data_io(
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
         write_direct: write_direct.unwrap_or(d.write_direct),
+        zero_ahead: !zero_ahead_off,
     })
 }
 
@@ -450,6 +472,97 @@ fn ec_provider(
         }
     }
     Ok(Some(crate::ec::EcProviderConfig { library, sha256 }))
+}
+
+/// The key of storage's data-KMS client table (WP-M0-20 task 4c; SEAM-15 §3.12, SEAM-19 §3.10).
+#[cfg(feature = "data-path")]
+pub(crate) const KMS_KEY: &str = "kms";
+
+/// `[kms]` as written: every key optional here, so a partial table is refused by [`kms_config`] with its own rule.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KmsValues {
+    #[serde(default)]
+    socket: Option<String>,
+    #[serde(default)]
+    pinned_root: Option<String>,
+    #[serde(default)]
+    expected_kms_uri: Option<String>,
+    #[serde(default)]
+    io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    call_deadline_ms: Option<u64>,
+}
+
+/// The bound of `kms.io_timeout_ms` and `kms.call_deadline_ms`, in milliseconds.
+#[cfg(feature = "data-path")]
+const MAX_KMS_MS: u64 = 60_000;
+
+/// WP-M0-20 task 4c: how storage reaches and authenticates the colocated data-KMS (`kms.local`). Paths only: the client
+/// chain and key are storage's own service identity (the leaf it presents to peers, its key in the role key store) and
+/// the `HELLO` admission result its own decision, never new secrets.
+#[cfg(feature = "data-path")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KmsConfig {
+    /// `kms.socket`: the `kms.local` socket (normally `/run/nv-stx/kms/local.sock`, SEAM-19 §3.9).
+    pub(crate) socket: PathBuf,
+    /// `kms.pinned_root`: the KMS's trust anchor, one PEM certificate.
+    pub(crate) pinned_root: PathBuf,
+    /// `kms.expected_kms_uri`: the KMS's SEAM-13 §3.12 identity URI, role `kms`.
+    pub(crate) expected_kms_uri: String,
+    /// `kms.io_timeout_ms` (1-60000): the bound on the handshake and every read and write.
+    pub(crate) io_timeout: std::time::Duration,
+    /// `kms.call_deadline_ms` (1-60000): each request's `deadline_ms`.
+    pub(crate) call_deadline_ms: u32,
+}
+
+/// `[kms]`: all five keys or none; a partial or malformed table refuses the start (exit 78).
+#[cfg(feature = "data-path")]
+fn kms_config(v: Option<&KmsValues>) -> Result<Option<KmsConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let (Some(socket), Some(root), Some(uri), Some(io), Some(deadline)) = (
+        v.socket.as_deref(),
+        v.pinned_root.as_deref(),
+        v.expected_kms_uri.as_deref(),
+        v.io_timeout_ms,
+        v.call_deadline_ms,
+    ) else {
+        return Err(field(
+            KMS_KEY,
+            "kms.socket, pinned_root, expected_kms_uri, io_timeout_ms and call_deadline_ms are set together or not at \
+             all",
+        ));
+    };
+    let socket = normalized_absolute(socket, "kms.socket")?;
+    let pinned_root = normalized_absolute(root, "kms.pinned_root")?;
+    // SEAM-13 INV-ID-37: an identity URI outside the §3.12 grammar is refused, never repaired
+    let parsed = nv_stx_identity::names::parse_svc_uri(uri).map_err(|_| {
+        field(
+            "kms.expected_kms_uri",
+            "must be a SEAM-13 §3.12 identity URI",
+        )
+    })?;
+    if parsed.role() != nv_stx_types::ServiceRole::Kms || parsed.qualifier().is_some() {
+        return Err(field(
+            "kms.expected_kms_uri",
+            "must name role kms, with no qualifier",
+        ));
+    }
+    if !(1..=MAX_KMS_MS).contains(&io) {
+        return Err(field("kms.io_timeout_ms", "must be 1-60000"));
+    }
+    let call_deadline_ms = u32::try_from(deadline)
+        .ok()
+        .filter(|d| (1..=MAX_KMS_MS).contains(&u64::from(*d)))
+        .ok_or_else(|| field("kms.call_deadline_ms", "must be 1-60000"))?;
+    Ok(Some(KmsConfig {
+        socket,
+        pinned_root,
+        expected_kms_uri: uri.to_owned(),
+        io_timeout: std::time::Duration::from_millis(io),
+        call_deadline_ms,
+    }))
 }
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -774,6 +887,115 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 /// The key path of the B4 inline threshold.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
+
+/// S5.6-3a: `[net]`: the Control-plane binding (SEAM-12 §3.2) and the `storage.rpc` override.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetValues {
+    control: ControlValues,
+    #[serde(default)]
+    listeners: NetListeners,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlValues {
+    interface: String,
+    address: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetListeners {
+    #[serde(default)]
+    storage_rpc: StorageRpcValues,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageRpcValues {
+    #[serde(default)]
+    port: Option<u32>,
+}
+
+/// SEAM-08 §3.15 `[transport]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransportValues {
+    #[serde(default)]
+    fallback_profile: Option<String>,
+}
+
+/// S5.6-3a: the TCP `storage.rpc` listener as configured: the Control-plane interface and address it binds (planned
+/// at start by SEAM-12 `plan_bind`, never a wildcard) and its port (the registry's 7450 unless overridden).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RpcTcp {
+    pub(crate) interface: nv_stx_net::plane::IfName,
+    pub(crate) address: std::net::IpAddr,
+    pub(crate) port: Option<u16>,
+}
+
+/// The one profile `transport.fallback_profile` may name ([`crate::acceptor::tcp::COMPAT_PROFILE`]).
+pub(crate) const FALLBACK_PROFILE_KEY: &str = "transport.fallback_profile";
+
+/// `[net]` and `[transport]` (S5.6-3a): the TCP listener, and whether the compat profile is declared. A listener without
+/// the declared profile, a profile other than `compat-only`, port 0, port 7451 (`storage.xfer.compat`, SEAM-12 0x0023)
+/// or a non-literal address is refused (exit 78).
+fn rpc_tcp(
+    net: Option<&NetValues>,
+    transport: Option<&TransportValues>,
+) -> Result<(Option<RpcTcp>, bool), StorageConfigError> {
+    let declared = match transport.and_then(|t| t.fallback_profile.as_deref()) {
+        None => false,
+        Some(p) if p == crate::acceptor::tcp::COMPAT_PROFILE => true,
+        Some(_) => {
+            return Err(field(
+                FALLBACK_PROFILE_KEY,
+                "must be compat-only (the one profile storage.rpc over TCP runs)",
+            ));
+        }
+    };
+    let Some(n) = net else {
+        return Ok((None, declared));
+    };
+    if !declared {
+        // XO ruling Q1: payload inline over TCP is a declared profile, never a silent fallback
+        return Err(field(
+            FALLBACK_PROFILE_KEY,
+            "[net] (the storage.rpc TCP listener) needs transport.fallback_profile = \"compat-only\"",
+        ));
+    }
+    let interface = nv_stx_net::plane::IfName::new(&n.control.interface)
+        .map_err(|_| field("net.control.interface", "not a valid interface name"))?;
+    let address: std::net::IpAddr = n
+        .control
+        .address
+        .parse()
+        .map_err(|_| field("net.control.address", "not an IP literal"))?;
+    let port = match n.listeners.storage_rpc.port {
+        None => None,
+        Some(p) => Some(
+            u16::try_from(p)
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or(field("net.listeners.storage_rpc.port", "must be 1-65535"))?,
+        ),
+    };
+    if port == Some(7451) {
+        return Err(field(
+            "net.listeners.storage_rpc.port",
+            "7451 is storage.xfer.compat (SEAM-12 0x0023)",
+        ));
+    }
+    Ok((
+        Some(RpcTcp {
+            interface,
+            address,
+            port,
+        }),
+        declared,
+    ))
+}
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -1256,6 +1478,10 @@ impl MetadataTrustBundle {
 pub(crate) struct StorageConfig {
     /// The CP-014 pool roots, absolute and normalized, none inside another (SEAM-04).
     pub(crate) pools: Vec<PathBuf>,
+    /// S5.6-3a: the TCP `storage.rpc` listener, when `[net]` configures one.
+    pub(crate) rpc_tcp: Option<RpcTcp>,
+    /// S5.6-3a: whether `transport.fallback_profile = "compat-only"` is declared.
+    pub(crate) compat_profile: bool,
     /// Quiet placement (SEAM-19 §3.10); `None` = off.
     pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// CP-019's PD endpoints (SEAM-03 §3.1), each a named address and a non-zero port.
@@ -1368,6 +1594,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
+    /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
+    #[cfg(feature = "data-path")]
+    pub(crate) kms: Option<KmsConfig>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1899,8 +2128,11 @@ fn parse_inner(
     #[cfg(feature = "data-path")]
     let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
     let placement = v.placement.validate().map_err(placement_refused)?;
+    let (rpc_tcp, compat_profile) = rpc_tcp(v.net.as_ref(), v.transport.as_ref())?;
     Ok(StorageConfig {
         pools,
+        rpc_tcp,
+        compat_profile,
         placement,
         pd_endpoints,
         tikv_connections_per_store,
@@ -1958,6 +2190,7 @@ fn parse_inner(
             v.data_write_dontneed,
             v.data_direct_min_bytes,
             v.data_write_direct,
+            v.data_zero_ahead_off,
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
@@ -1967,6 +2200,8 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         ec_provider,
+        #[cfg(feature = "data-path")]
+        kms: kms_config(v.kms.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
