@@ -5706,3 +5706,49 @@ mod put_lock {
         );
     }
 }
+
+/// S3.5 slice 2 tripwire (the SEAM-03 owner's condition, 14 Nov 2026). Until slice 3 lands LineageGuard on every read
+/// path (HEAD and the lb's ResolveRead plan included), no product path may write ObjectVersion field 24 `lineage_ref`.
+/// object-io writes it only from `PublishJob::lineage()`, whose default is `None`, and `StorageJob` (in the dev-gate
+/// `exec::derived`) is storage's only `PublishJob`. This scans storage's non-test sources whatever the features, and
+/// fails if any of them overrides `lineage()` or adds another `PublishJob` impl. Slice 3 removes it in the same PR that
+/// adds the guard and the writer.
+#[test]
+fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+                continue;
+            }
+            let name = p.to_string_lossy().into_owned();
+            let test_file = name.ends_with("tests.rs")
+                || name.ends_with("_tests.rs")
+                || name.contains("/tests/")
+                || name.contains("_tests/");
+            if name.ends_with(".rs") && !test_file {
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() > 10, "the walk found storage's sources");
+    let mut impls = Vec::new();
+    for (name, src) in &files {
+        assert!(
+            !src.contains("fn lineage("),
+            "{name} defines `fn lineage(`: no product path may write lineage before slice 3's LineageGuard"
+        );
+        for line in src.lines() {
+            let l = line.trim_start();
+            if l.starts_with("impl") && l.contains("PublishJob for ") {
+                impls.push(format!("{name}: {l}"));
+            }
+        }
+    }
+    assert_eq!(impls.len(), 1, "storage's PublishJob impls: {impls:?}");
+    assert!(impls[0].contains("PublishJob for StorageJob"), "{impls:?}");
+}

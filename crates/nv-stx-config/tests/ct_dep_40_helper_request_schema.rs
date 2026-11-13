@@ -215,6 +215,25 @@ fn ct_dep_40_the_schema_declares_exactly_the_parsers_members() {
         keys(&s["$defs"]["activation_target"]["properties"]),
         ["installation"]
     );
+    assert_eq!(
+        keys(&s["$defs"]["install_unit"]["properties"]),
+        ["dropin", "unit", "verb"]
+    );
+    assert_eq!(
+        keys(&s["$defs"]["preset_dropin"]["properties"]),
+        [
+            "allowed_cpus",
+            "cpu_quota_milli",
+            "cpu_weight",
+            "io_weight",
+            "memlock_bytes",
+            "memory_high_bytes",
+            "memory_max_bytes",
+            "nofile_max",
+            "preset",
+            "tasks_max"
+        ]
+    );
     // the target enum is the parser's closed list, in order; the generation bound is the parser's
     let inst: Vec<&str> = s["$defs"]["activation_target"]["properties"]["installation"]["enum"]
         .as_array()
@@ -259,6 +278,72 @@ fn ct_dep_40_both_new_verbs_validate_and_parse() {
         v["action"]["generation"] = json!(MAX_GENERATION);
         assert_eq!(both(&v), (Ok(()), true), "{inst}");
     }
+}
+
+fn install_unit_fixture() -> Value {
+    with_action(
+        json!({"verb": "install_unit", "unit": "nv-stx-provider@cp-023.service",
+                       "dropin": {"preset": "dev-combined-bf3-b3220@2", "allowed_cpus": "5-6", "cpu_weight": 100,
+                                  "cpu_quota_milli": 1500, "memory_high_bytes": 1, "memory_max_bytes": 2,
+                                  "memlock_bytes": 0, "tasks_max": 64, "nofile_max": 1024, "io_weight": 100}}),
+    )
+}
+
+/// S1.4 (a): `install_unit` validates and parses, with and without its optional members; the shapes the schema can
+/// state it refuses like the parser (an unknown member, the unit-text half's `artifact`, a socket, a zero or
+/// oversize value, a `null`, a missing required member).
+#[test]
+fn s14a_install_unit_validates_and_parses_and_refuses_like_the_parser() {
+    assert_eq!(both(&install_unit_fixture()), (Ok(()), true));
+    let mut v = install_unit_fixture();
+    let d = v["action"]["dropin"].as_object_mut().unwrap();
+    d.remove("allowed_cpus");
+    d.remove("cpu_quota_milli");
+    assert_eq!(both(&v), (Ok(()), true));
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut v = install_unit_fixture();
+    v["action"]["artifact"] = json!(format!("sha256:{}", "ab".repeat(32)));
+    cases.push(("artifact", v));
+    let mut v = install_unit_fixture();
+    v["action"]["path"] = json!("/etc/systemd/system");
+    cases.push(("path", v));
+    let mut v = install_unit_fixture();
+    v["action"]["dropin"]["text"] = json!("[Service]");
+    cases.push(("dropin text", v));
+    for (k, bad) in [
+        ("cpu_weight", json!(0)),
+        ("io_weight", json!(10_001)),
+        ("memory_max_bytes", json!(0)),
+        ("memory_max_bytes", json!(MAX_GENERATION + 1)),
+        ("tasks_max", json!(0)),
+        ("nofile_max", json!(0)),
+        ("cpu_quota_milli", json!(0)),
+        ("cpu_quota_milli", json!(null)),
+        ("memlock_bytes", json!(-1)),
+        ("allowed_cpus", json!("")),
+    ] {
+        let mut v = install_unit_fixture();
+        v["action"]["dropin"][k] = bad;
+        cases.push((k, v));
+    }
+    let mut v = install_unit_fixture();
+    v["action"]["dropin"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tasks_max");
+    cases.push(("missing tasks_max", v));
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
+    // the unit's .service suffix and the CPU list's order are the parser's rules (patterns this validator skips)
+    let mut v = install_unit_fixture();
+    v["action"]["unit"] = json!("nv-stx-provider@cp-023.socket");
+    assert!(!both(&v).1, "a socket unit was accepted");
+    let mut v = install_unit_fixture();
+    v["action"]["dropin"]["allowed_cpus"] = json!("6-5");
+    assert!(!both(&v).1, "a descending CPU list was accepted");
 }
 
 #[test]

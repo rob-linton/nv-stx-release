@@ -2025,6 +2025,32 @@
           { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
         ]
       }
+    },
+    {
+      "operation": "namespaces.security_profile.update",
+      "method": "PATCH",
+      "path_template": "/v1/namespaces/{namespace_id}/security-profile",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.security_profile.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 4096 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 93,
+      "request_schema": "NamespaceSecurityProfileUpdate",
+      "response_schema": "NamespaceSecurityProfileView",
+      "openapi": {
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "success": { "status": 200, "description": "The namespace's security profile as recorded, with its new revision" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
     }
   ]
 }

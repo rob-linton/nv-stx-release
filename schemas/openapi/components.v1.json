@@ -2038,6 +2038,40 @@
           "provenance_status": { "type": "string" },
           "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" }, "minItems": 1, "maxItems": 1 }
         }
+      },
+      "NamespaceSecurityProfileUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "required": ["encryption_default"],
+        "properties": {
+          "encryption_default": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "selected"] }
+            }
+          }
+        }
+      },
+      "NamespaceSecurityProfileView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "required": ["namespace_id", "encryption_default", "revision"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "encryption_default": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "selected"] }
+            }
+          },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
       }
     },
     "responses": {

@@ -250,6 +250,14 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
         grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
         generation: InternalGenerationId,
     ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
+
+    /// (S3.5 slice 2; SEAM-16 §3.17) The lineage of this output: when `Some`, the version carries the row's artifact as
+    /// ObjectVersion field 24 `lineage_ref` and the DerivedArtifact `0x17` row is written expected-absent in the same
+    /// transaction, so the version and its row commit together or not at all. `None` (the default) publishes an
+    /// ordinary version with no lineage. Built once by the caller; no I/O (SEAM-05 INV-IO-05).
+    fn lineage(&self) -> Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact> {
+        None
+    }
 }
 
 /// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
@@ -1855,7 +1863,26 @@ async fn attempt<T: GuardedTxn + Send>(
         let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
         super::quota::convert_in(txn, req.put.bucket, q, d).await?;
     }
-    let set = build_over(req, current.as_ref(), body.clone(), disposition)?;
+    let mut set = build_over(req, current.as_ref(), body.clone(), disposition)?;
+    // S3.5 slice 2 (SEAM-16 §3.17, INV-EXT-27): a derived output's lineage. The version names the artifact (field 24,
+    // which makes CP-019 require md.lineage in its header) and the DerivedArtifact 0x17 row under the version's own
+    // (bucket, key, generation) is written expected-absent in this transaction: the two commit together or not at all
+    if let Some(lineage) = req.job.and_then(|j| j.lineage()) {
+        let artifact = lineage
+            .artifact()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        set.version.lineage_ref = artifact.as_bytes().to_vec();
+        txn.put_if_revision(
+            &nv_stx_metadata::authority::DerivedArtifactKey {
+                bucket: version_key.bucket,
+                key: version_key.key.clone(),
+                generation: version_key.generation,
+                artifact,
+            },
+            &lineage,
+            None,
+        )?;
+    }
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
     // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
     // the generation conflicts and is refused on the retry, never overwritten

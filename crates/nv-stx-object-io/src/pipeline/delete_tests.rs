@@ -1438,6 +1438,61 @@ fn a_named_delete_removes_the_versions_tags_row() {
     );
 }
 
+/// S3.5 slice 2, condition 5 (SEAM-16 §3.17): every DELETE that removes a derived version removes its DerivedArtifact
+/// 0x17 row in the same commit, so no lineage row outlives its version: the key DELETE of an unversioned bucket, and a
+/// named DELETE (`versionId=null` with no provider, and `Id` in an Enabled bucket). PRESERVE: a DELETE of another
+/// version of the key (in M1 a source's own DELETE is never blocked by a lineage that names it) commits and leaves the
+/// derived version and its row alone.
+#[test]
+fn s35_a_delete_of_a_derived_version_removes_its_lineage_row_in_the_same_commit() {
+    use crate::pipeline::publication::tests::{has_lineage_row, make_derived};
+    let ctx = context();
+    // the key DELETE (unversioned)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    make_derived(&md, &ctx, GEN_A);
+    assert!(has_lineage_row(&md, &ctx, GEN_A));
+    let commits = md.0.lock().unwrap().commits;
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    assert!(
+        !has_lineage_row(&md, &ctx, GEN_A),
+        "the lineage row went with it"
+    );
+
+    // a named DELETE, versionId=null (no provider)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    make_derived(&md, &ctx, GEN_A);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+    assert!(!has_lineage_row(&md, &ctx, GEN_A));
+
+    // a named DELETE by Id in an Enabled bucket
+    let p = Aws { attachment: false };
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    make_derived(&md, &ctx, GEN_B);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert!(!has_lineage_row(&md, &ctx, GEN_B));
+
+    // PRESERVE: another version's DELETE leaves the derived version and its row alone
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    make_derived(&md, &ctx, GEN_A);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert!(
+        has_lineage_row(&md, &ctx, GEN_A),
+        "another version's DELETE keeps it"
+    );
+}
+
 /// DENY: the version must be one the client can see, as the request named it. A token naming the null version's
 /// generation (`Id`, but the version is `null`), `null` bound to a generation that is not the head's null version, and
 /// an absent version are each `IO_NOT_FOUND`, removing nothing.
