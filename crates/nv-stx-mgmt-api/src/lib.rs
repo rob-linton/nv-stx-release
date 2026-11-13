@@ -81,6 +81,9 @@ pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.
 pub mod trust;
 pub mod upgrade;
+/// One bucket's whole version counts (SEAM-17 API-B09; SEAM-03 §3.7 `count_bucket_versions`):
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts`.
+pub mod version_counts;
 /// The structured plugin-change warning (SEAM-17 §3.9, INV-MGT-21): the fixed MVP §20 L1456 text.
 pub mod warning;
 

@@ -471,6 +471,10 @@ pub(crate) async fn guards_current_in<P: PolicySnapshot, G: GuardStandIns>(
             }
             Ok(GuardRead::Present(now)) if now == *g => {}
             Ok(GuardRead::Present(_)) => return Ok(false),
+            // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision: not current
+            Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
+                return Ok(false);
+            }
             // a structural key with no record is malformed state, as ReadPolicyState answers it
             Ok(GuardRead::Absent) => return Err(malformed()),
             // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision

@@ -65,6 +65,10 @@ mod serve;
 #[cfg(feature = "provider-cp-021")]
 mod pipeline;
 
+// D503: the storage sessions' supervision after READY (node-wide marking, independent re-establish)
+#[cfg(feature = "provider-cp-021")]
+mod supervise;
+
 /// SEAM-19 L553 exit codes. A clean stop.
 const EXIT_OK: u8 = 0;
 /// Usage error (no `--config`, an extra argument): never restarted.
@@ -130,6 +134,49 @@ fn sweep_finished<T>(tasks: &[tokio::task::JoinHandle<T>], mut lose: impl FnMut(
     for (j, t) in tasks.iter().enumerate() {
         if t.is_finished() {
             lose(j);
+        }
+    }
+}
+
+/// D503: the lb's places of each storage session, as the supervisor marks them: session `i`'s exec place, its META
+/// place, or both when shared ([`places`]).
+#[cfg(feature = "provider-cp-021")]
+struct LbPlaces {
+    pool: pipeline::exec::ExecPool,
+    meta: meta::MetaClient,
+    n_exec: usize,
+    meta_only: bool,
+}
+
+#[cfg(feature = "provider-cp-021")]
+impl supervise::Places for LbPlaces {
+    fn ended(&self, i: usize) {
+        let (x, m) = places(i, self.n_exec, self.meta_only);
+        if let Some(x) = x {
+            self.pool.mark_lost(x);
+        }
+        if let Some(m) = m {
+            self.meta.mark_lost(m);
+        }
+    }
+
+    fn suspect(&self, i: usize) {
+        let (x, m) = places(i, self.n_exec, self.meta_only);
+        if let Some(x) = x {
+            self.pool.mark_suspect(x);
+        }
+        if let Some(m) = m {
+            self.meta.mark_suspect(m);
+        }
+    }
+
+    fn live(&self, i: usize) {
+        let (x, m) = places(i, self.n_exec, self.meta_only);
+        if let Some(x) = x {
+            self.pool.mark_live(x);
+        }
+        if let Some(m) = m {
+            self.meta.mark_live(m);
         }
     }
 }
@@ -630,7 +677,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
             let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
-            let mut metas = vec![client];
+            // D503: each META place with its storage target, so a call lost before any answer is retried on another node
+            let mut metas = vec![(0, client)];
             // E4b: each session task's target, so a lost session is re-established on its own node
             let mut task_target = vec![0];
             // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
@@ -639,7 +687,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             for (target, r) in more {
                 let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                 members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
-                metas.push(c);
+                metas.push((target, c));
                 tasks.push(tokio::spawn(t));
                 task_target.push(target);
             }
@@ -659,13 +707,13 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
                     let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                    metas.push(c);
+                    metas.push((target, c));
                     tasks.push(tokio::spawn(t));
                     task_target.push(target);
                 }
             }
             tracing::info!(sessions = metas.len(), shared, "META sessions serving");
-            let Some(meta_client) = meta::MetaClient::over(metas) else {
+            let Some(meta_client) = meta::MetaClient::over_targets(metas) else {
                 return EXIT_SOFTWARE;
             };
             // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
@@ -684,7 +732,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 &mut connections,
             );
             let (me, ins, params) = (&id, &targets, &start.session);
-            let mut stop_watch = stop_rx.clone();
+            let stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
             // its place is passed over meanwhile and the other sessions keep serving. q81 (XO, 9 November 2026: during
@@ -692,123 +740,68 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // end and the lb never exits for a storage that stays away. They back off from SESSION_RETRY to
             // SESSION_RETRY_MAX; past SESSION_DEGRADED_AFTER the lb reports itself degraded (`STATUS=`, one ERROR) and
             // lb.s3 stays open, answering 503, until the session forms again. A stop still ends the lb (exit 0).
+            //
+            // D503 (S5.6 3a): every session of a node is passed over as soon as any one of them is seen ended, and each
+            // ended session is re-established in its own loop, so one blocked attempt stalls no other (`supervise`).
             let note = &notifier;
+            let lb_places = LbPlaces {
+                pool: pool_places.clone(),
+                meta: meta_places.clone(),
+                n_exec,
+                meta_only: !shared,
+            };
             let supervise = async move {
-                let mut degraded = false;
-                // marks session `j`'s places lost (its exec place, its META place, or both when shared)
-                let mark = |j: usize| {
-                    let (x, m) = places(j, n_exec, !shared);
-                    if let Some(x) = x {
-                        pool_places.mark_lost(x);
-                    }
-                    if let Some(m) = m {
-                        meta_places.mark_lost(m);
-                    }
-                };
-                loop {
-                    let (i, held) = std::future::poll_fn(|cx| {
-                        for (i, t) in tasks.iter_mut().enumerate() {
-                            if let std::task::Poll::Ready(j) = std::pin::Pin::new(t).poll(cx) {
-                                return std::task::Poll::Ready((
-                                    i,
-                                    j.unwrap_or_else(|e| {
-                                        // a session task that panicked is a lost session
-                                        tracing::error!(error = %e, "a storage session task ended abnormally");
-                                        session::Held::Lost(session::SessionError::Closed)
-                                    }),
-                                ));
-                            }
+                supervise::supervise(
+                    tasks,
+                    &task_target,
+                    &lb_places,
+                    |i| {
+                        // a session with an exec place is re-formed as an exec session, a META-only one as META-only
+                        let kind = if places(i, n_exec, !shared).0.is_some() {
+                            session::SessionKind::Exec
+                        } else {
+                            session::SessionKind::Meta
+                        };
+                        session::establish_as(
+                            me,
+                            task_target
+                                .get(i)
+                                .and_then(|t| ins.get(*t))
+                                .unwrap_or(inputs),
+                            params,
+                            kind,
+                        )
+                    },
+                    |i, r| {
+                        let (exec_at, meta_at) = places(i, n_exec, !shared);
+                        let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                        if let Some(x) = exec_at {
+                            pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
                         }
-                        std::task::Poll::Pending
-                    })
-                    .await;
-                    let lost = match held {
-                        session::Held::Stopped => break session::Held::Stopped,
-                        session::Held::Lost(e) if *stop_watch.borrow() => {
-                            break session::Held::Lost(e);
+                        if let Some(m) = meta_at {
+                            meta_places.replace(m, c);
                         }
-                        session::Held::Lost(e) => e,
-                    };
-                    lost.log("ready");
-                    // #830 review MED-2: the lost place is passed over until it is replaced, so the gap's requests go
-                    // to the live sessions (a META-only session has a META place only, an exec one an exec place only);
-                    // q81 (#1666 MED-2): so is every other session that has ended meanwhile, not only this one
-                    let (exec_at, meta_at) = places(i, n_exec, !shared);
-                    mark(i);
-                    sweep_finished(&tasks, &mark);
-                    tracing::warn!(
-                        session = i,
-                        "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
-                    );
-                    // q81: retried until it forms or a stop arrives (`None`), never given up; each attempt is cut at
-                    // SESSION_ATTEMPT_BUDGET so a storage that accepts and never answers cannot stall the retries
-                    let lost_at = tokio::time::Instant::now();
-                    let mut wait = SESSION_RETRY;
-                    // a session with an exec place is re-formed as an exec session, a META-only one as META-only
-                    let kind = if exec_at.is_some() {
-                        session::SessionKind::Exec
-                    } else {
-                        session::SessionKind::Meta
-                    };
-                    let again = loop {
-                        tokio::select! {
-                            r = tokio::time::timeout(
-                                SESSION_ATTEMPT_BUDGET,
-                                session::establish_as(
-                                    me,
-                                    task_target.get(i).and_then(|t| ins.get(*t)).unwrap_or(inputs),
-                                    params,
-                                    kind,
-                                ),
-                            ) => match r {
-                                Ok(Ok(r)) => break Some(r),
-                                Ok(Err(e)) => e.log("re-establish"),
-                                Err(_) => tracing::warn!(
-                                    session = i,
-                                    budget_s = SESSION_ATTEMPT_BUDGET.as_secs(),
-                                    "a storage session re-establish attempt timed out"
-                                ),
-                            },
-                            _ = stop_watch.wait_for(|s| *s) => break None,
-                        }
-                        // q81 (#1666 MED-2): a session that ended while this one is retried is passed over at once
-                        sweep_finished(&tasks, &mark);
-                        if !degraded && lost_at.elapsed() >= SESSION_DEGRADED_AFTER {
-                            degraded = true;
-                            tracing::error!(
-                                session = i,
-                                after_s = SESSION_DEGRADED_AFTER.as_secs(),
-                                "storage session not re-established: lb degraded, lb.s3 stays open and answers 503 \
-                                 (Retry-After) while the session is retried"
+                        tokio::spawn(t)
+                    },
+                    |on| {
+                        if on {
+                            notify_status(
+                                note,
+                                "degraded: storage session down, lb.s3 answers 503 while it is re-established",
                             );
-                            notify_status(note, "degraded: storage session down, lb.s3 answers 503 while it is re-established");
+                        } else {
+                            notify_status(note, "serving");
                         }
-                        tokio::select! {
-                            () = tokio::time::sleep(wait) => {}
-                            _ = stop_watch.wait_for(|s| *s) => break None,
-                        }
-                        wait = wait.saturating_mul(2).min(SESSION_RETRY_MAX);
-                    };
-                    let Some(r) = again else {
-                        break session::Held::Stopped;
-                    };
-                    let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                    if let Some(x) = exec_at {
-                        pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
-                    }
-                    if let Some(m) = meta_at {
-                        meta_places.replace(m, c);
-                    }
-                    if let Some(slot) = tasks.get_mut(i) {
-                        *slot = tokio::spawn(t);
-                    }
-                    tracing::info!(session = i, "storage session re-established");
-                    if degraded {
-                        degraded = false;
-                        tracing::info!(session = i, "lb no longer degraded: storage session re-established");
-                        notify_status(note, "serving");
-                    }
-                }
+                    },
+                    &stop_watch,
+                    supervise::Timing {
+                        retry: SESSION_RETRY,
+                        retry_max: SESSION_RETRY_MAX,
+                        attempt_budget: SESSION_ATTEMPT_BUDGET,
+                        degraded_after: SESSION_DEGRADED_AFTER,
+                    },
+                )
+                .await
             };
             let stop_all = async move {
                 stop.await;

@@ -77,6 +77,23 @@ pub(crate) fn tls_config(
     Ok(Arc::new(cfg))
 }
 
+/// [`tls_config`] with the SEAM-13 §3.13.1 service-client sub-profile: an optional client certificate judged by
+/// `clients` (on a KMS card, CP-023's `svc` leaf for the relay route, SEAM-17 §3.21.3).
+///
+/// # Errors
+/// `nv-stx-net`'s [`TlsConfigError`].
+pub(crate) fn tls_config_with_clients(
+    certified: Arc<CertifiedKey>,
+    clients: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+) -> Result<Arc<ServerConfig>, TlsConfigError> {
+    let mut cfg = nv_stx_net::tls::mgmt_server_config(
+        ServerIdentity::Node(Arc::new(Fixed(certified))),
+        clients,
+    )?;
+    cfg.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// The registered code of a bind failure (SEAM-12 §6), where one applies.
 pub(crate) fn bind_code(e: &io::Error) -> Option<ErrorCode> {
     match e.kind() {
@@ -177,9 +194,15 @@ async fn handle(
     else {
         return;
     };
+    // a service caller's chain, verified at the handshake (SEAM-13 §3.13.1; only a KMS card's agent.mgmt asks for one)
+    let chain = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .map(|c| c.iter().map(|d| d.clone().into_owned()).collect());
     // the request deadline (HEAD_TIMEOUT) covers the whole request and the handler inside `respond`, as it did here
     // before; an accepted event stream then runs to its own bounds (SEAM-17 owner ruling G1-R9)
-    session::respond(&mut tls, session::source_key(peer), &host, authority).await;
+    session::respond_peer(&mut tls, session::source_key(peer), &host, authority, chain).await;
 }
 
 /// The method and target of an HTTP/1.x request line; `None` for anything else.
