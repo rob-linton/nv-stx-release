@@ -242,7 +242,7 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         }
         // 19 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
         // four D/runs operations are served since WP-D1-09, and D/reset and D/reseed since WP-D1-04 task 5
-        assert_eq!((served, held), (28, 19));
+        assert_eq!((served, held), (29, 19));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
