@@ -121,10 +121,18 @@ fn ct_dep_lb_role_unit_runs_as_nvstx_lb_matching_its_sysusers_line() {
     assert_eq!(u.len(), 1, "exactly one account in the lb release");
     assert_eq!(u[0][1], "nvstx-lb", "the account the unit runs as");
     assert_eq!(u[0][2], "-", "a system-allocated id");
-    // DENY: the optional groups (nvstx-kmsclient, nvstx-telemetry) are not part of the base release
+    // DENY: the optional groups (nvstx-kmsclient, nvstx-telemetry) are not part of the base release; no group lines
     assert!(
-        users.iter().all(|r| r[0] != "g" && r[0] != "m"),
-        "no group or membership lines: {users:?}"
+        users.iter().all(|r| r[0] != "g"),
+        "no group lines: {users:?}"
+    );
+    // WP-D3-17 L2a (review H1): exactly one membership, nvstx-svcadmit (the core's group of agent.svcadmit.local), so
+    // the lb can fetch its admission decision from the agent; any other membership is refused
+    let m: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "m").collect();
+    assert_eq!(m.len(), 1, "one membership line: {users:?}");
+    assert_eq!(
+        (m[0][1].as_str(), m[0][2].as_str()),
+        ("nvstx-lb", "nvstx-svcadmit")
     );
 }
 
