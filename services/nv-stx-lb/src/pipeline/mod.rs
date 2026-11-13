@@ -995,7 +995,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 header: &header,
                 args,
             };
-            return match self.delete_objects(b, body).await {
+            // boxed: with the bed features this future measured 16,400 bytes once LbReadPlan gained field 17 (S3.5
+            // slice 3a), over clippy::large_futures' 16 KiB
+            return match Box::pin(self.delete_objects(b, body)).await {
                 Ok(response) => Answer {
                     response,
                     head_only: target.head_only,
@@ -1370,7 +1372,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
-        authz_timer.end("lb.authz", decided.is_ok());
+        // S2.10 c: an allowed decision names the namespace policy generation it was made at
+        authz_timer.end_with(
+            "lb.authz",
+            decided.is_ok(),
+            decided.as_ref().ok().map(|d| {
+                nv_stx_telemetry::explain::SpanAttr::PolicyGeneration(
+                    d.view.policy_generation.get(),
+                )
+            }),
+        );
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),

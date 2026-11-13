@@ -55,6 +55,7 @@ use nv_stx_types::id::NodeId;
 use crate::identity_floors::Keys;
 use crate::mgmt::kms_relay::source;
 
+pub(crate) mod service;
 #[cfg(test)]
 mod tests;
 
@@ -317,13 +318,6 @@ impl DecisionTrust {
 
 /// The card's verified device decision as the loop holds it.
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "WP-D3-17 L2: RequestServiceAdmission per hosted role sends `bytes` and reads the lineage; nothing reads them in L1"
-    )
-)]
 pub(crate) struct DeviceDecision {
     /// The COSE_Sign1 bytes, as `RequestServiceAdmission.device_decision` carries them.
     pub(crate) bytes: Vec<u8>,

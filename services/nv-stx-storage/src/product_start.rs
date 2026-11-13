@@ -160,13 +160,17 @@ pub(crate) enum Refused {
     Unsynced(String),
     /// Steps 2-6: exit 78, never restarted.
     Config(String),
+    /// Step 2 (WP-D3-17 L2a review M3): the decision the agent served was refused (every other input loaded). Never 78:
+    /// `serve::product_prestart` falls back to the provisioned file in a `dev-*` domain and otherwise exits 75 (the agent
+    /// may serve a usable one after a restart).
+    Served(String),
 }
 
 impl core::ops::Deref for Refused {
     type Target = str;
     fn deref(&self) -> &str {
         match self {
-            Refused::Unsynced(s) | Refused::Config(s) => s,
+            Refused::Unsynced(s) | Refused::Config(s) | Refused::Served(s) => s,
         }
     }
 }
@@ -178,10 +182,23 @@ impl core::fmt::Display for Refused {
 }
 
 /// Runs steps 1-6 at `clock` (the product's [`synced_clock`]; tests inject one). Step 5 refuses nothing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
     clock: Clock,
+) -> Result<ProductStart, Refused> {
+    check_with(store, catalog, clock, None)
+}
+
+/// [`check`] with storage's decision `served` by the agent in place of the provisioned `identity.store.admission_result`
+/// (WP-D3-17 L2; `Identity::load_product_from`); `None` reads the file. Which one a start may use is
+/// `serve::product_prestart`'s rule.
+pub(crate) fn check_with(
+    store: &IdentityStore,
+    catalog: Option<&CatalogConfig>,
+    clock: Clock,
+    served: Option<&[u8]>,
 ) -> Result<ProductStart, Refused> {
     let (now_ms, _) = clock();
     if now_ms == 0 {
@@ -191,18 +208,27 @@ pub(crate) fn check(
                 .into(),
         ));
     }
-    check_at(store, catalog, clock, now_ms).map_err(Refused::Config)
+    // step 2: a refusal of the agent-served decision itself is told apart from a configuration error
+    let (identity, si) = Identity::load_product_classified(store, clock, "kernel-synced", served)
+        .map_err(|e| {
+        let why = format!("product identity refused: {}", e.refused);
+        if served.is_some() && e.decision {
+            Refused::Served(why)
+        } else {
+            Refused::Config(why)
+        }
+    })?;
+    check_at(store, catalog, identity, si, now_ms).map_err(Refused::Config)
 }
 
-/// Steps 2-6 at a synchronised `now_ms`.
+/// Steps 3-6 at a synchronised `now_ms`, over step 2's identity.
 fn check_at(
     store: &IdentityStore,
     catalog: Option<&CatalogConfig>,
-    clock: Clock,
+    identity: Identity,
+    si: nv_stx_identity::service_identity::ServiceIdentity,
     now_ms: u64,
 ) -> Result<ProductStart, String> {
-    let (identity, si) = Identity::load_product_with_source(store, clock, "kernel-synced")
-        .map_err(|e| format!("product identity refused: {e}"))?;
     let Some(paths) = &store.secret_rings else {
         return Err(
             "identity.store.secret_rings: required with a product identity (P9 ring delivery)"

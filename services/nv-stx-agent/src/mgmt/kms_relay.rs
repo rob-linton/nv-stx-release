@@ -31,9 +31,10 @@
 //!   result (`KMS_NOT_LEADER` with its leader hint included) is the KMS's and passes through unchanged. No session, a
 //!   refused or capability-less `HelloAck`, or no answer is 503 `ERR_DEPENDENCY_UNAVAILABLE` (retryable).
 //!
-//! **Interim sources, owed** (each fails closed): the instance token of the KMS launch comes from the role supervisor
-//! (WP-D3-14 task 0), which does not launch nv-stx-kms yet, so production holds none and the relay answers 503;
-//! validity and the feed's age are judged on the system clock until the agent has SEAM-06 trusted time.
+//! **Interim sources, owed** (each fails closed): the instance token is the one the agent's KMS launch
+//! (`super::kms_launch`) holds after the helper ran that launch, so with no release activated, or a launch the helper
+//! did not run, none is held and the relay answers 503; validity and the feed's age are judged on the system clock
+//! until the agent has SEAM-06 trusted time.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -233,11 +234,15 @@ pub(crate) trait KmsScc: Send + Sync {
 }
 
 /// The KMS role's supervisor socket (SEAM-12 0x0005, `<runtime>/supervisor/kms/supervisor.sock`) and the instance
-/// token of its current launch, which the role supervisor sets when it launches nv-stx-kms (SEAM-19 §3.6); without one
-/// nothing is dialled.
+/// token of its current launch, which the agent's KMS launch (`super::kms_launch`) holds once the helper ran that
+/// launch (SEAM-19 §3.6); without one nothing is dialled.
+///
+/// The token sits behind an `Arc` (an `InstanceToken` has no `Clone`), so a relay takes its own reference under the
+/// lock and drops the guard before it dials: a relay waiting on the role never blocks another relay or a launch
+/// changing the token (nv-stx7's review L1 on #2233).
 pub(crate) struct SupervisorScc {
     socket: PathBuf,
-    launch: Mutex<Option<InstanceToken>>,
+    launch: Mutex<Option<Arc<InstanceToken>>>,
 }
 
 impl SupervisorScc {
@@ -253,8 +258,33 @@ impl SupervisorScc {
     pub(crate) fn launched(socket: PathBuf, token: InstanceToken) -> Self {
         Self {
             socket,
-            launch: Mutex::new(Some(token)),
+            launch: Mutex::new(Some(Arc::new(token))),
         }
+    }
+
+    /// Holds `token` as the current launch's: only a role whose `HelloAck` returns it is managed from now on. Called
+    /// only after the helper's result says the launch carrying it ran.
+    pub(crate) fn hold(&self, token: InstanceToken) {
+        *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(token));
+    }
+
+    /// Holds no launch: every relay answers unavailable, without a dial, until the next [`SupervisorScc::hold`].
+    pub(crate) fn release(&self) {
+        *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether a launch is held (the tests' view of the launch state).
+    #[cfg(test)]
+    pub(crate) fn holds_launch(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// The current launch's token, cloned under the lock; the guard is dropped on return.
+    fn current(&self) -> Option<Arc<InstanceToken>> {
+        self.launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -276,12 +306,13 @@ impl SccTransport for Dialled {
 
 impl KmsScc for SupervisorScc {
     fn relay(&self, request: &[u8]) -> Result<Vec<u8>, RelayError> {
-        let launch = self.launch.lock().unwrap_or_else(PoisonError::into_inner);
-        // no launch this agent supervises: there is no token to hold the role to, so nothing is dialled
-        let token = launch.as_ref().ok_or(RelayError::Unavailable)?;
+        // no launch this agent supervises: there is no token to hold the role to, so nothing is dialled. The guard is
+        // already dropped here: the dial and the session run on this relay's own reference to the token
+        let token = self.current().ok_or(RelayError::Unavailable)?;
         let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.socket, SCC_TIMEOUT)
             .map_err(|_| RelayError::Unavailable)?;
-        scc::relay_kms_admin(&mut Dialled(conn), token, request)
+        // the role is managed only when its HelloAck returns this launch's token (SEAM-17 §3.21.1)
+        scc::relay_kms_admin(&mut Dialled(conn), &token, request)
     }
 }
 
