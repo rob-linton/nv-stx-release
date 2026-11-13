@@ -83,6 +83,33 @@ fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
 }
 
+/// The SEAM-12 §3.2 profile `storage.rpc` is planned under: the bed's development profile, `Production` in a product
+/// build (as nv-stx-lb plans `lb.s3`).
+#[cfg(feature = "bed-file-identity")]
+const NET_PROFILE: nv_stx_net::plane::NetProfile =
+    nv_stx_net::plane::NetProfile::SingleNodeDevelopment;
+#[cfg(not(feature = "bed-file-identity"))]
+const NET_PROFILE: nv_stx_net::plane::NetProfile = nv_stx_net::plane::NetProfile::Production;
+
+/// The nvrpc/1 acceptor on `rpc.sock` and (S5.6-3a, when `[net]` configures it) the TCP `storage.rpc` listener beside
+/// it, sharing `ctx` and its session slots. `tcp`: the listener and whether the compat profile is declared.
+fn spawn_acceptors(
+    listener: Arc<SeqpacketListener>,
+    ctx: Arc<crate::acceptor::ProcessCtx>,
+    tcp: Option<(&crate::config::RpcTcp, bool)>,
+) -> Result<Box<dyn std::any::Any + Send>, StartError> {
+    let tcp = match tcp {
+        None => None,
+        Some((rpc, declared)) => Some(
+            crate::acceptor::tcp::start(rpc, declared, NET_PROFILE, &ctx)
+                .map_err(|e| StartError::Config(format!("storage.rpc: {e}")))?,
+        ),
+    };
+    let unix = crate::acceptor::Acceptor::spawn(listener, ctx)
+        .map_err(|e| internal("nvrpc/1 acceptor", e))?;
+    Ok(Box::new((unix, tcp)) as Box<dyn std::any::Any + Send>)
+}
+
 /// Step 5: every configured mount exists as a real directory, and an existing `nv-stx/` pool root is a real directory.
 /// Nothing is written (SEAM-19 §3.12, 0.39): a pool root is created only by adoption (SEAM-04 OD-PF-06; on the bed,
 /// its init tool), and a missing one is not a start refusal, only a pool that does not open (`PoolsNotOpen`).
@@ -595,6 +622,7 @@ impl ProductReady {
         self,
         path: &Path,
         listener: Arc<SeqpacketListener>,
+        tcp: Option<(&crate::config::RpcTcp, bool)>,
     ) -> Result<Box<dyn std::any::Any + Send>, StartError> {
         let ctx = product_process_ctx(
             self.start.identity,
@@ -606,9 +634,7 @@ impl ProductReady {
             self.exec
                 .map(|e| (e.host as Arc<dyn crate::acceptor::ExecServe>, e.instance)),
         )?;
-        crate::acceptor::Acceptor::spawn(listener, Arc::new(ctx))
-            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
-            .map_err(|e| internal("nvrpc/1 acceptor", e))
+        spawn_acceptors(listener, Arc::new(ctx), tcp)
     }
 }
 
@@ -760,7 +786,9 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                crate::scc_metadata::start(&authority, &start.catalog, &own, service); // KMS 2e (ii-a1)
+                // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
+                // whose boot its T1 events name (ii-a2)
+                let scc_own = Arc::clone(&own);
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -779,6 +807,8 @@ pub(crate) async fn product_prestart(
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
+                .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -797,6 +827,8 @@ pub(crate) async fn product_prestart(
                     ack.set_group_publication(cfg.object_meta_group_publication);
                     // q79 slice 3: multi-record one-sync, off unless the product key turns it on
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
+                    // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
+                    ack.set_chained(cfg.object_meta_one_sync_chained);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -812,6 +844,13 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 let e = e.with_bench(bench);
+                crate::scc_metadata::start(
+                    &authority,
+                    &start.catalog,
+                    &scc_own,
+                    service,
+                    e.s1_boot(),
+                );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
                 tracing::info!(
@@ -908,6 +947,7 @@ async fn start_and_serve(
         // E5b tail run: the bed's publication hold file, absent unless the bed sets it
         ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
         ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
+        ack.set_chained(cfg.object_meta_one_sync_chained);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
@@ -1150,6 +1190,8 @@ async fn start_and_serve(
             .with_drive_writers(cfg.drive_writers)
             // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
             .with_put_zero_copy(cfg.put_zero_copy)
+            // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
+            .with_idle_trim(cfg.idle_trim_after_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
@@ -1352,15 +1394,25 @@ async fn start_and_serve(
         ctx
     })
     .and_then(|ctx| {
-        crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
-            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
-            .map_err(|e| internal("nvrpc/1 acceptor", e))
+        spawn_acceptors(
+            rpc_listener,
+            Arc::new(ctx),
+            cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
+        )
     });
     // S1.23 P3b: a product build with `[identity.store]` runs the nvrpc/1 acceptor on its product identity, admitting
     // only the nvstx-lb account's uid; without one it has no identity, so it accepts and closes (XO D2, fail closed)
     #[cfg(not(feature = "bed-file-identity"))]
     let rpc_acceptor: Result<Box<dyn std::any::Any + Send>, StartError> = match product {
-        Some(p) => p.into_acceptor(&cfg.rpc_socket(), rpc_listener),
+        Some(p) => p.into_acceptor(
+            &cfg.rpc_socket(),
+            rpc_listener,
+            cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
+        ),
+        // S5.6-3a: storage.rpc admits peers by storage's own identity; without one there is nothing to serve it with
+        None if cfg.rpc_tcp.is_some() => Err(StartError::Config(
+            "storage.rpc ([net]) needs [identity.store]".to_owned(),
+        )),
         None => CloseAcceptor::spawn("rpc", rpc_listener)
             .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>),
     };
