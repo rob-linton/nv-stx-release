@@ -442,6 +442,15 @@ impl EncodedStore for OpenPool {
     ) -> Result<(), PfError> {
         self.store.reclaim_dead_segment(scope, segment, dead).await
     }
+
+    // S4.3: forwarded, or the trait's default would refuse every relocation on an open pool
+    async fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &nv_stx_encoded_store::store::RelocationPlan,
+    ) -> Result<Vec<nv_stx_encoded_store::store::RelocatedRecord>, PfError> {
+        self.store.relocate(scope, plan).await
+    }
 }
 
 /// Why a configured pool row is not opened (§8a). `as_str` is the name in the refusal log line.
