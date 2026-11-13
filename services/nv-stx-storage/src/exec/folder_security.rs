@@ -113,7 +113,7 @@ fn descriptor_id() -> Result<DescriptorId, NvStxError> {
 /// bytes untouched.
 pub(crate) fn canonical(descriptor: &[u8]) -> Result<Vec<u8>, NvStxError> {
     let unsupported = || NvStxError::builder(auz::AUZ_DESCRIPTOR_UNSUPPORTED).build();
-    // SEAM-03 §3.6.10: at most 60 KiB, refused, never truncated
+    // at most 60 KiB, refused, never truncated (SEAM-03 §3.6.10)
     if descriptor.is_empty() || descriptor.len() > MAX_DESCRIPTOR_BYTES {
         return Err(unsupported());
     }

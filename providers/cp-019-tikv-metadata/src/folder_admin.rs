@@ -106,7 +106,7 @@ fn refused(r: FolderRefused) -> MdError {
 
 /// The candidate ancestors, checked before anything is read.
 fn candidates(prefix: &[u8]) -> Result<Vec<&[u8]>, MdError> {
-    // SEAM-14 §3.14: at most 64 explicit ancestors; a deeper prefix is refused, never truncated
+    // at most 64 explicit ancestors; a deeper prefix is refused, never truncated (SEAM-14 §3.14)
     ancestor_candidates(prefix).map_err(|r| match r {
         AncestorRefused::Prefix => refuse(md::MD_VALUE_MALFORMED),
         AncestorRefused::TooDeep => refuse(md::MD_BOUND_EXCEEDED),
@@ -237,7 +237,7 @@ async fn stage_plan<T: GuardedTxn>(
     let (bucket_id, record, revision) = bucket;
     match &plan.bump {
         AncestorBump::None => {}
-        // SEAM-03 INV-MD-16 (b2): the nearest explicit ancestor's own guard, read for update in this transaction
+        // SEAM-03 INV-MD-16: (b2) the nearest explicit ancestor's own guard, read for update in this transaction
         AncestorBump::Folder { prefix, record: a } => {
             txn.put(
                 &FolderSecurityKey {
@@ -247,7 +247,7 @@ async fn stage_plan<T: GuardedTxn>(
                 a,
             )?;
         }
-        // SEAM-03 INV-MD-16 (b2): no explicit ancestor, so BucketPolicy(bucket) advances as a policy write advances it,
+        // SEAM-03 INV-MD-16: (b2) no explicit ancestor, so BucketPolicy(bucket) advances as a policy write advances it,
         // the record's generation and all S stripes at it, so every decision under the bucket conflicts
         AncestorBump::BucketPolicy => {
             let next = record
