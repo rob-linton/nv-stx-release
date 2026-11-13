@@ -30,6 +30,28 @@
 //! against the PUT without keeping its body. `expect` is optional: the status defaults to the op's S3 success status
 //! ([`Op::default_status`]).
 //!
+//! Optional, additive (WP-D3-01 task 3; a file without them parses and runs as before):
+//!
+//! ```toml
+//! [[actor]]
+//! name = "a"                           # a slug; each actor is bound to its own endpoint and credentials at run time
+//!
+//! [[step]]
+//! actor = "a"                          # required on every step iff [[actor]] is declared
+//! via   = "b"                          # the actor whose endpoint (address, SNI/Host, bucket) carries the request;
+//!                                      # default the step's own actor; the credentials stay the step actor's
+//! id    = "a-cross"                    # a slug, unique; the step's assertion ID (default `step-<n>-<op>`)
+//! op    = "get"
+//! key   = "k"
+//! expect   = { status = 403 }          # a negative step needs an explicit status that is not 2xx
+//! negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture",
+//!              guard = "InvalidAccessKeyId",
+//!              falsified_by = "known-invalid" }   # or "deliberate-omission"; the pair is an earlier positive step's id
+//! ```
+//!
+//! With actors declared, an object's bytes are a function of `seed`, actor and key ([`object_index_for`]): the same key
+//! put by two actors has different bytes, and `same-as-put` names the latest earlier put of that key by the same actor.
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
 pub mod run;
@@ -60,9 +82,20 @@ pub struct Scenario {
     pub purpose: String,
     /// The probes run before and after the steps.
     pub health: Health,
+    /// `[[actor]]`: the parties the steps act as; empty means one implicit actor on the single endpoint.
+    #[serde(default, rename = "actor")]
+    pub actors: Vec<Actor>,
     /// The steps, run in order.
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
+}
+
+/// `[[actor]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Actor {
+    /// A slug (`[a-z0-9-]`, 1-64), unique among the actors.
+    pub name: String,
 }
 
 /// `[health]`.
@@ -123,6 +156,45 @@ pub struct Step {
     /// The object size in bytes; `put` only, and required there.
     pub size: Option<u64>,
     pub expect: Option<Expect>,
+    /// The declared actor this step acts as (its credentials); required iff `[[actor]]` is declared.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// The declared actor whose endpoint carries the request; absent means the step's own actor.
+    #[serde(default)]
+    pub via: Option<String>,
+    /// The step's ID (a slug, unique), used as its assertion ID and by a negative step's `paired_positive`.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Makes the step a negative assertion: the request must be refused by `guard`.
+    #[serde(default)]
+    pub negative: Option<Negative>,
+}
+
+/// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Negative {
+    /// The `id` of an earlier positive step on the same fixture.
+    pub paired_positive: String,
+    pub pairing: NegativePairing,
+    /// The S3 error `<Code>` (or `x-nv-stx-error-code`) that must refuse the request.
+    pub guard: String,
+    pub falsified_by: NegativeFalsification,
+}
+
+/// How a negative step pairs with its positive (the testkit's pairings a scenario run can carry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NegativePairing {
+    DeniedVsPermittedSameFixture,
+}
+
+/// How a negative step is shown able to fail (never by disabling production security).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NegativeFalsification {
+    KnownInvalid,
+    DeliberateOmission,
 }
 
 /// A step's expected result.
@@ -155,6 +227,18 @@ impl Step {
     pub fn expected_body(&self) -> Option<BodyExpect> {
         self.expect.and_then(|e| e.body)
     }
+
+    /// The actor whose endpoint carries this step's request: `via`, else the step's own actor.
+    pub fn endpoint_actor(&self) -> Option<&str> {
+        self.via.as_deref().or(self.actor.as_deref())
+    }
+
+    /// This step's assertion ID: its `id`, else `step-<n>-<op>` for the 1-based step `n`.
+    pub fn assertion_id(&self, n: usize) -> String {
+        self.id
+            .clone()
+            .unwrap_or_else(|| format!("step-{n}-{}", self.op.as_str()))
+    }
 }
 
 /// The generator index of `key`'s bytes: the first 8 bytes of SHA-256(`key`), little-endian. With the scenario seed
@@ -164,6 +248,15 @@ pub fn object_index(key: &str) -> u64 {
     let mut w = [0u8; 8];
     w.copy_from_slice(&d.as_ref()[..8]);
     u64::from_le_bytes(w)
+}
+
+/// The generator index of the object `actor` puts at `key`: [`object_index`] of `actor` NUL `key`, so the same key in
+/// two actors' namespaces has different bytes; without an actor (no `[[actor]]` declared), [`object_index`]`(key)`.
+pub fn object_index_for(actor: Option<&str>, key: &str) -> u64 {
+    match actor {
+        None => object_index(key),
+        Some(a) => object_index(&format!("{a}\0{key}")),
+    }
 }
 
 fn is_slug(s: &str) -> bool {
@@ -287,8 +380,84 @@ impl Scenario {
         if self.steps.is_empty() {
             e.push("no [[step]]".to_owned());
         }
+        let mut actor_names = std::collections::BTreeSet::new();
+        for a in &self.actors {
+            if !is_slug(&a.name) {
+                e.push(format!("actor `{}` is not 1-64 of [a-z0-9-]", a.name));
+            }
+            if !actor_names.insert(a.name.as_str()) {
+                e.push(format!("actor `{}` is declared twice", a.name));
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
         for (i, s) in self.steps.iter().enumerate() {
             let n = i + 1;
+            for (field, v) in [("actor", &s.actor), ("via", &s.via)] {
+                match v {
+                    Some(a) if self.actors.is_empty() => e.push(format!(
+                        "step {n}: `{field}` names `{a}` but no [[actor]] is declared"
+                    )),
+                    Some(a) if !actor_names.contains(a.as_str()) => e.push(format!(
+                        "step {n}: {field} `{a}` is not a declared [[actor]]"
+                    )),
+                    _ => {}
+                }
+            }
+            if !self.actors.is_empty() && s.actor.is_none() {
+                e.push(format!(
+                    "step {n}: [[actor]] is declared, so the step names its `actor`"
+                ));
+            }
+            if let Some(id) = &s.id {
+                // `step-` is the default assertion ID's form: an explicit one could collide with another step's
+                if !is_slug(id) || id.starts_with("step-") {
+                    e.push(format!(
+                        "step {n}: id `{id}` is not 1-64 of [a-z0-9-] or starts with `step-`"
+                    ));
+                }
+                if !ids.insert(id.as_str()) {
+                    e.push(format!("step {n}: id `{id}` is used twice"));
+                }
+            }
+            if let Some(neg) = &s.negative {
+                match s.expect.and_then(|x| x.status) {
+                    Some(st) if !(200..300).contains(&st) => {}
+                    _ => e.push(format!(
+                        "step {n}: a negative step needs an explicit expect.status that is not 2xx"
+                    )),
+                }
+                if s.expected_body().is_some() {
+                    e.push(format!("step {n}: a negative step expects no body"));
+                }
+                if neg.guard.is_empty()
+                    || neg.guard.len() > 64
+                    || !neg
+                        .guard
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || neg.guard == nv_stx_testkit::evidence::OBSERVED_ACCEPTED
+                {
+                    e.push(format!(
+                        "step {n}: guard `{}` is not an error code (1-64 of [A-Za-z0-9_], not {})",
+                        neg.guard,
+                        nv_stx_testkit::evidence::OBSERVED_ACCEPTED
+                    ));
+                }
+                match self.steps[..i]
+                    .iter()
+                    .find(|p| p.id.as_deref() == Some(neg.paired_positive.as_str()))
+                {
+                    None => e.push(format!(
+                        "step {n}: paired_positive `{}` is no earlier step's id",
+                        neg.paired_positive
+                    )),
+                    Some(p) if p.negative.is_some() => e.push(format!(
+                        "step {n}: paired_positive `{}` is a negative step, not a positive one",
+                        neg.paired_positive
+                    )),
+                    Some(_) => {}
+                }
+            }
             if !valid_key(&s.key) {
                 e.push(format!(
                     "step {n}: key `{}` is not 1-{MAX_KEY_BYTES} bytes of [A-Za-z0-9-._~/] without a leading `/` or a \
@@ -328,12 +497,14 @@ impl Scenario {
         e
     }
 
-    /// The size of the latest put of `key` before step index `i` (0-based).
+    /// The size of the latest put of `key` before step index `i` (0-based) by step `i`'s actor (with no `[[actor]]`
+    /// declared, every step's actor is the same implicit one).
     pub fn put_size_before(&self, i: usize, key: &str) -> Option<u64> {
+        let actor = self.steps.get(i).and_then(|s| s.actor.as_deref());
         self.steps[..i.min(self.steps.len())]
             .iter()
             .rev()
-            .find(|s| s.op == Op::Put && s.key == key)
+            .find(|s| s.op == Op::Put && s.key == key && s.actor.as_deref() == actor)
             .and_then(|s| s.size)
     }
 }
