@@ -829,20 +829,9 @@ fn deny_the_acceptance_rule_and_bad_requests_before_any_read() {
     ] {
         assert_eq!(ask(&ad, peer, &r), Err(nsa), "{what}");
     }
-    // a Folder guard, an administrative kind and a stripe >= 16 are refused before any read (an Id selector resolves
-    // since S4.6 slice 3a: `version_reads_resolve_under_the_exact_key_only`)
-    let folder = req_with(
-        ctx(vec![(
-            PolicyGuardKey::Folder {
-                bucket: bucket(),
-                prefix: nv_stx_types::FolderPrefix::new(b"photos/").unwrap(),
-            },
-            1,
-        )]),
-        KEY,
-        PublicVersionSelector::Current,
-    );
-    assert_eq!(ask(&ad, &lb(), &folder), Err(err::ERR_FEATURE_DISABLED));
+    // an administrative kind and a stripe >= 16 are refused before any read (an Id selector resolves since S4.6 slice
+    // 3a: `version_reads_resolve_under_the_exact_key_only`; a Folder guard is re-read since S4.7:
+    // `s47_a_bound_folder_guard_is_re_read_and_a_deleted_folder_is_policy_changed`)
     let admin = req_with(
         ctx(vec![(PolicyGuardKey::System, 1)]),
         KEY,
@@ -912,6 +901,69 @@ fn deny_a_changed_context_is_policy_changed_and_structural_absence_is_malformed(
         ask(&ad, &lb(), &mirror),
         Err(md::MD_VALUE_MALFORMED),
         "absent tenant mirror"
+    );
+}
+
+/// S4.7 (SEAM-03 §3.16, SEAM-14 OD-AUZ-28): a HEAD's context may bind a `Folder` guard at the 0x40 row's
+/// `guard_generation`; ResolveRead re-reads it in its snapshot like any other guard.
+#[test]
+fn s47_a_bound_folder_guard_is_re_read_and_a_deleted_folder_is_policy_changed() {
+    use nv_stx_metadata::authority::FolderSecurityKey;
+    use nv_stx_metadata::records::folder_security::FolderSecurity;
+    let fx = fixture();
+    let prefix = nv_stx_types::FolderPrefix::new(b"photos/").unwrap();
+    let guard = PolicyGuardKey::Folder {
+        bucket: bucket(),
+        prefix: prefix.clone(),
+    };
+    let with_folder = |owner: &NamespaceScope| {
+        let mut m = store_with(&[object(a())]);
+        put(
+            &mut m,
+            owner,
+            FolderSecurityKey {
+                bucket: bucket(),
+                prefix: b"photos/".to_vec(),
+            }
+            .encode_in(owner)
+            .unwrap(),
+            &FolderSecurity {
+                descriptor_id: vec![0x5D; 16],
+                descriptor_generation: 2,
+                guard_generation: 4,
+            },
+        );
+        m
+    };
+    let bound = |g: u64| {
+        req_with(
+            ctx(vec![(guard.clone(), g)]),
+            KEY,
+            PublicVersionSelector::Current,
+        )
+    };
+    // ALLOW: the folder row stands at the bound guard generation
+    let ad = adapter(&fx, with_folder(&a()));
+    assert!(ask(&ad, &lb(), &bound(4)).is_ok(), "current folder guard");
+    // DENY: the folder's guard moved under the decision (a nested create or delete bumped it)
+    assert_eq!(
+        ask(&ad, &lb(), &bound(5)),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        "moved folder guard"
+    );
+    // DENY: the folder was deleted under the decision; a missing folder is changed, never malformed
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &bound(4)),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        "deleted folder"
+    );
+    // DENY (tenancy): namespace B's folder of the same bucket ID and prefix is another key, so A's guard is absent
+    let ad = adapter(&fx, with_folder(&b()));
+    assert_eq!(
+        ask(&ad, &lb(), &bound(4)),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        "another namespace's folder"
     );
 }
 
@@ -1333,6 +1385,7 @@ fn deny_m9_a_named_namespace_stripe_with_no_record_is_malformed_as_read_policy_s
             },
             guard_keys: vec![PolicyGuardKey::NsPolicy { stripe }],
             bucket: None,
+            folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
         })
         .unwrap();
         run(ad.read_policy_state(&lb(), &bytes))
@@ -2305,6 +2358,7 @@ fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolic
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
+            folders_ever: false,
         },
     );
     m

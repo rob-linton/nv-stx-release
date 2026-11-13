@@ -4,7 +4,7 @@
 //! This is the only module `nv-stx-cp-022-kms-adapters` may use through the `layers.toml` `[kms-providers]` edge
 //! (SEAM-01 §3.3, CT-WS-37). It holds the types of the §3.17 sketch and re-exports every other type their signatures
 //! name (SEAM-15 `KeyRef`, `KeyDomain`, `KeyPurpose`, `KeyStatus`; SEAM-02 IDs and `NamespaceScope`; the
-//! `kms-kwp-ctx-v1` construction and its `NXK1` context from `hierarchy`; the locked arena from `secret_memory`). It
+//! `kms-kwp-ctx-v1` construction and its `NXK1` context from `hierarchy`; the locked arena from `nv-stx-secret-mem`). It
 //! exposes nothing from `policy`, `revocation`, `state`, `consensus`, `seal`, `admin`, `destroy` or `backup`: an
 //! adapter performs custody operations and creates no release policy (MVP §20 L1477, L1501).
 //!
@@ -37,7 +37,7 @@ pub use crate::hierarchy::{
     HierarchyError, Id16, KEY_LEN, KekWrapContext, WorkingKeyWrapContext, kwp_ctx_v1_unwrap,
     kwp_ctx_v1_wrap,
 };
-pub use crate::secret_memory::{ArenaError, SecretArena, SecretSlot};
+pub use nv_stx_secret_mem::{ArenaError, SecretArena, SecretSlot};
 
 /// `wrap_alg` code of `kms-kwp-ctx-v1` in the KMS-internal registry (SEAM-22 §3.7 `KeyVersionRecord.wrap_alg`).
 pub const KMS_KWP_CTX_V1: u16 = 0x0101;

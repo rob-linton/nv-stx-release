@@ -216,15 +216,51 @@ pub fn packages_of(
     (pkgs, unowned)
 }
 
-/// The registered regression consumers whose packages' first-party closure contains a changed package.
-pub fn for_packages(
+/// Workspace-wide build inputs outside every package: a change to one rebuilds every package of that workspace (the
+/// root, or the nested `plugins/` one with its own lockfile and toolchain pin).
+const ROOT_WIDE: [&str; 4] = [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+];
+const PLUGINS_WIDE: [&str; 3] = [
+    "plugins/Cargo.lock",
+    "plugins/Cargo.toml",
+    "plugins/rust-toolchain.toml",
+];
+
+/// The registered regression consumers a set of changed files reaches: a changed package in one of its packages'
+/// first-party closure, a workspace-wide build input of a workspace one of its packages belongs to, or a file under
+/// its own `path`.
+pub fn for_changes(
     ws: &Workspace,
+    root: &Path,
     registry: &[RegressionConsumer],
     changed: &BTreeSet<String>,
+    files: &[String],
 ) -> Vec<serde_json::Value> {
+    let plugins = root.join("plugins");
     let mut out = Vec::new();
     for c in registry {
         let mut because = BTreeSet::new();
+        for f in files {
+            let own = c.path.as_deref().is_some_and(|p| {
+                let p = p.trim_end_matches('/');
+                f == p || f.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+            });
+            if own {
+                because.insert(format!("its own file {f} changed"));
+            }
+            let in_plugins =
+                |p: &String| ws.pkgs.get(p).is_some_and(|k| k.dir.starts_with(&plugins));
+            if ROOT_WIDE.contains(&f.as_str()) && c.packages.iter().any(|p| !in_plugins(p)) {
+                because.insert(format!("{f} changed (root workspace build input)"));
+            }
+            if PLUGINS_WIDE.contains(&f.as_str()) && c.packages.iter().any(in_plugins) {
+                because.insert(format!("{f} changed (plugins workspace build input)"));
+            }
+        }
         for p in &c.packages {
             let closure = ws.fp_closure(p);
             for d in changed.iter().filter(|d| closure.contains(*d)) {
@@ -279,7 +315,7 @@ pub fn run_since(root: &Path, rev: &str) -> Result<bool> {
             "changed_files": files.len(),
             "changed_packages": changed,
             "files_outside_packages": unowned,
-            "regression_consumers": for_packages(&ws, &registry, &changed),
+            "regression_consumers": for_changes(&ws, root, &registry, &changed, &files),
         }))?
     );
     Ok(true)
@@ -371,7 +407,7 @@ mod tests {
         let pick = |files: &[&str]| {
             let files: Vec<String> = files.iter().map(|s| (*s).to_owned()).collect();
             let (pkgs, unowned) = packages_of(&ws, &root, &files);
-            let ids: Vec<String> = for_packages(&ws, &reg, &pkgs)
+            let ids: Vec<String> = for_changes(&ws, &root, &reg, &pkgs, &files)
                 .iter()
                 .map(|c| c["id"].as_str().expect("id").to_owned())
                 .collect();
@@ -406,5 +442,23 @@ mod tests {
             pkgs.iter().collect::<Vec<_>>(),
             ["nv-stx-plugin-sdk-macros"]
         );
+
+        // A root build input (outside every package) reaches the consumers built in the root workspace, not the
+        // plugins, which have their own lockfile and pin; the plugins' build inputs reach only the plugins.
+        let (pkgs, unowned, ids) = pick(&["Cargo.lock"]);
+        assert!(
+            pkgs.is_empty() && unowned == ["Cargo.lock"],
+            "{pkgs:?} {unowned:?}"
+        );
+        assert_eq!(ids, ["s3-put-get-head-delete"]);
+        let (_, _, ids) = pick(&["plugins/Cargo.lock"]);
+        assert_eq!(
+            ids,
+            ["cp-007-validator", "cp-008-derived-output", "pdk-probe"]
+        );
+
+        // A consumer's own file (the S3 scenario belongs to nv-stx-scenarios, outside lb's closure) reaches it.
+        let (_, _, ids) = pick(&["tests/scenarios/s3/put-get-head-delete/scenario.toml"]);
+        assert_eq!(ids, ["s3-put-get-head-delete"]);
     }
 }

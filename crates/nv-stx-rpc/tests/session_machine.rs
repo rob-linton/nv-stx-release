@@ -1215,6 +1215,147 @@ fn only_a_complete_dispatch_may_exceed_64_kib() {
     assert!(!body_within_bound(FrameType::Request, &huge));
 }
 
+/// S4.7's third exception, shape (B) (the SEAM-03/SEAM-08 owners' ruling of 13 November 2026): only the RESPONSE on a
+/// stream opened for META `ReadPolicyState` (its `PolicyStateAnswer`) may pass 64 KiB, up to 128 KiB. The bound is the
+/// stream's, chosen from the REQUEST's service and method when it opened, and checked from the RESPONSE header alone.
+/// ALLOW: the 87,903-byte worst-case answer (nv-stx-lb's `s47_the_worst_case_policy_state_request_and_answer_fit_one_frame`
+/// feeds the real one) and an answer at exactly 128 KiB; a 64 KiB answer on any stream. DENY, each refused from the
+/// header with no body byte handed over: 128 KiB + 1 on a `ReadPolicyState` stream; 64 KiB + 1 on a stream opened for
+/// another META method, for EXEC, or by `open_stream`; and with real bytes too. DENY: a `ReadPolicyState` REQUEST over
+/// 64 KiB (the request exception is gone), and `body_within_bound` refuses every RESPONSE over 64 KiB.
+#[test]
+fn only_a_policy_state_answer_may_exceed_64_kib() {
+    use nv_stx_rpc::exec::{
+        FRAME_BODY_MAX, POLICY_STATE_BODY_MAX, body_within_bound, method, request_kind,
+        response_body_max, service,
+    };
+    use nv_stx_rpc::meta::method as meta_method;
+    use proto::{envelope, response_envelope};
+    // the lb's side: an initiator that agreed the hard cap, so the frame header decode never refuses first
+    let ready = || {
+        let mut s = Session::new(Side::Initiator, CFG, 0);
+        assert!(frame(&mut s, FrameType::HelloAck, 0, 0, b"", 1).is_empty());
+        s.send_finish(vec![0x30; 72]).unwrap();
+        let mut n = negotiated(8, 4, FeatureSet::EMPTY);
+        n.limits.max_frame_body = 1 << 20;
+        s.hello_verified(n, 2).unwrap();
+        assert_eq!(s.phase(), Phase::Ready);
+        s
+    };
+    let resp = |body: response_envelope::Body| {
+        proto::ResponseEnvelope {
+            status: RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: Some(body),
+        }
+        .encode_to_vec()
+    };
+    let psa = |n: usize| resp(response_envelope::Body::PolicyStateAnswer(vec![0x5A; n]));
+    let loa = |n: usize| resp(response_envelope::Body::ListObjectsAnswer(vec![0x5A; n]));
+    let max = usize::try_from(POLICY_STATE_BODY_MAX).unwrap();
+    let at_max = (max - 16..max)
+        .map(psa)
+        .find(|e| e.len() == max)
+        .expect("an answer envelope of exactly 128 KiB");
+    let rps_stream = |s: &mut Session| {
+        s.open_stream_for(service::META, meta_method::READ_POLICY_STATE)
+            .unwrap()
+    };
+    assert_eq!(
+        response_body_max(service::META, meta_method::READ_POLICY_STATE),
+        POLICY_STATE_BODY_MAX
+    );
+    // ALLOW: the worst-case answer and one at the bound, each on its ReadPolicyState stream
+    for (what, body) in [("worst case", psa(87_903)), ("at 128 KiB", at_max)] {
+        assert!(body.len() > 65_536, "{what}");
+        let mut s = ready();
+        let id = rps_stream(&mut s);
+        let got = frame(&mut s, FrameType::Response, END_STREAM, id, &body, 3);
+        assert!(got.is_empty(), "ALLOW {what}: {got:?}");
+        assert_eq!(s.phase(), Phase::Ready, "{what}");
+    }
+    // the header alone decides: no body byte is handed over (`body` is empty while `body_len` names the size)
+    let header_only = |s: &mut Session, id: u64, len: u32| {
+        let h = FrameHeader::new(FrameType::Response, END_STREAM, id, len, s.decode_limits())
+            .expect("within the agreed 1 MiB");
+        s.on_frame(h, &[], 3)
+    };
+    // DENY: 128 KiB + 1 on a ReadPolicyState stream
+    let mut s = ready();
+    let id = rps_stream(&mut s);
+    assert!(closed_with(
+        &header_only(&mut s, id, POLICY_STATE_BODY_MAX + 1),
+        RpcStatus::ProtocolViolation
+    ));
+    // DENY: 64 KiB + 1 on every other kind of stream; ALLOW: 64 KiB on each
+    type Open = fn(&mut Session) -> u64;
+    let others: [(&str, Open); 3] = [
+        ("META ListObjects", |s| {
+            s.open_stream_for(service::META, meta_method::LIST_OBJECTS)
+                .unwrap()
+        }),
+        ("EXEC Dispatch", |s| {
+            s.open_stream_for(service::EXEC, method::DISPATCH).unwrap()
+        }),
+        ("open_stream", |s| s.open_stream().unwrap()),
+    ];
+    for (what, open) in others {
+        let mut s = ready();
+        let id = open(&mut s);
+        assert!(
+            closed_with(
+                &header_only(&mut s, id, FRAME_BODY_MAX + 1),
+                RpcStatus::ProtocolViolation
+            ),
+            "DENY {what}"
+        );
+        let mut s = ready();
+        let id = open(&mut s);
+        assert!(
+            header_only(&mut s, id, FRAME_BODY_MAX).is_empty(),
+            "ALLOW 64 KiB on {what}"
+        );
+    }
+    // DENY with real bytes: another answer kind over 64 KiB, even one naming PolicyStateAnswer, on a ListObjects stream
+    for body in [loa(70_000), psa(70_000)] {
+        let mut s = ready();
+        let id = s
+            .open_stream_for(service::META, meta_method::LIST_OBJECTS)
+            .unwrap();
+        assert!(closed_with(
+            &frame(&mut s, FrameType::Response, END_STREAM, id, &body, 3),
+            RpcStatus::ProtocolViolation
+        ));
+    }
+    // DENY: no RESPONSE passes 64 KiB on its bytes alone; the request exception is gone
+    assert!(!body_within_bound(FrameType::Response, &psa(87_903)));
+    let rps = proto::Envelope {
+        service: service::META,
+        method: meta_method::READ_POLICY_STATE,
+        body: Some(envelope::Body::ReadPolicyState(vec![0x5A; 70_000])),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert!(!body_within_bound(FrameType::Request, &rps));
+    let mut s = ready_as(Side::Acceptor, 8);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Request, 0, 1, &rps, 3),
+        RpcStatus::ProtocolViolation
+    ));
+    // the request's kind, read from its keys without decoding the body
+    assert_eq!(
+        request_kind(&rps),
+        Some((service::META, meta_method::READ_POLICY_STATE))
+    );
+    assert_eq!(request_kind(&[]), Some((0, 0)));
+    assert_eq!(
+        request_kind(&[0x0A, 0x05, 0x00]),
+        None,
+        "a length past the end"
+    );
+}
+
 /// A GET window event of `len` bytes, encoded as storage sends it.
 fn window_event(len: usize) -> Vec<u8> {
     proto::exec::StreamEvent {
