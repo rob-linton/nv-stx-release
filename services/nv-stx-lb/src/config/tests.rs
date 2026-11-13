@@ -1100,6 +1100,149 @@ fn e4b_storage_targets_name_each_nodes_socket() {
     }
 }
 
+/// S5.6-3a slice 1a, ALLOW: `storage_targets` takes `unix:/abs/path`, the bare absolute path (as before) and, with the
+/// compat profile declared, `tcp://host:port` (IPv4, bracketed IPv6, a DNS name lowercased); a `tcp://` target carries
+/// the address only, and its label is the URL.
+#[test]
+fn s56_storage_targets_take_unix_and_tcp_with_the_declared_profile() {
+    use crate::config::{StorageTarget, TcpHost};
+    let mut v = values("targets-tcp-ok");
+    v["storage_targets"] = json!([
+        "unix:/run/a/storage/rpc.sock",
+        "/run/b/storage/rpc.sock",
+        "tcp://10.0.0.5:7450",
+        "tcp://[fd00::5]:7450"
+    ]);
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    assert!(c.compat_profile);
+    assert_eq!(
+        c.storage_targets,
+        vec![
+            StorageTarget::Unix("/run/a/storage/rpc.sock".into()),
+            StorageTarget::Unix("/run/b/storage/rpc.sock".into()),
+            StorageTarget::Tcp {
+                host: TcpHost::Ip("10.0.0.5".parse().expect("ip")),
+                port: 7450
+            },
+            StorageTarget::Tcp {
+                host: TcpHost::Ip("fd00::5".parse().expect("ip")),
+                port: 7450
+            },
+        ]
+    );
+    assert_eq!(
+        c.storage_rpc_sockets()[2],
+        std::path::PathBuf::from("tcp://10.0.0.5:7450")
+    );
+    assert_eq!(
+        StorageTarget::parse("tcp://Storage-1.Example:17450"),
+        Ok(StorageTarget::Tcp {
+            host: TcpHost::Name("storage-1.example".into()),
+            port: 17450
+        })
+    );
+}
+
+/// S5.6-3a slice 1a, DENY: a `tcp://` target without the declared profile (XO ruling Q1), another profile name, a bad
+/// host (a wildcard, a host with a path, an underscore, an unbracketed IPv6), a bad port (absent, 0, over 65535,
+/// 7451 `storage.xfer.compat`), and mixed duplicates (`unix:/x` beside `/x`, one host in two cases).
+#[test]
+fn s56_storage_targets_refuse_bad_tcp_and_mixed_duplicates() {
+    let declared = json!({ "fallback_profile": "compat-only" });
+    let cases: Vec<(&str, Value, Option<Value>, &str)> = vec![
+        (
+            "undeclared",
+            json!(["tcp://10.0.0.5:7450"]),
+            None,
+            "transport.fallback_profile",
+        ),
+        (
+            "profile",
+            json!(["tcp://10.0.0.5:7450"]),
+            Some(json!({ "fallback_profile": "generic" })),
+            "transport.fallback_profile",
+        ),
+        (
+            "wildcard",
+            json!(["tcp://0.0.0.0:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "path",
+            json!(["tcp://10.0.0.5:7450/x"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "underscore",
+            json!(["tcp://st_1:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "v6-bare",
+            json!(["tcp://fd00::5:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "no-port",
+            json!(["tcp://10.0.0.5"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-0",
+            json!(["tcp://10.0.0.5:0"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-big",
+            json!(["tcp://10.0.0.5:65536"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-7451",
+            json!(["tcp://10.0.0.5:7451"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "dup-unix",
+            json!(["unix:/run/a/rpc.sock", "/run/a/rpc.sock"]),
+            None,
+            "storage_targets",
+        ),
+        (
+            "dup-tcp",
+            json!(["tcp://st.example:7450", "tcp://ST.example:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "scheme",
+            json!(["http://10.0.0.5:7450"]),
+            Some(declared),
+            "storage_targets",
+        ),
+    ];
+    for (tag, targets, transport, want) in cases {
+        let mut v = values(&format!("targets-tcp-{tag}"));
+        v["storage_targets"] = targets;
+        if let Some(t) = transport {
+            v["transport"] = t;
+        }
+        match refused(v) {
+            LbConfigError::Field { key, .. } => assert_eq!(key, want, "{tag}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+    }
+}
+
 /// S2.7 `[dev_worker]` (dev-worker builds): ALLOW absolute paths and a 64-digit lower-case hex digest, which reach the
 /// config as given; absent is no worker (the zero-plugin gate). DENY a relative path, an upper-case, short or non-hex
 /// digest, and an unknown key.
