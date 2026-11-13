@@ -1788,6 +1788,7 @@ impl ExecClient {
             exec: None,
             ended: false,
             in_flight: None,
+            prof: crate::prof::PutProf::begin(early, part.is_some()),
             part,
             held,
             checksum: None,
@@ -2663,6 +2664,8 @@ pub(crate) struct PutStream {
     /// `Accepted` arrived. With early windows (D36 (c)) the stream starts without it, holding grants 0..k, and takes it
     /// when those run out or at the body's end.
     accepted: bool,
+    /// measurement-only (P5): the stream's relay profile.
+    prof: crate::prof::PutProf,
 }
 
 /// (D36 (c)) The windows a single-shot PutObject of `declared_len` bytes posts before `Accepted`: none without the
@@ -2742,11 +2745,14 @@ impl PutStream {
                 self.grants.extend(g.grants.iter().map(|w| w.window_seq));
                 Ok(())
             }
-            px::stream_event::Event::WindowReleased(_) => self
-                .op
-                .on_window_event(e)
-                .map(|_| ())
-                .map_err(|_| internal("a WindowReleased out of order")),
+            px::stream_event::Event::WindowReleased(_) => {
+                // measurement-only (P5)
+                self.prof.released();
+                self.op
+                    .on_window_event(e)
+                    .map(|_| ())
+                    .map_err(|_| internal("a WindowReleased out of order"))
+            }
             _ => Err(internal("a storage event the PUT stream does not take")),
         }
     }
@@ -2757,9 +2763,14 @@ impl PutStream {
             .ok()
             .filter(|l| *l > 0 && usize::try_from(*l).is_ok_and(|l| l <= INLINE_WINDOW))
             .ok_or_else(|| internal("a window of 0 or more than INLINE_WINDOW bytes"))?;
+        // measurement-only (P5): the send side (settle, queue) and the grant wait of each post
+        let t_send = self.prof.stamp();
         // one window in flight: the previous one is confirmed before this one is queued, so windows go out in order
         // and a failure is the window's own
         self.settle().await?;
+        self.prof.sent(t_send);
+        let t_grant = self.prof.stamp();
+        let stalled = self.grants.is_empty();
         // D36 (c): the early windows' grants are spent; Accepted (or storage's refusal) comes before any other grant
         if self.grants.is_empty() && !self.accepted {
             self.take_accepted().await?;
@@ -2791,6 +2802,9 @@ impl PutStream {
                 }
             }
         }
+        self.prof.granted(t_grant, stalled);
+        self.prof.posting(t_send, self.grants.len());
+        let t_queue = self.prof.stamp();
         let seq = self
             .grants
             .pop_front()
@@ -2817,6 +2831,7 @@ impl PutStream {
             .map_err(event_fail)?;
         self.in_flight = Some((sent, body));
         self.held.slot.step();
+        self.prof.sent(t_queue);
         Ok(())
     }
 
@@ -2845,7 +2860,11 @@ impl PutStream {
         digest: ReceivedDigest,
         validated: u32,
     ) -> Result<Committed, ExecFail> {
-        match self.finish_outcome(peer, md5, digest, validated).await? {
+        // measurement-only (P5)
+        let (prof, fin) = (self.prof, self.prof.stamp());
+        let outcome = self.finish_outcome(peer, md5, digest, validated).await;
+        prof.done(fin, outcome.is_ok());
+        match outcome? {
             px::outcome::Kind::Committed(o) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
@@ -2863,7 +2882,11 @@ impl PutStream {
         digest: ReceivedDigest,
         validated: u32,
     ) -> Result<Vec<u8>, ExecFail> {
-        match self.finish_outcome(peer, md5, digest, validated).await? {
+        // measurement-only (P5)
+        let (prof, fin) = (self.prof, self.prof.stamp());
+        let outcome = self.finish_outcome(peer, md5, digest, validated).await;
+        prof.done(fin, outcome.is_ok());
+        match outcome? {
             px::outcome::Kind::PartStaged(s) => Ok(s.etag),
             _ => Err(internal("a part Completed that is not its staged part")),
         }

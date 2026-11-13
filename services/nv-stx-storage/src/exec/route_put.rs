@@ -1481,7 +1481,14 @@ where
         // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
         #[cfg(test)]
         during_body();
-        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage, a.put_zero_copy);
+        let ingested = ingest_body(
+            put,
+            a.session,
+            a.rt,
+            io,
+            &a.meters.stage,
+            (a.put_zero_copy, a.early),
+        );
         t.end("exec.body", ingested.is_ok());
         (ingested, view.and_then(|h| h.join().ok()))
     });
@@ -1729,8 +1736,11 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     rt: &tokio::runtime::Handle,
     io: &mut dyn StreamIo,
     meter: &StageMeter,
-    shared: bool,
+    (shared, early): (bool, u32),
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
+    // measurement-only (P5): the PUT's relay profile (off: no stamp, no atomic)
+    let (mut prof, ingest_prof) = crate::prof::PutProf::begin(early, CREDITS);
+    let ingest_prof = &ingest_prof;
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
     // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
@@ -1749,6 +1759,8 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                     // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
                     let len = w.len();
                     let wrote = rt.block_on(w.write_to(ingest, session, at));
+                    // measurement-only (P5)
+                    ingest_prof.wrote(ingest_prof.on().then(|| crate::prof::nanos(at.elapsed())));
                     if let Ok(mut f) = writes.lock() {
                         f.add(t, wrote.is_ok());
                     }
@@ -1769,12 +1781,17 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                     Ok(w) => w,
                     Err(stop) => break stop,
                 };
+                // measurement-only (P5): arrival (after the receive and its check), the queue wait, the regrant
+                let arrived = prof.arrived();
+                let t = prof.queueing(ingest_prof);
                 if tx.send(w).is_err() {
                     break BodyStop::IngestEnded;
                 }
+                prof.queued(t);
                 if !release_and_regrant(io, seq) {
                     break BodyStop::Lost;
                 }
+                prof.regranted(arrived);
                 continue;
             }
             let Ok(ev) = io.recv_event() else {
@@ -1784,17 +1801,23 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                 Some(Event::WindowPosted(w)) => w,
                 _ => break BodyStop::Event(Box::new(ev)),
             };
+            // measurement-only (P5): arrival (after the receive and its decode), the check, the queue wait, the regrant
+            let arrived = prof.arrived();
             if !window_ok(&w) {
                 break BodyStop::BadWindow;
             }
             let seq = w.seq;
+            let t = prof.queueing(ingest_prof);
             if tx.send(Queued::Copied(w)).is_err() {
                 break BodyStop::IngestEnded;
             }
+            prof.queued(t);
             if !release_and_regrant(io, seq) {
                 break BodyStop::Lost;
             }
+            prof.regranted(arrived);
         };
+        prof.stopped();
         // the queue closes, the ingest thread writes what it holds and ends
         drop(tx);
         (stop, worker.join().ok())
@@ -1802,6 +1825,11 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);
     }
+    // measurement-only (P5)
+    prof.done(
+        ingest_prof,
+        matches!((&written, &stop), (Some(Ok(_)), BodyStop::Event(_))),
+    );
     match (written, stop) {
         // the ingest thread's refusal (it abandoned the PUT) comes first: it is about an earlier window
         (Some(Err(r)), _) => Err(r.into()),

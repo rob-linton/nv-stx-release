@@ -81,6 +81,9 @@ mod drives;
 // yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
+// measurement-only (P5): the lb→storage relay profile behind `NV_STX_PROF_RELAY=1` (its PUT sites are in `exec`)
+#[allow(dead_code, reason = "its PUT sites are in exec, wired by D9-4 like it")]
+mod prof;
 // S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
 #[cfg(feature = "data-path")]
 mod ec;
@@ -134,6 +137,8 @@ fn main() -> ExitCode {
     #[cfg(feature = "bed-config-source")]
     log::install(&pools::spool::LOG);
     log::startup();
+    // measurement-only (P5): the relay profile's knob, read once (off: nothing recorded, no thread)
+    prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }

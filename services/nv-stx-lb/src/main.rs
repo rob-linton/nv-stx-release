@@ -42,6 +42,16 @@ mod spans;
 ))]
 mod kernel_time;
 
+// measurement-only (P5): the lb→storage relay profile behind `NV_STX_PROF_RELAY=1`
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "the PUT sites are in the S3 front end (CP-021 builds)"
+    )
+)]
+mod prof;
+
 // WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6). S1.23: every build, on
 // `admission::Identity`, bed or product
 mod session;
@@ -190,6 +200,8 @@ fn main() -> std::process::ExitCode {
     log::install(log::Stderr);
     #[cfg(feature = "bed-file-identity")]
     log::install(&bed_log::LOG);
+    // measurement-only (P5): the relay profile's knob, read once (off: nothing recorded, no thread)
+    prof::start();
     let code = run(std::env::args_os().skip(1));
     // the exit's count line, on every exit path `run` returns from after READY (an orderly stop among them); a start
     // refused before READY answered nothing and writes none

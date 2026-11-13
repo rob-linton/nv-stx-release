@@ -667,6 +667,8 @@ struct Sock {
     awaiting: AtomicBool,
     /// The sessions of this process waiting on storage's answer ([`WAITING`]; a test gives its own).
     waiting: Arc<AtomicUsize>,
+    /// measurement-only (P5): this session's send profile.
+    prof: crate::prof::SessionProf,
 }
 
 /// How long after a Dispatch's REQUEST a receive may spin on the socket instead of parking its worker (x86 64 KiB GET
@@ -876,6 +878,7 @@ impl Sock {
             tail_window: tail_window(),
             awaiting: AtomicBool::new(false),
             waiting: Arc::clone(&WAITING),
+            prof: crate::prof::SessionProf::new(),
         })
     }
 
@@ -1123,9 +1126,39 @@ impl Sock {
     /// [`send_idle`](Self::send_idle) with no packet from storage: a storage that stalls (a record sync) and then
     /// drains keeps its session, and one that stops altogether is still found out.
     async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
+        // measurement-only (P5): one relaxed load when off; on, the whole send (no lock on this transport: the hold
+        // and the socket write are the same span)
+        let prof = self.prof.enter();
+        let t0 = prof.as_ref().map(|_| Instant::now());
+        let sent = self.send_inner(packet, prof.is_some()).await;
+        if let Some(t0) = t0 {
+            let ns = crate::prof::nanos(t0.elapsed());
+            crate::prof::LB.send_hold.record(ns);
+            crate::prof::LB.send_write.record(ns);
+        }
+        drop(prof);
+        sent
+    }
+
+    /// [`Sock::send`]'s body; `prof`: the P5 profile records (measurement-only).
+    async fn send_inner(
+        &self,
+        packet: impl Into<Outgoing>,
+        prof: bool,
+    ) -> Result<(), SeqpacketError> {
         let packet = packet.into();
+        if prof {
+            crate::prof::LB.send_bytes.fetch_add(
+                u64::try_from(packet.as_slice().len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
         if self.sock.try_send(packet.as_slice())? {
             return Ok(());
+        }
+        // measurement-only (P5): a full socket, the blocking-pool path
+        if prof {
+            crate::prof::LB.seq_full.fetch_add(1, Ordering::Relaxed);
         }
         let packet = Arc::new(packet);
         let mut seen = self.progress.load(Ordering::Acquire);

@@ -141,6 +141,8 @@ pub(crate) struct TlsSock {
     reader: tokio::task::JoinHandle<()>,
     binding: [u8; 32],
     peer_chain: Vec<Vec<u8>>,
+    /// measurement-only (P5): this session's send profile.
+    prof: crate::prof::SessionProf,
 }
 
 impl Drop for TlsSock {
@@ -192,8 +194,12 @@ impl TlsSock {
     /// Sends one frame, waiting at most [`SEND_IDLE`] for storage to read.
     pub(super) async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
         let packet = packet.into();
+        // measurement-only (P5): one relaxed load when off; on, the lock wait, the hold and its three parts
+        let prof = self.prof.enter();
+        let t0 = prof.as_ref().map(|_| std::time::Instant::now());
         // the write lock first: records are encrypted and written in one order
         let mut wr = self.wr.lock().await;
+        let t1 = prof.as_ref().map(|_| std::time::Instant::now());
         let out = {
             let mut tls = self
                 .tls
@@ -208,10 +214,33 @@ impl TlsSock {
             }
             out
         };
-        match tokio::time::timeout(SEND_IDLE, wr.write_all(&out)).await {
+        let t2 = prof.as_ref().map(|_| std::time::Instant::now());
+        let sent = match tokio::time::timeout(SEND_IDLE, wr.write_all(&out)).await {
             Ok(r) => r.map_err(io),
             Err(_) => Err(io(std::io::Error::from(std::io::ErrorKind::TimedOut))),
+        };
+        let t3 = prof.as_ref().map(|_| std::time::Instant::now());
+        // the ciphertext's wipe, then the lock's release: the order the scope's end gave them before (P5: timed)
+        drop(out);
+        let t4 = prof.as_ref().map(|_| std::time::Instant::now());
+        drop(wr);
+        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
+            let p = &crate::prof::LB;
+            let ns = |a: std::time::Instant, b: std::time::Instant| {
+                crate::prof::nanos(b.saturating_duration_since(a))
+            };
+            p.send_wait.record(ns(t0, t1));
+            p.send_enc.record(ns(t1, t2));
+            p.send_write.record(ns(t2, t3));
+            p.send_wipe.record(ns(t3, t4));
+            p.send_hold.record(ns(t1, t4));
+            p.send_bytes.fetch_add(
+                u64::try_from(packet.as_slice().len()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
+        drop(prof);
+        sent
     }
 
     /// The next receive takes frames up to `n` bytes, header included; a larger one is `Truncated`.
@@ -321,6 +350,7 @@ pub(crate) async fn connect(
         reader,
         binding,
         peer_chain,
+        prof: crate::prof::SessionProf::new(),
     })
 }
 
