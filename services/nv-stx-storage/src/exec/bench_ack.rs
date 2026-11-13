@@ -3005,6 +3005,8 @@ impl BenchPut {
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
+        // S2.10 b1: the Dispatch's publication parent (on its thread, here), so the commit below records its span line
+        let span = super::spans::publish_parent();
         // S6.28 L0: on a reused publisher thread ([`PublisherPool`]), still one thread per publication while it runs
         let spawned = self.ack.pool.run(Box::new(move || {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
@@ -3020,6 +3022,10 @@ impl BenchPut {
                 pending.ack.hold();
                 pending.ack.wait_turn(&pending.ticket);
                 let job: Arc<Job> = Arc::from(job);
+                let (span_start, span_t0) = (
+                    span.as_ref().map(|_| super::spans::now_unix_ns()),
+                    Instant::now(),
+                );
                 // S6.28 L1: at the front of its key's queue, the job may publish in a group transaction; given back,
                 // it takes the single path below
                 let grouped = Grouper::eligible(&pending.ack, &job)
@@ -3031,6 +3037,19 @@ impl BenchPut {
                 } else {
                     publish_answered(&*publisher, &rt, &job, &pending.ack)
                 };
+                if let (Some(s), Some(start)) = (&span, span_start) {
+                    let op = if grouped {
+                        "cp019.publish_group"
+                    } else if job.part.is_some() {
+                        "cp019.commit_part"
+                    } else if job.complete.is_some() {
+                        "cp019.complete_ordered"
+                    } else {
+                        "cp019.publish"
+                    };
+                    let took = u64::try_from(span_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    s.record(op, start, took, published.is_ok());
+                }
                 match published {
                     Ok(()) => {
                         // S6.23 (q81): visible on every node from now on
