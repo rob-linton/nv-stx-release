@@ -69,8 +69,26 @@ const CP_023: &str = "cp-023";
 /// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
-    const PROVIDER: &[(u32, &str, &str)] =
-        &[(HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE)];
+    const PROVIDER: &[(u32, &str, &str)] = &[
+        (HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE),
+        // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
+        // change; a tenant's change is not served (no transactional tenant audit stream yet)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_LIMITS_UPDATE,
+        ),
+    ];
     const HOST: &[&str] = &[];
     match origin {
         Origin::Host => HOST.contains(&operation),
@@ -1140,6 +1158,10 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
+            limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
+                self.limits_get(&id, request)
+            }
+            limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             // the allowlist names nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
@@ -1213,6 +1235,9 @@ fn spawn(handler: ProductHandler) {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
 }
+
+// WP-D3-19 task 2: the tenant and namespace limits operations
+mod limits;
 
 #[cfg(test)]
 mod tests;
