@@ -23,7 +23,8 @@ use super::{AuditRecord, ConsoleStore, PAYLOAD_V1, REC_AUDIT, REC_TRUST_POLICY, 
 pub(crate) struct StoredTrust {
     /// The policy's generation (`policy.generation`), the `ETag`.
     pub(crate) generation: u64,
-    /// The console's clock (Unix ms) when the PUT was accepted: `trust_synced_at`.
+    /// `trust_synced_at` (Unix ms): the `issued_at_s` of the verified trust timestamp the policy's `freshness` came
+    /// from (`crate::api::trust`), never the console's clock at the PUT.
     pub(crate) synced_at_ms: u64,
     /// SHA-256 of [`Self::bytes`].
     pub(crate) policy_sha256: [u8; 32],
@@ -113,7 +114,8 @@ pub(crate) struct Freshness {
     pub(crate) stale_after_ms: u64,
 }
 
-/// The freshness of `stored` at `now_ms` (Unix ms). Pure; the E2 executor's INV-CON-53 gate uses this rule.
+/// The freshness of `stored` at `now_ms` (Unix ms). Pure; the E2 executor's INV-CON-53 gate uses this rule. The age
+/// bound counts from the root-signed issue time, so a re-PUT of an old timestamp never looks fresh.
 // SEAM-23 INV-CON-53: trust older than trust.max_age_s (= SEAM-19 freshness_max_age_s) is not fresh
 pub(crate) fn freshness(stored: &StoredTrust, now_ms: u64) -> Freshness {
     let by_age = stored

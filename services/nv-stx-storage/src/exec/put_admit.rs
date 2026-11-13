@@ -88,6 +88,20 @@ pub(crate) const DEV_WORKER_BINDING: [u8; 16] = [0; 16];
 pub(crate) fn supervised_gate(
     w: &crate::config::DevWorkerConfig,
 ) -> std::io::Result<Arc<dyn HookDispatcher>> {
+    supervised(w).map(|s| s.gate)
+}
+
+/// (S3.4) The supervised worker of `w` as both its ports: the `put.admit` gate and the committed feed's observer, one
+/// worker process for the binding (SEAM-16 INV-EXT-29).
+#[cfg(feature = "dev-worker")]
+pub(crate) struct Supervised {
+    pub(crate) gate: Arc<dyn HookDispatcher>,
+    pub(crate) observe: Arc<dyn super::committed_feed::Observe>,
+}
+
+/// (S3.4) [`supervised_gate`], with the same supervisor as the committed feed's observer.
+#[cfg(feature = "dev-worker")]
+pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<Supervised> {
     use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
     let key = WorkerKey {
         binding: DEV_WORKER_BINDING,
@@ -103,10 +117,18 @@ pub(crate) fn supervised_gate(
             w.exe.clone(),
         )
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-        return Ok(Arc::new(SupervisedGate::new(launcher, key)));
+        let s = Arc::new(SupervisedGate::new(launcher, key));
+        return Ok(Supervised {
+            gate: s.clone(),
+            observe: s,
+        });
     }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
-    Ok(Arc::new(SupervisedGate::new(launcher, key)))
+    let s = Arc::new(SupervisedGate::new(launcher, key));
+    Ok(Supervised {
+        gate: s.clone(),
+        observe: s,
+    })
 }
 
 /// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With

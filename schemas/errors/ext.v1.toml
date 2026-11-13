@@ -292,3 +292,24 @@ message        = "The provider did not finish draining within the grace and was 
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-16 §3.7.2 (Active -> Removed by DELETE, drain then stop) and INV-EXT-12; SEAM-17 §3.14.3; SEAM-20 §3.6"
+
+# S3.4 slice 1 (WP-D2-04; XO ruling Q2, 12 November 2026): a job worker's heartbeat (0x0009) or checkpoint (0x0008)
+# answered after the coordinator's durable job record no longer names this holder and fence (a cancel or a takeover
+# advanced the fence, or the lease expired). The broker answers it to the worker from the coordinator's own refusal
+# (storage's interim MD_LEASE_FENCED); the coordinator's record stays the check on every heartbeat, checkpoint and
+# finish (SEAM-16 §3.18, owner constraint of 12 November 2026). Nothing was written for the refused call (effect none);
+# the attempt is over and is never retried as is (retry no): the job's next holder starts a new attempt. Kind, retry
+# and effect as SEAM-16 §6.1's row. Ordinal 18: next free ordinal after main's 17. Its SEAM-16 §6.1 and SEAM-20 §3.6
+# rows follow in the daily docs PR.
+[[code]]
+name           = "EXT_LEASE_FENCED"
+ordinal        = 18
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "ext.lease_fenced"
+message        = "The job lease expired or its fence advanced; this attempt can no longer act for the job."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-16 §6.1, §3.18 (fence on every heartbeat, checkpoint and finish), INV-EXT-33; SEAM-20 §3.6"

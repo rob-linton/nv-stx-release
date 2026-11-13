@@ -144,6 +144,29 @@ pub enum BrokerOp {
     Search(SearchKeyPrefix),
     /// The status of one bucket's typed indexes (§3.11 index state and watermark, INV-MD-28).
     ListIndexes(ListIndexes),
+    /// (S4.2 C1) One bucket's whole version and delete-marker counts (§3.7 `count_bucket_versions`, OD-MD-26).
+    CountVersions(CountVersions),
+}
+
+/// One bucket's ObjectVersionOrder counts, by ID, at one fresh timestamp (§3.7 `count_bucket_versions`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountVersions {
+    /// The bucket, by ID, resolved under the admitted namespace (a bucket of another namespace is not there).
+    pub bucket: BucketId,
+}
+
+/// The answer of a [`BrokerOp::CountVersions`]: counts only, with no key, version ID, generation or resume position
+/// (SEAM-03 §3.7 `BucketVersionCount`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionCounts {
+    /// The request's bucket.
+    pub bucket: BucketId,
+    /// The one timestamp every count was read at (≥ 1).
+    pub snapshot_ts: u64,
+    /// Rows of kind Object.
+    pub versions: u64,
+    /// Rows of kind DeleteMarker.
+    pub delete_markers: u64,
 }
 
 /// The typed indexes of one bucket, by ID (ADMIN `B/metadata-indexes`): what each is, its state and its watermark.
@@ -336,6 +359,8 @@ pub enum BrokerAnswer {
     Page(SearchPage),
     /// The index list of a [`BrokerOp::ListIndexes`].
     Indexes(IndexList),
+    /// The counts of a [`BrokerOp::CountVersions`].
+    Counts(VersionCounts),
     /// A registered refusal (SEAM-20 code).
     Refused(ErrorCode),
 }
@@ -357,6 +382,8 @@ pub mod pb {
         pub search: Option<SearchKeyPrefix>,
         #[prost(message, optional, tag = "11")]
         pub list_indexes: Option<ListIndexes>,
+        #[prost(message, optional, tag = "12")]
+        pub count_versions: Option<CountVersions>,
     }
 
     /// `ListIndexes`.
@@ -364,6 +391,26 @@ pub mod pb {
     pub struct ListIndexes {
         #[prost(bytes = "vec", tag = "1")]
         pub bucket_id: Vec<u8>,
+    }
+
+    /// `CountVersions`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct CountVersions {
+        #[prost(bytes = "vec", tag = "1")]
+        pub bucket_id: Vec<u8>,
+    }
+
+    /// `VersionCounts`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct VersionCounts {
+        #[prost(bytes = "vec", tag = "1")]
+        pub bucket_id: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub snapshot_ts: u64,
+        #[prost(uint64, tag = "3")]
+        pub versions: u64,
+        #[prost(uint64, tag = "4")]
+        pub delete_markers: u64,
     }
 
     /// `SearchKeyPrefix`.
@@ -405,6 +452,8 @@ pub mod pb {
         pub refused: u32,
         #[prost(message, optional, tag = "3")]
         pub indexes: Option<IndexList>,
+        #[prost(message, optional, tag = "4")]
+        pub counts: Option<VersionCounts>,
     }
 
     /// `IndexList`.
@@ -636,9 +685,16 @@ pub fn check_answer_op(op: &BrokerOp, a: &BrokerAnswer) -> Result<(), BrokerReje
     match (op, a) {
         (BrokerOp::Search(s), _) => check_answer_for(s, a),
         (BrokerOp::ListIndexes(_), BrokerAnswer::Refused(_) | BrokerAnswer::Indexes(_)) => Ok(()),
-        (BrokerOp::ListIndexes(_), BrokerAnswer::Page(_)) => Err(reject(
-            "the answer is not of the requested operation's kind",
-        )),
+        (BrokerOp::CountVersions(_), BrokerAnswer::Refused(_)) => Ok(()),
+        // SEAM-03 INV-MD-07: counts answer the requested bucket only
+        (BrokerOp::CountVersions(c), BrokerAnswer::Counts(n)) if n.bucket == c.bucket => Ok(()),
+        (BrokerOp::CountVersions(_), BrokerAnswer::Counts(_)) => {
+            Err(reject("the counts are not of the requested bucket"))
+        }
+        (BrokerOp::ListIndexes(_), BrokerAnswer::Page(_) | BrokerAnswer::Counts(_))
+        | (BrokerOp::CountVersions(_), BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_)) => Err(
+            reject("the answer is not of the requested operation's kind"),
+        ),
     }
 }
 
@@ -667,7 +723,7 @@ pub fn check_answer_for(s: &SearchKeyPrefix, a: &BrokerAnswer) -> Result<(), Bro
     let p = match a {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(_) => return Ok(()),
-        BrokerAnswer::Indexes(_) => {
+        BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) => {
             return Err(reject(
                 "the answer is not of the requested operation's kind",
             ));
@@ -705,6 +761,7 @@ pub fn decode_answer_for(bytes: &[u8], s: &SearchKeyPrefix) -> Result<BrokerAnsw
 /// # Errors
 /// A [`BrokerReject`] for a request a reader would refuse.
 pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
+    let mut count_versions = None;
     let (search, list_indexes) = match &r.op {
         BrokerOp::Search(s) => {
             check_search(s)?;
@@ -733,6 +790,12 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
                 bucket_id: l.bucket.as_bytes().to_vec(),
             }),
         ),
+        BrokerOp::CountVersions(c) => {
+            count_versions = Some(pb::CountVersions {
+                bucket_id: c.bucket.as_bytes().to_vec(),
+            });
+            (None, None)
+        }
     };
     let w = pb::BrokerRequest {
         principal: r.principal.as_bytes().to_vec(),
@@ -741,6 +804,7 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
         trace: r.trace.map(|t| t.to_vec()).unwrap_or_default(),
         search,
         list_indexes,
+        count_versions,
     };
     let bytes = w.encode_to_vec();
     if bytes.len() > REQUEST_MAX as usize {
@@ -785,9 +849,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
         _ => return Err(reject("trace is not 32 bytes")),
     };
     // SEAM-03 INV-MD-34: exactly one operation, never a guess between two
-    let s = match (w.search, w.list_indexes) {
-        (Some(s), None) => s,
-        (None, Some(l)) => {
+    let s = match (w.search, w.list_indexes, w.count_versions) {
+        (Some(s), None, None) => s,
+        (None, Some(l), None) => {
             return Ok(BrokerRequest {
                 principal,
                 scope,
@@ -801,8 +865,22 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
                 }),
             });
         }
-        (None, None) => return Err(reject("no operation")),
-        (Some(_), Some(_)) => return Err(reject("more than one operation")),
+        (None, None, Some(c)) => {
+            return Ok(BrokerRequest {
+                principal,
+                scope,
+                trace,
+                op: BrokerOp::CountVersions(CountVersions {
+                    bucket: id(
+                        &c.bucket_id,
+                        BucketId::from_bytes,
+                        "bucket_id is not a 16-byte non-zero id",
+                    )?,
+                }),
+            });
+        }
+        (None, None, None) => return Err(reject("no operation")),
+        _ => return Err(reject("more than one operation")),
     };
     let bucket = bucket_of(&s.bucket_name)?;
     let page_size = u16::try_from(s.page_size)
@@ -890,6 +968,23 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                 }),
                 refused: 0,
                 indexes: None,
+                counts: None,
+            }
+        }
+        BrokerAnswer::Counts(n) => {
+            if n.snapshot_ts == 0 {
+                return Err(reject("counts at snapshot_ts 0"));
+            }
+            pb::BrokerAnswer {
+                page: None,
+                refused: 0,
+                indexes: None,
+                counts: Some(pb::VersionCounts {
+                    bucket_id: n.bucket.as_bytes().to_vec(),
+                    snapshot_ts: n.snapshot_ts,
+                    versions: n.versions,
+                    delete_markers: n.delete_markers,
+                }),
             }
         }
         BrokerAnswer::Indexes(l) => {
@@ -913,12 +1008,14 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                         })
                         .collect(),
                 }),
+                counts: None,
             }
         }
         BrokerAnswer::Refused(c) => pb::BrokerAnswer {
             page: None,
             refused: c.get(),
             indexes: None,
+            counts: None,
         },
     };
     let bytes = w.encode_to_vec();
@@ -937,8 +1034,23 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
         return Err(reject("answer over its bound"));
     }
     let w = pb::BrokerAnswer::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
-    match (w.page, w.indexes, w.refused) {
-        (Some(p), None, 0) => {
+    match (w.page, w.indexes, w.counts, w.refused) {
+        (None, None, Some(n), 0) => {
+            if n.snapshot_ts == 0 {
+                return Err(reject("counts at snapshot_ts 0"));
+            }
+            Ok(BrokerAnswer::Counts(VersionCounts {
+                bucket: id(
+                    &n.bucket_id,
+                    BucketId::from_bytes,
+                    "bucket_id is not a 16-byte non-zero id",
+                )?,
+                snapshot_ts: n.snapshot_ts,
+                versions: n.versions,
+                delete_markers: n.delete_markers,
+            }))
+        }
+        (Some(p), None, None, 0) => {
             let page = SearchPage {
                 hits: p
                     .hits
@@ -979,7 +1091,7 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
             check_page(&page)?;
             Ok(BrokerAnswer::Page(page))
         }
-        (None, Some(l), 0) => {
+        (None, Some(l), None, 0) => {
             // bounded before any entry is converted
             if l.indexes.len() > INDEXES_MAX {
                 return Err(reject("more than 64 indexes"));
@@ -1007,10 +1119,12 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
             check_index_list(&list)?;
             Ok(BrokerAnswer::Indexes(list))
         }
-        (None, None, c) if c != 0 => ErrorCode::from_wire(c)
+        (None, None, None, c) if c != 0 => ErrorCode::from_wire(c)
             .map(BrokerAnswer::Refused)
             .ok_or_else(|| reject("refused is not a registered code")),
-        _ => Err(reject("not exactly one of page, indexes and refused")),
+        _ => Err(reject(
+            "not exactly one of page, indexes, counts and refused",
+        )),
     }
 }
 
