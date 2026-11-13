@@ -148,6 +148,8 @@ pub fn ec_limits(len: u64, k: u8, limits: &EngineLimits) -> Result<EngineLimits,
     }
     Ok(EngineLimits {
         record_size: rs,
+        // EC data and parity fragments keep the pool's write path (SEAM-04 owner's condition 3)
+        direct_min_object_bytes: 0,
         ..*limits
     })
 }

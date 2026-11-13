@@ -333,11 +333,14 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
                     staging_lease: r.staging_lease,
                 })
                 .collect();
+            // S6.29 q121: one job is one PUT's batch, written under that PUT's hint only (SEAM-04 owner's condition 2:
+            // the drive writer never merges jobs, so no two hints share a write)
             let batch = WriteBatch {
                 lane: job.lane,
                 media: job.media,
                 records: &records,
                 stream: job.stream,
+                io: job.io,
             };
             block_on(self.store.write_records(&job.scope, batch))
         }));
@@ -397,6 +400,7 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
             media: job.media,
             records: &records,
             stream: job.stream,
+            io: job.io,
         };
         block_on(store.write_records_gathered(&job.scope, batch))
     }

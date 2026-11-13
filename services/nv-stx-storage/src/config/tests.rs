@@ -1315,6 +1315,47 @@ fn s627c_data_write_direct_is_on_by_default() {
     }
 }
 
+/// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine default (off until the sweep
+/// sets it). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
+/// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
+    use nv_stx_object_io::pipeline::engine::EngineLimits;
+    let d = parse_t(&file(values("sg-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        d.direct_min_object_bytes,
+        EngineLimits::DEFAULT.direct_min_object_bytes
+    );
+    for n in [0u64, 4 << 20, 64 << 20, 1 << 30, 5 << 30] {
+        let mut v = values("sg-set");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("the size gate loads");
+        assert_eq!(c.direct_min_object_bytes, n);
+        assert_eq!(
+            (c.data_io.write_direct, c.data_io.direct_min_bytes),
+            (d.data_io.write_direct, d.data_io.direct_min_bytes),
+            "the per-record keys keep their values"
+        );
+    }
+    for bad in [1u64, (4 << 20) - 1, (5 << 30) + 1, u64::MAX] {
+        let mut v = values("sg-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_object_bytes`: 0 (off) or 4194304 (4 MiB) to 5368709120 (5 GiB)"
+        );
+    }
+    for bad in [json!(-1), json!("64MiB"), json!(true)] {
+        let mut v = values("sg-type-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.

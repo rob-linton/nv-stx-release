@@ -35,7 +35,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use nv_stx_encoded_store::store::{
-    MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, StoredRange, VerifiedBlocks,
+    MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, StoredRange, VerifiedBlocks, WriteIo,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
@@ -582,8 +582,10 @@ pub struct Lane {
     /// each lane write and its sync ([`Lane::set_write_load`]). A lane outside a store keeps a load nobody enters, so it
     /// is never single-flight: a larger batch there never zeros ahead, small batches do.
     load: Arc<WriteLoad>,
-    /// S6.27 c): the pool's `data_write_direct` ([`Lane::with_io`]); `None` writes every record buffered.
+    /// S6.27 c): the pool's data I/O ([`Lane::with_io`]); `None` (a lane outside a store) writes every record buffered.
     io: Option<WriterIo>,
+    /// S6.29 q121: the hint of the next write only ([`Lane::set_write_io`]); taken by that write.
+    write_io: WriteIo,
 }
 
 /// S6.27 c): a lane's share of its pool's data I/O ([`crate::data_io`]).
@@ -725,19 +727,27 @@ impl Lane {
             zero,
             load: Arc::new(WriteLoad::default()),
             io: None,
+            write_io: WriteIo::Pool,
         })
     }
 
     /// S6.27 c): this lane takes `pool`'s `data_write_direct`; `root` is the pool root its segment lies beneath. With
     /// the key off the lane keeps writing every record buffered.
     pub(crate) fn with_io(&mut self, pool: Arc<PoolIo>, root: Arc<OwnedFd>) {
-        if pool.cfg.write_direct {
-            self.io = Some(WriterIo {
-                pool,
-                root,
-                direct: None,
-            });
-        }
+        // S6.29 q121: held whatever the pool's key, so a batch hinted `Direct` can write direct on a pool whose key is
+        // off; the direct descriptor still opens only for a batch with a record that writes direct
+        self.io = Some(WriterIo {
+            pool,
+            root,
+            direct: None,
+        });
+    }
+
+    /// S6.29 q121 (SEAM-04 owner's OK, 13 November 2026): the write path of the NEXT [`Lane::write`] /
+    /// [`Lane::write_gathered`] / [`Lane::append`] only ([`WriteIo`]); that call takes it and the lane returns to
+    /// [`WriteIo::Pool`], so a hint never outlives its batch. Advisory: it chooses the descriptor and nothing else.
+    pub fn set_write_io(&mut self, io: WriteIo) {
+        self.write_io = io;
     }
 
     /// Makes the lane read `load` (its store's, shared by every lane of the pool) when it decides whether a batch
@@ -856,6 +866,8 @@ impl Lane {
         out: &mut Vec<LaneReceipt>,
     ) -> Result<u64, NvStxError> {
         out.clear();
+        // S6.29 q121: this batch's hint, taken first so that no exit leaves it for the next batch
+        let hint = core::mem::take(&mut self.write_io);
         // SEAM-04 INV-PF-12: a lane whose write or sync failed is sealed, never resumed
         if self.poisoned || self.sync.failed() {
             return Err(NvStxError::builder(pf::PF_FLUSH_FAILED).build());
@@ -874,7 +886,8 @@ impl Lane {
         if let Some(io) = self.io.as_mut()
             && io.direct.is_none()
             && self.pending.iter().any(|p| {
-                io.pool.writes_direct(p.receipt.stored_length) && direct_aligned(p.offset, p.span)
+                io.pool.writes_direct(p.receipt.stored_length, hint)
+                    && direct_aligned(p.offset, p.span)
             })
         {
             let path = segment_path(&self.header.allocation_id, &self.header.segment_id);
@@ -897,7 +910,7 @@ impl Lane {
         );
         self.zero.reserve(self.end, new_end, trigger)?;
         // I/O: from here a failure poisons the lane (§3.15 step 8)
-        if let Err(e) = self.write_pending(batch) {
+        if let Err(e) = self.write_pending(batch, hint) {
             self.poisoned = true;
             // SEAM-04 INV-PF-12: a write failure also refuses the writers waiting on this lane's next sync
             self.sync.fail();
@@ -1010,7 +1023,7 @@ impl Lane {
     }
 
     /// Pass 2: each span as `[prefix, payload, zero padding, trailer]`.
-    fn write_pending<W: LaneRecord>(&self, batch: &[W]) -> Result<(), Errno> {
+    fn write_pending<W: LaneRecord>(&self, batch: &[W], hint: WriteIo) -> Result<(), Errno> {
         #[cfg(feature = "failpoints")]
         let tear =
             crate::failpoints::hit(&self.header.pool_id, crate::failpoints::Failpoint::TornTail);
@@ -1047,7 +1060,7 @@ impl Lane {
             // S6.27 c): a large record whose span is page-aligned goes out O_DIRECT (the same bytes at the same offset);
             // one that is not stays buffered, never re-laid out
             if let Some(io) = &self.io
-                && io.pool.writes_direct(p.receipt.stored_length)
+                && io.pool.writes_direct(p.receipt.stored_length, hint)
             {
                 if !direct_aligned(p.offset, p.span) {
                     io.pool.counted_unaligned_write();

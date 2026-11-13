@@ -7,7 +7,7 @@ use std::time::Duration;
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
     EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, StoreOps, StoreScope,
-    WriteBatch,
+    WriteBatch, WriteIo,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, err, pf};
 use nv_stx_format::desc::MediaClass;
@@ -68,6 +68,8 @@ struct Fake {
     payload_ptrs: Mutex<Vec<usize>>,
     /// S6.27: each gathered record's parts as (address, length), in order.
     gathered_parts: Mutex<Vec<Vec<(usize, usize)>>>,
+    /// S6.29 q121: every batch the store was handed, flat or gathered, as (its record count, its write hint).
+    hints: Mutex<Vec<(usize, WriteIo)>>,
 }
 
 /// The test's handle and the set's pool share one [`Fake`].
@@ -92,6 +94,10 @@ impl EncodedStore for Pool {
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
         let f = &self.0;
         f.writes.fetch_add(1, Ordering::SeqCst);
+        f.hints
+            .lock()
+            .unwrap()
+            .push((batch.records.len(), batch.io));
         f.payload_ptrs
             .lock()
             .unwrap()
@@ -118,6 +124,11 @@ impl EncodedStore for Pool {
         _: &StoreScope,
         batch: GatherBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.0
+            .hints
+            .lock()
+            .unwrap()
+            .push((batch.records.len(), batch.io));
         self.0
             .gathered_parts
             .lock()
@@ -195,6 +206,7 @@ fn job(records: usize) -> WriteJob {
             })
             .collect(),
         stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
     }
 }
 
@@ -255,6 +267,7 @@ async fn s627_two_drives_write_their_batches_at_the_same_time() {
         media: MediaClass::Nvme,
         records: &recs,
         stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
     };
     let (x, y) = tokio::join!(
         pa.write_records(&j.scope, batch()),
@@ -352,6 +365,56 @@ async fn s627_a_job_of_parts_reaches_the_store_as_the_same_memory() {
     assert_eq!(given[1][0].0, windows[1].as_ptr() as usize + 30_000);
 }
 
+/// S6.29 q121 (SEAM-04 owner's condition 2): the drive writer never merges jobs, so jobs of different write hints in
+/// flight at once on one drive each reach the store as their own batch under their own hint, flat and gathered: the
+/// store sees exactly the (record count, hint) pairs it was sent, each once, and no batch under another's hint.
+#[tokio::test]
+async fn s629_jobs_of_different_hints_each_reach_the_store_under_their_own() {
+    let a = fake(A);
+    let s = set(&[&a]);
+    let hinted = |records: usize, io: WriteIo, gathered: bool| {
+        let mut j = job(records);
+        j.io = io;
+        if gathered {
+            for r in &mut j.records {
+                r.parts = vec![prost::bytes::Bytes::from(core::mem::take(&mut r.payload))];
+            }
+        }
+        j
+    };
+    let sent = [
+        (1, WriteIo::Direct, false),
+        (2, WriteIo::Buffered, false),
+        (3, WriteIo::Pool, false),
+        (4, WriteIo::Direct, true),
+        (5, WriteIo::Buffered, true),
+        (6, WriteIo::Pool, true),
+    ];
+    let (d1, d2, d3, d4, d5, d6) = tokio::join!(
+        s.write(A, hinted(sent[0].0, sent[0].1, sent[0].2)),
+        s.write(A, hinted(sent[1].0, sent[1].1, sent[1].2)),
+        s.write(A, hinted(sent[2].0, sent[2].1, sent[2].2)),
+        s.write(A, hinted(sent[3].0, sent[3].1, sent[3].2)),
+        s.write(A, hinted(sent[4].0, sent[4].1, sent[4].2)),
+        s.write(A, hinted(sent[5].0, sent[5].1, sent[5].2)),
+    );
+    for d in [d1, d2, d3, d4, d5, d6] {
+        assert!(d.receipts.is_ok());
+    }
+    let mut got = a.hints.lock().unwrap().clone();
+    got.sort_by_key(|(n, _)| *n);
+    let want: Vec<(usize, WriteIo)> = sent.iter().map(|(n, io, _)| (*n, *io)).collect();
+    assert_eq!(
+        got, want,
+        "each job once, as its own batch, under its own hint"
+    );
+    assert_eq!(
+        a.gathered_parts.lock().unwrap().len(),
+        4 + 5 + 6,
+        "harness: the last three went gathered"
+    );
+}
+
 /// DENY (S6.27 R2): a device-class failure on one drive stops the node's writes on every drive before any I/O and
 /// refuses reads on that pool before the store is asked; ALLOW: reads on the live pool still reach its store.
 #[tokio::test]
@@ -395,6 +458,7 @@ async fn s627_a_failed_drive_stops_every_write_and_its_pools_reads() {
                 media: MediaClass::Nvme,
                 records: &recs,
                 stream: None,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
             },
         )
         .await;
@@ -472,6 +536,7 @@ async fn s627_scope_routing_one_pool_and_bound_allocations() {
                 media: MediaClass::Nvme,
                 records: &recs,
                 stream: None,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
             },
         )
         .await
