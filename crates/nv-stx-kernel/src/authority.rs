@@ -1294,6 +1294,11 @@ pub fn mint_outbox_scan_grant(
     ))
 }
 
+/// The longest a [`NamespaceProfileGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 3):
+/// [`mint_namespace_profile_grant`] cuts a later deadline to this.
+#[cfg(feature = "namespace-profile-mint")]
+pub const NAMESPACE_PROFILE_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// KMS slice 2e (ii-a1) (SEAM-03 owner nv-stx5's ruling of 13 November 2026; kernel feature `namespace-profile-mint`,
 /// enabled only by nv-stx-storage's CP-019 build): the [`NamespaceProfileGrant`] one forwarded
 /// `metadata.namespace_security_profile.update` dispatch writes its namespace's next `0xC0` version under
@@ -1318,9 +1323,13 @@ pub fn mint_namespace_profile_grant(
 ) -> Result<NamespaceProfileGrant, DomainError> {
     storage_admitted_now(live, local)?;
     let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
-    if deadline.expired(std::time::Instant::now()) {
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
         return Err(DomainError::StaleGeneration);
     }
+    // SEAM-14 INV-AUZ-34: (nv-stx5's condition 3) the grant lives no longer than the dispatch, and never more than
+    // NAMESPACE_PROFILE_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
     Ok(NamespaceProfileGrant::mint(
         &SEAL,
         scope,
@@ -2723,6 +2732,28 @@ mod tests {
             );
             // PRESERVE on the same fixtures
             assert!(mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).is_ok());
+        }
+
+        /// KMS 2e (ii-a1) DENY (nv-stx5's ask (b), the 10 s cap at the mint): a dispatch deadline a minute away mints a
+        /// grant that is spent once NAMESPACE_PROFILE_GRANT_MAX has passed, so its writes are refused from then on.
+        /// ALLOW: a deadline inside the cap is the grant's own, unchanged.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_a_namespace_profile_grant_never_outlives_the_cap() {
+            let l = storage_live();
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), far).unwrap();
+            let after = Instant::now();
+            assert!(g.deadline().expired(after + NAMESPACE_PROFILE_GRANT_MAX));
+            assert!(
+                !g.deadline()
+                    .expired(before + NAMESPACE_PROFILE_GRANT_MAX / 2)
+            );
+            assert!(!far.expired(after + NAMESPACE_PROFILE_GRANT_MAX));
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), near).unwrap();
+            assert_eq!(g.deadline(), near);
         }
 
         /// S6.25 (F) DENY (e): a grant is refused at revalidation once the namespace epoch or the policy generation

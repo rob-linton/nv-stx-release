@@ -701,6 +701,78 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
 
+/// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
+const EVERY_PURPOSE: [ScopePurpose; 17] = [
+    ScopePurpose::ObjectIo,
+    ScopePurpose::LbAdapter,
+    ScopePurpose::Catalog,
+    ScopePurpose::Management,
+    ScopePurpose::BackupRead,
+    ScopePurpose::Export,
+    ScopePurpose::Restore,
+    ScopePurpose::GcPlanning,
+    ScopePurpose::MeteringReconcile,
+    ScopePurpose::BucketAdmin,
+    ScopePurpose::PrincipalAdmin,
+    ScopePurpose::OutboxScan,
+    ScopePurpose::FeedDelivery,
+    ScopePurpose::ClusterBootstrap,
+    ScopePurpose::IdentityAdmin,
+    ScopePurpose::FolderSecurityAdmin,
+    ScopePurpose::NamespaceProfileAdmin,
+];
+const fn listed(p: ScopePurpose) -> bool {
+    match p {
+        ScopePurpose::ObjectIo
+        | ScopePurpose::LbAdapter
+        | ScopePurpose::Catalog
+        | ScopePurpose::Management
+        | ScopePurpose::BackupRead
+        | ScopePurpose::Export
+        | ScopePurpose::Restore
+        | ScopePurpose::GcPlanning
+        | ScopePurpose::MeteringReconcile
+        | ScopePurpose::BucketAdmin
+        | ScopePurpose::PrincipalAdmin
+        | ScopePurpose::OutboxScan
+        | ScopePurpose::FeedDelivery
+        | ScopePurpose::ClusterBootstrap
+        | ScopePurpose::IdentityAdmin
+        | ScopePurpose::FolderSecurityAdmin
+        | ScopePurpose::NamespaceProfileAdmin => true,
+    }
+}
+
+/// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
+/// under BucketAdmin) moved from `gate.unchecked()` to `gate.scan(0xC0)`. For every purpose that existed before
+/// NamespaceProfileAdmin the two answer alike, so no existing caller's profile read changes (BucketAdmin's, the
+/// production caller, is admitted by both); NamespaceProfileAdmin is the one that differs: the range read is admitted
+/// and `unchecked` stays refused.
+#[test]
+fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
+    let fam = crate::authority::FAMILY_NAMESPACE_SECURITY_PROFILE;
+    let mut same = 0usize;
+    for p in EVERY_PURPOSE {
+        assert!(listed(p));
+        let s = scope(p, 2);
+        let g = ScopeGate::new(&s).unwrap();
+        let (old, new) = (g.unchecked().is_ok(), g.scan(fam).is_ok());
+        if p == ScopePurpose::NamespaceProfileAdmin {
+            assert!(!old && new, "{p:?}: unchecked {old}, scan {new}");
+        } else {
+            assert_eq!(old, new, "{p:?}: unchecked {old}, scan {new}");
+            same += 1;
+        }
+    }
+    // harness: both answers occur, so the comparison is not vacuous
+    assert_eq!(same, 16);
+    let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
+    assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
+    let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
+    scope_violation(outbox.unchecked(), "OutboxScan unchecked");
+    scope_violation(outbox.scan(fam), "OutboxScan 0xC0 range read");
+}
+
 /// KMS 2e (ii-a1), nv-stx5's condition 5: a NamespaceProfileAdmin scope reads its own namespace's 0xC0 rows by key and
 /// range and appends one only as insert-if-absent. DENY: an overwrite (plain put or compare-and-set on a revision),
 /// a delete, another family read or written, another namespace's 0xC0, any marker and the unchecked operations.

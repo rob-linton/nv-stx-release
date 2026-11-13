@@ -503,3 +503,194 @@ fn allowlist_is_deny_by_default() {
     ));
     assert!(!allowed(&Origin::Host, OP_PROFILE_UPDATE));
 }
+
+/// The structural oracle of `engines::tests::the_data_readiness_never_leaves_the_process_yet`'s one exemption (XO
+/// ruling, 13 November 2026): this channel is `ProductDispatch(Metadata)` only, so every packet the session ever
+/// sends, on every path (open, allow, each deny, a refused part, a dropped part, a close), is a `HelloAck` or a
+/// `ProductDispatchResult`. Nothing it sends can carry the data readiness.
+#[test]
+fn the_scc_session_sends_only_hello_ack_and_dispatch_results() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut sent: Vec<ScBody> = Vec::new();
+    let mut feed = |s: &mut Session<'_, Recorder>, p: Vec<u8>| {
+        if let Next::Answer(a) = s.on_packet(&p) {
+            sent.extend(a);
+        }
+    };
+    let dispatch_of = |rid: [u8; 16], role: HandlerRole, origin: &DispatchOrigin, op: &str| {
+        split_dispatch(&rid, role, origin, &request(op, rid).encode_to_vec())
+    };
+    let mut s = Session::new(&l, &h);
+    feed(&mut s, packet(ScBody::Hello(Hello::current())));
+    // allow
+    for p in dispatch_of(fresh(), HandlerRole::Metadata, &cp023(), OP_PROFILE_UPDATE) {
+        feed(&mut s, packet(p));
+    }
+    // deny: another operation, a host origin, another role
+    for p in dispatch_of(fresh(), HandlerRole::Metadata, &cp023(), "metadata.other") {
+        feed(&mut s, packet(p));
+    }
+    for p in dispatch_of(fresh(), HandlerRole::Metadata, &host(), OP_PROFILE_UPDATE) {
+        feed(&mut s, packet(p));
+    }
+    for p in dispatch_of(
+        fresh(),
+        HandlerRole::Authorization,
+        &cp023(),
+        OP_PROFILE_UPDATE,
+    ) {
+        feed(&mut s, packet(p));
+    }
+    // a refused part (a repeat) and a part with a malformed request ID (dropped, nothing to answer)
+    let rid = fresh();
+    let mut big = request(OP_PROFILE_UPDATE, rid);
+    big.body = vec![b' '; scc::MAX_FRAGMENT_BYTES + 10];
+    let parts = split_dispatch(&rid, HandlerRole::Metadata, &cp023(), &big.encode_to_vec());
+    feed(&mut s, packet(parts[0].clone()));
+    feed(&mut s, packet(parts[0].clone()));
+    let ScBody::ProductDispatch(mut short) = parts[0].clone() else {
+        panic!()
+    };
+    short.request_id = vec![1, 2, 3];
+    feed(&mut s, packet(ScBody::ProductDispatch(short)));
+    // a close: a message the role does not accept
+    feed(&mut s, packet(ScBody::HelloAck(l.hello_ack())));
+    // harness: the oracle saw both kinds it allows, or it proves nothing
+    assert!(sent.iter().any(|b| matches!(b, ScBody::HelloAck(_))));
+    assert!(
+        sent.iter()
+            .filter(|b| matches!(b, ScBody::ProductDispatchResult(_)))
+            .count()
+            >= 5,
+        "{sent:?}"
+    );
+    for b in &sent {
+        assert!(
+            matches!(b, ScBody::HelloAck(_) | ScBody::ProductDispatchResult(_)),
+            "the metadata channel sent {b:?}"
+        );
+    }
+}
+
+fn grant_local() -> nv_stx_kernel::authority::LocalService {
+    use nv_stx_types::context::AdmissionRef;
+    use nv_stx_types::generation::AdmissionGeneration;
+    use nv_stx_types::id::{AdmissionId, NodeId};
+    use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes([0x1E; 16]).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    nv_stx_kernel::authority::LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: AdmissionId::from_bytes([0x1F; 16]).unwrap(),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+fn grant_scope() -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
+    }
+}
+
+/// The live view of an admitted instance and an Active namespace (`grant_scope`).
+fn admitted_live(scope: nv_stx_types::NamespaceScope) -> ProfileLive {
+    use nv_stx_types::context::StorageFormatVersion;
+    use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration, ProfileVersion};
+    use nv_stx_types::id::NamespaceProfileId;
+    use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
+    let local = grant_local();
+    ProfileLive {
+        local,
+        admission: Some(local.admission),
+        scope: grant_scope(),
+        namespace: (scope == grant_scope()).then(|| nv_stx_kernel::authority::LiveNamespace {
+            profile: NamespaceProfileRef {
+                profile_id: NamespaceProfileId::from_bytes([0x09; 16]).unwrap(),
+                profile_version: ProfileVersion::new(3).unwrap(),
+                trust_class: TrustClass::TrustedInfrastructure,
+            },
+            policy_generation: PolicyGeneration::new(5).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(4).unwrap(),
+        }),
+    }
+}
+
+/// KMS 2e (ii-a1), nv-stx5's ask (b), at the mint storage runs (`grant_for`). DENY: an unsynchronised or unreadable
+/// kernel clock and a passed deadline are refused before the live view is read (no CP-019 read happens), and a
+/// deadline a minute away mints a grant spent after the 10 s cap. ALLOW: a synchronised clock and a near deadline mint
+/// a grant for the namespace; an unknown namespace is concealed.
+#[test]
+fn the_grant_needs_a_synchronised_clock_and_lives_at_most_the_cap() {
+    let now = 1_800_000_000_000i128;
+    let reads = std::cell::Cell::new(0u32);
+    let live = |s: nv_stx_types::NamespaceScope| -> Result<ProfileLive, ErrorCode> {
+        reads.set(reads.get() + 1);
+        Ok(admitted_live(s))
+    };
+    let local = grant_local();
+    // DENY: the clock, before any read
+    for clock_now in [
+        clock(now, nv_stx_kernel_clock::STA_UNSYNC),
+        Err(std::io::Error::other("no adjtimex")),
+    ] {
+        assert_eq!(
+            grant_for(grant_scope(), 1_800_000_002_000, clock_now, live, &local).unwrap_err(),
+            err::ERR_DEPENDENCY_UNAVAILABLE
+        );
+    }
+    assert_eq!(
+        grant_for(
+            grant_scope(),
+            1_799_999_999_000,
+            clock(now, 0),
+            live,
+            &local
+        )
+        .unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(
+        reads.get(),
+        0,
+        "a refused clock or deadline read the live view"
+    );
+    // DENY: the cap; a minute's budget is spent after 10 s
+    let g = grant_for(
+        grant_scope(),
+        1_800_000_060_000,
+        clock(now, 0),
+        live,
+        &local,
+    )
+    .unwrap();
+    assert!(g.deadline().expired(
+        std::time::Instant::now() + nv_stx_kernel::authority::NAMESPACE_PROFILE_GRANT_MAX
+    ));
+    // ALLOW: 2 s, for the namespace asked; an unknown namespace is concealed
+    let g = grant_for(
+        grant_scope(),
+        1_800_000_002_000,
+        clock(now, 0),
+        live,
+        &local,
+    )
+    .unwrap();
+    assert_eq!(g.scope(), grant_scope());
+    assert!(!g.deadline().expired(std::time::Instant::now()));
+    let other = nv_stx_types::NamespaceScope {
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x82; 16]).unwrap(),
+        ..grant_scope()
+    };
+    assert_eq!(
+        grant_for(other, 1_800_000_002_000, clock(now, 0), live, &local).unwrap_err(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(reads.get(), 3);
+}

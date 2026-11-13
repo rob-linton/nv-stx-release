@@ -465,8 +465,37 @@ pub(crate) fn accept_loop<H: MetadataHandler + 'static>(ep: &Arc<Endpoint>, hand
     }
 }
 
-/// The longest a forwarded profile update may take, whatever deadline the dispatch carries.
-const MAX_UPDATE: Duration = Duration::from_secs(10);
+/// The longest a forwarded profile update may take, whatever deadline the dispatch carries: the kernel's own cap on the
+/// grant, applied here too so a longer budget is never even converted.
+const MAX_UPDATE: Duration = nv_stx_kernel::authority::NAMESPACE_PROFILE_GRANT_MAX;
+
+/// The grant one update runs under (nv-stx5's conditions 1-3): the dispatch's deadline, judged on a synchronised kernel
+/// clock, first; only then the live view (`live`, which reads CP-019) and the kernel's mint. An unsynchronised or
+/// unreadable clock and a passed deadline are refused before any metadata read; an unknown namespace or another
+/// tenant's is concealed.
+///
+/// # Errors
+/// `ERR_DEPENDENCY_UNAVAILABLE` (clock, live view, admission feed or a stale admission), `ERR_DEADLINE_EXCEEDED`, or
+/// `ERR_CONCEALED_NOT_FOUND`.
+fn grant_for<L: nv_stx_kernel::authority::LiveAuthority>(
+    scope: nv_stx_types::NamespaceScope,
+    deadline_unix_ms: u64,
+    clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
+    local: &nv_stx_kernel::authority::LocalService,
+) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
+    let deadline = deadline_of(deadline_unix_ms, clock)?;
+    let live = live(scope)?;
+    // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
+    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline) {
+        Ok(g) => Ok(g),
+        Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC profile update: grant refused");
+            Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+        }
+    }
+}
 
 /// CP-019's answer to an admitted `metadata.namespace_security_profile.update` (nv-stx5's SEAM-03 ruling of 13
 /// November 2026): the request's `target_chain` names exactly `[tenant, namespace]`; `If-Match` is required; the body
@@ -628,7 +657,6 @@ impl ProductHandler {
     }
 
     fn update(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
-        use nv_stx_metadata::records::namespace_security_profile::EncryptionDefaultBody;
         let refuse = |code: ErrorCode| {
             dispatch::problem_response(code, id).unwrap_or_else(|| {
                 tracing::error!(code = %code, "SCC profile update: a refusal rendered no problem document");
@@ -645,32 +673,24 @@ impl ProductHandler {
         let Some(if_match) = request.if_match else {
             return refuse(err::ERR_PRECONDITION_REQUIRED);
         };
-        let Ok(body) = EncryptionDefaultBody::decode(request.body.as_slice()) else {
+        // SEAM-03 INV-MD-38: the metadata crate's own codec (wire, canonical form, the record's rules), never a parse
+        // of storage's own (nv-stx5's ask)
+        let Ok(body) =
+            nv_stx_metadata::records::namespace_security_profile::decode_encryption_default(
+                &request.body,
+            )
+        else {
             return refuse(err::ERR_MALFORMED_MESSAGE);
         };
-        let deadline = match deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
-            Ok(d) => d,
-            Err(code) => return refuse(code),
-        };
-        let live = match self.live(scope) {
-            Ok(l) => l,
-            Err(code) => return refuse(code),
-        };
-        // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
-        let grant = match nv_stx_kernel::authority::mint_namespace_profile_grant(
-            &live,
-            &self.local,
+        let grant = match grant_for(
             scope,
-            deadline,
+            request.deadline_unix_ms,
+            nv_stx_kernel_clock::read(),
+            |s| self.live(s),
+            &self.local,
         ) {
             Ok(g) => g,
-            Err(nv_stx_types::DomainError::ScopeMismatch) => {
-                return refuse(err::ERR_CONCEALED_NOT_FOUND);
-            }
-            Err(e) => {
-                tracing::warn!(refusal = ?e, "SCC profile update: grant refused");
-                return refuse(err::ERR_DEPENDENCY_UNAVAILABLE);
-            }
+            Err(code) => return refuse(code),
         };
         let commit = match nv_stx_kernel::ids::mint::<
             nv_stx_kernel::ids::Storage,
