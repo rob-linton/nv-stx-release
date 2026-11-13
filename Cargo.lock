@@ -2602,6 +2602,7 @@ dependencies = [
  "nv-stx-secret-mem",
  "nv-stx-types",
  "rustls",
+ "tracing",
 ]
 
 [[package]]
