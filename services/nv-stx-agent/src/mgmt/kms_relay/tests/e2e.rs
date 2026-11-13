@@ -1,6 +1,6 @@
-//! S4.17 end to end (XO ruling, 13 November 2026): the agent's feed client ([`source::start_feed`], presenting the
+//! S4.17 end to end (XO rulings, 13 November 2026): the agent's feed client ([`source::start_feed`], presenting the
 //! node's `MK` certificate) reads the revocation feed from a REAL `nv-stx-verifier serve` process, and the KmsAdmin
-//! relay moves from 503 `ID_REVOCATION_FEED_STALE` to admitting a valid CP-023 leaf.
+//! relay admits a valid CP-023 leaf once the member-signed snapshot is installed.
 //!
 //! - The verifier is the shipping binary, built once by this test binary with the cargo that runs the tests (`$CARGO`,
 //!   feature `dev-host-verifier`, operator ruling q74 (c)) into its own nested target directory, and taken from cargo's
@@ -8,17 +8,19 @@
 //!   timeout or failure panics, never a skip.
 //! - The trust bundle is signed by a run-scoped root (`bed_pki::sign_bundle`): its trust domain and cluster are the
 //!   verifier's (a development domain), its `svc` plane the verifier's development root (the verifier's leaf) and the
-//!   bed CA (CP-023's leaf), its one member the verifier's published member key (`bed_pki::issue_for_point`).
+//!   bed CA (CP-023's leaf), its one member the verifier's published member key (`bed_pki::issue_for_point`), kept
+//!   across restarts by `--member-key`.
 //! - The relay route is driven directly with `development` true (the domain is `dev-*`; this host has no development
 //!   state machine to put in development), over the real route function.
 //!
-//! DENY: before the verifier admits the node, it refuses the `MK` session's feed reads, so the feed stays stale and
-//! the route is 503 `ID_REVOCATION_FEED_STALE` with nothing relayed. ALLOW: after the node's `MK` opens a challenge and
-//! submits `DevelopmentNone` evidence (the device decision), the feed client installs the member-signed snapshot and
-//! the same CP-023 leaf is relayed (200, the SCC's answer).
+//! ALLOW: the node is in the verifier's `--associations` and nothing else: no challenge, no evidence, no device
+//! decision. Association alone opens the feed, and the relay goes to 200. RESTART: the relay is at 200, the verifier
+//! process is killed; once the feed is older than the relay's staleness bound the route is 503
+//! `ID_REVOCATION_FEED_STALE` and nothing is relayed; the verifier restarts on the same address with the same member
+//! key, the feed client reconnects within its retry interval ([`BACKOFF_MAX`]) and the relay is back to 200.
 
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::io::Read as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -28,30 +30,21 @@ use nv_stx_config::bootstrap::{FeedVoter, IdentityFeed, IdentityStore};
 use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::bed_pki::sign_bundle;
 use nv_stx_identity::cert::dev_root::DevRoot;
-use nv_stx_identity::evidence::EvidenceFormat;
-use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle};
-use nv_stx_identity::evidence::wire::decode_challenge;
-use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
-use nv_stx_identity::tls::verifier_api::{VerifierServerCheck, verifier_api_client_config};
+use nv_stx_identity::revocation::client::BACKOFF_MAX;
 use nv_stx_identity::trust::{
     BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256,
 };
-use nv_stx_identity::verifier_rpc::{
-    FrameHeader, HEADER_LEN, Message, OpenChallengeRequest, decode_body, encode_frame,
-};
 use nv_stx_types::id::NodeId;
-use rustls::pki_types::ServerName;
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConnection, StreamOwned};
 
 use super::super::{ADMIN_REQUESTS_PATH, KmsRelay, reason, route, source};
-use super::{Bed, CP023_NODE, Recorder, bed, now_s, opaque, rt, tmp};
+use super::{Bed, CP023_NODE, Recorder, TmpDir, bed, now_s, opaque, rt, tmp};
 use crate::mgmt::local::{Headers, Refusal};
 use crate::mgmt::session::{Answer, Head};
 
 const WAIT: Duration = Duration::from_secs(20);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
-/// The feed client's restart read retries within `BACKOFF_MAX` (5 s); this bounds the wait for the snapshot.
+/// The feed client's restart read retries within `BACKOFF_MAX` (5 s); this bounds the wait for the first snapshot.
 const OPEN_WITHIN: Duration = Duration::from_secs(30);
 
 /// The verifier executable, built once per test binary.
@@ -204,97 +197,157 @@ fn read_run_file(path: &Path, verifier: &mut Proc, log: &Path) -> Run {
     }
 }
 
-/// An ASN.1 DER ECDSA-Sig-Value as 32-byte `r || s`.
-fn der_to_fixed(der: &[u8]) -> Option<[u8; 64]> {
-    fn int(b: &[u8]) -> Option<(&[u8], &[u8])> {
-        let (&tag, rest) = b.split_first()?;
-        let (&len, rest) = rest.split_first()?;
-        if tag != 0x02 || usize::from(len) > rest.len() {
-            return None;
-        }
-        Some(rest.split_at(usize::from(len)))
-    }
-    let (r, rest) = int(der.get(2..)?)?;
-    let (s, _) = int(rest)?;
-    let mut out = [0u8; 64];
-    for (v, off) in [(r, 0usize), (s, 32usize)] {
-        let v = v.strip_prefix(&[0u8]).unwrap_or(v);
-        if v.len() > 32 {
-            return None;
-        }
-        out[off + 32 - v.len()..off + 32].copy_from_slice(v);
-    }
-    Some(out)
+/// One verifier, its development root and the node's association (the bed's `MK` pin), in `dir`.
+struct Verifier {
+    dir: TmpDir,
+    root: DevRoot,
+    vnode: NodeId,
 }
 
-/// One blocking call on a `verifier.api` session.
-fn call(s: &mut StreamOwned<ClientConnection, TcpStream>, id: u64, m: &Message) -> Message {
-    s.write_all(&encode_frame(id, m).unwrap()).unwrap();
-    s.flush().unwrap();
-    let mut head = [0u8; HEADER_LEN];
-    s.read_exact(&mut head)
-        .expect("harness: verifier.api reply");
-    let h = FrameHeader::decode(&head).unwrap();
-    let mut body = vec![0u8; usize::try_from(h.body_len).unwrap()];
-    s.read_exact(&mut body).unwrap();
-    decode_body(&h, &body).unwrap()
+impl Verifier {
+    fn new(tag: &str, b: &Bed) -> Verifier {
+        let dir = tmp(tag);
+        let root = DevRoot::create(&dir.0.join("dev-root"), IssueTime(now_s())).unwrap();
+        std::fs::write(
+            dir.0.join("associations"),
+            format!(
+                "{} {} 1\n",
+                b.id.node_id.to_text(),
+                b.pin().fingerprint.display()
+            ),
+        )
+        .unwrap();
+        Verifier {
+            dir,
+            root,
+            vnode: NodeId::from_bytes([0x11; 16]).unwrap(),
+        }
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.0.join("verifier.log")
+    }
+
+    fn log_text(&self) -> String {
+        std::fs::read_to_string(self.log()).unwrap_or_default()
+    }
+
+    /// `serve` on `listen`, with the member key in `dir` (drawn at the first start, read at a restart).
+    fn spawn(&self, listen: &str) -> (Proc, Run) {
+        let run_file = self.dir.0.join("serve.run");
+        let _ = std::fs::remove_file(&run_file);
+        let mut p = Proc(
+            Command::new(verifier_bin())
+                .args(["serve", "--dir"])
+                .arg(self.dir.0.join("dev-root"))
+                .arg("--node")
+                .arg(self.vnode.to_text())
+                .args(["--listen", listen, "--associations"])
+                .arg(self.dir.0.join("associations"))
+                .arg("--run-file")
+                .arg(&run_file)
+                .arg("--member-key")
+                .arg(self.dir.0.join("member.key"))
+                .args(["--heartbeat-ms", "200"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.log())
+                        .unwrap(),
+                )
+                .spawn()
+                .unwrap(),
+        );
+        let run = read_run_file(&run_file, &mut p, &self.log());
+        (p, run)
+    }
 }
 
-/// The node's device decision from the verifier: its `MK` (the bed's key store, key `mk`) opens a challenge and
-/// submits `DevelopmentNone` evidence it signs (test provisioning, the verifier's own e2e path).
-fn admit_node(run: &Run, root: &DevRoot, b: &Bed) {
-    let key = KeyStoreTlsKey::new(Arc::clone(&b.id.keys) as _, "mk").unwrap();
-    let mk = Arc::new(CertifiedKey::new(
-        vec![b.id.certified.cert[1].clone()],
-        Arc::new(key),
-    ));
-    let check = VerifierServerCheck::from_root(&root.certificate(), &run.trust_domain).unwrap();
-    let cfg = verifier_api_client_config(mk, check).unwrap();
-    let tcp = TcpStream::connect(run.addr).unwrap();
-    tcp.set_read_timeout(Some(WAIT)).unwrap();
-    let conn = ClientConnection::new(
-        Arc::new(cfg),
-        ServerName::try_from("verifier.invalid").unwrap(),
+/// The relay over the agent's feed client against `run`, fresh while the feed is at most `staleness_ms` old, and the
+/// CP-023 leaf it admits.
+fn relay_against(
+    v: &Verifier,
+    run: &Run,
+    b: &Bed,
+    rec: &Arc<Recorder>,
+    staleness_ms: u64,
+) -> (Arc<KmsRelay>, Arc<CertifiedKey>) {
+    // The cluster's signed bundle (test provisioning): the verifier's domain and cluster, its development root and the
+    // bed CA as the svc plane, its member key as the one feed signer.
+    let member =
+        b.ca.issue_for_point(
+            "verifier member",
+            &run.member_public,
+            now_s() - 300,
+            now_s() + 3600,
+        )
+        .unwrap();
+    let content = TrustBundleContent {
+        trust_domain: run.trust_domain.clone(),
+        cluster_id: run.feed_cluster,
+        generation: 1,
+        issued_at_ms: now_s() * 1000,
+        planes: vec![(
+            Plane::Svc,
+            vec![
+                v.root.certificate().as_ref().to_vec(),
+                b.ca.cert_der().to_vec(),
+            ],
+        )],
+        feed_signers: vec![cert_spki_sha256(&member).unwrap()],
+        members: vec![BundleMember {
+            id: run.member_id,
+            node: *v.vnode.as_bytes(),
+            cert: member,
+            capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+        }],
+        retired: Vec::new(),
+        min_peer_bundle: 1,
+        nvidia_roots: Vec::new(),
+    };
+    let (bytes, pin) = sign_bundle(&content).unwrap();
+    let path = v.dir.0.join("bundle.cbor");
+    std::fs::write(&path, bytes).unwrap();
+    let (trust, bundle) = source::load_trust(
+        &IdentityStore {
+            root_spki_sha256: pin,
+            trust_bundle: path,
+        },
+        0,
     )
     .unwrap();
-    let mut s = StreamOwned::new(conn, tcp);
-    let node = *b.id.node_id.as_bytes();
-    let challenge = call(
-        &mut s,
-        1,
-        &Message::OpenChallenge(OpenChallengeRequest {
-            node_id: node.to_vec(),
-            purpose: 1,
-            formats_supported: vec![EvidenceFormat::DevelopmentNone.code()],
-        }),
-    );
-    let Message::Challenge(c) = challenge else {
-        panic!("harness: expected a challenge, got {challenge:?}");
-    };
-    let w = decode_challenge(&c.challenge).unwrap();
-    let m = BundleManifest {
-        evidence_id: [0x5A; 16],
-        challenge_id: w.challenge_id,
-        node_id: node,
-        format: EvidenceFormat::DevelopmentNone,
-        format_version: 1,
-        key_epoch: 1,
-        collection: Collection {
-            elapsed_ms: 0,
-            task_id: None,
-            source: None,
+    // The agent's feed client, presenting its MK certificate, against the live verifier.
+    let held = source::start_feed(
+        &IdentityFeed {
+            voters: vec![FeedVoter {
+                member_id: run.member_id,
+                node: v.vnode,
+                addr: run.addr,
+            }],
+            cluster_id: run.feed_cluster,
+            max_staleness_s: 120,
+            max_clock_skew_s: 300,
         },
-        observations: Vec::new(),
-        extensions: Vec::new(),
-    };
-    let wire = seal_bundle(&m, Vec::new(), Vec::new(), |msg| {
-        der_to_fixed(&b.id.keys.sign("mk", msg).ok()?)
-    })
+        &bundle,
+        &b.id.keys,
+        b.id.certified.cert[1].as_ref(),
+    )
     .unwrap();
-    match call(&mut s, 2, &Message::SubmitEvidence(wire.into())) {
-        Message::Decision(_) => {}
-        other => panic!("harness: expected the device decision, got {other:?}"),
-    }
+    let relay = Arc::new(
+        KmsRelay::new(Some(trust), rec.clone()).with_feed(Some(Arc::new(held)), staleness_ms),
+    );
+    let leaf = Bed::leaf_of(
+        &b.ca,
+        &run.trust_domain,
+        run.feed_cluster,
+        NodeId::from_bytes(CP023_NODE).unwrap(),
+        "plugin-worker",
+        Some("cp-023"),
+    );
+    (relay, leaf)
 }
 
 /// The relay route for `leaf`, posting `body`, on a node in development (the bundle's domain is `dev-*`).
@@ -316,153 +369,102 @@ fn refused(a: &Answer) -> Option<nv_stx_errors::ErrorCode> {
     }
 }
 
-#[test]
-fn s4_17_e2e_the_real_verifier_feed_opens_the_relay() {
-    let exe = verifier_bin();
-    let b = bed("e2e");
-    let dir = tmp("e2e-verifier");
-    let root = DevRoot::create(&dir.0.join("dev-root"), IssueTime(now_s())).unwrap();
-    let vnode = NodeId::from_bytes([0x11; 16]).unwrap();
-    let assoc = dir.0.join("associations");
-    std::fs::write(
-        &assoc,
-        format!(
-            "{} {} 1\n",
-            b.id.node_id.to_text(),
-            b.pin().fingerprint.display()
-        ),
-    )
-    .unwrap();
-    let (run_file, vlog) = (dir.0.join("serve.run"), dir.0.join("verifier.log"));
-    let mut verifier = Proc(
-        Command::new(exe)
-            .args(["serve", "--dir"])
-            .arg(dir.0.join("dev-root"))
-            .arg("--node")
-            .arg(vnode.to_text())
-            .args(["--listen", "127.0.0.1:0", "--associations"])
-            .arg(&assoc)
-            .arg("--run-file")
-            .arg(&run_file)
-            .args(["--heartbeat-ms", "200"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&vlog).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let run = read_run_file(&run_file, &mut verifier, &vlog);
-
-    // The cluster's signed bundle (test provisioning): the verifier's domain and cluster, its development root and the
-    // bed CA as the svc plane, its member key as the one feed signer.
-    let member =
-        b.ca.issue_for_point(
-            "verifier member",
-            &run.member_public,
-            now_s() - 300,
-            now_s() + 3600,
-        )
-        .unwrap();
-    let content = TrustBundleContent {
-        trust_domain: run.trust_domain.clone(),
-        cluster_id: run.feed_cluster,
-        generation: 1,
-        issued_at_ms: now_s() * 1000,
-        planes: vec![(
-            Plane::Svc,
-            vec![
-                root.certificate().as_ref().to_vec(),
-                b.ca.cert_der().to_vec(),
-            ],
-        )],
-        feed_signers: vec![cert_spki_sha256(&member).unwrap()],
-        members: vec![BundleMember {
-            id: run.member_id,
-            node: *vnode.as_bytes(),
-            cert: member,
-            capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
-        }],
-        retired: Vec::new(),
-        min_peer_bundle: 1,
-        nvidia_roots: Vec::new(),
-    };
-    let (bytes, pin) = sign_bundle(&content).unwrap();
-    let path = dir.0.join("bundle.cbor");
-    std::fs::write(&path, bytes).unwrap();
-    let (trust, bundle) = source::load_trust(
-        &IdentityStore {
-            root_spki_sha256: pin,
-            trust_bundle: path,
-        },
-        0,
-    )
-    .unwrap();
-
-    // The agent's feed client, presenting its MK certificate, against the live verifier.
-    let held = source::start_feed(
-        &IdentityFeed {
-            voters: vec![FeedVoter {
-                member_id: run.member_id,
-                node: vnode,
-                addr: run.addr,
-            }],
-            cluster_id: run.feed_cluster,
-            max_staleness_s: 120,
-            max_clock_skew_s: 300,
-        },
-        &bundle,
-        &b.id.keys,
-        b.id.certified.cert[1].as_ref(),
-    )
-    .unwrap();
-    let rec = Recorder::new(Ok(b"relayed".to_vec()));
-    let relay =
-        Arc::new(KmsRelay::new(Some(trust), rec.clone()).with_feed(Some(Arc::new(held)), 120_000));
-    let leaf = Bed::leaf_of(
-        &b.ca,
-        &run.trust_domain,
-        run.feed_cluster,
-        NodeId::from_bytes(CP023_NODE).unwrap(),
-        "plugin-worker",
-        Some("cp-023"),
-    );
-
-    // DENY: the node is not admitted yet, so the verifier refuses its MK session the feed: the client keeps trying
-    // (several passes inside this wait) and the relay stays closed, stale
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(relay.closed_reason(true), Some(reason::FEED_STALE));
-    let a = post(&relay, &leaf, &opaque(10));
-    assert!(
-        refused(&a) == Some(nv_stx_errors::id::ID_REVOCATION_FEED_STALE),
-        "{:?}",
-        refused(&a).map(nv_stx_errors::ErrorCode::get)
-    );
-    assert!(rec.seen().is_empty(), "nothing relayed while stale");
-
-    // the node's admission by the verifier, then the feed client's next pass installs the snapshot
-    admit_node(&run, &root, &b);
+/// Waits until `relay`'s closed reason is `want`, at most `within`, with the verifier (when running) alive.
+fn wait_for(
+    relay: &KmsRelay,
+    want: Option<&'static str>,
+    within: Duration,
+    v: &Verifier,
+    p: Option<&mut Proc>,
+) -> Duration {
     let start = Instant::now();
-    while relay.closed_reason(true).is_some() {
+    let mut p = p;
+    while relay.closed_reason(true) != want {
+        if let Some(p) = p.as_deref_mut() {
+            assert!(
+                p.alive(),
+                "harness: the verifier exited (NO DATA):\n{}",
+                v.log_text()
+            );
+        }
         assert!(
-            verifier.alive(),
-            "harness: the verifier exited (NO DATA):\n{}",
-            std::fs::read_to_string(&vlog).unwrap_or_default()
-        );
-        assert!(
-            start.elapsed() < OPEN_WITHIN,
-            "the feed never opened the relay: {:?}\n{}",
+            start.elapsed() < within,
+            "the relay never reached {want:?} within {within:?}: {:?}\n{}",
             relay.closed_reason(true),
-            std::fs::read_to_string(&vlog).unwrap_or_default()
+            v.log_text()
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
-    // ALLOW: the same CP-023 leaf is relayed, and the SCC's answer is the 200 body
-    match post(&relay, &leaf, &opaque(10)) {
-        Answer::Text(200, _, body) => assert_eq!(body, b"relayed"),
+    start.elapsed()
+}
+
+fn assert_relayed(relay: &Arc<KmsRelay>, leaf: &Arc<CertifiedKey>, body: &[u8]) {
+    match post(relay, leaf, body) {
+        Answer::Text(200, _, got) => assert_eq!(got, b"relayed"),
         other => panic!(
             "not relayed: {:?}",
             refused(&other).map(nv_stx_errors::ErrorCode::get)
         ),
     }
+}
+
+#[test]
+fn s4_17_e2e_the_real_verifier_feed_opens_the_relay() {
+    let b = bed("e2e");
+    let v = Verifier::new("e2e-verifier", &b);
+    let (mut verifier, run) = v.spawn("127.0.0.1:0");
+    let rec = Recorder::new(Ok(b"relayed".to_vec()));
+    let (relay, leaf) = relay_against(&v, &run, &b, &rec, 120_000);
+
+    // ALLOW: the node is associated and nothing else (no challenge, no evidence, no device decision); the feed client's
+    // first pass installs the member-signed snapshot and the relay opens
+    wait_for(&relay, None, OPEN_WITHIN, &v, Some(&mut verifier));
+    assert_relayed(&relay, &leaf, &opaque(10));
     assert_eq!(rec.seen(), vec![opaque(10)]);
+}
+
+#[test]
+fn s4_17_e2e_a_verifier_restart_reopens_the_relay_within_the_retry_interval() {
+    // the relay's staleness bound for this run: short, so the outage is seen as stale well inside the test
+    const STALE_MS: u64 = 1_500;
+    let b = bed("e2e-restart");
+    let v = Verifier::new("e2e-restart-verifier", &b);
+    let (mut verifier, run) = v.spawn("127.0.0.1:0");
+    let rec = Recorder::new(Ok(b"relayed".to_vec()));
+    let (relay, leaf) = relay_against(&v, &run, &b, &rec, STALE_MS);
+    wait_for(&relay, None, OPEN_WITHIN, &v, Some(&mut verifier));
+    assert_relayed(&relay, &leaf, &opaque(10));
+
+    // the verifier process goes away: once the feed is older than the bound, the relay closes and relays nothing
+    drop(verifier);
+    wait_for(
+        &relay,
+        Some(reason::FEED_STALE),
+        Duration::from_millis(STALE_MS) + Duration::from_secs(5),
+        &v,
+        None,
+    );
+    let a = post(&relay, &leaf, &opaque(11));
+    assert!(
+        refused(&a) == Some(nv_stx_errors::id::ID_REVOCATION_FEED_STALE),
+        "{:?}",
+        refused(&a).map(nv_stx_errors::ErrorCode::get)
+    );
+    assert_eq!(rec.seen(), vec![opaque(10)], "nothing relayed while stale");
+
+    // the same verifier restarts on the same address with the same member key: the bundle still names it
+    let (mut again, run2) = v.spawn(&run.addr.to_string());
+    assert_eq!(
+        (run2.addr, run2.member_id, &run2.member_public),
+        (run.addr, run.member_id, &run.member_public)
+    );
+    // the feed client reconnects on its own within its retry interval (BACKOFF_MAX), and the relay is back
+    let bound = BACKOFF_MAX + Duration::from_secs(2);
+    let took = wait_for(&relay, None, bound, &v, Some(&mut again));
+    assert_relayed(&relay, &leaf, &opaque(12));
+    assert_eq!(
+        rec.seen(),
+        vec![opaque(10), opaque(12)],
+        "back at 200 after {took:?}"
+    );
 }

@@ -8,9 +8,9 @@
 //!   (`CN=mk.<node_id>`, §3.12 profile `mgmt`, `MK` column), whose `NodeFingerprint` over that `NodeId` and its public
 //!   key is one of the administrator-approved associations. The certificate is authenticated by the pin, never by a
 //!   CA or its validity; the TLS `CertificateVerify` (ECDSA P-256 SHA-256, TLS 1.3 only) proves the caller holds `MK`.
-//!   [`MkPinnedClientVerifier::caller`] names the `NodeId` the connection may act for, and nothing else. (S4.17) Once
-//!   the verifier has admitted that node, the server also serves it the revocation-feed reads (the agent's feed
-//!   client for its KMS relay), an exact allowlist decided by the server, not here.
+//!   [`MkPinnedClientVerifier::caller`] names the `NodeId` the connection may act for, and nothing else. (S4.17) While
+//!   that node is associated and no feed entry revokes it, the server also serves it the revocation-feed reads (the
+//!   agent's feed client for its KMS relay), an exact allowlist decided by the server, not here.
 //! * **Agent after admission** (WP-D3-17 slice 2, XO ruling (i)): with [`MkPinnedClientVerifier::with_agent_root`], an
 //!   associated node's `agent` `svc` leaf chained to the development root (clientAuth, the root's trust domain, no
 //!   qualifier) is also accepted; [`VerifierCaller`] tells the server which kind authenticated, and the server allows
@@ -69,7 +69,7 @@ pub fn verifier_api_crypto_provider() -> CryptoProvider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifierCaller {
     /// A card's `MK` certificate whose pin is an association: `OpenChallenge` and `SubmitEvidence` (INV-ID-44), and
-    /// (S4.17) the two revocation-feed reads once the verifier has admitted its node (the server's allowlist).
+    /// (S4.17) the two revocation-feed reads while its node is unrevoked (the server's allowlist).
     Mk(MgmtPin),
     /// A card's `agent` `svc` leaf, chained to the verifier's development root, for an associated node:
     /// `RequestServiceAdmission` only (WP-D3-17 slice 2, XO ruling (i)).

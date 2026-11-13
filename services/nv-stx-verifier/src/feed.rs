@@ -108,9 +108,19 @@ impl FeedLog {
         }
     }
 
-    /// Whether an entry in force revokes `d` (S4.17: the admission an `MK` session's feed read is judged against).
-    pub(crate) fn revokes(&self, d: &nv_stx_identity::decision::AdmissionDecision) -> bool {
-        self.current.iter().any(|e| e.subject.revokes(d))
+    /// Whether an entry in force revokes `node` under `MK` key epoch `key_epoch`, or its device `lineage` (S4.17: the
+    /// `MK` feed gate, and no new device decision in a revoked lineage). A `Node` entry counts at that epoch (its
+    /// `below_key_epoch` bound, if any, above it); a `DeviceDecision` entry naming the lineage counts whatever its
+    /// `below_generation` (the session carries no generation: fail closed, as `RevocationView::revokes_leaf`).
+    pub(crate) fn revokes_node(&self, node: &[u8; 16], key_epoch: u64, lineage: &[u8; 16]) -> bool {
+        self.current.iter().any(|e| match &e.subject {
+            Subject::Node {
+                node_id,
+                below_key_epoch,
+            } => node_id == node && below_key_epoch.is_none_or(|b| key_epoch < b),
+            Subject::DeviceDecision { admission_id, .. } => admission_id == lineage,
+            Subject::Service { .. } | Subject::Certificate { .. } => false,
+        })
     }
 
     /// The feed's generation.

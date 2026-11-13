@@ -9,6 +9,7 @@
 //!
 //! ```text
 //! nv-stx-verifier serve --dir DEV_ROOT_DIR --node NODE_ID --listen IP[:PORT] --associations FILE [--run-file FILE]
+//!     [--member-key FILE]
 //! ```
 //!
 //! * **Identity.** `--dir` is a WP-D0-08 development root ([`DevRoot::load`]). At start the verifier draws a fresh
@@ -24,8 +25,8 @@
 //!   `SubmitEvidence` takes the challenge (single use), hands the bundle to a fresh keyless `worker` child, and signs
 //!   the device decision only through `AdmissionSigner`, whose guard refuses the verifier's own node and any verdict
 //!   that is not this member's worker's. No request field carries a verdict.
-//! * **Keys.** The leaf key and the member's decision-signing key are drawn at start and held only in this process's
-//!   memory; the worker never sees either. `--run-file` (written after the bind) publishes the bound address, the
+//! * **Keys.** The leaf key is drawn at start and the member's decision-signing key is drawn at start or read from
+//!   `--member-key`; both are held only in this process's memory, and the worker never sees either. `--run-file` (written after the bind) publishes the bound address, the
 //!   member ID and the member public key a consumer verifies decisions with.
 //! * **Time.** The system clock, as the bed does (development trust domain only; SEAM-06 trusted time is owed).
 //!
@@ -36,11 +37,16 @@
 //!   possession, which the keyless worker checks and the development root checks again before it issues the leaf.
 //!   The service decision binds the leaf's key and serial and is signed only through `AdmissionSigner::sign_service`.
 //!
-//! * **The feed on an `MK` session** (S4.17, XO ruling of 13 November 2026). An `MK` session may also call the two
-//!   feed reads (`mk_feed_method`, an exact allowlist), and only while its node is admitted by this member's own state
-//!   (`mk_admitted`: the newest device decision this member signed for the node, unexpired, revoked by no entry of
-//!   this member's feed). A node never admitted, expired or revoked is `ID_ROLE_MISMATCH`, as is every other method.
-//!   The feed itself is integrity-protected by the member's signature. An open watch is not re-judged.
+//! * **The feed on an `MK` session** (S4.17, XO rulings of 13 November 2026). An `MK` session may also call the two
+//!   feed reads (`mk_feed_method`, an exact allowlist), and only while its node is associated and unrevoked
+//!   (`mk_associated`): the node is in `--associations` (the pin the handshake already enforced) and no entry of this
+//!   member's feed revokes it, by node (at the association's `MK` key epoch) or by its device lineage
+//!   (`device_lineage`, derived from the trust domain, the node and the key epoch, so every member names the same
+//!   lineage with no per-member record). A revoked node is `ID_ROLE_MISMATCH`, as is every other method. The feed
+//!   itself is integrity-protected by the member's signature. An open watch is not re-judged.
+//! * **Member key.** `--member-key FILE` keeps the decision- and feed-signing key across restarts (PKCS#8, created
+//!   0600 when absent, refused unless owned by this process and private), so a bundle naming the member stays valid;
+//!   without it the key is drawn at start. The member ID is derived from the public key either way.
 //!
 //! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), qualified services and
 //! hardware formats.
@@ -52,6 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
@@ -136,6 +143,7 @@ pub(crate) struct ServeArgs {
     listen: SocketAddr,
     associations: PathBuf,
     run_file: Option<PathBuf>,
+    member_key: Option<PathBuf>,
     time: TimeSource,
     heartbeat: Duration,
 }
@@ -181,6 +189,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             "--listen",
             "--associations",
             "--run-file",
+            "--member-key",
             "--time-source",
             "--heartbeat-ms",
         ]
@@ -222,6 +231,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         listen,
         associations: PathBuf::from(need("--associations")?),
         run_file: kv.get("--run-file").map(PathBuf::from),
+        member_key: kv.get("--member-key").map(PathBuf::from),
         time: kv
             .get("--time-source")
             .map_or(Ok(TimeSource::Host), |s| TimeSource::parse(s))?,
@@ -331,14 +341,11 @@ struct State {
     /// The current service decision per `(node, role)`, for the idempotent retry (review MED-4). Locked only while the
     /// feed lock is held, so a retry and a re-admission are ordered with the feed.
     admitted: Mutex<HashMap<([u8; 16], u16), Admitted>>,
-    /// S4.17: the newest device decision this member signed per node, the verifier's own admission state that an `MK`
-    /// session's feed read is judged against ([`mk_admitted`]).
-    devices: Mutex<HashMap<[u8; 16], AdmissionDecision>>,
 }
 
-/// S4.17 (XO ruling, 13 November 2026): the methods an `MK` session may call beyond `OpenChallenge` and
-/// `SubmitEvidence`, an exact allowlist: the two revocation-feed reads, and only for an admitted node
-/// ([`mk_admitted`]). Every other method stays `ID_ROLE_MISMATCH` on an `MK` session.
+/// S4.17 (XO rulings, 13 November 2026): the methods an `MK` session may call beyond `OpenChallenge` and
+/// `SubmitEvidence`, an exact allowlist: the two revocation-feed reads, and only for an associated, unrevoked node
+/// ([`mk_associated`]). Every other method stays `ID_ROLE_MISMATCH` on an `MK` session.
 fn mk_feed_method(m: &Message) -> bool {
     matches!(
         m,
@@ -346,20 +353,47 @@ fn mk_feed_method(m: &Message) -> bool {
     )
 }
 
-/// Whether a node whose newest device decision from this member is `device` is admitted at `now_ms`, by this
-/// verifier's own state: there is one, it is unexpired, and no entry of this member's `feed` revokes it.
-fn mk_admitted(device: Option<&AdmissionDecision>, feed: &FeedLog, now_ms: u64) -> bool {
-    // SEAM-13 INV-ID-44: an MK session reads the feed only for a node this member admitted, still current and unrevoked
-    device.is_some_and(|d| d.common.not_after_ms > now_ms && !feed.revokes(d))
+/// The device lineage (SEAM-13 §3.10 key 3) of `node` under `MK` key epoch `key_epoch` in `trust_domain`: one per
+/// device, stable across renewals, new on an `MK` rotation (the epoch) or a domain change, and the same at every member
+/// (derived, never drawn), so the `MK` feed gate reads a lineage revocation from the shared association alone.
+fn device_lineage(trust_domain: &str, node: &[u8; 16], key_epoch: u64) -> [u8; 16] {
+    let mut c = digest::Context::new(&digest::SHA256);
+    c.update(b"nv-stx/dev-device-lineage/v1\0");
+    c.update(trust_domain.as_bytes());
+    c.update(&[0]);
+    c.update(node);
+    c.update(&key_epoch.to_be_bytes());
+    let d = c.finish();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(d.as_ref().get(..16).unwrap_or(&[1; 16]));
+    // an AdmissionId is never all zero (random16's rule)
+    if id == [0; 16] {
+        id[15] = 1;
+    }
+    id
 }
 
-/// [`mk_admitted`] for `node` over `state`'s locks (the device map, released, then the feed; never both at once).
-fn mk_admitted_now(state: &State, node: &[u8; 16]) -> bool {
-    let device = state.devices.lock().ok().and_then(|m| m.get(node).cloned());
+/// Whether an `MK` session for `node` may read the feed: `node` is associated (its key epoch is in `epochs`, the
+/// `--associations` pin the handshake enforced) and no entry of `feed` revokes it, by node at that epoch or by its
+/// device lineage. No per-member admission state is consulted, so every member of a multi-voter feed answers alike.
+fn mk_associated(
+    trust_domain: &str,
+    epochs: &HashMap<[u8; 16], u64>,
+    feed: &FeedLog,
+    node: &[u8; 16],
+) -> bool {
+    // SEAM-13 INV-ID-44: an MK session reads the feed only for an administrator-associated node no feed entry revokes
+    epochs.get(node).is_some_and(|&epoch| {
+        !feed.revokes_node(node, epoch, &device_lineage(trust_domain, node, epoch))
+    })
+}
+
+/// [`mk_associated`] for `node` over `state`'s feed lock.
+fn mk_associated_now(state: &State, node: &[u8; 16]) -> bool {
     state
         .feed
         .lock()
-        .is_ok_and(|f| mk_admitted(device.as_ref(), &f, now_ms()))
+        .is_ok_and(|f| mk_associated(&state.trust_domain, &state.epochs, &f, node))
 }
 
 /// A service decision as `RequestServiceAdmission` returned it, and what makes a retry the same request.
@@ -398,6 +432,73 @@ fn issue_leaf(root: &DevRoot, host: &NodeId, rng: &SystemRandom) -> Result<Certi
     ))
     .map_err(|e| format!("leaf key: {e}"))?;
     Ok(CertifiedKey::new(vec![leaf.cert_der], signing))
+}
+
+/// The member ID a public key names: SHA-256 over a label and the key, its first 16 bytes (never all zero), so a member
+/// restarted with its `--member-key` is the same member a bundle lists.
+fn member_id_of(public: &[u8]) -> [u8; 16] {
+    let mut c = digest::Context::new(&digest::SHA256);
+    c.update(b"nv-stx/dev-verifier-member-id/v1\0");
+    c.update(public);
+    let d = c.finish();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(d.as_ref().get(..16).unwrap_or(&[1; 16]));
+    if id == [0; 16] {
+        id[15] = 1;
+    }
+    id
+}
+
+/// Upper bound on a member key file (a P-256 PKCS#8 document is about 140 bytes).
+const MEMBER_KEY_MAX: u64 = 4096;
+
+/// The member signing key at `path`: read when the file exists (a regular file, never a symlink, owned by this process
+/// and not readable by group or others), otherwise drawn and written there 0600 with `create_new` (a racing creator
+/// or a planted link fails the start).
+fn load_member_key(path: &Path, rng: &SystemRandom) -> Result<EcdsaKeyPair, String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let err = |what: &str| format!("member key {}: {what}", path.display());
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let doc = EcdsaKeyPair::generate_pkcs8(alg, rng).map_err(|_| err("generate"))?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| err(&e.to_string()))?;
+            f.write_all(doc.as_ref())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| err(&e.to_string()))?;
+            EcdsaKeyPair::from_pkcs8(alg, doc.as_ref()).map_err(|_| err("generated key"))
+        }
+        Err(e) => Err(err(&e.to_string())),
+        Ok(l) if !l.file_type().is_file() => Err(err("not a regular file")),
+        Ok(l) => {
+            let f = std::fs::File::open(path).map_err(|e| err(&e.to_string()))?;
+            let m = f.metadata().map_err(|e| err(&e.to_string()))?;
+            // the opened file is the one checked (no swap between the lstat and the open)
+            if (m.dev(), m.ino()) != (l.dev(), l.ino()) || !m.is_file() {
+                return Err(err("changed while opening"));
+            }
+            // SEAM-13 INV-ID-58: a private key file is used only when this process owns it, through the store's rule
+            nv_stx_identity::keystore::check_owned_by_process(&m)
+                .map_err(|e| err(&e.to_string()))?;
+            if m.mode() & 0o077 != 0 {
+                return Err(err("readable by group or others"));
+            }
+            let mut bytes = Vec::new();
+            f.take(MEMBER_KEY_MAX + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| err(&e.to_string()))?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MEMBER_KEY_MAX {
+                return Err(err("too large"));
+            }
+            EcdsaKeyPair::from_pkcs8(alg, &bytes).map_err(|_| err("not a P-256 PKCS#8 key"))
+        }
+    }
 }
 
 fn write_run_file(
@@ -447,10 +548,13 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
     );
     let tls =
         verifier_api_server_config(leaf, Arc::clone(&callers)).map_err(|e| format!("tls: {e}"))?;
-    let member_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
-        .map_err(|_| "member key".to_owned())?;
+    let member_key = match &args.member_key {
+        Some(p) => load_member_key(p, &rng)?,
+        None => EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+            .map_err(|_| "member key".to_owned())?,
+    };
     let member_public = member_key.public_key().as_ref().to_vec();
-    let member_id = random16(&rng)?;
+    let member_id = member_id_of(&member_public);
     let host = *args.node.as_bytes();
     let feed_cluster = *dev_cluster(&args.node)
         .map_err(|e| format!("feed cluster: {e}"))?
@@ -485,7 +589,6 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         feed_cluster,
         watches: Arc::new(Semaphore::new(MAX_WATCHES)),
         admitted: Mutex::new(HashMap::new()),
-        devices: Mutex::new(HashMap::new()),
     });
     // SEAM-12 INV-NET-05: interim, as the lb's lb.s3 until the Binder's IP half, a tokio listener on the one
     // configured address of the Management plane.
@@ -602,14 +705,15 @@ async fn connection(
             .map_err(|_| "body timeout")?
             .map_err(|_| "body read")?;
         // SEAM-13 INV-ID-44: an MK session makes OpenChallenge and SubmitEvidence, and (S4.17) the feed reads of
-        // mk_feed_method only while its node is admitted (mk_admitted); an agent-leaf session RequestServiceAdmission
-        // (XO ruling (i)) and the feed; an lb, storage or kms leaf only the feed (FEED_READER_ROLES). Every other
-        // pairing is ID_ROLE_MISMATCH.
+        // mk_feed_method only while its node is associated and unrevoked (mk_associated); an agent-leaf session
+        // RequestServiceAdmission (XO ruling (i)) and the feed; an lb, storage or kms leaf only the feed
+        // (FEED_READER_ROLES). Every other pairing is ID_ROLE_MISMATCH.
         let decoded = decode_body(&header, &body);
         let feed_reader = match &caller.kind {
             CallerKind::Agent | CallerKind::FeedReader => true,
             CallerKind::Mk(_) => {
-                decoded.as_ref().is_ok_and(mk_feed_method) && mk_admitted_now(&state, &caller.node)
+                decoded.as_ref().is_ok_and(mk_feed_method)
+                    && mk_associated_now(&state, &caller.node)
             }
         };
         let reply = match (decoded, &caller.kind) {
@@ -622,7 +726,7 @@ async fn connection(
             (Ok(Message::ServiceAdmission(r)), CallerKind::Agent) => {
                 request_service_admission(Arc::clone(&state), &caller, r).await
             }
-            // §3.16/§3.17 task 2: the feed is served to `svc` identities, and (S4.17) to an admitted node's MK
+            // §3.16/§3.17 task 2: the feed is served to `svc` identities, and (S4.17) to an associated node's MK
             (Ok(Message::GetRevocationSnapshot(_)), _) if feed_reader => {
                 revocation_snapshot(&state)
             }
@@ -880,16 +984,23 @@ async fn submit_evidence(
     let Ok(evidence_digest) = <[u8; 32]>::try_from(reply.evidence_digest.as_slice()) else {
         return refusal(IdCode::VerifierOverloaded);
     };
-    let (Ok(admission_id), Ok(node)) = (random16(&state.rng), NodeId::from_bytes(caller.node))
-    else {
+    let Ok(node) = NodeId::from_bytes(caller.node) else {
         return refusal(IdCode::VerifierOverloaded);
     };
     let Ok(cluster) = dev_cluster(&node) else {
         return refusal(IdCode::VerifierOverloaded);
     };
-    // every generation is drawn from the feed's clock: above every earlier one, across restarts too (feed.rs)
-    let Ok(generation) = state.feed.lock().map(|mut f| f.draw(now)) else {
-        return refusal(IdCode::VerifierOverloaded);
+    // S4.17: the node's one device lineage (§3.10 key 3), the one the MK feed gate checks
+    let admission_id = device_lineage(&state.trust_domain, &caller.node, key_epoch);
+    // every generation is drawn from the feed's clock: above every earlier one, across restarts too (feed.rs). A node
+    // or lineage the feed revokes gets no new decision in that lineage (§3.10 key 3: a new lineage starts after
+    // revocation, here only through a new MK key epoch).
+    let generation = match state.feed.lock() {
+        Ok(f) if f.revokes_node(&caller.node, key_epoch, &admission_id) => {
+            return refusal(IdCode::AdmissionRevoked);
+        }
+        Ok(mut f) => f.draw(now),
+        Err(_) => return refusal(IdCode::VerifierOverloaded),
     };
     let d = AdmissionDecision {
         common: DecisionCommon {
@@ -927,13 +1038,7 @@ async fn submit_evidence(
         .signer
         .sign_device(&d, &(caller.node, Role::Agent), &(state.host, Role::Worker))
     {
-        Ok(decision) => {
-            // S4.17: the node's newest admission, which its MK session's feed read is judged against
-            if let Ok(mut m) = state.devices.lock() {
-                m.insert(caller.node, d);
-            }
-            Message::Decision(SubmitEvidenceResponse { decision })
-        }
+        Ok(decision) => Message::Decision(SubmitEvidenceResponse { decision }),
         Err(e) => refusal(e.code()),
     }
 }
@@ -1304,51 +1409,93 @@ mod tests {
         );
     }
 
-    /// S4.17, the admission an `MK` session's feed read is judged against (`mk_admitted`, the verifier's own state).
-    /// ALLOW: this member's current device decision for the node. DENY: no decision (never admitted), at or past its
-    /// `not_after`, and revoked by an entry of this member's feed (the node, then the device lineage); PRESERVE: another
-    /// node's entry revokes nothing here. No verifier route revokes a node or a device lineage yet, so the revoked case
-    /// is tested here, on the feed log the route reads. The allowlist is exactly the two feed reads.
+    /// S4.17 (XO ruling, 13 November 2026), the gate an `MK` session's feed read passes (`mk_associated`): the shared
+    /// association plus this member's feed, no per-member admission record. ALLOW: an associated node no entry
+    /// revokes, with no device decision at all. DENY: a node not in the association; an associated node revoked by a
+    /// `Node` entry (no epoch bound, and a bound above its key epoch); one revoked by a `DeviceDecision` entry naming
+    /// its device lineage. PRESERVE: another node's entry, a `Node` entry bounded at or below its epoch, and a lineage
+    /// entry for another key epoch revoke nothing here. No verifier route revokes a node or a device lineage yet, so
+    /// the revoked cases are tested here, on the feed log the route reads (the session-level non-associated DENY and the
+    /// ALLOW are in `tests/verifier_serve_e2e.rs`). The allowlist is exactly the two feed reads.
     #[test]
-    fn s4_17_an_mk_reads_the_feed_only_for_an_admitted_unrevoked_node() {
-        let (node, host) = ([0x21; 16], [0x11; 16]);
-        let (member, public, bytes) = device_decision(node, host, 5_000);
-        let d = current_device_decision(TD, member, &public, &bytes, &node, 1_000).unwrap();
+    fn s4_17_an_mk_reads_the_feed_only_for_an_associated_unrevoked_node() {
+        let (node, stranger) = ([0x21; 16], [0x31; 16]);
+        let epochs: HashMap<[u8; 16], u64> = [(node, 2)].into_iter().collect();
+        let lineage = device_lineage(TD, &node, 2);
+        // the lineage is one per (domain, node, epoch): stable, and new for another epoch, node or domain
+        assert_eq!(lineage, device_lineage(TD, &node, 2));
+        assert_ne!(lineage, device_lineage(TD, &node, 3));
+        assert_ne!(lineage, device_lineage(TD, &stranger, 2));
+        assert_ne!(lineage, device_lineage("dev-other", &node, 2));
         let entry = |subject: Subject, g: u64| RevocationEntry {
             id: [0x99; 16],
             subject,
             reason: REASON_SUPERSEDED,
             effective_generation: g,
             effective_from_ms: 2_000,
-            issued_by: member,
+            issued_by: [0x44; 16],
         };
-        let mut feed = FeedLog::new(TD, [0xC1; 16], 1_000);
-        assert!(mk_admitted(Some(&d), &feed, 4_999), "ALLOW");
-        assert!(!mk_admitted(None, &feed, 4_999), "never admitted");
-        assert!(!mk_admitted(Some(&d), &feed, 5_000), "expired");
-        let g = feed.draw(2_000);
-        feed.append(entry(
-            Subject::Node {
-                node_id: [0x31; 16],
-                below_key_epoch: None,
-            },
-            g,
-        ));
-        assert!(mk_admitted(Some(&d), &feed, 4_999), "another node's entry");
-        for subject in [
-            Subject::Node {
-                node_id: node,
-                below_key_epoch: None,
-            },
-            Subject::DeviceDecision {
-                admission_id: d.common.admission_id,
-                below_generation: d.common.generation + 1,
-            },
-        ] {
+        let with = |subject: Subject| {
             let mut f = FeedLog::new(TD, [0xC1; 16], 1_000);
             let g = f.draw(2_000);
-            f.append(entry(subject.clone(), g));
-            assert!(!mk_admitted(Some(&d), &f, 4_999), "revoked: {subject:?}");
+            f.append(entry(subject, g));
+            f
+        };
+        let empty = FeedLog::new(TD, [0xC1; 16], 1_000);
+        assert!(mk_associated(TD, &epochs, &empty, &node), "ALLOW");
+        assert!(
+            !mk_associated(TD, &epochs, &empty, &stranger),
+            "not associated"
+        );
+        for (subject, why) in [
+            (
+                Subject::Node {
+                    node_id: node,
+                    below_key_epoch: None,
+                },
+                "revoked by node",
+            ),
+            (
+                Subject::Node {
+                    node_id: node,
+                    below_key_epoch: Some(3),
+                },
+                "revoked by node below a higher epoch",
+            ),
+            (
+                Subject::DeviceDecision {
+                    admission_id: lineage,
+                    below_generation: 1,
+                },
+                "revoked by lineage",
+            ),
+        ] {
+            assert!(!mk_associated(TD, &epochs, &with(subject), &node), "{why}");
+        }
+        for (subject, why) in [
+            (
+                Subject::Node {
+                    node_id: stranger,
+                    below_key_epoch: None,
+                },
+                "another node's entry",
+            ),
+            (
+                Subject::Node {
+                    node_id: node,
+                    below_key_epoch: Some(2),
+                },
+                "a node entry at the current epoch",
+            ),
+            (
+                Subject::DeviceDecision {
+                    admission_id: device_lineage(TD, &node, 1),
+                    below_generation: u64::MAX,
+                },
+                "an earlier epoch's lineage",
+            ),
+        ] {
+            assert!(mk_associated(TD, &epochs, &with(subject), &node), "{why}");
         }
         let snap = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
         let watch = Message::WatchRevocations(WatchRevocationsRequest { from_generation: 0 });
@@ -1359,6 +1506,32 @@ mod tests {
             formats_supported: Vec::new(),
         });
         assert!(!mk_feed_method(&other));
+    }
+
+    /// S4.17 `--member-key`: ALLOW: an absent file is created 0600 and a restart reads the same key (so the same
+    /// member ID). DENY: a key file readable by group or others, and a symlink, are refused.
+    #[test]
+    fn s4_17_member_key_survives_a_restart_and_refuses_an_exposed_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("nvstx-member-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rng, p) = (SystemRandom::new(), dir.join("member.key"));
+        let first = load_member_key(&p, &rng).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let again = load_member_key(&p, &rng).unwrap();
+        assert_eq!(first.public_key().as_ref(), again.public_key().as_ref());
+        assert_eq!(
+            member_id_of(first.public_key().as_ref()),
+            member_id_of(again.public_key().as_ref())
+        );
+        let link = dir.join("link.key");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(load_member_key(&link, &rng).is_err(), "a symlink");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(load_member_key(&p, &rng).is_err(), "group-readable");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
