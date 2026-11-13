@@ -122,7 +122,7 @@ impl ProviderHello {
             software_digest: self.software_digest,
             purposes: self.purposes.clone(),
             last_revocation_seq: 0,
-            // SEAM-15 OD-KEY-04 (a): a service-wide provider has no lb ingress purpose
+            // SEAM-15 OD-KEY-04: ruling (a), a service-wide provider has no lb ingress purpose
             lb_ingress: Vec::new(),
         }
     }
