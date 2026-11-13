@@ -54,6 +54,7 @@ fn record() -> BucketRecord {
         bucket_policy_generation: 7,
         state: BucketState::Active as i32,
         context: ctx(BUCKET, 5, 2, PROFILE).to_cbe_vec(),
+        folders_ever: false,
         provider_attachment: Vec::new(),
     }
 }

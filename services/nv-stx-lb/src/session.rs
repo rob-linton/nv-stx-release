@@ -45,8 +45,8 @@ use nv_stx_net::proc_ids;
 use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
-    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, END_STREAM, FrameHeader, FrameType,
-    HARD_MAX_FRAME_BODY, HEADER_LEN,
+    self, DecodeLimits, Disposition, END_STREAM, FrameHeader, FrameType, HARD_MAX_FRAME_BODY,
+    HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Negotiated, Transport, ValidHelloAck};
 use nv_stx_rpc::machine::{Action, Session, SessionConfig, session_error_for};
@@ -1226,12 +1226,15 @@ pub(crate) enum SessionKind {
 
 impl SessionKind {
     /// The lb's `max_frame_body` offer: the hard cap on an exec session, so a 10,000-part CompleteMultipartUpload fits
-    /// in one REQUEST (SEAM-08 §3.3, clarified in place at 1.0, 7 November 2026); 64 KiB on a META-only session, which
-    /// never carries one.
+    /// in one REQUEST (SEAM-08 §3.3, clarified in place at 1.0, 7 November 2026); on a META-only session, which never
+    /// carries one, (S4.7) `nv_stx_rpc::exec::POLICY_STATE_BODY_MAX` (128 KiB), so a `PolicyStateAnswer` carrying a
+    /// 60 KiB folder descriptor fits one frame; every other frame on it stays within 64 KiB (the machine holds each
+    /// RESPONSE to its stream's `exec::response_body_max` from the header, and every other frame to
+    /// `body_within_bound`).
     fn max_frame_body(self) -> u32 {
         match self {
             SessionKind::Exec => HARD_MAX_FRAME_BODY,
-            SessionKind::Meta => DEFAULT_MAX_FRAME_BODY,
+            SessionKind::Meta => nv_stx_rpc::exec::POLICY_STATE_BODY_MAX,
         }
     }
 }
@@ -1985,6 +1988,39 @@ impl core::fmt::Debug for ExecPeer {
             .field("hop", &self.hop)
             .field("relay", &self.relay.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+// D503 (the bed's pipeline tests): a second node's session peer in a two-node pool
+#[cfg(all(test, feature = "bed-file-identity", feature = "provider-cp-021"))]
+impl ExecPeer {
+    /// This peer's facts as storage instance `instance` would present them, with a fresh capability key of its own and
+    /// no relay pool: the peer of another node's session.
+    #[allow(clippy::expect_used, reason = "test harness")]
+    pub(crate) fn twin(&self, instance: InstanceRef) -> ExecPeer {
+        let ours = CapKeyShare::generate().expect("harness: a share");
+        let theirs = CapKeyShare::generate().expect("harness: a share");
+        let cap_key = SessionCapKey::derive_uds(
+            ours,
+            &theirs.public_share(),
+            &[0x31; 32],
+            &[0x32; 32],
+            self.cap_key.key_id().wrapping_add(1),
+        )
+        .expect("harness: a capability key");
+        ExecPeer {
+            cap_key,
+            permit_key: self.permit_key.clone(),
+            storage: StorageFacts {
+                instance,
+                ..self.storage
+            },
+            own: self.own,
+            own_admission: self.own_admission,
+            hop: self.hop,
+            relay: None,
+            early_windows: self.early_windows,
+        }
     }
 }
 

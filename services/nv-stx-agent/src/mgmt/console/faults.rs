@@ -200,6 +200,23 @@ impl FaultRegistry {
         }
     }
 
+    /// Drops every entry the development session `dev_session` armed (`dev.workspace.reset|reseed`); the number
+    /// dropped. Other sessions' entries stay.
+    pub(crate) fn clear_session(&self, dev_session: [u8; 16]) -> usize {
+        #[cfg(feature = "dev-failpoints")]
+        {
+            let mut g = self.lock();
+            let before = g.entries.len();
+            g.entries.retain(|k, _| k.dev_session != dev_session);
+            before - g.entries.len()
+        }
+        #[cfg(not(feature = "dev-failpoints"))]
+        {
+            let _ = dev_session;
+            0
+        }
+    }
+
     /// The live entries at `now`.
     #[cfg(test)]
     pub(crate) fn len(&self, now: Instant) -> usize {

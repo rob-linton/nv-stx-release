@@ -716,6 +716,16 @@ pub(crate) async fn product_prestart(
             // P3b-2 S5: the exec server's instance and service, both 78 before the dial
             #[cfg(feature = "data-path")]
             let (instance, service, digest) = product_exec_inputs(&start)?;
+            // WP-M0-20 task 4c: with `[kms]`, storage's key provider over the colocated data-KMS (78 only for its own
+            // inputs, never the KMS's state). No namespace list is read here, so no start probe: the first namespace
+            // used opens its session
+            #[cfg(feature = "data-path")]
+            let keys = match &cfg.kms {
+                None => nv_stx_kms_client::KeyProviderHandle::Absent,
+                Some(k) => crate::kms::at_start(k, &start.identity, instance, None)
+                    .await
+                    .map_err(product_refused)?,
+            };
             let adapter = crate::product_meta::build(
                 cfg,
                 id,
@@ -750,6 +760,7 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
+                crate::scc_metadata::start(&authority, &start.catalog, &own, service); // KMS 2e (ii-a1)
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -763,6 +774,7 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster())
+                .with_keys(keys)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -783,6 +795,8 @@ pub(crate) async fn product_prestart(
                 if let Some(ack) = &bench {
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
+                    // q79 slice 3: multi-record one-sync, off unless the product key turns it on
+                    ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -891,6 +905,9 @@ async fn start_and_serve(
     #[cfg(feature = "bed-config-source")]
     if let Some(ack) = &bench {
         ack.set_group_publication(cfg.object_meta_group_publication);
+        // E5b tail run: the bed's publication hold file, absent unless the bed sets it
+        ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
+        ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
@@ -1019,6 +1036,31 @@ async fn start_and_serve(
         }
         None => None,
     };
+    // WP-M0-20 task 4c: with `[kms]` (and the exec server it serves), storage's key provider over the colocated
+    // data-KMS, built before any pool or socket file is written and probed once for one namespace this node is assigned
+    // (else the first the bed source lists); its HELLO's node mode is storage's verified decision's, not the pilot
+    // constant above; an unreachable or refusing KMS never refuses the start (SEAM-15 §3.17)
+    #[cfg(feature = "bed-config-source")]
+    let bed_keys = match (&cfg.kms, &bed, bed_instance) {
+        (Some(k), Some(b), Some(instance)) => {
+            let source = b.source.source();
+            let probe = nv_stx_types::id::NodeId::from_bytes(b.own_node)
+                .ok()
+                .and_then(|n| source.assigned_namespaces(&n).into_iter().next())
+                .or_else(|| source.namespaces().into_iter().next());
+            crate::kms::at_start(k, &ident, instance, probe)
+                .await
+                .map_err(StartError::Config)?
+        }
+        (Some(_), _, _) => {
+            tracing::warn!(
+                "storage: [kms] is configured, but this start builds no exec server (no bed metadata source); no key \
+                 provider is used"
+            );
+            nv_stx_kms_client::KeyProviderHandle::Absent
+        }
+        (None, _, _) => nv_stx_kms_client::KeyProviderHandle::Absent,
+    };
     // S4.2 (h) review M1 option (b) (XO GO, 9 November 2026): the built-in index consumers' start. With a field's
     // switch off, this node publishes without that field's events, so its definitions in every bucket of the
     // namespaces this node serves go back to Building once, before anything is served; a failure, a timeout or more
@@ -1124,7 +1166,9 @@ async fn start_and_serve(
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,
-            ));
+            ))
+            // WP-M0-20 task 4c: `[kms]`'s provider (Absent without it), before the derived sink copies it
+            .with_keys(bed_keys);
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());

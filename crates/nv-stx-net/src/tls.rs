@@ -383,6 +383,55 @@ pub fn service_server_config(
     Ok(cfg)
 }
 
+/// The `tls.mgmt` configuration of `agent.mgmt` with the SEAM-13 §3.13.1 service-client sub-profile: everything
+/// [`server_config`] builds for `tls.mgmt` (node identity, TLS 1.3, ALPN required, no early data, no resumption, no
+/// key log), plus `clients`, the verifier of an OPTIONAL client certificate (a service caller's `svc` leaf, for
+/// example CP-023's `plugin-worker/q/cp-023` on the KMS relay route, SEAM-17 §3.21.3). Human callers keep connecting
+/// without one and authenticate with sessions; the route, not the TLS layer, decides which caller it accepts.
+///
+/// # Errors
+/// [`TlsConfigError::IdentityMismatch`] for [`ServerIdentity::Endpoints`]; [`TlsConfigError::Tls`] for a verifier that
+/// makes a client certificate mandatory (it would lock administrators out) or a configuration rustls refuses.
+pub fn mgmt_server_config(
+    identity: ServerIdentity,
+    clients: Arc<dyn ClientCertVerifier>,
+) -> Result<ServerConfig, TlsConfigError> {
+    let ServerIdentity::Node(source) = identity else {
+        return Err(TlsConfigError::IdentityMismatch(TlsPolicyId::Mgmt));
+    };
+    if clients.client_auth_mandatory() {
+        return Err(TlsConfigError::Tls(rustls::Error::General(
+            "tls.mgmt takes an optional client certificate only".into(),
+        )));
+    }
+    mgmt_config(source, Some(clients))
+}
+
+fn mgmt_config(
+    source: Arc<dyn NodeCertSource>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+) -> Result<ServerConfig, TlsConfigError> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(provider(MGMT_KX_GROUPS)))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsConfigError::Tls)?;
+    let builder = match clients {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    };
+    let mut cfg = builder.with_cert_resolver(Arc::new(NodeIdentity {
+        source,
+        alpn: &MGMT_ALPN,
+    }));
+    cfg.alpn_protocols = MGMT_ALPN.iter().map(|p| p.to_vec()).collect();
+    // SEAM-12 INV-NET-06: 0-RTT is refused on every listener.
+    cfg.max_early_data_size = 0;
+    // SEAM-12 INV-NET-38: tls.mgmt has no resumption: no TLS 1.3 tickets and no stateful session cache.
+    cfg.send_tls13_tickets = 0;
+    cfg.session_storage = Arc::new(NoServerSessionStorage {});
+    cfg.key_log = Arc::new(NoKeyLog);
+    Ok(cfg)
+}
+
 fn console_config(
     source: Arc<dyn NodeCertSource>,
     clients: Option<Arc<dyn ClientCertVerifier>>,
@@ -417,8 +466,8 @@ fn console_config(
 /// * no early data (`max_early_data_size = 0`, INV-NET-06);
 /// * no resumption: no tickets and no session cache (owner ruling, 3 November 2026: management traffic gains nothing,
 ///   and a ticket would outlive a revocation);
-/// * no client certificate (human callers use sessions; the SEAM-13 §3.13.1 service-client sub-profile comes with the
-///   `agent.mgmt` listener);
+/// * no client certificate (human callers use sessions; the SEAM-13 §3.13.1 service-client sub-profile, an optional
+///   client certificate, is [`mgmt_server_config`]);
 /// * no key log.
 ///
 /// `tls.s3` (with [`ServerIdentity::Endpoints`]):
@@ -448,24 +497,7 @@ pub fn server_config(
     identity: ServerIdentity,
 ) -> Result<ServerConfig, TlsConfigError> {
     match (policy, identity) {
-        (TlsPolicyId::Mgmt, ServerIdentity::Node(source)) => {
-            let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider(MGMT_KX_GROUPS)))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(TlsConfigError::Tls)?
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(NodeIdentity {
-                    source,
-                    alpn: &MGMT_ALPN,
-                }));
-            cfg.alpn_protocols = MGMT_ALPN.iter().map(|p| p.to_vec()).collect();
-            // SEAM-12 INV-NET-06: 0-RTT is refused on every listener.
-            cfg.max_early_data_size = 0;
-            // SEAM-12 INV-NET-38: tls.mgmt has no resumption: no TLS 1.3 tickets and no stateful session cache.
-            cfg.send_tls13_tickets = 0;
-            cfg.session_storage = Arc::new(NoServerSessionStorage {});
-            cfg.key_log = Arc::new(NoKeyLog);
-            Ok(cfg)
-        }
+        (TlsPolicyId::Mgmt, ServerIdentity::Node(source)) => mgmt_config(source, None),
         (TlsPolicyId::S3, ServerIdentity::Endpoints(resolver)) => {
             let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider(S3_KX_GROUPS)))
                 .with_protocol_versions(&[&rustls::version::TLS13])
@@ -826,6 +858,41 @@ mod tests {
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
             vec![SignatureScheme::ECDSA_NISTP256_SHA256]
         }
+    }
+
+    /// CT-NET-47 (unit part): the `tls.mgmt` builder with the SEAM-13 §3.13.1 service-client sub-profile keeps the
+    /// row (no early data, no tickets, no stateless tickets, no session cache, the mgmt ALPN and groups) and takes an
+    /// optional client certificate. DENY: a mandatory verifier (administrators connect without a certificate) and the
+    /// endpoint shape. PRESERVE: the plain `server_config(tls.mgmt)` still builds.
+    #[test]
+    fn ct_net_47_mgmt_server_config_with_optional_service_clients() {
+        let node = || ServerIdentity::Node(Arc::new(One(Some(ck()))));
+        let cfg = mgmt_server_config(node(), Arc::new(StubClients { mandatory: false })).unwrap();
+        assert_eq!(cfg.max_early_data_size, 0, "INV-NET-06");
+        assert_eq!(cfg.send_tls13_tickets, 0, "no tickets");
+        assert!(!cfg.ticketer.enabled(), "no stateless tickets");
+        assert!(!cfg.session_storage.can_cache(), "no stateful cache");
+        assert_eq!(cfg.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert_eq!(
+            groups(&cfg),
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1
+            ]
+        );
+        assert!(matches!(
+            mgmt_server_config(node(), Arc::new(StubClients { mandatory: true })),
+            Err(TlsConfigError::Tls(_))
+        ));
+        assert!(matches!(
+            mgmt_server_config(
+                ServerIdentity::Endpoints(Arc::new(Any)),
+                Arc::new(StubClients { mandatory: false })
+            ),
+            Err(TlsConfigError::IdentityMismatch(TlsPolicyId::Mgmt))
+        ));
+        assert!(server_config(TlsPolicyId::Mgmt, node()).is_ok());
     }
 
     static NVID: [&[u8]; 1] = [b"nvid/1"];

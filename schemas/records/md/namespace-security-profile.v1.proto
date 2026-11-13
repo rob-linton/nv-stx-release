@@ -1,0 +1,86 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body for SEAM-02 §3.9 `namespace-security-profile.v1`: NamespaceSecurityProfile `0xC0`
+// (`schema_id` 0x032D, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by `profile_version:u64`.
+//
+// KMS slice 2e (XO ruling (B), 13 November 2026) writes a PARTIAL v1: only the fields a namespace's default bucket
+// encryption needs (SEAM-07 OD-S3-28 (a)). Owner conditions (nv-stx, SEAM-02; nv-stx5, SEAM-03):
+// - the field numbers below are the FINAL numbers of the full v1 (SEAM-02 §3.9 table order); every field 2e does not
+//   write is reserved BY NUMBER, so the full profile is a pure addition and schema_id 0x032D never means two layouts;
+// - no reader defaults an absent field: an absent `defaults.encryption` message is explicit `none` (SEAM-02 §3.9), and
+//   every other absent field is "profile incomplete" for any reader that needs it;
+// - versions are append-only: a change writes `profile_version` + 1 insert-if-absent and never rewrites a version;
+//   `profile_version` equals the key's.
+// Ownership (tenant, namespace) is in the §3.5 value header, never in the body (INV-MD-05). Field numbers are never
+// reused.
+//
+// Field numbers of the full v1 (SEAM-02 §3.9 order):
+//   NamespaceSecurityProfile   1 schema            reserved (full v1)
+//                              2 profile_id        reserved (full v1)
+//                              3 profile_version   2e
+//                              4 base_profile      reserved (full v1)
+//                              5 owner             reserved (full v1)
+//                              6 trust_class       reserved (full v1)
+//                              7 policy_generation reserved (full v1)
+//                              8 admitted_hardware reserved (full v1)
+//                              9 algorithms        reserved (full v1)
+//                             10 transport         reserved (full v1)
+//                             11 providers         reserved (full v1)
+//                             12 defaults          2e (encryption only)
+//                             13 key_profiles      reserved (full v1)
+//                             14 required          reserved (full v1)
+//                             15 extensions        reserved (full v1)
+//   NamespaceDefaults          1 encryption        2e
+//                              2 compression       reserved (full v1)
+//                              3 dedup             reserved (full v1)
+//   EncryptionDefault          1 kind ... 8 security_domain_id, all 2e (below)
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x032D, family 0xC0.
+message NamespaceSecurityProfile {
+  reserved 1, 2;
+  uint64 profile_version = 3;     // SEAM-02 ProfileVersion, >= 1; equal to the key's profile_version
+  reserved 4 to 11;
+  NamespaceDefaults defaults = 12; // required
+  reserved 13 to 15;
+}
+
+message NamespaceDefaults {
+  EncryptionDefault encryption = 1; // absent = explicit `none` (SEAM-02 §3.9); present = exactly as its kind says
+  reserved 2, 3;
+}
+
+// SEAM-02 EncryptionDefault, plus the security domain the namespace registered with its key authority (KmsAdmin 0x0201,
+// SEAM-22 §3.19) beside the selection: SEAM-02 treats the domain as context, not profile content
+// (`BucketEncryptionProfile::create` takes it separately), so it is not a SEAM-02 field (nv-stx, 13 November 2026).
+message EncryptionDefault {
+  uint32 kind = 1;                // 1 none, 2 selected; 0 and every other value refused (never read as none)
+  // selected only (all empty / zero when kind is 1; fields 2, 3, 4, 7 and 8 required when kind is 2):
+  ProviderRef provider = 2;       // SEAM-02 ProviderRef
+  uint32 suite_code = 3;          // a payload suite ReprTag code; 2e admits 0x0202 aes-256-gcm only
+  uint32 suite_version = 4;       // its version, <= 0xFFFF
+  bytes settings = 5;             // the provider's canonical non-secret settings, <= 65,535 bytes, may be empty
+  bytes settings_digest = 6;      // sha256 of `settings`, 32 B
+  KeyAuthorityRef key_authority = 7; // SEAM-02 KeyAuthorityRef
+  bytes security_domain_id = 8;   // SecurityDomainId (SEAM-02 0x000C), 16 B, never all-zero
+}
+
+message ProviderRef {
+  bytes package = 1;              // PackageId (SEAM-16 0x0040), 16 B, never all-zero
+  bytes release = 2;              // ReleaseId (SEAM-16 0x0041), 16 B, never all-zero
+  bytes release_digest = 3;       // the release's artifact digest, 32 B, never all-zero
+}
+
+message KeyAuthorityRef {
+  bytes authority = 1;            // KeyAuthorityId (SEAM-22 0x0062), 16 B, never all-zero
+  ProfileRef custody = 2;         // required
+  ProfileRef transport = 3;       // required
+}
+
+message ProfileRef {
+  string id = 1;                  // SEAM-02 ProfileId, [a-z0-9-]{1,63}
+  uint32 version = 2;             // <= 0xFFFF
+}

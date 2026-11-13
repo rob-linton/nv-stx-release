@@ -109,15 +109,15 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "implemented-unqualified",
-      "operations": ["search.query", "namespaces.buckets.metadata_indexes.list"],
-      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "search_forwards_the_session_principal_and_renders_the_page", "search_refuses_before_the_broker_and_passes_its_concealed_404_through", "search_without_a_reachable_broker_is_503", "authz_deny_and_allow_list_bucket_through_the_principal", "tenancy_deny_and_allow_another_namespace_or_bucket_is_concealed", "md_broker_wire_golden", "index_list_forwards_the_session_principal_and_renders_the_list", "index_list_refuses_before_the_broker_and_passes_its_concealed_404_through", "index_list_answers_503_without_a_broker_or_for_an_answer_of_the_wrong_kind", "the_owner_sees_the_builtin_index_building_then_ready", "authz_and_tenancy_deny_index_lists_as_an_absent_bucket", "a_bucket_without_a_definition_lists_no_index", "the_index_list_verb_parses_sends_its_target_and_renders_its_table"],
+      "operations": ["search.query", "namespaces.buckets.metadata_indexes.list", "namespaces.buckets.version_counts.get"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "search_forwards_the_session_principal_and_renders_the_page", "search_refuses_before_the_broker_and_passes_its_concealed_404_through", "search_without_a_reachable_broker_is_503", "authz_deny_and_allow_list_bucket_through_the_principal", "tenancy_deny_and_allow_another_namespace_or_bucket_is_concealed", "md_broker_wire_golden", "index_list_forwards_the_session_principal_and_renders_the_list", "index_list_refuses_before_the_broker_and_passes_its_concealed_404_through", "index_list_answers_503_without_a_broker_or_for_an_answer_of_the_wrong_kind", "the_owner_sees_the_builtin_index_building_then_ready", "authz_and_tenancy_deny_index_lists_as_an_absent_bucket", "a_bucket_without_a_definition_lists_no_index", "the_index_list_verb_parses_sends_its_target_and_renders_its_table", "version_counts_forward_the_session_principal_and_render_the_counts", "version_counts_refuse_before_the_broker_and_pass_its_concealed_404_through", "version_counts_answer_503_without_a_broker_or_for_an_answer_of_the_wrong_kind", "authz_deny_and_allow_counts_need_list_bucket_versions_on_the_bucket", "tenancy_deny_and_allow_another_namespace_or_bucket_is_concealed_and_never_counted", "the_bucket_versions_verb_parses_sends_its_target_and_renders_its_table"],
       "owner": {
         "seam": "SEAM-03",
         "provider": null
       },
       "requirement_refs": ["COV API-B09", "SEAM-03 §3.11", "SEAM-03 OD-MD-09"],
-      "cli_commands": ["nv-stxctl search", "nv-stxctl index list"],
-      "notes": "POST /v1/search (search.query, S4.2 slice c), v1: one bucket, a key-prefix filter, one page in key order with a hex cursor. The agent forwards the session's principal to the CP-019 broker over storage.broker.local (SEAM-12 0x0026, bed builds only so far); the broker admits the selected namespace only through that principal's Active membership homed in its tenant, then s3:ListBucket through the namespace's evaluator. Deny: no session 401, the restricted claim session 403, a malformed body 400, another namespace, another tenant's bucket or a bucket the principal may not list the one concealed 404; allow: the bucket owner's page. No broker reachable is 503. GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id= (namespaces.buckets.metadata_indexes.list, ADMIN B/metadata-indexes, S4.2 slice g): the bucket's built-in content_type index status (field, state, definition generation, required, watermark), the bucket read by ID under the namespace and admitted exactly as the search with the same concealed 404 (a foreign, absent, stale or unlisted ID alike); an empty list when the namespace has the index off. Planned: user-defined indexes, backfill position, counts, facets, explain."
+      "cli_commands": ["nv-stxctl search", "nv-stxctl index list", "nv-stxctl bucket versions"],
+      "notes": "POST /v1/search (search.query, S4.2 slice c), v1: one bucket, a key-prefix filter, one page in key order with a hex cursor. The agent forwards the session's principal to the CP-019 broker over storage.broker.local (SEAM-12 0x0026, bed builds only so far); the broker admits the selected namespace only through that principal's Active membership homed in its tenant, then s3:ListBucket through the namespace's evaluator. Deny: no session 401, the restricted claim session 403, a malformed body 400, another namespace, another tenant's bucket or a bucket the principal may not list the one concealed 404; allow: the bucket owner's page. No broker reachable is 503. GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id= (namespaces.buckets.metadata_indexes.list, ADMIN B/metadata-indexes, S4.2 slice g): the bucket's built-in content_type index status (field, state, definition generation, required, watermark), the bucket read by ID under the namespace and admitted exactly as the search with the same concealed 404 (a foreign, absent, stale or unlisted ID alike); an empty list when the namespace has the index off. GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts?tenant_id= (namespaces.buckets.version_counts.get, S4.2 C2): the bucket's whole version and delete-marker counts (SEAM-03 §3.7 count_bucket_versions) at one fresh timestamp under a namespace snapshot lease the broker registers and releases, admitted as the index list but for s3:ListBucketVersions, with the same concealed 404. Planned: user-defined indexes, backfill position, counts, facets, explain."
     },
     {
       "feature_id": "API-B10",
@@ -164,9 +164,9 @@
       "title": "KMS/HSM custody and lifecycle",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
+      "state": "implemented-unqualified",
+      "operations": ["system.kms.admin_requests.create"],
+      "tests": ["ct_mgt_68_kms_relay_allow_cp023_relays_unchanged", "ct_mgt_68_kms_relay_deny_other_callers_before_the_body", "binary_agent_relay_carries_the_request_and_the_result_unchanged"],
       "requirement_refs": ["COV API-B14"]
     },
     {
@@ -462,7 +462,8 @@
       "state": "implemented-unqualified",
       "operations": [
         "dev.sessions.create", "dev.sessions.list", "dev.sessions.get", "dev.sessions.start", "dev.sessions.stop",
-        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
+        "dev.sessions.reset", "dev.sessions.reseed", "dev.sessions.readiness.get",
+        "dev.sessions.cards.capabilities.get", "dev.sessions.cards.state.get",
         "dev.sessions.os_actions.create", "dev.sessions.os_actions.list", "dev.sessions.builds.create",
         "dev.sessions.builds.list", "dev.sessions.builds.get", "dev.sessions.builds.cancel",
         "dev.sessions.artifacts.create", "dev.sessions.artifacts.list", "dev.sessions.artifacts.get",

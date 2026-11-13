@@ -87,6 +87,7 @@ fn seed_bucket_lock(
         state: state as i32,
         context: b.to_cbe_vec(),
         provider_attachment: field64,
+        folders_ever: false,
     };
     let k = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
@@ -163,6 +164,7 @@ fn part_alg(
     block_on(commit_part(
         md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: part,
@@ -426,6 +428,7 @@ fn every_part_directory_entry_commits_with_its_owner() {
     let o = block_on(commit_part(
         &md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: 1,
@@ -565,7 +568,7 @@ const ETAG_E1: &[u8] = b"\"4662bdea8654776d486072ff7074945e-1\"";
 
 /// Commits part `n` from a one-record candidate of `len` bytes, generation `g` (manifest `g + 0x60`), commit `c`,
 /// whose stored ETag is `etag`.
-fn part_with(
+pub(crate) fn part_with(
     md: &Mem,
     ctx: &RequestContext,
     n: u16,
@@ -592,6 +595,7 @@ fn part_with_sum(
     block_on(commit_part(
         md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: n,
@@ -1458,6 +1462,7 @@ fn thirty_two_concurrent_parts_of_one_upload_each_commit_in_one_attempt() {
         let out = block_on(commit_part(
             &md,
             &PartCommitRequest {
+                leaves: &[],
                 staged: &staged,
                 upload_id: upload_id(),
                 part_number: u16::from(n),
@@ -2667,7 +2672,7 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
 }
 
 /// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
-fn part_at(
+pub(crate) fn part_at(
     md: &Mem,
     ctx: &RequestContext,
     n: u16,
@@ -2681,6 +2686,7 @@ fn part_at(
     block_on(commit_part_ordered(
         md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: n,
@@ -2786,6 +2792,7 @@ fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
     let mut late = case.req(&ctx);
     late.committed_at_ns = 1_762_000_000_000_000_900;
     let req = |staged| PartCommitRequest {
+        leaves: &[],
         staged,
         upload_id: upload_id(),
         part_number: 1,
@@ -2991,3 +2998,7 @@ fn s625_a_superseded_ordered_complete_writes_no_record() {
     );
     assert!(complete_records(&md, &ctx).is_empty());
 }
+
+// q79 C7: parts over 16 records (leaf pages under an Interior root)
+#[path = "multipart_c7_tests.rs"]
+pub(crate) mod c7;

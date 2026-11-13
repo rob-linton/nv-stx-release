@@ -8,7 +8,8 @@
 //! 2. Both buckets resolve inside the request's own namespace (the SNI binding's): a source in another namespace is
 //!    never named, so it is not found (SEAM-07 INV-S3-16, "No native cross-namespace copy").
 //! 3. Two decisions: `s3:GetObject` on the source key, `s3:PutObject` on the destination key, each read, decided and
-//!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities.
+//!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities. (S4.7) The source
+//!    decision carries the folder ACL layer as a GetObject's does; its deny refuses the copy before anything moves.
 //! 4. The source's current version is resolved (C2), its bytes read under an `ObjectRead` token for that generation.
 //! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
 //!    the permit over the bytes read (their MD5 and SHA-256).
@@ -27,7 +28,7 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_kernel::ids;
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::LbReadPlan;
+use nv_stx_metadata::lb_adapter::{FolderChain, LbReadPlan};
 use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -58,6 +59,19 @@ use super::{Pipeline, Stage};
 
 /// The largest source a pilot copy gathers whole (the GET's former whole-object bound; a GET now streams).
 pub(crate) const COPY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// q79 C7 (nv-stx's SEAM-05 ruling Q5, 13 November 2026): the largest UploadPartCopy, one manifest page of records (16
+/// records of the storage engine's 4 MiB). A larger part copy stays an explicit `ERR_UNSUPPORTED` (`501`) before any
+/// transfer, never a part staged as leaf pages, until a slice of its own carries copied parts over one page.
+pub(crate) const PART_COPY_LIMIT: u64 = 16 * 4 * 1024 * 1024;
+
+/// Whether an UploadPartCopy of `len` bytes is within the pilot's limits ([`COPY_LIMIT`], [`PART_COPY_LIMIT`]).
+pub(crate) const fn part_copy_fits(len: u64) -> bool {
+    len <= PART_COPY_LIMIT
+}
+
+// the part limit is the tighter one, so a part within it is within the gathering limit too
+const _: () = assert!(PART_COPY_LIMIT <= COPY_LIMIT);
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
@@ -114,6 +128,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         bucket: &[u8],
         key: &[u8],
     ) -> Result<Side, Failed> {
+        // S4.7 (SEAM-14 §3.10 L3; pilot HIGH): the source side is a read of the source key, so the folder ACL layer
+        // (FILE_READ_DATA) applies to it as to a GetObject, with the source key's own chain and nearest descriptor
+        // under the same fail-closed rules; a Windows deny refuses the whole copy before anything is read or written.
+        // The destination write (PutObject, UploadPart) has no Windows layer
+        let read_side = op == S3OperationId::GetObject;
+        let (chain, too_long) = if read_side {
+            authz::folder_chain_of(key)
+        } else {
+            (FolderChain::default(), false)
+        };
         let parts = authz::DecideParts {
             endpoint: c.endpoint,
             cluster: self.cluster,
@@ -124,10 +148,19 @@ impl<C: MonotonicClock> Pipeline<C> {
             restriction: c.restriction,
             version_selected: false,
             bypass_requested: false,
+            windows: read_side.then_some(authz::WindowsInputs {
+                chain: &chain,
+                too_long,
+                // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
+                lower_ms: u64::try_from(c.now.lower().as_millis()).unwrap_or(0),
+                upper_ms: u64::try_from(c.now.upper().as_millis()).unwrap_or(0),
+            }),
         };
         // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace
         let decided =
-            match authz::read_policy_state(&self.meta, c.header, c.ev, bucket, Some(key)).await {
+            match authz::read_policy_state(&self.meta, c.header, c.ev, bucket, Some(key), &chain)
+                .await
+            {
                 Ok(answer) => authz::decide(&parts, &answer),
                 Err(code) => Err(code),
             }
@@ -255,8 +288,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 ));
             }
         };
-        // the pilot gathers the part whole: one over the limit is 501 (S3's own part limit, 5 GiB, is above it)
-        if end.saturating_sub(first) > COPY_LIMIT {
+        // the pilot gathers the part whole: one over the limit is 501 (S3's own part limit, 5 GiB, is above it); q79 C7:
+        // a part copy over one page of records stays 501 (nv-stx's ruling Q5)
+        if !part_copy_fits(end.saturating_sub(first)) {
             return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
         }
         let Some(pool) = self.exec.as_ref() else {
@@ -773,5 +807,21 @@ mod m1_tests {
             2,
             "CopyObject and UploadPartCopy both render the head's time"
         );
+    }
+}
+
+#[cfg(test)]
+mod q79_c7_part_copy {
+    use super::{PART_COPY_LIMIT, part_copy_fits};
+
+    /// q79 C7 DENY (nv-stx's ruling Q5): an UploadPartCopy over one page of records (16 x 4 MiB) is refused before any
+    /// transfer, now that UploadPart itself takes parts over 16 records; one page exactly still copies.
+    #[test]
+    fn a_part_copy_over_one_page_of_records_stays_refused() {
+        assert_eq!(PART_COPY_LIMIT, 64 << 20);
+        assert!(part_copy_fits(64 << 20));
+        assert!(part_copy_fits(1));
+        assert!(!part_copy_fits((64 << 20) + 1));
+        assert!(!part_copy_fits(256 << 20));
     }
 }
