@@ -446,7 +446,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             None
         }
     };
-    // SEAM-17 §3.18.6 (S2.13): a dev-failpoints build's host journal consults the development-mode state's armed
+    // Per SEAM-17 §3.18.6 (S2.13): a dev-failpoints build's host journal consults the development-mode state's armed
     // failpoints at its two mgt.journal.* points; a build without the feature has no such points at all
     #[cfg(feature = "dev-failpoints")]
     if let Some(dm) = devmode.as_ref() {

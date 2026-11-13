@@ -211,7 +211,7 @@ fn arm_checked(
     {
         return Err(con::CON_MODE_EPOCH_STALE);
     }
-    // SEAM-17 §3.18.6: the failpoint must exist in this build's registry, and its site must apply the action
+    // Per SEAM-17 §3.18.6: the failpoint must exist in this build's registry, and its site must apply the action
     let point = FAILPOINTS
         .iter()
         .find(|p| p.name == fault.failpoint)

@@ -1543,7 +1543,7 @@ impl Store {
                 .and_then(|()| Err(io::Error::other("failpoint: EIO on the batch's fdatasync")))
         } else {
             seg.file.write_all(&bytes).and_then(|()| {
-                // SEAM-17 §3.18.6 (S2.13): `mgt.journal.after_append_before_fsync`, compiled only with
+                // Per SEAM-17 §3.18.6 (S2.13): `mgt.journal.after_append_before_fsync`, compiled only with
                 // `dev-failpoints`; an injected error is a failed fdatasync (the batch's outcome unknown, read-only)
                 #[cfg(feature = "dev-failpoints")]
                 crate::mgmt::console::faults::journal_point(
@@ -1569,7 +1569,7 @@ impl Store {
         self.announced = announced_after(&frames, &self.node_id, self.announced);
         self.frames.extend(frames);
         self.observe();
-        // SEAM-17 §3.18.6 (S2.13): `mgt.journal.after_persist_before_reply`, compiled only with `dev-failpoints`. The
+        // Per SEAM-17 §3.18.6 (S2.13): `mgt.journal.after_persist_before_reply`, compiled only with `dev-failpoints`. The
         // batch is durable and committed here; an injected error is the lost reply of a durable write: `Io`, outcome
         // unknown, and the store read-only from here on, as every `Io` leaves it (the caller reconciles by identity)
         #[cfg(feature = "dev-failpoints")]

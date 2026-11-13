@@ -2311,7 +2311,7 @@ pub(crate) async fn create_fault(
             if !permits(x, OP_FAULTS) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
-            // SEAM-17 §3.18.6: the target "must be owned by the session", a card its start pinned
+            // Per SEAM-17 §3.18.6: the target "must be owned by the session", a card its start pinned
             let Some(epoch) = pinned_epoch(x, &card) else {
                 return Err(con::CON_TARGET_MISMATCH);
             };
