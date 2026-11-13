@@ -101,15 +101,17 @@ def idem_body(fp=FP, digest=DIGEST, akd=b""):
 
 
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
-            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None):
-    """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent)."""
+            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0):
+    """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
+    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted)."""
     return (f_bytes(1, rid) + f_bytes(2, op)
             + (b"" if authority is None else f_msg(3, authority))
             + (b"" if principal is None else f_msg(4, principal))
             + extra + b"".join(scope(k, i) for k, i in chain)
             + f_opt_varint(8, if_match)
             + (b"" if idem is None else f_msg(9, idem))
-            + f_bytes(10, body) + f_varint(11, deadline))
+            + f_bytes(10, body) + f_varint(11, deadline)
+            + f_varint(14, psg))
 
 
 CALLER = dict(authority=authority_body(), principal=principal_body(), idem=idem_body())
@@ -192,6 +194,9 @@ CASES = [
     ("req-idem-actor-key-digest", "request", "ok",
      "req-caller plus a 32-byte actor_key_digest (SEAM-18 idempotency_digest, agent-filled)",
      caller(idem=idem_body(akd=AKD[:32]))),
+    ("req-principal-state-generation", "request", "ok",
+     "req-caller plus principal_state_generation 5 (field 14, agent-filled from the verified cluster session)",
+     caller(psg=5)),
     ("req-idem-actor-key-digest-31", "request", "reject", "a 31-byte actor_key_digest",
      caller(idem=idem_body(akd=AKD[:31]))),
     ("req-idem-actor-key-digest-33", "request", "reject", "a 33-byte actor_key_digest",

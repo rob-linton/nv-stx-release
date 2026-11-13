@@ -98,8 +98,12 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
             binding_digest: vec![0xd1; 32],
             actor_key_digest: vec![0xa7; 32],
         }),
+        principal_state_generation: PSG,
     }
 }
+
+/// The principal state generation the agent verified the session at (field 14).
+const PSG: u64 = 7;
 
 /// A client's Idempotency-Key and its fingerprint as the agent hands it over (CP-023 never sees the key).
 const KEY: &str = "ik-test-key-0001-abcdef";
@@ -218,11 +222,35 @@ fn allow_a_key_admin_sets_explicit_none_and_gets_the_new_revision() {
     assert_eq!(inner.target_chain, chain());
     assert_eq!(inner.if_match, Some(1));
     assert_eq!(inner.deadline_unix_ms, 1_800_000_002_000);
-    // the provider adds no authority: 3, 4 and 9 are the agent's to fill on the inner hop
+    // the provider adds no authority (field 3 unset); 4, 9 and 14 are the open dispatch's, unchanged, so their
+    // encodings are the bytes the agent compares with its own record of that dispatch (SEAM-16 §3.19.5 inner hop)
+    let outer = request(NONE, Some(1));
+    assert_eq!(inner.authority, None);
     assert_eq!(
-        (&inner.authority, &inner.principal, &inner.idempotency),
-        (&None, &None, &None)
+        (
+            &inner.principal,
+            &inner.idempotency,
+            inner.principal_state_generation
+        ),
+        (&outer.principal, &outer.idempotency, PSG)
     );
+    let inner_enc = prost::Message::encode_to_vec(inner);
+    let fields = dispatch::inner_hop_fields(&inner_enc).unwrap();
+    let outer_enc = prost::Message::encode_to_vec(&outer);
+    let want = dispatch::inner_hop_fields(&outer_enc).unwrap();
+    assert_eq!(
+        (
+            fields.principal,
+            fields.idempotency,
+            fields.principal_state_generation
+        ),
+        (
+            want.principal,
+            want.idempotency,
+            want.principal_state_generation
+        )
+    );
+    assert!(fields.authority.is_empty());
     let d = decode_encryption_default(&inner.body).unwrap();
     assert_eq!(d.kind, ENCRYPTION_KIND_NONE);
 }
@@ -462,7 +490,12 @@ fn deny_a_dispatch_without_the_agents_caller_fields_forwards_nothing() {
         kind: dispatch::AuthorityKind::Cluster as i32,
         id: vec![0x0d; 16],
     });
-    let edits: [(&str, Edit); 6] = [
+    let edits: [(&str, Edit); 7] = [
+        // (ruling D) field 14 absent: CP-019's owner check would have no generation to compare
+        (
+            "no principal state generation",
+            Box::new(|r| r.principal_state_generation = 0),
+        ),
         ("no authority", Box::new(|r| r.authority = None)),
         (
             "node authority",
@@ -508,5 +541,94 @@ fn kms2e_ii_a2_a_concurrent_losers_md_conflict_reaches_the_client_retryable() {
     assert_eq!(p["retry"]["class"], "backoff");
     assert_eq!(p["code"], "overloaded");
     // the forward happened once; nothing was retried behind the client's back
+    assert_eq!(f.seen.borrow().len(), 1);
+}
+
+/// DENY (#2250 review M1; SEAM-20 INV-ERR-13): CP-019's `MD_AMBIGUOUS_COMMIT`, rendered as storage renders it (effect
+/// unknown, `reconcile` kind `commit` with the commit identity, operator audience only), never reaches the route's
+/// caller as it is: CP-023 answers `ERR_OUTCOME_UNKNOWN` reconciled by the Idempotency-Key fingerprint, exactly the
+/// answer of an unanswered forward, with no commit kind, no commit identity and not the key itself in the document.
+/// PRESERVE: a refusal whose effect is known (a stale If-Match's `ERR_REVISION_CONFLICT`) still passes through byte
+/// for byte.
+#[test]
+fn deny_an_ambiguous_commit_is_rewritten_to_outcome_unknown_by_the_key_fingerprint() {
+    const COMMIT_ID: &str = "ci_01h00000000000000000000077";
+    let ambiguous = dispatch::problem_response_reconciled(
+        nv_stx_errors::md::MD_AMBIGUOUS_COMMIT,
+        &RID,
+        Some(nv_stx_errors::map::problem::ProblemReconcile {
+            kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+            id: COMMIT_ID.to_owned(),
+        }),
+    )
+    .unwrap();
+    let a: serde_json::Value = serde_json::from_slice(&ambiguous.body).unwrap();
+    assert_eq!(
+        (a["detail_code"].as_str(), a["reconcile"]["kind"].as_str()),
+        (Some("MD_AMBIGUOUS_COMMIT"), Some("commit")),
+        "the fixture is CP-019's operator-only rendering"
+    );
+    let f = Fwd::failing(1, Forwarded::Answered(ambiguous));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["effect"], "unknown");
+    assert_eq!(p["reconcile"]["kind"], "idempotency");
+    assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304");
+    let text = String::from_utf8_lossy(&r.body);
+    assert!(!text.contains(COMMIT_ID), "{text}");
+    assert!(!text.contains("commit\""), "{text}");
+    assert!(!text.contains(KEY), "{text}");
+    // the same answer an unanswered forward gets
+    let u = update_k(
+        &request(NONE, Some(1)),
+        &Authz(Ok(())),
+        &Fwd::failing(1, Forwarded::Unknown),
+    );
+    assert_eq!((r.status, r.body), (u.status, u.body));
+    assert_eq!(f.seen.borrow().len(), 1);
+
+    let stale =
+        dispatch::problem_response(nv_stx_errors::err::ERR_REVISION_CONFLICT, &RID).unwrap();
+    let f = Fwd::failing(1, Forwarded::Answered(stale.clone()));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r, stale);
+}
+
+/// KMS 2e (ii-a2) ruling C, CP-023's half: the production pre-check. DENY, nothing forwarded and the one concealed
+/// `AUZ_DENIED` CP-019's owner check also answers: a system principal, and a principal of another tenant (however
+/// valid its session). ALLOW: a principal of the target's own tenant goes on to the forward, where CP-019 decides.
+#[test]
+fn kms2e_ii_a2_the_precheck_refuses_system_and_other_tenant_principals() {
+    let other_tenant = {
+        let mut p = principal();
+        p.home_tenant_id = vec![0x62; 16];
+        p
+    };
+    let system = {
+        let mut p = principal();
+        p.home_tenant_id = vec![];
+        p.kind = dispatch::PrincipalKind::ServiceAccount as i32;
+        p
+    };
+    for (why, p) in [("another tenant's", other_tenant), ("a system", system)] {
+        let mut req = request(NONE, Some(1));
+        req.principal = Some(p);
+        let f = Fwd::new(1);
+        let r = update(&req, &TenantHomePrecheck, &f);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{why} principal"
+        );
+        assert!(
+            f.seen.borrow().is_empty(),
+            "{why} principal: nothing forwarded"
+        );
+    }
+    // ALLOW: the target tenant's principal reaches CP-019
+    let f = Fwd::new(1);
+    let r = update(&request(NONE, Some(1)), &TenantHomePrecheck, &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(f.seen.borrow().len(), 1);
 }

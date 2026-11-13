@@ -872,6 +872,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
+    // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write
+    let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
+        runtime_dir.join("supervisor/storage/supervisor.sock"),
+    ));
     // WP-D3-17 L1: on every card with an [identity] table, the device attestation loop dials the [identity.feed]
     // members with MK and holds the card's device decision for L2. Like the relay it never fails the start: an unusable
     // input closes it with a WARN and a readiness reason (crate::attest)
@@ -910,6 +914,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
+            // whose answer carries storage's qualified time (XO ruling TT-A1). Interim, fail closed: no storage launch
+            // token until the role supervisor launches storage (WP-D3-14 task 0), so every cluster request answers
+            // 503 (mgmt::cluster_session module docs)
+            .with_cluster_verifier(Some(std::sync::Arc::new(
+                mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::clone(&storage_scc)
+                    as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+            )))
+            // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
+            // nested metadata.dispatch relayed over the same storage SCC
+            .with_cluster_dispatch(Some(std::sync::Arc::new(
+                mgmt::cluster_dispatch::ClusterDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    storage_scc,
+                ),
+            )))
             .with_attester(attester),
     );
     // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)

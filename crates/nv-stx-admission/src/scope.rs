@@ -48,6 +48,7 @@ impl LimitsScope {
     }
 
     /// The scope's `/limits` `scope.kind` and configured-terms `source`.
+    #[cfg(feature = "json")]
     const fn name(self) -> &'static str {
         match self {
             Self::Tenant => "tenant",

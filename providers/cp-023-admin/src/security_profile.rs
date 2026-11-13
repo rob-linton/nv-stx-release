@@ -5,21 +5,27 @@
 //! 0x0101 `metadata.dispatch`), which forwards it to storage over the SCC without adding authority.
 //!
 //! Order (each refusal forwards nothing, so nothing is committed):
-//! 1. The target chain is exactly `[tenant, namespace]`, and the dispatch carries what the agent fills (fields 3, 4 and
-//!    9): cluster authority, a principal of that cluster and the route's idempotency binding. Anything else is malformed.
+//! 1. The target chain is exactly `[tenant, namespace]`, and the dispatch carries what the agent fills (fields 3, 4, 9
+//!    and 14): cluster authority, a principal of that cluster, the route's idempotency binding and the principal state
+//!    generation the session was verified at. Anything else is malformed.
 //! 2. The principal may update this namespace's profile ([`ProfileAuthorizer`]); a refusal is the authorizer's code.
+//!    In production that is [`TenantHomePrecheck`], a cheap pre-check; the owner decision is CP-019's, in the write's
+//!    transaction.
 //! 3. `If-Match` is present (`ERR_PRECONDITION_REQUIRED`, 428).
 //! 4. The body is `{"encryption_default": {"kind": "none"}}`, nothing else: an unknown field, kind or shape is
 //!    `MGT_FIELD_INVALID`. `kind: "selected"` is `ERR_FEATURE_PLANNED` until (ii-b) persists the full creation-time
 //!    profile in the bucket's `0xC1` row (the owners' M2): CP-019 accepts a selected default, so this refusal is the
 //!    only stop until then (#2231 review L4).
-//! 5. The inner request carries the same `request_id`, chain, `If-Match` and deadline, and the default as SEAM-03's own
-//!    `EncryptionDefaultBody` encoding (checked by the codec CP-019 decodes with).
+//! 5. The inner request carries the same `request_id`, chain, `If-Match`, deadline and fields 4, 9 and 14 (which the
+//!    agent checks byte for byte against the open dispatch), and the default as SEAM-03's own `EncryptionDefaultBody`
+//!    encoding (checked by the codec CP-019 decodes with).
 //!
 //! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` with the ETag (the
 //! agent renders it quoted) and CP-019's `audit_ref` unchanged; a 200 without this namespace's T1 audit reference
-//! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; any other answer (a stale `If-Match`, `ERR_REVISION_CONFLICT`; a concealed namespace; an
-//! ambiguous commit) is passed through. A forward that was never sent is
+//! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; so is
+//! CP-019's ambiguous commit (`MD_AMBIGUOUS_COMMIT`, whose `commit` reconcile is operator-only), reconciled by the key
+//! fingerprint (#2250 review M1); any other answer (a stale `If-Match`, `ERR_REVISION_CONFLICT`; a concealed
+//! namespace) is passed through. A forward that was never sent is
 //! `ERR_DEPENDENCY_UNAVAILABLE` (nothing committed, retry); one whose outcome is unknown is `ERR_OUTCOME_UNKNOWN`
 //! (effect unknown; the caller retries with the same `If-Match`, and a stale answer then shows the first one landed).
 
@@ -33,6 +39,9 @@ use serde::Deserialize;
 
 /// The inner operation CP-019 serves for CP-023 (its only allowlist row for this origin).
 pub const INNER_OPERATION: &str = "metadata.namespace_security_profile.update";
+
+/// The route's operation (SEAM-17 registry row `PATCH /v1/namespaces/{namespace_id}/security-profile`).
+pub const OPERATION: &str = "namespaces.security_profile.update";
 
 /// The namespace a request names, from its `[tenant, namespace]` chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,11 +154,20 @@ fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
     .unwrap_or_else(|| refuse(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN, id))
 }
 
+/// Whether CP-019's problem leaves the write's outcome unknown: SEAM-20 effect `unknown`, which `MD_AMBIGUOUS_COMMIT`
+/// has. Such a problem carries CP-019's own `reconcile` (a `commit` identity, operator audience only), so it is never
+/// shown to this route's caller as it is.
+fn outcome_unknown(r: &DispatchResponse) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&r.body)
+        .is_ok_and(|p| p.get("effect").and_then(serde_json::Value::as_str) == Some("unknown"))
+}
+
 /// The public answer to CP-019's (SEAM-17 §3.4, nv-stx's ruling of 13 November 2026): a 200 becomes
-/// `{"namespace_id", "encryption_default", "revision"}` with the revision as a JSON decimal string and the ETag; any
-/// other status (a stale `If-Match`, a concealed namespace, an ambiguous commit) is CP-019's problem document, passed
-/// through. A 200 with no revision cannot be answered as a success: `ERR_OUTCOME_UNKNOWN` (it committed, at a version
-/// CP-023 cannot name).
+/// `{"namespace_id", "encryption_default", "revision"}` with the revision as a JSON decimal string and the ETag. A
+/// refusal whose outcome is unknown (`MD_AMBIGUOUS_COMMIT`) becomes `ERR_OUTCOME_UNKNOWN` reconciled by the key
+/// fingerprint, as an unanswered forward does (#2250 review M1); any other status (a stale `If-Match`, a concealed
+/// namespace) is CP-019's problem document, passed through. A 200 with no revision cannot be answered as a success:
+/// `ERR_OUTCOME_UNKNOWN` (it committed, at a version CP-023 cannot name).
 fn answer(
     r: DispatchResponse,
     target: &ProfileTarget,
@@ -157,6 +175,14 @@ fn answer(
     key_fingerprint: &[u8; 8],
 ) -> DispatchResponse {
     if r.status != 200 {
+        // SEAM-20 INV-ERR-13: an unknown effect names what the caller reconciles by: its own idempotency record (the
+        // key fingerprint), never CP-019's operator-only commit identity
+        if outcome_unknown(&r) {
+            tracing::warn!(
+                "cp-023: CP-019's commit outcome is unknown; answered as outcome unknown"
+            );
+            return unknown(id, key_fingerprint);
+        }
         return r;
     }
     let (Some(revision), Ok(ns)) = (
@@ -187,15 +213,42 @@ fn answer(
     }
 }
 
-/// The caller and the key fingerprint the agent filled in (fields 3, 4 and 9): cluster authority, a principal of that
-/// cluster, and the route's required idempotency binding. `None` when any is missing or malformed: a host defect, since
-/// the agent fills them for every dispatch of this cluster route.
+/// The caller and the key fingerprint the agent filled in (fields 3, 4, 9 and 14): cluster authority, a principal of
+/// that cluster, the route's required idempotency binding, and the principal state generation the session was verified
+/// at. `None` when any is missing or malformed: a host defect, since the agent fills them for every dispatch of this
+/// cluster route.
 fn caller_of(request: &DispatchRequest) -> Option<(PrincipalContext, [u8; 8])> {
     let authority = request.authority.as_ref()?.to_domain()?;
     let principal = request.principal.as_ref()?.to_domain()?;
     let fp = request.idempotency.as_ref()?.fingerprint()?;
-    (matches!(authority, AuthorityScope::Cluster(_)) && principal.authority == authority)
+    (matches!(authority, AuthorityScope::Cluster(_))
+        && principal.authority == authority
+        && request.principal_state_generation != 0)
         .then_some((principal, fp))
+}
+
+/// CP-023's production [`ProfileAuthorizer`] until role bindings exist (KMS 2e (ii-a2), nv-stx5's ruling C): a cheap
+/// pre-check only, that the caller is a principal of the target's own tenant. The decision itself is CP-019's owner
+/// check, in the write's own transaction (the tenant's Active root, Active at the session's generation; SEAM-14
+/// INV-AUZ-62, OD-AUZ-30), which this never replaces. A refusal here is the same `AUZ_DENIED` CP-019 answers, so the
+/// two are indistinguishable to the caller.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TenantHomePrecheck;
+
+impl ProfileAuthorizer for TenantHomePrecheck {
+    fn may_update(
+        &self,
+        principal: &PrincipalContext,
+        target: &ProfileTarget,
+    ) -> Result<(), ErrorCode> {
+        // SEAM-14 INV-AUZ-62: a system principal or another tenant's can never be this tenant's root
+        match principal.home {
+            nv_stx_types::principal::PrincipalHome::Tenant(t) if *t.as_bytes() == target.tenant => {
+                Ok(())
+            }
+            _ => Err(nv_stx_errors::auz::AUZ_DENIED),
+        }
+    }
 }
 
 /// Handles one `PATCH /v1/namespaces/{namespace_id}/security-profile` (module docs). `request` is the route's
@@ -234,15 +287,20 @@ pub fn update(
         Ok(d) => d,
         Err(code) => return refuse(code, &id),
     };
-    // fields 3, 4 and 9 stay unset: the agent copies 4 and 9 from this open dispatch onto the inner hop, and refuses a
-    // REQUEST that sets them (the provider adds no authority)
+    // The SEAM-16 §3.19.5 inner hop (KMS 2e (ii-a2)): fields 4, 9 and 14 are copied from the open dispatch as-is; the
+    // agent compares them byte for byte with its own record of that dispatch and closes the session on any
+    // difference, so the provider can attribute the write only to the caller the agent verified. Field 3 stays unset
+    // (the provider adds no authority).
     let inner = DispatchRequest {
         request_id: request.request_id.clone(),
         operation: INNER_OPERATION.to_owned(),
         target_chain: request.target_chain.clone(),
+        principal: request.principal.clone(),
         if_match: Some(if_match),
+        idempotency: request.idempotency.clone(),
         body: prost::Message::encode_to_vec(&default),
         deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
         ..DispatchRequest::default()
     };
     match forward.forward(&inner) {

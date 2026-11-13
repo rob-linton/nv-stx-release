@@ -10,6 +10,11 @@ pub(crate) mod audit_read;
 // WP-D3-07 slice 4b: the node realm's provider-mechanism login broker (POST /v1/auth/challenges)
 pub(crate) mod authn;
 pub(crate) mod claim_audit;
+// KMS 2e (ii-a2) pieces 4 and 5: a verified cluster session's ProductDispatch route to CP-023, and the relay of its
+// 0x0101 metadata.dispatch to storage
+pub(crate) mod cluster_dispatch;
+// S1.18 step 5: agent.mgmt.cluster's cluster bearer check over storage's internal.auz.session_resolve (SCC)
+pub(crate) mod cluster_session;
 pub(crate) mod console;
 pub(crate) mod console_audit;
 pub(crate) mod console_channel;

@@ -9,9 +9,12 @@
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
 //!   2026). The others (request 6 path_params, 7 query, 12 trace, 13 development_epoch; response 4 location, 5
 //!   operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips them.
-//! - **Who fills 3, 4 and 9.** The agent, on the route's dispatch to its handler. On an inner hop (the agent forwarding
-//!   a handler's `metadata.dispatch` REQUEST to CP-019) the agent copies 4 and 9 from the open dispatch and leaves 3
-//!   unset; a handler that sets 4 or 9 itself is refused (the provider adds no authority).
+//! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
+//!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
+//!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
+//!   and 14 and leaves 3 unset; the agent forwards the body byte for byte only after checking that 4 and 9 are present,
+//!   non-empty and byte-equal to its own record of the open dispatch, and 14 equal to it (0 = 0 included); anything else
+//!   is a protocol violation and nothing is forwarded ([`inner_hop_fields`]).
 //! - **Checks.** [`decode_request`] and [`decode_response`] refuse an oversize encoding before decoding, then every
 //!   field rule of the schema header. A refusal fails that one dispatch.
 //!
@@ -35,6 +38,20 @@ pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 pub const MAX_TARGET_CHAIN: usize = 8;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
+/// [`DispatchRequest::deadline_unix_ms`] of a caller that has no wall clock (XO ruling TT-A1): the handler's own cap
+/// alone bounds it.
+pub const DEADLINE_NO_WALL_CLOCK: u64 = u64::MAX;
+
+/// The contract family these bodies belong to on `nvpv/1` (SEAM-16 §3.19.5, SEAM-17 §3.2.1): its ID and major.
+pub const FAMILY_ID: &str = "nv-stx.mgmt-handler.v1";
+/// [`FAMILY_ID`]'s major version.
+pub const FAMILY_MAJOR: u32 = 1;
+/// (KMS 2e (ii-a2)) The `DISPATCH` method of one routed request on [`FAMILY_ID`]: the body is a [`DispatchRequest`],
+/// the result a [`DispatchResponse`]. The only method the agent dispatches on this family.
+pub const METHOD_ROUTE: u16 = 1;
+/// The family's one host method, `0x0101` `metadata.dispatch` (SEAM-16 §3.19.5), as an `nvpv/1` method number; the
+/// SCC origin carries the same code ([`crate::scc::HOST_METHOD_METADATA_DISPATCH`]).
+pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;
 
 /// One dispatched management request, host → handler (`nvstx.mgmt.dispatch.v1.DispatchRequest`).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -66,9 +83,17 @@ pub struct DispatchRequest {
     /// The request's JSON body.
     #[prost(bytes = "vec", tag = "10")]
     pub body: Vec<u8>,
-    /// The deadline, Unix milliseconds; not 0.
+    /// The deadline, Unix milliseconds; not 0. [`DEADLINE_NO_WALL_CLOCK`] (`u64::MAX`) is the sentinel of a caller with
+    /// no wall clock (the agent's `internal.auz.session_resolve`, XO ruling TT-A1): no special case anywhere, since every
+    /// handler clamps any deadline to its own `now + cap` (storage's 5 s), and the caller bounds the wait on its own
+    /// monotonic clock (the agent's 4 s).
     #[prost(uint64, tag = "11")]
     pub deadline_unix_ms: u64,
+    /// (KMS 2e (ii-a2), nv-stx's SEAM-17/SEAM-02 ruling of 14 November 2026) The `state_generation` of the caller's
+    /// Principal `0x04` row at which its cluster session was issued and verified; 0 = absent. The agent fills it only
+    /// from a verified cluster session; an inner hop carries the open dispatch's value unchanged.
+    #[prost(uint64, tag = "14")]
+    pub principal_state_generation: u64,
 }
 
 impl fmt::Debug for DispatchRequest {
@@ -82,6 +107,10 @@ impl fmt::Debug for DispatchRequest {
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
             .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .field(
+                "principal_state_generation",
+                &self.principal_state_generation,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -475,6 +504,117 @@ pub fn decode_request(encoded: &[u8]) -> Result<DispatchRequest, DispatchRefusal
     let r = DispatchRequest::decode(encoded).map_err(|_| DispatchRefusal::Malformed)?;
     check_request(&r)?;
     Ok(r)
+}
+
+/// What the agent reads of an inner hop it forwards (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 5, as
+/// ruled for KMS 2e (ii-a2)): the raw contents of fields 1, 3, 4 and 9 (empty when absent) and field 14's value. A
+/// partial decode with no interpretation: the agent compares 4, 9 and 14 with its own record of the open dispatch and
+/// forwards the body unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InnerHopFields<'a> {
+    /// Field 1 `request_id`.
+    pub request_id: &'a [u8],
+    /// Field 3 `authority`'s encoded contents; an inner hop leaves it unset.
+    pub authority: &'a [u8],
+    /// Field 4 `principal`'s encoded contents.
+    pub principal: &'a [u8],
+    /// Field 9 `idempotency`'s encoded contents.
+    pub idempotency: &'a [u8],
+    /// Field 14 `principal_state_generation`; 0 when absent.
+    pub principal_state_generation: u64,
+}
+
+/// One varint of `b` at `*at`, advancing it.
+fn raw_varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.get(*at)?;
+        *at = at.checked_add(1)?;
+        v |= u64::from(byte & 0x7F).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Reads fields 1, 3, 4, 9 and 14 of an encoded `DispatchRequest` without decoding the rest ([`InnerHopFields`]). A
+/// field the agent reads that occurs twice, a field 1, 3, 4 or 9 that is not length-delimited, a field 14 that is not a
+/// varint, a group, or any truncation is [`DispatchRefusal::Malformed`]: protobuf's "last one wins" would let the
+/// bytes the agent compared differ from the ones the handler decodes.
+///
+/// # Errors
+/// [`DispatchRefusal::Oversize`] over [`MAX_REQUEST_ENCODED_BYTES`]; [`DispatchRefusal::Malformed`].
+pub fn inner_hop_fields(encoded: &[u8]) -> Result<InnerHopFields<'_>, DispatchRefusal> {
+    if encoded.len() > MAX_REQUEST_ENCODED_BYTES {
+        return Err(DispatchRefusal::Oversize {
+            len: encoded.len(),
+            max: MAX_REQUEST_ENCODED_BYTES,
+        });
+    }
+    let bad = || DispatchRefusal::Malformed;
+    let mut out = InnerHopFields {
+        request_id: &[],
+        authority: &[],
+        principal: &[],
+        idempotency: &[],
+        principal_state_generation: 0,
+    };
+    let mut seen = [false; 5];
+    let mut at = 0usize;
+    while at < encoded.len() {
+        let key = raw_varint(encoded, &mut at).ok_or_else(bad)?;
+        let (field, wire) = (key >> 3, key & 7);
+        let slot = match field {
+            1 => Some(0),
+            3 => Some(1),
+            4 => Some(2),
+            9 => Some(3),
+            14 => Some(4),
+            _ => None,
+        };
+        if let Some(i) = slot {
+            let first = seen.get_mut(i).ok_or_else(bad)?;
+            if *first {
+                return Err(bad());
+            }
+            *first = true;
+        }
+        match wire {
+            0 => {
+                let v = raw_varint(encoded, &mut at).ok_or_else(bad)?;
+                match field {
+                    14 => out.principal_state_generation = v,
+                    1 | 3 | 4 | 9 => return Err(bad()),
+                    _ => {}
+                }
+            }
+            2 => {
+                let len = usize::try_from(raw_varint(encoded, &mut at).ok_or_else(bad)?)
+                    .map_err(|_| bad())?;
+                let end = at.checked_add(len).ok_or_else(bad)?;
+                let v = encoded.get(at..end).ok_or_else(bad)?;
+                at = end;
+                match field {
+                    1 => out.request_id = v,
+                    3 => out.authority = v,
+                    4 => out.principal = v,
+                    9 => out.idempotency = v,
+                    14 => return Err(bad()),
+                    _ => {}
+                }
+            }
+            1 | 5 if slot.is_none() => {
+                let n = if wire == 1 { 8 } else { 4 };
+                at = at
+                    .checked_add(n)
+                    .filter(|e| *e <= encoded.len())
+                    .ok_or_else(bad)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
 }
 
 /// The answer refusing one dispatch with `code`: its SEAM-20 §3.21 problem document (`application/problem+json`), status

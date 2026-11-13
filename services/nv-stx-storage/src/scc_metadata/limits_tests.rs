@@ -26,8 +26,8 @@ fn sref(kind: ScopeKind, b: u8) -> ScopeRef {
     }
 }
 
-/// A namespace limits change as CP-023 sends it: `[tenant, namespace]`, If-Match 0, a super administrator's change,
-/// fields 4 and 9 filled.
+/// A namespace limits change as CP-023 sends it: `[tenant, namespace]`, If-Match 0, the PATCH JSON, fields 4, 9 and
+/// 14 filled.
 fn update_request() -> DispatchRequest {
     DispatchRequest {
         request_id: RID.to_vec(),
@@ -37,7 +37,7 @@ fn update_request() -> DispatchRequest {
             sref(ScopeKind::Namespace, 0x81),
         ],
         if_match: Some(0),
-        body: [&[ROLE_SUPER_ADMINISTRATOR][..], PATCH].concat(),
+        body: PATCH.to_vec(),
         deadline_unix_ms: 1,
         principal: Some(dispatch::PrincipalContext {
             principal_id: PRINCIPAL.to_vec(),
@@ -55,6 +55,7 @@ fn update_request() -> DispatchRequest {
             binding_digest: vec![0xd1; 32],
             actor_key_digest: vec![0xa7; 32],
         }),
+        principal_state_generation: 3,
         ..Default::default()
     }
 }
@@ -92,9 +93,9 @@ fn s419b_the_allowlist_names_the_three_limits_operations_for_cp023_only() {
     }
 }
 
-/// ALLOW: the change CP-023 sends is admitted with its scope, If-Match, role and patch. DENY, each before any grant,
-/// read or write: another chain, no field 4 or 9, no If-Match, an empty body, an unknown role byte, a PATCH body the
-/// admission codec refuses.
+/// ALLOW: the change CP-023 sends is admitted with its scope, If-Match, caller and patch (no role: CP-019's owner
+/// check decides it). DENY, each before any grant, read or write: another chain, no field 4, 9 or 14, no If-Match, a
+/// PATCH body the admission codec refuses (an empty one included).
 #[test]
 fn s419b_a_namespace_change_is_checked_before_any_grant() {
     let i = update_input(&update_request()).unwrap();
@@ -105,23 +106,20 @@ fn s419b_a_namespace_change_is_checked_before_any_grant() {
             namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
         }
     );
-    assert_eq!((i.if_match, i.role), (0, AdminRole::SuperAdministrator));
-    assert_eq!(i.caller.fingerprint, FP);
-    assert_eq!(i.patch.set.len(), 1);
-    let mut ta = update_request();
-    ta.body[0] = ROLE_TENANT_ADMINISTRATOR;
+    assert_eq!(i.if_match, 0);
     assert_eq!(
-        update_input(&ta).unwrap().role,
-        AdminRole::TenantAdministrator
+        (i.caller.fingerprint, i.caller.principal_state_generation),
+        (FP, 3)
     );
+    assert_eq!(i.patch.set.len(), 1);
     type Mutation = fn(&mut DispatchRequest);
-    let malformed: [(&str, Mutation); 6] = [
+    let malformed: [(&str, Mutation); 4] = [
         ("tenant-only chain", |r| r.target_chain.truncate(1)),
         ("no principal", |r| r.principal = None),
         ("no idempotency", |r| r.idempotency = None),
-        ("empty body", |r| r.body.clear()),
-        ("role byte 0", |r| r.body[0] = 0),
-        ("role byte 3", |r| r.body[0] = 3),
+        ("no principal state generation", |r| {
+            r.principal_state_generation = 0;
+        }),
     ];
     for (why, f) in malformed {
         let mut r = update_request();
@@ -135,9 +133,9 @@ fn s419b_a_namespace_change_is_checked_before_any_grant() {
     let mut r = update_request();
     r.if_match = None;
     assert_eq!(update_input(&r).err(), Some(err::ERR_PRECONDITION_REQUIRED));
-    for body in [&b"{}"[..], br#"{"set":[],"unset":[]}"#, b"not json"] {
+    for body in [&b""[..], b"{}", br#"{"set":[],"unset":[]}"#, b"not json"] {
         let mut r = update_request();
-        r.body = [&[ROLE_SUPER_ADMINISTRATOR][..], body].concat();
+        r.body = body.to_vec();
         assert_eq!(
             update_input(&r).err(),
             Some(nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID)

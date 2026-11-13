@@ -26,8 +26,10 @@
 //   the request's `authority` when both are set.
 // - `idempotency` (9), when set: `key_fingerprint` exactly 8 bytes (SEAM-20 key fingerprint, never the key) and
 //   `binding_digest` exactly 32 bytes, not all zero.
-// - 4 and 9 are filled by the agent from the authenticated route; on an inner hop the agent copies them from the open
-//   dispatch, and a handler that sets either itself is refused (the provider adds no authority).
+// - 4, 9 and 14 are filled by the agent from the authenticated route. On an inner hop the handler writes 4 and 9 (and
+//   14) itself; the agent forwards the body byte for byte only when 4 and 9 are present and byte-equal to its own
+//   record of the open dispatch and 14 is equal to it, and refuses anything else as a protocol violation, forwarding
+//   nothing (the provider adds no authority; nv-stx6, nv-stx and the XO, 13 November 2026).
 // - `DispatchResponse.status` is 100..=599. `audit_ref` (6) binds a route's committed 2xx (INV-MGT-12): the route's final
 //   response carries it, as the encoded SEAM-18 AuditRef (at most 128 bytes; empty = none). A handler answering an
 //   inner hop of a route (CP-019's Metadata answer to the agent forwarding for CP-023) may omit it; on that hop the
@@ -55,6 +57,11 @@ message DispatchRequest {
   uint64 deadline_unix_ms = 11;
   // 12 = trace (TraceContext), 13 = development_epoch: defined by the slice that first fills them; numbers fixed,
   // never reused.
+  // KMS 2e (ii-a2) (nv-stx's SEAM-17/SEAM-02 ruling, 14 November 2026): the Principal 0x04 state_generation at which
+  // the caller's cluster session was issued and verified; 0 = absent. Filled by the agent only, from a verified
+  // cluster session; an inner hop carries the open dispatch's value unchanged (the agent compares, 0 = 0 included).
+  // CP-019's profile route refuses 0.
+  uint64 principal_state_generation = 14;
 }
 
 // One parsed path scope.

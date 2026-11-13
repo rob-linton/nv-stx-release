@@ -4,11 +4,12 @@
 //! - `metadata.tenant_limits.get` (`target_chain` `[tenant]`) and `metadata.namespace_limits.get` (`[tenant,
 //!   namespace]`): the configured document's `/limits` view (SEAM-21 §3.20; `enforced_generation` `"0"`, `apply_state`
 //!   `"pending"`, OD-ADM-10) with its generation as the ETag revision.
-//! - `metadata.namespace_limits.update` (`[tenant, namespace]`, `If-Match` required, fields 4 and 9 required): the body
-//!   is one role byte ([`ROLE_SUPER_ADMINISTRATOR`] or [`ROLE_TENANT_ADMINISTRATOR`], CP-023's SEAM-14 decision for the
-//!   caller) followed by the PATCH JSON (`nv_stx_admission::bucket::LimitsPatch::from_json`). The change, the actor's
-//!   idempotency record and its T1 `mgt.namespace.limits_updated` row commit in one CP-019 transaction (XO ruling R(1),
-//!   14 November 2026; `nv_stx_cp_019_tikv_metadata::scope_limits`), and the 2xx carries that row's `AuditRef`.
+//! - `metadata.namespace_limits.update` (`[tenant, namespace]`, `If-Match` required, fields 4, 9 and 14 required): the
+//!   body is the PATCH JSON (`nv_stx_admission::bucket::LimitsPatch::from_json`). It names no role: CP-019 decides it,
+//!   by the security-profile route's owner check in the write's own transaction (only the tenant's Active root, at the
+//!   session's principal state generation; SEAM-14 INV-AUZ-62). The change, the actor's idempotency record and its T1
+//!   `mgt.namespace.limits_updated` row commit in one CP-019 transaction (XO ruling R(1), 14 November 2026;
+//!   `nv_stx_cp_019_tikv_metadata::scope_limits`), and the 2xx carries that row's `AuditRef`.
 //! - A tenant's PATCH is not on the allowlist: no transactional tenant audit stream exists yet (ruling R(2)), so CP-023
 //!   answers it `ERR_FEATURE_PLANNED` without dispatching.
 //!
@@ -18,7 +19,7 @@
 
 use nv_stx_admission::DimensionRegistry;
 use nv_stx_admission::bucket::LimitsPatch;
-use nv_stx_admission::scope::{AdminRole, LimitsScope, scope_view};
+use nv_stx_admission::scope::{LimitsScope, scope_view};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
     NamespaceLimitsWritten, PutScopeLimitsRequest, put_namespace_limits, read_scope_limits,
@@ -39,24 +40,10 @@ pub(crate) const OP_NAMESPACE_LIMITS_GET: &str = "metadata.namespace_limits.get"
 /// A namespace's limits change.
 pub(crate) const OP_NAMESPACE_LIMITS_UPDATE: &str = "metadata.namespace_limits.update";
 
-/// The update body's role byte: a super administrator (system authority).
-pub(crate) const ROLE_SUPER_ADMINISTRATOR: u8 = 1;
-/// The update body's role byte: an administrator of the tenant that owns the namespace.
-pub(crate) const ROLE_TENANT_ADMINISTRATOR: u8 = 2;
-
 /// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
 const LIMITS_OPERATION: &str = "namespaces.limits.update";
 /// The route's registry `audit_code` (SEAM-17; the event's `action`).
 const LIMITS_ACTION: u32 = 96;
-
-/// The role a body byte names.
-const fn role_of(b: u8) -> Option<AdminRole> {
-    match b {
-        ROLE_SUPER_ADMINISTRATOR => Some(AdminRole::SuperAdministrator),
-        ROLE_TENANT_ADMINISTRATOR => Some(AdminRole::TenantAdministrator),
-        _ => None,
-    }
-}
 
 /// The `[tenant]` a request's `target_chain` names, or `None` for any other chain.
 fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
@@ -318,6 +305,7 @@ impl ProductHandler {
             committed_unix_ms: crate::exec::audit_s1::wall_ns()
                 .div_euclid(1_000_000)
                 .max(1),
+            principal_state_generation: input.caller.principal_state_generation,
         };
         let registry = DimensionRegistry::production();
         let result = self.rt.block_on(put_namespace_limits(
@@ -326,7 +314,6 @@ impl ProductHandler {
                 scope: &md_scope,
                 expected_generation: input.if_match,
                 patch: &input.patch,
-                role: input.role,
                 registry: &registry,
                 idem: &idem,
             },
@@ -341,33 +328,26 @@ struct UpdateInput {
     scope: nv_stx_types::NamespaceScope,
     caller: Caller,
     if_match: u64,
-    role: AdminRole,
     patch: LimitsPatch,
 }
 
 /// `request`'s [`UpdateInput`].
 ///
 /// # Errors
-/// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal (field
-/// 4) or idempotency binding (field 9), or a body without a known role byte; `ERR_PRECONDITION_REQUIRED` without
+/// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, or an absent or malformed principal
+/// (field 4), idempotency binding (field 9) or principal state generation (field 14); `ERR_PRECONDITION_REQUIRED` without
 /// `If-Match`; `ADM_LIMIT_ENCODING_INVALID` for a PATCH body `LimitsPatch::from_json` refuses.
 fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
-    // fields 4 and 9 (SEAM-17 §3.2.1): without them nothing is attributable or replayable, so nothing is written
+    // fields 4, 9 and 14 (SEAM-17 §3.2.1): without them nothing is attributable, replayable or owner-checked
     let caller = caller_of(request).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
-    let (role, patch) = request
-        .body
-        .split_first()
-        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
-    let role = role_of(*role).ok_or(err::ERR_MALFORMED_MESSAGE)?;
-    let patch = LimitsPatch::from_json(patch)
+    let patch = LimitsPatch::from_json(&request.body)
         .map_err(|e| nv_stx_cp_019_tikv_metadata::bucket_limits::patch_error(e).code())?;
     Ok(UpdateInput {
         scope,
         caller,
         if_match,
-        role,
         patch,
     })
 }

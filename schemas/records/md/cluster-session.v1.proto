@@ -1,0 +1,78 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.6 / SEAM-14 §3.7: the administrative-domain bodies a cluster session check reads (S1.18 sub-item, the
+// agent.mgmt.cluster session verifier; nv-stx5's SEAM-03 rulings of 13 November 2026). CP-019 values are protobuf
+// behind the §3.5 header, so these supersede SEAM-14's planned `schemas/records/auz/session.v1.json` (the daily docs PR
+// reconciles it). Pilot allocations in MD's 0x03xx range; `schema_version` 1 each. Field numbers are never reused.
+//
+// Layout (nv-stx5's ruling): BOTH the Session `0x28` row and its CredentialHashIndex `0x29` row live at AdminScope
+// System, so one write transaction carries one scope (§3.3); the session's home scope is a value field, checked against
+// the Principal `0x04` row read under that home scope, never trusted alone. The Principal row lives under its home scope.
+//
+// Hashes only, never token bytes: every token hash is SHA-256 over the full presented token text (SEAM-14 §3.7,
+// `nv_stx_auth::token::TokenHash`), exactly 32 bytes.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// Session `0x28` body, AdminScope System, keyed `(session_id:id128)`: one cluster-scope session (SEAM-14 §3.7).
+// `schema_id` 0x032F.
+message ClusterSessionRecord {
+  bytes session_id = 1;              // 16 B CredentialId, non-zero; equal to the key's session_id
+  bytes principal_id = 2;            // 16 B PrincipalId, non-zero
+  bytes home_tenant_id = 3;          // the principal's home: empty = system, else a 16 B non-zero TenantId
+  bytes cluster_id = 4;              // 16 B ClusterId, non-zero: the session's authority and its one audience
+                                     // ClusterMgmt(cluster_id); a cluster session names no other authority
+  bytes realm_id = 5;                // 16 B RealmId the principal authenticated in, non-zero
+  bytes provider_instance_id = 6;    // empty for a local login, else a 16 B non-zero ProviderInstanceId
+  uint64 provider_generation = 7;    // 0 exactly when provider_instance_id is empty, else >= 1
+  uint32 aal = 8;                    // assurance level 1..=3
+  uint32 factors = 9;                // SEAM-14 §3.6 FactorSet bits, <= 0xFFFF
+  uint64 auth_time_ms = 10;          // Unix ms on trusted time, > 0
+  uint64 principal_state_generation = 11; // the Principal 0x04 row's state_generation at issue, >= 1; compared with
+                                     // that row at use. A cluster session is its own credential: its revocation is
+                                     // this row's state, never a principal credential generation
+  // 12 was policy_generation: role and policy currency is the route's Tenant(t)/System guard, never the session's
+  reserved 12;
+  bytes access_hash = 13;           // 32 B SHA-256 of the current access token text
+  uint64 access_expires_at_ms = 14;  // Unix ms, > auth_time_ms, <= absolute_expires_at_ms
+  bytes refresh_hash = 15;           // empty, or 32 B SHA-256 of the current refresh token text
+  uint32 refresh_seq = 16;           // rotations so far
+  repeated bytes prior_refresh = 17; // at most 8, each 32 B SHA-256, newest last (reuse detection)
+  uint64 idle_expires_at_ms = 18;    // Unix ms, set by the issuer's refresh, <= absolute_expires_at_ms
+  uint64 absolute_expires_at_ms = 19; // Unix ms, > auth_time_ms, at most 24 h after it
+  uint32 state = 20;                 // 1 active, 2 revoked, 3 expired; any other value is malformed
+  uint32 revoke_reason = 21;         // 0 unless state = 2; then 1 logout, 2 administrative, 3 refresh reuse
+  uint32 restriction = 22;           // 0 (none) only: a row carrying a restriction is malformed (fail closed)
+  repeated MappedGroup mapped_groups = 23; // at most 64, groups mapped by claim rules, with their expiry
+}
+
+// A group a claim rule mapped, valid until `expires_at_ms`.
+message MappedGroup {
+  bytes group_id = 1;                // 16 B GroupId, non-zero
+  uint64 expires_at_ms = 2;          // Unix ms, > 0
+}
+
+// CredentialHashIndex `0x29` body, AdminScope System, keyed `(credential_kind:u8, token_hash:digest)`: the SHA-256
+// lookup SEAM-14 §3.7 uses (SEAM-03 §3.4.6 value `{credential_id, principal_id}`). `schema_id` 0x0330.
+message CredentialHashIndexRecord {
+  uint32 credential_kind = 1;        // equal to the key's: 1 = cluster session access token (the only kind written yet)
+  bytes token_hash = 2;              // 32 B, equal to the key's token_hash and to the indexed row's access_hash
+  bytes credential_id = 3;           // 16 B non-zero: for kind 1, the Session 0x28 row's session_id
+  bytes principal_id = 4;            // 16 B non-zero: equal to the indexed Session row's principal_id
+}
+
+// Principal `0x04` body, AdminScope of the principal's home, keyed `(principal_id:id128)`: SEAM-14 §3.3 principal.v1
+// (minimal subset), what the SEAM-14 §3.7 per-use standing check reads. `schema_id` 0x0331.
+message PrincipalRecord {
+  bytes principal_id = 1;            // 16 B PrincipalId, non-zero; equal to the key's
+  uint32 kind = 2;                   // SEAM-02 PrincipalKind code 1..=6
+  bytes home_tenant_id = 3;          // empty = System, else 16 B non-zero TenantId; equal to the key's scope
+  uint32 state = 4;                  // 1 Active, 2 Suspended, 3 Deleted (tombstone); any other value is malformed
+  uint64 state_generation = 5;       // PrincipalStateGeneration, non-zero: the Principal(p) guard of SEAM-14 §3.12,
+                                     // bumped on every state change
+  // the rest of principal.v1, at these numbers when written: login_name 6, display_name 7, created_by 8,
+  // created_at_ms 9, revision 10
+  reserved 6 to 10;
+}

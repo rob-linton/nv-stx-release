@@ -1,0 +1,461 @@
+//! KMS 2e (ii-a2) pieces 4 and 5 at the agent's dispatch core: the outer `DISPATCH`'s fields from the verified session
+//! (with the fixed field-15 vector), the route's refusals before anything is sent, the inner-hop check (the
+//! coordinator's ruling (2), nv-stx7's ruling D) and the byte-for-byte relay, and the answer's audit-reference rule.
+//! The real-session path (CP-023's own serve_session and handler, a real SCC socket) is in `session/tests/cluster.rs`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use nv_stx_auth::session::{Assurance, Restriction};
+use nv_stx_extension_api::provider_channel::host::DispatchIds;
+use nv_stx_types::generation::PrincipalStateGeneration;
+use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, TenantId};
+use nv_stx_types::principal::PrincipalKind;
+
+use super::*;
+
+const CLUSTER: [u8; 16] = [0x0C; 16];
+const TENANT: [u8; 16] = [0x61; 16];
+const PRINCIPAL: [u8; 16] = [0x5A; 16];
+const SESSION: [u8; 16] = [0x51; 16];
+const DIGEST: [u8; 32] = [0xD7; 32];
+const KEY: &str = "ik_0123456789ABCDEFGHJKMNPQRV";
+const PATH: &str = "/v1/namespaces/ns_01h00000000000000000000035/security-profile";
+const BODY: &[u8] = br#"{"encryption_default":{"kind":"none"}}"#;
+/// The principal state generation the session was verified at.
+const PSG: u64 = 3;
+
+fn session() -> VerifiedClusterSession {
+    let c = ClusterId::from_bytes(CLUSTER).unwrap();
+    VerifiedClusterSession {
+        session_id: CredentialId::from_bytes(SESSION).unwrap(),
+        principal_id: PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+        principal_kind: PrincipalKind::LocalUser,
+        principal_home: PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap()),
+        audience: Audience::ClusterMgmt(c),
+        assurance: Assurance::new(2, 3).unwrap(),
+        principal_state_generation: PrincipalStateGeneration::new(PSG).unwrap(),
+        access_expires_at_ms: 2,
+        restriction: Restriction::None,
+        auth_time_ms: 1,
+        absolute_expires_at_ms: 3,
+    }
+}
+
+fn row() -> &'static RouteSpec {
+    nv_stx_mgmt_api::route::resolve("PATCH", PATH).unwrap().0
+}
+
+fn rid() -> RequestId {
+    RequestId::from_bytes([0x41; 16]).unwrap()
+}
+
+/// The route's request with `if_match` and `key` (both the single header value), body [`BODY`].
+fn input<'a>(
+    params: &'a [(&'static str, &'a str)],
+    if_match: Result<Option<&'a str>, ()>,
+    key: Result<Option<&'a str>, ()>,
+    body: &'a [u8],
+) -> RouteInput<'a> {
+    RouteInput {
+        row: row(),
+        path: PATH,
+        params,
+        if_match,
+        idempotency_key: key,
+        body,
+    }
+}
+
+fn params() -> Vec<(&'static str, &'static str)> {
+    nv_stx_mgmt_api::route::resolve("PATCH", PATH).unwrap().1
+}
+
+fn outer() -> DispatchRequest {
+    let p = params();
+    outer_request(
+        &session(),
+        &input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY),
+        &rid(),
+    )
+    .unwrap()
+}
+
+/// ALLOW: the outer `DISPATCH` carries the verified session's caller and nothing from the request but its target,
+/// body, `If-Match` and key: field 3 cluster authority; field 4 the principal with the `0x04` row's kind and home and
+/// the session as its credential at the constant generation 1; field 9 the SEAM-20 fingerprint and digest and the
+/// field-15 `actor_key_digest` (the fixed vector); field 14 the session's generation; the chain `[home tenant,
+/// namespace]`; the no-wall-clock deadline.
+#[test]
+fn kms2e_ii_a2_the_outer_dispatch_carries_the_sessions_caller() {
+    let r = outer();
+    assert_eq!(r.operation, "namespaces.security_profile.update");
+    assert_eq!(r.request_id, [0x41; 16].to_vec());
+    let a = r.authority.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(
+        a,
+        AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap())
+    );
+    let p = r.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+    assert_eq!(p.kind, PrincipalKind::LocalUser);
+    assert_eq!(
+        p.home,
+        PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap())
+    );
+    assert_eq!(p.credential.id, CredentialId::from_bytes(SESSION).unwrap());
+    assert_eq!(p.credential.generation.get(), 1);
+    assert_eq!(p.authority, a);
+    assert_eq!(r.principal_state_generation, PSG);
+    assert_eq!(r.if_match, Some(1));
+    assert_eq!(r.body, BODY.to_vec());
+    assert_eq!(r.deadline_unix_ms, DEADLINE_NO_WALL_CLOCK);
+    assert_eq!(r.target_chain.len(), 2);
+    assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+    assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(r.target_chain[1].kind, ScopeKind::Namespace as i32);
+    let b = r.idempotency.as_ref().unwrap();
+    // The SEAM-20 §3.16 fingerprint, SHA-256("nv-stx/idem-key/v1" 0x00 key)[..8], computed outside Rust
+    assert_eq!(b.key_fingerprint, hex("a8f2d7a51e1f9180"));
+    assert_eq!(b.binding_digest.len(), 32);
+    assert!(dispatch::check_request(&r).is_ok());
+}
+
+/// The fixed field-15 vector (SEAM-18 `idempotency_digest`, the agent's `actor_key_digest`): SHA-256 of the 16 principal
+/// ID bytes then the key as received, computed outside Rust (Python hashlib); exactly 32 bytes. The dispatch carries it.
+#[test]
+fn kms2e_ii_a2_actor_key_digest_is_the_fixed_field_15_vector() {
+    let want = hex("91aeb265b9a1b9f59fce6e03dcd4a48e654fc537d8e7a062ed1b133a9e059ff8");
+    assert_eq!(actor_key_digest(&PRINCIPAL, KEY).to_vec(), want);
+    let r = outer();
+    let d = r.idempotency.unwrap().actor_key_digest;
+    assert_eq!(d.len(), 32);
+    assert_eq!(d, want);
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The handler's stand-in: answers `answer`, after sending each of `nested` as a nested request through the relay
+/// (recording what the relay answered).
+struct Handler {
+    nested: Vec<Vec<u8>>,
+    answer: Result<DispatchResponse, fn() -> RouteFailure>,
+    relayed: Mutex<Vec<NestedAnswer>>,
+    calls: Mutex<usize>,
+}
+
+impl RouteHandler for Handler {
+    fn dispatch(
+        &self,
+        _request: &DispatchRequest,
+        relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> Result<DispatchResponse, RouteFailure> {
+        *self.calls.lock().unwrap() += 1;
+        for body in &self.nested {
+            let ids = DispatchIds::new(
+                nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
+                [0; 32],
+            )
+            .unwrap();
+            let n = NestedRequest {
+                family: 0,
+                method: dispatch::METHOD_METADATA_DISPATCH,
+                body,
+                deadline: Duration::from_secs(5),
+                ids,
+            };
+            let a = relay(&DIGEST, n);
+            self.relayed.lock().unwrap().push(a);
+        }
+        match &self.answer {
+            Ok(r) => Ok(r.clone()),
+            Err(f) => Err(f()),
+        }
+    }
+}
+
+/// One recorded forward: the role, the request ID, the bytes and the origin.
+type Forward = (HandlerRole, [u8; 16], Vec<u8>, ProviderOrigin);
+
+/// Storage's stand-in: records each forward and answers `answer`.
+struct Storage {
+    forwards: Mutex<Vec<Forward>>,
+    answer: Result<DispatchResponse, SccFailure>,
+}
+
+impl StorageScc for Storage {
+    fn dispatch(
+        &self,
+        _handler: HandlerRole,
+        _request: &DispatchRequest,
+    ) -> Result<DispatchResponse, SccFailure> {
+        panic!("the profile route never dispatches under the host's origin")
+    }
+    fn forward(
+        &self,
+        handler: HandlerRole,
+        id: &[u8; 16],
+        encoded: &[u8],
+        origin: ProviderOrigin,
+    ) -> Result<DispatchResponse, SccFailure> {
+        self.forwards
+            .lock()
+            .unwrap()
+            .push((handler, *id, encoded.to_vec(), origin));
+        self.answer.clone()
+    }
+}
+
+fn stored() -> DispatchResponse {
+    DispatchResponse {
+        status: 200,
+        body: b"{}".to_vec(),
+        etag_revision: Some(2),
+        audit_ref: vec![0xA5; 40],
+    }
+}
+
+/// CP-023's inner request as it builds it: fields 4, 9 and 14 and the request ID copied from the outer one, field 3
+/// unset.
+fn inner_of(outer: &DispatchRequest) -> DispatchRequest {
+    DispatchRequest {
+        request_id: outer.request_id.clone(),
+        operation: "metadata.namespace_security_profile.update".into(),
+        target_chain: outer.target_chain.clone(),
+        principal: outer.principal.clone(),
+        if_match: outer.if_match,
+        idempotency: outer.idempotency.clone(),
+        body: vec![0x08, 0x01],
+        deadline_unix_ms: outer.deadline_unix_ms,
+        principal_state_generation: outer.principal_state_generation,
+        ..DispatchRequest::default()
+    }
+}
+
+fn run_with(
+    nested: Vec<Vec<u8>>,
+    storage: Result<DispatchResponse, SccFailure>,
+) -> (Result<Routed, Refused>, Arc<Handler>, Arc<Storage>) {
+    let h = Arc::new(Handler {
+        nested,
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: storage,
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    let p = params();
+    let r = d.run(
+        &session(),
+        &input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY),
+        &rid(),
+    );
+    (r, h, s)
+}
+
+/// The coordinator's ruling (2), nv-stx7's ruling D. ALLOW: a nested request whose fields 4, 9 and 14 equal the open
+/// dispatch's is relayed byte for byte to storage's Metadata role under origin `(0x0101, "cp-023", the session's
+/// release digest)`, and storage's answer is the `RESPONSE`.
+#[test]
+fn kms2e_ii_a2_an_equal_inner_hop_is_relayed_byte_for_byte() {
+    let inner = inner_of(&outer()).encode_to_vec();
+    let (r, h, s) = run_with(vec![inner.clone()], Ok(stored()));
+    assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
+    let f = s.forwards.lock().unwrap();
+    let [(role, id, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(*id, [0x41; 16]);
+    assert_eq!(bytes, &inner, "forwarded byte for byte");
+    assert_eq!(origin.provider_code, 0x0101);
+    assert_eq!(origin.provider, "cp-023");
+    assert_eq!(origin.release_digest, DIGEST.to_vec());
+    let relayed = h.relayed.lock().unwrap();
+    assert!(matches!(&relayed[0], NestedAnswer::Respond(Ok(b)) if *b == stored().encode_to_vec()));
+}
+
+/// DENY, each a protocol violation with nothing forwarded: field 4 of another principal, field 9 of another key, field 4
+/// absent, field 9 absent, field 14 of another generation, field 14 absent while the agent set it, a field 3 the
+/// provider added, another request ID, and bytes that do not decode.
+#[test]
+fn kms2e_ii_a2_a_differing_inner_hop_is_a_violation_and_nothing_is_forwarded() {
+    let o = outer();
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut other_p = inner_of(&o);
+    other_p.principal.as_mut().unwrap().principal_id = vec![0x5B; 16];
+    cases.push(("field 4 of another principal", other_p.encode_to_vec()));
+    let mut other_k = inner_of(&o);
+    other_k.idempotency.as_mut().unwrap().key_fingerprint = vec![0xEE; 8];
+    cases.push(("field 9 of another key", other_k.encode_to_vec()));
+    let mut no_p = inner_of(&o);
+    no_p.principal = None;
+    cases.push(("field 4 absent", no_p.encode_to_vec()));
+    let mut no_k = inner_of(&o);
+    no_k.idempotency = None;
+    cases.push(("field 9 absent", no_k.encode_to_vec()));
+    let mut other_g = inner_of(&o);
+    other_g.principal_state_generation = PSG + 1;
+    cases.push(("field 14 of another generation", other_g.encode_to_vec()));
+    let mut no_g = inner_of(&o);
+    no_g.principal_state_generation = 0;
+    cases.push(("field 14 absent", no_g.encode_to_vec()));
+    let mut with_a = inner_of(&o);
+    with_a.authority = o.authority.clone();
+    cases.push(("field 3 added", with_a.encode_to_vec()));
+    let mut other_id = inner_of(&o);
+    other_id.request_id = vec![0x42; 16];
+    cases.push(("another request ID", other_id.encode_to_vec()));
+    cases.push(("not a dispatch", vec![0xFF, 0xFF, 0xFF]));
+    for (why, bytes) in cases {
+        let (_, h, s) = run_with(vec![bytes], Ok(stored()));
+        assert!(
+            matches!(h.relayed.lock().unwrap()[0], NestedAnswer::Violation(_)),
+            "{why}"
+        );
+        assert!(
+            s.forwards.lock().unwrap().is_empty(),
+            "{why}: nothing forwarded"
+        );
+    }
+}
+
+/// A relay that reached no storage answers `ERR_DEPENDENCY_UNAVAILABLE` (the queue full, or nothing sent); one whose
+/// outcome is unknown answers `ERR_OUTCOME_UNKNOWN`.
+#[test]
+fn kms2e_ii_a2_a_failed_relay_names_whether_anything_was_sent() {
+    let inner = inner_of(&outer()).encode_to_vec();
+    for (failure, status) in [
+        (SccFailure::Busy, "ERR_DEPENDENCY_UNAVAILABLE"),
+        (SccFailure::NotSent, "ERR_DEPENDENCY_UNAVAILABLE"),
+        (SccFailure::Unknown, "ERR_OUTCOME_UNKNOWN"),
+    ] {
+        let (_, h, _) = run_with(vec![inner.clone()], Err(failure));
+        assert!(
+            matches!(h.relayed.lock().unwrap()[0], NestedAnswer::Respond(Err(s)) if s == status),
+            "{failure:?}"
+        );
+    }
+}
+
+/// SEAM-17 INV-MGT-12: a 2xx without an audit reference is not a success: outcome unknown, reconciled by the key
+/// fingerprint. A dispatch that never left is 503 `EXT_PROVIDER_UNAVAILABLE`; one whose effect is unknown is the
+/// reconciled outcome-unknown; the handler's problem passes through as it is.
+#[test]
+fn kms2e_ii_a2_the_answer_needs_its_audit_reference() {
+    let fp: [u8; 8] = hex("a8f2d7a51e1f9180").try_into().unwrap();
+    let mk = |answer: Result<DispatchResponse, fn() -> RouteFailure>| {
+        let d = ClusterDispatch::new(
+            Arc::new(Handler {
+                nested: Vec::new(),
+                answer,
+                relayed: Mutex::new(Vec::new()),
+                calls: Mutex::new(0),
+            }),
+            Arc::new(Storage {
+                forwards: Mutex::new(Vec::new()),
+                answer: Ok(stored()),
+            }),
+        );
+        let p = params();
+        d.run(
+            &session(),
+            &input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY),
+            &rid(),
+        )
+    };
+    let mut no_ref = stored();
+    no_ref.audit_ref.clear();
+    assert_eq!(mk(Ok(no_ref)), Err(Refused::Unknown(fp)));
+    assert_eq!(
+        mk(Err(|| RouteFailure::NotSent)),
+        Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
+    );
+    assert_eq!(mk(Err(|| RouteFailure::Unknown)), Err(Refused::Unknown(fp)));
+    let problem = DispatchResponse {
+        status: 412,
+        body: b"{\"detail_code\":\"ERR_REVISION_CONFLICT\"}".to_vec(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    assert_eq!(
+        mk(Ok(problem.clone())),
+        Ok(Routed::Problem(412, problem.body))
+    );
+}
+
+/// DENY before anything is sent: a system principal (no tenant to act in), no key, several keys, a key SEAM-20
+/// refuses, no `If-Match` (428), several or a malformed entity tag (412), a body over the row's bound (413).
+#[test]
+fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
+    let p = params();
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    let ok_in = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
+    assert_eq!(
+        outer_request(&system, &ok_in, &rid()).unwrap_err(),
+        Refused::Code(auz::AUZ_DENIED)
+    );
+    let big = vec![b' '; 4097];
+    let cases: Vec<(&str, RouteInput<'_>, Refused)> = vec![
+        (
+            "no key",
+            input(&p, Ok(Some("\"r1\"")), Ok(None), BODY),
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            "several keys",
+            input(&p, Ok(Some("\"r1\"")), Err(()), BODY),
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID),
+        ),
+        (
+            "an invalid key",
+            input(&p, Ok(Some("\"r1\"")), Ok(Some("no spaces allowed")), BODY),
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID),
+        ),
+        (
+            "no If-Match",
+            input(&p, Ok(None), Ok(Some(KEY)), BODY),
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+        ),
+        (
+            "several If-Match",
+            input(&p, Err(()), Ok(Some(KEY)), BODY),
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+        ),
+        (
+            "a weak or foreign tag",
+            input(&p, Ok(Some("W/\"r1\"")), Ok(Some(KEY)), BODY),
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+        ),
+        (
+            "a body over the bound",
+            input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), &big),
+            Refused::Status(err::ERR_LIMIT_EXCEEDED, 413),
+        ),
+    ];
+    for (why, i, want) in cases {
+        assert_eq!(
+            outer_request(&session(), &i, &rid()).unwrap_err(),
+            want,
+            "{why}"
+        );
+    }
+}

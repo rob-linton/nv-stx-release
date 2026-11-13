@@ -338,6 +338,50 @@ pub enum Incoming {
     },
 }
 
+/// A provider's `REQUEST` made inside an open `DISPATCH` (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 2):
+/// it passed the frame checks, names one of the caller's host methods, and carries the open `DISPATCH`'s
+/// `correlation`. Its body is borrowed for the one call of the caller's serve function.
+#[derive(Debug)]
+pub struct NestedRequest<'a> {
+    /// The negotiated family index.
+    pub family: u16,
+    /// The host method.
+    pub method: u16,
+    /// The family body, as the provider sent it.
+    pub body: &'a [u8],
+    /// The provider's own deadline, capped at what remains of the open `DISPATCH`'s.
+    pub deadline: Duration,
+    /// The open `DISPATCH`'s correlation and trace (the `REQUEST` carried the same correlation).
+    pub ids: DispatchIds,
+}
+
+/// The caller's answer to one [`NestedRequest`].
+#[derive(Debug)]
+pub enum NestedAnswer {
+    /// Answer the `REQUEST` with `RESPONSE`: the body on `Ok`, the registered code name on `Err`.
+    Respond(Result<Vec<u8>, &'static str>),
+    /// The request broke the method's contract (`protocol_violation`): the session is closed with `SESSION_ERROR` and
+    /// the open `DISPATCH` fails with effect unknown. Nothing of the request may have left the host.
+    Violation(&'static str),
+}
+
+/// The host methods served inside one open `DISPATCH` ([`HostSession::dispatch_serving`]), and the function that
+/// serves them.
+pub struct HostMethods<'m, 'f> {
+    /// The `(family, method)` pairs served; any other is answered `ERR_UNSUPPORTED`.
+    pub methods: &'m [(u16, u16)],
+    /// Serves one request.
+    pub serve: &'f mut dyn FnMut(NestedRequest<'_>) -> NestedAnswer,
+}
+
+impl std::fmt::Debug for HostMethods<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostMethods")
+            .field("methods", &self.methods)
+            .finish_non_exhaustive()
+    }
+}
+
 /// An open, negotiated session.
 #[derive(Debug)]
 pub struct HostSession {
@@ -898,6 +942,41 @@ impl HostSession {
         deadline: Duration,
         ids: &DispatchIds,
     ) -> Result<DispatchReply, ChannelError> {
+        self.dispatch_inner(family, method, body, deadline, ids, None)
+    }
+
+    /// [`HostSession::dispatch`], and while the `DISPATCH` is open, the provider's `REQUEST`s for `host_methods`
+    /// (SEAM-16 §3.19.5 "Host method `metadata.dispatch`", rules 2-4) go to `serve`, one at a time:
+    /// - a `REQUEST` whose `(family, method)` is not in `host_methods`, or whose `correlation` is not this
+    ///   `DISPATCH`'s, is answered `ERR_UNSUPPORTED` and never reaches `serve` (rules 1-2);
+    /// - its deadline is capped at what remains of this `DISPATCH`'s (rule 2);
+    /// - a second `REQUEST` sent before the first one's `RESPONSE` is a `protocol_violation` (rule 3): the session
+    ///   closes and the dispatch fails with effect unknown;
+    /// - `serve` answering [`NestedAnswer::Violation`] closes the session the same way.
+    ///
+    /// # Errors
+    /// As [`HostSession::dispatch`].
+    pub fn dispatch_serving(
+        &mut self,
+        family: u16,
+        method: u16,
+        body: &[u8],
+        deadline: Duration,
+        ids: &DispatchIds,
+        host_methods: HostMethods<'_, '_>,
+    ) -> Result<DispatchReply, ChannelError> {
+        self.dispatch_inner(family, method, body, deadline, ids, Some(host_methods))
+    }
+
+    fn dispatch_inner(
+        &mut self,
+        family: u16,
+        method: u16,
+        body: &[u8],
+        deadline: Duration,
+        ids: &DispatchIds,
+        mut nested: Option<HostMethods<'_, '_>>,
+    ) -> Result<DispatchReply, ChannelError> {
         // SEAM-16 INV-EXT-80: a session that timed out or failed is never reused; the caller connects again
         if self.closed {
             return Err(unavailable("session closed"));
@@ -952,45 +1031,62 @@ impl HostSession {
             }
             return Err(interrupted(format!("DISPATCH: {e}")));
         }
-        let (h, frame_body) = match read_frame_until(&self.stream, self.max_body, until) {
-            Ok(x) => x,
-            Err(ReadError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
+        let frame_body = loop {
+            let (h, frame_body) = match read_frame_until(&self.stream, self.max_body, until) {
+                Ok(x) => x,
+                Err(ReadError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // the answer may still arrive; a late answer must never be read as the next request's, so close
+                    self.closed = true;
+                    send_session_error(&mut self.stream, "deadline_exceeded", "dispatch deadline");
+                    return Err(ChannelError::DeadlineExceeded { ids: sent });
+                }
+                Err(e) => {
+                    self.closed = true;
+                    return Err(interrupted(format!("no DISPATCH_RESULT: {e:?}")));
+                }
+            };
+            if h.frame_type == FrameType::Request
+                && let Some(hm) = nested.as_mut()
             {
-                // the answer may still arrive; a late answer must never be read as the next request's, so close
-                self.closed = true;
-                send_session_error(&mut self.stream, "deadline_exceeded", "dispatch deadline");
-                return Err(ChannelError::DeadlineExceeded { ids: sent });
+                // The SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rules 2-3: only inside this open DISPATCH
+                if let Err(why) =
+                    self.serve_nested(&h, &frame_body, hm.methods, &mut *hm.serve, &sent, until)
+                {
+                    self.closed = true;
+                    send_session_error(&mut self.stream, "protocol_violation", why);
+                    return Err(interrupted(format!("nested REQUEST: {why}")));
+                }
+                continue;
             }
-            Err(e) => {
-                self.closed = true;
-                return Err(interrupted(format!("no DISPATCH_RESULT: {e:?}")));
+            match h.frame_type {
+                FrameType::DispatchResult if h.stream_id == stream_id && h.flags == 0 => {
+                    break frame_body;
+                }
+                FrameType::SessionError => {
+                    self.closed = true;
+                    let e = SessionError::decode(frame_body.as_slice()).unwrap_or_default();
+                    // provider text is bounded and sanitized before it enters a message (status ≤ 64, detail ≤ 256)
+                    return Err(interrupted(format!(
+                        "provider ended the session: {} {}",
+                        sanitize(&e.status, 64),
+                        sanitize(&e.detail, 256)
+                    )));
+                }
+                other => {
+                    self.closed = true;
+                    send_session_error(&mut self.stream, "protocol_violation", "unexpected frame");
+                    return Err(interrupted(format!(
+                        "unexpected {other:?} on stream {} (flags {:#x})",
+                        h.stream_id, h.flags
+                    )));
+                }
             }
         };
-        match h.frame_type {
-            FrameType::DispatchResult if h.stream_id == stream_id && h.flags == 0 => {}
-            FrameType::SessionError => {
-                self.closed = true;
-                let e = SessionError::decode(frame_body.as_slice()).unwrap_or_default();
-                // provider text is bounded and sanitized before it enters a message (status ≤ 64, detail ≤ 256)
-                return Err(interrupted(format!(
-                    "provider ended the session: {} {}",
-                    sanitize(&e.status, 64),
-                    sanitize(&e.detail, 256)
-                )));
-            }
-            other => {
-                self.closed = true;
-                send_session_error(&mut self.stream, "protocol_violation", "unexpected frame");
-                return Err(interrupted(format!(
-                    "unexpected {other:?} on stream {} (flags {:#x})",
-                    h.stream_id, h.flags
-                )));
-            }
-        }
         let r = DispatchResult::decode(frame_body.as_slice()).map_err(|e| {
             self.closed = true;
             interrupted(format!("DISPATCH_RESULT body: {e}"))
@@ -1010,6 +1106,131 @@ impl HostSession {
             status: r.status,
             body: r.body,
         })
+    }
+
+    /// Serves one `REQUEST` read inside the open `DISPATCH` `open` (SEAM-16 §3.19.5 "Host method `metadata.dispatch`"
+    /// rules 1-4). `Err` is a protocol violation: the caller closes the session and fails the dispatch.
+    fn serve_nested(
+        &mut self,
+        h: &frame::FrameHeader,
+        frame_body: &[u8],
+        host_methods: &[(u16, u16)],
+        serve: &mut dyn FnMut(NestedRequest<'_>) -> NestedAnswer,
+        open: &DispatchIds,
+        until: Instant,
+    ) -> Result<(), &'static str> {
+        // provider-opened streams are even and never 0; BODY_FOLLOWS and the other flags are not in this subset
+        if h.stream_id == 0 || !h.stream_id.is_multiple_of(2) || h.flags != 0 {
+            return Err("REQUEST stream or flags");
+        }
+        let d = Dispatch::decode(frame_body)
+            .ok()
+            .filter(|d| d.body_total == d.body.len() as u64 && !proto::has_critical(&d.extensions))
+            .ok_or("REQUEST body")?;
+        // an unknown family index is a protocol violation, never a silent drop (SEAM-16 §3.19.5)
+        let family = u16::try_from(d.family)
+            .ok()
+            .filter(|f| self.accepts(*f))
+            .ok_or("REQUEST family")?;
+        let method = u16::try_from(d.method).map_err(|_| "REQUEST method")?;
+        let req = HostRequest {
+            stream_id: h.stream_id,
+            family,
+            method,
+            body: Vec::new(),
+        };
+        // SEAM-16 INV-EXT-80: (rules 1-2) a method this session does not serve, or a REQUEST under another correlation
+        // than the open DISPATCH's, is answered ERR_UNSUPPORTED and never reaches the caller
+        if !host_methods.contains(&(family, method))
+            || d.correlation.as_slice() != open.correlation().as_slice()
+        {
+            return self
+                .respond(req, Err(STATUS_UNSUPPORTED))
+                .map_err(|_| "RESPONSE write failed");
+        }
+        // (rule 4) the forward is at most max_body; a larger one is answered and never served
+        if d.body_total > u64::from(self.max_body) {
+            return self
+                .respond(req, Err(STATUS_LIMIT_EXCEEDED))
+                .map_err(|_| "RESPONSE write failed");
+        }
+        // (rule 3) one outstanding REQUEST per open DISPATCH: a second one already sent is a violation, judged before
+        // anything of the first is served
+        if self.request_pending() {
+            return Err("a second REQUEST before the first one's RESPONSE");
+        }
+        // (rule 2) the provider's deadline, never longer than what remains of the open DISPATCH
+        let asked = Duration::from_millis(u64::from(d.deadline_ms.max(1)));
+        let remaining = until.saturating_duration_since(Instant::now());
+        let answer = serve(NestedRequest {
+            family,
+            method,
+            body: &d.body,
+            deadline: asked.min(remaining),
+            ids: *open,
+        });
+        match answer {
+            NestedAnswer::Violation(why) => Err(why),
+            NestedAnswer::Respond(result) => {
+                // (rule 3) a REQUEST sent while this one was outstanding is a violation too
+                if self.request_pending() {
+                    return Err("a second REQUEST before the first one's RESPONSE");
+                }
+                self.respond(req, result)
+                    .map_err(|_| "RESPONSE write failed")
+            }
+        }
+    }
+
+    /// Whether a `REQUEST` frame's header is already waiting on the socket (peeked, never consumed, never blocking).
+    fn request_pending(&self) -> bool {
+        let mut head = [0u8; frame::HEADER_LEN];
+        rustix::net::recv(
+            &self.stream,
+            &mut head[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+        )
+        .is_ok_and(|(n, _)| {
+            // the frame type is the header's sixth byte (magic 4, version 1)
+            n > 5 && head.get(5) == Some(&(FrameType::Request as u8))
+        })
+    }
+
+    /// (KMS 2e (ii-a2)) Whether an idle session is still sound, judged without reading or blocking: a peek finds
+    /// nothing waiting. The caller holds the session exclusively, so no `DISPATCH` is open and the provider has nothing
+    /// to send; a waiting byte is a frame nobody asked for (a protocol violation, the session is closed with
+    /// `SESSION_ERROR`), and end of file means the provider went away. A session that already closed answers so too.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`] naming why the session is no longer usable.
+    pub fn idle_check(&mut self) -> Result<(), ChannelError> {
+        if self.closed {
+            return Err(unavailable("the session is closed"));
+        }
+        let mut b = [0u8; 1];
+        match rustix::net::recv(
+            &self.stream,
+            &mut b[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+        ) {
+            Err(rustix::io::Errno::AGAIN) => Ok(()),
+            Ok((0, _)) => {
+                self.closed = true;
+                Err(unavailable("the provider closed the session"))
+            }
+            Ok(_) => {
+                self.closed = true;
+                let why = "a frame on an idle session";
+                send_session_error(&mut self.stream, "protocol_violation", why);
+                Err(unavailable(format!(
+                    "the provider sent {why} (protocol violation)"
+                )))
+            }
+            Err(e) => {
+                self.closed = true;
+                Err(unavailable(format!("session peek failed: {e}")))
+            }
+        }
     }
 
     /// The `HELLO` index of the accepted family `(id, major)`, if the session negotiated it.
@@ -1242,6 +1463,10 @@ impl HostSession {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "host_nested_tests.rs"]
+mod nested_tests;
 
 #[cfg(test)]
 mod tests {

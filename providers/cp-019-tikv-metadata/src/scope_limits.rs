@@ -8,8 +8,14 @@
 //!   a namespace target, its tenant's (written: the target's only, by compare-and-set), and for a namespace target the
 //!   actor's Idempotency `0x0B` rows and outbox partition 0 (`nv_stx_metadata::scope_gate`).
 //! - **Reads.** [`read_scope_limits`] answers either target's document (generation 0: none).
+//! - **Who may set (SEAM-21 §3.5, SEAM-14 §3.11.1 rule 3, OD-AUZ-30).** With no authorization provider the only
+//!   tenant administrator is the tenant's root, and no super-administrator session reaches a cluster route yet, so
+//!   the writer decides the role itself and never takes it from the request: the security-profile route's owner check
+//!   (`namespace_profile::owner_check`) runs first in the transaction (the Active tenant's `root_principal` is the
+//!   actor, Active at the session's `principal_state_generation`; every failure is `AUZ_DENIED`), and the change is
+//!   then judged as [`AdminRole::TenantAdministrator`]'s.
 //! - **Namespace writes (XO ruling R(1), 14 November 2026).** [`put_namespace_limits`] runs as the security-profile
-//!   route does, in ONE transaction: the actor's `0x0B` record for the key fingerprint is read first (same digest: the
+//!   route does, in ONE transaction: after the owner check the actor's `0x0B` record for the key fingerprint is read (same digest: the
 //!   stored outcome is answered and nothing is written; another digest: `ERR_IDEMPOTENCY_KEY_REUSED`). Absent, the
 //!   namespace's document is read for update and compared with the caller's `If-Match` (`ERR_REVISION_CONFLICT`), its
 //!   tenant's document is read for update and the change is checked against SEAM-21 §3.5 (who may set, settable,
@@ -39,7 +45,7 @@ use nv_stx_metadata::records::publication::Body as _;
 
 use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
 use crate::bucket_limits::{configured_of_entries, entries_of, patch_error};
-use crate::namespace_profile::{ProfileAudit, ProfileIdempotency};
+use crate::namespace_profile::{ProfileAudit, ProfileIdempotency, owner_check};
 
 /// A tenant's or namespace's limits as stored: the configured document's generation (0: no document, ETag
 /// `"lim-0"`) and its configured terms (an absent dimension takes its SEAM-21 registry default).
@@ -75,8 +81,6 @@ pub struct PutScopeLimitsRequest<'a> {
     pub expected_generation: u64,
     /// The typed change.
     pub patch: &'a LimitsPatch,
-    /// The caller's role over the scope, as CP-023 decided it (SEAM-21 §3.5 rule 1).
-    pub role: AdminRole,
     /// The dimensions this binary enforces: [`DimensionRegistry::production`] in every product caller.
     pub registry: &'a DimensionRegistry,
     /// The route's idempotency binding as the agent filled it (SEAM-17 §3.2.1 fields 4 and 9).
@@ -117,7 +121,7 @@ fn limits_of(doc: Option<&LimitsConfigDocument>) -> Result<ScopeLimits, MdError>
 /// The registered refusal of a well-formed tenant or namespace change.
 fn scope_refusal(r: ScopePatchRefusal) -> MdError {
     match r {
-        // SEAM-21 INV-ADM-19: no self-raise; CP-023 already refused this role, so reaching here is a second check
+        // SEAM-21 INV-ADM-19: no self-raise; a tenant administrator may not set this field at this scope
         ScopePatchRefusal::NotPermitted => refuse(auz::AUZ_DENIED),
         // SEAM-21 INV-ADM-18: above the parent's current ceiling
         ScopePatchRefusal::ParentLimit(_) => refuse(adm::ADM_PARENT_LIMIT),
@@ -163,6 +167,8 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
 ) -> Result<NamespaceLimitsWritten, MdError> {
     let scope = req.scope;
     let idem = req.idem;
+    // SEAM-14 INV-AUZ-62: the owner check runs first, in this transaction (module docs "Who may set")
+    owner_check(txn, scope, idem).await?;
     let idem_key = IdempotencyRecordKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),
@@ -211,8 +217,13 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
         .await?;
     let parent =
         ParentCeilings::of_tenant(&limits_of(tenant_doc.as_ref().map(|v| &v.record))?.configured);
+    // SEAM-21 INV-ADM-19: the role is the owner check's (the tenant's root is its administrator), never the request's
     req.registry
-        .check_scope_patch(LimitsTarget::Namespace(&parent), req.role, req.patch)
+        .check_scope_patch(
+            LimitsTarget::Namespace(&parent),
+            AdminRole::TenantAdministrator,
+            req.patch,
+        )
         .map_err(scope_refusal)?;
     let mut configured = limits_of(current.as_ref().map(|v| &v.record))?.configured;
     req.patch.apply(&mut configured);
@@ -297,6 +308,10 @@ where
     // SEAM-17 INV-MGT-12: (ruling R(2)) no transactional tenant audit stream exists yet, so a tenant change is planned
     if req.scope.limits_namespace().is_none() {
         return Err(refuse(err::ERR_FEATURE_PLANNED));
+    }
+    // SEAM-14 INV-AUZ-62: the owner check needs the generation the session was verified at; 0 names none
+    if req.idem.principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
     }
     req.patch.check().map_err(patch_error)?;
     let mut txn = authority
