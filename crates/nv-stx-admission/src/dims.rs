@@ -319,8 +319,13 @@ impl Default for DimensionRegistry {
 
 /// The rows a bucket-scope view lists: every settable row with the bucket scope, in code order.
 pub fn bucket_rows() -> impl Iterator<Item = &'static DimensionRow> {
+    scope_rows(Scopes::B)
+}
+
+/// The settable rows of `scopes`, in code order (WP-D3-19: the tenant and namespace `/limits` views).
+pub fn scope_rows(scopes: Scopes) -> impl Iterator<Item = &'static DimensionRow> {
     ROWS.iter()
-        .filter(|r| r.settable() && r.scopes.contains(Scopes::B))
+        .filter(move |r| r.settable() && r.scopes.contains(scopes))
 }
 
 #[cfg(test)]

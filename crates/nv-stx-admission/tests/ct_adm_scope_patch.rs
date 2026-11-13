@@ -209,3 +209,38 @@ fn only_an_enforced_row_of_the_scope_is_settable_and_no_guarantee_is_offered() {
     );
     assert_eq!(wider.check_scope_patch(ns, su, &unset(UPLOADS)), Ok(()));
 }
+
+/// SEAM-21 OD-ADM-10 (owner ruling, 13 November 2026): the tenant and namespace `/limits` view never reports an applied
+/// generation. PRESERVE: the configured generation, its ETag and a configured term (sourced to the scope) show; an
+/// unconfigured row shows its default. DENY: `enforced_generation` is `"0"` and `apply_state` `"pending"`, whatever the
+/// configured generation, and a tenant view lists no namespace-only row (`multipart_uploads`).
+#[test]
+fn ct_adm_scope_view_reports_configured_and_pending_never_applied() {
+    use nv_stx_admission::scope::{LimitsScope, scope_view};
+    let reg = DimensionRegistry::production();
+    let mut configured = BTreeMap::new();
+    configured.insert(TOTAL, terms(LimitValue::Max(7)));
+    for (scope, name) in [
+        (LimitsScope::Tenant, "tenant"),
+        (LimitsScope::Namespace, "namespace"),
+    ] {
+        for g in [0u64, 5] {
+            let v: serde_json::Value =
+                serde_json::from_slice(&scope_view(scope, &reg, g, &configured).unwrap()).unwrap();
+            assert_eq!(v["scope"], name);
+            assert_eq!(v["configured_generation"], g.to_string());
+            assert_eq!(v["etag"], format!("\"lim-{g}\""));
+            assert_eq!(v["enforced_generation"], "0");
+            assert_eq!(v["apply_state"], "pending");
+            let dims = v["dimensions"].as_array().unwrap();
+            let total = dims
+                .iter()
+                .find(|d| d["dimension"] == "logical_total_bytes")
+                .unwrap();
+            assert_eq!(total["source"], name);
+            assert!(dims.iter().any(|d| d["source"] == "default"));
+            let uploads = dims.iter().any(|d| d["dimension"] == "multipart_uploads");
+            assert_eq!(uploads, scope == LimitsScope::Namespace, "{name}");
+        }
+    }
+}

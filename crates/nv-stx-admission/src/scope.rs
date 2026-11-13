@@ -46,7 +46,90 @@ impl LimitsScope {
             Self::Namespace => Scopes::N,
         }
     }
+
+    /// The scope's `/limits` `scope.kind` and configured-terms `source`.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::Namespace => "namespace",
+        }
+    }
 }
+
+#[cfg(feature = "json")]
+mod json {
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+
+    use super::LimitsScope;
+    use crate::bucket::etag;
+    use crate::dims::{DimensionCode, DimensionRegistry, scope_rows};
+    use crate::limits::LimitTerms;
+
+    #[derive(Serialize)]
+    struct ViewEntry<'a> {
+        dimension: &'a str,
+        unit: &'a str,
+        enforced: bool,
+        source: &'a str,
+        terms: LimitTerms,
+    }
+
+    #[derive(Serialize)]
+    struct View<'a> {
+        scope: &'a str,
+        configured_generation: String,
+        enforced_generation: &'a str,
+        apply_state: &'a str,
+        etag: String,
+        dimensions: Vec<ViewEntry<'a>>,
+    }
+
+    /// The JSON view of a tenant's or namespace's configured limits (SEAM-21 §3.20, the WP-D3-19 task 2 subset; the
+    /// bucket view's shape plus §3.20's generation pair): `configured_generation` (0: no document) and `etag`, then one
+    /// entry per settable dimension of `scope` in code order, with its unit, whether `registry` enforces it, and its
+    /// configured terms (`source` the scope's name) or the registry default (`"default"`).
+    ///
+    /// SEAM-21 OD-ADM-10 (owner ruling, 13 November 2026): nothing is enforced from a tenant or namespace document until
+    /// task 3's envelope and grant exist, so `enforced_generation` is always `"0"` and `apply_state` always
+    /// `"pending"`, never `"applied"`.
+    ///
+    /// # Errors
+    /// `serde_json`'s, which these types never raise.
+    pub fn scope_view(
+        scope: LimitsScope,
+        registry: &DimensionRegistry,
+        generation: u64,
+        configured: &BTreeMap<DimensionCode, LimitTerms>,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        let dimensions = scope_rows(scope.scopes())
+            .map(|r| {
+                let (source, terms) = configured
+                    .get(&r.code)
+                    .map_or(("default", r.default_terms()), |t| (scope.name(), *t));
+                ViewEntry {
+                    dimension: r.name,
+                    unit: r.unit,
+                    enforced: registry.is_enforced(r.code),
+                    source,
+                    terms,
+                }
+            })
+            .collect();
+        serde_json::to_vec(&View {
+            scope: scope.name(),
+            configured_generation: generation.to_string(),
+            enforced_generation: "0",
+            apply_state: "pending",
+            etag: etag(generation),
+            dimensions,
+        })
+    }
+}
+
+#[cfg(feature = "json")]
+pub use json::scope_view;
 
 /// A tenant's current ceilings, the parent of its namespaces: one per dimension of its configured document. A
 /// dimension the document does not name takes the registry default, which is never a `Max` (§3.5), so it is
