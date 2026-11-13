@@ -450,7 +450,10 @@ mod tests {
             pkgs.is_empty() && unowned == ["Cargo.lock"],
             "{pkgs:?} {unowned:?}"
         );
-        assert_eq!(ids, ["s3-put-get-head-delete", "s3-two-namespace-isolation"]);
+        assert_eq!(
+            ids,
+            ["s3-put-get-head-delete", "s3-two-namespace-isolation"]
+        );
         let (_, _, ids) = pick(&["plugins/Cargo.lock"]);
         assert_eq!(
             ids,
