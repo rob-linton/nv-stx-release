@@ -180,7 +180,8 @@ pub(crate) fn resume(host: &ClaimHost, v: &VerifiedSession, rq: &RequestId) -> R
         reconcile_requested,
         "recovery resume: audited; readiness re-evaluated"
     );
-    let Some(readiness) = crate::mgmt::session::readiness_body(host) else {
+    // the record and the reconcile are done: an unreadable installed count must not turn this into a refusal
+    let Some(readiness) = crate::mgmt::session::resume_readiness_body(host) else {
         return Reply::Refused(Refusal::problem(err::ERR_INTERNAL));
     };
     let body = RecoveryResumed {
