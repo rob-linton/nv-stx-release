@@ -1423,6 +1423,16 @@ impl<S: ExecSource> ExecHost<S> {
                         scan_ms,
                         "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
                     );
+                } else {
+                    // E5b-3 (XO, 12 Nov 2026): the start-up scan's time is logged on every start, a clean one with
+                    // nothing to replay included, so its bound can be read beside the floor's skipped/scanned
+                    tracing::info!(
+                        namespace = %scope.namespace,
+                        found = 0,
+                        segments = scanned.len(),
+                        scan_ms,
+                        "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+                    );
                 }
                 continue;
             }
@@ -1500,6 +1510,7 @@ impl<S: ExecSource> ExecHost<S> {
                 damaged,
                 quarantined,
                 tail_unverified,
+                segments = scanned.len(),
                 scan_ms,
                 replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
@@ -2851,19 +2862,22 @@ impl<S: ExecSource> SessionExec<S> {
         let t = super::spans::Timer::start();
         let whole = self.host.whole_digest(&scope.namespace);
         let ctx = Arc::clone(&a.ctx);
+        // S5.13 v2: in a bed build with spans attached, the resolve's `block_on` is split like the view's
+        let mut split = super::spans::ViewSplit::start_resolve(self.host.spans.attached());
         let got = match held {
-            Some(h) => {
-                rt.block_on(
-                    data.engine
-                        .get_held(ctx, &req, store_scope, a.execution, whole, h),
-                )
-            }
-            None => rt.block_on(
+            Some(h) => split.block_on(
+                &rt,
+                data.engine
+                    .get_held(ctx, &req, store_scope, a.execution, whole, h),
+            ),
+            None => split.block_on(
+                &rt,
                 data.engine
                     .get_with(ctx, &req, store_scope, a.execution, whole),
             ),
         };
         t.end("cp019.resolve", got.is_ok());
+        split.end(got.is_ok());
         let mut get = match got {
             Ok(g) => g,
             // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops

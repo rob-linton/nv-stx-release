@@ -22,9 +22,15 @@
 //! verification. Cached bytes: `packages/cache/<hex>.nvx` (0600, in 0700 directories), synced and renamed before the
 //! entry commits; a file without an entry is removed at start, never adopted.
 //!
+//! A production console prechecks under its stored `S/trust` policy (WP-D3-26 task 2): steps 10-13 with that policy and
+//! the console's own clock, read once per precheck, so a wrong-signer build is `DEP_SIGNER_NOT_TRUSTED` and a revoked
+//! one `DEP_ARTIFACT_REVOKED`, the codes a card gives. No stored policy, or one that is not fresh (SEAM-23 INV-CON-53,
+//! [`freshness`]), is no trust: step 10 refuses every artifact with `CON_UNSIGNED_REJECTED`, as before `S/trust` existed, and never
+//! passes on stale trust. A PDK console is unchanged. The precheck only selects artifacts: a card never takes it for its
+//! own verification (INV-CON-20).
+//!
 //! Interim (in the PR body): upload sessions are in memory, so a console restart drops open uploads (the client
-//! reserves again); a production console has no trust policy yet (`S/trust` is a later slice), so it refuses every
-//! upload at step 10; no audit record for an upload.
+//! reserves again); no audit record for an upload.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -52,6 +58,7 @@ use serde::Serialize;
 use super::enroll::{json, now_ms};
 use super::{Answer, Console, Head, entropy};
 
+use crate::store::trust::{StoredTrust, freshness};
 use crate::store::{
     CacheEntry, CacheStep, ConsoleStore, CorePrecheck, Enrollment, ROLE_PDK, Rec, TxnError,
 };
@@ -521,23 +528,46 @@ pub(super) struct Expected<'a> {
 }
 
 /// The precheck's outcome for `u`'s bytes at `path`: the cache entry, or why it failed.
-fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, UploadFailure> {
+fn precheck(
+    now: u64,
+    path: &Path,
+    u: &Upload,
+    pdk: bool,
+    trust: Option<&StoredTrust>,
+) -> Result<CacheEntry, UploadFailure> {
     let x = Expected {
         digest: u.reservation.expected_digest,
         total_size: u.reservation.total_size,
         release: Some(&u.reservation),
     };
-    verify(now, path, &x, pdk, "upload", &u.owner)
+    verify(now, path, &x, pdk, trust, "upload", &u.owner)
+}
+
+/// The trust a precheck on console `c` evaluates with: the stored `S/trust` policy on a production console, nothing on
+/// a PDK console. A store that cannot be read refuses the precheck: "no policy" would be a guess.
+pub(super) fn precheck_trust(c: &Console, pdk: bool) -> Result<Option<StoredTrust>, UploadFailure> {
+    if pdk {
+        return Ok(None);
+    }
+    c.store.trust().map_err(|_| {
+        failure(
+            "ERR_DEPENDENCY_UNAVAILABLE",
+            None,
+            "the trust policy could not be read",
+        )
+    })
 }
 
 /// The console precheck of the bytes at `path` against `x`, in this console role's mode (`pdk`: `Development` with the
 /// first epoch, else `Production`): the cache entry it would commit, with `source` and `by` (the principal's text) as
-/// given, or why it failed. Uploads and imports share it.
+/// given, or why it failed. Uploads and imports share it. `now` is the console's clock (Unix ms), read once by the
+/// caller; `trust` is [`precheck_trust`]'s answer, used only in `Production` and only while fresh at `now`.
 pub(super) fn verify(
     now: u64,
     path: &Path,
     x: &Expected<'_>,
     pdk: bool,
+    trust: Option<&StoredTrust>,
     source: &str,
     by: &str,
 ) -> Result<CacheEntry, UploadFailure> {
@@ -555,11 +585,12 @@ pub(super) fn verify(
     } else {
         AdmissionMode::Production
     };
+    // SEAM-23 INV-CON-53: trust that is not fresh is no trust, so step 10 refuses as with no policy (fail closed)
+    let trust = trust.filter(|t| !pdk && freshness(t, now).fresh);
     let policy = PrecheckPolicy {
         mode,
-        // interim: no console trust policy yet (S/trust), so production refuses at step 10
-        trust: None,
-        now_unix_s: None,
+        trust: trust.map(|t| &t.policy),
+        now_unix_s: trust.map(|_| now / 1000),
         expected_digest: Some(x.digest),
         max_bytes: total,
     };
@@ -789,7 +820,10 @@ fn complete(c: &Console, owner: &str, id: &str) -> Answer {
     };
     let pdk = c.store.identity().role == ROLE_PDK;
     let part = p.part(id);
-    let outcome = precheck(c.wall_ms(), &part, &snapshot, pdk).and_then(|e| cache(c, &part, e));
+    let now = c.wall_ms();
+    let outcome = precheck_trust(c, pdk)
+        .and_then(|t| precheck(now, &part, &snapshot, pdk, t.as_ref()))
+        .and_then(|e| cache(c, &part, e));
     if outcome.is_err() {
         let _ = fs::remove_file(&part);
     }
@@ -979,13 +1013,13 @@ mod tests {
         fs::write(&path, &nvx).unwrap();
         let u = upload(r.clone());
 
-        let f = precheck(7, &path, &u, false).unwrap_err();
+        let f = precheck(7, &path, &u, false, None).unwrap_err();
         assert_eq!(
             (f.code.as_str(), f.step),
             ("CON_UNSIGNED_REJECTED", Some(10))
         );
 
-        let e = precheck(7, &path, &u, true).unwrap();
+        let e = precheck(7, &path, &u, true, None).unwrap();
         assert_eq!(e.artifact, r.expected_digest.to_string());
         assert_eq!(e.visibility, "development");
         assert_eq!(e.size, u64::try_from(nvx.len()).unwrap());
@@ -1006,9 +1040,124 @@ mod tests {
         // DENY: another reserved release is DEP_UPLOAD_UNBOUND, even though the bytes verify
         let mut other = r;
         other.release.version = "9.9.9".to_owned();
-        let f = precheck(7, &path, &upload(other), true).unwrap_err();
+        let f = precheck(7, &path, &upload(other), true, None).unwrap_err();
         assert_eq!(f.code, "DEP_UPLOAD_UNBOUND");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const PRE_RELEASE_POLICY: &str =
+        include_str!("../../../../packaging/trust/pre-release.trust-policy.json");
+    const PRE_RELEASE_SIGNED: &[u8] = include_bytes!(
+        "../../../../crates/nv-stx-package/tests/data/production-roots/signed-pre-release.nvx"
+    );
+    const PRODUCTION_SIGNED: &[u8] = include_bytes!(
+        "../../../../crates/nv-stx-package/tests/data/production-roots/signed-production.nvx"
+    );
+    const WRONG_KEY_SIGNED: &[u8] = include_bytes!(
+        "../../../../crates/nv-stx-package/tests/data/production-roots/signed-wrong-key.nvx"
+    );
+
+    fn pre_release() -> nv_stx_package::trust::TrustPolicy {
+        nv_stx_package::trust::TrustPolicy::from_json(PRE_RELEASE_POLICY.as_bytes()).unwrap()
+    }
+
+    /// `p` as `S/trust` stored it, synced when its trust timestamp was issued.
+    fn stored(p: nv_stx_package::trust::TrustPolicy) -> StoredTrust {
+        let synced = p.freshness.issued_at_s * 1000;
+        StoredTrust::new(PRE_RELEASE_POLICY.as_bytes().to_vec(), p, synced)
+    }
+
+    /// The production console's import precheck of `nvx` at `now` (Unix ms) under `trust`.
+    fn import_precheck(
+        tag: &str,
+        nvx: &[u8],
+        now: u64,
+        trust: Option<&StoredTrust>,
+    ) -> Result<CacheEntry, UploadFailure> {
+        let dir = std::env::temp_dir().join(format!("nvstx-console-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        let path = dir.join("a.part");
+        fs::write(&path, nvx).unwrap();
+        let size = u64::try_from(nvx.len()).unwrap();
+        let digest =
+            super::super::import::manifest_digest(&mut File::open(&path).unwrap(), size).unwrap();
+        let x = Expected {
+            digest,
+            total_size: size,
+            release: None,
+        };
+        let r = verify(now, &path, &x, false, trust, "import", "pr_x");
+        let _ = fs::remove_dir_all(&dir);
+        r
+    }
+
+    /// WP-D3-26 task 2, console half: a production console prechecks under its stored `S/trust` policy.
+    /// ALLOW: the pre-release-signed artifact under the pre-release policy is cached with both statuses `verified` and
+    /// steps 12-13 run. DENY: a production-signed (wrong signer) and a wrong-key build are `DEP_SIGNER_NOT_TRUSTED` at
+    /// step 10, a revoked digest `DEP_ARTIFACT_REVOKED`, the codes a card gives.
+    #[test]
+    fn production_precheck_admits_the_trusted_signer_and_refuses_wrong_signer_and_revoked() {
+        let t = stored(pre_release());
+        let now = (t.policy.freshness.issued_at_s + 3600) * 1000;
+
+        let e = import_precheck("allow", PRE_RELEASE_SIGNED, now, Some(&t)).unwrap();
+        assert_eq!(
+            (
+                e.precheck.signature_status.as_str(),
+                e.precheck.provenance_status.as_str()
+            ),
+            ("verified", "verified")
+        );
+        assert_eq!(e.visibility, "global_admitted");
+        assert_eq!(e.precheck.trust_generation, t.generation);
+        for s in &e.precheck.steps {
+            let want = if (5..=8).contains(&s.step) {
+                "not_evaluated"
+            } else {
+                "pass"
+            };
+            assert_eq!(s.result, want, "step {}", s.step);
+        }
+
+        for (what, nvx) in [
+            ("wrong-signer", PRODUCTION_SIGNED),
+            ("wrong-key", WRONG_KEY_SIGNED),
+        ] {
+            let f = import_precheck(what, nvx, now, Some(&t)).unwrap_err();
+            assert_eq!(
+                (f.code.as_str(), f.step),
+                ("DEP_SIGNER_NOT_TRUSTED", Some(10)),
+                "{what}: {}",
+                f.detail
+            );
+        }
+
+        let mut revoked = pre_release();
+        revoked
+            .freshness
+            .revoked_digests
+            .push(e.artifact.parse().unwrap());
+        let r = stored(revoked);
+        let f = import_precheck("revoked", PRE_RELEASE_SIGNED, now, Some(&r)).unwrap_err();
+        assert_eq!(f.code, "DEP_ARTIFACT_REVOKED", "{}", f.detail);
+    }
+
+    /// SEAM-23 INV-CON-53: DENY, trust that is not fresh (past `freshness_max_age_s` since the sync) is no trust, so the
+    /// trusted signer is refused at step 10 exactly as with no stored policy; its control, one millisecond earlier, passes.
+    #[test]
+    fn production_precheck_on_stale_or_absent_trust_fails_closed_at_step_10() {
+        let t = stored(pre_release());
+        let stale = t.synced_at_ms + u64::from(t.policy.freshness_max_age_s) * 1000;
+        assert!(import_precheck("fresh", PRE_RELEASE_SIGNED, stale - 1, Some(&t)).is_ok());
+        for (what, trust) in [("stale", Some(&t)), ("absent", None)] {
+            let f = import_precheck(what, PRE_RELEASE_SIGNED, stale, trust).unwrap_err();
+            assert_eq!(
+                (f.code.as_str(), f.step),
+                ("CON_UNSIGNED_REJECTED", Some(10)),
+                "{what}"
+            );
+        }
     }
 
     /// A served console (PDK role, as `init` makes it) whose package routes the tests call directly.
