@@ -2116,3 +2116,474 @@ fn binary_feed_client_without_a_verifier_refuses_id_revocation_feed_stale() {
     drop(a);
     b.assert_state(GENESIS_ENTRIES, "nothing reached the handler");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// op 0x0201 RegisterSecurityDomain and the BEP created at the first lease (WP-M0-20 task 4c slice 2c; XO rulings of
+// 13 Nov 2026, option (B)): the agent's SCC registration against the storage client's pool batches on the same serve
+
+/// The `local-software` pool genesis (`src/test_fixtures.rs` `PoolFixture`): namespace A's domain and BEP, namespace B
+/// with its own domain, key and BEP, the genesis instance assigned to both; no revocation.
+const POOL: Genesis = Genesis {
+    k: 1,
+    n: 1,
+    store: true,
+    revoke_v1: false,
+    software: true,
+    pool: true,
+};
+/// The SEAM-14 role naming the CP-023 service principal (the wire string nv-stx8's minter puts in the assertion).
+const REGISTRAR: &str = "namespace.key-domain-registrar";
+
+/// The op 0x0201 body bytes, built by hand from the frozen field numbers (1, 2 bytes; 3, 4 varint): an oracle
+/// independent of the proto crate's encoder, and the only way to send a body its strict encoder refuses.
+fn register_body(
+    sd: &[u8; 16],
+    bep: Option<&[u8; 16]>,
+    suite_code: u16,
+    suite_version: u16,
+) -> Vec<u8> {
+    let varint = |out: &mut Vec<u8>, mut v: u32| {
+        while v >= 0x80 {
+            out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
+            v >>= 7;
+        }
+        out.push(u8::try_from(v).unwrap());
+    };
+    let mut out = vec![0x0a, 16];
+    out.extend_from_slice(sd);
+    if let Some(bep) = bep {
+        out.extend_from_slice(&[0x12, 16]);
+        out.extend_from_slice(bep);
+    }
+    if suite_code != 0 {
+        out.push(0x18);
+        varint(&mut out, u32::from(suite_code));
+    }
+    if suite_version != 0 {
+        out.push(0x20);
+        varint(&mut out, u32::from(suite_version));
+    }
+    out
+}
+
+/// A status-0 answer's `RegisterSecurityDomainResult` as four flags (domain, security domain, BEP, default).
+#[track_caller]
+fn registered(r: &wire::KmsAdminResult) -> (bool, bool, bool, bool) {
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let x = wire::RegisterSecurityDomainResult::decode_body(&r.body).unwrap();
+    (
+        x.domain_created,
+        x.security_domain_added,
+        x.bep_created,
+        x.default_recorded,
+    )
+}
+
+/// The batch refusal's `KeyStatus`.
+#[track_caller]
+fn batch_refused(r: Result<nv_stx_kms_client::pool::DekBatch, ClientError>) -> KeyStatus {
+    match r {
+        Err(ClientError::Refused { status, .. }) => status,
+        Err(other) => panic!("expected serve's refusal, got {other:?}"),
+        Ok(batch) => panic!("a batch was granted: {batch:?}"),
+    }
+}
+
+/// Keeps only the SHA-256 of the DEK bytes it is lent (the tests compare DEKs by digest, never print one).
+#[derive(Default)]
+struct DigestSink(Option<[u8; 32]>);
+
+impl nv_stx_kms_client::secret::KeyImportSink for DigestSink {
+    fn import(&mut self, key: &[u8]) {
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key);
+        self.0 = Some(d.as_ref().try_into().unwrap());
+    }
+}
+
+/// Every DEK of `batch` as (digest, the record envelope that names `bep`).
+fn drain(
+    batch: &mut nv_stx_kms_client::pool::DekBatch,
+    clock: &ManualClock,
+) -> Vec<([u8; 32], nv_stx_kms_client::pool::UnwrapRequest)> {
+    let mut out = Vec::new();
+    while let Some(w) = batch.next_write_key(clock).unwrap() {
+        let nv_stx_kms_client::pool::WriteKey { dek, envelope } = w;
+        let mut sink = DigestSink::default();
+        dek.expose_once(&mut sink).unwrap();
+        let kc = nv_stx_kms_proto::envelope::KeyContext::from_bytes(&envelope.key_context).unwrap();
+        out.push((
+            sink.0.unwrap(),
+            nv_stx_kms_client::pool::UnwrapRequest {
+                bep: kc.bep,
+                key_context: envelope.key_context,
+                wrapped_dek_value: envelope.wrapped_dek,
+                record_id: nv_stx_types::id::RecordId::from_bytes(random16()).unwrap(),
+            },
+        ));
+    }
+    out
+}
+
+impl Bed {
+    fn pool(&self) -> test_fixtures::PoolFixture {
+        self.fixture.pool.expect("harness: a pool genesis")
+    }
+
+    /// A signed op 0x0201 request carrying `op_body` in `scope`, minted for the CP-023 service principal, with `tweak`
+    /// applied to the assertion first.
+    fn register_request(
+        &self,
+        op_body: Vec<u8>,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0201;
+        a.roles = [REGISTRAR.to_owned()].into_iter().collect();
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_REGISTER_SECURITY_DOMAIN;
+        m.encode_body().unwrap().to_vec()
+    }
+
+    /// A storage session of the pool genesis in `scope` (no revocation yet).
+    fn pool_session(&self, scope: NamespaceScope) -> KmsSession {
+        let mut h = self.hello();
+        h.scope = scope;
+        h.last_revocation_seq = 0;
+        KmsSession::connect(&self.client(), h).unwrap()
+    }
+}
+
+/// The stored BEP projection of `(scope, bep)` and the registered default of `(scope, sd)`, from the store the test
+/// opened after serve stopped.
+fn bep_in(
+    opened: &UnsealedStore,
+    scope: &NamespaceScope,
+    bep: nv_stx_types::id::BucketEncryptionProfileId,
+) -> Option<nv_stx_kms_core::policy::BepView> {
+    use nv_stx_kms_core::policy::StateView as _;
+    opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap()
+        .bep(scope, bep)
+}
+fn default_in(
+    opened: &UnsealedStore,
+    scope: &NamespaceScope,
+    sd: &nv_stx_types::id::SecurityDomainId,
+) -> Option<(u16, u16)> {
+    opened
+        .store
+        .security_domain_record(scope, sd)
+        .unwrap()
+        .map(|r| (r.suite_code, r.suite_version))
+}
+
+/// Integrate-first (real binary; option (B)): op 0x0201 over the SCC records namespace A's security domain default
+/// without a BEP, and then the storage client's first pool batch for a BEP the KMS has never seen creates that BEP,
+/// pinned to the default.
+///
+/// - ALLOW: the registration answers `default_recorded` only; its equal replay (a fresh assertion) answers all-false.
+/// - ALLOW: the first batch for the new BEP is granted, the second reuses it, and `UnwrapDeks` returns each DEK.
+/// - DENY, each refused with no BEP created anywhere: (a) namespace B's security domain is not registered; (b) another
+///   suite than the default; (c) `UnwrapDeks` of an envelope naming an unknown BEP; (d) a namespace-B session naming
+///   namespace A's registered security domain; (e) namespace B's existing BEP ID named from namespace A (its
+///   projection unchanged).
+///
+/// Oracle: the state store opened by the test after serve stopped.
+#[test]
+fn binary_register_then_the_first_lease_creates_the_bep_and_round_trips() {
+    let mut b = bed_with("scc-register-first-use", POOL);
+    let f = b.fixture.clone();
+    let pool = b.pool();
+    let sd_a = f.domain.security_domain().unwrap();
+    let sd_b = pool.other_domain.security_domain().unwrap();
+    let suite = test_fixtures::POOL_SUITE;
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+
+    // ALLOW: the default alone, then its replay
+    let body = register_body(sd_a.as_bytes(), None, suite.0, suite.1);
+    let (_, r) = a.admin(&b.register_request(body.clone(), f.scope, |_| {}));
+    assert_eq!(registered(&r), (false, false, false, true));
+    assert!(r.audit_index > 0, "{r:?}");
+    let (_, r) = a.admin(&b.register_request(body, f.scope, |_| {}));
+    assert_eq!(registered(&r), (false, false, false, false), "a replay");
+
+    // ALLOW: the first lease creates the BEP, the second reuses it, and each DEK unwraps
+    let clock = ManualClock(9_000_000_000);
+    let arena = nv_stx_kms_client::secret::DekArena::new(16).unwrap();
+    let mut s = b.pool_session(f.scope);
+    let fresh = nv_stx_types::id::BucketEncryptionProfileId::from_bytes(random16()).unwrap();
+    let mut first = s
+        .issue_dek_batch(f.domain, fresh, suite.0, 2, [1u8; 32], &clock, &arena)
+        .unwrap();
+    assert_eq!(*first.lease().key().key_id(), f.key_id);
+    let mut issued = drain(&mut first, &clock);
+    let mut second = s
+        .issue_dek_batch(f.domain, fresh, suite.0, 1, [2u8; 32], &clock, &arena)
+        .unwrap();
+    issued.extend(drain(&mut second, &clock));
+    assert_eq!(issued.len(), 3);
+    assert!(issued.iter().all(|(_, req)| req.bep == fresh));
+    let items: Vec<_> = issued.iter().map(|(_, req)| req.clone()).collect();
+    let digests: Vec<_> = s
+        .unwrap_deks(f.domain, &items, [3u8; 32], &arena)
+        .unwrap()
+        .into_iter()
+        .map(|u| {
+            let dek = u.expect("unwrapped");
+            let mut sink = DigestSink::default();
+            dek.expose_to(&mut sink).unwrap();
+            sink.0.unwrap()
+        })
+        .collect();
+    assert_eq!(
+        digests,
+        issued.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+        "each envelope unwraps to the DEK issued with it"
+    );
+
+    // DENY (c): an unwrap naming a BEP the KMS has never seen (the envelope otherwise genuine); a per-item refusal
+    // leaves the session usable
+    let unseen_c = nv_stx_types::id::BucketEncryptionProfileId::from_bytes(random16()).unwrap();
+    let mut forged = items[0].clone();
+    forged.bep = unseen_c;
+    forged.key_context = nv_stx_kms_proto::envelope::KeyContext {
+        purpose: KeyPurpose::ObjectRecord,
+        key_provider: b.authority(),
+        bep: unseen_c,
+    }
+    .to_bytes();
+    let out = s
+        .unwrap_deks(f.domain, &[forged], [6u8; 32], &arena)
+        .unwrap();
+    assert!(
+        matches!(out.as_slice(), [Err(_)]),
+        "an unknown BEP unwraps nothing"
+    );
+
+    // a refused batch leaves its session unusable (kms-client `guarded`): each DENY below runs on a fresh session
+    let refused_in = |scope: NamespaceScope,
+                      domain: nv_stx_kms_proto::keyref::KeyDomain,
+                      bep: nv_stx_types::id::BucketEncryptionProfileId,
+                      suite_code: u16| {
+        batch_refused(
+            b.pool_session(scope)
+                .issue_dek_batch(domain, bep, suite_code, 1, [4u8; 32], &clock, &arena),
+        )
+    };
+    let unseen = || nv_stx_types::id::BucketEncryptionProfileId::from_bytes(random16()).unwrap();
+    // DENY (b): another suite than the registered default, for another unseen BEP
+    let unseen_b = unseen();
+    assert_eq!(
+        refused_in(f.scope, f.domain, unseen_b, suite.0 + 1),
+        KeyStatus::NamespaceMismatch
+    );
+    // DENY (e): namespace B's BEP ID from namespace A
+    assert_eq!(
+        refused_in(f.scope, f.domain, pool.other_bep, suite.0),
+        KeyStatus::NamespaceMismatch
+    );
+    // DENY (a): namespace B's own security domain was never registered
+    let unseen_a = unseen();
+    assert_eq!(
+        refused_in(pool.other_scope, pool.other_domain, unseen_a, suite.0),
+        KeyStatus::NamespaceMismatch
+    );
+    // DENY (d): a namespace-B session naming namespace A's registered security domain, as a key domain of B (serve's
+    // answer: B holds no key policy for it, §3.10 row 4 `DENIED_ROLE`, before row 5's BEP), and as A's own key domain
+    // (the client's codec refuses to send it; serve's codec and its session-scope check refuse it too, and
+    // `first_use_bep` is unit-tested for it in kms-core)
+    let unseen_d = unseen();
+    let b_with_a_sd = nv_stx_kms_proto::keyref::KeyDomain::new(
+        pool.other_scope,
+        Some(sd_a),
+        KeyPurpose::ObjectRecord,
+    )
+    .unwrap();
+    assert_eq!(
+        refused_in(pool.other_scope, b_with_a_sd, unseen_d, suite.0),
+        KeyStatus::DeniedRole
+    );
+    assert!(
+        matches!(
+            b.pool_session(pool.other_scope)
+                .issue_dek_batch(f.domain, unseen_d, suite.0, 1, [6u8; 32], &clock, &arena),
+            Err(ClientError::Frame(
+                nv_stx_kms_proto::frame::FrameError::Field("scope")
+            ))
+        ),
+        "the client never sends another namespace's key domain"
+    );
+    // PRESERVE: namespace A's first-use BEP and namespace B's own seeded BEP still issue
+    s.issue_dek_batch(f.domain, fresh, suite.0, 1, [5u8; 32], &clock, &arena)
+        .unwrap();
+    let mut sb = b.pool_session(pool.other_scope);
+    sb.issue_dek_batch(
+        pool.other_domain,
+        pool.other_bep,
+        suite.0,
+        1,
+        [9u8; 32],
+        &clock,
+        &arena,
+    )
+    .unwrap();
+    drop((s, sb, a));
+
+    let opened = b.open_state();
+    let pinned = nv_stx_kms_core::policy::BepView {
+        security_domain: sd_a,
+        suite_code: suite.0,
+        suite_version: suite.1,
+    };
+    assert_eq!(bep_in(&opened, &f.scope, fresh), Some(pinned));
+    assert_eq!(default_in(&opened, &f.scope, &sd_a), Some(suite));
+    assert_eq!(default_in(&opened, &pool.other_scope, &sd_b), None);
+    for (unseen, what) in [
+        (unseen_a, "(a)"),
+        (unseen_b, "(b)"),
+        (unseen_c, "(c)"),
+        (unseen_d, "(d)"),
+    ] {
+        for scope in [f.scope, pool.other_scope] {
+            assert_eq!(
+                bep_in(&opened, &scope, unseen),
+                None,
+                "{what} created no BEP"
+            );
+        }
+    }
+    assert_eq!(bep_in(&opened, &f.scope, pool.other_bep), None, "(e)");
+    assert_eq!(
+        bep_in(&opened, &pool.other_scope, pool.other_bep),
+        Some(nv_stx_kms_core::policy::BepView {
+            security_domain: sd_b,
+            suite_code: suite.0,
+            suite_version: suite.1,
+        }),
+        "(e): namespace B's BEP is unchanged"
+    );
+}
+
+/// DENY (real binary, op 0x0201), each refused with nothing of the op written: a principal with neither role
+/// (`AUZ_DENIED`); an assertion bound to op 0x0225 (`AUZ_DENIED`); namespace A's assertion on a namespace-B request
+/// (`AUZ_NAMESPACE_MISMATCH`); a zero security domain and suite `none` (`ERR_MALFORMED_MESSAGE`); a namespace with
+/// no key domain (`ERR_UNSUPPORTED`: no run-time `local-software` domain); after a registration, the same security
+/// domain at another suite (`KMS_STATE_CONFLICT`); a new security domain naming namespace A's existing BEP (altering
+/// it) and namespace A naming namespace B's BEP (a collision), each `KMS_STATE_CONFLICT`. PRESERVE: the CP-023 principal
+/// registers a new security domain with a BEP of its own (domain, security domain, BEP and default flags), and a key
+/// admin may register too.
+#[test]
+fn binary_register_deny_role_op_scope_malformed_unknown_and_conflicts_then_preserve() {
+    let mut b = bed_with("scc-register-deny", POOL);
+    let f = b.fixture.clone();
+    let pool = b.pool();
+    let sd_a = f.domain.security_domain().unwrap();
+    let suite = test_fixtures::POOL_SUITE;
+    let sd_new = nv_stx_types::id::SecurityDomainId::from_bytes(random16()).unwrap();
+    let bep_new = nv_stx_types::id::BucketEncryptionProfileId::from_bytes(random16()).unwrap();
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let body = |sd: &nv_stx_types::id::SecurityDomainId,
+                bep: Option<&nv_stx_types::id::BucketEncryptionProfileId>,
+                code: u16| {
+        register_body(sd.as_bytes(), bep.map(|x| x.as_bytes()), code, suite.1)
+    };
+
+    // before any registration
+    let (_, r) = a.admin(
+        &b.register_request(body(&sd_a, None, suite.0), f.scope, |x| {
+            x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+        }),
+    );
+    refused(&r, "AUZ_DENIED");
+    let (_, r) = a.admin(
+        &b.register_request(body(&sd_a, None, suite.0), f.scope, |x| {
+            x.op = 0x0225;
+        }),
+    );
+    refused(&r, "AUZ_DENIED");
+    let mismatched = {
+        let op_body = body(&sd_a, None, suite.0);
+        let x = {
+            let mut x = b.assertion(&op_body, f.scope);
+            x.op = 0x0201;
+            x.roles = [REGISTRAR.to_owned()].into_iter().collect();
+            x
+        };
+        let mut m = request_msg(b.sign_with(&b.signer_key, &x), op_body, pool.other_scope);
+        m.op = wire::OP_REGISTER_SECURITY_DOMAIN;
+        m.encode_body().unwrap().to_vec()
+    };
+    refused(&a.admin(&mismatched).1, "AUZ_NAMESPACE_MISMATCH");
+    for bad in [
+        register_body(&[0; 16], None, suite.0, suite.1),
+        register_body(sd_a.as_bytes(), None, 0x0201, suite.1),
+    ] {
+        refused(
+            &a.admin(&b.register_request(bad, f.scope, |_| {})).1,
+            "ERR_MALFORMED_MESSAGE",
+        );
+    }
+    let (_, r) = a.admin(&b.register_request(body(&sd_a, None, suite.0), scope_b(), |_| {}));
+    refused(&r, "ERR_UNSUPPORTED");
+
+    // the registration, then the conflicts
+    let (_, r) = a.admin(&b.register_request(body(&sd_a, None, suite.0), f.scope, |_| {}));
+    assert_eq!(registered(&r), (false, false, false, true));
+    let (_, r) = a.admin(&b.register_request(body(&sd_a, None, suite.0 + 1), f.scope, |_| {}));
+    refused(&r, "KMS_STATE_CONFLICT");
+    let (_, r) =
+        a.admin(&b.register_request(body(&sd_new, Some(&pool.bep), suite.0), f.scope, |_| {}));
+    refused(&r, "KMS_STATE_CONFLICT");
+    let (_, r) =
+        a.admin(&b.register_request(body(&sd_a, Some(&pool.other_bep), suite.0), f.scope, |_| {}));
+    refused(&r, "KMS_STATE_CONFLICT");
+
+    // PRESERVE: the CP-023 principal, and a key admin's equal request
+    let (_, r) =
+        a.admin(&b.register_request(body(&sd_new, Some(&bep_new), suite.0), f.scope, |_| {}));
+    assert_eq!(registered(&r), (false, true, true, true));
+    let (_, r) = a.admin(&b.register_request(
+        body(&sd_new, Some(&bep_new), suite.0),
+        f.scope,
+        |x| x.roles = ["namespace.key-admin".to_owned()].into_iter().collect(),
+    ));
+    assert_eq!(registered(&r), (false, false, false, false));
+    drop(a);
+
+    let opened = b.open_state();
+    assert_eq!(default_in(&opened, &f.scope, &sd_a), Some(suite));
+    assert_eq!(default_in(&opened, &f.scope, &sd_new), Some(suite));
+    let pinned = |sd| nv_stx_kms_core::policy::BepView {
+        security_domain: sd,
+        suite_code: suite.0,
+        suite_version: suite.1,
+    };
+    assert_eq!(
+        bep_in(&opened, &f.scope, pool.bep),
+        Some(pinned(sd_a)),
+        "unchanged"
+    );
+    assert_eq!(bep_in(&opened, &f.scope, pool.other_bep), None);
+    assert_eq!(
+        bep_in(&opened, &pool.other_scope, pool.other_bep),
+        Some(pinned(pool.other_domain.security_domain().unwrap())),
+        "unchanged"
+    );
+    assert_eq!(bep_in(&opened, &f.scope, bep_new), Some(pinned(sd_new)));
+}

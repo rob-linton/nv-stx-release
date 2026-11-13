@@ -81,7 +81,9 @@ use crate::state::records::{
 };
 
 mod roots;
+mod security_domain;
 pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
+pub use security_domain::{FirstUseBep, Registered, SecurityDomainRegistration, WithFirstUseBep};
 
 /// The store file inside the caller's directory.
 pub const STORE_FILE: &str = "kms-state.redb";
@@ -2157,32 +2159,40 @@ impl Store {
         if *rec.key.authority() != self.authority {
             return Err(StoreError::Invalid("lease.key.authority"));
         }
+        self.write(e, |txn| self.record_lease_in(txn, e, rec))
+    }
+
+    /// [`Store::record_lease`]'s transaction step (the authority check is the caller's).
+    fn record_lease_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        rec: &LeaseRecord,
+    ) -> Result<(), StoreError> {
         let scope = *rec.key.domain().scope();
-        self.write(e, |txn| {
-            let mut leases = Self::open_table(txn, Family::Lease)?;
-            let mut index = Self::open_table(txn, Family::LeaseExpiry)?;
-            self.prune(&mut leases, &mut index, &e.now, PRUNE_PER_WRITE)?;
-            let key = lease_key(&scope, &rec.lease_id);
-            match self.get_in::<LeaseRecord>(&leases, &key)? {
-                Some(prior) => {
-                    let old = lease_expiry_key(lease_remove_at(&prior), &scope, &rec.lease_id);
-                    index.remove(old.as_slice()).map_err(io)?;
-                }
-                None => {
-                    // The lease family never grows past the cap; the refusal is typed, never silent.
-                    if leases.len().map_err(io)? >= self.max_live_leases {
-                        return Err(StoreError::LeaseCapReached {
-                            cap: self.max_live_leases,
-                        });
-                    }
+        let mut leases = Self::open_table(txn, Family::Lease)?;
+        let mut index = Self::open_table(txn, Family::LeaseExpiry)?;
+        self.prune(&mut leases, &mut index, &e.now, PRUNE_PER_WRITE)?;
+        let key = lease_key(&scope, &rec.lease_id);
+        match self.get_in::<LeaseRecord>(&leases, &key)? {
+            Some(prior) => {
+                let old = lease_expiry_key(lease_remove_at(&prior), &scope, &rec.lease_id);
+                index.remove(old.as_slice()).map_err(io)?;
+            }
+            None => {
+                // The lease family never grows past the cap; the refusal is typed, never silent.
+                if leases.len().map_err(io)? >= self.max_live_leases {
+                    return Err(StoreError::LeaseCapReached {
+                        cap: self.max_live_leases,
+                    });
                 }
             }
-            self.put_in(&mut leases, &key, rec)?;
-            let idx = lease_expiry_key(lease_remove_at(rec), &scope, &rec.lease_id);
-            let empty: &[u8] = &[];
-            index.insert(idx.as_slice(), empty).map_err(io)?;
-            Ok(())
-        })
+        }
+        self.put_in(&mut leases, &key, rec)?;
+        let idx = lease_expiry_key(lease_remove_at(rec), &scope, &rec.lease_id);
+        let empty: &[u8] = &[];
+        index.insert(idx.as_slice(), empty).map_err(io)?;
+        Ok(())
     }
 
     /// Removes every lease record past its removal time at the entry's time. Returns how many were removed.
@@ -2294,6 +2304,9 @@ impl Store {
             n = n.saturating_add(1);
         }
         n = n.saturating_add(self.check_family::<NamespaceKeyDomainRecord>(&rtx, |_| true)?);
+        // Family 0x11 is new in WP-M0-20 task 4c slice 2c: a store created before it has no such table. A record must
+        // name its own key's security domain.
+        n = n.saturating_add(self.verify_security_domains(&rtx)?);
         n = n.saturating_add(self.check_family::<KeyPolicyRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyLineageRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyVersionRecord>(&rtx, |_| true)?);

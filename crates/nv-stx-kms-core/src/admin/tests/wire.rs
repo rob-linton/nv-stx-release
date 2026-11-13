@@ -28,7 +28,8 @@ use nv_stx_types::principal::AuthorityScope;
 
 use super::*;
 use crate::admin::{
-    DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, open_admin_replay, verify_admin_request,
+    DestroyStandIns, KEY_ADMIN_ROLE, KEY_DOMAIN_REGISTRAR_ROLE, VerifyEnv, open_admin_replay,
+    verify_admin_request,
 };
 
 /// `T0` in seconds and milliseconds (the parent's trusted time).
@@ -924,4 +925,164 @@ fn inproc_revoke_nonce_persisted_with_the_op_and_on_a_refusal_replay_refused_aft
     }
     // PRESERVE: a fresh assertion verifies after the reopen
     assert!(verify_admin_request(&revoke(1, [0x33; 16]), &e, &mut restored).is_ok());
+}
+
+/// Op 0x0201 through the verifier (SEAM-22 §3.19 row 0x0201; WP-M0-20 task 4c slice 2c). DENY, none reaching a
+/// handler: an assertion bound to another op (0x0225) over the same body is `AUZ_DENIED`; a principal with neither the
+/// registrar nor the key-admin role is `AUZ_DENIED`; an assertion for namespace A on a namespace-B request is
+/// `AUZ_NAMESPACE_MISMATCH`; the registrar role on a 0x0222 request is `AUZ_DENIED` (it authorizes 0x0201 only); a
+/// zero security domain, a zero BEP and suite `none` are `ERR_MALFORMED_MESSAGE`. ALLOW: the CP-023 service
+/// principal's assertion verifies to [`AdminAction::RegisterSecurityDomain`] and [`handle_admin`] registers; a key
+/// admin's equal request answers all-false.
+#[test]
+fn a_register_request_verifies_for_the_registrar_or_a_key_admin_and_is_refused_otherwise() {
+    let mut bed = Bed::new("wire-register");
+    let pki = Pki::storage("wire-register-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let sd2 = SecurityDomainId::from_bytes(id16(0x5f)).unwrap();
+    let bep = nv_stx_types::id::BucketEncryptionProfileId::from_bytes(id16(0x44)).unwrap();
+    let raw_body = |sd: &[u8], bep: &[u8], suite_code: u32| {
+        prost::Message::encode_to_vec(&wire::RegisterSecurityDomainBody {
+            security_domain_id: sd.to_vec(),
+            bep_id: bep.to_vec(),
+            suite_code,
+            suite_version: 1,
+        })
+    };
+    let body = raw_body(sd2.as_bytes(), bep.as_bytes(), 0x0202);
+    // the strict decoder accepts what the raw encoder made
+    assert!(wire::RegisterSecurityDomainBody::decode_body(&body).is_ok());
+    let mut seq = 0u8;
+    let mut assertion_for = |op_body: &[u8], op: u16, roles: &[&str]| {
+        seq += 1;
+        let mut a = assertion(op_body);
+        a.op = op;
+        a.roles = roles.iter().map(|r| (*r).to_owned()).collect();
+        a.nonce = [0x40 + seq; 16];
+        a
+    };
+    let request_for = |a: &KmsAdminAssertion, op_body: &[u8], scope: NamespaceScope, op: u32| {
+        let mut m = request_msg(sign(&pki.key, pki.chain(), a), op_body.to_vec(), scope);
+        m.op = op;
+        prost::Message::encode_to_vec(&m)
+    };
+    let registrar = [KEY_DOMAIN_REGISTRAR_ROLE];
+    let op = wire::OP_REGISTER_SECURITY_DOMAIN;
+
+    // DENY: bound to op 0x0225
+    let a = assertion_for(&body, 0x0225, &registrar);
+    refused_as(
+        verify_admin_request(&request_for(&a, &body, scope_a(), op), &e, &mut replay),
+        AdminRefusal::Denied,
+        "AUZ_DENIED",
+    );
+    // DENY: neither role
+    let a = assertion_for(&body, 0x0201, &["namespace.reader"]);
+    refused_as(
+        verify_admin_request(&request_for(&a, &body, scope_a(), op), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::RoleMissing),
+        "AUZ_DENIED",
+    );
+    // DENY: namespace A's assertion on a namespace-B request
+    let a = assertion_for(&body, 0x0201, &registrar);
+    refused_as(
+        verify_admin_request(&request_for(&a, &body, scope_b(), op), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::ScopeMismatch),
+        "AUZ_NAMESPACE_MISMATCH",
+    );
+    // DENY: the registrar role authorizes no other op
+    let revoke_body = wire::RevokeKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        version: 3,
+        reason: 2,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let a = assertion_for(&revoke_body, 0x0222, &registrar);
+    refused_as(
+        verify_admin_request(
+            &request_for(&a, &revoke_body, scope_a(), wire::OP_REVOKE_KEY),
+            &e,
+            &mut replay,
+        ),
+        AdminRefusal::Assertion(AssertionRefusal::RoleMissing),
+        "AUZ_DENIED",
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Active);
+    // DENY: malformed bodies, each bound by a valid assertion (refused after the nonce, before any handler)
+    for (bad, field) in [
+        (
+            raw_body(&[0; 16], bep.as_bytes(), 0x0202),
+            "security_domain_id",
+        ),
+        (raw_body(sd2.as_bytes(), &[0; 16], 0x0202), "bep_id"),
+        (
+            raw_body(sd2.as_bytes(), bep.as_bytes(), 0x0201),
+            "suite_code",
+        ),
+        (raw_body(sd2.as_bytes(), bep.as_bytes(), 0), "suite_code"),
+        (
+            raw_body(sd2.as_bytes(), bep.as_bytes(), 0x1_0202),
+            "suite_code",
+        ),
+    ] {
+        let a = assertion_for(&bad, 0x0201, &registrar);
+        refused_as(
+            verify_admin_request(&request_for(&a, &bad, scope_a(), op), &e, &mut replay),
+            AdminRefusal::Request(FrameError::Field(field)),
+            "ERR_MALFORMED_MESSAGE",
+        );
+    }
+    assert_eq!(
+        bed.store()
+            .security_domain_record(&scope_a(), &sd2)
+            .unwrap(),
+        None
+    );
+
+    // ALLOW: the CP-023 service principal
+    let a = assertion_for(&body, 0x0201, &registrar);
+    let verified =
+        verify_admin_request(&request_for(&a, &body, scope_a(), op), &e, &mut replay).unwrap();
+    let registration = SecurityDomainRegistration {
+        security_domain: sd2,
+        bep: Some(bep),
+        suite_code: 0x0202,
+        suite_version: 1,
+    };
+    assert_eq!(
+        verified.op(),
+        &AdminAction::RegisterSecurityDomain(registration)
+    );
+    assert_eq!(
+        verified.ctx().roles,
+        std::collections::BTreeSet::from([AdminRole::KeyDomainRegistrar])
+    );
+    assert_eq!(verified.ctx().scope, scope_a());
+    let AdminOutcome::Registered(r) =
+        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap()
+    else {
+        panic!("not a registration");
+    };
+    assert_eq!(
+        r,
+        Registered {
+            domain_created: false,
+            security_domain_added: true,
+            bep_created: true,
+            default_recorded: true,
+        }
+    );
+    // ALLOW: a key admin's equal request is a replay of the registration (a fresh assertion, all false)
+    let a = assertion_for(&body, 0x0201, &[KEY_ADMIN_ROLE]);
+    let verified =
+        verify_admin_request(&request_for(&a, &body, scope_a(), op), &e, &mut replay).unwrap();
+    assert_eq!(
+        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor),
+        Ok(AdminOutcome::Registered(Registered::default()))
+    );
 }
