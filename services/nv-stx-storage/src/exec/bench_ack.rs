@@ -2766,12 +2766,17 @@ fn commit_part_job(
     part: &JobPart,
 ) -> Result<(), NvStxError> {
     // the part is never a version and carries no head-age guard (`HeadOlderThan`): its own request, unguarded
+    // q79 C8b: a chained part (more than 16 records) stages its chain's chunks as leaf pages of its one manifest, each
+    // under its chunk's commit identity (minted at admit, carried in its CHUNK_LINK); its chunk manifests are unused,
+    // and the part request names no chunk
+    let leaves: Vec<CommitId> = job.chunks.iter().map(|c| c.commit_id).collect();
     let unguarded = PublishRequest {
         put: &job.put,
+        chunks: &[],
         ..staged.clone()
     };
     let req = PartCommitRequest {
-        leaves: &[],
+        leaves: &leaves,
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,
