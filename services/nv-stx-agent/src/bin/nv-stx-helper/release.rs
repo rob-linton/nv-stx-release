@@ -4,7 +4,8 @@
 //! `("cp-020", "nv-stx-cp-020-rack-telemetry")`, CP-020's management session (WP-D3-21 slice 3), and keyed by
 //! `("cp-006", "nv-stx-cp-006-telemetry-export")`, CP-006's `nvpv/1` session (S4.22 S2a).
 //!
-//! The admitted release digest `<d>` is the final component of the target of `installations/<instance>/active`. The
+//! The admitted release digest `<d>` is the final component of the target of `installations/<instance>/active` (for a
+//! role unit of the helper's `UnitControl`, `roles/<role>/active`, SEAM-19 §3.9: [`admitted_role_release`]). The
 //! rule is `nv_stx_config::bootstrap::INTERIM_CP023_ACTIVE`'s:
 //! - the link is a root-owned symlink in a root-owned `installations/<instance>/`, and its target is exactly
 //!   `../../releases/<d>` or `<root>/var/lib/nv-stx/releases/<d>`; any other text (another directory, `..` anywhere
@@ -105,6 +106,29 @@ pub(crate) fn admitted_release(
     r: &ReleaseRoot<'_>,
     (instance, entrypoint): (&str, &str),
 ) -> Result<ArtifactDigest, String> {
+    admitted_below(r, "installations", instance, entrypoint)
+}
+
+/// The admitted release of a role (SEAM-19 §3.9 `roles/<role>/active -> ../../releases/<d>`), by the module's rule
+/// with `roles/` in place of `installations/`: the helper's role-unit `UnitControl` checks `expected_release` against it.
+#[allow(
+    dead_code,
+    reason = "the helper's role-unit UnitControl reads it; the agent's provider supervisors do not"
+)]
+pub(crate) fn admitted_role_release(
+    r: &ReleaseRoot<'_>,
+    (role, entrypoint): (&str, &str),
+) -> Result<ArtifactDigest, String> {
+    admitted_below(r, "roles", role, entrypoint)
+}
+
+/// The module's rule for `<kind>/<instance>/active` (`kind`: `installations` or `roles`).
+fn admitted_below(
+    r: &ReleaseRoot<'_>,
+    kind: &str,
+    instance: &str,
+    entrypoint: &str,
+) -> Result<ArtifactDigest, String> {
     trusted(
         r.root,
         "the root directory",
@@ -117,30 +141,26 @@ pub(crate) fn admitted_release(
         state = Some(dir_at(parent, c, r.owner_uid)?);
     }
     let state = state.as_ref().unwrap_or(r.root);
-    let inst = dir_at(
-        &dir_at(state, "installations", r.owner_uid)?,
-        instance,
-        r.owner_uid,
-    )?;
+    let inst = dir_at(&dir_at(state, kind, r.owner_uid)?, instance, r.owner_uid)?;
     let link = openat(
         &inst,
         "active",
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| format!("installations/{instance}/active: {e}"))?;
+    .map_err(|e| format!("{kind}/{instance}/active: {e}"))?;
     let st = fstat(&link).map_err(|e| format!("active: fstat: {e}"))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Symlink {
-        return Err(format!("installations/{instance}/active is not a symlink"));
+        return Err(format!("{kind}/{instance}/active is not a symlink"));
     }
     if st.st_uid != r.owner_uid {
         return Err(format!(
-            "installations/{instance}/active is owned by uid {}, not {}",
+            "{kind}/{instance}/active is owned by uid {}, not {}",
             st.st_uid, r.owner_uid
         ));
     }
     let target = readlinkat(&inst, "active", Vec::new())
-        .map_err(|e| format!("installations/{instance}/active: readlink: {e}"))?;
+        .map_err(|e| format!("{kind}/{instance}/active: readlink: {e}"))?;
     let target = target
         .to_str()
         .map_err(|_| "the active target is not UTF-8".to_owned())?;

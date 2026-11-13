@@ -273,7 +273,7 @@ pub struct NodeReadiness {
 }
 
 /// A role's display name (the SEAM-18 `svc` spellings); exhaustive, so a new role must be named here.
-const fn role_name(role: nv_stx_types::topology::ServiceRole) -> &'static str {
+pub(crate) const fn role_name(role: nv_stx_types::topology::ServiceRole) -> &'static str {
     use nv_stx_types::topology::ServiceRole as R;
     match role {
         R::Agent => "agent",
