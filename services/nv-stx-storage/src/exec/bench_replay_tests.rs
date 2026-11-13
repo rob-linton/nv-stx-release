@@ -282,6 +282,8 @@ struct Md {
     bodies: RefCell<Vec<Vec<DurabilityReceipt>>>,
     /// q79 (#2186): the v5 carriers whose earlier records the replay asked for.
     earlier_reads: Cell<u32>,
+    /// q117: each publication's part number (`None`: not a part).
+    part_numbers: RefCell<Vec<Option<u16>>>,
 }
 
 impl ReplayPort for Md {
@@ -385,6 +387,9 @@ impl ReplayPort for Md {
             self.completes.borrow_mut().push(c.root_page.clone());
         }
         self.bodies.borrow_mut().push(job.ready.receipts().to_vec());
+        self.part_numbers
+            .borrow_mut()
+            .push(job.part.as_ref().map(|p| p.part_number));
         if self.publish_fails.get() > 0 {
             self.publish_fails.set(self.publish_fails.get() - 1);
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
@@ -3527,4 +3532,47 @@ fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
         .insert(*r.record_id.as_bytes(), checked);
     let n = run(&md, vec![(m, r)]).unwrap();
     assert_eq!((md.earlier_reads.get(), n.published), (1, 1));
+}
+
+/// q117 (q79 parts slice): an answered multi-record UploadPart the crash left unpublished (its last record carrying the
+/// OBJECT_META v5 with the part section) replays as its part, never a version: a head of the key, which a PutObject's
+/// carrier would be Current against, decides nothing; the earlier records are read and checked once and the part is
+/// committed over every record in object order. A second start finds its marker Committed: settled, nothing re-read.
+#[test]
+fn q117_a_v5_part_carrier_replays_as_its_part_over_every_record() {
+    use nv_stx_format::object_meta::MetaPart;
+    let md = Md::default();
+    let ((mut m, r), stored) = v5_meta(b"multi", 4);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 3,
+        checksum_alg: 0,
+        checksum: Vec::new(),
+    });
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked);
+    let b: BucketId = tid(BUCKET);
+    md.heads.borrow_mut().insert(
+        (b, b"multi".to_vec()),
+        Head {
+            generation: m.generation,
+            committed_at_ns: Some(m.committed_at_ns),
+        },
+    );
+    let n = run(&md, vec![(m.clone(), r.clone())]).unwrap();
+    assert_eq!((n.published, n.current), (1, 0), "a part never asks a head");
+    assert_eq!(md.earlier_reads.get(), 1);
+    assert_eq!(
+        *md.part_numbers.borrow(),
+        vec![Some(3)],
+        "committed as its part"
+    );
+    let ids: Vec<nv_stx_types::id::RecordId> =
+        md.bodies.borrow()[0].iter().map(|x| x.record_id).collect();
+    assert_eq!(ids, vec![tid(0x70), tid(0x71), r.record_id]);
+    let n = run(&md, vec![(m, r)]).unwrap();
+    assert_eq!((n.settled, n.published), (1, 0));
+    assert_eq!(md.earlier_reads.get(), 1, "a settled part is never re-read");
 }

@@ -11022,6 +11022,93 @@ mod bed_rerun {
                 send(&fx, &mut put, b"abc");
                 assert!(!put.early_eligible(), "one-sync off: a part is never early");
             }
+
+            /// q117 (q79 parts slice) ALLOW: with multi-record one-sync on, an UploadPart of three one-byte records
+            /// holds its LAST record, is answered `PartStaged` before its commit with a part job over all three
+            /// receipts, and its last record carries the OBJECT_META v5 that lists the two earlier records (IDs, and
+            /// each one's own SHA-256: FIPS 180-2 / `hashlib` literals of "a" and "b") with the part's v3 section, so
+            /// the replay commits the part row, never a head.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q117_a_multi_record_part_is_answered_part_staged_one_sync_with_its_last_record_carrying_v5()
+             {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_metadata::records::multipart::UploadState;
+                const SHA_A: &str =
+                    "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+                const SHA_B: &str =
+                    "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                bed_view::with_upload(&mut store, UploadState::Initiated, 0);
+                let reads = ExecReads::new(store, &stand_ins);
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let mut put = open_part_limits(&mut fx, &data, 1);
+                assert!(put.defer_for_bench(true), "the part's last record is held");
+                send(&fx, &mut put, b"abc");
+                assert!(put.early_eligible());
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &part_permit(2),
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Acked(c, job) => {
+                        assert!(
+                            matches!(
+                                c.outcome.as_ref().and_then(|o| o.kind.as_ref()),
+                                Some(px::outcome::Kind::PartStaged(s)) if s.part_number == 2
+                            ),
+                            "not PartStaged: {c:?}"
+                        );
+                        let part = job.part.as_ref().expect("a part job");
+                        assert_eq!(part.part_number, 2);
+                        assert_eq!(
+                            job.ready.receipts().len(),
+                            3,
+                            "the part job names every record"
+                        );
+                    }
+                    other => panic!("not answered: {other:?}"),
+                }
+                assert_eq!(put.state(), PutState::Committed);
+                let written = data.written.lock().unwrap().clone();
+                let metas = data.metas.lock().unwrap().clone();
+                let payloads: Vec<Vec<u8>> = written.iter().map(|w| w.1.clone()).collect();
+                assert_eq!(payloads, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+                assert_eq!(metas.len(), 1);
+                assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(!m.carrier_is_object && m.records.is_empty(), "a v5 carrier");
+                let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
+                assert_eq!(
+                    ids,
+                    vec![*written[0].0.as_bytes(), *written[1].0.as_bytes()]
+                );
+                let digests: Vec<String> = m.earlier.iter().map(|e| hex(&e.sha256)).collect();
+                assert_eq!(digests, vec![SHA_A.to_owned(), SHA_B.to_owned()]);
+                let p = m.part.as_ref().expect("the part section");
+                assert_eq!((p.upload_id, p.part_number), (raw(UPLOAD), 2));
+                assert_eq!(m.logical_length, 3);
+            }
+
+            /// q117 DENY: with multi-record one-sync off, the same three-record part holds nothing and is never
+            /// answered early (it takes two-sync, `pilot_part_commits_through_commit_part_and_answers_part_staged`).
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn q117_with_the_key_off_a_multi_record_part_is_never_answered_early() {
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let mut put = open_part_limits(&mut fx, &data, 1);
+                assert!(!put.defer_for_bench(false), "nothing held");
+                send(&fx, &mut put, b"abc");
+                assert!(!put.early_eligible(), "never early");
+                assert!(data.metas.lock().unwrap().is_empty(), "no mark");
+            }
         }
     }
 }
@@ -11405,6 +11492,17 @@ fn open_part<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
     let g = reserve_write(fx, A, 1);
     let a = admitted(fx.admit(&part_with(A, "token-part-stage-a", Some(3), g), fx.at(1)));
     accept(fx, a, store, Seq(0xC1))
+}
+
+/// [`open_part`] whose records are `record_size` bytes (q117: a multi-record part).
+fn open_part_limits<'s>(fx: &mut Fx, store: &'s MemStore, record_size: u64) -> Put<'s> {
+    let g = reserve_write(fx, A, 1);
+    let a = admitted(fx.admit(&part_with(A, "token-part-stage-a", Some(3), g), fx.at(1)));
+    let limits = EngineLimits {
+        record_size,
+        ..RECORD_PATH
+    };
+    accept_limits(fx, a, store, Seq(0xC1), &limits)
 }
 
 /// "abc"'s permit with `target` in place of the Put target, signed with the session's permit key.

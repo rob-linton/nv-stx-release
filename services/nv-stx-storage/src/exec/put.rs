@@ -2561,7 +2561,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     ///
     /// q79 slice 3: with `multi_record` (`object_meta_one_sync_multi_record`), a PutObject of 2..=16 records whose v5
     /// value fits holds its LAST record instead, written with its OBJECT_META v5 once every earlier record is durable
-    /// (SEAM-05 ruling (a) of lane nv-stx on #2169). An UploadPart keeps the single-record rule.
+    /// (SEAM-05 ruling (a) of lane nv-stx on #2169). q117: an UploadPart of 2..=16 records holds its last record too.
     #[cfg(feature = "data-path")]
     pub(crate) fn defer_for_bench(&mut self, multi_record: bool) -> bool {
         let raw = self.ctx.bucket().is_some_and(|b| {
@@ -2584,9 +2584,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .ingest
             .as_ref()
             .map_or(0, |i| i.planned().saturating_sub(1));
+        // q117 (q79 parts slice): an UploadPart of 2..=16 records holds its last record as a PutObject does; its
+        // carrier's OBJECT_META v5 carries the part section, so the replay commits the part row (never a head) over
+        // every record the carrier lists, each checked first
         if !self.deferring
             && multi_record
-            && self.part.is_none()
             && earlier >= 1
             && matches!(self.req.conditional, PutCondition::None)
             && raw

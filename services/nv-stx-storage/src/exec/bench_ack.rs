@@ -701,8 +701,9 @@ impl BenchAck {
         if on {
             tracing::warn!(
                 key = crate::config::OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY,
-                "q79: a PutObject of 2 to 16 records is answered one-sync, its last record carrying the OBJECT_META v5 \
-                 once every earlier record is durable; the start's replay checks each earlier record's SHA-256"
+                "q79: a PutObject or UploadPart of 2 to 16 records is answered one-sync, its last record carrying the \
+                 OBJECT_META v5 once every earlier record is durable; the start's replay checks each earlier record's \
+                 SHA-256"
             );
         }
     }

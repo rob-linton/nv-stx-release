@@ -917,9 +917,10 @@ enum E2Left {
     Whole,
 }
 
-/// One E2 crash case: an 8 MiB one-sync PutObject (records of `rs` bytes, the last one held) striped over two fresh
-/// real CP-014 pools, with `fault` injected before step `step` (0..8: the eight 1 MiB writes; 8: the deferred finish;
-/// 9: the carrier write; 10: none). Every store is then dropped (the crash: nothing was published), both pools are
+/// One E2 crash case: a one-sync PutObject of `body` (or, with `part`, an UploadPart: its OBJECT_META carries the part
+/// section) in records of `rs` bytes, the last one held, striped over two fresh real CP-014 pools, with `fault` injected
+/// before step `step`. With `n` writes of `chunk` bytes, steps 0..n are the writes, n the deferred finish, n + 1 the
+/// carrier write and n + 2 none. Every store is then dropped (the crash: nothing was published), both pools are
 /// reopened from disk and scanned for carriers, and a carrier found is read back with the replay's own reader
 /// (`serve::read_earlier`: every earlier record whole, its SHA-256 equal to its entry) and joined to the body. Returns
 /// whether the PUT was answered (its carrier write returned a receipt), whether it failed before writing its carrier,
@@ -927,13 +928,14 @@ enum E2Left {
 #[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
 async fn e2_case(
     case: u16,
-    rs: usize,
+    (rs, chunk, part): (usize, usize, bool),
     step: usize,
     fault: E2Fault,
     body: &[u8],
 ) -> (bool, bool, bool, E2Left) {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, ObjectMetaV1};
+    use nv_stx_format::object_meta::{MetaAudit, MetaEarlierRecord, MetaPart, ObjectMetaV1};
+    let n = body.len().div_ceil(chunk);
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let [hi, lo] = case.to_be_bytes();
     let pool = |k: u8| {
@@ -993,7 +995,10 @@ async fn e2_case(
             s.set_stripe(&ctx, drive_plan(&*set, scopes, 0, DEFAULT_STRIPE))
                 .unwrap()
         );
-        assert!(s.defer_last_record(), "an 8 MiB body holds its last record");
+        assert!(
+            s.defer_last_record(),
+            "a multi-record body holds its last record"
+        );
         // arms the fault before `at`; `false`: the process stops there instead
         let inject = |at: usize| {
             if at != step {
@@ -1010,12 +1015,12 @@ async fn e2_case(
         let mut rids = Ids(0xE0, 0);
         let mut out = (false, true);
         'put: {
-            for (k, w) in body.chunks(1 << 20).enumerate() {
+            for (k, w) in body.chunks(chunk).enumerate() {
                 if !inject(k) || s.write(w, &mut rids).await.is_err() {
                     break 'put;
                 }
             }
-            if !inject(8) {
+            if !inject(n) {
                 break 'put;
             }
             let Ok((mut ready, Some(held))) = s.finish_deferred() else {
@@ -1053,11 +1058,17 @@ async fn e2_case(
                     request_id: [0x25; 16],
                     audit_event_id: [0x26; 16],
                 }),
-                part: None,
+                // q117: an UploadPart's carrier names its upload and number (the replay commits the part row)
+                part: part.then(|| MetaPart {
+                    upload_id: [0x55; 16],
+                    part_number: 7,
+                    checksum_alg: 0,
+                    checksum: Vec::new(),
+                }),
                 complete: None,
                 earlier,
             };
-            if !inject(9) {
+            if !inject(n + 1) {
                 break 'put;
             }
             // from here the carrier may be on disk: the PUT no longer failed "before its carrier"
@@ -1093,6 +1104,11 @@ async fn e2_case(
         return (answered, failed_early, fired, E2Left::Absent);
     };
     assert_eq!(carrier.record_id, carrier_id, "case {case}");
+    assert_eq!(
+        m.part.map(|p| p.part_number),
+        part.then_some(7),
+        "case {case}: the carrier's part section"
+    );
     // the replay's own reader: every earlier record on whichever pool its locator names, whole, with its own digest
     let node: Vec<(&XfsStore, &[Allocation])> = stores
         .iter()
@@ -1152,54 +1168,84 @@ async fn q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_wh
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     assert_eq!(hex(digest.as_ref()), SHA_ALL, "harness: the body");
-    let faults = [
-        E2Fault::Sync(0),
-        E2Fault::Sync(1),
-        E2Fault::Torn(0),
-        E2Fault::Torn(1),
-        E2Fault::Crash,
-    ];
     let mut case = 0u16;
     for rs in [4usize << 20, 1 << 20] {
-        // the clean run: answered and whole
-        case += 1;
-        let (answered, _, _, left) = e2_case(case, rs, 10, E2Fault::Crash, &body).await;
-        assert!(answered && left == E2Left::Whole, "rs {rs}: the clean PUT");
-        let (mut synced, mut torn, mut absent, mut whole, mut unknown) = (0, 0, 0, 0, 0);
-        for step in 0..10 {
-            for fault in faults {
-                case += 1;
-                let (answered, failed_early, fired, left) =
-                    e2_case(case, rs, step, fault, &body).await;
-                let at = format!("case {case}: rs {rs}, {fault:?} before step {step}");
-                if answered {
-                    assert_eq!(left, E2Left::Whole, "{at}: an answered PUT is whole");
-                }
-                if failed_early {
-                    assert_eq!(left, E2Left::Absent, "{at}: no carrier was written");
-                }
-                if !answered && !failed_early {
-                    // the carrier write failed: an outcome-unknown answer, either state but never short
-                    unknown += 1;
-                }
-                match (fault, fired) {
-                    (E2Fault::Sync(_), true) => synced += 1,
-                    (E2Fault::Torn(_), true) => torn += 1,
-                    _ => {}
-                }
-                match left {
-                    E2Left::Absent => absent += 1,
-                    E2Left::Whole => whole += 1,
-                }
+        e2_matrix(&mut case, (rs, 1 << 20, false), &body).await;
+    }
+}
+
+/// q117 (q79 parts slice, design note 1 step 5, E2): a 16 MiB one-sync UploadPart (four 4 MiB records, the product's
+/// record size, its carrier's OBJECT_META carrying the part section) is crashed the same way before each of its steps
+/// (four 4 MiB writes, the deferred finish, the carrier write): whole or absent after every case, never short; an
+/// answered part is whole, one that failed before its carrier absent. Its cases are numbered from 1000, so its pools
+/// never share an ID or a directory with the PutObject test's.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q117_e2_every_record_and_fdatasync_boundary_of_a_16_mib_part_leaves_it_whole_or_absent() {
+    /// `hashlib.sha256(bytes(((i % 251) ^ (i >> 20)) & 0xff for i in range(16 << 20)))`
+    const SHA_ALL: &str = "49a2c85f79b70effb9c1fe66798bf11c26e47f047c9530c208b4759673576356";
+    let body: Vec<u8> = (0..16usize << 20)
+        .map(|i| ((i % 251) ^ (i >> 20)) as u8)
+        .collect();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(hex(digest.as_ref()), SHA_ALL, "harness: the body");
+    let mut case = 1000u16;
+    e2_matrix(&mut case, (4 << 20, 4 << 20, true), &body).await;
+}
+
+/// The E2 crash matrix of one shape (`rs`, `chunk`, `part`): the clean run, then each fault before each step; checks
+/// that every case is whole or absent, never short, and that both points fired and every outcome class occurred.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+async fn e2_matrix(case: &mut u16, shape: (usize, usize, bool), body: &[u8]) {
+    let steps = body.len().div_ceil(shape.1) + 2;
+    // the clean run: answered and whole
+    *case += 1;
+    let (answered, _, _, left) = e2_case(*case, shape, steps, E2Fault::Crash, body).await;
+    assert!(
+        answered && left == E2Left::Whole,
+        "{shape:?}: the clean write"
+    );
+    let (mut synced, mut torn, mut absent, mut whole, mut unknown) = (0, 0, 0, 0, 0);
+    for step in 0..steps {
+        for fault in [
+            E2Fault::Sync(0),
+            E2Fault::Sync(1),
+            E2Fault::Torn(0),
+            E2Fault::Torn(1),
+            E2Fault::Crash,
+        ] {
+            *case += 1;
+            let (answered, failed_early, fired, left) =
+                e2_case(*case, shape, step, fault, body).await;
+            let at = format!("case {case}: {shape:?}, {fault:?} before step {step}");
+            if answered {
+                assert_eq!(left, E2Left::Whole, "{at}: an answered write is whole");
+            }
+            if failed_early {
+                assert_eq!(left, E2Left::Absent, "{at}: no carrier was written");
+            }
+            if !answered && !failed_early {
+                // the carrier write failed: an outcome-unknown answer, either state but never short
+                unknown += 1;
+            }
+            match (fault, fired) {
+                (E2Fault::Sync(_), true) => synced += 1,
+                (E2Fault::Torn(_), true) => torn += 1,
+                _ => {}
+            }
+            match left {
+                E2Left::Absent => absent += 1,
+                E2Left::Whole => whole += 1,
             }
         }
-        assert!(
-            synced > 0 && torn > 0,
-            "rs {rs}: both points fired ({synced} fdatasync, {torn} torn)"
-        );
-        assert!(
-            absent > 0 && whole > 0 && unknown > 0,
-            "rs {rs}: absent {absent}, whole {whole}, carrier write failed {unknown}"
-        );
     }
+    assert!(
+        synced > 0 && torn > 0,
+        "{shape:?}: both points fired ({synced} fdatasync, {torn} torn)"
+    );
+    assert!(
+        absent > 0 && whole > 0 && unknown > 0,
+        "{shape:?}: absent {absent}, whole {whole}, carrier write failed {unknown}"
+    );
 }
