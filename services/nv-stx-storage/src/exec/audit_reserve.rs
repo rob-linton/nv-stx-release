@@ -21,8 +21,14 @@
 //!   namespace for a reload: it is Unknown until a load that began after the mark lands. Never a guessed +1 or 0.
 //! - **Acks** come from the sealer's progress in `run_once`: a committed seal of `p` sets `p`'s acked to the batch's
 //!   last outbox position (and its head to at least one past it), so each seal re-reads the truth of that partition.
+//!   The sealer seals partitions concurrently (at most one seal of a partition at a time); an ack is a maximum, never
+//!   a sum, so acks arriving in any order, or the same ack twice, leave the partition at its newest committed cursor.
 //! - A hook that arrives while a load runs is added on top of the loaded values (it may already be in the snapshot: a
-//!   double count, the safe direction). The load and the seals run on the sealer's one thread.
+//!   double count, the safe direction). An ack that arrives while a load runs is kept too and applied over the loaded
+//!   cursor as a maximum (it is a committed cursor, so it is never ahead of the truth), so no ack is lost to a load's
+//!   older snapshot. The sealer runs a pass's loads before its seals.
+//! - **Kicks.** A refusal at a floor kicks the sealer for the partitions this reading holds unsealed events in
+//!   ([`AuditReserve::backlog`]), not for every partition; an Unknown reading kicks every partition.
 //!
 //! Unknown (never loaded, a load failed, marked for reload, the namespace or bucket table full, or the process in its
 //! S6.19 two-sync fallback because more than one storage node serves it) never refuses and never answers one-sync: the
@@ -119,11 +125,13 @@ impl Verdict {
     }
 }
 
-/// A load in flight: the reload epoch it began at, and the head increments the hooks made since it began.
+/// A load in flight: the reload epoch it began at, the head increments the hooks made since it began, and the newest
+/// cursor each partition's committed seals acked since it began (0: none).
 #[derive(Debug)]
 struct Load {
     epoch: u64,
     added: Vec<u64>,
+    acked: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -331,21 +339,37 @@ impl AuditReserve {
         self.with(|m| m.values_mut().for_each(Self::unknown));
     }
 
-    /// The sealer's progress: a committed seal of `partition` acked it up to `last_order`.
+    /// The sealer's progress: a committed seal of `partition` acked it up to `last_order`. A maximum: an older or a
+    /// repeated ack moves nothing, and one that lands during a load is applied over the load's snapshot.
     pub(crate) fn sealed(&self, ns: NsKey, partition: u16, last_order: u64) {
         let budget = self.budget();
         self.with(|m| {
             let Some(r) = m.get_mut(&ns) else { return };
-            if let Some(p) = r
-                .parts
-                .as_mut()
-                .and_then(|ps| ps.get_mut(usize::from(partition)))
-            {
+            let i = usize::from(partition);
+            if let Some(p) = r.parts.as_mut().and_then(|ps| ps.get_mut(i)) {
                 p.acked = p.acked.max(last_order);
                 p.next = p.next.max(last_order.saturating_add(1));
             }
+            if let Some(a) = r.loading.as_mut().and_then(|l| l.acked.get_mut(i)) {
+                *a = (*a).max(last_order);
+            }
             r.report(budget);
         });
+    }
+
+    /// The partitions of `ns` this reading holds unsealed events in (the refusal kick's), in order; `None` when the
+    /// reading is Unknown or the namespace unseen (the kick then queues every partition).
+    pub(crate) fn backlog(&self, ns: NsKey) -> Option<Vec<u16>> {
+        self.with(|m| {
+            m.get(&ns).and_then(|r| r.parts.as_ref()).map(|ps| {
+                (0..PARTITIONS)
+                    .zip(ps)
+                    .filter(|(_, p)| p.unsealed() > 0)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+        })
+        .flatten()
     }
 
     /// Whether the sealer should load `ns` now: Unknown, or known for [`RELOAD_AFTER`], and no load in flight.
@@ -368,6 +392,7 @@ impl AuditReserve {
                 r.loading = Some(Load {
                     epoch: r.epoch,
                     added: vec![0; usize::from(PARTITIONS)],
+                    acked: vec![0; usize::from(PARTITIONS)],
                 });
                 r.epoch
             })
@@ -394,8 +419,11 @@ impl AuditReserve {
             };
             match read {
                 Ok(mut parts) if load.epoch == epoch && r.epoch == epoch => {
-                    for (p, a) in parts.iter_mut().zip(load.added) {
+                    for ((p, a), k) in parts.iter_mut().zip(load.added).zip(load.acked) {
                         p.next = p.next.saturating_add(a);
+                        // a seal committed during the load: its cursor may be newer than the snapshot's
+                        p.acked = p.acked.max(k);
+                        p.next = p.next.max(k.saturating_add(1));
                     }
                     // measurement-only: how far the load moved a known reading (suspect C: a reload raising it)
                     let before = r.unsealed();
@@ -525,6 +553,17 @@ impl AuditReserve {
         });
     }
 
+    /// TEST ONLY: partition `p`'s reading in `ns` (`None`: Unknown or unseen).
+    #[cfg(test)]
+    pub(crate) fn part(&self, ns: NsKey, p: u16) -> Option<Part> {
+        self.with(|m| {
+            m.get(&ns)
+                .and_then(|r| r.parts.as_ref())
+                .and_then(|ps| ps.get(usize::from(p)).copied())
+        })
+        .flatten()
+    }
+
     /// TEST ONLY: the reading of `ns` in events (`None`: Unknown or unseen).
     #[cfg(test)]
     pub(crate) fn unsealed(&self, ns: NsKey) -> Option<u64> {
@@ -562,7 +601,7 @@ impl ReserveCheck {
         )
     }
 
-    /// The sealer kick after a refusal: every partition of the namespace queued, so the reserve drains.
+    /// The sealer kick after a refusal: the namespace's partitions with unsealed events queued, so the reserve drains.
     pub(crate) fn kick(&self, ctx: &RequestContext, bucket: BucketId) {
         self.sealer.kick(ctx, bucket);
     }

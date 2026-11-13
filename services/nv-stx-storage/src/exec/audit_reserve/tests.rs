@@ -534,3 +534,37 @@ fn b8_a_one_sync_completes_ambiguous_publication_turns_the_reserve_unknown() {
     );
     assert_eq!(verdict(&sealer), Verdict::Unknown);
 }
+
+/// The drain fix (concurrent seals): an ack that lands while a load runs is never lost to the load's older snapshot.
+/// The snapshot reads partition 4 with 5 events and no cursor; a seal of it commits after the snapshot and acks 5
+/// before the load ends; the landed reading is 0 unsealed, not 5. An ack is a maximum: the same ack again, or an older
+/// one arriving late (another order of two seals' hooks), moves nothing; never a double ack.
+#[test]
+fn an_ack_during_a_load_is_kept_and_a_repeated_or_older_ack_moves_nothing() {
+    let (mem, c) = (Mem::default(), ctx());
+    let (s, ns) = (scope(&c), ns_key(&c));
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    sealer.reserve().note(&c, bucket());
+    head(&mem, &s, 4, 6);
+    let epoch = sealer.reserve().begin_load(ns).unwrap();
+    let read = block_on(read_parts(&mem, &s));
+    assert_eq!(
+        read.as_ref().unwrap()[4],
+        Part { next: 6, acked: 0 },
+        "the snapshot"
+    );
+    sealer.reserve().sealed(ns, 4, 5);
+    assert!(sealer.reserve().end_load(ns, epoch, read, Instant::now()));
+    assert_eq!(
+        sealer.reserve().part(ns, 4),
+        Some(Part { next: 6, acked: 5 })
+    );
+    assert_eq!(sealer.reserve().unsealed(ns), Some(0));
+    sealer.reserve().sealed(ns, 4, 5);
+    sealer.reserve().sealed(ns, 4, 3);
+    assert_eq!(
+        sealer.reserve().part(ns, 4),
+        Some(Part { next: 6, acked: 5 })
+    );
+    assert_eq!(sealer.reserve().backlog(ns), Some(vec![]));
+}

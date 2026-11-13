@@ -14,18 +14,25 @@
 //! nanosecond sums over the interval unless marked; `a/b` fields are one string. No name has a `seal` segment (the
 //! log encoder redacts such a field as secret-bearing), hence `sealer_`.
 //! - (A) the sealer, one pass = one `AuditSealer::run_once`:
-//!   - `sealer_loops`: passes; `sealer_idle_loops`: passes that committed no batch;
+//!   - `sealer_loops` = `n/idle`: passes, and the passes that committed no batch;
 //!   - `sealer_sleep_ns`: the sealer thread's `SEAL_TICK` sleeps; `sealer_pass_ns` = `sum/max`: the passes;
 //!   - `sealer_idle_ns`: no work: the sleeps plus the passes that committed no batch;
 //!   - `sealer_commits`: batches committed; `sealer_events`: events sealed (sum of batch sizes);
-//!   - `sealer_ns` = `sum/max`: the seal transactions that committed a batch;
+//!   - `sealer_ns` = `sum/max`: the wall time of the seal transactions that committed a batch;
+//!   - `sealer_cpu_ns` = `sum/max`: the CPU time of those same seal transactions, from `CLOCK_THREAD_CPUTIME_ID`
+//!     read around each poll of the seal's future (the seal's synchronous sections: planning, encoding, signing and the
+//!     metadata client's own work), so `sealer_ns − sealer_cpu_ns` is the time it waited on the metadata store or on
+//!     the other seals sharing the sealer's thread. Read per poll, it stays the seal's own CPU whichever thread polls;
+//!   - `sealer_inflight` = `mean/max`: the partitions being sealed at once (`SEAL_INFLIGHT` bound, the sampling seal's
+//!     own partition included), sampled as every seal transaction ends (mean: the samples' sum over their number);
 //!   - `sealer_empty` = `n/ns`: seal transactions that committed nothing (nothing to seal, or paused at the skip cap);
 //!     `sealer_failed`: seal transactions that failed (retried next pass);
 //!   - `pass_parts` = `sum/max`: outbox partitions a pass visited (queued dirty); `pass_sealed` = `sum/max`: partitions
-//!     a pass committed at least one batch in (mean per pass: sum / `sealer_loops`);
-//!   - `kicks`: sealer kicks (each queues all 256 partitions: a refusal at a floor, or a commit at an unknown position).
+//!     a pass committed at least one batch in (mean per pass: sum / passes);
+//!   - `kicks`: sealer kicks (a refusal at a floor queues the partitions the reserve reads unsealed events in; a
+//!     commit at an unknown position queues all 256).
 //! - (B) the one-sync publication drain:
-//!   - `places`: one-sync places taken (the one-sync arrival); `places_done`: places released (published, lost, or
+//!   - `places` = `taken/done`: one-sync places taken (the one-sync arrival), and places released (published, lost, or
 //!     refused before the answer);
 //!   - `pub_ok`: background publications committed; `pub_lost`: those that did not (deltas of `BenchAck::counts`);
 //!   - `fallbacks`: eligible PUTs that took no early place (window full, a fence, an Unknown reserve, a refusal at a
@@ -117,6 +124,11 @@ struct Counters {
     seal_events: AtomicU64,
     seal_ns: AtomicU64,
     seal_max_ns: AtomicU64,
+    seal_cpu_ns: AtomicU64,
+    seal_cpu_max_ns: AtomicU64,
+    inflight_sum: AtomicU64,
+    inflight_n: AtomicU64,
+    inflight_max: AtomicU64,
     seal_empty: AtomicU64,
     seal_empty_ns: AtomicU64,
     seal_failed: AtomicU64,
@@ -158,6 +170,11 @@ impl Counters {
             seal_events: AtomicU64::new(0),
             seal_ns: AtomicU64::new(0),
             seal_max_ns: AtomicU64::new(0),
+            seal_cpu_ns: AtomicU64::new(0),
+            seal_cpu_max_ns: AtomicU64::new(0),
+            inflight_sum: AtomicU64::new(0),
+            inflight_n: AtomicU64::new(0),
+            inflight_max: AtomicU64::new(0),
             seal_empty: AtomicU64::new(0),
             seal_empty_ns: AtomicU64::new(0),
             seal_failed: AtomicU64::new(0),
@@ -253,16 +270,78 @@ pub(crate) enum Seal {
     Failed,
 }
 
-/// One seal transaction, begun at `t`.
-pub(crate) fn seal(t: Option<Instant>, s: Seal) {
+/// The partitions being sealed now (a level, never reset by [`emit`]); moved only while the profile is on.
+static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// One partition being sealed, counted in [`INFLIGHT`] from [`busy`] until it drops.
+#[derive(Debug)]
+pub(crate) struct Busy(bool);
+
+/// A partition's seal loop starts (dropped when it ends, also when its future is dropped).
+pub(crate) fn busy() -> Busy {
+    let on = on();
+    if on {
+        INFLIGHT.fetch_add(1, Relaxed);
+    }
+    Busy(on)
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if self.0 {
+            INFLIGHT.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// The calling thread's CPU time in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`), when the profile records.
+fn thread_cpu() -> Option<u64> {
+    on().then(thread_cpu_ns)
+}
+
+/// `CLOCK_THREAD_CPUTIME_ID` in nanoseconds, read unconditionally.
+fn thread_cpu_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    u64::try_from(t.tv_sec)
+        .unwrap_or(0)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(t.tv_nsec).unwrap_or(0))
+}
+
+/// Runs `f` and answers its output with the thread CPU time spent inside its polls (0 with the profile off): the
+/// clock is read before and after each poll, so the sum is `f`'s own synchronous work on whichever thread polled it,
+/// never the time it waited or the work of a future polled beside it.
+pub(crate) async fn cpu_timed<F: core::future::Future>(f: F) -> (F::Output, u64) {
+    let mut f = core::pin::pin!(f);
+    let mut cpu = 0u64;
+    let out = core::future::poll_fn(|cx| {
+        let t0 = thread_cpu();
+        let r = f.as_mut().poll(cx);
+        if let (Some(t0), Some(t1)) = (t0, thread_cpu()) {
+            cpu = cpu.saturating_add(t1.saturating_sub(t0));
+        }
+        r
+    })
+    .await;
+    (out, cpu)
+}
+
+/// One seal transaction, begun at `t`, that spent `cpu_ns` of thread CPU time ([`cpu_timed`]).
+pub(crate) fn seal(t: Option<Instant>, cpu_ns: u64, s: Seal) {
     let Some(t) = t else { return };
     let ns = since(t);
+    let inflight = INFLIGHT.load(Relaxed);
+    add(&C.inflight_sum, inflight);
+    add(&C.inflight_n, 1);
+    C.inflight_max.fetch_max(inflight, Relaxed);
     match s {
         Seal::Batch(n) => {
             add(&C.seal_commits, 1);
             add(&C.seal_events, u64::try_from(n).unwrap_or(u64::MAX));
             add(&C.seal_ns, ns);
             C.seal_max_ns.fetch_max(ns, Relaxed);
+            add(&C.seal_cpu_ns, cpu_ns);
+            C.seal_cpu_max_ns.fetch_max(cpu_ns, Relaxed);
         }
         Seal::Empty => {
             add(&C.seal_empty, 1);
@@ -424,6 +503,14 @@ pub(crate) fn emit() {
     let idle_pass = take(&C.seal_idle_pass_ns);
     let seal_pass_ns = pair(&C.seal_pass_ns, &C.seal_pass_max_ns);
     let seal_ns = pair(&C.seal_ns, &C.seal_max_ns);
+    let seal_cpu_ns = pair(&C.seal_cpu_ns, &C.seal_cpu_max_ns);
+    let inflight = {
+        let (sum, n) = (take(&C.inflight_sum), take(&C.inflight_n));
+        let mean = if n == 0 { 0.0 } else { sum as f64 / n as f64 };
+        format!("{mean:.2}/{}", take(&C.inflight_max))
+    };
+    let loops = pair(&C.seal_loops, &C.seal_idle_loops);
+    let places = pair(&C.places, &C.places_done);
     let seal_empty = pair(&C.seal_empty, &C.seal_empty_ns);
     let pass_parts = pair(&C.pass_parts_sum, &C.pass_parts_max);
     let pass_sealed = pair(&C.pass_sealed_sum, &C.pass_sealed_max);
@@ -455,21 +542,21 @@ pub(crate) fn emit() {
         target: "nvstx.prof",
         prof = "storage.reserve",
         interval_s = INTERVAL.as_secs(),
-        sealer_loops = take(&C.seal_loops),
-        sealer_idle_loops = take(&C.seal_idle_loops),
+        sealer_loops = loops.as_str(),
         sealer_sleep_ns = sleep,
         sealer_idle_ns = sleep.saturating_add(idle_pass),
         sealer_pass_ns = seal_pass_ns.as_str(),
         sealer_commits = take(&C.seal_commits),
         sealer_events = take(&C.seal_events),
         sealer_ns = seal_ns.as_str(),
+        sealer_cpu_ns = seal_cpu_ns.as_str(),
+        sealer_inflight = inflight.as_str(),
         sealer_empty = seal_empty.as_str(),
         sealer_failed = take(&C.seal_failed),
         pass_parts = pass_parts.as_str(),
         pass_sealed = pass_sealed.as_str(),
         kicks = take(&C.kicks),
-        places = take(&C.places),
-        places_done = take(&C.places_done),
+        places = places.as_str(),
         pub_ok,
         pub_lost,
         fallbacks,
@@ -511,7 +598,12 @@ mod tests {
                 sealed: 1,
             },
         );
-        seal(t, Seal::Batch(5));
+        let b = busy();
+        let ((), cpu) = crate::exec::audit_sealer::run_tests::block_on(cpu_timed(async {}));
+        assert_eq!(cpu, 0, "off: no clock is read");
+        seal(t, cpu, Seal::Batch(5));
+        drop(b);
+        assert_eq!(INFLIGHT.load(Relaxed), 0);
         kicked();
         pending_seen(7);
         places(true, 7);
@@ -525,6 +617,8 @@ mod tests {
         for a in [
             &C.seal_loops,
             &C.seal_events,
+            &C.seal_cpu_ns,
+            &C.inflight_n,
             &C.kicks,
             &C.pend_max,
             &C.places,
@@ -538,24 +632,46 @@ mod tests {
         }
     }
 
+    /// `sealer_cpu_ns`'s clock is this thread's CPU time: it rises under work done on the thread, and never by more
+    /// than the wall time that passed (an independent bound: `Instant`), so a seal's CPU is never above its wall time.
+    #[test]
+    fn the_seal_cpu_clock_is_the_threads_and_stays_within_wall_time() {
+        let (wall, cpu0) = (Instant::now(), thread_cpu_ns());
+        let mut x = 0u64;
+        for i in 0..2_000_000u64 {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i));
+        }
+        let (cpu, wall) = (thread_cpu_ns() - cpu0, since(wall));
+        assert!(cpu > 0, "work on the thread moved its CPU clock ({x})");
+        assert!(cpu <= wall, "thread CPU {cpu} ns above wall {wall} ns");
+        // a sleep is wall time, not CPU time
+        let (wall, cpu0) = (Instant::now(), thread_cpu_ns());
+        std::thread::sleep(Duration::from_millis(20));
+        let (cpu, wall) = (thread_cpu_ns() - cpu0, since(wall));
+        assert!(
+            wall >= 20_000_000 && cpu < wall / 2,
+            "{cpu} ns CPU over {wall} ns asleep"
+        );
+    }
+
     const FIELDS: [&str; 31] = [
         "prof",
         "interval_s",
         "sealer_loops",
-        "sealer_idle_loops",
         "sealer_sleep_ns",
         "sealer_idle_ns",
         "sealer_pass_ns",
         "sealer_commits",
         "sealer_events",
         "sealer_ns",
+        "sealer_cpu_ns",
+        "sealer_inflight",
         "sealer_empty",
         "sealer_failed",
         "pass_parts",
         "pass_sealed",
         "kicks",
         "places",
-        "places_done",
         "pub_ok",
         "pub_lost",
         "fallbacks",
