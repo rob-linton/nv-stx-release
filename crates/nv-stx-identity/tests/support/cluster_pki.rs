@@ -303,6 +303,47 @@ impl Ca {
             .to_vec())
     }
 
+    /// [`Ca::issue_leaf`] with every one of `uris` as a SAN URI, in order: a §3.12 `svc` leaf carries its identity
+    /// URI (SAN URI 1) and its admission URI (SAN URI 2, `nvstx://<td>/<cluster>/admission/<id>`), which a
+    /// `tls.service` peer check requires (S5.6-3a).
+    ///
+    /// # Errors
+    /// A message when the certificate cannot be made.
+    pub(crate) fn issue_leaf_with_uris(
+        &self,
+        point: &[u8],
+        cn: &str,
+        uris: &[&str],
+        (not_before_s, not_after_s): (u64, u64),
+    ) -> Result<Vec<u8>, String> {
+        let mut p = CertificateParams::default();
+        validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        let mut sans = Vec::with_capacity(uris.len());
+        for u in uris {
+            sans.push(SanType::URI(
+                Ia5String::try_from((*u).to_owned()).map_err(err)?,
+            ));
+        }
+        p.subject_alt_names = sans;
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&P256Point(point), &issuer)
+            .map_err(err)?
+            .der()
+            .to_vec())
+    }
+
     /// An endpoint server certificate for the P-256 point `point`, naming `alias` as its CN and one DNS SAN, signed by
     /// this issuer. Extended key usage serverAuth only (SEAM-13 §3.18).
     ///

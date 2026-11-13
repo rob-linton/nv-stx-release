@@ -163,9 +163,78 @@ impl BindingTuple<'_> {
     }
 }
 
+/// The key fingerprint's domain separator, followed by one 0x00 byte (beside [`BINDING_DOMAIN`]).
+pub const KEY_FINGERPRINT_DOMAIN: &[u8] = b"nv-stx/idem-key/v1";
+
+/// The bytes an `Idempotency-Key`'s fingerprint hashes (SEAM-20 §3.16, §3.22 `ReconcileRef::Idempotency`; nv-stx's
+/// ruling of 13 November 2026): [`KEY_FINGERPRINT_DOMAIN`], 0x00, then the key as received. `None` for a key
+/// [`valid_key`] refuses: an invalid key is refused first and never gets a fingerprint.
+///
+/// ```text
+/// key_fingerprint = SHA-256( "nv-stx/idem-key/v1" 0x00 || key )[..8]
+/// ```
+///
+/// As with the binding digest, the SHA-256 is the caller's (the workspace's approved crypto provider, SEAM-01 §3.14);
+/// [`key_fingerprint`] takes its first 8 bytes. The agent computes it once at intake; the fingerprint, never the key,
+/// is what a reconcile reference, a provider dispatch and every log carry.
+#[must_use]
+pub fn key_fingerprint_input(key: &[u8]) -> Option<Vec<u8>> {
+    if !valid_key(key) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(KEY_FINGERPRINT_DOMAIN.len() + 1 + key.len());
+    out.extend_from_slice(KEY_FINGERPRINT_DOMAIN);
+    out.push(0x00);
+    out.extend_from_slice(key);
+    Some(out)
+}
+
+/// The fingerprint: the first 8 bytes of `sha256`, the SHA-256 of [`key_fingerprint_input`].
+#[must_use]
+pub fn key_fingerprint(sha256: &[u8; 32]) -> [u8; 8] {
+    let mut fp = [0u8; 8];
+    fp.copy_from_slice(&sha256[..8]);
+    fp
+}
+
 #[cfg(test)]
 mod tests {
-    use super::valid_key;
+    use super::{key_fingerprint, key_fingerprint_input, valid_key};
+
+    fn unhex(s: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (o, i) in out.iter_mut().zip((0..s.len()).step_by(2)) {
+            *o = u8::from_str_radix(&s[i..i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    /// The fingerprint vector, computed outside this crate as an independent oracle (nv-stx's ruling):
+    /// `python3 -c "import hashlib;print(hashlib.sha256(b'nv-stx/idem-key/v1\x00ik_0123456789ABCDEFGHJKMNPQRS')
+    /// .hexdigest())"` = d5d16b18…7cc2, so the fingerprint is d5d16b18946e487c. The input bytes are the domain, 0x00
+    /// and the key; two keys differing in one byte have different fingerprints; an invalid key has none.
+    #[test]
+    fn the_key_fingerprint_vector() {
+        let key = b"ik_0123456789ABCDEFGHJKMNPQRS";
+        let input = key_fingerprint_input(key).unwrap();
+        assert_eq!(&input[..19], b"nv-stx/idem-key/v1\x00");
+        assert_eq!(&input[19..], key);
+        let d = unhex("d5d16b18946e487c3b46eb08a4b8cb3d11f90469f4db134bc4e309486a407cc2");
+        assert_eq!(
+            key_fingerprint(&d),
+            [0xd5, 0xd1, 0x6b, 0x18, 0x94, 0x6e, 0x48, 0x7c]
+        );
+        // the neighbouring key's digest (same oracle): another fingerprint
+        let other = unhex("47a61eec8252a31321d505414e803dc36990939665b63c817a74ec8b67c230ab");
+        assert_ne!(key_fingerprint(&other), key_fingerprint(&d));
+        assert_ne!(
+            key_fingerprint_input(b"ik_0123456789ABCDEFGHJKMNPQRT").unwrap(),
+            input
+        );
+        // DENY: an invalid key is refused, never fingerprinted
+        assert!(key_fingerprint_input(b"short").is_none());
+        assert!(key_fingerprint_input(b"has a space in it!").is_none());
+    }
 
     /// The key rule: 16-128 bytes of `[A-Za-z0-9._~-]`.
     #[test]

@@ -2051,6 +2051,10 @@ fn s22_5db1_deny_a_unit_directory_component_that_is_a_symlink() {
     );
 }
 
+/// S1.4 (a): `install_unit` in this suite's card bed.
+#[path = "preset_dropin_tests.rs"]
+mod preset_dropin;
+
 /// S2.2 5d-b-1 DENY: an existing group-writable component, a parent or the unit directory itself, is refused.
 #[test]
 fn s22_5db1_deny_a_group_writable_unit_directory_component() {

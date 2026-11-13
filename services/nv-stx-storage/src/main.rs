@@ -63,6 +63,8 @@ mod meta_host;
 mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
+// WP-D3-17 L2: storage's decision fetched from the agent over agent.svcadmit.local
+mod svcadmit_client;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
@@ -88,6 +90,9 @@ mod exec;
 // S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
 #[cfg(feature = "data-path")]
 mod ec;
+// WP-M0-20 task 4c slice 1: `[kms]`, storage's data-KMS key provider over kms.local, built where the exec server is
+#[cfg(feature = "data-path")]
+mod kms;
 mod serve;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
 #[cfg(feature = "bed-config-source")]

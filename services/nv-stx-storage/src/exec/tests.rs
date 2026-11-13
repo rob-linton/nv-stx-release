@@ -4417,6 +4417,57 @@ mod put_admit_gate {
         );
     }
 
+    /// S3.3 (WP-D2-03): a gated answer the kernel releases hands the publication its release decision for the version
+    /// release row: `Released`, the one clean receipt as a ref on the bed binding's pre-publish hook, at the book's
+    /// binding-set generation. With no receipt book (no decision taken) there is none, and the row stays the ungated one.
+    #[test]
+    fn a_released_gate_answer_carries_its_decision_for_the_release_row() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use nv_stx_types::processing::{EvidenceState, ReleaseState};
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        let c = crate::exec::pre_publish::Candidate {
+            bucket: tid(BUCKET),
+            key: &key,
+            len: 3,
+            metadata: &none,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let gate = |receipts| crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Publish {
+                metadata: vec![],
+            }))),
+            package: PKG,
+            optional: false,
+            receipts,
+        };
+        let book = ReceiptBook::with_clock(node, PKG, 3, None, || 1_000).unwrap();
+        let g = gate(Some(Arc::new(book)));
+        let (md, decided) =
+            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32])))
+                .unwrap();
+        assert_eq!(md, none);
+        let r = decided.expect("a released gated answer carries its decision");
+        assert_eq!(r.state, ReleaseState::Released);
+        assert_eq!(r.binding_set_generation.get(), 3);
+        assert_eq!(r.receipts.len(), 1);
+        assert_eq!(r.receipts[0].evidence, EvidenceState::Clean);
+        assert_eq!(
+            Some(r.receipts[0].hook),
+            nv_stx_extension_api::hooks::HookId::from_name("object.pre-publish").map(|h| h.code())
+        );
+        // no receipt book: no decision, the ungated row
+        let g = gate(None);
+        assert_eq!(
+            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32]))),
+            Ok((none.clone(), None))
+        );
+    }
+
     /// WP-D2-03 task 4, Q3 (c), and the `gated_complete` wiring (task 3 (b) review MED): a Complete bound to a
     /// pre-publish gate hands object-io the answer gate and, in its request, the proposal gate the commit runs inside
     /// its version transaction. ALLOW: the admission's pipeline and policy generations still hold, and the answer's
@@ -4458,6 +4509,7 @@ mod put_admit_gate {
             metadata: None,
             gated: None,
             gate: None,
+            release: None,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let book = Arc::new(ReceiptBook::with_clock(node, PKG, 1, Some(60_000), || 1_000).unwrap());
@@ -4505,11 +4557,13 @@ mod put_admit_gate {
             );
             assert_eq!(admit(None, Some(bed_view::stripe0(policy))), conflict);
             assert_eq!(admit(Some(record(pipeline)), None), conflict);
+            // the metadata half; the release decision is `a_gated_complete_hands_its_release_decision_to_the_commit`'s
             gate(&CompleteCandidate {
                 len: 6 << 20,
                 etag: vec![],
                 parts_digest,
             })
+            .map(|(md, _)| md)
         });
         let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
         assert_eq!(out.map_err(|e| e.code()), Ok(none.clone()));
@@ -4527,6 +4581,83 @@ mod put_admit_gate {
         assert!(
             book.reuse(&book.facts(&ctx, &c, generation, [0x9B; 32], hook))
                 .is_none()
+        );
+    }
+
+    /// S3.5 (WP-D2-05 slice 1, #2258 review M1): `complete_gated_with`, the product's gated Complete wiring, hands the
+    /// commit the kernel's release decision with the version's metadata, as a PUT's (object-io
+    /// `a_gated_complete_writes_its_refs_sorted_and_its_generation` writes it): `Released`, the one clean receipt as a
+    /// ref on the pre-publish hook, at the book's binding-set generation. With no receipt book no decision is taken,
+    /// and the Complete writes the ungated row.
+    #[test]
+    fn a_gated_complete_hands_its_release_decision_to_the_commit() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use nv_stx_object_io::pipeline::multipart::{CompleteCandidate, CompleteRequest};
+        use nv_stx_types::processing::{EvidenceState, ReleaseState};
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let req = CompleteRequest {
+            versioning: None,
+            retention_time: None,
+            ctx: &ctx,
+            bucket: tid(BUCKET),
+            key: &key,
+            upload_id: tid(0x71),
+            generation,
+            commit_id: tid(0x72),
+            manifest_id: tid(0x73),
+            parts: &[],
+            committed_at_ns: 1,
+            placement_generation: 1,
+            handoff_event_id: tid(0x74),
+            committed_event_id: None,
+            audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+                audit_event_id: tid(0xA7),
+                outbox_event_id: tid(0xA8),
+            },
+            metadata: None,
+            gated: None,
+            gate: None,
+            release: None,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let gate = |receipts| crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Publish {
+                metadata: vec![],
+            }))),
+            package: PKG,
+            optional: false,
+            receipts,
+        };
+        let candidate = CompleteCandidate {
+            len: 6 << 20,
+            etag: vec![],
+            parts_digest: [0x9A; 32],
+        };
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        let book = ReceiptBook::with_clock(node, PKG, 3, Some(60_000), || 1_000).unwrap();
+        let g = gate(Some(Arc::new(book)));
+        let (md, decided) =
+            crate::exec::serve::complete_gated_with(&g, &req, |_, gate| gate(&candidate)).unwrap();
+        assert_eq!(md, none);
+        let r = decided.expect("a released gated Complete carries its decision");
+        assert_eq!(r.state, ReleaseState::Released);
+        assert_eq!(r.binding_set_generation.get(), 3);
+        assert_eq!(r.receipts.len(), 1);
+        assert_eq!(r.receipts[0].evidence, EvidenceState::Clean);
+        assert_eq!(
+            Some(r.receipts[0].hook),
+            nv_stx_extension_api::hooks::HookId::from_name("object.pre-publish").map(|h| h.code())
+        );
+        // no receipt book: no decision, the ungated row
+        let g = gate(None);
+        assert_eq!(
+            crate::exec::serve::complete_gated_with(&g, &req, |_, gate| gate(&candidate))
+                .map_err(|e| e.code()),
+            Ok((none, None))
         );
     }
 
@@ -5039,7 +5170,11 @@ mod put_admit_gate {
         }
         struct L(AtomicI32);
         impl WorkerLauncher for L {
-            fn launch(&self, _: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+            fn launch(
+                &self,
+                _: &WorkerKey,
+                _: &nv_stx_extension::supervisor::BindingConfigOffer,
+            ) -> Result<Box<dyn LiveWorker>, ExtError> {
                 Ok(Box::new(W(100 + self.0.fetch_add(1, Ordering::SeqCst))))
             }
         }
@@ -5374,6 +5509,7 @@ mod delete_spans {
             removed_event_id: None,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         };
@@ -5654,4 +5790,50 @@ mod put_lock {
             None
         );
     }
+}
+
+/// S3.5 slice 2 tripwire (the SEAM-03 owner's condition, 14 Nov 2026). Until slice 3 lands LineageGuard on every read
+/// path (HEAD and the lb's ResolveRead plan included), no product path may write ObjectVersion field 24 `lineage_ref`.
+/// object-io writes it only from `PublishJob::lineage()`, whose default is `None`, and `StorageJob` (in the dev-gate
+/// `exec::derived`) is storage's only `PublishJob`. This scans storage's non-test sources whatever the features, and
+/// fails if any of them overrides `lineage()` or adds another `PublishJob` impl. Slice 3 removes it in the same PR that
+/// adds the guard and the writer.
+#[test]
+fn slice2_tripwire_no_product_path_writes_lineage_before_the_guard() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+                continue;
+            }
+            let name = p.to_string_lossy().into_owned();
+            let test_file = name.ends_with("tests.rs")
+                || name.ends_with("_tests.rs")
+                || name.contains("/tests/")
+                || name.contains("_tests/");
+            if name.ends_with(".rs") && !test_file {
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() > 10, "the walk found storage's sources");
+    let mut impls = Vec::new();
+    for (name, src) in &files {
+        assert!(
+            !src.contains("fn lineage("),
+            "{name} defines `fn lineage(`: no product path may write lineage before slice 3's LineageGuard"
+        );
+        for line in src.lines() {
+            let l = line.trim_start();
+            if l.starts_with("impl") && l.contains("PublishJob for ") {
+                impls.push(format!("{name}: {l}"));
+            }
+        }
+    }
+    assert_eq!(impls.len(), 1, "storage's PublishJob impls: {impls:?}");
+    assert!(impls[0].contains("PublishJob for StorageJob"), "{impls:?}");
 }

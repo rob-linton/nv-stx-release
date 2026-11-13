@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
-use nv_stx_errors::{NvStxError, auz, err, id, registry};
+use nv_stx_errors::{NvStxError, auz, err, id, registry, rpc};
 use nv_stx_identity::cert::{self, CertificateDer, KeyUsage, TrustAnchor, UnixTime};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::decision::signers::decode_admission_signers;
@@ -54,6 +54,7 @@ use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
 use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
+use nv_stx_identity::svcadmit::served_not_after_ok;
 use nv_stx_identity::trust::{Capability, Plane, cert_spki_sha256};
 use nv_stx_rpc::exec::{ExecError, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -140,6 +141,66 @@ impl core::fmt::Display for IdentityRefused {
 
 fn refused(what: &str, why: impl core::fmt::Display) -> IdentityRefused {
     IdentityRefused(format!("{what}: {why}"))
+}
+
+/// A product identity load's refusal ([`Identity::load_product_classified`]), and whether it was the admission decision
+/// itself that refused (WP-D3-17 L2a review M3: a refused agent-served decision is retryable, or in a `dev-*` domain
+/// falls back to the provisioned file; a refusal of any other input stays a configuration error).
+#[derive(Debug)]
+pub(crate) struct LoadRefused {
+    pub(crate) refused: IdentityRefused,
+    /// The decision (`identity.store.admission_result` or the agent-served bytes in its place) refused.
+    pub(crate) decision: bool,
+}
+
+impl LoadRefused {
+    fn other(refused: IdentityRefused) -> Self {
+        Self {
+            refused,
+            decision: false,
+        }
+    }
+
+    fn decision(refused: IdentityRefused) -> Self {
+        Self {
+            refused,
+            decision: true,
+        }
+    }
+}
+
+/// WP-D3-17 L2: `bytes`, verified as `v`, as storage's own decision: role `Storage`, and an agent-served one carries a
+/// `not_after` at most `SERVICE_TTL_MAX_MS` + `SERVICE_TTL_SKEW_SLACK_MS` ahead of `now_ms` (the XO's skew ruling; never
+/// applied to a provisioned file).
+fn own_decision(
+    bytes: Vec<u8>,
+    v: &VerifiedDecision,
+    served: bool,
+    now_ms: u64,
+) -> Result<OwnDecision, &'static str> {
+    if !v
+        .decision
+        .service
+        .as_ref()
+        .is_some_and(|s| s.role == u64::from(STORAGE_ROLE))
+    {
+        return Err("not a Storage decision");
+    }
+    // SEAM-13 INV-ID-09: a served decision never outlives the service TTL plus the skew the check admits
+    if served && !served_not_after_ok(v.decision.common.not_after_ms, now_ms) {
+        return Err("its not_after is further ahead than the service TTL cap");
+    }
+    OwnDecision::of(bytes, v, served).ok_or("not a service decision")
+}
+
+/// WP-D3-17 L2a: `service_identity::load` over `src` with the agent-served `bytes` as its decision (no file is written
+/// or read for it).
+fn load_served(
+    src: &ServiceIdentitySource,
+    bytes: &[u8],
+    now_ms: u64,
+) -> Result<service_identity::ServiceIdentity, service_identity::LoadError> {
+    service_identity::load_with_decision(src, ServiceRole::Storage, now_ms, bytes)
 }
 
 /// The clock an identity checks validity against: Unix milliseconds and webpki's time. The bed's is
@@ -288,18 +349,148 @@ pub(crate) struct Identity {
     clock: Clock,
     /// How the clock is named in logs.
     clock_label: &'static str,
-    admission_result: Vec<u8>,
-    admission_id: [u8; 16],
-    admission_generation: u64,
+    /// WP-D3-17 L2: storage's current own decision (the one loaded at start, then each agent-served one that passed
+    /// [`Identity::check_own`]), shared with [`OwnAdmission`] and every session's per-Dispatch check.
+    held: Arc<HeldDecision>,
+    /// Storage's node, from its verified decision; every later decision must name it.
     node_id: [u8; 16],
-    /// D9-4: key 30's device `AdmissionId` and key 33 of storage's own verified decision (the holder digest's input).
+    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
+    /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
+    feed: Option<Arc<BedFeed>>,
+}
+
+/// Storage's own decision as verified (WP-D3-17 L2): the bytes HELLO_ACK presents and the fields every reader takes
+/// from the same verification, so one snapshot ([`HeldDecision::current`]) is always self-consistent.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OwnDecision {
+    bytes: Vec<u8>,
+    admission_id: [u8; 16],
+    generation: u64,
+    /// Key 7: the node it admits.
+    node_id: [u8; 16],
+    /// D9-4: key 30's device `AdmissionId` and key 33 (the holder digest's input).
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     device_admission: [u8; 16],
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
-    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
-    /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
-    feed: Option<Arc<BedFeed>>,
+    /// WP-M0-20 task 4c: its mode (key 20) and `development_epoch` (key 38), the node mode storage's data-KMS `HELLO`
+    /// sends (WP-D3-17 L2: the current decision's, so they follow a refresh).
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    decision_mode: nv_stx_identity::decision::DecisionMode,
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    development_epoch: u64,
+    issued_at_ms: u64,
+    not_after_ms: u64,
+    /// Whether the agent served it (never a provisioned file).
+    served: bool,
+}
+
+impl core::fmt::Debug for OwnDecision {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never the decision bytes
+        f.debug_struct("OwnDecision")
+            .field("generation", &self.generation)
+            .field("not_after_ms", &self.not_after_ms)
+            .field("served", &self.served)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnDecision {
+    /// The decision `v` verified from `bytes`.
+    fn of(bytes: Vec<u8>, v: &VerifiedDecision, served: bool) -> Option<Self> {
+        let svc = v.decision.service.as_ref()?;
+        let c = &v.decision.common;
+        Some(Self {
+            bytes,
+            admission_id: c.admission_id,
+            generation: c.generation,
+            node_id: c.node_id,
+            device_admission: svc.device_decision.0,
+            service_key_spki_sha256: svc.service_key_spki_sha256,
+            decision_mode: c.mode,
+            development_epoch: svc.development_epoch,
+            issued_at_ms: c.issued_at_ms,
+            not_after_ms: c.not_after_ms,
+            served,
+        })
+    }
+
+    /// The decision's `not_after_ms` (read by the product start tests).
+    #[cfg_attr(any(not(test), feature = "bed-file-identity"), allow(dead_code))]
+    pub(crate) fn not_after_ms(&self) -> u64 {
+        self.not_after_ms
+    }
+
+    /// Whether the agent served it (read by the product start tests).
+    #[cfg_attr(any(not(test), feature = "bed-file-identity"), allow(dead_code))]
+    pub(crate) fn served(&self) -> bool {
+        self.served
+    }
+}
+
+/// The current [`OwnDecision`] and its `not_after_ms`: a reader takes one snapshot, and the per-Dispatch check reads
+/// only the atomic (SEAM-13 INV-ID-31: O(1), no signature check per request).
+pub(crate) struct HeldDecision {
+    current: std::sync::RwLock<Arc<OwnDecision>>,
+    not_after_ms: AtomicU64,
+}
+
+impl core::fmt::Debug for HeldDecision {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldDecision")
+            .field("current", &self.current())
+            .finish()
+    }
+}
+
+impl HeldDecision {
+    fn new(d: OwnDecision) -> Self {
+        Self {
+            not_after_ms: AtomicU64::new(d.not_after_ms),
+            current: std::sync::RwLock::new(Arc::new(d)),
+        }
+    }
+
+    /// The current decision.
+    pub(crate) fn current(&self) -> Arc<OwnDecision> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Replaces the current decision with `d` (already checked in full).
+    fn swap(&self, d: OwnDecision) {
+        let not_after = d.not_after_ms;
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(d);
+        self.not_after_ms.store(not_after, Ordering::Release);
+    }
+
+    /// The current decision's `not_after_ms`.
+    pub(crate) fn not_after_ms(&self) -> u64 {
+        self.not_after_ms.load(Ordering::Acquire)
+    }
+}
+
+/// WP-M0-20 task 4c: what storage's data-KMS client presents ([`Identity::kms_client`]).
+#[cfg(feature = "data-path")]
+pub(crate) struct KmsClientIdentity {
+    /// Storage's own `svc` chain, DER, leaf first.
+    pub(crate) chain: Vec<Vec<u8>>,
+    /// The TLS signer over storage's role key store.
+    pub(crate) signer: nv_stx_identity::tls::mgmt::KeyStoreTlsKey,
+    /// Storage's own signed admission result.
+    pub(crate) admission_result: Vec<u8>,
+    /// That decision's mode (key 20), verified at load: the node mode the `HELLO` sends.
+    pub(crate) mode: nv_stx_identity::decision::DecisionMode,
+    /// That decision's `development_epoch` (key 38).
+    pub(crate) development_epoch: u64,
 }
 
 /// The running feed client and its rule 3 bound.
@@ -322,7 +513,8 @@ fn bed_feed_clock() -> u64 {
 /// (the bundle's admission members, production outside `dev-*`, its injected clock) is #1745 M4's product probe.
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 pub(crate) struct OwnAdmission {
-    admission_result: Vec<u8>,
+    /// WP-D3-17 L2: the identity's current decision, read on every call (a reload is seen without a restart).
+    held: Arc<HeldDecision>,
     /// The admission-signer trust (the bed's signers file, or the product bundle's members).
     peers: PeerTrust,
     /// The identity's clock: the bed's §3.15a stand-in, or the product's trusted time.
@@ -330,8 +522,6 @@ pub(crate) struct OwnAdmission {
     clock_label: &'static str,
     /// SHA-256 of storage's own leaf SPKI: the key the decision binds (key 33).
     presented_spki_sha256: Option<[u8; 32]>,
-    /// The generation verified at load, for the refusal log only (never the answer).
-    generation: u64,
     feed: Option<Arc<BedFeed>>,
 }
 
@@ -339,7 +529,7 @@ impl core::fmt::Debug for OwnAdmission {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // SEAM-13 INV-ID-14: never the decision bytes
         f.debug_struct("OwnAdmission")
-            .field("generation", &self.generation)
+            .field("current", &self.held.current())
             .field("feed", &self.feed.is_some())
             .finish_non_exhaustive()
     }
@@ -363,10 +553,12 @@ impl OwnAdmission {
             require_production: self.peers.require_production,
             presented_spki_sha256: self.presented_spki_sha256,
         };
+        // WP-D3-17 L2: one snapshot of the current decision for this answer
+        let current = self.held.current();
         let answer = match &self.feed {
             // SEAM-13 INV-ID-56: no feed configured, expiry only
             None => own_admission::admitted_at(
-                &self.admission_result,
+                &current.bytes,
                 &inputs,
                 now_ms,
                 own_admission::Revocation::NotConfigured,
@@ -374,7 +566,7 @@ impl OwnAdmission {
             // SEAM-13 INV-ID-10: the configured feed's view, on the same clock reading (fail closed when stale)
             Some(f) => f.client.with_view(|view| {
                 own_admission::admitted_at(
-                    &self.admission_result,
+                    &current.bytes,
                     &inputs,
                     now_ms,
                     own_admission::Revocation::Feed {
@@ -384,19 +576,20 @@ impl OwnAdmission {
                 )
             }),
         };
-        self.logged(answer)
+        self.logged(answer, current.generation)
     }
 
     /// `answer`, a refusal logged at warn (the generation and the reason, never the decision bytes).
     fn logged(
         &self,
         answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
+        generation: u64,
     ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         match answer {
             Ok(a) => Ok(a),
             Err(why) => {
                 tracing::warn!(
-                    generation = self.generation,
+                    generation,
                     reason = why.reason(),
                     clock = self.clock_label,
                     "storage's own admission is not current; no recovery context is minted"
@@ -418,12 +611,23 @@ impl OwnAdmission {
         generation: u64,
     ) -> Self {
         Self {
-            admission_result,
+            held: Arc::new(HeldDecision::new(OwnDecision {
+                bytes: admission_result,
+                admission_id: [0; 16],
+                generation,
+                node_id: [0; 16],
+                device_admission: [0; 16],
+                service_key_spki_sha256: presented_spki_sha256,
+                decision_mode: nv_stx_identity::decision::DecisionMode::Development,
+                development_epoch: 0,
+                issued_at_ms: 0,
+                not_after_ms: 0,
+                served: false,
+            })),
             peers: PeerTrust::bed(&signers),
             clock: bed_system_clock,
             clock_label: "system-bed",
             presented_spki_sha256: Some(presented_spki_sha256),
-            generation,
             feed: None,
         }
     }
@@ -435,7 +639,7 @@ impl core::fmt::Debug for Identity {
         f.debug_struct("Identity")
             .field("certificates", &self.chain.len())
             .field("anchors", &self.anchors.len())
-            .field("admission_generation", &self.admission_generation)
+            .field("admission_generation", &self.held.current().generation)
             .finish_non_exhaustive()
     }
 }
@@ -445,7 +649,19 @@ impl Identity {
     /// file decodes; the trust bundle gives anchors; the key's SPKI is the leaf's (A4); storage's own decision verifies
     /// bound to its own leaf with role `Storage`; the `admission_ref` is derived from it, never configured.
     #[cfg(feature = "bed-file-identity")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load(files: &IdentityFiles) -> Result<Self, IdentityRefused> {
+        Self::load_with_agent(files, None)
+    }
+
+    /// [`Identity::load`], asking the agent on `agent` (`agent.svcadmit.local`) for storage's decision first (WP-D3-17
+    /// L2). A bed's signers file is always `dev-*` (INV-ID-56), so without an agent decision, or with one that fails
+    /// the check (logged), the provisioned `identity.files.admission_result` is the decision.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn load_with_agent(
+        files: &IdentityFiles,
+        agent: Option<&Path>,
+    ) -> Result<Self, IdentityRefused> {
         let signers_bytes = read_identity_file(
             &files.admission_signers,
             u64::try_from(nv_stx_identity::decision::signers::SIGNERS_FILE_CAP).unwrap_or(u64::MAX),
@@ -529,13 +745,6 @@ impl Identity {
                 "its public key is not the service certificate's",
             ));
         }
-        let admission_result = read_identity_file(
-            &files.admission_result,
-            u64::try_from(hello::MAX_ADMISSION_RESULT).unwrap_or(u64::MAX),
-            true,
-            "identity.files.admission_result",
-        )?
-        .to_vec();
         let (now_ms, _) = bed_system_clock();
         let keys = signers.member_keys();
         let never = |_: &[u8; 16], _: u64| false;
@@ -551,28 +760,54 @@ impl Identity {
             is_revoked: &never,
             presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf),
         };
-        // SEAM-13 INV-ID-57: storage's own decision, bound to its own leaf; refusal-only, nothing cached as valid
-        let v = verify_decision(&admission_result, &ctx)
-            .map_err(|e| refused("identity.files.admission_result", e))?;
-        let Some(svc) = v
-            .decision
-            .service
-            .as_ref()
-            .filter(|s| s.role == u64::from(STORAGE_ROLE))
-        else {
-            return Err(refused(
-                "identity.files.admission_result",
-                "not a Storage decision",
-            ));
+        // WP-D3-17 L2: the agent's decision first, under the same check as the file's plus the TTL cap
+        let served = agent
+            .and_then(|socket| {
+                crate::svcadmit_client::Fetcher::new(socket.to_path_buf(), &key_spki)
+            })
+            .and_then(|f| {
+                f.fetch_at_start(
+                    &|m| keystore.sign(KEY_NAME, m).ok(),
+                    crate::svcadmit_client::START_WAIT,
+                )
+            })
+            .and_then(|bytes| {
+                let checked = verify_decision(&bytes, &ctx)
+                    .map_err(|e| e.code().as_str())
+                    .and_then(|v| own_decision(bytes.clone(), &v, true, now_ms));
+                checked
+                    .map_err(|reason| {
+                        tracing::warn!(
+                            reason,
+                            "service admission: the agent's decision fails storage's check; the provisioned file is \
+                             used (a dev-* bed)"
+                        );
+                    })
+                    .ok()
+            });
+        let own = match served {
+            Some(own) => own,
+            None => {
+                let admission_result = read_identity_file(
+                    &files.admission_result,
+                    u64::try_from(hello::MAX_ADMISSION_RESULT).unwrap_or(u64::MAX),
+                    true,
+                    "identity.files.admission_result",
+                )?
+                .to_vec();
+                // SEAM-13 INV-ID-57: storage's own decision, bound to its own leaf; refusal-only, nothing cached as
+                // valid
+                let v = verify_decision(&admission_result, &ctx)
+                    .map_err(|e| refused("identity.files.admission_result", e))?;
+                own_decision(admission_result, &v, false, now_ms)
+                    .map_err(|e| refused("identity.files.admission_result", e))?
+            }
         };
-        let (device_admission, service_key_spki_sha256) =
-            (svc.device_decision.0, svc.service_key_spki_sha256);
-        let c = &v.decision.common;
-        let (admission_id, admission_generation, node_id) =
-            (c.admission_id, c.generation, c.node_id);
+        let node_id = own.node_id;
         drop(keys);
         tracing::info!(
-            generation = admission_generation,
+            generation = own.generation,
+            served = own.served,
             clock = "system-bed",
             "storage admission decision verified at load (refusal-only precheck)"
         );
@@ -587,12 +822,8 @@ impl Identity {
             bundle_generation: BED_TRUST_BUNDLE_GENERATION,
             clock: bed_system_clock,
             clock_label: "system-bed",
-            admission_result,
-            admission_id,
-            admission_generation,
+            held: Arc::new(HeldDecision::new(own)),
             node_id,
-            device_admission,
-            service_key_spki_sha256,
             feed: None,
         })
     }
@@ -619,6 +850,31 @@ impl Identity {
         clock: Clock,
         clock_label: &'static str,
     ) -> Result<(Self, service_identity::ServiceIdentity), IdentityRefused> {
+        Self::load_product_from(store, clock, clock_label, None)
+    }
+
+    /// [`Identity::load_product_with_source`] with storage's decision `served` by the agent in place of the provisioned
+    /// `identity.store.admission_result` (WP-D3-17 L2): the same checks, plus the TTL cap on its `not_after`. `None`
+    /// reads the provisioned file. Which source a start may use is `serve::product_prestart`'s rule (the file only in
+    /// a `dev-*` domain), never this loader's.
+    pub(crate) fn load_product_from(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+        served: Option<&[u8]>,
+    ) -> Result<(Self, service_identity::ServiceIdentity), IdentityRefused> {
+        Self::load_product_classified(store, clock, clock_label, served).map_err(|e| e.refused)
+    }
+
+    /// [`Identity::load_product_from`], its refusal marked when the decision itself refused (the service-identity
+    /// loader's `admission_result` input, `verify_decision` or the own-decision checks), so a product start can tell a
+    /// refused agent-served decision from a configuration error (WP-D3-17 L2a review M3).
+    pub(crate) fn load_product_classified(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+        served: Option<&[u8]>,
+    ) -> Result<(Self, service_identity::ServiceIdentity), LoadRefused> {
         let (now_ms, _) = clock();
         let src = ServiceIdentitySource {
             root_spki_sha256: store.root_spki_sha256,
@@ -631,14 +887,29 @@ impl Identity {
             min_bundle_generation: 0,
         };
         // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root
-        let si = service_identity::load(&src, ServiceRole::Storage, now_ms)
-            .map_err(|e| IdentityRefused(format!("identity.store.{}: {}", e.input, e.reason)))?;
+        let si = match served {
+            None => service_identity::load(&src, ServiceRole::Storage, now_ms),
+            Some(bytes) => load_served(&src, bytes, now_ms),
+        }
+        .map_err(|e| {
+            let source = if served.is_some() {
+                " (agent-served)"
+            } else {
+                ""
+            };
+            let r = IdentityRefused(format!("identity.store.{}{source}: {}", e.input, e.reason));
+            if e.input == "admission_result" {
+                LoadRefused::decision(r)
+            } else {
+                LoadRefused::other(r)
+            }
+        })?;
         let bundle = si.bundle();
         let content = bundle.content();
         // SEAM-13 INV-ID-12: a retired CA anchors no peer (plane_anchors drops it)
         let anchors = bundle
             .plane_anchors(Plane::Svc)
-            .map_err(|c| refused("identity.store.trust_bundle", c.as_str()))?;
+            .map_err(|c| LoadRefused::other(refused("identity.store.trust_bundle", c.as_str())))?;
         let live = |plane: Plane| -> Vec<Vec<u8>> {
             bundle
                 .plane(plane)
@@ -648,21 +919,24 @@ impl Identity {
                 .collect()
         };
         let chain = si.chain().to_vec();
-        let leaf = chain
-            .first()
-            .ok_or_else(|| refused("identity.store.service_cert_chain", "no certificate"))?;
+        let leaf = chain.first().ok_or_else(|| {
+            LoadRefused::other(refused(
+                "identity.store.service_cert_chain",
+                "no certificate",
+            ))
+        })?;
         // the store is reopened to share its key with the audit sealer; A4 is checked again on the reopened store
         let keystore = FileKeyStore::open(&store.key_store)
-            .map_err(|e| refused("identity.store.key_store", e))?;
+            .map_err(|e| LoadRefused::other(refused("identity.store.key_store", e)))?;
         let key_spki = keystore
             .public_key_spki(KEY_NAME)
-            .map_err(|e| refused("identity.store.key_store", e))?;
+            .map_err(|e| LoadRefused::other(refused("identity.store.key_store", e)))?;
         // SEAM-13 INV-ID-57: A4 on the store storage signs with
         if peer_binding::leaf_spki(leaf).as_deref() != Some(key_spki.as_slice()) {
-            return Err(refused(
+            return Err(LoadRefused::other(refused(
                 "identity.store.key_store",
                 "its public key is not the service certificate's",
-            ));
+            )));
         }
         let peers = PeerTrust {
             trust_domain: bundle.trust_domain().to_owned(),
@@ -681,6 +955,28 @@ impl Identity {
             clock = clock_label,
             "storage product identity verified at load (refusal-only precheck)"
         );
+        // WP-D3-17 L2: the decision's validity window and, when agent-served, its TTL cap, from the bytes the loader
+        // verified (re-verified under the same members and leaf)
+        let own = {
+            let keys = peers.member_keys();
+            let never = |_: &[u8; 16], _: u64| false;
+            let ctx = VerifyContext {
+                trust_domain: &peers.trust_domain,
+                cluster_id: peers.cluster_id,
+                audience: PEER_AUDIENCE,
+                expected_kind: DecisionKind::Service,
+                now_ms,
+                member_keys: &keys,
+                require_production: peers.require_production,
+                is_revoked: &never,
+                presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf),
+            };
+            let v = verify_decision(si.admission_result(), &ctx).map_err(|e| {
+                LoadRefused::decision(refused("identity.store.admission_result", e))
+            })?;
+            own_decision(si.admission_result().to_vec(), &v, served.is_some(), now_ms)
+                .map_err(|e| LoadRefused::decision(refused("identity.store.admission_result", e)))?
+        };
         let ident = Self {
             anchors,
             service_anchors: ServiceAnchors(live(Plane::Svc)),
@@ -690,12 +986,8 @@ impl Identity {
             bundle_generation: bundle.generation(),
             clock,
             clock_label,
-            admission_result: si.admission_result().to_vec(),
-            admission_id: si.admission_id(),
-            admission_generation: si.admission_generation(),
+            held: Arc::new(HeldDecision::new(own)),
             node_id: *si.node_id().as_bytes(),
-            device_admission: si.device_admission(),
-            service_key_spki_sha256: si.service_key_spki_sha256(),
             feed: None,
             chain,
         };
@@ -778,16 +1070,77 @@ impl Identity {
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn own_admission(&self) -> OwnAdmission {
         OwnAdmission {
-            admission_result: self.admission_result.clone(),
+            held: Arc::clone(&self.held),
             peers: self.peers.clone(),
             clock: self.clock,
             clock_label: self.clock_label,
-            presented_spki_sha256: self
-                .chain
-                .first()
-                .and_then(|leaf| peer_binding::leaf_spki_sha256(leaf)),
-            generation: self.admission_generation,
+            presented_spki_sha256: self.own_spki_sha256(),
             feed: self.feed.clone(),
+        }
+    }
+
+    /// SHA-256 of storage's own leaf SPKI (the key every own decision binds, key 33).
+    fn own_spki_sha256(&self) -> Option<[u8; 32]> {
+        self.chain
+            .first()
+            .and_then(|leaf| peer_binding::leaf_spki_sha256(leaf))
+    }
+
+    /// WP-D3-17 L2: the current own decision ([`HeldDecision`]), shared with every session (read by the product start
+    /// tests).
+    #[cfg_attr(any(not(test), feature = "bed-file-identity"), allow(dead_code))]
+    pub(crate) fn held(&self) -> &Arc<HeldDecision> {
+        &self.held
+    }
+
+    /// WP-D3-17 L2: `bytes`, served by the agent, as storage's next own decision at `now_ms`, checked in full before it
+    /// may replace the current one: the identity's peer trust (the bundle's admission-sign members or the bed's
+    /// signers, its trust domain and cluster, production outside `dev-*`, and the running feed when one is
+    /// configured), bound to storage's own leaf, role `Storage`, this node, and the TTL cap.
+    ///
+    /// # Errors
+    /// The reason (never the bytes).
+    pub(crate) fn check_own(&self, bytes: &[u8], now_ms: u64) -> Result<OwnDecision, &'static str> {
+        // SEAM-13 INV-ID-08: bound to the key of storage's own leaf, under the same trust as at start
+        let v = self
+            .verify_service_decision(bytes, self.own_spki_sha256(), now_ms)
+            .map_err(IdCode::as_str)?;
+        // SEAM-13 INV-ID-44: never another node's decision
+        if v.decision.common.node_id != self.node_id {
+            return Err("names another node");
+        }
+        own_decision(bytes.to_vec(), &v, true, now_ms)
+    }
+
+    /// WP-D3-17 L2: replaces the current own decision with the agent-served `bytes` when [`Identity::check_own`] passes
+    /// on the identity's clock; otherwise the current one stays (it expires on its own) and the refusal is logged at
+    /// warn. Gives the generation held afterwards and whether it changed.
+    pub(crate) fn accept_served(&self, bytes: &[u8]) -> Result<u64, &'static str> {
+        let (now_ms, _) = (self.clock)();
+        match self.check_own(bytes, now_ms) {
+            Ok(d) => {
+                let generation = d.generation;
+                let not_after_ms = d.not_after_ms;
+                self.held.swap(d);
+                tracing::info!(
+                    generation,
+                    not_after_ms,
+                    clock = self.clock_label,
+                    "service admission: storage holds the agent's refreshed decision"
+                );
+                Ok(generation)
+            }
+            Err(reason) => {
+                let current = self.held.current();
+                // SEAM-13 INV-ID-09: a refused refresh never replaces or extends the current decision
+                tracing::warn!(
+                    reason,
+                    generation = current.generation,
+                    not_after_ms = current.not_after_ms,
+                    "service admission: the agent's decision fails storage's check; the current one is kept"
+                );
+                Err(reason)
+            }
         }
     }
 
@@ -797,11 +1150,19 @@ impl Identity {
     pub(crate) fn exec_service(
         &self,
     ) -> Option<(nv_stx_kernel::authority::LocalService, [u8; 16])> {
+        self.local_of(&self.held.current())
+    }
+
+    /// WP-D3-17 L2: storage as the exec worker under decision `d` (the one a session's HELLO_ACK presented), so a
+    /// capability the lb binds to that HELLO_ACK's `admission_ref` is current on that session after a refresh.
+    #[cfg(feature = "data-path")]
+    fn local_of(
+        &self,
+        d: &OwnDecision,
+    ) -> Option<(nv_stx_kernel::authority::LocalService, [u8; 16])> {
         let admission = nv_stx_types::context::AdmissionRef {
-            admission: nv_stx_types::id::AdmissionId::from_bytes(self.admission_id).ok()?,
-            generation: nv_stx_types::generation::AdmissionGeneration::new(
-                self.admission_generation,
-            )?,
+            admission: nv_stx_types::id::AdmissionId::from_bytes(d.admission_id).ok()?,
+            generation: nv_stx_types::generation::AdmissionGeneration::new(d.generation)?,
             service: ServiceInstanceRef {
                 node: NodeId::from_bytes(self.node_id).ok()?,
                 role: ServiceRole::Storage,
@@ -810,8 +1171,8 @@ impl Identity {
         crate::exec::serve::local_service(
             self.node_id,
             admission,
-            self.device_admission,
-            &self.service_key_spki_sha256,
+            d.device_admission,
+            &d.service_key_spki_sha256,
         )
     }
 
@@ -830,8 +1191,31 @@ impl Identity {
             Arc::clone(&self.keystore),
             KEY_NAME,
             self.chain.first()?.clone(),
-            self.service_key_spki_sha256,
+            self.held.current().service_key_spki_sha256,
         )
+    }
+
+    /// WP-M0-20 task 4c: what storage's data-KMS client presents (SEAM-15 §3.12): its own `svc` chain (DER, leaf
+    /// first; the leaf it presents to peers), a TLS signer over its own role key store, and its own signed admission
+    /// result with that verified decision's mode and development epoch for the `HELLO`. The private key never leaves
+    /// the store (SEAM-13 INV-ID-14).
+    ///
+    /// # Errors
+    /// The store's refusal to read the key's public half.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn kms_client(&self) -> Result<KmsClientIdentity, IdentityRefused> {
+        let signer =
+            nv_stx_identity::tls::mgmt::KeyStoreTlsKey::new(Arc::clone(&self.keystore), KEY_NAME)
+                .map_err(|e| refused("kms: the service key", e))?;
+        // WP-D3-17 L2: the current own decision, its bytes, mode and epoch from one snapshot
+        let own = self.held.current();
+        Ok(KmsClientIdentity {
+            chain: self.chain.clone(),
+            signer,
+            admission_result: own.bytes.clone(),
+            mode: own.decision_mode,
+            development_epoch: own.development_epoch,
+        })
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
@@ -900,10 +1284,11 @@ impl Identity {
         }
     }
 
-    fn admission_ref(&self) -> proto::AdmissionRef {
+    /// The HELLO `admission_ref` naming decision `d` (one snapshot with the bytes it is sent beside).
+    fn admission_ref(&self, d: &OwnDecision) -> proto::AdmissionRef {
         proto::AdmissionRef {
-            admission_id: self.admission_id.to_vec(),
-            generation: self.admission_generation,
+            admission_id: d.admission_id.to_vec(),
+            generation: d.generation,
             service: Some(proto::ServiceInstanceRef {
                 node_id: self.node_id.to_vec(),
                 role: u32::from(STORAGE_ROLE),
@@ -1058,6 +1443,8 @@ pub(crate) struct ProcessCtx {
     /// D9-4 PILOT: the exec server, when this build and config have one.
     #[cfg(feature = "data-path")]
     exec: Option<Arc<dyn ExecServe>>,
+    /// WP-D3-17 L2: the agent's `agent.svcadmit.local` socket the decision refresh polls; `None`: no refresh.
+    agent: Option<std::path::PathBuf>,
 }
 
 /// One of the [`MAX_SESSIONS`] session slots. It is released on drop, so a session thread that unwinds from a panic,
@@ -1116,7 +1503,14 @@ impl ProcessCtx {
             active: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "data-path")]
             exec: None,
+            agent: None,
         })
+    }
+
+    /// WP-D3-17 L2: the acceptor's decision refresh polls the agent on `socket` (`agent.svcadmit.local`).
+    pub(crate) fn with_agent(mut self, socket: std::path::PathBuf) -> Self {
+        self.agent = Some(socket);
+        self
     }
 
     /// D9-4 PILOT: serves EXEC requests through `exec`.
@@ -1140,16 +1534,30 @@ impl ProcessCtx {
 pub(crate) struct Acceptor {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// WP-D3-17 L2: the decision refresh ([`refresh_loop`]), when the context names the agent's socket.
+    refresh: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Acceptor {
-    /// Starts accepting on `listener` (non-blocking, so the thread can watch `stop`).
+    /// Starts accepting on `listener` (non-blocking, so the thread can watch `stop`), and, when `ctx` names the agent's
+    /// socket ([`ProcessCtx::with_agent`]), the decision refresh beside it.
     pub(crate) fn spawn(
         listener: Arc<SeqpacketListener>,
         ctx: Arc<ProcessCtx>,
     ) -> Result<Self, std::io::Error> {
         rustix::io::ioctl_fionbio(listener.as_fd(), true)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let refresh = match ctx.agent.clone() {
+            None => None,
+            Some(socket) => {
+                let (ctx, flag) = (Arc::clone(&ctx), Arc::clone(&stop));
+                Some(
+                    std::thread::Builder::new()
+                        .name("storage-admission".into())
+                        .spawn(move || refresh_loop(&ctx.ident, socket, &flag))?,
+                )
+            }
+        };
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("storage-rpc-accept".into())
@@ -1157,6 +1565,7 @@ impl Acceptor {
         Ok(Self {
             stop,
             thread: Some(thread),
+            refresh,
         })
     }
 }
@@ -1168,6 +1577,87 @@ impl Drop for Acceptor {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.refresh.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// How long the refresh waits before its next poll for `d`: `svcadmit::poll_interval_ms` of its lifetime (min(lifetime/6,
+/// 60 s), jittered down to half), so a decision loaded from a provisioned file still meets an agent that comes up later
+/// within a minute.
+pub(crate) fn refresh_wait_ms(d: &OwnDecision) -> u64 {
+    nv_stx_identity::svcadmit::poll_interval_ms(d.issued_at_ms, d.not_after_ms)
+}
+
+/// WP-D3-17 L2: one poll of the agent on `fetcher` for `ident`: an answer that passes [`Identity::check_own`] replaces
+/// the current decision; any other answer keeps it (it expires on its own, never extended). Gives the fetch's outcome.
+pub(crate) fn refresh_once(
+    ident: &Identity,
+    fetcher: &crate::svcadmit_client::Fetcher,
+) -> crate::svcadmit_client::Fetched {
+    use crate::svcadmit_client::Fetched;
+    let fetched = fetcher.fetch(&|m| ident.keystore.sign(KEY_NAME, m).ok());
+    match &fetched {
+        // the same bytes again: nothing to re-verify
+        Fetched::Decision(b) if *b == ident.held.current().bytes => {}
+        Fetched::Decision(b) => {
+            let _ = ident.accept_served(b);
+        }
+        Fetched::NoAgent => {
+            tracing::debug!(
+                "service admission: no agent answers; storage keeps its current decision"
+            );
+        }
+        Fetched::Refused(code) => {
+            // SEAM-13 INV-ID-11: a refused or revoked delivery leaves the current decision to expire on its own
+            tracing::warn!(
+                code = code.as_str(),
+                not_after_ms = ident.held.not_after_ms(),
+                "service admission: the agent served no decision; storage's current one expires on its own"
+            );
+        }
+        Fetched::Failed(reason) => {
+            tracing::warn!(
+                reason,
+                "service admission: the exchange with the agent failed; storage keeps its current decision"
+            );
+        }
+    }
+    fetched
+}
+
+/// WP-D3-17 L2: polls the agent on `socket` every [`refresh_wait_ms`] of the current decision until `stop`
+/// ([`refresh_once`]). Storage never returns to its provisioned file once the agent served a decision: the file is
+/// read only at start.
+fn refresh_loop(ident: &Identity, socket: std::path::PathBuf, stop: &AtomicBool) {
+    let Some(spki) = ident
+        .chain
+        .first()
+        .and_then(|leaf| peer_binding::leaf_spki(leaf))
+    else {
+        tracing::warn!("service admission: storage's leaf does not parse; no decision refresh");
+        return;
+    };
+    let Some(fetcher) = crate::svcadmit_client::Fetcher::new(socket, &spki) else {
+        tracing::warn!("service admission: storage's key is not P-256; no decision refresh");
+        return;
+    };
+    loop {
+        let wait = Duration::from_millis(refresh_wait_ms(&ident.held.current()));
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(
+                Duration::from_millis(u64::try_from(POLL_SLICE_MS).unwrap_or(200)),
+            ));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        refresh_once(ident, &fetcher);
     }
 }
 
@@ -1301,7 +1791,13 @@ pub(crate) fn early_windows_cap() -> u32 {
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
 /// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
 /// supported only when this process has a META host (`meta_host`), and is never required.
+#[cfg(test)]
 fn local_hello(meta_host: bool) -> Option<LocalHello> {
+    local_hello_for(meta_host, relay_offered())
+}
+
+/// [`local_hello`] with bit 19 offered only when `relay` (S5.6-3a: never on a `storage.rpc` TCP session).
+fn local_hello_for(meta_host: bool, relay: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -1326,7 +1822,7 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
             .with(Feature::META_LIST_VERSIONS);
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
-    if relay_offered() {
+    if relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
     // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
@@ -1406,13 +1902,16 @@ pub(crate) struct LbExecPeer {
 /// D9-4 PILOT: the exec server, when this build and config have one (`exec::serve::ExecHost`).
 #[cfg(feature = "data-path")]
 pub(crate) trait ExecServe: Send + Sync {
-    /// One Ready session's exec state, holding the session's keys; `None` when it cannot be built (logged).
+    /// One Ready session's exec state, holding the session's keys; `None` when it cannot be built (logged). `own` is
+    /// storage as the exec worker under the decision the session's HELLO_ACK presented (WP-D3-17 L2), `None` to run as
+    /// the host's start-time service.
     fn open(
         self: Arc<Self>,
         lb: LbExecPeer,
         cap_key: SessionCapKey,
         permit_key: PermitKey,
         instance: ([u8; 16], u64),
+        own: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
     ) -> Option<Box<dyn ExecConn>>;
 
     /// R4: the span sink META calls write their spans to (`exec::spans` "META spans"); none by default.
@@ -1494,11 +1993,38 @@ fn role_mismatch() -> Refusal {
 
 /// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
 fn verify_lb(vh: &ValidHello, ident: &Identity) -> Result<VerifiedLb, Refusal> {
+    verify_lb_with(vh, &vh.service_cert_chain, ident)
+}
+
+/// S5.6-3a: over mTLS the lb's TLS leaf must name, in its identity URI (SAN URI 1), the node of its verified decision
+/// and, in its admission URI (SAN URI 2), that decision's admission: the expected peer comes from the admitted record,
+/// never from configuration or a HELLO field.
+fn mtls_names_decision(chain: &[Vec<u8>], lb: &VerifiedLb) -> Result<(), Refusal> {
+    let leaf = chain
+        .first()
+        .ok_or_else(|| id_refusal(IdCode::CertChainInvalid))?;
+    let uri = names::svc_uri_of(leaf).map_err(id_refusal)?;
+    let admission = names::admission_uri_of(leaf).map_err(id_refusal)?;
+    if uri.node() != lb.node
+        || uri.role() != ServiceRole::Lb
+        || admission.as_bytes() != lb.exec.admission.admission.as_bytes()
+    {
+        return Err(id_refusal(IdCode::AdmissionMissing));
+    }
+    Ok(())
+}
+
+/// [`verify_lb`] over `chain`: the HELLO's (a Unix session) or the TLS session's (mTLS).
+fn verify_lb_with(
+    vh: &ValidHello,
+    chain: &[Vec<u8>],
+    ident: &Identity,
+) -> Result<VerifiedLb, Refusal> {
     // SEAM-13 INV-ID-57: check 3's HELLO half, the HELLO role is Lb
     if vh.role != ServiceRole::Lb {
         return Err(role_mismatch());
     }
-    let (spki, v) = verify_lb_credentials(ident, &vh.service_cert_chain, &vh.admission_result)?;
+    let (spki, v) = verify_lb_credentials(ident, chain, &vh.admission_result)?;
     let svc = v
         .decision
         .service
@@ -1571,6 +2097,82 @@ impl PacketSend for SeqpacketSocket {
     }
     fn sndbuf(&self) -> Option<usize> {
         rustix::net::sockopt::socket_send_buffer_size(self.as_fd()).ok()
+    }
+}
+
+/// The socket one session runs over (S5.6-3a): the bed's and product's `rpc.sock` packets ([`SeqpacketSocket`], every
+/// method exactly the calls the session made before), or a `storage.rpc` TLS stream cut into frames
+/// ([`tcp::TlsWire`]). A receive returns one whole frame, header first, or refuses it; a send sends one whole frame.
+trait Wire: PacketSend {
+    /// Whether a frame can be received within `ms` (a frame already buffered counts at once).
+    fn ready(&self, ms: i64) -> Result<bool, rustix::io::Errno>;
+    /// [`Wire::ready`] over the socket and, when given, `wake`: which of the two is readable within `ms`.
+    fn ready_either(
+        &self,
+        wake: Option<BorrowedFd<'_>>,
+        ms: i64,
+    ) -> Result<(bool, bool), rustix::io::Errno>;
+    /// One frame into `buf`: its length, or `Truncated` for a frame over `buf` (never cut short).
+    fn recv_frame(&self, buf: &mut [u8]) -> Result<usize, SeqpacketError>;
+    /// [`Wire::recv_frame`], with the one descriptor the packet carried (operator q44 R-E; a stream carries none).
+    fn recv_frame_with_fd(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, Option<std::os::fd::OwnedFd>), SeqpacketError>;
+    /// The length of the frame waiting now, nothing consumed; `None` when unknown (the plain receive then reads it).
+    fn peek_len(&self) -> Option<usize>;
+    /// Ends our half and discards what the peer queued, bounded and non-blocking ([`Conn`]'s drop).
+    fn close(&self, scratch: &mut [u8]);
+    /// The mTLS connection, for a session over `storage.rpc`.
+    fn mtls(&self) -> Option<&tcp::TlsWire> {
+        None
+    }
+}
+
+impl Wire for SeqpacketSocket {
+    fn ready(&self, ms: i64) -> Result<bool, rustix::io::Errno> {
+        poll_in(self.as_fd(), ms)
+    }
+    fn ready_either(
+        &self,
+        wake: Option<BorrowedFd<'_>>,
+        ms: i64,
+    ) -> Result<(bool, bool), rustix::io::Errno> {
+        poll_either(self.as_fd(), wake, ms)
+    }
+    fn recv_frame(&self, buf: &mut [u8]) -> Result<usize, SeqpacketError> {
+        self.recv(buf)
+    }
+    fn recv_frame_with_fd(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, Option<std::os::fd::OwnedFd>), SeqpacketError> {
+        self.recv_with_fd(buf)
+    }
+    fn peek_len(&self) -> Option<usize> {
+        // MSG_PEEK | MSG_TRUNC: the waiting packet's full length, nothing consumed (one reader per socket)
+        let mut none: [u8; 0] = [];
+        match rustix::net::recv(
+            self.as_fd(),
+            &mut none[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+        ) {
+            Ok((_, len)) => Some(len),
+            Err(_) => None,
+        }
+    }
+    fn close(&self, scratch: &mut [u8]) {
+        let _ = rustix::net::shutdown(self, rustix::net::Shutdown::Write);
+        for _ in 0..64 {
+            match rustix::net::recv(
+                self,
+                &mut scratch[..],
+                rustix::net::RecvFlags::DONTWAIT | rustix::net::RecvFlags::TRUNC,
+            ) {
+                Ok((_, full)) if full > 0 => {}
+                _ => break,
+            }
+        }
     }
 }
 
@@ -1694,9 +2296,9 @@ impl Short {
     }
 }
 
-/// One connection's session state.
-struct Conn {
-    sock: SeqpacketSocket,
+/// One connection's session state, over `rpc.sock` or (S5.6-3a) a `storage.rpc` TLS stream ([`Wire`]).
+struct Conn<S: Wire = SeqpacketSocket> {
+    sock: S,
     session: Session,
     started: Instant,
     buf: Zeroizing<Vec<u8>>,
@@ -1792,7 +2394,7 @@ fn placement_release() {
 /// hold off the drain budget).
 const TIMER_DEFER: Duration = Duration::from_secs(1);
 
-impl Conn {
+impl<S: Wire> Conn<S> {
     fn now(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -1987,18 +2589,12 @@ impl Conn {
         frame: &mut Option<prost::bytes::Bytes>,
     ) -> Option<Result<usize, SeqpacketError>> {
         // MSG_PEEK | MSG_TRUNC: the waiting packet's full length, nothing consumed (one reader per socket)
-        let mut none: [u8; 0] = [];
-        let peeked = rustix::net::recv(
-            self.sock.as_fd(),
-            &mut none[..],
-            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
-        );
-        let len = match peeked {
-            Ok((_, len)) if len > 0 && len <= frame_pool::FRAME_LEN => len,
+        let len = match self.sock.peek_len() {
+            Some(len) if len > 0 && len <= frame_pool::FRAME_LEN => len,
             _ => return None,
         };
         let mut buf = frame_pool::take();
-        match self.sock.recv(&mut buf) {
+        match self.sock.recv_frame(&mut buf) {
             Ok(n) => {
                 debug_assert_eq!(n, len);
                 *frame = Some(frame_pool::freeze(buf, n));
@@ -2040,7 +2636,7 @@ impl Conn {
             }
             // packets that queued while this thread was blocked in a send (up to SEND_IDLE) are read before the timer
             // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
-            let waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
+            let waiting = matches!(self.sock.ready(0), Ok(true));
             let since = self.reading_since.get().unwrap_or_else(Instant::now);
             self.reading_since.set(Some(since));
             if !waiting || since.elapsed() >= TIMER_DEFER {
@@ -2054,7 +2650,7 @@ impl Conn {
                 if idle_wait && !waiting {
                     placement_release();
                 }
-                match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
+                match self.sock.ready_either(wake, POLL_SLICE_MS) {
                     Ok((_, true)) => return Recv::Wake,
                     Ok((false, false)) => continue,
                     Ok((true, false)) => {}
@@ -2077,12 +2673,12 @@ impl Conn {
             } else if self.take_fd {
                 // operator q44 R-E: until the bind, a packet may carry the relay pool's descriptor (one, CLOEXEC; a
                 // packet with more, or with other control data, is refused by recv_with_fd)
-                self.sock.recv_with_fd(&mut self.buf).map(|(n, fd)| {
+                self.sock.recv_frame_with_fd(&mut self.buf).map(|(n, fd)| {
                     self.passed_fd = fd;
                     n
                 })
             } else {
-                self.sock.recv(&mut self.buf)
+                self.sock.recv_frame(&mut self.buf)
             };
             let n = match got {
                 Ok(n) => n,
@@ -2164,7 +2760,7 @@ impl Conn {
     }
 }
 
-impl Drop for Conn {
+impl<S: Wire> Drop for Conn<S> {
     /// Closes cleanly. A peer frame still queued on our side when we close makes the kernel report `ECONNRESET` to the
     /// peer before its queued data, which would lose the SESSION_ERROR or GOAWAY just sent (an lb may pipeline a
     /// REQUEST behind HELLO_FINISH, SEAM-08 rule 15). So: shut our write side (the peer reads our last frame, then
@@ -2172,17 +2768,7 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // a session that ends while holding a request gives its unit of quiet-placement load back
         placement_release();
-        let _ = rustix::net::shutdown(&self.sock, rustix::net::Shutdown::Write);
-        for _ in 0..64 {
-            match rustix::net::recv(
-                &self.sock,
-                &mut self.buf[..],
-                rustix::net::RecvFlags::DONTWAIT | rustix::net::RecvFlags::TRUNC,
-            ) {
-                Ok((_, full)) if full > 0 => {}
-                _ => break,
-            }
-        }
+        self.sock.close(&mut self.buf[..]);
         self.buf.zeroize();
     }
 }
@@ -2202,6 +2788,74 @@ struct ReadyKeys {
     negotiated: FeatureSet,
     /// The lb's node from its verified admission decision (SEAM-13 §3.15a check 4), never from the HELLO.
     lb_node: NodeId,
+    /// WP-D3-17 L2a: the per-exec-request check's inputs ([`ExecAdmission::check`]): storage's current own decision and
+    /// the identity's clock.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    admitted: ExecAdmission,
+    /// WP-D3-17 L2: storage as the exec worker under the decision this session's HELLO_ACK presented.
+    #[cfg(feature = "data-path")]
+    own_local: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
+}
+
+/// WP-D3-17 L2a: what every exec request of a session is held to, read in O(1): storage's own current decision's
+/// `not_after_ms` (it moves with each accepted refresh). The peer (lb) half is L2b's, with the feed watch.
+#[derive(Clone)]
+pub(crate) struct ExecAdmission {
+    own: Arc<HeldDecision>,
+    clock: Clock,
+}
+
+/// Why an exec request was refused for an expired decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecExpired {
+    /// Storage's own current decision passed its `not_after`.
+    Own,
+    /// The identity's clock gave no trusted time (`product_start::synced_clock`'s 0: the kernel clock unsynchronised,
+    /// its error over the bound, or the read failed), so no decision can be shown unexpired.
+    NoTrustedTime,
+}
+
+impl ExecExpired {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Own => "storage's own admission decision expired",
+            Self::NoTrustedTime => "no trusted time: the identity's clock is unsynchronised",
+        }
+    }
+
+    /// The registered SEAM-13 code the refusal carries: `ID_ADMISSION_EXPIRED` for an expired decision,
+    /// `ID_TIME_UNTRUSTED` (retry with backoff) when there is no trusted time to judge it by.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    fn code(self) -> IdCode {
+        match self {
+            Self::Own => IdCode::AdmissionExpired,
+            Self::NoTrustedTime => IdCode::TimeUntrusted,
+        }
+    }
+}
+
+/// SEAM-13 §3.10 rule 2's expiry half for one exec request at `now_ms`: storage's own decision strictly before its
+/// `not_after_ms`, the same edge `verify_decision` refuses at. A `now_ms` of 0 is no trusted time (the product clock's
+/// unsynchronised answer) and refuses, whatever the decision says, as the product start does.
+pub(crate) fn exec_admitted_at(own_not_after_ms: u64, now_ms: u64) -> Result<(), ExecExpired> {
+    // SEAM-13 INV-ID-09: no trusted time never extends a decision's validity (fail closed, as product_start::check_with)
+    if now_ms == 0 {
+        return Err(ExecExpired::NoTrustedTime);
+    }
+    if now_ms >= own_not_after_ms {
+        return Err(ExecExpired::Own);
+    }
+    Ok(())
+}
+
+impl ExecAdmission {
+    /// [`exec_admitted_at`] on the identity's clock now.
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+    fn check(&self) -> Result<(), ExecExpired> {
+        let (now_ms, _) = (self.clock)();
+        // SEAM-13 INV-ID-31: one load and a clock read, no signature check per request
+        exec_admitted_at(self.own.not_after_ms(), now_ms)
+    }
 }
 
 fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) {
@@ -2251,12 +2905,39 @@ fn serve_admitted(
         take_fd: false,
         passed_fd: None,
     };
+    serve_session(&mut conn, ctx, Channel::Uds { cred, lb_pid }, stop);
+}
+
+/// How the session's peer reached storage (S5.6-3a): `rpc.sock`, with the lb's kernel-reported credentials, or the
+/// `storage.rpc` mTLS listener, whose TLS session ([`Wire::mtls`]) gives the peer's chain and both exporters.
+#[derive(Clone, Copy)]
+enum Channel {
+    Uds { cred: PeerCred, lb_pid: u32 },
+    Mtls,
+}
+
+/// The handshake, then the session, on `conn` (either [`Wire`]).
+fn serve_session<S: Wire>(
+    conn: &mut Conn<S>,
+    ctx: &ProcessCtx,
+    channel: Channel,
+    stop: &AtomicBool,
+) {
     conn.size_buffer();
     #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
-    let Some(mut keys) = handshake(&mut conn, ctx, cred, lb_pid, stop) else {
+    let Some(mut keys) = handshake(conn, ctx, channel, stop) else {
         return;
     };
-    tracing::info!("nvrpc/1 session ready");
+    match channel {
+        Channel::Uds { .. } => tracing::info!("nvrpc/1 session ready"),
+        // S5.6-3a (XO ruling Q1): the TCP session's payload profile is declared and logged, never a silent fallback
+        Channel::Mtls => tracing::info!(
+            transport = "storage.rpc mTLS",
+            payload_profile = tcp::COMPAT_PROFILE,
+            payload = "inline nvrpc frames",
+            "nvrpc/1 session ready"
+        ),
+    }
     // D9-4 PILOT: the session's keys move into its exec state, which zeroizes them on drop
     #[cfg(feature = "data-path")]
     let mut exec = match (&ctx.exec, keys.cap_key.take(), keys.permit_key.take()) {
@@ -2265,13 +2946,14 @@ fn serve_admitted(
             cap,
             permit,
             (ctx.instance_id, ctx.instance_generation),
+            keys.own_local,
         ),
         _ => None,
     };
     #[cfg(feature = "data-path")]
-    serve(&mut conn, ctx, &keys, exec.as_deref_mut(), stop);
+    serve(conn, ctx, &keys, exec.as_deref_mut(), stop);
     #[cfg(not(feature = "data-path"))]
-    serve(&mut conn, ctx, &keys, None, stop);
+    serve(conn, ctx, &keys, None, stop);
     #[cfg(feature = "data-path")]
     drop(exec);
     drop(keys);
@@ -2287,14 +2969,45 @@ type ExecArm<'a> = Option<&'a mut (dyn ExecConn + 'static)>;
 type ExecArm<'a> = Option<&'a mut NoExec>;
 
 /// HELLO → HELLO_ACK → HELLO_FINISH (plan §3 steps 2-6). `None` after any refusal (already sent).
-fn handshake(
-    conn: &mut Conn,
+fn handshake<S: Wire>(
+    conn: &mut Conn<S>,
     ctx: &ProcessCtx,
-    cred: PeerCred,
-    lb_pid: u32,
+    channel: Channel,
     stop: &AtomicBool,
 ) -> Option<ReadyKeys> {
     let ident = &ctx.ident;
+    // S5.6-3a: an mTLS session's facts come from its own TLS session, never from a HELLO field
+    let mtls = match (channel, conn.sock.mtls()) {
+        (Channel::Uds { .. }, None) => None,
+        (Channel::Mtls, Some(t)) => match t.facts() {
+            Some(f) => Some(f),
+            None => {
+                conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "TLS session");
+                return None;
+            }
+        },
+        _ => {
+            conn.refuse(internal(), "channel");
+            return None;
+        }
+    };
+    // S5.6-3a (XO ruling Q1): payload inline over TCP only under the declared compat profile; a storage that has not
+    // declared it refuses the session before reading its HELLO
+    if mtls.as_ref().is_some_and(|f| !f.profile_declared) {
+        conn.refuse(
+            (
+                RpcStatus::DeclinedIneligible,
+                NvStxError::builder(rpc::RPC_DECLINED_INELIGIBLE).build(),
+            ),
+            "TCP payload profile not declared",
+        );
+        return None;
+    }
+    let transport = if mtls.is_some() {
+        Transport::Mtls
+    } else {
+        Transport::Uds
+    };
     // step 2: HELLO
     let Recv::Frame(h, n) = conn.recv(stop) else {
         return None;
@@ -2318,7 +3031,7 @@ fn handshake(
         );
         return None;
     };
-    let vh = match hello::validate_hello(raw, Transport::Uds, Side::Initiator) {
+    let vh = match hello::validate_hello(raw, transport, Side::Initiator) {
         Ok(v) => v,
         Err(e) => {
             conn.refuse(hello_refusal(e), "HELLO invalid");
@@ -2326,14 +3039,22 @@ fn handshake(
         }
     };
     // step 3: the lb's identity (SEAM-13 §3.15a checks 1-4)
-    let lb = match verify_lb(&vh, ident) {
+    // S5.6-3a: over mTLS the chain is the one the TLS handshake proved, and its identity and admission URIs must name
+    // the node and admission of the verified decision (the admitted record, never a configured pin)
+    let verified = match &mtls {
+        None => verify_lb(&vh, ident),
+        Some(f) => verify_lb_with(&vh, &f.peer_chain, ident)
+            .and_then(|lb| mtls_names_decision(&f.peer_chain, &lb).map(|()| lb)),
+    };
+    let lb = match verified {
         Ok(v) => v,
         Err(r) => {
             conn.refuse(r, "lb identity");
             return None;
         }
     };
-    let Some(ours) = local_hello(ctx.meta.is_some()) else {
+    // S5.6-3a: a TCP session never offers bit 19 (the lb's relay pool is a local descriptor)
+    let Some(ours) = local_hello_for(ctx.meta.is_some(), mtls.is_none() && relay_offered()) else {
         conn.refuse(internal(), "local offer");
         return None;
     };
@@ -2355,15 +3076,42 @@ fn handshake(
     }
     // a fresh, non-zero cap_key_id per session (SEAM-08 §3.6)
     let cap_key_id = NonZeroU32::new(u32::from_be_bytes(id)).unwrap_or(NonZeroU32::MIN);
-    let Ok(share) = CapKeyShare::generate() else {
-        conn.refuse(internal(), "key share");
-        return None;
-    };
-    let our_share = share.public_share();
-    let Some(shares_digest) = peer_binding::cap_key_shares_digest(&vh.cap_key_share, &our_share)
-    else {
-        conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "key share");
-        return None;
+    // A Unix session: the key shares and our SO_PEERCRED binding. An mTLS session (S5.6-3a): no key share (SEAM-08
+    // §3.6), the all-zero shares digest, and the TLS exporter binding under EXPORTER-nv-stx-peer-binding-v1 (SEAM-13
+    // §3.14), which both ends of this TLS session compute alike and no other session can
+    let (share, our_share, shares_digest, binding_transport, our_binding) = match &mtls {
+        None => {
+            let Ok(share) = CapKeyShare::generate() else {
+                conn.refuse(internal(), "key share");
+                return None;
+            };
+            let our_share = share.public_share().to_vec();
+            let Some(digest) = peer_binding::cap_key_shares_digest(&vh.cap_key_share, &our_share)
+            else {
+                conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "key share");
+                return None;
+            };
+            (
+                Some(share),
+                our_share,
+                digest,
+                BindingTransport::UnixSeqpacket,
+                // SEAM-13 INV-ID-55: our own SO_PEERCRED values over the exact bound socket path (§3.14)
+                peer_binding::unix_transport_binding(
+                    &ctx.socket_path,
+                    ctx.ids.euid,
+                    ctx.gid,
+                    ctx.pid,
+                ),
+            )
+        }
+        Some(f) => (
+            None,
+            Vec::new(),
+            peer_binding::MTLS_CAP_KEY_SHARES_DIGEST,
+            BindingTransport::Mtls,
+            f.binding,
+        ),
     };
     let acceptor = Endpoint {
         node_id: ident.node_id,
@@ -2371,18 +3119,12 @@ fn handshake(
         instance_generation: ctx.instance_generation,
     };
     let ours_fields = TranscriptFields {
-        transport: BindingTransport::UnixSeqpacket,
+        transport: binding_transport,
         initiator: lb.endpoint,
         acceptor,
         initiator_nonce: vh.nonce,
         acceptor_nonce: nonce,
-        // SEAM-13 INV-ID-55: our own SO_PEERCRED values over the exact bound socket path (§3.14)
-        transport_binding: peer_binding::unix_transport_binding(
-            &ctx.socket_path,
-            ctx.ids.euid,
-            ctx.gid,
-            ctx.pid,
-        ),
+        transport_binding: our_binding,
         cap_key_shares_digest: shares_digest,
     };
     let Ok(proof) = peer_binding::sign_proof(
@@ -2396,15 +3138,27 @@ fn handshake(
         return None;
     };
     // SEAM-14 INV-AUZ-42: the key is derived before the ack is sent; a refused lb share is never a Ready session
-    let cap_key = match SessionCapKey::derive_uds(
-        share,
-        &vh.cap_key_share,
-        &vh.nonce,
-        &nonce,
-        cap_key_id.get(),
-    ) {
-        Ok(k) => k,
-        Err(_) => {
+    // over mTLS the key (SEAM-14 §3.15) is the TLS exporter under EXPORTER-nv-stx-capability-v1 with context
+    // initiator_nonce ‖ acceptor_nonce, never the peer-binding exporter
+    let derived = match (share, &mtls) {
+        (Some(share), None) => SessionCapKey::derive_uds(
+            share,
+            &vh.cap_key_share,
+            &vh.nonce,
+            &nonce,
+            cap_key_id.get(),
+        )
+        .ok(),
+        (None, Some(_)) => conn
+            .sock
+            .mtls()
+            .and_then(|t| t.capability_exporter(&vh.nonce, &nonce))
+            .map(|x| SessionCapKey::from_tls_exporter(x, cap_key_id.get())),
+        _ => None,
+    };
+    let cap_key = match derived {
+        Some(k) => k,
+        None => {
             conn.refuse(
                 (
                     RpcStatus::Failed,
@@ -2422,6 +3176,9 @@ fn handshake(
         return None;
     };
     let t = &ctx.topology;
+    // WP-D3-17 L2: one snapshot of storage's current decision: its bytes and the admission_ref naming it are sent
+    // together, and the session's exec worker runs under the same one
+    let own = ident.held.current();
     let mut ack = proto::HelloAck {
         hello: Some(proto::Hello {
             protocol_major_min: u32::from(ours.versions.major_min),
@@ -2446,18 +3203,25 @@ fn handshake(
                 server: t.server.clone(),
                 topology_generation: 1,
             }),
-            admission_result: ident.admission_result.clone(),
-            admission_ref: Some(ident.admission_ref()),
+            admission_result: own.bytes.clone(),
+            admission_ref: Some(ident.admission_ref(&own)),
             authorized_namespaces_generation: 1,
             max_frame_body: ours.limits.max_frame_body,
             max_streams: ours.limits.max_streams,
             initial_event_credits: ours.limits.initial_event_credits,
-            payload_transports: vec![1], // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay
+            // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay; none on mTLS (S5.6-3a: the payload rides
+            // inline in nvrpc frames under the declared compat profile, which names no SEAM-09 transport kind)
+            payload_transports: if mtls.is_some() { Vec::new() } else { vec![1] },
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
             trust_bundle_generation: ident.bundle_generation,
-            service_cert_chain: ident.chain.clone(),
-            cap_key_share: our_share.to_vec(),
+            // an mTLS HELLO carries neither (SEAM-08 §3.6); TLS proved the chain and the exporter gives the key
+            service_cert_chain: if mtls.is_some() {
+                Vec::new()
+            } else {
+                ident.chain.clone()
+            },
+            cap_key_share: our_share,
             // D36 (c): named with bit 20 offered (`local_hello`), else 0
             max_early_windows: if ours.offer.supported().contains(Feature::EXEC_EARLY_WINDOWS) {
                 early_windows_cap()
@@ -2521,14 +3285,16 @@ fn handshake(
             return None;
         }
     };
-    let lb_fields = TranscriptFields {
+    let lb_binding = match channel {
         // SEAM-13 INV-ID-57: the lb's own credentials as the kernel reports them, over the same path (§3.14)
-        transport_binding: peer_binding::unix_transport_binding(
-            &ctx.socket_path,
-            cred.uid,
-            cred.gid,
-            lb_pid,
-        ),
+        Channel::Uds { cred, lb_pid } => {
+            peer_binding::unix_transport_binding(&ctx.socket_path, cred.uid, cred.gid, lb_pid)
+        }
+        // the one exporter value of this TLS session: a proof made on another connection never verifies here
+        Channel::Mtls => our_binding,
+    };
+    let lb_fields = TranscriptFields {
+        transport_binding: lb_binding,
         ..ours_fields
     };
     // SEAM-13 INV-ID-55: the transcript is rebuilt with the lb's side (Initiator), so a reflected proof never verifies
@@ -2551,7 +3317,7 @@ fn handshake(
     }
     conn.size_buffer();
     // operator q44 R-E: the lb binds its relay pool after Ready, with the descriptor on that request's packet
-    conn.take_fd = features.contains(Feature::TRANSPORT_LOCAL_RELAY);
+    conn.take_fd = mtls.is_none() && features.contains(Feature::TRANSPORT_LOCAL_RELAY);
     Some(ReadyKeys {
         cap_key: Some(cap_key),
         permit_key: Some(permit_key),
@@ -2559,13 +3325,19 @@ fn handshake(
         negotiated: features,
         // SEAM-13 INV-ID-57: the META peer is the node the verified decision names, never a HELLO field
         lb_node: lb.node,
+        admitted: ExecAdmission {
+            own: Arc::clone(&ident.held),
+            clock: ident.clock,
+        },
+        #[cfg(feature = "data-path")]
+        own_local: ident.local_of(&own),
     })
 }
 
 /// Answers a REQUEST before D9-1 serves any method: `METHOD_UNSUPPORTED` with a SEAM-20 `ErrorStatus`, never OK
 /// (plan §6: status 8 over `DECLINED_INELIGIBLE`, which would invite the lb to try an alternate for a method no
 /// storage serves yet).
-fn answer_unsupported(conn: &mut Conn, stream_id: u64) -> bool {
+fn answer_unsupported<S: Wire>(conn: &mut Conn<S>, stream_id: u64) -> bool {
     // SEAM-08 INV-RPC-05: an unserved method is refused, never stripped or answered as success
     let e = NvStxError::builder(err::ERR_UNSUPPORTED).build();
     let body = proto::ResponseEnvelope {
@@ -2778,8 +3550,8 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
 
 /// Answers one META REQUEST on `stream_id` (Q8): [`meta_response`], sent with `END_STREAM`, then wiped. Nothing logs a
 /// body.
-fn answer_meta(
-    conn: &mut Conn,
+fn answer_meta<S: Wire>(
+    conn: &mut Conn<S>,
     stream_id: u64,
     env: Result<proto::Envelope, prost::DecodeError>,
     host: &dyn MetaServe,
@@ -2791,7 +3563,7 @@ fn answer_meta(
 
 /// Sends one encoded META response on `stream_id` with `END_STREAM` and closes our half; `false` when the session
 /// ended.
-fn send_meta(conn: &mut Conn, stream_id: u64, body: &[u8]) -> bool {
+fn send_meta<S: Wire>(conn: &mut Conn<S>, stream_id: u64, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
     };
@@ -2897,9 +3669,9 @@ impl MetaInflight {
 
     /// Validates one META request and hands it to `host` (steps 1-3 of [`meta_response`]); a refusal before the host
     /// is answered at once. `false` when the session ended.
-    fn start(
+    fn start<S: Wire>(
         &mut self,
-        conn: &mut Conn,
+        conn: &mut Conn<S>,
         stream_id: u64,
         env: Result<proto::Envelope, prost::DecodeError>,
         host: &Arc<dyn MetaServe>,
@@ -2941,7 +3713,7 @@ impl MetaInflight {
 
     /// Sends every finished response (after draining the wake bytes, so a call finishing meanwhile wakes again).
     /// `false` when the session ended.
-    fn flush(&mut self, conn: &mut Conn) -> bool {
+    fn flush<S: Wire>(&mut self, conn: &mut Conn<S>) -> bool {
         let mut sink = [0u8; 64];
         while matches!(std::io::Read::read(&mut &self.wake, &mut sink), Ok(n) if n > 0) {}
         while let Ok((id, body)) = self.done.try_recv() {
@@ -2954,7 +3726,7 @@ impl MetaInflight {
     }
 
     /// Answers the calls still running when the session stops, waiting at most [`META_DRAIN`] in all.
-    fn drain(&mut self, conn: &mut Conn) {
+    fn drain<S: Wire>(&mut self, conn: &mut Conn<S>) {
         let until = Instant::now() + META_DRAIN;
         while self.pending > 0 {
             let left = until.saturating_duration_since(Instant::now());
@@ -2975,7 +3747,11 @@ impl MetaInflight {
 
 /// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
 #[cfg(feature = "data-path")]
-fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope) -> bool {
+fn send_terminal<S: Wire>(
+    conn: &mut Conn<S>,
+    stream_id: u64,
+    resp: &proto::ResponseEnvelope,
+) -> bool {
     let body = Zeroizing::new(resp.encode_to_vec());
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
@@ -3001,8 +3777,8 @@ fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope
 /// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time. C2 META
 /// requests that arrive meanwhile are answered by `meta` inline (D9-4b).
 #[cfg(feature = "data-path")]
-fn answer_exec(
-    conn: &mut Conn,
+fn answer_exec<S: Wire>(
+    conn: &mut Conn<S>,
     stream_id: u64,
     env: &proto::Envelope,
     exec: &mut dyn ExecConn,
@@ -3013,6 +3789,8 @@ fn answer_exec(
     use nv_stx_rpc::exec::{ExecRequest, validate_envelope};
     // a descriptor rides only on the BindRelayPool packet; any other request's is closed here
     let passed = conn.passed_fd.take();
+    // WP-D3-17 L2: storage's own current decision and the lb's of this session, both unexpired now (O(1))
+    let expired = keys.admitted.check().err();
     let resp = match validate_envelope(env, keys.negotiated) {
         Err(e) => {
             let status = e.status();
@@ -3023,6 +3801,11 @@ fn answer_exec(
                 required: None,
                 body: None,
             }
+        }
+        // SEAM-13 INV-ID-11: a credit or a Dispatch is refused once either decision expired (fail closed), never served
+        // on a decision past its not_after; the lb re-HELLOs with a fresh one, storage's refresh moves its own
+        Ok(ExecRequest::ReserveCredits(_) | ExecRequest::Dispatch(..)) if expired.is_some() => {
+            exec_expired_answer(expired)
         }
         Ok(ExecRequest::ReserveCredits(r)) => exec.reserve(env, r),
         Ok(ExecRequest::BindRelayPool(b)) => conn.bind_relay(b, passed),
@@ -3055,6 +3838,26 @@ fn answer_exec(
     send_then_answered(|r| send_terminal(conn, stream_id, r), exec, env, &resp)
 }
 
+/// WP-D3-17 L2: the terminal answer of an exec request refused by [`ExecAdmission::check`]: `FAILED` with SEAM-13's
+/// registered `ID_ADMISSION_EXPIRED` (or `ID_TIME_UNTRUSTED` when the clock gave no trusted time), logged at warn with
+/// the reason.
+#[cfg(feature = "data-path")]
+fn exec_expired_answer(why: Option<ExecExpired>) -> proto::ResponseEnvelope {
+    let code = why.map_or(IdCode::AdmissionExpired, ExecExpired::code);
+    tracing::warn!(
+        reason = why.map_or("expired", ExecExpired::reason),
+        code = code.as_str(),
+        "exec: request refused, an admission decision of this session is past its not_after or there is no trusted time"
+    );
+    let (status, error) = id_refusal(code);
+    proto::ResponseEnvelope {
+        status: status.to_wire(),
+        error: Some(error.to_status().into()),
+        required: None,
+        body: None,
+    }
+}
+
 /// Sends an exec request's terminal answer, then hands it to [`ExecConn::answered`]: a refusal's S1 record follows
 /// the answer, never precedes it (SEAM-18 §3.7 "Integrity alarms"; nv-stx3's ruling 4). Gives what `send` gave.
 #[cfg(feature = "data-path")]
@@ -3075,8 +3878,8 @@ fn send_then_answered(
 /// (D9-4b: the lb's authentication and authorization of its next request never wait for this one); any other REQUEST
 /// is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
 #[cfg(feature = "data-path")]
-struct ConnStream<'a> {
-    conn: &'a mut Conn,
+struct ConnStream<'a, S: Wire = SeqpacketSocket> {
+    conn: &'a mut Conn<S>,
     id: u64,
     stop: &'a AtomicBool,
     /// The session's META host and keys, for a C2 REQUEST that arrives while this stream is open.
@@ -3104,7 +3907,7 @@ fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::S
 
 /// A stream's end (served, refused or lost): no held window and no window byte left in the receive buffer outlives it.
 #[cfg(feature = "data-path")]
-impl Drop for ConnStream<'_> {
+impl<S: Wire> Drop for ConnStream<'_, S> {
     fn drop(&mut self) {
         wipe_held(&mut self.pending);
         if self.unwiped > 0 {
@@ -3151,7 +3954,7 @@ impl Held {
 /// Wipes the frame just handled: a pooled packet by dropping it (its buffer is wiped as it goes back, `frame_pool`),
 /// any other in the connection's buffer ([`Conn::wipe`]), as before.
 #[cfg(feature = "data-path")]
-fn wipe_frame(conn: &mut Conn, n: usize, frame: &mut Option<prost::bytes::Bytes>) {
+fn wipe_frame<S: Wire>(conn: &mut Conn<S>, n: usize, frame: &mut Option<prost::bytes::Bytes>) {
     if frame.take().is_none() {
         conn.wipe(n);
     }
@@ -3159,7 +3962,11 @@ fn wipe_frame(conn: &mut Conn, n: usize, frame: &mut Option<prost::bytes::Bytes>
 
 /// The body of the frame just received: the pooled packet's, or the connection buffer's ([`Conn::body`]).
 #[cfg(feature = "data-path")]
-fn frame_body<'a>(conn: &'a Conn, frame: Option<&'a prost::bytes::Bytes>, n: usize) -> &'a [u8] {
+fn frame_body<'a, S: Wire>(
+    conn: &'a Conn<S>,
+    frame: Option<&'a prost::bytes::Bytes>,
+    n: usize,
+) -> &'a [u8] {
     match frame {
         Some(f) => f.get(HEADER_LEN..n).unwrap_or_default(),
         None => conn.body(n),
@@ -3177,7 +3984,7 @@ fn frame_body_bytes(f: &prost::bytes::Bytes, n: usize) -> prost::bytes::Bytes {
 }
 
 #[cfg(feature = "data-path")]
-impl ConnStream<'_> {
+impl<S: Wire> ConnStream<'_, S> {
     /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
     fn pump(
         &mut self,
@@ -3412,7 +4219,7 @@ fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
 }
 
 #[cfg(feature = "data-path")]
-impl crate::exec::route_put::StreamIo for ConnStream<'_> {
+impl<S: Wire> crate::exec::route_put::StreamIo for ConnStream<'_, S> {
     fn send_failed_short(&self) -> bool {
         self.conn.send_short.get()
     }
@@ -3473,7 +4280,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
             let ms = i64::try_from(left.as_millis())
                 .unwrap_or(POLL_SLICE_MS)
                 .clamp(1, POLL_SLICE_MS);
-            match poll_in(self.conn.sock.as_fd(), ms) {
+            match self.conn.sock.ready(ms) {
                 // one frame: a PING is answered by the machine; an EVENT of this stream waits in `pending`
                 Ok(true) => {
                     if let Some(ev) = self.pump()? {
@@ -3534,7 +4341,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
             return Ok(Some(ev));
         }
         // one frame if the socket has one now; a PING is answered by the machine and yields no event
-        match poll_in(self.conn.sock.as_fd(), 0) {
+        match self.conn.sock.ready(0) {
             Ok(true) => self.pump(),
             Ok(false) => Ok(None),
             Err(_) => Err(StreamClosed),
@@ -3543,7 +4350,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
 }
 
 #[cfg(feature = "data-path")]
-impl Conn {
+impl<S: Wire> Conn<S> {
     /// (operator q44 R-E) `BindRelayPool`: takes `fd`, the descriptor its packet carried, as the session's GET relay
     /// pool of `b.slots` slots (`RelayPool::adopt` checks it is a regular file sealed against shrink, grow and seal
     /// changes and not against writes, of exactly that size). Once per session: OK with no body, or a refusal that
@@ -3629,7 +4436,7 @@ impl Conn {
 }
 
 #[cfg(feature = "data-path")]
-impl ConnStream<'_> {
+impl<S: Wire> ConnStream<'_, S> {
     /// Waits for the stream's event credit (serving the session meanwhile), then the `EVENT` frame header for a body of
     /// `len` bytes. `None` (logged) when the stream or the session ended, or the frame is outside the session's limits.
     fn event_header(&mut self, len: usize) -> Option<FrameHeader> {
@@ -3677,8 +4484,8 @@ impl ConnStream<'_> {
 
 /// The Ready loop (plan §3 steps 7-8).
 #[cfg_attr(not(feature = "data-path"), allow(unused_mut, unused_variables))]
-fn serve(
-    conn: &mut Conn,
+fn serve<S: Wire>(
+    conn: &mut Conn<S>,
     ctx: &ProcessCtx,
     keys: &ReadyKeys,
     mut exec: ExecArm<'_>,
@@ -3773,6 +4580,9 @@ pub(crate) mod product_tests;
 // S6.27 (`put_zero_copy`): each shared PUT window's frame in a receive buffer of its own (`StreamIo::recv_event_shared`)
 #[cfg(feature = "data-path")]
 mod frame_pool;
+
+// S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) over `tls.service` mTLS
+pub(crate) mod tcp;
 
 #[cfg(test)]
 mod tests {
@@ -4601,6 +5411,26 @@ mod tests {
             },
             negotiated: FeatureSet::EMPTY.with(Feature::CORE_V1),
             lb_node: node,
+            // WP-D3-17 L2: neither decision expires in these session-rule tests, on a synced (non-zero) clock (a 0 is
+            // no trusted time and refuses every Dispatch, L2a review M2)
+            admitted: ExecAdmission {
+                own: Arc::new(HeldDecision::new(OwnDecision {
+                    bytes: Vec::new(),
+                    admission_id: [0x1D; 16],
+                    generation: 1,
+                    node_id: [0x1B; 16],
+                    device_admission: [0; 16],
+                    service_key_spki_sha256: [0; 32],
+                    decision_mode: nv_stx_identity::decision::DecisionMode::Development,
+                    development_epoch: 0,
+                    issued_at_ms: 0,
+                    not_after_ms: u64::MAX,
+                    served: false,
+                })),
+                clock: || (1, UnixTime::since_unix_epoch(Duration::from_millis(1))),
+            },
+            #[cfg(feature = "data-path")]
+            own_local: None,
         }
     }
 

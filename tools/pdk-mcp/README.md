@@ -37,6 +37,10 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_runs_list` | `nv-stxctl --output json [--profile <p>] console dev runs list <session_id>` | no |
 | `dev_runs_show` | `nv-stxctl --output json [--profile <p>] console dev runs show <session_id> <seq>` | no |
 | `dev_runs_cancel` | `nv-stxctl --output json [--profile <p>] console dev runs cancel <session_id> <seq>` | yes: marks a requested or running run record cancelled |
+| `dev_faults_create` | `nv-stxctl --output json [--profile <p>] console dev faults create <session_id> --failpoint <a.b.c> --fault-card <nd_…> --fault-service <svc> [--fault-instance <inst>] --fault-action <action> --fault-trigger <trigger> --fault-max-hits <max_hits> --fault-expires <expires_ms> [--fault-cleanup auto\|on_session_stop]` | yes: arms a fault on a card the session pinned |
+| `dev_faults_list` | `nv-stxctl --output json [--profile <p>] console dev faults list <session_id>` | no |
+| `dev_faults_show` | `nv-stxctl --output json [--profile <p>] console dev faults show <session_id> <seq>` | no |
+| `dev_faults_remove` | `nv-stxctl --output json [--profile <p>] console dev faults remove <session_id> <seq>` | yes: disarms a fault |
 
 Every tool takes an optional `profile`. `--output json` and `--profile` always come before the verb's words, where
 `nv-stxctl`'s profile layer reads them. Any property a tool does not list, or a malformed value, is refused with
@@ -63,8 +67,9 @@ become an option.
 
   One rule is stricter than the CLI: a workspace, an operation or an endpoint may not start with `-`. So no value
   that reaches the child can look like an option.
-- `dev_bundles_show`, `dev_core_bootstraps_show`, `dev_builds_show`, `dev_builds_cancel`, `dev_runs_show` and
-  `dev_runs_cancel` take `session_id` and `seq`, an integer from 1 to 4294967295 (the CLI's `seq` text form).
+- `dev_bundles_show`, `dev_core_bootstraps_show`, `dev_builds_show`, `dev_builds_cancel`, `dev_runs_show`,
+  `dev_runs_cancel`, `dev_faults_show` and `dev_faults_remove` take `session_id` and `seq`, an integer from 1 to
+  4294967295 (the CLI's `seq` text form).
   `dev_artifacts_show` takes `session_id` and `artifact_digest`, `sha256:` and 64 lowercase hex digits.
 - `dev_artifacts_record` takes `session_id`, `artifact_digest`, `package` (1-64 of `[A-Za-z0-9_-]`, a letter first),
   `target` and `abi` (each 1-64 of `[a-z0-9._-]`), all required, and optionally `source_digest` and `symbol_digest`
@@ -95,10 +100,25 @@ become an option.
   - `heartbeat`: `driver` or `session`; absent leaves the CLI's default, `driver`;
   - `heartbeat_timeout_s` and `run_cap_s`: 1-1800 seconds each; absent leaves the console's defaults.
 
-  As for sessions, the adapter is stricter than the CLI: a target, an ABI, a label or a trust anchor may not start
-  with `-`.
+- `dev_faults_create` takes these arguments, checked to the same rules as the CLI (which are the console's), all
+  required except `instance` and `cleanup`; the CLI builds the console's `FaultRequest` body from them:
+  - `session_id`;
+  - `failpoint`: `<domain>.<step>.<point>`, three parts of 1-64 `[a-z0-9_]`, each starting with a letter, 1-128 bytes;
+  - `card`: the node ID (`nd_…`) of a card the session pinned;
+  - `service`: 1-64 of `[a-z0-9._@-]`, starting with a letter; `instance`: 1-64 of `[a-z0-9._-]`;
+  - `action`: the CLI's one word, `delay:<1-60000>`, `error:<CODE>` (`[A-Z][A-Z0-9_]{0,63}`),
+    `exhaust_budget:<resource>` (1-64 of `[a-z0-9._-]`), `reorder:<1-1024>`, `kill_process`, `drop_connection`,
+    `withhold_destination` or `crash`;
+  - `trigger`: the CLI's one word, `always`, `nth:<1-1000000>`, `probability:<p>:<seed>` (`p` a decimal above 0 and at
+    most 1 with up to 6 fraction digits, `seed` a decimal `u64`) or `after:<1-3600000>`; every number canonical
+    decimal, no sign or leading zero;
+  - `max_hits` (1-1000000) and `expires_ms` (1-3600000): JSON integers;
+  - `cleanup`: `auto` or `on_session_stop`; absent leaves the console's default, `auto`.
 
-**Writes.** Exactly ten tools write, all on the PDK console's `/dev/v1`:
+  As for sessions, the adapter is stricter than the CLI: a target, an ABI, a label, a trust anchor or a fault instance
+  may not start with `-`.
+
+**Writes.** Exactly twelve tools write, all on the PDK console's `/dev/v1`:
 
 - `dev_sessions_create` and `dev_sessions_stop` create and stop a development session
   (`POST /dev/v1/sessions` and `POST /dev/v1/sessions/{ds}/stop`);
@@ -107,11 +127,16 @@ become an option.
   `dev_runs_submit` add an artifact, bundle, core-bootstrap, build or run record to a session
   (`POST /dev/v1/sessions/{ds}/artifacts`, `…/bundles`, `…/core-bootstraps`, `…/builds` and `…/runs`);
 - `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record cancelled
-  (`POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` and `…/runs/{seq}/cancel`).
+  (`POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` and `…/runs/{seq}/cancel`);
+- `dev_faults_create` and `dev_faults_remove` arm and disarm a fault on a card the session pinned
+  (`POST /dev/v1/sessions/{ds}/faults` and `DELETE /dev/v1/sessions/{ds}/faults/{seq}`): the console relays them to
+  the card's `dev.faults.arm` and `dev.faults.disarm`. They are the only tools that reach a card.
 
-Their `tools/list` annotations say so (`readOnlyHint: false`), and their descriptions start with `WRITES.`. None is
-destructive except `dev_builds_cancel` and `dev_runs_cancel`, which are also idempotent: a repeat answers the cancelled
-record unchanged, and a finished run (or a succeeded or failed build) is a conflict (exit 6). `dev_artifacts_record` is
+Their `tools/list` annotations say so (`readOnlyHint: false`), and their descriptions start with `WRITES.`.
+`dev_builds_cancel`, `dev_runs_cancel` and `dev_faults_remove` are destructive and idempotent: a repeat answers the
+cancelled or removed record unchanged, and a finished run (or a succeeded or failed build) is a conflict (exit 6).
+`dev_faults_create` is destructive and not idempotent: an armed fault fails, delays or kills what passes its failpoint
+on the card, and each call arms another. `dev_artifacts_record` is
 idempotent too: a digest the session already holds answers its first record and writes nothing. The report, the
 bundle, the core bootstrap, the build request and the run request are not idempotent: each call records another.
 Every other tool is read-only. No tool can log in, log out, change mode, deliver or reach anything over SSH.

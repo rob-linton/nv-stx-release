@@ -22,7 +22,18 @@
 //! ```
 //!
 //! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
-//! instance list. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
+//! instance list.
+//!
+//! `install_unit` (S1.4 (a)) is §3.6 `InstallUnit` with only its preset drop-in half: a `.service` unit and the
+//! typed values of its `50-nv-stx-preset.conf` ([`PresetDropIn`]), never file text or a path:
+//!
+//! ```json
+//! {"verb": "install_unit", "unit": "nv-stx-provider@cp-023.service",
+//!  "dropin": {"preset": "dev-combined-bf3-b3220@2", "allowed_cpus": "5-6", "cpu_weight": 100, "cpu_quota_milli": 1500,
+//!             "memory_high_bytes": 1, "memory_max_bytes": 2, "memlock_bytes": 0, "tasks_max": 64, "nofile_max": 1024,
+//!             "io_weight": 100}}
+//! ```
+//! The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
 //! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
 //! hostable installation or the `kms` role (every other role is reserved: the SEAM-19 co-owners' Q2 lift of 13
@@ -40,6 +51,7 @@ use nv_stx_types::topology::ServiceRole;
 use serde::Deserialize;
 
 use crate::instance_token::{InstanceToken, InstanceTokenError};
+use crate::preset::{CpuSet, PresetDropIn};
 
 /// The request's `schema` tag: the one schema string of the helper queue.
 pub const REQUEST_SCHEMA: &str = "nv-stx.helper-request.v1";
@@ -275,6 +287,15 @@ pub enum HelperAction {
         /// The generation the agent expects is current (`n`); the helper writes `n + 1`.
         generation: u64,
     },
+    /// §3.6 `InstallUnit`, its preset drop-in half only (S1.4 (a)): the helper renders `dropin` itself
+    /// ([`PresetDropIn::render`]) into `<unit>.d/50-nv-stx-preset.conf` and reloads systemd. No unit text, artifact,
+    /// file text or path: the unit-text half (`artifact`) is not in this revision and is refused as an unknown member.
+    InstallUnit {
+        /// A `.service` unit of the nv-stx set.
+        unit: UnitName,
+        /// The unit's budgeted limits.
+        dropin: PresetDropIn,
+    },
 }
 
 impl HelperAction {
@@ -285,6 +306,7 @@ impl HelperAction {
             Self::UnitControl { .. } => "unit_control",
             Self::InstallRelease { .. } => "install_release",
             Self::ActivateGeneration { .. } => "activate_generation",
+            Self::InstallUnit { .. } => "install_unit",
         }
     }
 }
@@ -348,6 +370,28 @@ enum RawAction {
         artifact: String,
         generation: u64,
     },
+    InstallUnit {
+        unit: String,
+        dropin: RawDropIn,
+    },
+}
+
+/// `install_unit`'s `dropin` ([`PresetDropIn`]); the two optional members are absent, never `null`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDropIn {
+    preset: String,
+    #[serde(default)]
+    allowed_cpus: Option<String>,
+    cpu_weight: u16,
+    #[serde(default)]
+    cpu_quota_milli: Option<u32>,
+    memory_high_bytes: u64,
+    memory_max_bytes: u64,
+    memlock_bytes: u64,
+    tasks_max: u32,
+    nofile_max: u32,
+    io_weight: u16,
 }
 
 /// The target object: exactly one member, `installation` or `role`.
@@ -384,6 +428,13 @@ impl HelperRequest {
         }
         let s = std::str::from_utf8(bytes).map_err(|_| RequestInvalid("not UTF-8"))?;
         let v = crate::strict_json::parse(s).map_err(|_| RequestInvalid("not strict JSON"))?;
+        // an optional drop-in member is absent, never `null` (the schema's integer and string types)
+        if v.pointer("/action/dropin")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|o| o.values().any(serde_json::Value::is_null))
+        {
+            return Err(RequestInvalid("a dropin member is null"));
+        }
         let raw: Raw = serde_json::from_value(v)
             .map_err(|_| RequestInvalid("not the helper request shape"))?;
         if raw.schema != REQUEST_SCHEMA {
@@ -434,6 +485,33 @@ impl HelperRequest {
                     artifact: text(&artifact, "artifact is not an artifact digest")?,
                     generation,
                 }
+            }
+            RawAction::InstallUnit { unit, dropin } => {
+                let unit: UnitName = unit.parse()?;
+                if !unit.as_str().ends_with(".service") {
+                    return Err(RequestInvalid("install_unit names a .service unit"));
+                }
+                let allowed_cpus = match dropin.allowed_cpus {
+                    Some(c) => Some(
+                        CpuSet::try_from(c)
+                            .map_err(|_| RequestInvalid("allowed_cpus is not a CPU list"))?,
+                    ),
+                    None => None,
+                };
+                let dropin = PresetDropIn {
+                    preset: dropin.preset,
+                    allowed_cpus,
+                    cpu_weight: dropin.cpu_weight,
+                    cpu_quota_milli: dropin.cpu_quota_milli,
+                    memory_high_bytes: dropin.memory_high_bytes,
+                    memory_max_bytes: dropin.memory_max_bytes,
+                    memlock_bytes: dropin.memlock_bytes,
+                    tasks_max: dropin.tasks_max,
+                    nofile_max: dropin.nofile_max,
+                    io_weight: dropin.io_weight,
+                };
+                dropin.check().map_err(RequestInvalid)?;
+                HelperAction::InstallUnit { unit, dropin }
             }
         };
         Ok(Self {
@@ -504,6 +582,33 @@ impl HelperRequest {
                 action.insert("target".into(), Value::Object(target));
                 action.insert("artifact".into(), Value::String(artifact.to_string()));
                 action.insert("generation".into(), Value::from(*generation));
+            }
+            HelperAction::InstallUnit { unit, dropin } => {
+                let mut d = serde_json::Map::new();
+                d.insert("preset".into(), Value::String(dropin.preset.clone()));
+                if let Some(c) = &dropin.allowed_cpus {
+                    d.insert(
+                        "allowed_cpus".into(),
+                        Value::String(crate::preset::cpu_list(c.cpus())),
+                    );
+                }
+                d.insert("cpu_weight".into(), Value::from(dropin.cpu_weight));
+                if let Some(q) = dropin.cpu_quota_milli {
+                    d.insert("cpu_quota_milli".into(), Value::from(q));
+                }
+                for (k, n) in [
+                    ("memory_high_bytes", dropin.memory_high_bytes),
+                    ("memory_max_bytes", dropin.memory_max_bytes),
+                    ("memlock_bytes", dropin.memlock_bytes),
+                ] {
+                    d.insert(k.into(), Value::from(n));
+                }
+                d.insert("tasks_max".into(), Value::from(dropin.tasks_max));
+                d.insert("nofile_max".into(), Value::from(dropin.nofile_max));
+                d.insert("io_weight".into(), Value::from(dropin.io_weight));
+                action.insert("verb".into(), Value::String("install_unit".into()));
+                action.insert("unit".into(), Value::String(unit.as_str().into()));
+                action.insert("dropin".into(), Value::Object(d));
             }
         }
         let mut m = serde_json::Map::new();
@@ -1215,6 +1320,108 @@ mod tests {
             a["target"] = t.clone();
             assert!(parse(&with_action(a)).is_err(), "{t} was accepted");
         }
+    }
+
+    fn install_unit() -> serde_json::Value {
+        json!({"verb": "install_unit", "unit": "nv-stx-provider@cp-023.service",
+               "dropin": {"preset": "dev-combined-bf3-b3220@2", "allowed_cpus": "5-6,8", "cpu_weight": 100,
+                          "cpu_quota_milli": 1500, "memory_high_bytes": 3221225472_u64,
+                          "memory_max_bytes": 4294967296_u64, "memlock_bytes": 0, "tasks_max": 512,
+                          "nofile_max": 65536, "io_weight": 50}})
+    }
+
+    /// S1.4 (a): `install_unit` reads to the typed drop-in and writes back the same JSON (the oracle is the
+    /// hand-written JSON, not `to_json`); without the optional members it reads too and writes none back.
+    #[test]
+    fn s14a_install_unit_round_trips_through_parse() {
+        let mut bare = install_unit();
+        let o = bare["dropin"].as_object_mut().unwrap();
+        o.remove("allowed_cpus");
+        o.remove("cpu_quota_milli");
+        for action in [install_unit(), bare] {
+            let d = with_action(action.clone());
+            let r = parse(&d).unwrap();
+            assert_eq!(r.action.verb(), "install_unit");
+            let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+            assert_eq!(wire, d, "{action}");
+            assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        }
+        let HelperAction::InstallUnit { unit, dropin } =
+            parse(&with_action(install_unit())).unwrap().action
+        else {
+            panic!("not install_unit");
+        };
+        assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.service");
+        assert_eq!(dropin.allowed_cpus.unwrap().cpus(), [5, 6, 8]);
+        assert_eq!(
+            (dropin.memory_max_bytes, dropin.cpu_quota_milli),
+            (4_294_967_296, Some(1500))
+        );
+    }
+
+    /// S1.4 (a) DENY: no path or file text, no unit outside the grammar or other than a `.service`, no value a preset
+    /// refuses, no `null`, no unit-text half, no unknown member.
+    #[test]
+    fn s14a_install_unit_refuses_every_other_shape() {
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        for (k, bad) in [
+            ("unit", json!("nv-stx-provider@cp-023.socket")),
+            ("unit", json!("sshd.service")),
+            ("unit", json!("nv-stx-x/../y.service")),
+            ("unit", json!("nvstx-dev.slice")),
+            ("artifact", json!(format!("sha256:{}", "ab".repeat(32)))),
+            (
+                "path",
+                json!("/etc/systemd/system/x.d/50-nv-stx-preset.conf"),
+            ),
+            ("text", json!("[Service]\nUser=root\n")),
+        ] {
+            let mut a = install_unit();
+            a[k] = bad;
+            cases.push(a);
+        }
+        for (k, bad) in [
+            ("preset", json!("dev-combined")),
+            ("preset", json!("../x@1")),
+            ("allowed_cpus", json!("6-5")),
+            ("allowed_cpus", json!("0-4096")),
+            ("allowed_cpus", json!("")),
+            ("allowed_cpus", json!(null)),
+            ("cpu_quota_milli", json!(0)),
+            ("cpu_quota_milli", json!(null)),
+            ("cpu_weight", json!(0)),
+            ("io_weight", json!(10_001)),
+            ("memory_max_bytes", json!(0)),
+            ("memory_high_bytes", json!(4294967297_u64)),
+            ("memory_max_bytes", json!(MAX_GENERATION + 1)),
+            ("tasks_max", json!(0)),
+            ("nofile_max", json!(0)),
+            ("memlock_bytes", json!(-1)),
+            ("memlock_bytes", json!("0")),
+            ("text", json!("[Service]\nUser=root\n")),
+            ("hugepages_2m", json!(0)),
+        ] {
+            let mut a = install_unit();
+            a["dropin"][k] = bad;
+            cases.push(a);
+        }
+        let mut a = install_unit();
+        a.as_object_mut().unwrap().remove("dropin");
+        cases.push(a);
+        let mut a = install_unit();
+        a["dropin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_max_bytes");
+        cases.push(a);
+        for (i, c) in cases.iter().enumerate() {
+            assert!(
+                parse(&with_action(c.clone())).is_err(),
+                "case {i} was accepted: {c}"
+            );
+        }
+        // PRESERVE: the unchanged fixture still reads
+        assert!(parse(&with_action(install_unit())).is_ok());
     }
 
     #[test]
