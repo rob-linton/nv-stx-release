@@ -101,32 +101,44 @@ impl SourceBytes for MemorySource {
 /// The length of a `HandleRef`, a handle as it travels on `nvwk/1` (S3.2; `worker.proto` `DescribeArgs`).
 pub const HANDLE_REF_LEN: usize = 17;
 
-/// A Source handle's kind byte in a `HandleRef` (the only kind issued to a worker so far).
+/// A Source handle's kind byte in a `HandleRef`.
 const REF_KIND_SOURCE: u8 = 1;
+/// A Job handle's kind byte in a `HandleRef` (S3.4: `CommittedInput.job_handle`, `HeartbeatArgs`, `CheckpointArgs`).
+const REF_KIND_JOB: u8 = 3;
 
-/// The `HandleRef` of a Source handle `h` issued by the session tagged `session_tag`: kind (1) | slot (u32 BE) |
-/// generation (u32 BE) | session tag (u64 BE). Opaque to the worker: no address, MR or rkey (INV-EXT-32).
+/// The kind byte a handle of `kind` travels with; `None` for a kind never issued to a worker.
+fn ref_kind(kind: HandleKind) -> Option<u8> {
+    match kind {
+        HandleKind::Source => Some(REF_KIND_SOURCE),
+        HandleKind::Job => Some(REF_KIND_JOB),
+        HandleKind::Output | HandleKind::Task => None,
+    }
+}
+
+/// The `HandleRef` of a Source or Job handle `h` issued by the session tagged `session_tag`: kind (1 source, 3 job) |
+/// slot (u32 BE) | generation (u32 BE) | session tag (u64 BE). Opaque to the worker: no address, MR or rkey
+/// (INV-EXT-32). A kind never issued to a worker travels as kind 0, which names nothing.
 pub fn handle_ref(h: Handle, session_tag: u64) -> [u8; HANDLE_REF_LEN] {
     let mut r = [0u8; HANDLE_REF_LEN];
-    r[0] = REF_KIND_SOURCE;
+    r[0] = ref_kind(h.kind).unwrap_or(0);
     r[1..5].copy_from_slice(&h.slot.to_be_bytes());
     r[5..9].copy_from_slice(&h.generation.to_be_bytes());
     r[9..17].copy_from_slice(&session_tag.to_be_bytes());
     r
 }
 
-/// The Source handle a `HandleRef` names in the session tagged `session_tag`; `None` for any other length, kind or
-/// session tag (a handle of another session never names anything here). The result still has to resolve
-/// ([`HandleTable::resolve`]).
-pub fn parse_handle_ref(bytes: &[u8], session_tag: u64) -> Option<Handle> {
+/// The handle of kind `kind` a `HandleRef` names in the session tagged `session_tag`; `None` for any other length,
+/// kind byte or session tag (a handle of another session never names anything here, and a Source handle never names
+/// a Job handle or the reverse). The result still has to resolve ([`HandleTable::resolve`]).
+pub fn parse_handle_ref(bytes: &[u8], kind: HandleKind, session_tag: u64) -> Option<Handle> {
     let r: &[u8; HANDLE_REF_LEN] = bytes.try_into().ok()?;
     let word = |a: usize| u32::from_be_bytes([r[a], r[a + 1], r[a + 2], r[a + 3]]);
     let mut tag = [0u8; 8];
     tag.copy_from_slice(&r[9..17]);
-    (r[0] == REF_KIND_SOURCE && u64::from_be_bytes(tag) == session_tag).then(|| Handle {
+    (Some(r[0]) == ref_kind(kind) && u64::from_be_bytes(tag) == session_tag).then(|| Handle {
         slot: word(1),
         generation: word(5),
-        kind: HandleKind::Source,
+        kind,
     })
 }
 

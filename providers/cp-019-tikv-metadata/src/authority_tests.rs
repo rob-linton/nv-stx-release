@@ -1531,3 +1531,93 @@ fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_boun
         md::MD_BOUND_EXCEEDED
     );
 }
+
+/// S4.2 task 4 slice 1 (SEAM-03 §3.15): `Guard::RecordLive` admits a reuse pin only against a live entry at the
+/// writer's generation; every other entry is the conflict a writer answers with a fresh record.
+#[test]
+fn record_live_admits_only_a_live_entry_at_its_generation() {
+    let mut e = directory_entry(0x61);
+    e.protection_state = ProtectionState::Protected as i32;
+    e.live_generation = 7;
+    // ALLOW: Protected at the expected generation
+    record_live(Some(&e), 7).unwrap();
+    // DENY (XO ruling 13 Nov, SEAM-03 L1734): UnderProtected, below its target protection, even at the generation
+    e.protection_state = ProtectionState::UnderProtected as i32;
+    assert_eq!(
+        code(&record_live(Some(&e), 7).unwrap_err()),
+        md::MD_CONFLICT
+    );
+    e.protection_state = ProtectionState::Protected as i32;
+    // DENY: another generation (retired or flipped since the writer read it), and no entry at all
+    assert_eq!(
+        code(&record_live(Some(&e), 6).unwrap_err()),
+        md::MD_CONFLICT
+    );
+    assert_eq!(
+        code(&record_live(Some(&e), 8).unwrap_err()),
+        md::MD_CONFLICT
+    );
+    assert_eq!(code(&record_live(None, 7).unwrap_err()), md::MD_CONFLICT);
+    // DENY: not yet published, or being reclaimed, even at the expected generation
+    for s in [
+        ProtectionState::Staged,
+        ProtectionState::Retiring,
+        ProtectionState::Retired,
+    ] {
+        e.protection_state = s as i32;
+        assert_eq!(
+            code(&record_live(Some(&e), 7).unwrap_err()),
+            md::MD_CONFLICT,
+            "{s:?}"
+        );
+    }
+    // a state this build does not know is malformed, never admitted
+    for c in [0, 99] {
+        e.protection_state = c;
+        assert_eq!(
+            code(&record_live(Some(&e), 7).unwrap_err()),
+            md::MD_VALUE_MALFORMED
+        );
+    }
+}
+
+/// The RecordOwner `0x2B` row names the group the entry lives in (D37 K2); a malformed bucket or key is refused.
+#[test]
+fn record_entry_key_is_the_owners_group() {
+    use nv_stx_metadata::records::record_directory::RecordOwner;
+    let record = RecordId::from_bytes([0x61; 16]).unwrap();
+    let owner = RecordOwner {
+        record_id: vec![0x61; 16],
+        bucket_id: vec![0x42; 16],
+        key: b"photos/1.jpg".to_vec(),
+        generation: vec![0x47; 16],
+        staging_lease: vec![0x4C; 16],
+    };
+    assert_eq!(
+        record_entry_key(&owner, record).unwrap(),
+        RecordDirectoryKey {
+            bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(b"photos/1.jpg").unwrap(),
+            record,
+        }
+    );
+    for bad in [
+        RecordOwner {
+            bucket_id: vec![0; 16],
+            ..owner.clone()
+        },
+        RecordOwner {
+            bucket_id: vec![0x42; 15],
+            ..owner.clone()
+        },
+        RecordOwner {
+            key: Vec::new(),
+            ..owner.clone()
+        },
+    ] {
+        assert_eq!(
+            code(&record_entry_key(&bad, record).unwrap_err()),
+            md::MD_VALUE_MALFORMED
+        );
+    }
+}
