@@ -571,7 +571,7 @@ pub(crate) fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
         SocketAddr::V6(_) => AddressFamily::INET6,
     };
     let fd = socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
-    // SEAM-12 §3.4 step 7: SO_REUSEADDR for TCP only; no SO_REUSEPORT, no IP_FREEBIND
+    // SO_REUSEADDR for TCP only; no SO_REUSEPORT, no IP_FREEBIND (SEAM-12 §3.4 step 7)
     rustix::net::sockopt::set_socket_reuseaddr(&fd, true)?;
     rbind(&fd, &addr)?;
     listen(&fd, BACKLOG)?;
@@ -740,7 +740,7 @@ fn accept_loop(
                 continue;
             }
         };
-        // SEAM-12 §3.7 service-mtls: over a budget, closed at once with no byte
+        // over a service-mtls budget (SEAM-12 §3.7): closed at once with no byte
         let Some(guard) = gate.connection(peer.ip()) else {
             drop(tcp);
             tracing::warn!("storage.rpc connection closed: connection budget (service-mtls)");

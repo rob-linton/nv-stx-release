@@ -2574,7 +2574,7 @@ fn handshake<S: Wire>(
         return None;
     };
     // SEAM-14 INV-AUZ-42: the key is derived before the ack is sent; a refused lb share is never a Ready session
-    // SEAM-14 §3.15: over mTLS the key is the TLS exporter under EXPORTER-nv-stx-capability-v1 with context
+    // over mTLS the key (SEAM-14 §3.15) is the TLS exporter under EXPORTER-nv-stx-capability-v1 with context
     // initiator_nonce ‖ acceptor_nonce, never the peer-binding exporter
     let derived = match (share, &mtls) {
         (Some(share), None) => SessionCapKey::derive_uds(
@@ -2648,7 +2648,7 @@ fn handshake<S: Wire>(
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
             trust_bundle_generation: ident.bundle_generation,
-            // SEAM-08 §3.6: an mTLS HELLO carries neither; TLS proved the chain and the exporter gives the key
+            // an mTLS HELLO carries neither (SEAM-08 §3.6); TLS proved the chain and the exporter gives the key
             service_cert_chain: if mtls.is_some() {
                 Vec::new()
             } else {
