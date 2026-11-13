@@ -1,4 +1,4 @@
-//! S3.5 slice 2 (SEAM-16 §3.17, WP-D2-05): the DerivedArtifact `0x17` body v1 (`schema_id` 0x032F), a derived output's
+//! S3.5 slice 2 (SEAM-16 §3.17, WP-D2-05): the DerivedArtifact `0x17` body v1 (`schema_id` 0x0335), a derived output's
 //! lineage record.
 //!
 //! - Golden: `schemas/records/md/fixtures/derived-artifact-bodies/v1/` is laid by `tools/fixture-ref/md_bodies.py`,
@@ -135,8 +135,8 @@ fn s35_derived_artifact_bodies_golden() {
             other => panic!("{}: expected MD_VALUE_MALFORMED, got {other:?}", f.name),
         }
     }
-    assert_eq!(DERIVED_ARTIFACT_SCHEMA_ID, 0x032F);
-    assert_eq!(<DerivedArtifact as Body>::SCHEMA_ID, 0x032F);
+    assert_eq!(DERIVED_ARTIFACT_SCHEMA_ID, 0x0335);
+    assert_eq!(<DerivedArtifact as Body>::SCHEMA_ID, 0x0335);
 }
 
 /// The writer refuses every body the reader refuses, including the bounds the oracle states but does not commit.

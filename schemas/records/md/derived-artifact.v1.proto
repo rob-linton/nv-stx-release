@@ -2,7 +2,7 @@
 // x-nv-stx-seam-version: 1.0
 //
 // SEAM-03 §3.6 record body for SEAM-16 §3.17 `LineageRecord` (M1 subset; S3.5 slice 2, WP-D2-05): DerivedArtifact
-// `0x17` (`schema_id` 0x032F, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by
+// `0x17` (`schema_id` 0x0335, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by
 // `(bucket_id:id128, key:esc, generation:id128, artifact_id:id128)`: the derived output version's own object and
 // generation, and the DerivedArtifactId its ObjectVersion field 24 `lineage_ref` names. The row is written in the
 // output's publication transaction and removed in every transaction that removes that version (versioned DELETE,
@@ -20,7 +20,7 @@ message SourceDependency {
   bytes generation = 3;           // InternalGenerationId, 16 B, never all-zero
 }
 
-// 0x032F, family 0x17.
+// 0x0335, family 0x17.
 message DerivedArtifact {
   bytes artifact_id = 1;          // DerivedArtifactId (SEAM-02 0x0047), 16 B, never all-zero; equal to the key's
   repeated SourceDependency sources = 2; // 1..=64, strictly ascending by (bucket_id, key, generation) bytes (sorted

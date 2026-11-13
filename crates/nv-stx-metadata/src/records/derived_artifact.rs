@@ -1,4 +1,4 @@
-//! SEAM-03 §3.6 / SEAM-16 §3.17 (S3.5 slice 2, WP-D2-05): the DerivedArtifact `0x17` body v1 (`schema_id` 0x032F, a
+//! SEAM-03 §3.6 / SEAM-16 §3.17 (S3.5 slice 2, WP-D2-05): the DerivedArtifact `0x17` body v1 (`schema_id` 0x0335, a
 //! pilot allocation in MD's `0x03xx` range), the hand-written prost mirror of
 //! `schemas/records/md/derived-artifact.v1.proto`: the lineage record of one derived output, the M1 subset of SEAM-16's
 //! `LineageRecord`.
@@ -29,8 +29,9 @@
 use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
-/// `schema_id` of the DerivedArtifact body (pilot allocation, S3.5 slice 2).
-pub const DERIVED_ARTIFACT_SCHEMA_ID: u16 = 0x032F;
+/// `schema_id` of the DerivedArtifact body (pilot allocation, S3.5 slice 2; 0x0335, moved off 0x032F, which #2275's
+/// ClusterSession holds: SEAM-03 co-owner ruling, 13 November 2026).
+pub const DERIVED_ARTIFACT_SCHEMA_ID: u16 = 0x0335;
 /// `schema_version` of the DerivedArtifact body.
 pub const DERIVED_ARTIFACT_SCHEMA_VERSION: u16 = 1;
 /// SEAM-16 §3.17: a lineage record names at most 64 sources.

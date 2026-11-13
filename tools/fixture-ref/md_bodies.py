@@ -27,7 +27,7 @@ delete marker carrying it are MD_VALUE_MALFORMED.
 S3.5 slice 2: ObjectVersion field 24, `lineage_ref`, is either absent (an ordinary version, omitted per proto3) or
 exactly 16 non-zero bytes (a DerivedArtifactId), and only on kind OBJECT; 15 bytes, 16 zero bytes and a delete marker
 carrying it are MD_VALUE_MALFORMED. The same script lays the DerivedArtifact 0x17 body (`derived-artifact.v1.proto`,
-schema 0x032F) into schemas/records/md/fixtures/derived-artifact-bodies/v1/: positives, negatives (one rule each) and
+schema 0x0335) into schemas/records/md/fixtures/derived-artifact-bodies/v1/: positives, negatives (one rule each) and
 the max row (64 sources whose keys fill the 60 KiB key bound).
 """
 import os
@@ -322,7 +322,7 @@ BAD = {
 }
 
 
-# ---- DerivedArtifact 0x17 (derived-artifact.v1.proto, schema 0x032F; S3.5 slice 2) ----
+# ---- DerivedArtifact 0x17 (derived-artifact.v1.proto, schema 0x0335; S3.5 slice 2) ----
 
 DA_MAX_SOURCES, DA_MAX_KEY_BYTES, DA_KEY_MAX = 64, 60 * 1024, 1024
 MAX_VALUE_LEN, VALUE_OVERHEAD = 64 * 1024, 66  # SEAM-03 §3.5: 54 fixed header bytes + ext_len 4 + body_len 4 + CRC 4
