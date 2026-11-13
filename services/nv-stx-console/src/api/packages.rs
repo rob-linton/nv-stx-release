@@ -1252,6 +1252,160 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    const PRODUCTION_POLICY: &str =
+        include_str!("../../../../packaging/trust/production.trust-policy.json");
+
+    /// A production console whose store holds `policy` (fresh for a year from now: the fixture's freshness is moved
+    /// so the test does not expire with the committed timestamp; the console never checks it against an envelope yet).
+    fn production_console(tag: &str, policy: &str) -> (std::path::PathBuf, Arc<Console>) {
+        let d = crate::store::tests::scratch(tag);
+        crate::init_with_role(
+            &d,
+            "root-admin",
+            b"correct horse battery staple",
+            nv_stx_auth::local::PasswordPolicy::FLOOR,
+            crate::store::ROLE_PRODUCTION,
+        )
+        .unwrap();
+        let (c, _, _) = crate::prepare_serving(
+            &d,
+            "127.0.0.1:0".parse().unwrap(),
+            Some("localhost"),
+            nv_stx_auth::local::PasswordPolicy::FLOOR,
+        )
+        .unwrap();
+        let mut p = nv_stx_package::trust::TrustPolicy::from_json(policy.as_bytes()).unwrap();
+        let now = c.wall_ms();
+        p.freshness.expires_at_s = now / 1000 + 365 * 86_400;
+        let t = StoredTrust::new(policy.as_bytes().to_vec(), p, now);
+        let audit = crate::store::AuditRecord {
+            kind: "test.trust".to_owned(),
+            at_unix_ms: now,
+            principal: None,
+            grant: None,
+            device_authorization: None,
+            node_id: None,
+            outcome: String::new(),
+            target_principal: None,
+            action: None,
+        };
+        c.store.change_trust(|_| Ok::<_, ()>((t, audit))).unwrap();
+        (d, c)
+    }
+
+    /// The reservation of `nvx` (a fixture of the production signing roots) and the reservation key nv-stxctl derives
+    /// for exactly these bytes.
+    fn reservation_and_key(nvx: &[u8]) -> (UploadReservation, String) {
+        // the reservation names the release the manifest declares, read from the container whatever its signatures
+        let dir = std::env::temp_dir().join(format!("nvstx-console-upkey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        let path = dir.join("m.part");
+        fs::write(&path, nvx).unwrap();
+        let size = u64::try_from(nvx.len()).unwrap();
+        let digest =
+            super::super::import::manifest_digest(&mut File::open(&path).unwrap(), size).unwrap();
+        let mut rd = BufReader::new(File::open(&path).unwrap());
+        let pc = verify_target_independent(
+            &mut rd,
+            &PrecheckPolicy {
+                mode: AdmissionMode::Development {
+                    epoch: std::num::NonZeroU64::MIN,
+                },
+                trust: None,
+                now_unix_s: None,
+                expected_digest: Some(digest),
+                max_bytes: size,
+            },
+            &mut DiscardSink,
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let m = pc.manifest;
+        let r = UploadReservation {
+            artifact_kind: m.artifact_kind,
+            release: nv_stx_mgmt_api::package::ReleaseIdentity {
+                package_id: m.name,
+                release_id: m.release_id,
+                version: m.version,
+            },
+            expected_digest: digest,
+            total_size: size,
+            expires_in_s: None,
+        };
+        let mut stream = [0u8; 32];
+        stream.copy_from_slice(digest_of(nvx).as_ref());
+        let key = nv_stx_mgmt_api::package::reserve_idempotency_key(
+            &nv_stx_mgmt_api::package::UploadBytes {
+                digest: &r.expected_digest,
+                total_size: r.total_size,
+                stream_sha256: &stream,
+            },
+        );
+        (r, key)
+    }
+
+    fn digest_of(b: &[u8]) -> aws_lc_rs::digest::Digest {
+        digest(&SHA256, b)
+    }
+
+    /// S4.26 F1 (the XO's order, security class): the production-signed and the wrong-key builds of one release share
+    /// the artifact digest and the size, and differ only in their signatures. With nv-stxctl's keys, which bind the
+    /// stream's SHA-256:
+    /// - ALLOW: the signed upload verifies (`verified`/`verified`) and is cached;
+    /// - DENY: the wrong-key upload after it gets its own reservation and its own verdict, `DEP_SIGNER_NOT_TRUSTED` at
+    ///   step 10, never the signed session's `verified` (the digest-only key replayed it);
+    /// - the cache holds the signed bytes only, and in the other order the signed upload still verifies.
+    #[test]
+    fn a_wrong_key_build_never_replays_the_signed_upload_and_gets_its_own_verdict() {
+        let (d, c) = production_console("pkg-upkey", PRODUCTION_POLICY);
+        let (r, signed_key) = reservation_and_key(PRODUCTION_SIGNED);
+        let (r2, wrong_key) = reservation_and_key(WRONG_KEY_SIGNED);
+        assert_eq!(
+            (r.expected_digest, r.total_size),
+            (r2.expected_digest, r2.total_size),
+            "the two builds share the digest and the size"
+        );
+        assert_ne!(signed_key, wrong_key);
+
+        let s = upload_with(&c, &signed_key, &r, PRODUCTION_SIGNED);
+        assert_eq!(s.state, UploadState::Verified, "{:?}", s.failure);
+        let v = s.verification.unwrap();
+        assert_eq!(
+            (v.signature_status.as_str(), v.provenance_status.as_str()),
+            ("verified", "verified")
+        );
+
+        let w = upload_with(&c, &wrong_key, &r2, WRONG_KEY_SIGNED);
+        assert_ne!(
+            w.upload_id, s.upload_id,
+            "its own reservation, not a replay"
+        );
+        assert_eq!(w.state, UploadState::Failed);
+        let f = w.failure.unwrap();
+        assert_eq!(
+            (f.code.as_str(), f.step),
+            ("DEP_SIGNER_NOT_TRUSTED", Some(10))
+        );
+
+        let cached = c.store.read(|e: &Enrollment| e.cache.clone()).unwrap();
+        assert_eq!(cached.len(), 1);
+        let file = c.packages.cache.join(format!(
+            "{}.nvx",
+            digest_hex(&r.expected_digest.to_string()).unwrap()
+        ));
+        assert_eq!(fs::read(&file).unwrap(), PRODUCTION_SIGNED);
+        let _ = fs::remove_dir_all(&d);
+
+        // the other order: the wrong-key build first, then the signed one still verifies under its own key
+        let (d, c) = production_console("pkg-upkey-rev", PRODUCTION_POLICY);
+        let w = upload_with(&c, &wrong_key, &r2, WRONG_KEY_SIGNED);
+        assert_eq!(w.state, UploadState::Failed);
+        let s = upload_with(&c, &signed_key, &r, PRODUCTION_SIGNED);
+        assert_eq!(s.state, UploadState::Verified, "{:?}", s.failure);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// The XO's M3 of #1379: no cache entry without its file. An entry whose file is gone (as after a store
     /// outcome-unknown) is not trusted: the next upload of that digest restores the bytes and the entry.
     #[test]

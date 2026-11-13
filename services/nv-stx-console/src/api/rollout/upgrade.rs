@@ -57,7 +57,7 @@ use super::super::enroll::now_ms;
 use super::super::jobs::target_refusal;
 use super::{
     Call, CardLink, Move, RolloutState, Snapshot, WaitReason, call, card_code, code_name, failed,
-    key, snapshot, transition, view,
+    key, outcome_unknown, snapshot, transition, view,
 };
 
 /// The job action (SEAM-23 §3.18.1 `JobAction::CoreUpgrade`, snake case).
@@ -96,10 +96,6 @@ impl Console {
             .load(Ordering::SeqCst)
             .saturating_mul(1_000)
     }
-}
-
-fn outcome_unknown() -> Option<String> {
-    Some(code_name(err::ERR_OUTCOME_UNKNOWN))
 }
 
 fn op(method: HttpMethod, path: String, group: ActionGroup, key: Option<String>) -> HttpOp {

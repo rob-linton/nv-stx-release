@@ -12,13 +12,18 @@
 //! - durability: a reopened store gives the same view; a damaged record, or one whose bytes no longer parse, fails the
 //!   open.
 //! - audit: exactly one `con.trust.changed` per accepted PUT, never the policy bytes.
+//! - freshness (F3 of #2150): a changed `freshness` block needs a timestamp signed by a stored root that equals it,
+//!   at a higher sequence, and `trust_synced_at` is its `issued_at_s`. The test policies list one root, a key derived
+//!   from a fixed label ([`test_root`]), so nothing secret is involved.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_journal::frame::{self, Decoded, FLAG_BATCH_END, FLAG_BATCH_START, Frame};
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_package::trust::TrustPolicy;
 use nv_stx_types::id::PrincipalId;
 use rustls::pki_types::ServerName;
@@ -38,20 +43,92 @@ use crate::{TLS_CERT_FILE, init_with_role, prepare};
 
 const TRUST: &str = "/v1/system/trust";
 
-/// The fixture policy `policy-pre-release-empty.json` with `policy_class` and `generation` set.
+/// The key ID of the test trust root [`test_root`] that [`policy`] lists.
+pub(super) const TEST_ROOT_ID: &str = "test-trust-root-1";
+
+/// An Ed25519 key derived from the fixed `label` (a test key; nothing secret).
+fn test_key(label: &[u8]) -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&sha256(label)).unwrap()
+}
+
+/// The test trust root: [`policy`]'s one root, which signs its trust timestamps.
+pub(super) fn test_root() -> Ed25519KeyPair {
+    test_key(b"console trust test root")
+}
+
+/// A `trust-policy.v1` Ed25519 key entry for `kp` under `key_id`.
+fn ed25519_entry(key_id: &str, kp: &Ed25519KeyPair) -> serde_json::Value {
+    let pk = kp.public_key().as_ref();
+    serde_json::json!({
+        "key_id": key_id,
+        "alg": "ed25519",
+        "public_key": nv_stx_package::dsse::b64_encode(pk),
+        "fingerprint": format!("sha256:{}", hex(&sha256(pk))),
+    })
+}
+
+/// The fixture policy `policy-pre-release-empty.json` with `policy_class` and `generation` set, and the test root
+/// [`TEST_ROOT_ID`] as its one root.
 pub(super) fn policy(class: &str, generation: u64) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas/formats/fixtures/artifact/policy-pre-release-empty.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     v["policy_class"] = serde_json::json!(class);
     v["generation"] = serde_json::json!(generation);
+    v["roots"] = serde_json::json!([ed25519_entry(TEST_ROOT_ID, &test_root())]);
     serde_json::to_vec(&v).unwrap()
 }
 
+/// The `X-Nv-Stx-Trust-Timestamp` value (unpadded base64url of the DSSE envelope JSON) of a trust timestamp whose body
+/// is the policy `freshness` block `freshness`, signed as `keyid` by `sign` (over the PAE).
+pub(super) fn timestamp_by(
+    freshness: &serde_json::Value,
+    keyid: &str,
+    sign: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> String {
+    use nv_stx_package::dsse::{b64_encode, pae};
+    use nv_stx_package::trust::{TRUST_TIMESTAMP_SCHEMA, TRUST_TIMESTAMP_TYPE};
+    let mut ts = freshness.clone();
+    ts["schema"] = serde_json::json!(TRUST_TIMESTAMP_SCHEMA);
+    let body = serde_json::to_vec(&ts).unwrap();
+    let sig = sign(&pae(TRUST_TIMESTAMP_TYPE, &body));
+    let env = serde_json::json!({
+        "payloadType": TRUST_TIMESTAMP_TYPE,
+        "payload": b64_encode(&body),
+        "signatures": [{"keyid": keyid, "sig": b64_encode(&sig)}],
+    });
+    nv_stx_mgmt_api::recovery::b64url_encode(&serde_json::to_vec(&env).unwrap())
+}
+
+/// The timestamp of `body`'s own `freshness` block, signed by the test root.
+pub(super) fn timestamp_of(body: &[u8]) -> String {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+    timestamp_by(&v["freshness"], TEST_ROOT_ID, |m| {
+        test_root().sign(m).as_ref().to_vec()
+    })
+}
+
 pub(super) fn put(token: &str, if_match: Option<&str>, body: &[u8]) -> String {
+    put_with(token, if_match, None, body)
+}
+
+/// [`put`] with the trust timestamp `ts` in `X-Nv-Stx-Trust-Timestamp`.
+pub(super) fn put_ts(token: &str, if_match: Option<&str>, ts: &str, body: &[u8]) -> String {
+    put_with(token, if_match, Some(ts), body)
+}
+
+/// [`put`] of `body` with its own freshness signed by the test root.
+pub(super) fn put_signed(token: &str, if_match: Option<&str>, body: &[u8]) -> String {
+    put_ts(token, if_match, &timestamp_of(body), body)
+}
+
+fn put_with(token: &str, if_match: Option<&str>, ts: Option<&str>, body: &[u8]) -> String {
     let im = if_match.map_or_else(String::new, |m| format!("if-match: {m}\r\n"));
+    let ts = ts.map_or_else(String::new, |t| {
+        format!("x-nv-stx-trust-timestamp: {t}\r\n")
+    });
     format!(
-        "PUT {TRUST} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n{im}\
+        "PUT {TRUST} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n{im}{ts}\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
         body.len(),
         String::from_utf8_lossy(body)
@@ -202,7 +279,7 @@ fn a_read_only_administrator_is_refused_trust_and_console_admin_is_served() {
         let g = bed.ask(get(&t)).await;
         assert_eq!(g.status, 200, "{}", g.body);
         let first = policy("pre-release", 1);
-        let p = bed.ask(put(&t, Some("\"0\""), &first)).await;
+        let p = bed.ask(put_signed(&t, Some("\"0\""), &first)).await;
         assert_eq!(p.status, 200, "{}", p.body);
         assert_eq!(bed.written(), (1, 1));
         // DENY: the same session as console.read-only: GET and PUT are the action gate's refusal, nothing written
@@ -266,8 +343,8 @@ fn the_revision_is_the_generation_and_every_refusal_writes_nothing() {
         let r = bed.ask(twice).await;
         assert_eq!((r.status, code(&r.body).as_str()), (412, "ERR_REVISION_CONFLICT"));
         assert_eq!(bed.written(), (0, 0));
-        // ALLOW: the first PUT with "0" is 200 at generation 3, the stored bytes verbatim
-        let r = bed.ask(put(&t, Some("\"0\""), &p1)).await;
+        // ALLOW: the first PUT with "0" (and its timestamp) is 200 at generation 3, the stored bytes verbatim
+        let r = bed.ask(put_signed(&t, Some("\"0\""), &p1)).await;
         assert_eq!(r.status, 200, "{}", r.body);
         assert_eq!(r.etag(), Some("\"3\""));
         let v = val(&r.body);
@@ -323,14 +400,18 @@ fn a_production_console_refuses_the_fixture_class_and_a_pdk_console_takes_it() {
         assert_eq!(prod.written(), (0, 0));
         // ALLOW on production: pre-release
         let r = prod
-            .ask(put(&prod.token, Some("\"0\""), &policy("pre-release", 1)))
+            .ask(put_signed(
+                &prod.token,
+                Some("\"0\""),
+                &policy("pre-release", 1),
+            ))
             .await;
         assert_eq!(r.status, 200, "{}", r.body);
         prod.end();
         // ALLOW on pdk: fixture
         let pdk = Bed::new("trust-pdk", ROLE_PDK).await;
         let r = pdk
-            .ask(put(&pdk.token, Some("\"0\""), &policy("fixture", 1)))
+            .ask(put_signed(&pdk.token, Some("\"0\""), &policy("fixture", 1)))
             .await;
         assert_eq!(r.status, 200, "{}", r.body);
         assert_eq!(val(&r.body)["policy_class"], "fixture");
@@ -362,7 +443,11 @@ fn an_invalid_policy_is_the_field_problem_policy_and_writes_nothing() {
         assert_eq!(bed.written(), (0, 0));
         // ALLOW: the valid policy beside them
         let r = bed
-            .ask(put(&bed.token, Some("\"0\""), &policy("pre-release", 1)))
+            .ask(put_signed(
+                &bed.token,
+                Some("\"0\""),
+                &policy("pre-release", 1),
+            ))
             .await;
         assert_eq!(r.status, 200, "{}", r.body);
         bed.end();
@@ -374,7 +459,12 @@ fn each_accepted_put_writes_one_trust_audit_record_without_the_policy() {
     rt().block_on(async {
         let bed = Bed::new("trust-audit", ROLE_PRODUCTION).await;
         let (p1, p2) = (policy("pre-release", 1), policy("pre-release", 2));
-        assert_eq!(bed.ask(put(&bed.token, Some("\"0\""), &p1)).await.status, 200);
+        assert_eq!(
+            bed.ask(put_signed(&bed.token, Some("\"0\""), &p1))
+                .await
+                .status,
+            200
+        );
         // a refused PUT adds no record
         assert_eq!(bed.ask(put(&bed.token, Some("\"0\""), &p2)).await.status, 412);
         assert_eq!(bed.ask(put(&bed.token, Some("\"1\""), &p2)).await.status, 200);
@@ -443,7 +533,7 @@ fn a_reopened_store_keeps_the_policy_and_a_damaged_record_fails_the_open() {
     rt().block_on(async {
         let bed = Bed::new("trust-durable", ROLE_PRODUCTION).await;
         let p = policy("pre-release", 5);
-        let r = bed.ask(put(&bed.token, Some("\"0\""), &p)).await;
+        let r = bed.ask(put_signed(&bed.token, Some("\"0\""), &p)).await;
         assert_eq!(r.status, 200, "{}", r.body);
         let before = bed.console.store().trust().unwrap().unwrap();
         let dir = bed.dir.clone();
@@ -549,4 +639,285 @@ fn freshness_is_the_earlier_of_the_age_bound_and_the_policy_expiry() {
     assert_eq!(f.stale_after_ms, expiry_ms);
     assert!(!freshness(&t, expiry_ms).fresh);
     assert!(!freshness(&t, expiry_ms + 1).fresh);
+}
+
+/// The fixture policy's `freshness.issued_at_s`.
+const FIXTURE_ISSUED_AT_S: u64 = 1_793_487_600;
+
+/// [`policy`] (`pre-release`) at `generation` with its `freshness` block changed by `edit`.
+fn with_freshness(generation: u64, edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&policy("pre-release", generation)).unwrap();
+    edit(&mut v["freshness"]);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// The `freshness` block of `body`.
+fn freshness_of(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice::<serde_json::Value>(body).unwrap()["freshness"].clone()
+}
+
+/// A revoked artifact digest for the edits.
+fn revoked() -> String {
+    format!("sha256:{}", "ab".repeat(32))
+}
+
+/// The view's `trust_synced_at` for a timestamp issued at `issued_at_s`.
+fn synced_at(issued_at_s: u64) -> serde_json::Value {
+    serde_json::to_value(Rfc3339Millis::from_unix_millis(issued_at_s * 1000).unwrap()).unwrap()
+}
+
+/// A production console with generation 1 of [`policy`] stored through a signed PUT.
+async fn stored(tag: &str) -> Bed {
+    let bed = Bed::new(tag, ROLE_PRODUCTION).await;
+    let r = bed
+        .ask(put_signed(
+            &bed.token,
+            Some("\"0\""),
+            &policy("pre-release", 1),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(bed.written(), (1, 1));
+    bed
+}
+
+/// Asserts `r` is the field problem `freshness`, and that the stored policy is still generation 1 on a GET.
+async fn refused_freshness(bed: &Bed, r: &Got) {
+    assert_eq!(
+        (r.status, code(&r.body).as_str()),
+        (422, "MGT_FIELD_INVALID"),
+        "{}",
+        r.body
+    );
+    assert_eq!(field(&r.body), "freshness");
+    assert_eq!(bed.written(), (1, 1), "nothing written");
+    let g = bed.ask(get(&bed.token)).await;
+    assert_eq!((g.status, g.etag()), (200, Some("\"1\"")));
+    assert_eq!(val(&g.body)["generation"], "1");
+}
+
+#[test]
+fn a_hand_edited_freshness_block_without_a_timestamp_is_refused() {
+    rt().block_on(async {
+        let bed = stored("trust-ts-forged").await;
+        // DENY (F3): the sequence bumped by hand and a revoked digest added, no X-Nv-Stx-Trust-Timestamp
+        let forged = with_freshness(2, |f| {
+            f["sequence"] = serde_json::json!(2);
+            f["revoked_digests"] = serde_json::json!([revoked()]);
+        });
+        let r = bed.ask(put(&bed.token, Some("\"1\""), &forged)).await;
+        refused_freshness(&bed, &r).await;
+        // the problem names the field and never echoes the block
+        assert!(!r.body.contains(&revoked()), "{}", r.body);
+        // DENY: the same with an undecodable and a repeated header
+        for ts in ["not base64url!", "eyJ9="] {
+            let r = bed
+                .ask(put_ts(&bed.token, Some("\"1\""), ts, &forged))
+                .await;
+            refused_freshness(&bed, &r).await;
+        }
+        let good = timestamp_of(&forged);
+        let twice = put_ts(&bed.token, Some("\"1\""), &good, &forged).replacen(
+            "x-nv-stx-trust-timestamp:",
+            &format!("x-nv-stx-trust-timestamp: {good}\r\nx-nv-stx-trust-timestamp:"),
+            1,
+        );
+        let r = bed.ask(twice).await;
+        refused_freshness(&bed, &r).await;
+        bed.end();
+    });
+}
+
+#[test]
+fn a_valid_timestamp_whose_body_differs_from_the_policy_freshness_is_refused() {
+    rt().block_on(async {
+        let bed = stored("trust-ts-mismatch").await;
+        let signed = with_freshness(2, |f| f["sequence"] = serde_json::json!(2));
+        // DENY: the root signed sequence 2 with no revocation; the body adds a revoked digest under it
+        let body = with_freshness(2, |f| {
+            f["sequence"] = serde_json::json!(2);
+            f["revoked_digests"] = serde_json::json!([revoked()]);
+        });
+        let r = bed
+            .ask(put_ts(
+                &bed.token,
+                Some("\"1\""),
+                &timestamp_of(&signed),
+                &body,
+            ))
+            .await;
+        refused_freshness(&bed, &r).await;
+        bed.end();
+    });
+}
+
+#[test]
+fn a_timestamp_signed_by_a_key_that_is_not_a_stored_root_is_refused() {
+    rt().block_on(async {
+        let bed = stored("trust-ts-notroot").await;
+        let other = test_key(b"console trust test, not a root");
+        // the next policy lists the other key as its root too: the STORED roots are what verifies it
+        let mut v: serde_json::Value = serde_json::from_slice(&with_freshness(2, |f| {
+            f["sequence"] = serde_json::json!(2);
+        }))
+        .unwrap();
+        v["roots"] = serde_json::json!([ed25519_entry("other-root-1", &other)]);
+        let body = serde_json::to_vec(&v).unwrap();
+        // DENY: signed by the other key, under its own key ID and under the stored root's
+        for keyid in ["other-root-1", TEST_ROOT_ID] {
+            let ts = timestamp_by(&freshness_of(&body), keyid, |m| {
+                other.sign(m).as_ref().to_vec()
+            });
+            let r = bed.ask(put_ts(&bed.token, Some("\"1\""), &ts, &body)).await;
+            refused_freshness(&bed, &r).await;
+        }
+        bed.end();
+    });
+}
+
+#[test]
+fn a_replayed_sequence_with_a_changed_freshness_is_rollback_refused() {
+    rt().block_on(async {
+        let bed = stored("trust-ts-replay").await;
+        // DENY: the stored sequence 1, re-signed by the root over a changed block
+        let body = with_freshness(2, |f| {
+            f["revoked_digests"] = serde_json::json!([revoked()]);
+        });
+        let r = bed
+            .ask(put_ts(
+                &bed.token,
+                Some("\"1\""),
+                &timestamp_of(&body),
+                &body,
+            ))
+            .await;
+        assert_eq!(
+            (r.status, code(&r.body).as_str()),
+            (403, "DEP_ROLLBACK_REFUSED"),
+            "{}",
+            r.body
+        );
+        assert_eq!(bed.written(), (1, 1));
+        bed.end();
+    });
+}
+
+#[test]
+fn the_pre_release_anchor_with_its_shipped_timestamp_is_taken_and_synced_at_its_issue_time() {
+    rt().block_on(async {
+        let bed = Bed::new("trust-ts-anchor", ROLE_PRODUCTION).await;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/trust");
+        let anchor = std::fs::read(root.join("pre-release.trust-policy.json")).unwrap();
+        let envelope = std::fs::read(root.join("pre-release-trust-timestamp-1.dsse.json")).unwrap();
+        let ts = nv_stx_mgmt_api::recovery::b64url_encode(&envelope);
+        // ALLOW: the first PUT of the operator anchor with its timestamp-1 envelope
+        let r = bed
+            .ask(put_ts(&bed.token, Some("\"0\""), &ts, &anchor))
+            .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let issued = TrustPolicy::from_json(&anchor)
+            .unwrap()
+            .freshness
+            .issued_at_s;
+        assert_eq!(val(&r.body)["trust_synced_at"], synced_at(issued));
+        let t = bed.console.store().trust().unwrap().unwrap();
+        assert_eq!(t.synced_at_ms, issued * 1000);
+        assert_eq!(t.bytes, anchor);
+        bed.end();
+    });
+}
+
+#[test]
+fn a_later_timestamp_signed_by_the_stored_root_at_a_higher_sequence_is_taken() {
+    rt().block_on(async {
+        let bed = stored("trust-ts-next").await;
+        let issued = FIXTURE_ISSUED_AT_S + 86_400;
+        let next = |generation: u64, issued_at_s: u64| {
+            with_freshness(generation, |f| {
+                f["sequence"] = serde_json::json!(2);
+                f["issued_at_s"] = serde_json::json!(issued_at_s);
+                f["expires_at_s"] = serde_json::json!(issued_at_s + 86_400);
+                f["revoked_digests"] = serde_json::json!([revoked()]);
+            })
+        };
+        // DENY: a timestamp issued far beyond this console's clock (more than 300 s ahead)
+        let future = next(2, 4_000_000_000);
+        let r = bed
+            .ask(put_ts(
+                &bed.token,
+                Some("\"1\""),
+                &timestamp_of(&future),
+                &future,
+            ))
+            .await;
+        refused_freshness(&bed, &r).await;
+        // ALLOW: sequence 2, signed by the stored root, synced at its issue time
+        let body = next(2, issued);
+        let r = bed
+            .ask(put_ts(
+                &bed.token,
+                Some("\"1\""),
+                &timestamp_of(&body),
+                &body,
+            ))
+            .await;
+        assert_eq!((r.status, r.etag()), (200, Some("\"2\"")), "{}", r.body);
+        assert_eq!(val(&r.body)["trust_synced_at"], synced_at(issued));
+        assert_eq!(bed.written(), (2, 2));
+        let t = bed.console.store().trust().unwrap().unwrap();
+        assert_eq!(t.policy.freshness.sequence, 2);
+        assert_eq!(t.policy.freshness.revoked_digests.len(), 1);
+        assert_eq!(t.synced_at_ms, issued * 1000);
+        bed.end();
+    });
+}
+
+#[test]
+fn a_publisher_only_change_needs_no_timestamp_and_keeps_the_sync_time() {
+    rt().block_on(async {
+        let bed = stored("trust-ts-publisher").await;
+        let before = bed.console.store().trust().unwrap().unwrap().synced_at_ms;
+        assert_eq!(before, FIXTURE_ISSUED_AT_S * 1000);
+        let publisher = |generation: u64| {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&policy("pre-release", generation)).unwrap();
+            v["publishers"] = serde_json::json!([{
+                "publisher_id": "acme",
+                "keys": [ed25519_entry("acme-1", &test_key(b"console trust test publisher"))],
+                "allowed_kinds": ["plugin"],
+                "allowed_classes": ["processing-worker"],
+            }]);
+            serde_json::to_vec(&v).unwrap()
+        };
+        // ALLOW: a publisher added, freshness unchanged, no header
+        let r = bed.ask(put(&bed.token, Some("\"1\""), &publisher(2))).await;
+        assert_eq!((r.status, r.etag()), (200, Some("\"2\"")), "{}", r.body);
+        assert_eq!(
+            val(&r.body)["trust_synced_at"],
+            synced_at(FIXTURE_ISSUED_AT_S)
+        );
+        assert_eq!(bed.written(), (2, 2));
+        // DENY: a header sent anyway must still verify (here: signed by a key that is no root)
+        let body = publisher(3);
+        let bad = timestamp_by(&freshness_of(&body), TEST_ROOT_ID, |m| {
+            test_key(b"console trust test, not a root")
+                .sign(m)
+                .as_ref()
+                .to_vec()
+        });
+        let r = bed
+            .ask(put_ts(&bed.token, Some("\"2\""), &bad, &body))
+            .await;
+        assert_eq!(field(&r.body), "freshness", "{}", r.body);
+        assert_eq!(bed.written(), (2, 2));
+        // ALLOW: the stored timestamp sent anyway verifies, and the sync time is kept
+        let r = bed.ask(put_signed(&bed.token, Some("\"2\""), &body)).await;
+        assert_eq!((r.status, r.etag()), (200, Some("\"3\"")), "{}", r.body);
+        assert_eq!(
+            bed.console.store().trust().unwrap().unwrap().synced_at_ms,
+            before
+        );
+        bed.end();
+    });
 }

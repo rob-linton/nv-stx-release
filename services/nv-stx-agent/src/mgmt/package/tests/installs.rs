@@ -569,6 +569,68 @@ fn an_install_journals_activating_then_active() {
     assert_eq!(helper.verbs().len(), asked);
 }
 
+/// `installed_count` of `GET /v1/readiness` and `GET /v1/system/nodes/{node_id}`, in that order.
+fn installed_counts(h: &Arc<ClaimHost>, token: &str) -> (serde_json::Value, serde_json::Value) {
+    let node_path = format!("/v1/system/nodes/{}", node().to_text());
+    let [readiness, node_view] = ["/v1/readiness", node_path.as_str()].map(|path| {
+        let (s, _, b) = ask(h, request("GET", path, Some(token), "", b""));
+        assert_eq!(s, 200, "{path}: {b}");
+        json(&b)["installed_count"].clone()
+    });
+    (readiness, node_view)
+}
+
+/// S0.18 (nv-stx): readiness and the node view report the node's real installed count (SEAM-17 §3.11 "installed
+/// count"), read from the `0x8032` records, never the empty host's constant 0. The store with nothing installed is 0;
+/// DENY: a failed installation is not installed (still 0); ALLOW: after an installation reaches `active` both read 1;
+/// a second installation that replaces it on the same instance still reads 1 (an instance counts once).
+#[test]
+fn readiness_and_the_node_view_count_the_installed_providers() {
+    let d = tmp("install-count");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    assert_eq!(installed_counts(&h, &admin), (0.into(), 0.into()));
+    // DENY: the helper refuses the release, so the installation ends failed and nothing is installed
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    assert_eq!(installed_counts(&h, &admin), (0.into(), 0.into()));
+    drop(helper);
+    // ALLOW: the next create reaches active{1}
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0002",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(installed_counts(&h, &admin), (1.into(), 1.into()));
+    // a replacing installation (active{2}, a fresh installation ID) leaves one installed instance
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_create_0003",
+        &body(&provider(), "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let recs = installs(&h);
+    assert_eq!(
+        recs.iter()
+            .filter(|r| r.state == InstallationState::Active)
+            .count(),
+        2
+    );
+    assert_eq!(installed_counts(&h, &admin), (1.into(), 1.into()));
+}
+
 /// S2.2 task 5d-b-1. After `active` is journalled the agent queues exactly one `UnitControl Start` of
 /// `nv-stx-provider@cp-023.socket`: `journal_seq` is the `active` record's seq (not the `activating` one the install
 /// verbs carried), `expected_release` the installed artifact, no instance token, the installation's epoch. The run set

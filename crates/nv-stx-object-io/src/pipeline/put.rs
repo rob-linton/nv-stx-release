@@ -1644,7 +1644,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             self.write_pending(ids).await?;
         }
         self.drain_inflight().await?;
-        // SEAM-05 order (a): the chunk's earlier records and the previous link are durable (all have receipts)
+        // write order (a): the chunk's earlier records and the previous link are durable (all have receipts)
         let at = cut.saturating_sub(1);
         let index = cut.checked_div(CHUNK_WIDTH).unwrap_or(0).saturating_sub(1);
         let start = index.saturating_mul(CHUNK_WIDTH);

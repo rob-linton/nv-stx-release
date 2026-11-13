@@ -7048,6 +7048,7 @@ async fn s34_ask(
         BrokerAnswer::Page(p) => Ok(Ok(p)),
         BrokerAnswer::Refused(c) => Ok(Err(c)),
         BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
+        BrokerAnswer::Counts(_) => Err("answer: version counts answering a search".to_owned()),
     }
 }
 
