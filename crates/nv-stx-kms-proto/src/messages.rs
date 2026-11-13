@@ -1805,7 +1805,7 @@ impl LeaseGrant {
             )?;
             for item in &batch.items {
                 ensure(item.dek.len() == DEK_LEN, "material.item.dek")?;
-                // SEAM-15 INV-KEY-25, INV-KEY-14: every envelope decodes strictly and names the leased key version
+                // SEAM-15 INV-KEY-25: every envelope decodes strictly and names the leased key version (INV-KEY-14)
                 let wd = WrappedDek::from_bytes(&item.wrapped_dek_value)
                     .map_err(|_| field("material.item.wrapped_dek_value"))?;
                 ensure(

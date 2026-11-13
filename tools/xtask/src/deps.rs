@@ -705,7 +705,7 @@ pub fn check_granted_features(
             };
             let features = v.get("features");
             if m.pkg.as_deref() == Some(krate) {
-                // SEAM-15 OD-KEY-07 (b): (d) the owner never turns its granted feature on by itself
+                // SEAM-15 OD-KEY-07: ruling (b), rule (d): the owner never turns its granted feature on by itself
                 if features.and_then(|t| t.get(feat)).is_none() {
                     f.err(format!(
                         "INV-WS-57: granted-features names {key}, which {krate} does not declare"
@@ -734,7 +734,7 @@ pub fn check_granted_features(
             if granted {
                 continue;
             }
-            // SEAM-15 OD-KEY-07 (b): (a) and (c), a dependency entry, the root's workspace pin included
+            // SEAM-15 OD-KEY-07: ruling (b), rules (a) and (c): a dependency entry, the root's workspace pin included
             let in_entry = dep_tables(&v).iter().any(|t| {
                 t.as_table()
                     .is_some_and(|t| t.iter().any(|(k, d)| enables(k, d, krate, feat)))
