@@ -222,6 +222,36 @@ fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
 }
 
 #[test]
+fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-06")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let covered: Vec<&str> = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["covered"] == true)
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        covered,
+        [
+            "enable through the local privileged path after preconditions",
+            "epoch persisted across agent restart",
+            "disable reaches `ProductionIneligible`"
+        ]
+    );
+    // the remote-enable and refusal clauses stay owed until a record attempts them
+    let why = h["why"].as_str().unwrap();
+    assert!(
+        why.contains("remote enable rejected on every surface"),
+        "{why}"
+    );
+    assert!(why.contains("epoch persisted across reboot"), "{why}");
+}
+
+#[test]
 fn a_record_that_declares_a_row_the_map_does_not_link_makes_the_map_stale() {
     let d = scratch("stale");
     // declared through `qualifies`
