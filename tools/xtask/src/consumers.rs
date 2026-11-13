@@ -141,9 +141,13 @@ pub fn find(
         for p in &c.packages {
             let closure = ws.fp_closure(p);
             for d in defining.iter().filter(|d| closure.contains(*d)) {
-                because.insert(format!("{p} depends on {d}, which defines {symbol}"));
+                because.insert(if d == p {
+                    format!("{p} defines {symbol}")
+                } else {
+                    format!("{p} depends on {d}, which defines {symbol}")
+                });
             }
-            if using.contains(p) {
+            if using.contains(p) && !defining.contains(p) {
                 because.insert(format!("{p} uses {symbol}"));
             }
         }
