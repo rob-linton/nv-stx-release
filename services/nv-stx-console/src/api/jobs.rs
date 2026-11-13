@@ -7,10 +7,13 @@
 //!   "action": "stage"}` with the `stage` or `core_upgrade` action (WP-D1-02 task 6, SEAM-23 §3.19; with an optional
 //!   `"drain": bool`, default `true`) and an optional `"rollout": {"group_size": n}`, or the `install`, `update` or
 //!   `set_state` action (task 5, [`plugin_spec`]) on exactly one device and no group or role (else `ERR_UNSUPPORTED`,
-//!   nv-stx3's ruling of 10 November 2026); another action is `ERR_UNSUPPORTED`. No `action` is `stage` (a core
-//!   upgrade is always asked for by name). A `core_upgrade` of a cached artifact of another kind, or a
-//!   plugin-installation action of a cached artifact that is not a `plugin` or `provider` (a `core` above all), is
-//!   `MGT_FIELD_INVALID` with nothing recorded and nothing sent (INV-CON-31, SEAM-17 §3.14.2; [`action_for`]). A replay
+//!   nv-stx3's ruling of 10 November 2026), or (S1.10 slice 2, WP-D0-10 task 8) the `service_upgrade` action on
+//!   exactly one device and no group or role (else `ERR_UNSUPPORTED`; [`super::rollout::service_upgrade`]); another
+//!   action is `ERR_UNSUPPORTED`. No `action` is `stage` (a core upgrade is always asked for by name). A
+//!   `core_upgrade` of a cached artifact of another kind, a plugin-installation action of a cached artifact that is not
+//!   a `plugin` or `provider` (a `core` above all), or a `service_upgrade` of a cached artifact that is not a
+//!   `native-dependency`, is `MGT_FIELD_INVALID` with nothing recorded and nothing sent (INV-CON-31, SEAM-17 §3.14.2,
+//!   §3.12; [`action_for`]). A replay
 //!   by the same administrator with the same body answers the same job; another body under the key is
 //!   `ERR_IDEMPOTENCY_KEY_REUSED`.
 //! - The plugin-installation actions carry what the card's call needs, frozen in the job ([`plugin_spec`]; anything
@@ -59,8 +62,9 @@
 //! 1. **Rights.** The administrator holds `console:jobs.run` now (the router's gate and again here): else
 //!    `AUZ_DENIED`, for the whole request whatever its targets. The card is registered and neither removed nor revoked
 //!    (`CON_TARGET_INELIGIBLE`), and its binding delegates every channel group the job uses ([`job_groups`]:
-//!    `packages` to deliver a non-core artifact, `core_upgrade` for `core` and for every `core_upgrade` job,
-//!    `installations` for `install`, `update` and `set_state`; `CON_ACTION_NOT_DELEGATED`) ([`device_refusal`]). A
+//!    `packages` to deliver a non-core artifact, `core_upgrade` for `core` and for every `core_upgrade` and
+//!    `service_upgrade` job, `installations` for `install`, `update` and `set_state`; `CON_ACTION_NOT_DELEGATED`)
+//!    ([`device_refusal`]). A
 //!    refusal refuses the request with **no job recorded** and nothing sent; a resolved card that fails the card
 //!    checks is excluded instead (target resolution above).
 //! 2. **Artifact** ([`artifact_refusal`]): a cache entry for the digest (`0xC00D`), its recorded precheck `verified`
@@ -119,6 +123,8 @@ const JOB_KIND_CORE_UPGRADE: u32 = 2;
 const JOB_KIND_INSTALL: u32 = 3;
 const JOB_KIND_UPDATE: u32 = 4;
 const JOB_KIND_SET_STATE: u32 = 5;
+/// `con.job.created`'s job kind for the `service_upgrade` action (code 6, appended after `set_state`).
+const JOB_KIND_SERVICE_UPGRADE: u32 = 6;
 
 /// The `con.job.created` job kind of `action` (SEAM-18 INV-TEL-43: the record names the operation the job runs).
 fn job_kind(action: &str) -> u32 {
@@ -127,6 +133,7 @@ fn job_kind(action: &str) -> u32 {
         "install" => JOB_KIND_INSTALL,
         "update" => JOB_KIND_UPDATE,
         "set_state" => JOB_KIND_SET_STATE,
+        SERVICE_UPGRADE => JOB_KIND_SERVICE_UPGRADE,
         _ => JOB_KIND_STAGE,
     }
 }
@@ -374,17 +381,22 @@ pub(crate) fn card_verdicts(
 /// The actions this console runs (SEAM-23 §3.18.1 `JobAction`, snake case).
 const STAGE: &str = "stage";
 const CORE_UPGRADE: &str = super::rollout::upgrade::ACTION;
+const SERVICE_UPGRADE: &str = super::rollout::service_upgrade::ACTION;
 /// The artifact kinds `/plugin-installations` may reference (SEAM-17 §3.14.2).
 const INSTALLABLE_KINDS: [&str; 2] = ["plugin", "provider"];
+/// The actions that run on exactly one device and no group or role (nv-stx3's ruling of 10 November 2026 for the
+/// plugin-installation actions; the brief of S1.10 slice 2 for `service_upgrade`).
+const ONE_CARD_ACTIONS: [&str; 4] = [INSTALL, UPDATE, SET_STATE, SERVICE_UPGRADE];
 /// The longest `expected_revision` a `set_state` job takes (it travels as request key 10, the card's `If-Match`).
 const MAX_REVISION_BYTES: usize = 128;
 
 /// The action a create runs and why one is refused before anything is recorded (SEAM-23 INV-CON-31, SEAM-17
 /// INV-MGT-16): the requested `action` (absent: `stage`, as before; a core upgrade is always asked for by name)
 /// against the cached artifact's `kind` (`None` when the digest is not cached).
-/// - `core_upgrade` takes only a `core` artifact, and a plugin-installation action (`install`, `update`, `set_state`)
-///   only a `plugin` or `provider` one: `MGT_FIELD_INVALID` (SEAM-17 §3.15's refusal of a non-core `artifact_kind`,
-///   §3.14.2's of a non-installable one), checked before any other rule so the reason is the kind.
+/// - `core_upgrade` takes only a `core` artifact, a plugin-installation action (`install`, `update`, `set_state`)
+///   only a `plugin` or `provider` one, and `service_upgrade` only a `native-dependency` one: `MGT_FIELD_INVALID`
+///   (SEAM-17 §3.15's refusal of a non-core `artifact_kind`, §3.14.2's of a non-installable one, §3.12's of a kind
+///   `S/service-upgrades` does not serve), checked before any other rule so the reason is the kind.
 /// - Any other action is `ERR_UNSUPPORTED`.
 /// - `drain` belongs to `core_upgrade` only: `MGT_FIELD_INVALID` beside another action.
 pub(crate) fn action_for(
@@ -401,6 +413,15 @@ pub(crate) fn action_for(
                 return Err(mgt::MGT_FIELD_INVALID);
             }
             CORE_UPGRADE
+        }
+        Some(a) if a == SERVICE_UPGRADE => {
+            // SEAM-23 INV-CON-31: only a native dependency goes through S/service-upgrades (an uncached digest is
+            // recorded failed later, as for core_upgrade)
+            let native = super::rollout::service_upgrade::KIND.as_str();
+            if kind.is_some_and(|k| k != native) {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            SERVICE_UPGRADE
         }
         Some(a) if [INSTALL, UPDATE, SET_STATE].contains(&a) => {
             // SEAM-23 INV-CON-31: a core never goes through plugin installation (nor any non-installable kind)
@@ -507,11 +528,13 @@ fn plugin_spec(req: &CreateBody, action: &str) -> Result<PluginSpec, ErrorCode> 
 }
 
 /// Every channel group a job of `action` on an artifact of `kind` uses on the card: the kind's upload group to deliver
-/// it (`stage`, `install`, `update`; `core_upgrade` always `core_upgrade`), and `installations` for the
-/// plugin-installation actions (`set_state` delivers nothing, so that group only).
+/// it (`stage`, `install`, `update`, `service_upgrade`; `core_upgrade` always `core_upgrade`), `installations` for the
+/// plugin-installation actions (`set_state` delivers nothing, so that group only), and `core_upgrade` for the
+/// `service_upgrade` action's plan, start and read (the card's group for `S/service-upgrades`).
 pub(crate) fn job_groups(action: &str, kind: &str) -> Vec<ActionGroup> {
     match action {
         CORE_UPGRADE => vec![ActionGroup::CoreUpgrade],
+        SERVICE_UPGRADE => vec![group_of(kind), ActionGroup::CoreUpgrade],
         SET_STATE => vec![ActionGroup::Installations],
         INSTALL | UPDATE => vec![group_of(kind), ActionGroup::Installations],
         _ => vec![group_of(kind)],
@@ -1108,12 +1131,12 @@ fn build(
     };
     let one_card =
         targets.devices.len() == 1 && targets.groups.is_empty() && targets.roles.is_empty();
-    // the plugin-installation actions stay single-device (nv-stx3's ruling of 10 November 2026): a group, a role or
-    // several devices is refused with nothing recorded
-    if [INSTALL, UPDATE, SET_STATE].contains(&action) && !one_card {
+    // the plugin-installation actions stay single-device (nv-stx3's ruling of 10 November 2026), and so does
+    // service_upgrade: a group, a role or several devices is refused with nothing recorded
+    if ONE_CARD_ACTIONS.contains(&action) && !one_card {
         tracing::info!(
             f.action = action,
-            "console: plugin-installation job names more than one device; nothing recorded"
+            "console: single-device job names more than one device; nothing recorded"
         );
         return Err(Refusal::of(err::ERR_UNSUPPORTED));
     }

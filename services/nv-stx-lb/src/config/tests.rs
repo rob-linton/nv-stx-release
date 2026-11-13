@@ -170,23 +170,49 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     }
 }
 
-/// The second lb on one storage: `lbs_per_storage` sizes each lb's part of storage's 40 sessions, so every lb on it
-/// forms its whole pool; a share no exec session fits is refused at load (78), never a start storage closes at once.
+/// The second lb on one storage: `lbs_per_storage` sizes each lb's part of storage's sessions (40 on a card, 56 on a
+/// generic host), so every lb on it forms its whole pool; a share no exec session fits, or past 7, is refused at load
+/// (78), never a start storage closes at once.
 #[test]
 fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
-    // the sizing, hand-computed: (40 - 1) / share, less the 4 META-only sessions, at most 32
-    for (share, exec) in [(1, 32), (2, 15), (3, 9), (4, 5), (5, 3), (6, 2), (7, 1)] {
-        assert_eq!(exec_sessions_for(share), Some(exec), "share {share}");
-        // the start's own rule (main `meta_sessions`): a lone session carries META, so it gets no META-only ones
-        let meta = if exec > 1 { 4 } else { 0 };
-        assert!(
-            share * (exec + meta) < 40,
-            "share {share}: {share} lbs × {} sessions leave storage no slot for a re-established one",
-            exec + meta
-        );
+    // the sizing, hand-computed: (storage - 1) / share, less the 4 META-only sessions, at most the profile's pool
+    let card = [(1, 32), (2, 15), (3, 9), (4, 5), (5, 3), (6, 2), (7, 1)];
+    let generic = [(1, 48), (2, 23), (3, 14), (4, 9), (5, 7), (6, 5), (7, 3)];
+    for (storage, pool, table) in [(40, 32, card), (56, 48, generic)] {
+        for (share, exec) in table {
+            assert_eq!(
+                exec_sessions_sized(share, storage, pool),
+                Some(exec),
+                "{storage}: share {share}"
+            );
+            // the start's own rule (main `meta_sessions`): a lone session carries META, so it gets no META-only ones
+            let meta = if exec > 1 { 4 } else { 0 };
+            assert!(
+                share * (exec + meta) < storage,
+                "{storage}: share {share}: {share} lbs × {} sessions leave storage no slot for a re-established one",
+                exec + meta
+            );
+        }
+        // DENY: no exec session fits 0 lbs, and the key stops at 7 in both profiles
+        for share in [0, 8, 9, 39, 40, u32::MAX] {
+            assert_eq!(
+                exec_sessions_sized(share, storage, pool),
+                None,
+                "{storage}: share {share}"
+            );
+        }
     }
-    // DENY: no exec session fits 0 or 8 and more lbs
-    for share in [0, 8, 9, 39, 40, u32::MAX] {
+    // this build sizes as its own profile
+    let (storage, pool, table) = if GENERIC_HOST {
+        (56, 48, generic)
+    } else {
+        (40, 32, card)
+    };
+    assert_eq!((STORAGE_MAX_SESSIONS, MAX_EXEC_SESSIONS), (storage, pool));
+    for (share, exec) in table {
+        assert_eq!(exec_sessions_for(share), Some(exec), "share {share}");
+    }
+    for share in [0, 8, u32::MAX] {
         assert_eq!(exec_sessions_for(share), None, "share {share}");
     }
     // PRESERVE: absent is one lb per storage, the pool unchanged
@@ -213,7 +239,8 @@ fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
     }
     // the bed's `exec_sessions` and the share: the smaller wins
     #[cfg(feature = "bed-file-identity")]
-    for (exec_key, share, want) in [(8, 2, 8), (32, 3, 9), (1, 7, 1), (20, 1, 20)] {
+    for (exec_key, share) in [(8, 2), (32, 3), (1, 7), (20, 1)] {
+        let want = exec_key.min(exec_sessions_for(share).unwrap());
         let mut v = values(&format!("share-exec-{exec_key}-{share}"));
         v["exec_sessions"] = json!(exec_key);
         v["lbs_per_storage"] = json!(share);
@@ -1139,6 +1166,31 @@ fn the_dev_worker_table_is_absolute_paths_and_a_lower_case_digest() {
     );
 }
 
+/// S6.29-AIS-L1 option C: `put_local_preference`, in every build (this test runs in the product build, with no bed
+/// feature, and in the bed builds alike). Absent is off (the operator's "always measure first": the locality preference
+/// is unmeasured), and `true` and `false` are both accepted and carried; a value that is not a boolean is refused.
+#[test]
+fn put_local_preference_is_off_unless_the_file_turns_it_on() {
+    let c = parse_mapped(&file(values("plp-absent"), ROLE)).expect("valid");
+    assert!(!c.put_local_preference, "absent: off");
+    for on in [false, true] {
+        let mut v = values(&format!("plp-{on}"));
+        v["put_local_preference"] = json!(on);
+        assert_eq!(
+            parse_mapped(&file(v, ROLE))
+                .expect("put_local_preference")
+                .put_local_preference,
+            on
+        );
+    }
+    let mut v = values("plp-text");
+    v["put_local_preference"] = json!("on");
+    assert!(
+        parse_mapped(&file(v, ROLE)).is_err(),
+        "a non-boolean is refused"
+    );
+}
+
 /// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
 #[cfg(feature = "bed-file-identity")]
 fn producer_text() -> String {
@@ -1757,4 +1809,39 @@ fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
             assert!(!floor.exists(), "DENY: no floor file");
         }
     }
+}
+
+/// q114 (operator decision, 12 November 2026: "48 on big hosts only"): the exec pool per deployment profile. A generic
+/// host's build opens 48 exec sessions to a storage of 56; the BlueField card's stays at 32 to a storage of 40, until a
+/// card A/B (which resizes the RDMA locked-memory limit first). Both profiles are pinned in every build, and this build
+/// is pinned to its own (the `generic` feature).
+#[test]
+fn the_generic_host_profile_opens_48_exec_sessions_and_the_card_32() {
+    // generic host (x86_64 and arm64 generic builds)
+    assert_eq!(
+        (max_exec_sessions(true), storage_max_sessions(true)),
+        (48, 56)
+    );
+    assert_eq!(
+        exec_sessions_sized(1, storage_max_sessions(true), max_exec_sessions(true)),
+        Some(48)
+    );
+    // BlueField card
+    assert_eq!(
+        (max_exec_sessions(false), storage_max_sessions(false)),
+        (32, 40)
+    );
+    assert_eq!(
+        exec_sessions_sized(1, storage_max_sessions(false), max_exec_sessions(false)),
+        Some(32)
+    );
+    // this build
+    assert_eq!(GENERIC_HOST, cfg!(feature = "generic"));
+    assert_eq!(
+        MAX_EXEC_SESSIONS,
+        if cfg!(feature = "generic") { 48 } else { 32 }
+    );
+    // a product start opens the whole pool (absent lbs_per_storage: 1)
+    let c = parse_mapped(&file(values("profile-pool"), ROLE)).expect("valid");
+    assert_eq!(c.exec_sessions, MAX_EXEC_SESSIONS);
 }
