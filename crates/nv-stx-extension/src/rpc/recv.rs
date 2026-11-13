@@ -307,6 +307,37 @@ pub fn read_describe_args(body: &[u8]) -> R<DescribeArgsView<'_>> {
     Ok(v)
 }
 
+/// The args of host methods 0x0009 `heartbeat` (`HeartbeatArgs`) and 0x0008 `checkpoint` (`CheckpointArgs`), read in
+/// place from a `HOST_CALL`'s `args` (S3.4). Both carry the Job `HandleRef` as field 1; `CheckpointArgs` adds the
+/// progress as field 2 (a heartbeat ignores it, as any unknown field).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobArgsView<'a> {
+    /// Field 1, the Job `HandleRef`, borrowed.
+    pub job_handle: &'a [u8],
+    /// Field 2 (`CheckpointArgs` only), the progress, borrowed.
+    pub progress: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `HeartbeatArgs` or `CheckpointArgs` body.
+pub fn read_job_args(body: &[u8]) -> R<JobArgsView<'_>> {
+    let mut v = JobArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.job_handle = c.bytes(wt)?,
+            2 => v.progress = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
 /// The args of host method 0x0006 `state_get` (`StateGetArgs`), read in place from a `HOST_CALL`'s `args` (WP-D2-02
 /// slice 5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

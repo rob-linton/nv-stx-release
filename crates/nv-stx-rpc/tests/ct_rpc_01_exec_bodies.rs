@@ -181,6 +181,12 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                 TargetKind::IdentityMapping,
                 &COMMIT,
             )),
+            // S4.7 (WP-D3-07): unary likewise
+            "completed-folder" => verdict(ex::validate_completed(
+                &round(name, &bytes),
+                TargetKind::FolderSecurity,
+                &COMMIT,
+            )),
             "reconcile-fence" => verdict(ex::validate_reconcile_result(&round(name, &bytes), true)),
             "reconcile-nofence" => {
                 verdict(ex::validate_reconcile_result(&round(name, &bytes), false))
@@ -228,8 +234,9 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         assert_eq!(got, want, "{name}");
         *seen.entry(message.to_owned()).or_default() += 1;
     }
-    // 19 before S1.14 task 3 added completed-principal; 20 before S4.7 added completed-identity
-    assert_eq!(seen.len(), 21, "{seen:?}");
+    // 19 before S1.14 task 3 added completed-principal; 20 before S4.7 added completed-identity; 21 before S4.7's
+    // WP-D3-07 added completed-folder
+    assert_eq!(seen.len(), 22, "{seen:?}");
     // §3.28: the shared encoder writes exactly the reference's MAC input, and signing reproduces the reference's tag.
     let p = signed_ok.expect("permit-signed-ok");
     assert_eq!(
@@ -284,9 +291,11 @@ fn ct_rpc_02_exec_bodies_truncated() {
             "accepted-put" | "accepted-read" => truncations::<px::Accepted>(name, &bytes),
             "event" => truncations::<px::StreamEvent>(name, &bytes),
             "permit" | "permit-binding" => truncations::<px::FinalValidationPermit>(name, &bytes),
-            "completed-put" | "completed-read" | "completed-principal" | "completed-identity" => {
-                truncations::<px::Completed>(name, &bytes)
-            }
+            "completed-put"
+            | "completed-read"
+            | "completed-principal"
+            | "completed-identity"
+            | "completed-folder" => truncations::<px::Completed>(name, &bytes),
             "reconcile-fence" | "reconcile-nofence" => {
                 truncations::<px::ReconcileResult>(name, &bytes)
             }
@@ -300,9 +309,9 @@ fn ct_rpc_02_exec_bodies_truncated() {
     // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
     // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases;
     // 120 before S4.7's thirteen identity-mapping cases; 133 before S4.6 Object Lock slice 2's five bucket-target
-    // cases (BucketTarget.object_lock_enabled, tag 8)
+    // cases (BucketTarget.object_lock_enabled, tag 8); 138 before S4.7 WP-D3-07's twelve folder-security cases
     assert_eq!(
-        n, 138,
+        n, 150,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -480,6 +489,17 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "IdentityMappingEntry", "valid_until_ms", 5),
     ("exec", "IdentityMappingEntry", "admin", 6),
     ("exec", "IdentityMappingEntry", "generation", 7),
+    // S4.7 WP-D3-07 (pilot): Put/Get/DeleteFolderSecurity
+    ("exec", "TargetIdentity", "folder_security", 13),
+    ("exec", "FolderSecurityTarget", "op", 1),
+    ("exec", "FolderSecurityTarget", "bucket", 2),
+    ("exec", "FolderSecurityTarget", "prefix", 3),
+    ("exec", "FolderSecurityTarget", "descriptor", 4),
+    ("exec", "Outcome", "folder_security", 11),
+    ("exec", "FolderSecurityDone", "descriptor", 1),
+    ("exec", "FolderSecurityDone", "descriptor_generation", 2),
+    ("exec", "FolderSecurityDone", "guard_generation", 3),
+    ("exec", "FolderSecurityDone", "commit_id", 4),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),

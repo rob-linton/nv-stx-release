@@ -137,6 +137,13 @@ pub struct Job {
     /// transaction; empty until then. A job that carries one never publishes again (MKT §10 L499).
     #[prost(bytes = "vec", tag = "19")]
     pub output_generation: Vec<u8>,
+    /// (WP-D2-04 S3.4 slice 4, CT-EXT-34) The PluginBindingId the job delivers for, 16 B, or empty on a feed with no
+    /// PluginBinding record.
+    #[prost(bytes = "vec", tag = "20")]
+    pub binding_id: Vec<u8>,
+    /// (Slice 4) The binding generation the job runs under, at least 1; 0 exactly when `binding_id` is empty.
+    #[prost(uint64, tag = "21")]
+    pub binding_generation: u64,
 }
 
 impl Job {
@@ -198,6 +205,14 @@ impl Body for Job {
             &self.output_generation,
             "job output_generation is not a 16-byte non-zero id",
         )?;
+        // slice 4: a binding comes with its generation (>= 1), and only then
+        opt_id(
+            &self.binding_id,
+            "job binding_id is not a 16-byte non-zero id",
+        )?;
+        if self.binding_id.is_empty() != (self.binding_generation == 0) {
+            return Err(bad("job binding_id and binding_generation disagree"));
+        }
         opt_id(
             &self.input_commit_id,
             "job input_commit_id is not a 16-byte non-zero id",
@@ -264,6 +279,8 @@ mod tests {
             exhausted: false,
             replays: 0,
             output_generation: Vec::new(),
+            binding_id: Vec::new(),
+            binding_generation: 0,
         }
     }
 
@@ -279,7 +296,19 @@ mod tests {
             decode_body::<Job>(&encode_body(&out).unwrap()).unwrap(),
             out
         );
-        let breaks: [fn(&mut Job); 14] = [
+        // S3.4 slice 4: a job on a binding round-trips with its generation
+        let mut bound = leased();
+        bound.binding_id = vec![0xB1; 16];
+        bound.binding_generation = 3;
+        assert_eq!(
+            decode_body::<Job>(&encode_body(&bound).unwrap()).unwrap(),
+            bound
+        );
+        let breaks: [fn(&mut Job); 18] = [
+            |j| j.binding_id = vec![0xB1; 16],
+            |j| j.binding_generation = 1,
+            |j| j.binding_id = vec![0xB1; 15],
+            |j| j.binding_id = vec![0; 16],
             |j| j.output_generation = vec![0x6E; 15],
             |j| j.output_generation = vec![0; 16],
             |j| j.idempotency_key = vec![1; 31],

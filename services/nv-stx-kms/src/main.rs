@@ -6,7 +6,7 @@
 //! Subcommands:
 //! - WP-D3-14: `serve`, the colocated development KMS answering `AcquireLease` on `kms.local` ([`serve`]); decision
 //!   only, over the SEAM-22 state store `kms-feasibility genesis` created, every grant recorded in the store
-//!   ([`session`]). It starts unsealed with k officer shares read from descriptors (`--share-fd`), or sealed
+//!   ([`session`]); every `HELLO`'s SEAM-13 service decision is verified ([`client_admission`]). It starts unsealed with k officer shares read from descriptors (`--share-fd`), or sealed
 //!   (`--config`, or no `--share-fd`): `READY=1` then means bound and checked, never unsealed, every key operation is
 //!   refused, and the member-local officer ceremony over the role's supervisor socket ([`supervisor`], [`ceremony`])
 //!   unseals it. Slice 3b (WP-D3-14 task 6): the same socket carries the SEAM-17 supervisor channel, `Hello`/`HelloAck`
@@ -32,6 +32,7 @@ use std::process::ExitCode;
 mod admin;
 mod backup_cli;
 mod ceremony;
+mod client_admission;
 mod config;
 mod serve;
 mod session;

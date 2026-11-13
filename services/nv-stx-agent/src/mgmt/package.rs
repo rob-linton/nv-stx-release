@@ -702,7 +702,8 @@ pub(crate) fn trust_body(
 
 /// `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R24), in the ruling's order: node.admin (the session is
 /// verified by the caller: 401 before this), Idempotency-Key, If-Match present (428), the body within
-/// [`MAX_BODY_BYTES`] (413), then [`PackageHost::update_trust`]. Every refusal journals nothing.
+/// [`MAX_BODY_BYTES`] (413), then [`PackageHost::update_trust`] with every `X-Nv-Stx-Trust-Timestamp` value (F3 of
+/// #2150). Every refusal journals nothing. Never channel-delegable (registry row), so this is its only caller.
 pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
@@ -729,11 +730,121 @@ pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
         Ok(b) => b,
         Err(r) => return refuse(r),
     };
+    // F3 of #2150: every trust timestamp header value (the head parser stores names lowercase)
+    let timestamp = head.headers.all(TRUST_TIMESTAMP_HEADER_LC);
     match host.packages.as_deref() {
-        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body, request),
+        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &timestamp, &body, request),
         // SEAM-17 INV-MGT-34: no packages store, no verifier policy to replace
         None => refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
+}
+
+/// [`nv_stx_mgmt_api::trust::TRUST_TIMESTAMP_HEADER`] as the head parser stores it (lowercase).
+pub(crate) const TRUST_TIMESTAMP_HEADER_LC: &str = "x-nv-stx-trust-timestamp";
+
+/// How far ahead of trusted time a trust timestamp's `issued_at_s` may be (the console's bound, F3 of #2150).
+pub(crate) const MAX_ISSUED_AHEAD_S: u64 = 300;
+
+/// The field problem `freshness` of a trust PUT whose timestamp is refused for `reason`, logged (never the envelope's
+/// bytes) and journalling nothing.
+fn freshness_refused(actor: PrincipalId, reason: &'static str) -> Refusal {
+    tracing::warn!(
+        f.principal_id = %actor.to_text(),
+        f.reason = reason,
+        "trust update refused: its freshness is not a trust-root-signed timestamp"
+    );
+    Refusal::field("freshness")
+}
+
+/// The decoded trust timestamp envelope of a trust PUT's [`TRUST_TIMESTAMP_HEADER_LC`] `values`: `None` without the
+/// header; one value of at most `MAX_TRUST_TIMESTAMP_HEADER_BYTES`, checked before any decoding, that is unpadded
+/// base64url, else the field problem `freshness`.
+fn trust_timestamp_envelope(
+    values: &[&str],
+    actor: PrincipalId,
+) -> Result<Option<Vec<u8>>, Refusal> {
+    use nv_stx_mgmt_api::trust::MAX_TRUST_TIMESTAMP_HEADER_BYTES;
+    let text = match values {
+        [] => return Ok(None),
+        [one] => *one,
+        _ => return Err(freshness_refused(actor, "timestamp_repeated")),
+    };
+    if text.len() > MAX_TRUST_TIMESTAMP_HEADER_BYTES {
+        return Err(freshness_refused(actor, "timestamp_too_large"));
+    }
+    nv_stx_mgmt_api::recovery::b64url_decode(text)
+        .map(Some)
+        .ok_or_else(|| freshness_refused(actor, "timestamp_not_base64url"))
+}
+
+/// The SEAM-20 §3.16 `body_digest` a trust PUT binds its Idempotency-Key to: the body's [`super::idempotency::body_digest`]
+/// alone without a timestamp, else SHA-256 over a domain tag, that digest and the decoded envelope's SHA-256, so the
+/// same key and body with another envelope (or none) is a conflict, never a replay of the first answer.
+fn trust_put_digest(body: &[u8], envelope: Option<&[u8]>) -> [u8; 32] {
+    let digest = super::idempotency::body_digest(body);
+    let Some(e) = envelope else {
+        return digest;
+    };
+    let mut input = b"nv-stx/mgt/trust-put/v1\0".to_vec();
+    input.extend_from_slice(&digest);
+    input.extend_from_slice(&sha256(e));
+    sha256(&input)
+}
+
+/// The trust-timestamp rule of a trust PUT replacing `current` with `next` (finding F3 of #2150; the console's rule,
+/// `services/nv-stx-console/src/api/trust.rs`): the SHA-256 of the envelope that verified, `None` when none was sent,
+/// or the refusal. When `next.freshness` differs from `current`'s, the envelope is required: it must verify under
+/// `verify_trust_timestamp` against the STORED policy's roots (so a rotation is two PUTs: the new roots with the
+/// freshness unchanged, then the new root's timestamp), its block must equal `next.freshness` exactly, its `sequence`
+/// must be above the stored one (else `DEP_ROLLBACK_REFUSED`), and with trusted time `trusted_now_s` its `issued_at_s`
+/// at most [`MAX_ISSUED_AHEAD_S`] ahead. Without trusted time only that bound is skipped, with a WARN. An unchanged
+/// freshness needs no envelope; one sent anyway must still verify and equal. Every refusal is logged, never the bytes.
+// SEAM-19 INV-DEP-11: the revocation state step 12 judges comes only from a trust-root-signed timestamp, and its
+// sequence never goes back
+pub(crate) fn check_trust_timestamp(
+    envelope: Option<&[u8]>,
+    current: &TrustPolicy,
+    next: &TrustPolicy,
+    trusted_now_s: Option<u64>,
+    actor: PrincipalId,
+) -> Result<Option<[u8; 32]>, Refusal> {
+    let changed = next.freshness != current.freshness;
+    let Some(envelope) = envelope else {
+        return if changed {
+            Err(freshness_refused(actor, "timestamp_missing"))
+        } else {
+            Ok(None)
+        };
+    };
+    let verified = nv_stx_package::trust::verify_trust_timestamp(envelope, &current.roots)
+        .map_err(|e| freshness_refused(actor, e.reason()))?;
+    if verified != next.freshness {
+        return Err(freshness_refused(actor, "timestamp_mismatch"));
+    }
+    if !changed {
+        return Ok(Some(sha256(envelope)));
+    }
+    if verified.sequence <= current.freshness.sequence {
+        tracing::warn!(
+            f.principal_id = %actor.to_text(),
+            f.seq = verified.sequence,
+            "trust update refused: the timestamp sequence is not above the stored sequence"
+        );
+        return Err(Refusal::problem(dep::DEP_ROLLBACK_REFUSED));
+    }
+    match trusted_now_s {
+        Some(now) if verified.issued_at_s > now.saturating_add(MAX_ISSUED_AHEAD_S) => {
+            return Err(freshness_refused(actor, "timestamp_issued_in_future"));
+        }
+        Some(_) => {}
+        None => tracing::warn!(
+            f.principal_id = %actor.to_text(),
+            f.seq = verified.sequence,
+            f.clk = "unqualified",
+            "trust update: no trusted time, so the timestamp's issued_at bound is not checked"
+        ),
+    }
+    Ok(Some(sha256(envelope)))
 }
 
 /// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
@@ -1116,19 +1227,27 @@ impl PackageHost {
     /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key (the journal's `0x0042`
     /// records, [`super::idempotency`]), If-Match against the current effective policy's ETag (stale when there is
     /// none), the body parses, is admissible and keeps the current `policy_class`, its generation is strictly
-    /// greater; then ONE batch of the `0x8011` record, its `0x0042` idempotency record and its `mgt.trust.updated`
-    /// audit record, and only once it is durable the new policy takes effect.
+    /// greater, and a changed `freshness` comes from a trust-root-signed timestamp in `timestamp` (the
+    /// [`TRUST_TIMESTAMP_HEADER_LC`] values; [`check_trust_timestamp`]); then ONE batch of the `0x8011` record, its
+    /// `0x0042` idempotency record and its `mgt.trust.updated` audit record, and only once it is durable the new policy
+    /// takes effect. The key binds the body and the decoded envelope together ([`trust_put_digest`]).
     pub(crate) fn update_trust(
         &self,
         principal: PrincipalId,
         key: &str,
         if_match: &str,
+        timestamp: &[&str],
         body: &[u8],
         request: &RequestId,
     ) -> Answer {
         use super::idempotency::{self as idem, Prior};
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let now = self.wall_origin_ms.saturating_add(self.now_ms());
+        // F3 of #2150: the header is bounded and decoded before the key's binding, which covers its bytes
+        let envelope = match trust_timestamp_envelope(timestamp, principal) {
+            Ok(e) => e,
+            Err(r) => return Answer::Refused(r),
+        };
         // held to the end: the If-Match check and the append are one step for every PUT
         let _serial = match self.trust_updates.lock() {
             Ok(g) => g,
@@ -1149,13 +1268,13 @@ impl PackageHost {
                 TRUST_UPDATE_OPERATION,
                 nv_stx_mgmt_api::trust::TRUST_PATH,
                 Some(if_match),
-                idem::body_digest(body),
+                trust_put_digest(body, envelope.as_deref()),
             ) {
                 Ok(b) => b,
                 Err(c) => return refuse(c),
             };
-            // SEAM-17 INV-MGT-10: the same key and body replay the first answer, across restarts; another body is a
-            // conflict and nothing runs
+            // SEAM-17 INV-MGT-10: the same key, body and timestamp replay the first answer, across restarts; another
+            // body or timestamp is a conflict and nothing runs
             match idem::prior(
                 &self.idem_decoded,
                 journal.frames(),
@@ -1202,6 +1321,14 @@ impl PackageHost {
         if next.generation <= current.generation {
             return refuse(dep::DEP_ROLLBACK_REFUSED);
         }
+        // F3 of #2150: a changed freshness block only from a timestamp signed by a stored root. The agent has no trusted
+        // time of SEAM-06 (`now_unix_s`: the start-up system clock plus the monotonic clock; every audit stamp is
+        // `ClockState::Unqualified`), so the issued_at bound is skipped with a WARN and the audit clock says so
+        let timestamp_sha256 =
+            match check_trust_timestamp(envelope.as_deref(), &current, &next, None, principal) {
+                Ok(s) => s,
+                Err(r) => return Answer::Refused(r),
+            };
         let payload = match super::trust_record::encode_trust_record(body, &next) {
             Ok(p) => p,
             Err(e) => {
@@ -1236,6 +1363,7 @@ impl PackageHost {
                     current.generation,
                     &next,
                     body,
+                    timestamp_sha256.as_ref(),
                 )
             }) {
                 Ok(r) => r,

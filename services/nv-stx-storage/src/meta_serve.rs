@@ -49,6 +49,21 @@ impl PolicyStateStore for SharedAuthority {
     fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, NvStxError>> + Send {
         PolicyStateStore::snapshot(&*self.0)
     }
+
+    // S4.2 C1: the broker's CountVersions reaches TikvAuthority's lease-protected count (never the refusing default)
+    fn count_versions_now(
+        &self,
+        ns: &nv_stx_types::NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> impl Future<
+        Output = Result<
+            nv_stx_cp_019_tikv_metadata::count_versions::BucketVersionCount,
+            NvStxError,
+        >,
+    > + Send {
+        PolicyStateStore::count_versions_now(&*self.0, ns, bucket, deadline)
+    }
 }
 
 impl SnapshotSource for SharedAuthority {

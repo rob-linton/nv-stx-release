@@ -6,8 +6,9 @@
 //! - **Preflight before any connection** ([`scan`]): a symlink, a directory, a special file, a non-UTF-8 name, a stray
 //!   file, zero or two profiles, a pin without its file or with another digest, an unpinned `.nvx`, two files with one
 //!   digest, an unreadable artifact or a malformed envelope is refused with exit 2, naming the file.
-//! - **The trust envelope is shape-checked, then skipped**: no node route accepts it (`PUT /v1/system/trust` takes a
-//!   whole policy), and the CLI never builds a policy from it. The summary says `applied: false` and why; the card
+//! - **The trust envelope is shape-checked, then skipped**: import-dir never changes the trust policy, and the CLI
+//!   never builds a policy from the envelope. The envelope is applied together with the policy it signs, through
+//!   `trust update --timestamp` (`X-Nv-Stx-Trust-Timestamp`). The summary says `applied: false` and why; the card
 //!   still verifies every artifact under the policy in force.
 //! - **Order:** the pins in `dependencies[]` order, then the profile, each through `plugins upload`'s flow on the
 //!   file handle the preflight opened. The first failure stops the run.
@@ -39,8 +40,7 @@ pub(crate) const TRUST_TIMESTAMP_TYPE: &str = "application/vnd.nv-stx.trust-time
 /// The largest trust envelope read.
 const MAX_ENVELOPE: u64 = 1 << 20;
 /// Why the envelope is not sent (the summary's `trust.reason`).
-pub(crate) const TRUST_REASON: &str =
-    "no node route accepts a trust timestamp envelope; PUT /v1/system/trust takes a whole policy";
+pub(crate) const TRUST_REASON: &str = "import-dir does not change the trust policy; apply the envelope with the policy it signs: `trust update --timestamp`";
 
 /// One `.nvx` of the bundle, opened by the preflight.
 struct Member {
