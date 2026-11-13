@@ -2605,8 +2605,8 @@ enum PartRef {
     /// A live (or held) upload's part row names it: the upload-level gate decides it, walking its root.
     Named,
     /// No part row names it, but the upload holds a given-up ordered Complete that may: nothing retires. The handoff
-    /// is consumed (nothing on main clears a hold, so waiting would stop the cursor for good: nv-stx's ruling (c) of
-    /// 13 November 2026), warned and counted ([`PART_PAGES_HELD`]); the leaves stay `Protected` and their pages stay
+    /// is consumed (a hold clears only when its marker turns terminal, so waiting would stop the cursor meanwhile:
+    /// nv-stx's ruling (c) of 13 November 2026), warned and counted ([`PART_PAGES_HELD`]); the leaves stay `Protected` and their pages stay
     /// under the key and manifest, and q79 C8c records the attempt on the upload row ([`record_held_attempt`]) so the
     /// gate retires it once the last hold drops ([`retire_held_attempts`]). A bounded leak, never data loss.
     Held,

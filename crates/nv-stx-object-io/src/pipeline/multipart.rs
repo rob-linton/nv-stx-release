@@ -2281,6 +2281,19 @@ pub async fn hold_upload<Md: MetadataAuthority>(
         if upload.record.holds.iter().any(|h| h.commit_id == commit) {
             return Ok(());
         }
+        // q79 C8c (review MED): a commit already withdrawn (its marker `Abandoned`, the S6.23 DELETE) settled its hold,
+        // which the reclaim gate may have dropped; a restart's replay re-quarantining it never holds the upload again
+        let settled = txn
+            .get::<PublicationMarker>(&nv_stx_metadata::authority::PublicationMarkerKey::Object {
+                bucket,
+                key: key.clone(),
+                commit: held,
+            })
+            .await?
+            .is_some_and(|m| m.record.outcome == MarkerOutcome::Abandoned as i32);
+        if settled {
+            return Ok(());
+        }
         if upload.record.holds.len() >= MAX_UPLOAD_COMPLETIONS {
             return Err(integrity(ctx, "an upload is at its hold bound"));
         }
