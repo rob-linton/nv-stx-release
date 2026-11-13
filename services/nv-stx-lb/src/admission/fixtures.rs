@@ -39,7 +39,7 @@ pub(crate) const CLUSTER: [u8; 16] = [0xC7; 16];
 
 /// An in-memory `ServiceKeyStore` (the identity crate's issuance signs through the trait), whose PKCS#8 documents the
 /// fixture can write out as the bed's key file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MemStore(RefCell<Vec<(String, Zeroizing<Vec<u8>>)>>);
 
 impl MemStore {
@@ -260,6 +260,7 @@ pub(crate) fn lb_decision(
             },
             config_generation: 1,
             development_epoch: 1,
+            instance_id: None,
         }),
     }
 }

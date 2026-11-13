@@ -444,6 +444,7 @@ fn q90_q4_a_pre_q4_peer_row_forces_the_slow_path() {
                 buckets: Vec::new(),
                 epoch: 1,
                 seen: 0,
+                features: 0,
             },
             1,
         ),
@@ -571,4 +572,74 @@ fn q90_q4b_a_put_racing_a_drop_decided_after_another_place_finished_lists_it_aga
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     t.join().unwrap();
     assert_eq!(port.row(A).unwrap().buckets, vec![vec![1; 16]]);
+}
+
+/// q79 C10 (XO must-fix (1), mixed versions): a multi-node one-sync Complete needs every holder's row to advertise
+/// CP-017's cross-node barrier (NodeWindow field 7) and to be fresh. DENY: before any lease; a peer with no row yet
+/// (fewer advertising rows than holders); a peer row from a build before field 7; a row its writer stopped rewriting
+/// (older than LEASE at the snapshot, as when a node is rolled back to a build that cannot decode its own row); a lapsed
+/// lease. ALLOW: both nodes' rows fresh and advertising.
+#[test]
+fn c10_a_multi_node_complete_needs_every_holders_fresh_row_to_advertise_the_barrier() {
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let (a, b) = (node(&port, &clock, A), node(&port, &clock, B));
+    let p = Places::default();
+    assert!(!a.holders_advertise(&ns(), 2), "no refresh, no lease");
+    // A's first refresh creates its row, the second leases from a snapshot holding it
+    a.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    assert!(
+        port.row(A).unwrap().features
+            & nv_stx_metadata::records::node_window::NODE_WINDOW_UPLOAD_BARRIER
+            != 0,
+        "this build's rows advertise the barrier"
+    );
+    assert!(a.holders_advertise(&ns(), 1));
+    assert!(!a.holders_advertise(&ns(), 2), "B has no row yet");
+    // B on a build before field 7
+    {
+        let mut i = port.inner.lock().unwrap();
+        let s = i.tso;
+        i.rows.insert(
+            [B; 16],
+            (
+                NodeWindow {
+                    node: vec![B; 16],
+                    s,
+                    mark: s,
+                    buckets: Vec::new(),
+                    epoch: 1,
+                    seen: s,
+                    features: 0,
+                },
+                1,
+            ),
+        );
+    }
+    a.refresh(&ns(), &p);
+    assert!(!a.holders_advertise(&ns(), 2), "an older build's row");
+    // a third node's advertising row does not make up for B's: every row must advertise
+    let c = node(&port, &clock, 0x0C);
+    c.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    assert!(
+        !a.holders_advertise(&ns(), 2),
+        "two advertising rows beside an older build's"
+    );
+    // B upgrades: its own refresh rewrites its row with the bit
+    b.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    assert!(a.holders_advertise(&ns(), 2));
+    // the lease lapses (A's tick thread stalled): fail closed
+    clock.advance(LEASE + Duration::from_millis(1));
+    assert!(!a.holders_advertise(&ns(), 2), "a lapsed lease");
+    a.refresh(&ns(), &p);
+    assert!(a.holders_advertise(&ns(), 2));
+    // B rolled back: its row stays as written, never rewritten; past LEASE of TSO time it no longer counts
+    port.inner.lock().unwrap().tso += u64::try_from(LEASE.as_millis()).unwrap() << 18;
+    a.refresh(&ns(), &p);
+    assert!(
+        !a.holders_advertise(&ns(), 2),
+        "a row its writer stopped rewriting"
+    );
 }

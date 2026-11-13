@@ -296,6 +296,7 @@ fn q90_the_start_settles_the_crashed_processs_row_at_the_next_epoch() {
         buckets: vec![vec![7; 16]],
         epoch: 3,
         seen: 0,
+        features: 0,
     };
     let port = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (stale.clone(), 9));
@@ -337,6 +338,7 @@ fn q90_a_row_another_process_moved_is_never_overwritten_blind() {
         buckets: vec![vec![9; 16]],
         epoch: 8,
         seen: 0,
+        features: 0,
     };
     port.0
         .lock()
@@ -405,6 +407,7 @@ fn q90_a_failed_settle_is_retried_by_the_ticks() {
         buckets: vec![vec![7; 16]],
         epoch: 3,
         seen: 0,
+        features: 0,
     };
     let port = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (stale.clone(), 9));
@@ -503,6 +506,7 @@ fn q90_a_namespace_read_that_cannot_be_whole_fails_the_barrier_closed() {
                 buckets: vec![vec![1; 16]],
                 epoch: 1,
                 seen: 0,
+                features: 0,
             }],
         );
     }));
@@ -610,6 +614,7 @@ fn e4c_a_pool_less_node_serves_only_when_its_own_rows_list_nothing() {
         buckets,
         epoch: 3,
         seen: 0,
+        features: 0,
     };
     let drained = std::sync::Arc::new(MapPort::with(|i| {
         i.rows.insert(ns(1), (row(vec![]), 4));

@@ -1235,6 +1235,42 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
+/// S6.27 (operator decision q116, 13 November 2026, "idle malloc_trim"; ruling q118): `idle_trim_after_s` is 60 (on)
+/// when absent, so a start without it trims once after each 60 s idle period. ALLOW: 0 (off), 1, 30 and the bound 3600
+/// load as given. DENY: 3601, a negative number, 2^32, a string and a boolean refuse the start (exit 78), never clamped
+/// or read as the default.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
+    let d = parse_t(&file(values("itrim-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        (d.idle_trim_after_s, DEFAULT_IDLE_TRIM_AFTER_S),
+        (60, 60),
+        "the idle trim must default on at 60 s (q118)"
+    );
+    for ok in [0u32, 1, 30, MAX_IDLE_TRIM_AFTER_S] {
+        let mut v = values("itrim-set");
+        v[IDLE_TRIM_AFTER_S_KEY] = json!(ok);
+        let c = parse_t(&file(v, ROLE)).expect("idle_trim_after_s loads");
+        assert_eq!(c.idle_trim_after_s, ok);
+    }
+    let mut v = values("itrim-over");
+    v[IDLE_TRIM_AFTER_S_KEY] = json!(MAX_IDLE_TRIM_AFTER_S + 1);
+    assert!(
+        matches!(
+            refused(v),
+            StorageConfigError::Field { key, .. } if key == IDLE_TRIM_AFTER_S_KEY
+        ),
+        "3601 must be refused with the key's name"
+    );
+    // (a fraction never reaches the parse: the effective config's canonical JSON has integers only)
+    for bad in [json!(-1), json!(1u64 << 32), json!("30"), json!(true)] {
+        let mut v = values("itrim-bad");
+        v[IDLE_TRIM_AFTER_S_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
@@ -2060,6 +2096,28 @@ fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
     }
 }
 
+/// q79 C10 (design note 2): `object_meta_one_sync_chained` is ON when absent and off only for an explicit `false`.
+#[cfg(feature = "data-path")]
+#[test]
+fn c10_chained_one_sync_key_is_on_when_absent() {
+    let absent = parse_t(&file(values("chained-absent"), ROLE)).expect("valid");
+    assert!(absent.object_meta_one_sync_chained, "on by default");
+    assert!(
+        absent.object_meta_one_sync_multi_record,
+        "multi-record unchanged"
+    );
+    for (tag, v) in [("chained-on", true), ("chained-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_CHAINED_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_chained,
+            v
+        );
+    }
+}
+
 /// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
 /// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
 /// pool roots than k + m.
@@ -2098,6 +2156,83 @@ fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
             other => panic!("case {i}: {other:?}"),
         }
     }
+}
+
+/// S5.6-3a slice 1a, ALLOW: `[net]` with the declared compat profile gives the TCP `storage.rpc` listener (the
+/// registry port unless overridden); a config without `[net]` has none, as before (PRESERVE).
+#[test]
+fn net_with_the_declared_profile_gives_the_storage_rpc_listener() {
+    let none = parse_t(&file(values("tcp-none"), ROLE)).expect("valid");
+    assert_eq!(none.rpc_tcp, None);
+    assert!(!none.compat_profile);
+    let mut v = values("tcp-ok");
+    v["net"] = json!({ "control": { "interface": "eth1", "address": "10.0.0.5" } });
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    let t = c.rpc_tcp.expect("the listener");
+    assert_eq!(t.interface.as_str(), "eth1");
+    assert_eq!(
+        t.address,
+        "10.0.0.5".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert_eq!(t.port, None);
+    assert!(c.compat_profile);
+    v["net"]["listeners"] = json!({ "storage_rpc": { "port": 17450 } });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.rpc_tcp.expect("listener").port, Some(17450));
+}
+
+/// S5.6-3a slice 1a, DENY (XO ruling Q1, SEAM-08 `transport.fallback_profile`): `[net]` without the declared profile,
+/// another profile name, port 0, port 7451 (`storage.xfer.compat`), a host name or wildcard text for the address, and
+/// an unknown key are each refused (exit 78).
+#[test]
+fn net_is_refused_without_the_profile_or_with_a_bad_address_or_port() {
+    let net = json!({ "control": { "interface": "eth1", "address": "10.0.0.5" } });
+    let cases: Vec<(Value, Option<Value>, &str)> = vec![
+        (net.clone(), None, FALLBACK_PROFILE_KEY),
+        (
+            net.clone(),
+            Some(json!({ "fallback_profile": "generic" })),
+            FALLBACK_PROFILE_KEY,
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "10.0.0.5" },
+                    "listeners": { "storage_rpc": { "port": 0 } } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.listeners.storage_rpc.port",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "10.0.0.5" },
+                    "listeners": { "storage_rpc": { "port": 7451 } } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.listeners.storage_rpc.port",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "storage-1.example" } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.control.address",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "*" } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.control.address",
+        ),
+    ];
+    for (i, (n, t, want)) in cases.into_iter().enumerate() {
+        let mut v = values(&format!("tcp-deny-{i}"));
+        v["net"] = n;
+        if let Some(t) = t {
+            v["transport"] = t;
+        }
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => assert_eq!(key, want, "case {i}"),
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+    let mut v = values("tcp-deny-unknown");
+    v["net"] = json!({ "control": { "interface": "eth1", "address": "10.0.0.5", "pin": "x" } });
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
 /// A §3.12 identity URI with `role` for the `[kms]` tests.
