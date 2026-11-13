@@ -102,6 +102,10 @@ pub struct DataIo {
     /// S6.27 c) (`data_write_direct`): records of at least `direct_min_bytes` written `O_DIRECT` ([`write_direct_at`]);
     /// off by default.
     pub write_direct: bool,
+    /// DIAGNOSTIC (S6.28 P1, XO GO of 13 November 2026: a measurement switch, not a lever): `false` keeps every new
+    /// lane's zero-ahead off ([`crate::zero_ahead`]), for the on/off A/B on the card. On by default; nothing else
+    /// changes (a record's own `fdatasync` still precedes its receipt either way).
+    pub zero_ahead: bool,
 }
 
 impl Default for DataIo {
@@ -112,6 +116,7 @@ impl Default for DataIo {
             write_dontneed: true,
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
             write_direct: false,
+            zero_ahead: true,
         }
     }
 }
@@ -778,6 +783,7 @@ mod tests {
                 write_dontneed: false,
                 direct_min_bytes: 8192,
                 write_direct: false,
+                zero_ahead: true,
             },
             [0xD1; 16],
         );

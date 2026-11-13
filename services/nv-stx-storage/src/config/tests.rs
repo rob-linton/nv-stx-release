@@ -1281,6 +1281,28 @@ fn s627c_data_write_direct_is_off_by_default() {
     }
 }
 
+/// S6.28 P1 DIAGNOSTIC: `data_zero_ahead_off` is OFF when absent, so a start without it keeps zero-ahead on as today.
+/// ALLOW: `true` turns zero-ahead off and `false` keeps it on, with the other data I/O keys unchanged. DENY: a wrongly
+/// typed value refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s628_data_zero_ahead_off_is_off_by_default() {
+    let d = parse_t(&file(values("za-default"), ROLE)).expect("the default config starts");
+    assert!(d.data_io.zero_ahead, "zero-ahead must stay on by default");
+    for off in [true, false] {
+        let mut v = values("za-set");
+        v["data_zero_ahead_off"] = json!(off);
+        let c = parse_t(&file(v, ROLE)).expect("data_zero_ahead_off loads");
+        assert_eq!(c.data_io.zero_ahead, !off);
+        assert!(!c.data_io.write_direct, "write_direct keeps its default");
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("za-bad");
+        v["data_zero_ahead_off"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.
