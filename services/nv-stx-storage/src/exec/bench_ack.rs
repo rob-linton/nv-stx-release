@@ -1776,8 +1776,8 @@ pub(crate) fn fence_key_writer(
 /// seeded (a Complete then replaced by the replay's older answered PUT under a stepped-back clock). So until the replay
 /// ended (`replayed`, set by `hosted` whatever `object_meta_one_sync` says), every kind but a GET is refused with the
 /// retryable `MD_AUTHORITY_UNAVAILABLE`, as the META reads and DeleteBucket are: PUT, UploadPart, Complete, Create and
-/// Abort upload, DELETE, bucket ops, CreateTenantPrincipal and the identity-mapping operations (their get and list
-/// too; no CopyObject target exists: `exec.proto` reserves it). A
+/// Abort upload, DELETE, bucket ops, CreateTenantPrincipal, the identity-mapping operations (their get and list too)
+/// and the folder-security operations (their get too; no CopyObject target exists: `exec.proto` reserves it). A
 /// GET is not held here: its arm refuses without the data path, which is set only after the replay.
 ///
 /// # Errors
@@ -2700,6 +2700,7 @@ fn commit_part_job(
         ..staged.clone()
     };
     let req = PartCommitRequest {
+        leaves: &[],
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,

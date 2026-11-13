@@ -3421,7 +3421,8 @@ impl<S: ExecSource> SessionExec<S> {
             Ok(
                 BucketAdminTarget::Create { .. }
                 | BucketAdminTarget::CreatePrincipal
-                | BucketAdminTarget::IdentityAdmin,
+                | BucketAdminTarget::IdentityAdmin
+                | BucketAdminTarget::FolderSecurity,
             ) => None,
             Err(r) => return r.to_response(),
         };
@@ -3453,7 +3454,9 @@ impl<S: ExecSource> SessionExec<S> {
             BucketAdminTarget::Create { name } => name,
             // a Bucket target never verifies as a principal create or an identity-mapping operation (`target_of` never
             // names one, and step 5 compares)
-            BucketAdminTarget::CreatePrincipal | BucketAdminTarget::IdentityAdmin => {
+            BucketAdminTarget::CreatePrincipal
+            | BucketAdminTarget::IdentityAdmin
+            | BucketAdminTarget::FolderSecurity => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
             }
             // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
@@ -3700,6 +3703,58 @@ impl<S: ExecSource> SessionExec<S> {
                 let status = engine_status(&e);
                 // SEAM-18 INV-TEL-10: the code only, never the subject or the SID
                 tracing::info!(status = status.name(), code = %e.code(), "exec: identity-mapping operation refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.7 (WP-D3-07): the unary Put/Get/DeleteFolderSecurity. Admission ([`super::bucket::admit_folder_security`])
+    /// verifies the kind 13 token (target `FolderSecurity`, the target's operation) and re-mints the context, as for an
+    /// identity-mapping operation; the `FolderSecurityAdmin` metadata scope comes from that context alone
+    /// (`MetadataScope::for_folder_security_admin`); then [`super::folder_security::serve`] mints a write's `CommitId`
+    /// and a put's `DescriptorId` and runs CP-019's `folder_admin` call.
+    fn folder_security(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::FolderSecurityTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_folder_security(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: folder-security Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let md_scope = match MetadataScope::for_folder_security_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let host = &self.host;
+        let store = super::folder_security::Cp019Store {
+            authority: host.meta.authority(),
+            rt: &host.rt,
+        };
+        match super::folder_security::serve(&md_scope, t, &store) {
+            Ok(completed) => ok_with(proto::response_envelope::Body::Completed(completed)),
+            Err(e) => {
+                let status = engine_status(&e);
+                // SEAM-18 INV-TEL-10: the code only, never the bucket name, the prefix or the descriptor
+                tracing::info!(status = status.name(), code = %e.code(), "exec: folder-security operation refused");
                 failure(status, &e)
             }
         }
@@ -6110,6 +6165,10 @@ impl<S: ExecSource> SessionExec<S> {
         if let Some(px::target_identity::Kind::IdentityMapping(t)) = target {
             return self.identity_mapping(env, d, t, scope, received_at);
         }
+        // S4.7 (WP-D3-07): nor does a folder-security operation (the namespace's folder records)
+        if let Some(px::target_identity::Kind::FolderSecurity(t)) = target {
+            return self.folder_security(env, d, t, scope, received_at);
+        }
         // S4.6 writer locks: a kind 15 token has its own admission (verify_writer_lock), never the object rows
         if let Some(px::target_identity::Kind::WriterLock(t)) = target {
             return self.writer_lock(env, d, t, scope, received_at);
@@ -6127,7 +6186,8 @@ impl<S: ExecSource> SessionExec<S> {
                 px::target_identity::Kind::Bucket(_)
                 | px::target_identity::Kind::Principal(_)
                 | px::target_identity::Kind::WriterLock(_)
-                | px::target_identity::Kind::IdentityMapping(_),
+                | px::target_identity::Kind::IdentityMapping(_)
+                | px::target_identity::Kind::FolderSecurity(_),
             )
             | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
