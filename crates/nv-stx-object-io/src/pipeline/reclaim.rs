@@ -42,7 +42,10 @@ use nv_stx_metadata::authority::{
     RecordOwnerKey, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
-use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
+use nv_stx_metadata::records::multipart::{
+    HELD_ATTEMPT_REPLACED, HELD_ATTEMPT_STAGED_PAGES, HeldAttempt, MAX_HELD_ATTEMPTS,
+    MultipartPart, MultipartUpload, UploadState,
+};
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
@@ -2168,15 +2171,17 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
             }
             Kept::Named => return Ok(Some(0)),
             Kept::Held => {
-                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    origin = ORIGIN,
-                    upload = ?p.upload.as_bytes(),
-                    part_number = p.part_number,
-                    manifest = ?p.manifest.as_bytes(),
-                    "io.reclaim: a held upload's replaced part is left in place; the handoff is consumed"
-                );
-                return Ok(Some(0));
+                // q79 C8c: recorded on the held upload's own row before the handoff is consumed
+                let a = HeldAttempt {
+                    kind: HELD_ATTEMPT_REPLACED,
+                    part_number: u32::from(p.part_number),
+                    manifest_id: p.manifest.as_bytes().to_vec(),
+                    generation: p.generation.as_bytes().to_vec(),
+                    staging_lease: Vec::new(),
+                    leaves: 0,
+                    root_sha256: p.root_digest.to_vec(),
+                };
+                return record_held_attempt(md, scope, p.at(), a, &mut mint).await;
             }
         }
     };
@@ -2250,6 +2255,88 @@ async fn replaced_records<T: GuardedTxn>(
         Err(_) => Err(unreadable("not a leaf or level-1 Interior root")),
     }
 }
+
+/// q79 C8c (nv-stx's SEAM-05 ruling of 13 November 2026, riders 1 and 2): records attempt `a` of the held upload `at`
+/// names on the upload's own row, in one locked transaction, so the gate can re-hand it off when the last hold drops
+/// (attribution by construction: only this upload's own handoffs ever add to its list). `Some(0)` (the handoff is
+/// consumed, nothing retired) once recorded, already listed (unique by kind, part number and manifest), or past
+/// [`MAX_HELD_ATTEMPTS`] (left in place, unrecorded: warned and counted, a bounded leak, never a retire); `None` (not
+/// consumed, rechecked on a later pass) when the upload is gone, another key's or no longer held. A failed write is
+/// the error, and the handoff is never consumed without its record. Every recorded or left attempt is counted
+/// ([`PART_PAGES_HELD`]).
+async fn record_held_attempt<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    at: PartAt<'_>,
+    a: HeldAttempt,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    let u = AbortedUpload {
+        bucket: at.bucket,
+        key: at.key.clone(),
+        upload: at.upload,
+        generation: at.generation,
+    };
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut outcome = Some(0);
+    let step = async {
+        let Some(row) = upload_of(&mut txn, &u, true).await? else {
+            outcome = None;
+            return Ok(false);
+        };
+        let r = &row.record;
+        if r.holds.is_empty() {
+            outcome = None;
+            return Ok(false);
+        }
+        PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let listed = r
+            .held_attempts
+            .iter()
+            .any(|b| (b.kind, b.part_number, &b.manifest_id) == (a.kind, a.part_number, &a.manifest_id));
+        if listed {
+            return Ok(false);
+        }
+        if r.held_attempts.len() >= MAX_HELD_ATTEMPTS {
+            HELD_ATTEMPTS_UNRECORDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                origin = ORIGIN,
+                upload = ?at.upload.as_bytes(),
+                part_number = at.part_number,
+                manifest = ?at.manifest.as_bytes(),
+                "io.reclaim: a held upload already records the most part attempts; this one is left in place, \
+                 unrecorded"
+            );
+            return Ok(false);
+        }
+        let mut held = r.clone();
+        held.held_attempts.push(a);
+        txn.put_if_revision(
+            &MultipartUploadKey {
+                bucket: u.bucket,
+                upload: u.upload,
+            },
+            &held,
+            Some(row.revision),
+        )?;
+        tracing::info!(
+            origin = ORIGIN,
+            upload = ?at.upload.as_bytes(),
+            part_number = at.part_number,
+            "io.reclaim: a held upload's part attempt is recorded for its gate; the handoff is consumed"
+        );
+        Ok(true)
+    }
+    .await;
+    commit_upload_step(txn, &u, step, mint).await?;
+    Ok(outcome)
+}
+
+/// q79 C8c: held part attempts left in place unrecorded, their upload's list full ([`MAX_HELD_ATTEMPTS`]). Process-wide.
+pub static HELD_ATTEMPTS_UNRECORDED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// q79 C7: what one locked read of [`retire_part_pages`] decided.
 enum Kept {
@@ -2417,16 +2504,17 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
             }
             Kept::Named => return Ok(Some(0)),
             Kept::Held => {
-                PART_PAGES_HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    origin = ORIGIN,
-                    upload = ?p.upload.as_bytes(),
-                    part_number = p.part_number,
-                    manifest = ?p.manifest.as_bytes(),
-                    leaves = p.leaves,
-                    "io.reclaim: a held upload's unnamed staged part leaves are left in place; the handoff is consumed"
-                );
-                return Ok(Some(0));
+                // q79 C8c: recorded on the held upload's own row before the handoff is consumed
+                let a = HeldAttempt {
+                    kind: HELD_ATTEMPT_STAGED_PAGES,
+                    part_number: u32::from(p.part_number),
+                    manifest_id: p.manifest.as_bytes().to_vec(),
+                    generation: p.generation.as_bytes().to_vec(),
+                    staging_lease: p.lease.as_bytes().to_vec(),
+                    leaves: u32::from(p.leaves),
+                    root_sha256: Vec::new(),
+                };
+                return record_held_attempt(md, scope, p.at(), a, &mut mint).await;
             }
         }
     };
