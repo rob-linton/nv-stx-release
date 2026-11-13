@@ -2138,6 +2138,8 @@ impl crate::records::bucket_limits::BucketLimitsDocument {
 pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
 /// The UsageCounterShard family tag (§3.4.4 `0x61`; SEAM-21 §3.7.2).
 pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
+/// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
+pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
 
 /// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
 /// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
