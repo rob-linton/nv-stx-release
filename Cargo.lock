@@ -2609,6 +2609,7 @@ dependencies = [
  "nv-stx-secret-mem",
  "nv-stx-types",
  "rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -3129,6 +3130,7 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-mgmt-api",
  "nv-stx-package",
+ "nv-stx-telemetry",
  "nv-stx-testkit",
  "nv-stx-types",
  "rustix",

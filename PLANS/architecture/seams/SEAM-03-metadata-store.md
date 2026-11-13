@@ -3257,7 +3257,7 @@ Error codes [PROPOSED]: meanings are this seam's; `ErrorKind` and `RetryClass` a
 | Namespace qualification scale | ≥ 10 million real object records with hot/deep prefixes and mixed ACL visibility | [ARCH] (MVP §18 L1248) |
 | TiKV resource gate | Measure fixed deployment cost, incremental records/traffic and compaction/recovery load at admitted concurrency; reject load rather than move metadata off-DPU (`bluefield` profile; `generic-host`: §3.26) | [ARCH] (MVP §6 L391) |
 | TiKV production sizing warning | Upstream guidance warns below 8 cores or 32 GiB; the B3220 dev card has 16 cores and 32 GB shared with the whole stack | [ARCH] (CHECK External Anchor L228); card facts brief §6 |
-| Per-I/O cost | No TiKV mutation, network message or contended global counter per I/O | [ARCH] (MVP §16 L1137) |
+| Per-I/O cost | Telemetry and metering counters add no TiKV mutation, network message or contended global counter per I/O; they are batched per worker | [ARCH] (MVP §16 L1137, L1163: the rule is stated for telemetry counters). Scope note [PROPOSED] (lane nv-stx, SEAM-03 owner, 13 November 2026): the cited lines do not govern the read lease's `0x1A` rows, which rest on the operator's q40 B amendment (INV-MD-62). Their per-read cost is a performance matter for the M-run (q110), not an [ARCH] deviation |
 | GET routing | No second TiKV lookup solely for routing | [ARCH] (MVP §12 L884) |
 | Publication transaction | One pessimistic transaction of ≤ ~19 keys for a simple PUT (§3.9); one commit round trip after the guarded reads (the pinned client's commit round trips are measured in M0) | [PROPOSED] |
 | Policy stripe contention | Benchmark publications per bucket with S ∈ {4, 16, 64} in M1 | [PROPOSED] (MVP §6 L498) |

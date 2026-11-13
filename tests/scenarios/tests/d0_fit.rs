@@ -526,6 +526,80 @@ fn a_run_meeting_every_measured_condition_is_partial_with_the_absent_list() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// DCR-08 (WP-M0-20 task 4, configuration (a) on fsp01): the `bluefield` profile. SEAM-19 §3.28: the run names its
+/// card and no host class. Every card-only item is accounted for; one not measured keeps the verdict `Partial`.
+fn bluefield(run: &mut Value, not_measured: &[&str]) {
+    let o = run.as_object_mut().unwrap();
+    o.remove("host_class");
+    o.insert("profile".into(), json!("bluefield"));
+    o.insert(
+        "card".into(),
+        json!({"part": "900-9D3B6-00CV-AA0", "psid": "MT_0000000884"}),
+    );
+    let mut items = serde_json::Map::new();
+    for i in [
+        "DTS pod eviction",
+        "kubelet memory and disk-pressure floors",
+        "ovs-vswitchd",
+        "kubelet",
+        "containerd",
+        "dmsd",
+        "XLIO/VMA daemons",
+        "SF byte counters",
+    ] {
+        let v = if not_measured.contains(&i) {
+            json!({"status": "not-measured", "ref": "no reader"})
+        } else if i == "kubelet" {
+            json!({"status": "unit", "ref": "sshd"})
+        } else {
+            json!({"status": "absent", "ref": "probe"})
+        };
+        items.insert(i.into(), v);
+    }
+    o.insert("card_items".into(), Value::Object(items));
+}
+
+#[test]
+fn a_bluefield_run_names_its_card_and_accounts_for_every_card_item() {
+    let d = scratch("bluefield");
+    // PRESERVE: every item accounted for, none unmeasured: the condition is met, the report names the card
+    let mut run = run_def(&d.join("hb"));
+    bluefield(&mut run, &[]);
+    let o = score_full(&run, &samples());
+    assert_eq!(o.rc, 0, "{}", o.err);
+    assert_eq!(status(&o.doc, "card_items"), "met");
+    assert_eq!(o.doc["profile"], "bluefield");
+    assert_eq!(o.doc["card"]["part"], "900-9D3B6-00CV-AA0");
+    assert!(o.doc["host_class"].is_null());
+    assert!(o.doc.get("not_applicable_on_generic_host").is_none());
+    assert_eq!(o.doc["card_items"]["kubelet"]["status"], "unit");
+    // DENY: one item not measured is unavailable, never met, and the verdict is not better than Partial
+    let mut run = run_def(&d.join("hb"));
+    bluefield(&mut run, &["SF byte counters"]);
+    let o = score_full(&run, &samples());
+    assert_eq!(o.rc, 0, "{}", o.err);
+    assert_eq!(status(&o.doc, "card_items"), "unavailable");
+    assert_eq!(
+        o.doc["conditions"]["card_items"]["not_measured"],
+        json!(["SF byte counters"])
+    );
+    assert_eq!(o.doc["verdict"], "Partial");
+    // DENY: a bluefield run with a host class, or without its card, is malformed (exit 2)
+    let mut run = run_def(&d.join("hb"));
+    bluefield(&mut run, &[]);
+    run["host_class"] = json!("generic-aarch64-nvme");
+    assert_eq!(score(&run, &samples()).0, 2);
+    let mut run = run_def(&d.join("hb"));
+    bluefield(&mut run, &[]);
+    run.as_object_mut().unwrap().remove("card");
+    assert_eq!(score(&run, &samples()).0, 2);
+    // PRESERVE: the generic-host report keeps its not-applicable list and has no card condition
+    let o = score_full(&run_def(&d.join("hb")), &samples());
+    assert!(o.doc["not_applicable_on_generic_host"].is_array());
+    assert!(o.doc["conditions"].get("card_items").is_none());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 #[test]
 fn each_fits_condition_can_fail() {
     let d = scratch("deny");

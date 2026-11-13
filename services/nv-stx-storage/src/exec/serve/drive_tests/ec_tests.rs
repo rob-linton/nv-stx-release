@@ -300,6 +300,7 @@ async fn put_fed_held(
             quota: None,
             retention: Default::default(),
             ec: ready.ec(),
+            release: None,
         },
     )
     .await
@@ -949,6 +950,7 @@ fn seed_unversioned_bucket(md: &Mem) {
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
         provider_attachment: Vec::new(),
+        folders_ever: false,
     };
     let scope = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
@@ -1044,6 +1046,7 @@ async fn put_into(
             quota: None,
             retention: Default::default(),
             ec: ready.ec(),
+            release: None,
         },
     )
     .await

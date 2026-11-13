@@ -31,7 +31,7 @@ use std::time::Duration;
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::{
     NegotiatedSecurity, TlsConfigError, TlsProfile, TlsProfileError, kms_client_config_pinned_uri,
-    verify_negotiated,
+    kms_client_config_pinned_uri_signed, verify_negotiated,
 };
 use nv_stx_kms_proto::frame::{
     ALPN, DEFAULT_MAX_BODY, Flags, FrameError, FrameHeader, HEADER_LEN, decode_body, encode_frame,
@@ -47,6 +47,7 @@ use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{InstanceId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::KeyError;
@@ -70,12 +71,37 @@ pub struct LocalKmsConfig {
     pub expected_kms_uri: String,
     /// This service's certificate chain, leaf first.
     pub chain: Vec<CertificateDer<'static>>,
-    /// This service's private key.
-    pub key: PrivateKeyDer<'static>,
+    /// This service's private key, or the signer holding it.
+    pub key: ClientKey,
     /// Bound on the handshake and on every later read and write.
     pub io_timeout: Duration,
     /// `Request.deadline_ms` of each call (non-zero).
     pub call_deadline_ms: u32,
+}
+
+/// The private key of the client chain's leaf.
+pub enum ClientKey {
+    /// A PKCS#8 key the caller holds (tests and tools).
+    Der(PrivateKeyDer<'static>),
+    /// A signer that holds the key, such as `nv_stx_identity::tls::mgmt::KeyStoreTlsKey` over the service's role key
+    /// store: every handshake signature is the store's and the private key never leaves it (SEAM-13 INV-ID-14).
+    Signer(Arc<dyn SigningKey>),
+}
+
+impl From<PrivateKeyDer<'static>> for ClientKey {
+    fn from(key: PrivateKeyDer<'static>) -> Self {
+        Self::Der(key)
+    }
+}
+
+impl core::fmt::Debug for ClientKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the kind only: nothing here prints key bytes
+        f.write_str(match self {
+            Self::Der(_) => "ClientKey::Der(..)",
+            Self::Signer(_) => "ClientKey::Signer(..)",
+        })
+    }
 }
 
 /// What the client declares in `HELLO` (SEAM-15 §3.12.4). The codec checks every field when the frame is encoded.
@@ -260,12 +286,19 @@ impl KmsSession {
             .first()
             .and_then(|leaf| leaf_spki_sha256(leaf.as_ref()))
             .ok_or(ClientError::Unexpected("client chain"))?;
-        let mut tls_cfg = kms_client_config_pinned_uri(
-            cfg.pinned_root.clone(),
-            &cfg.expected_kms_uri,
-            cfg.chain.clone(),
-            cfg.key.clone_key(),
-        )
+        let mut tls_cfg = match &cfg.key {
+            ClientKey::Der(key) => kms_client_config_pinned_uri(
+                cfg.pinned_root.clone(),
+                &cfg.expected_kms_uri,
+                cfg.chain.clone(),
+                key.clone_key(),
+            ),
+            ClientKey::Signer(signer) => kms_client_config_pinned_uri_signed(
+                cfg.pinned_root.clone(),
+                &cfg.expected_kms_uri,
+                CertifiedKey::new(cfg.chain.clone(), Arc::clone(signer)),
+            ),
+        }
         .map_err(ClientError::Config)?;
         // SEAM-15 INV-KEY-16: no early data and no resumption, so every session is a fresh hybrid exchange
         if tls_cfg.enable_early_data {

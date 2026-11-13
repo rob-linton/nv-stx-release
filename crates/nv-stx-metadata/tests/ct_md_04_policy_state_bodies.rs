@@ -120,6 +120,7 @@ fn record() -> BucketRecord {
         bucket_policy_generation: 7,
         state: BucketState::Active as i32,
         context: context(false).to_cbe_vec(),
+        folders_ever: false,
         provider_attachment: Vec::new(),
     }
 }
@@ -149,7 +150,8 @@ fn check_case<T: Body + Record + Debug + PartialEq>(c: &Case, want: Option<T>) {
 fn ct_md_04_policy_state_bodies_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
-    assert_eq!((ok.len(), bad.len()), (6, 35), "case set changed");
+    // S4.7 adds field 11 (`folders_ever`): one ok case (true) and one negative (false written explicitly)
+    assert_eq!((ok.len(), bad.len()), (7, 36), "case set changed");
     for c in &all {
         match (c.message.as_str(), c.name.as_str()) {
             ("BucketNameEntry", n) => check_case(
@@ -187,6 +189,14 @@ fn ct_md_04_policy_state_bodies_golden() {
                         &[0x00, 0x01, 0x00, 0x01, 0x01],
                     ]
                     .concat(),
+                    ..record()
+                }),
+            ),
+            // S4.7: field 11, the bucket has had a folder
+            ("BucketRecord", "record-folders-ever") => check_case(
+                c,
+                Some(BucketRecord {
+                    folders_ever: true,
                     ..record()
                 }),
             ),
