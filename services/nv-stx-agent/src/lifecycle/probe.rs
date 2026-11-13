@@ -408,6 +408,16 @@ impl PlatformProber {
         }
     }
 
+    /// The online CPUs (SEAM-19 §3.8 rule 3, the fit check of a budgeted preset): `/sys/devices/system/cpu/online`,
+    /// one `a-b,c` list (`nv_stx_config::placement::parse_cpu_list`) with at most one trailing newline. No file is
+    /// absent; anything else that is not such a list is unreadable, never a default. Read once at startup, and only
+    /// for a budgeted preset.
+    pub(crate) fn online_cpus(&self) -> Result<Vec<usize>, ProbeError> {
+        let t = self.read_text("/sys/devices/system/cpu/online", MAX_SMALL)?;
+        let list = t.strip_suffix('\n').unwrap_or(&t);
+        nv_stx_config::placement::parse_cpu_list(list).map_err(|_| ProbeError::Unreadable)
+    }
+
     /// The network interface names (owner ruling G2-R3, the inventory report's `nics`): the entries of
     /// `/sys/class/net`, sorted, through [`Self::class_entries`] (the same bound and symlink policy). More than the
     /// report's `MAX_NICS`, or a name the report refuses (a control character, whitespace or `=`), is unreadable: the

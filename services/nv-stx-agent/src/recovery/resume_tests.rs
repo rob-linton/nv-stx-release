@@ -255,6 +255,13 @@ fn recovery_resume_audits_first_then_asks_the_ticker_and_answers_readiness() {
         (&want.management, &want.data, &want.roles)
     );
     assert_eq!(v.readiness.development, want.development);
+    // a readable count is a number, the one GET /v1/readiness's builder reads
+    assert_eq!(v.readiness.installed_count, Some(want.installed_count));
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["readiness"]["installed_count"]
+            .is_u64(),
+        "{body}"
+    );
     // the record, written once, then the reconcile
     assert!(set.reconcile_is_owed(), "no reconcile was asked");
     let all = events(&h);
@@ -394,4 +401,58 @@ fn recovery_resume_writes_nothing_and_asks_nothing_when_the_journal_cannot_persi
         "no resume record"
     );
     assert!(set.reconcile_is_owed());
+}
+
+/// S0.18 review HIGH: a `0x8032` frame that does not decode leaves `GET /v1/readiness`'s builder refusing (no invented
+/// count), but never turns a resume, whose record and reconcile are already done, into a refusal. ALLOW: 200, one
+/// record, a reconcile asked, `providers` unavailable and the readiness count JSON `null` (the key present, the typed
+/// decode `None`). DENY of an invented count: never 0 in the resume body, and the `GET /v1/readiness` builder gives
+/// nothing on the same journal.
+#[test]
+fn recovery_resume_answers_after_its_record_when_an_installation_record_does_not_decode() {
+    let d = tmp("resume-corrupt-install");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("journal"), NODE_BYTES).unwrap(),
+    ));
+    let (h, set) = resume_host(
+        &d.0,
+        Arc::clone(&j),
+        NodeId::from_bytes(NODE_BYTES).unwrap(),
+        None,
+    );
+    let a = Kp::new();
+    set_policy(&h, &[a.pk()], None);
+    let tok = token(&h, 1000, &a);
+    assert!(crate::mgmt::session::readiness_body(&h).is_some());
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            nv_stx_config::installation_record::RECORD_TYPE,
+            nv_stx_config::installation_record::PAYLOAD_VERSION,
+            vec![0xFF],
+        )])
+        .unwrap();
+    assert!(
+        crate::mgmt::session::readiness_body(&h).is_none(),
+        "GET /v1/readiness's builder invented a count over an undecodable record"
+    );
+    let before = resumed(&h).len();
+    let (s, _, body) = rec(&h, 1000, &resume_req(Some(&tok)));
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(resumed(&h).len(), before + 1, "exactly one resume record");
+    assert!(set.reconcile_is_owed(), "no reconcile was asked");
+    let v: RecoveryResumed = serde_json::from_str(&body).unwrap();
+    assert!(
+        matches!(v.providers, EvidenceSection::Unavailable { .. }),
+        "{body}"
+    );
+    // the owner ruling of 13 November 2026: the unknown count is JSON null with the key present, never 0
+    assert_eq!(v.readiness.installed_count, None);
+    let raw: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        raw["readiness"].get("installed_count"),
+        Some(&serde_json::Value::Null),
+        "{body}"
+    );
 }

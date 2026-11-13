@@ -23,9 +23,11 @@
 //!   fence with `LK_NAMESPACE_EPOCH_STALE`. `NoWriterLock` locks the WriterLock `0x12` key in `apply`'s one batch and
 //!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). `QuotaReservation` (SEAM-21 slice 2,
 //!   SEAM-05 G10) reads the bucket-scope QuotaReservation `0x60` record locked and refuses an absent one with
-//!   `ADM_RESERVATION_FENCED`. PolicyGuards, BindingGeneration, ProviderProfile and RecordLive need record bodies
-//!   SEAM-03 does not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted
-//!   silently.
+//!   `ADM_RESERVATION_FENCED`. `RecordLive` (§3.15, S4.2 task 4) finds the record's grouped RecordDirectory `0x22`
+//!   entry through its RecordOwner `0x2B` row, reads the entry locked and admits only a `Protected` or
+//!   `UnderProtected` entry at the expected live generation (`record_live`); anything else is `MD_CONFLICT`.
+//!   PolicyGuards, BindingGeneration and ProviderProfile need record bodies SEAM-03 does not register yet. They are
+//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -949,6 +951,52 @@ pub(crate) fn fence_admits(
         "cp-019: the namespace fence refuses the mutation (absent, another epoch or not active)"
     );
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
+}
+
+/// The grouped RecordDirectory `0x22` key of `record`, from its RecordOwner `0x2B` intent row (D37 K2). The row was
+/// decoded through the §3.5 owner check and R9 (its `record_id` is its key's), so only its object is read here.
+pub(crate) fn record_entry_key(
+    owner: &nv_stx_metadata::records::record_directory::RecordOwner,
+    record: nv_stx_types::id::RecordId,
+) -> Result<nv_stx_metadata::authority::RecordDirectoryKey, MdError> {
+    let malformed = || NvStxError::builder(md::MD_VALUE_MALFORMED).build();
+    let bucket = <[u8; 16]>::try_from(owner.bucket_id.as_slice())
+        .ok()
+        .and_then(|b| BucketId::from_bytes(b).ok())
+        .ok_or_else(malformed)?;
+    let key =
+        nv_stx_types::name::ObjectKey::from_wire_bytes(&owner.key).map_err(|_| malformed())?;
+    Ok(nv_stx_metadata::authority::RecordDirectoryKey {
+        bucket,
+        key,
+        record,
+    })
+}
+
+/// `Guard::RecordLive` (SEAM-03 §3.15): a reuse pin is admitted only against a record whose RecordDirectory entry is
+/// present, at `expected` live generation and in a live protection state (`Protected` or `UnderProtected`). An absent
+/// entry, another generation (the record was retired or flipped since the writer read it), `Staged` (not yet
+/// published), `Retiring` or `Retired` is `MD_CONFLICT`: the writer loses the race and creates a fresh record (MVP §10
+/// L750). A stored state this build does not know is `MD_VALUE_MALFORMED`, never admitted.
+pub(crate) fn record_live(
+    entry: Option<&nv_stx_metadata::records::record_directory::RecordDirectoryEntry>,
+    expected: u64,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    let Some(e) = entry else {
+        return Err(conflict());
+    };
+    let state = e
+        .state()
+        .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
+    match state {
+        ProtectionState::Protected | ProtectionState::UnderProtected
+            if e.live_generation == expected =>
+        {
+            Ok(())
+        }
+        _ => Err(conflict()),
+    }
 }
 
 /// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
@@ -3320,6 +3368,33 @@ impl GuardedTxn for TikvTxn<'_> {
                 self.held.insert(k.clone(), holder);
                 self.absent.push(k);
                 Ok(())
+            }
+            Guard::RecordLive {
+                record,
+                live_generation,
+            } => {
+                // SEAM-03 INV-MD-16: since D37 K2 the RecordDirectory 0x22 entry (§3.15, S4.2 task 4 slice 1) is grouped
+                // under its object, so the record's RecordOwner 0x2B intent row (written before the entry and never
+                // deleted) names the group; a snapshot read, as the row never changes once written
+                let owner = self
+                    .read::<nv_stx_metadata::records::record_directory::RecordOwner>(
+                        &nv_stx_metadata::authority::RecordOwnerKey { record },
+                        false,
+                    )
+                    .await?;
+                let Some(owner) = owner else {
+                    // no such record in this namespace: the writer loses the race and creates a fresh record
+                    return Err(conflict());
+                };
+                let key = record_entry_key(&owner.record, record)?;
+                // SEAM-03 INV-MD-16: the entry is read locked, so it enters the write set: a retire transaction,
+                // which writes the same key, and this pin cannot both commit
+                let entry = self
+                    .read::<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>(
+                        &key, true,
+                    )
+                    .await?;
+                record_live(entry.as_ref().map(|e| &e.record), live_generation)
             }
             _ => Err(unsupported()),
         }
