@@ -26,8 +26,9 @@
 //! refused, never clamped (nv-stx7's SEAM-14 ruling).
 //!
 //! **Read-only interim** (nv-stx3's review, Q3): the idle deadline is never extended here, so a cluster session lapses
-//! at its stored idle deadline even while in use: shorter, never longer. The idle-extension compare-and-set belongs to
-//! the cluster session issuer's slice.
+//! at its stored idle deadline even while in use: shorter, never longer. The idle deadline is defined by the issuer's
+//! refresh (nv-stx5's ruling, option b), and its extension belongs to the cluster session issuer's slice;
+//! `last_used_ms` is never read, since nothing here advances it.
 //!
 //! Nothing here logs; the caller logs without the token or its hash (both are credentials: the hash is an index key).
 
@@ -70,20 +71,18 @@ pub type ResolveFn<'a> =
 
 /// Whether `rec`'s deadlines sit within §3.7's cluster bounds, measured from its authentication time: a record that
 /// claims a longer life than any issuer may grant is refused, never honoured.
-fn within_bounds(rec: &SessionRecord) -> bool {
+///
+/// The idle and access windows are measured from `now`, never from `last_used_ms`: nothing in this slice advances that
+/// field, so it is never read as fresh (nv-stx5's ruling). Whatever refresh set them, a granted idle deadline is at most
+/// 4 h and an access deadline at most 60 min after a moment at or before `now`, so one further ahead is malformed.
+fn within_bounds(rec: &SessionRecord, now: u64) -> bool {
     let start = rec.auth_time_ms;
     rec.absolute_expires_at_ms > start
         && rec.absolute_expires_at_ms - start <= MAX_CLUSTER_ABSOLUTE_MS
         && rec.idle_expires_at_ms <= rec.absolute_expires_at_ms
         && rec.access_expires_at_ms <= rec.absolute_expires_at_ms
-        && rec
-            .idle_expires_at_ms
-            .saturating_sub(rec.last_used_ms.max(start))
-            <= MAX_CLUSTER_IDLE_MS
-        && rec
-            .access_expires_at_ms
-            .saturating_sub(start.max(rec.last_used_ms))
-            <= MAX_CLUSTER_ACCESS_MS
+        && rec.idle_expires_at_ms.saturating_sub(now) <= MAX_CLUSTER_IDLE_MS
+        && rec.access_expires_at_ms.saturating_sub(now) <= MAX_CLUSTER_ACCESS_MS
 }
 
 /// Verifies `presented` as a cluster access token (module docs for the order). `resolve` is asked at most once, and
@@ -112,7 +111,7 @@ pub fn verify_cluster_access(
         || rec.audience != Audience::ClusterMgmt(cluster)
         || rec.authority != AuthorityScope::Cluster(cluster)
         || rec.restriction != Restriction::None
-        || !within_bounds(rec)
+        || !within_bounds(rec, now)
     {
         return Err(AuthError::TokenInvalid);
     }

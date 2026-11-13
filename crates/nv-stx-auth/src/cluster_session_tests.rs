@@ -198,8 +198,9 @@ fn deny_a_record_over_the_cluster_maxima() {
     let tok = token::issue(TokenKind::Access).unwrap();
     let edits: [fn(&mut SessionRecord); 4] = [
         |r| r.absolute_expires_at_ms = T0 + 24 * HOUR_MS + 1,
-        |r| r.idle_expires_at_ms = T0 + 4 * HOUR_MS + 1,
-        |r| r.access_expires_at_ms = T0 + 60 * MINUTE_MS + 1,
+        // the idle and access windows count from now, never from last_used_ms (nv-stx5's ruling)
+        |r| r.idle_expires_at_ms = NOW + 4 * HOUR_MS + 1,
+        |r| r.access_expires_at_ms = NOW + 60 * MINUTE_MS + 1,
         |r| r.restriction = Restriction::HostMaintenance,
     ];
     for (i, edit) in edits.iter().enumerate() {
@@ -211,8 +212,15 @@ fn deny_a_record_over_the_cluster_maxima() {
     // PRESERVE: exactly at each maximum verifies
     let mut rec = record(&tok);
     rec.absolute_expires_at_ms = T0 + 24 * HOUR_MS;
-    rec.idle_expires_at_ms = T0 + 4 * HOUR_MS;
-    rec.access_expires_at_ms = T0 + 60 * MINUTE_MS;
+    rec.idle_expires_at_ms = NOW + 4 * HOUR_MS;
+    rec.access_expires_at_ms = NOW + 60 * MINUTE_MS;
+    assert!(
+        verify(tok.text(), Some(NOW), ok(rec.clone()), cluster(9))
+            .0
+            .is_ok()
+    );
+    // a stale last_used_ms changes nothing: it is never read as fresh
+    rec.last_used_ms = 0;
     assert!(verify(tok.text(), Some(NOW), ok(rec), cluster(9)).0.is_ok());
 }
 
