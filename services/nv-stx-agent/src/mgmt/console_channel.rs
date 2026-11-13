@@ -517,6 +517,9 @@ pub(crate) struct ChannelTarget {
     pub(crate) loaded_core: [u8; 32],
     /// HELLO key 16: the journal's `core_generation` (+1 per completed core upgrade), read with `loaded_core`.
     pub(crate) core_generation: u64,
+    /// HELLO key 20.2: whether the data stack's role units are up (`data_stack::data_ready`), sampled before every
+    /// attempt (WP-D1-04 task 3); false until the first sample.
+    pub(crate) data_ready: bool,
 }
 
 /// The HELLO mode code of a SEAM-19 §3.21 node mode (the same codes, SEAM-23 §3.10.1 key 12).
@@ -688,10 +691,11 @@ pub(crate) fn hello(t: &ChannelTarget) -> Hello {
         capabilities_digest: [0; 32],
         inventory_revision: 0,
         // the owner ruling RE-1 on SEAM-23 (10 November 2026): no role runs under the agent and the card has no
-        // role-assignment source, so key 20.4 is false (left off the wire) and key 20.3 lists no role
+        // role-assignment source, so key 20.4 is false (left off the wire) and key 20.3 lists no role. Key 20.2 is the
+        // data stack's role units as sampled before this attempt (WP-D1-04 task 3)
         readiness: Readiness {
             management_ready: true,
-            data_ready: false,
+            data_ready: t.data_ready,
             roles: Vec::new(),
             role_assignment: false,
         },
@@ -706,6 +710,8 @@ pub(crate) fn hello(t: &ChannelTarget) -> Hello {
 
 /// The channel task: sessions until aborted, with the R-C7 backoff between them. Before every attempt it re-reads the
 /// binding through `renew` (a renewed credential is dialled at once); a binding it cannot re-read keeps the last one.
+// the node facts each HELLO reads (mode, core, data stack) are one argument each, as the host holds them
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     t: ChannelTarget,
     keys: Keys,
@@ -714,6 +720,7 @@ pub(crate) async fn run(
     renew: Arc<RenewStore>,
     devmode: Option<Arc<crate::devmode::DevMode>>,
     packages: Option<Arc<PackageHost>>,
+    data_stack: super::data_stack::DataStackProbe,
 ) {
     let mut t = t;
     // RN-7: f is drawn once for this binding generation (the task's)
@@ -736,6 +743,12 @@ pub(crate) async fn run(
         // T6a: every HELLO reports the mode and epoch as they are at this attempt, and (WP-D1-03 T6a) the core's facts
         t = with_mode(t, devmode.as_deref());
         t = with_core(t, packages.as_deref());
+        // WP-D1-04 task 3: key 20.2 from the data stack's units now (systemctl children: off the runtime; a probe that
+        // panics is not ready)
+        let probe = Arc::clone(&data_stack);
+        t.data_ready = tokio::task::spawn_blocking(move || probe())
+            .await
+            .unwrap_or(false);
         let close = attempt(
             &t,
             &keys,
@@ -1469,6 +1482,7 @@ mod tests {
             development_epoch: NonZeroU64::MIN,
             loaded_core: [0; 32],
             core_generation: 0,
+            data_ready: false,
         }
     }
 
@@ -1732,6 +1746,22 @@ mod tests {
         let back = Hello::decode(&h.encode().unwrap()).unwrap();
         assert!(!back.readiness.role_assignment);
         assert!(back.readiness.roles.is_empty());
+    }
+
+    /// WP-D1-04 task 3: key 20.2 is the target's sampled data-stack state, both ways, and survives the codec.
+    #[test]
+    fn hello_carries_the_sampled_data_stack_state() {
+        for up in [true, false] {
+            let t = ChannelTarget {
+                data_ready: up,
+                ..target()
+            };
+            let h = hello(&t);
+            assert_eq!(h.readiness.data_ready, up);
+            assert!(h.readiness.management_ready);
+            let back = Hello::decode(&h.encode().unwrap()).unwrap();
+            assert_eq!(back.readiness.data_ready, up);
+        }
     }
 
     /// T6a: before every attempt the HELLO's mode and epoch are read from the node's development-mode state, so an
@@ -2026,7 +2056,17 @@ mod tests {
 
         let (_d, keys, renew) = renew_store("task-held");
         let held = Arc::new(ChannelState::default());
-        let task = run(t.clone(), keys, fast, Arc::clone(&held), renew, None, None);
+        let down: super::super::data_stack::DataStackProbe = Arc::new(|| false);
+        let task = run(
+            t.clone(),
+            keys,
+            fast,
+            Arc::clone(&held),
+            renew,
+            None,
+            None,
+            Arc::clone(&down),
+        );
         let ended =
             rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), task).await });
         assert!(
@@ -2039,7 +2079,16 @@ mod tests {
         let (_d2, keys, renew) = renew_store("task-released");
         let released = Arc::new(ChannelState::default());
         released.release(ReleaseReason::Removed);
-        let task = run(t, keys, fast, Arc::clone(&released), renew, None, None);
+        let task = run(
+            t,
+            keys,
+            fast,
+            Arc::clone(&released),
+            renew,
+            None,
+            None,
+            down,
+        );
         let ended = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await });
         assert!(ended.is_ok(), "a released task ends");
         assert_eq!(released.last_close(), Some(Close::Released));
