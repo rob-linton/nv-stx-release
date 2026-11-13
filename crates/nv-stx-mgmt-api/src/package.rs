@@ -7,7 +7,7 @@
 //! `name`.
 //!
 //! S1.7 PR-3 adds the pure client half: [`UploadClient`] (the request bytes), [`missing_chunks`] (the resume plan from
-//! the server's `received`) and the digest-derived idempotency keys, shared by `nv-stxctl plugins upload` and the
+//! the server's `received`) and the idempotency keys derived from the artifact digest, size and stream hash, shared by `nv-stxctl plugins upload` and the
 //! agent's router tests.
 
 use nv_stx_types::id::PackageUploadId;
@@ -237,8 +237,9 @@ impl UploadClient<'_> {
     }
 
     /// The head of `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R26) for a policy body of `len` bytes,
-    /// under `If-Match: "<generation>"` and `idempotency_key`; the caller sends the policy file's exact bytes after
-    /// it.
+    /// under `If-Match: "<generation>"` and `idempotency_key`, with `timestamp` (the trust timestamp envelope, already
+    /// unpadded base64url) in [`crate::trust::TRUST_TIMESTAMP_HEADER`] when given; the caller sends the policy file's
+    /// exact bytes after it.
     ///
     /// # Errors
     /// [`RequestError`] for a header value that could inject a header, or a malformed key.
@@ -246,20 +247,20 @@ impl UploadClient<'_> {
         &self,
         generation: u64,
         idempotency_key: &str,
+        timestamp: Option<&str>,
         len: usize,
     ) -> Result<String, RequestError> {
         let key = idempotency(idempotency_key)?;
         let (tag, len) = (format!("\"{generation}\""), len.to_string());
-        self.head(
-            "PUT",
-            crate::trust::TRUST_PATH,
-            &[
-                ("If-Match", &tag),
-                ("Idempotency-Key", key),
-                ("Content-Type", "application/json"),
-                ("Content-Length", &len),
-            ],
-        )
+        let mut headers = vec![("If-Match", tag.as_str()), ("Idempotency-Key", key)];
+        if let Some(t) = timestamp {
+            headers.push((crate::trust::TRUST_TIMESTAMP_HEADER, t));
+        }
+        headers.extend([
+            ("Content-Type", "application/json"),
+            ("Content-Length", len.as_str()),
+        ]);
+        self.head("PUT", crate::trust::TRUST_PATH, &headers)
     }
 
     /// The head of `POST /v1/system/plugin-installations` (`system.plugin_installations.create`, S1.7 PR-2) with a
@@ -476,21 +477,40 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The reservation's `Idempotency-Key` for the artifact `digest`: `ik_nvstxctl_r_` and the digest's first 32 hex
-/// digits. A retried client run replays the same reservation instead of opening a second session.
-pub fn reserve_idempotency_key(digest: &ArtifactDigest) -> String {
+/// What one upload's `Idempotency-Key`s are derived from: the artifact `digest`, the stream's `total_size` and the
+/// SHA-256 of the whole stream (`stream_sha256`, the exact bytes the client sends). The signatures of a `.nvx` sit
+/// outside its manifest, so the signed, unsigned and differently signed builds of one release share `digest`; the stream
+/// hash is what tells them apart, so a retried run replays only the reservation of these very bytes (S4.26 F1, F2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadBytes<'a> {
+    /// SEAM-19's `artifact_digest` (the reservation's `expected_digest`).
+    pub digest: &'a ArtifactDigest,
+    /// The stream's length in bytes (the reservation's `total_size`).
+    pub total_size: u64,
+    /// SHA-256 of the whole stream.
+    pub stream_sha256: &'a [u8; 32],
+}
+
+/// `ik_nvstxctl_<tag>_`, the digest's and the stream hash's first 32 hex digits each, and the decimal size: at most
+/// 90 bytes, inside SEAM-20 §3.14's 16-128.
+fn upload_key(tag: char, b: &UploadBytes<'_>) -> String {
     format!(
-        "ik_nvstxctl_r_{}",
-        hex(digest.as_bytes().get(..16).unwrap_or_default())
+        "ik_nvstxctl_{tag}_{}_{}_{}",
+        hex(b.digest.as_bytes().get(..16).unwrap_or_default()),
+        hex(b.stream_sha256.get(..16).unwrap_or_default()),
+        b.total_size
     )
 }
 
-/// The completion's `Idempotency-Key` for the artifact `digest`: `ik_nvstxctl_c_` and the digest's first 32 hex digits.
-pub fn complete_idempotency_key(digest: &ArtifactDigest) -> String {
-    format!(
-        "ik_nvstxctl_c_{}",
-        hex(digest.as_bytes().get(..16).unwrap_or_default())
-    )
+/// The reservation's `Idempotency-Key` for the upload of `b`'s bytes. A retried client run replays the same
+/// reservation instead of opening a second session; another stream of the same artifact digest gets its own.
+pub fn reserve_idempotency_key(b: &UploadBytes<'_>) -> String {
+    upload_key('r', b)
+}
+
+/// The completion's `Idempotency-Key` for the upload of `b`'s bytes.
+pub fn complete_idempotency_key(b: &UploadBytes<'_>) -> String {
+    upload_key('c', b)
 }
 
 /// The ranges of `0..total_size` that `received` does not cover, ascending, each at most `max_chunk_bytes` long (a
@@ -649,14 +669,43 @@ mod tests {
             "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
                 .parse()
                 .unwrap();
+        let stream = [0xa5u8; 32];
+        let b = UploadBytes {
+            digest: &d,
+            total_size: 13312,
+            stream_sha256: &stream,
+        };
+        let r = reserve_idempotency_key(&b);
         assert_eq!(
-            reserve_idempotency_key(&d),
-            "ik_nvstxctl_r_00112233445566778899aabbccddeeff"
+            r,
+            "ik_nvstxctl_r_00112233445566778899aabbccddeeff_a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5_13312"
         );
         assert_eq!(
-            complete_idempotency_key(&d),
-            "ik_nvstxctl_c_00112233445566778899aabbccddeeff"
+            complete_idempotency_key(&b),
+            "ik_nvstxctl_c_00112233445566778899aabbccddeeff_a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5_13312"
         );
+        // S4.26 F1: another stream of the same digest (a differently signed build) has its own key; F2: so has the same
+        // digest at another size (the unsigned build); the largest size still gives a valid key
+        let other = [0x5au8; 32];
+        assert_ne!(
+            reserve_idempotency_key(&UploadBytes {
+                stream_sha256: &other,
+                ..b
+            }),
+            r
+        );
+        assert_ne!(
+            reserve_idempotency_key(&UploadBytes {
+                total_size: 9216,
+                ..b
+            }),
+            r
+        );
+        let max = reserve_idempotency_key(&UploadBytes {
+            total_size: MAX_TOTAL_SIZE,
+            ..b
+        });
+        assert_eq!(idempotency(&max), Ok(max.as_str()));
     }
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";

@@ -266,6 +266,15 @@ impl NodeView {
             },
         }
     }
+
+    /// This view with `installed_count` set to `n`, the count the serving host read from its own installation state
+    /// (SEAM-17 §3.11 "installed count", ADMIN §1.1 L26; the same number as `GET /v1/readiness`). This crate does no
+    /// I/O: the caller supplies the number.
+    #[must_use]
+    pub fn with_installed_count(mut self, n: u32) -> Self {
+        self.installed_count = n;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +308,10 @@ mod tests {
         assert_eq!(v["authority_scope"], "node");
         assert_eq!(v["links"]["footprint"], "/v1/system/footprint");
         assert_eq!(v["installed_count"], 0);
+        // the host's own count replaces the empty host's 0, nothing else
+        let counted = serde_json::to_value(none.clone().with_installed_count(2)).unwrap();
+        assert_eq!(counted["installed_count"], 2);
+        assert_eq!(counted["roles"], v["roles"]);
         assert_eq!(v["roles"].as_array().map(Vec::len), Some(3));
 
         let p = NodePlatform {

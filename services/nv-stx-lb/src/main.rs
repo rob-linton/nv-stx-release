@@ -92,7 +92,8 @@ const SESSION_DEGRADED_AFTER: std::time::Duration = std::time::Duration::from_se
 /// The storage sessions that carry META only, beside an exec pool of more than one session (`config::META_SESSIONS`).
 #[cfg(feature = "provider-cp-021")]
 use config::META_SESSIONS;
-// SEAM-08 INV-RPC-16: storage holds at most 40 sessions (nv-stx-storage `acceptor::MAX_SESSIONS`); one lb's full pool
+// SEAM-08 INV-RPC-16: storage holds at most 40 sessions on a card, 56 on a generic host (nv-stx-storage
+// `acceptor::MAX_SESSIONS`); one lb's full pool
 // (`lbs_per_storage` 1) and these leave one free for a re-established session whose lost one has not yet released its
 // slot
 #[cfg(feature = "provider-cp-021")]

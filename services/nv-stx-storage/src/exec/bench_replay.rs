@@ -683,7 +683,7 @@ pub(crate) fn check_earlier(
             integrity()
         })?;
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
-        // SEAM-04 INV-PF-13, SEAM-05 condition 3: only the very record the entry names, whole, with its own digest
+        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with its own digest (nv-stx condition 3)
         if *r.record_id.as_bytes() != e.record_id
             || r.locator != e.locator
             || u64::try_from(payload.len()).ok() != Some(r.logical_length)
@@ -1270,7 +1270,7 @@ fn replay_one(
                     let job = match pending_v5 {
                         None => job,
                         Some((earlier, carrier)) => {
-                            // SEAM-05 condition 3: a record unread or unmatched holds the carrier (the record's own:
+                            // nv-stx condition 3: a record unread or unmatched holds the carrier (the record's own:
                             // quarantined after consecutive starts, its segments kept), never an absent or short object
                             let mut receipts = port.earlier(&earlier, &carrier).map_err(own)?;
                             receipts.push(carrier);
