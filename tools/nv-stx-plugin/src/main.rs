@@ -34,7 +34,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: nv-stx-plugin new <name> [--template rust-multi-hook] [--dir <parent>] \
+const USAGE: &str = "usage: nv-stx-plugin new <name> [--template rust-multi-hook|async-worker] [--dir <parent>] \
 [--sdk-path <nv-stx checkout>/crates/nv-stx-plugin-sdk]\n       \
 nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class> \
 --kernel-min <major.minor> --memory-bytes <n> --cpu-milli <n> [--entry-kind tool|service|worker] \
@@ -224,7 +224,8 @@ struct NewArgs {
     sdk_path: Option<PathBuf>,
 }
 
-/// `new <name> [--template rust-multi-hook] [--dir <parent>]`; the name is checked by `scaffold::render`.
+/// `new <name> [--template rust-multi-hook|async-worker] [--dir <parent>]`; the name and the template are checked by
+/// `scaffold::render`.
 fn parse_new(args: &[String]) -> Result<NewArgs, String> {
     let mut it = args.iter();
     let name = it
