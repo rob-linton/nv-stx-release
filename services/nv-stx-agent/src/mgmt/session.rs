@@ -549,7 +549,12 @@ async fn route<S: AsyncRead + Unpin>(
         && super::kms_relay::is_route(&head)
         && let Some(relay) = &host.kms_relay
     {
-        return super::kms_relay::route(s, head, peer, relay).await;
+        // SEAM-13 INV-ID-17: a dev-* trust bundle admits only while the node is in development
+        let development = host
+            .devmode
+            .as_deref()
+            .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development);
+        return super::kms_relay::route(s, head, peer, development, relay).await;
     }
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
@@ -938,10 +943,13 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         listeners.push("agent.recovery.local".to_owned());
     }
     let as_of = host.wall(host.now_ms()).ok()?;
-    Some(
-        discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
-            .with_count(installed),
-    )
+    let mut body =
+        discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development);
+    // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
+    if let Some(reason) = host.kms_relay.as_ref().and_then(|r| r.closed_reason()) {
+        body.data.reasons.push(reason.to_owned());
+    }
+    Some(body.with_count(installed))
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.

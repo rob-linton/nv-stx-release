@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage as BedUsage};
-use nv_stx_identity::cert::pem_certificates;
+use nv_stx_config::bootstrap::{Identity, IdentityFeed, IdentityInput, IdentityStore};
+use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage as BedUsage, sign_bundle};
+use nv_stx_identity::cert::{leaf_serial, pem_certificates};
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+use nv_stx_identity::trust::{BundleMember, Capability, TrustBundleContent};
 use nv_stx_mgmt_api::scc::{
     CAP_KMS_ADMIN_V1, HelloAck, KmsAdminResult, Role, ScBody, decode_packet, encode_packet,
 };
@@ -93,12 +95,24 @@ impl Bed {
         MgmtPin::from_mk_certificate(&certs[0]).unwrap()
     }
 
+    /// `[identity.store]` for a bundle of `domain`, generation `generation`, whose `svc` plane is this bed's CA (and
+    /// `retired` lists it when `retire`), signed by a fresh root and written to `name` in the bed's directory.
+    fn store_of(&self, name: &str, domain: &str, generation: u64, retire: bool) -> IdentityStore {
+        let (bytes, pin) =
+            sign_bundle(&bundle_content(&self.ca, domain, generation, retire)).unwrap();
+        let path = self._dir.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        IdentityStore {
+            root_spki_sha256: pin,
+            trust_bundle: path,
+        }
+    }
+
+    /// The relay's trust as production loads it: the signed `prod` bundle of this bed, through `source::load_trust`.
     fn trust(&self) -> ServiceClientTrust {
-        ServiceClientTrust::new(
-            vec![CertificateDer::from(self.ca.cert_der().to_vec())],
-            ClusterId::from_bytes(CLUSTER).unwrap(),
-        )
-        .unwrap()
+        source::load_trust(&self.store_of("bundle.cbor", "prod", 1, false), 0)
+            .unwrap()
+            .0
     }
 
     /// A clientAuth leaf of `ca` for `nvstx://<domain>/<cluster>/node/<node>/role/<role>[/q/<q>]`.
@@ -302,9 +316,79 @@ impl KmsScc for Recorder {
     }
 }
 
-/// A relay with this bed's trust over `scc`.
+/// The feed member's ID in every test bundle.
+const MEMBER: [u8; 16] = [0x4d; 16];
+
+/// A v1 bundle of `domain` at `generation` whose `svc` plane is `ca` (retired when `retire`), with one verifier member
+/// holding `admission-sign` and `feed-sign`.
+fn bundle_content(ca: &BedCa, domain: &str, generation: u64, retire: bool) -> TrustBundleContent {
+    let member = ca
+        .issue_leaf(
+            "verifier member",
+            BedUsage::Both,
+            now_s() - 300,
+            now_s() + 3600,
+        )
+        .unwrap()
+        .cert_der;
+    let ca_der = ca.cert_der().to_vec();
+    TrustBundleContent {
+        trust_domain: domain.to_owned(),
+        cluster_id: CLUSTER,
+        generation,
+        issued_at_ms: 1_800_000_000_000,
+        retired: if retire {
+            vec![cert_spki_sha256(&ca_der).unwrap()]
+        } else {
+            Vec::new()
+        },
+        planes: vec![(Plane::Svc, vec![ca_der])],
+        feed_signers: vec![cert_spki_sha256(&member).unwrap()],
+        members: vec![BundleMember {
+            id: MEMBER,
+            node: [0x11; 16],
+            cert: member,
+            capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+        }],
+        min_peer_bundle: 1,
+        nvidia_roots: Vec::new(),
+    }
+}
+
+/// The feed stand-in (`LeafRevocation`, the route's only view of the feed): fresh or not, and the serials and nodes it
+/// revokes. The real feed client and `RevocationView::revokes_leaf` are SEAM-13's, tested there.
+#[derive(Default)]
+struct Feed {
+    stale: bool,
+    serials: Vec<Vec<u8>>,
+    nodes: Vec<[u8; 16]>,
+}
+
+impl LeafRevocation for Feed {
+    fn is_fresh(&self, now_ms: u64, max_staleness_ms: u64) -> bool {
+        assert!(now_ms > 1_700_000_000_000, "harness: the route's clock");
+        assert_eq!(max_staleness_ms, STALENESS_MS, "the configured bound");
+        !self.stale
+    }
+    fn revokes_leaf(&self, serial: &[u8], node: &[u8; 16], _lineage: &[[u8; 16]]) -> bool {
+        self.serials.iter().any(|s| s == serial) || self.nodes.contains(node)
+    }
+}
+
+/// The staleness bound the tests' relays carry.
+const STALENESS_MS: u64 = 120_000;
+
+/// A relay with this bed's trust and `feed` over `scc`.
+fn relay_with(b: &Bed, feed: Option<Feed>, scc: Arc<dyn KmsScc>) -> Option<Arc<KmsRelay>> {
+    Some(Arc::new(KmsRelay::new(Some(b.trust()), scc).with_feed(
+        feed.map(|f| Arc::new(f) as RelayFeed),
+        STALENESS_MS,
+    )))
+}
+
+/// A relay with this bed's trust and a fresh feed that revokes nothing over `scc`.
 fn relay_over(b: &Bed, scc: Arc<dyn KmsScc>) -> Option<Arc<KmsRelay>> {
-    Some(Arc::new(KmsRelay::new(Some(b.trust()), scc)))
+    relay_with(b, Some(Feed::default()), scc)
 }
 
 /// A request that is no valid `KmsAdminRequest`: the agent never decodes it.
@@ -355,8 +439,9 @@ fn ct_mgt_68_kms_relay_allow_cp023_relays_unchanged() {
 /// (each declares 100,000 bytes and sends none, so a body read would be a 413 or a stall): a `storage` leaf, CP-020's
 /// `plugin-worker/q/cp-020`, an unqualified `plugin-worker`, this node's own `agent` leaf, and a caller with no
 /// certificate, without and with a valid node session. Leaves outside the trust (a `dev-*` domain, another cluster,
-/// another CA) get no answer at all: the handshake refuses them. Nothing reaches the SCC. PRESERVE: CP-023's leaf on
-/// the same listener still relays.
+/// another CA) are 403 `ID_ROLE_MISMATCH` too: since review L4 the handshake accepts any client certificate and the
+/// route runs the chain, domain and cluster checks. Nothing reaches the SCC. PRESERVE: CP-023's leaf on the same
+/// listener still relays.
 #[test]
 fn ct_mgt_68_kms_relay_deny_other_callers_before_the_body() {
     let b = bed("deny");
@@ -434,8 +519,12 @@ fn ct_mgt_68_kms_relay_deny_other_callers_before_the_body() {
             ),
         ];
         for (who, cert) in outside {
-            let resp = ask(addr, b.pin(), Some(cert), &post(&opaque(10), 10, None)).await;
-            assert!(!resp.starts_with(b"HTTP/"), "{who}: answered");
+            let resp = ask(addr, b.pin(), Some(cert), &post(b"", 100_000, None)).await;
+            assert_eq!(
+                problem(&resp),
+                (403, "ID_ROLE_MISMATCH".to_owned()),
+                "{who}"
+            );
         }
         assert!(rec.seen().is_empty(), "nothing reached the SCC");
         // PRESERVE
@@ -619,5 +708,385 @@ fn ct_mgt_68_kms_relay_scc_peer_without_the_kms_role_gets_nothing() {
                 (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned())
             );
         }
+    });
+}
+
+/// `GET path` with `bearer`.
+fn get(path: &str, bearer: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {bearer}\r\n\r\n")
+        .into_bytes()
+}
+
+/// A node session's bearer, by the local login over `addr`, presenting `cert` as the client certificate.
+async fn session_presenting(addr: SocketAddr, pin: MgmtPin, cert: Arc<CertifiedKey>) -> String {
+    let body = format!(r#"{{"mechanism":"local","username":"admin","password":"{PW}"}}"#);
+    let req = format!(
+        "POST /v1/auth/sessions HTTP/1.1\r\nhost: node\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, _, b) = parse(&ask(addr, pin, Some(cert), req.as_bytes()).await);
+    assert_eq!(status, 201, "login presenting a client certificate");
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    v["access_token"].as_str().unwrap().to_owned()
+}
+
+/// S4.17 DENY (SEAM-13 §3.13.1 rule 1, review M1 on #2233): a CP-023 leaf the feed revokes, by its certificate serial
+/// or by its node, is 409 `ID_ADMISSION_REVOKED` (kind `fenced`, schemas/errors/id.v1.toml) before a byte of the body
+/// (100,000 declared, none sent); nothing
+/// reaches the SCC. PRESERVE: a CP-023 leaf of the same CA and node whose serial is not revoked relays, through the
+/// same feed.
+#[test]
+fn s4_17_kms_relay_deny_a_revoked_cp023_leaf_by_serial_or_node() {
+    rt().block_on(async {
+        for (who, by_node) in [("serial", false), ("node", true)] {
+            let b = bed("revoked");
+            let leaf = b.cp023();
+            let feed = if by_node {
+                Feed {
+                    nodes: vec![CP023_NODE],
+                    ..Feed::default()
+                }
+            } else {
+                Feed {
+                    serials: vec![leaf_serial(leaf.cert[0].as_ref()).unwrap()],
+                    ..Feed::default()
+                }
+            };
+            let nodes_revoked = by_node;
+            let rec = Recorder::new(Ok(b"ok".to_vec()));
+            let (addr, _h) = b.serve(relay_with(&b, Some(feed), rec.clone())).await;
+            let resp = ask(
+                addr,
+                b.pin(),
+                Some(Arc::clone(&leaf)),
+                &post(b"", 100_000, None),
+            )
+            .await;
+            assert_eq!(
+                problem(&resp),
+                (409, "ID_ADMISSION_REVOKED".to_owned()),
+                "{who}"
+            );
+            assert!(rec.seen().is_empty(), "{who}: nothing reached the SCC");
+            // PRESERVE: another leaf of the same node passes only when the node itself is not revoked
+            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
+            if nodes_revoked {
+                assert_eq!(problem(&resp), (409, "ID_ADMISSION_REVOKED".to_owned()));
+            } else {
+                assert_eq!(parse(&resp).0, 200, "{who}: an unrevoked serial relays");
+                assert_eq!(rec.seen(), vec![opaque(10)]);
+            }
+        }
+    });
+}
+
+/// S4.17 DENY (SEAM-13 INV-ID-10, §3.16 rule 3): with no feed, or a feed not caught up, a valid CP-023 leaf is 503
+/// `ID_REVOCATION_FEED_STALE` (kind `freshness_unavailable`, retry with backoff) before the body, nothing reaches the
+/// SCC, and readiness names the reason. The real feed
+/// client before its first quorum snapshot (one voter that never answers) is stale too. ALLOW: the same leaf with a
+/// fresh feed relays and readiness carries no relay reason.
+#[test]
+fn s4_17_kms_relay_deny_no_feed_or_a_stale_feed() {
+    rt().block_on(async {
+        let b0 = bed("stale-client");
+        let held = source::start_feed(
+            &IdentityFeed {
+                voters: vec![nv_stx_config::bootstrap::FeedVoter {
+                    member_id: MEMBER,
+                    node: NodeId::from_bytes([0x11; 16]).unwrap(),
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+                }],
+                cluster_id: CLUSTER,
+                max_staleness_s: 120,
+                max_clock_skew_s: 300,
+            },
+            &source::load_trust(&b0.store_of("feed.cbor", "prod", 1, false), 0)
+                .unwrap()
+                .1,
+            &b0.id.keys,
+            b0.id.certified.cert[1].as_ref(),
+        )
+        .unwrap();
+        let cases: Vec<(&str, Option<RelayFeed>, &str)> = vec![
+            ("no feed", None, "kms_relay_identity_feed_unavailable"),
+            (
+                "a stale feed",
+                Some(Arc::new(Feed {
+                    stale: true,
+                    ..Feed::default()
+                })),
+                "kms_relay_identity_feed_stale",
+            ),
+            (
+                "the feed client before a snapshot",
+                Some(Arc::new(held)),
+                "kms_relay_identity_feed_stale",
+            ),
+        ];
+        for (who, feed, reason) in cases {
+            let b = bed("stale");
+            let rec = Recorder::new(Ok(b"ok".to_vec()));
+            let relay = KmsRelay::new(Some(b.trust()), rec.clone()).with_feed(feed, STALENESS_MS);
+            assert_eq!(relay.closed_reason(), Some(reason), "{who}");
+            let (addr, h) = b.serve(Some(Arc::new(relay))).await;
+            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(b"", 100_000, None)).await;
+            assert_eq!(
+                problem(&resp),
+                (503, "ID_REVOCATION_FEED_STALE".to_owned()),
+                "{who}"
+            );
+            assert!(rec.seen().is_empty(), "{who}");
+            let r = crate::mgmt::session::readiness_body(&h).unwrap();
+            assert!(
+                r.data.reasons.iter().any(|x| x == reason),
+                "{who}: {:?}",
+                r.data.reasons
+            );
+        }
+        // ALLOW
+        let b = bed("stale-allow");
+        let rec = Recorder::new(Ok(b"ok".to_vec()));
+        let (addr, h) = b.serve(relay_over(&b, rec.clone())).await;
+        let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
+        assert_eq!(parse(&resp).0, 200);
+        assert_eq!(rec.seen(), vec![opaque(10)]);
+        let r = crate::mgmt::session::readiness_body(&h).unwrap();
+        assert!(
+            !r.data.reasons.iter().any(|x| x.starts_with("kms_relay_")),
+            "{:?}",
+            r.data.reasons
+        );
+    });
+}
+
+/// S4.17 DENY (SEAM-13 INV-ID-17): a `dev-*` bundle admits nothing on a production node. Through the route (this host
+/// has no development state machine, so it is production) a dev-domain CP-023 leaf under a dev bundle is 403
+/// `ID_ROLE_MISMATCH`; the check itself admits the same leaf only with `development` true.
+#[test]
+fn s4_17_kms_relay_deny_a_dev_bundle_on_a_production_node() {
+    rt().block_on(async {
+        let b = bed("dev-bundle");
+        const DEV: &str = "dev-0123456789abcdef";
+        let trust = source::load_trust(&b.store_of("dev.cbor", DEV, 1, false), 0)
+            .unwrap()
+            .0;
+        let node = NodeId::from_bytes(CP023_NODE).unwrap();
+        let dev_leaf = Bed::leaf_of(&b.ca, DEV, CLUSTER, node, "plugin-worker", Some("cp-023"));
+        let chain = dev_leaf.cert.clone();
+        let now = UnixTime::now();
+        assert!(trust.admit_cp023(&chain, now, true).is_ok(), "development");
+        assert_eq!(
+            trust.admit_cp023(&chain, now, false).unwrap_err(),
+            IdCode::TrustDomainMismatch
+        );
+        let rec = Recorder::new(Ok(b"never".to_vec()));
+        let relay = KmsRelay::new(Some(trust), rec.clone())
+            .with_feed(Some(Arc::new(Feed::default())), STALENESS_MS);
+        let (addr, _h) = b.serve(Some(Arc::new(relay))).await;
+        let resp = ask(addr, b.pin(), Some(dev_leaf), &post(b"", 100_000, None)).await;
+        assert_eq!(problem(&resp), (403, "ID_ROLE_MISMATCH".to_owned()));
+        assert!(rec.seen().is_empty());
+    });
+}
+
+/// S4.17 (the SEAM-19 owner's rule 2): the floor is read, never advanced. DENY: a bundle below the `0x8013`
+/// `trust_bundle_generation` floor is refused at load (naming `identity.store.trust_bundle`), and a loaded bundle the
+/// floor has since passed is `ID_FLOOR_ROLLBACK` at the route, before the body; an unreadable floor refuses too.
+/// ALLOW: at the floor it relays. The bed's journal floors are unchanged by all of it.
+#[test]
+fn s4_17_kms_relay_deny_a_bundle_below_the_floor() {
+    use nv_stx_identity::floors::FloorStore as _;
+    rt().block_on(async {
+        let b = bed("floor");
+        let c = source::load_trust(&b.store_of("g2.cbor", "prod", 2, false), 3).unwrap_err();
+        assert_eq!(c.key, "identity.store.trust_bundle");
+        assert!(c.reason.contains("ID_FLOOR_ROLLBACK"), "{c:?}");
+        for (floor, want) in [
+            (Some(3), Some("ID_FLOOR_ROLLBACK")),
+            (None, Some("ERR_INTERNAL")),
+            (Some(2), None),
+        ] {
+            let b = bed("floor");
+            let before = b.id.floors.load().unwrap();
+            let trust = source::load_trust(&b.store_of("g2.cbor", "prod", 2, false), 0)
+                .unwrap()
+                .0;
+            let rec = Recorder::new(Ok(b"ok".to_vec()));
+            let relay = KmsRelay::new(Some(trust), rec.clone())
+                .with_feed(Some(Arc::new(Feed::default())), STALENESS_MS)
+                .with_floor(Arc::new(move || floor));
+            let (addr, _h) = b.serve(Some(Arc::new(relay))).await;
+            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
+            match want {
+                Some(code) => {
+                    assert_eq!(problem(&resp).1, code, "{floor:?}");
+                    assert!(rec.seen().is_empty());
+                }
+                None => assert_eq!(parse(&resp).0, 200),
+            }
+            assert_eq!(
+                b.id.floors.load().unwrap(),
+                before,
+                "the floor is never advanced"
+            );
+        }
+    });
+}
+
+/// S4.17 DENY at load (`source::load_trust`, each naming `identity.store.trust_bundle`): a bundle that does not verify
+/// under the configured pin, a bundle reached through a symlink, and a bundle whose only `svc` CA is retired. And for
+/// the feed (`source::start_feed`): a `cluster_id` that is not the bundle's, and a voter that names no `feed-sign`
+/// member. ALLOW: the bundle as written loads.
+#[test]
+fn s4_17_kms_relay_sources_refuse_unverifiable_inputs() {
+    let b = bed("sources");
+    let good = b.store_of("good.cbor", "prod", 1, false);
+    assert!(source::load_trust(&good, 0).is_ok());
+    let wrong_pin = IdentityStore {
+        root_spki_sha256: [0xab; 32],
+        ..good.clone()
+    };
+    let link = b._dir.0.join("link.cbor");
+    std::os::unix::fs::symlink(&good.trust_bundle, &link).unwrap();
+    let via_link = IdentityStore {
+        trust_bundle: link,
+        ..good.clone()
+    };
+    let retired = b.store_of("retired.cbor", "prod", 1, true);
+    for (who, s) in [
+        ("pin", wrong_pin),
+        ("symlink", via_link),
+        ("retired", retired),
+    ] {
+        let c = source::load_trust(&s, 0).unwrap_err();
+        assert_eq!(c.key, "identity.store.trust_bundle", "{who}: {c:?}");
+    }
+    let (_, bundle) = source::load_trust(&good, 0).unwrap();
+    let feed = |cluster: [u8; 16], member: [u8; 16]| IdentityFeed {
+        voters: vec![nv_stx_config::bootstrap::FeedVoter {
+            member_id: member,
+            node: NodeId::from_bytes([0x11; 16]).unwrap(),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+        }],
+        cluster_id: cluster,
+        max_staleness_s: 120,
+        max_clock_skew_s: 300,
+    };
+    let mk = b.id.certified.cert[1].as_ref();
+    for (f, key) in [
+        (feed([0xc2; 16], MEMBER), "identity.feed.cluster_id"),
+        (feed(CLUSTER, [0x77; 16]), "identity.feed.voters.member_id"),
+    ] {
+        let Err(c) = source::start_feed(&f, &bundle, &b.id.keys, mk) else {
+            panic!("{key}: started");
+        };
+        assert_eq!(c.key, key);
+    }
+}
+
+/// S4.17, the SEAM-19 owner's rule 1: a bad `[identity.store]` (a pin that verifies nothing, or a refused table) never
+/// fails anything: `source::open` returns a closed relay (readiness reason
+/// `kms_relay_identity_store_unavailable`), `agent.mgmt` serves `GET /v1/health` (200) to a session on the same
+/// listener, and CP-023's valid leaf is 403 `ID_ROLE_MISMATCH` with nothing reaching the SCC.
+#[test]
+fn s4_17_kms_relay_bad_identity_store_closes_the_relay_never_the_host() {
+    rt().block_on(async {
+        for bad_pin in [true, false] {
+            let b = bed("bad-pin");
+            let store = if bad_pin {
+                IdentityInput::Set(IdentityStore {
+                    root_spki_sha256: [0xab; 32],
+                    ..b.store_of("bundle.cbor", "prod", 1, false)
+                })
+            } else {
+                IdentityInput::Refused(nv_stx_config::bootstrap::BootstrapError::Invalid {
+                    path: "identity.store.root_spki_sha256".to_owned(),
+                    reason: "must be 64 hex digits",
+                })
+            };
+            let rec = Recorder::new(Ok(b"never".to_vec()));
+            let identity = Identity {
+                store,
+                feed: IdentityInput::Absent,
+            };
+            let relay = source::open(
+                source::Inputs {
+                    identity: &identity,
+                    floor: Arc::new(|| Some(0)),
+                    keys: Arc::clone(&b.id.keys),
+                    mk_cert: Some(b.id.certified.cert[1].as_ref().to_vec()),
+                },
+                rec.clone(),
+            );
+            assert_eq!(
+                relay.closed_reason(),
+                Some("kms_relay_identity_store_unavailable")
+            );
+            let (addr, h) = b.serve(Some(Arc::new(relay))).await;
+            let bearer = session(addr, b.pin()).await;
+            let (status, _, _) =
+                parse(&ask(addr, b.pin(), None, &get("/v1/health", &bearer)).await);
+            assert_eq!(status, 200, "the host serves");
+            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(b"", 100_000, None)).await;
+            assert_eq!(problem(&resp), (403, "ID_ROLE_MISMATCH".to_owned()));
+            assert!(rec.seen().is_empty());
+            let r = crate::mgmt::session::readiness_body(&h).unwrap();
+            assert!(
+                r.data
+                    .reasons
+                    .iter()
+                    .any(|x| x == "kms_relay_identity_store_unavailable")
+            );
+        }
+    });
+}
+
+/// S4.17, review L4 on #2233. With the relay's anchors wired, a session caller presenting a certificate that chains to
+/// nothing the node trusts (another CA's leaf, as a browser's smartcard would) completes the handshake, logs in,
+/// reaches the session routes (`GET /v1/health` 200), and never the relay: 403 `ID_ROLE_MISMATCH`, with its bearer
+/// too, and nothing reaches the SCC. PRESERVE: CP-023's leaf relays on the same listener.
+#[test]
+fn s4_17_l4_a_non_chaining_client_cert_reaches_session_routes_never_the_relay() {
+    rt().block_on(async {
+        let b = bed("l4");
+        let rec = Recorder::new(Ok(b"ok".to_vec()));
+        let (addr, _h) = b.serve(relay_over(&b, rec.clone())).await;
+        let stranger_ca = BedCa::new("a smartcard CA", now_s() - 300, now_s() + 86_400).unwrap();
+        let stranger = Bed::leaf_of(
+            &stranger_ca,
+            "prod",
+            CLUSTER,
+            NodeId::from_bytes(CP023_NODE).unwrap(),
+            "plugin-worker",
+            Some("cp-023"),
+        );
+        let bearer = session_presenting(addr, b.pin(), Arc::clone(&stranger)).await;
+        let (status, _, _) = parse(
+            &ask(
+                addr,
+                b.pin(),
+                Some(Arc::clone(&stranger)),
+                &get("/v1/health", &bearer),
+            )
+            .await,
+        );
+        assert_eq!(status, 200, "a session route");
+        for token in [None, Some(bearer.as_str())] {
+            let resp = ask(
+                addr,
+                b.pin(),
+                Some(Arc::clone(&stranger)),
+                &post(b"", 100_000, token),
+            )
+            .await;
+            assert_eq!(
+                problem(&resp),
+                (403, "ID_ROLE_MISMATCH".to_owned()),
+                "{token:?}"
+            );
+        }
+        assert!(rec.seen().is_empty());
+        let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
+        assert_eq!(parse(&resp).0, 200);
     });
 }
