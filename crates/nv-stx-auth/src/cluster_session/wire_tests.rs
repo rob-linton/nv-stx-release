@@ -73,7 +73,8 @@ fn kms2e_ii_a2_a_standing_carries_kind_and_home_or_is_refused() {
         (r.standing_kind, r.standing_home.as_slice()),
         (1, &HOME[..])
     );
-    let deny: [(&str, fn(&mut SessionResolveResult)); 6] = [
+    type Spoil = fn(&mut SessionResolveResult);
+    let deny: [(&str, Spoil); 6] = [
         ("no kind", |r| r.standing_kind = 0),
         ("unknown kind", |r| r.standing_kind = 7),
         ("no home", |r| r.standing_home.clear()),

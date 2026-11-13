@@ -1,3 +1,6 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
 // SEAM-03 §3.4.6 administrative TenantRecord `0x01` body (KMS 2e (ii-a2); nv-stx5's SEAM-03 and nv-stx7's SEAM-14
 // rulings of 14 November 2026). SEAM-14 §3.3 TenantRecord (minimal subset): what the namespace security-profile update
 // reads to judge the tenant root (SEAM-14 §3.11.1 rule 3, OD-AUZ-30, INV-AUZ-62: owner-only with no provider).

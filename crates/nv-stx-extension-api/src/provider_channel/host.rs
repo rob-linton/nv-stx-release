@@ -1053,7 +1053,7 @@ impl HostSession {
             if h.frame_type == FrameType::Request
                 && let Some(hm) = nested.as_mut()
             {
-                // SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rules 2-3: served only inside this open DISPATCH
+                // The SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rules 2-3: only inside this open DISPATCH
                 if let Err(why) =
                     self.serve_nested(&h, &frame_body, hm.methods, &mut *hm.serve, &sent, until)
                 {

@@ -369,8 +369,8 @@ pub fn decode(body: &[u8]) -> Result<Decoded, MalformedResult> {
                 state,
                 restriction: Restriction::None,
             };
-            // SEAM-14 (nv-stx7's ruling, KMS 2e (ii-a2)): a standing carries the row's kind and home from the same read;
-            // one without either is malformed, never defaulted, and no standing carries neither
+            // SEAM-14 INV-AUZ-15: a standing carries the row's kind and home from the same read (nv-stx7's ruling,
+            // KMS 2e (ii-a2)); one without either is malformed, never defaulted, and no standing carries neither
             let standing = match PrincipalStateGeneration::new(r.standing_state_generation) {
                 Some(state_generation) => Some(ClusterStanding {
                     state_generation,

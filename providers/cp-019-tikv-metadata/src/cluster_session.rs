@@ -271,7 +271,7 @@ pub fn to_cluster_view(r: &ResolvedClusterSession) -> Option<(ResolvedSession, C
         return None;
     };
     let standing = if r.principal.state == PRINCIPAL_ACTIVE {
-        // SEAM-14 (nv-stx7's ruling, KMS 2e (ii-a2)): kind and home from this same 0x04 read, never defaulted; the row
+        // SEAM-14 INV-AUZ-15: kind and home from this same 0x04 read, never defaulted (nv-stx7's ruling); the row
         // checks (kind 1..=6, home empty or a 16-byte non-zero tenant) make a miss here unreachable for a decoded row
         let home = if r.principal.home_tenant_id.is_empty() {
             PrincipalHome::System

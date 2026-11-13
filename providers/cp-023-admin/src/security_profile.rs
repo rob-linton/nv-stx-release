@@ -287,7 +287,7 @@ pub fn update(
         Ok(d) => d,
         Err(code) => return refuse(code, &id),
     };
-    // SEAM-16 §3.19.5 (KMS 2e (ii-a2) inner hop): fields 4, 9 and 14 are copied from the open dispatch unchanged; the
+    // The SEAM-16 §3.19.5 inner hop (KMS 2e (ii-a2)): fields 4, 9 and 14 are copied from the open dispatch as-is; the
     // agent compares them byte for byte with its own record of that dispatch and closes the session on any
     // difference, so the provider can attribute the write only to the caller the agent verified. Field 3 stays unset
     // (the provider adds no authority).

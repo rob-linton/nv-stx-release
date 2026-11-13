@@ -211,7 +211,7 @@ impl ClusterDispatch {
         );
         let storage = Arc::clone(&self.storage);
         let mut relay = move |digest: &[u8; 32], n: NestedRequest<'_>| -> NestedAnswer {
-            // SEAM-16 §3.19.5 inner hop (the coordinator's ruling (2), nv-stx7's ruling D): before any byte goes out
+            // The SEAM-16 §3.19.5 inner hop (coordinator ruling (2), nv-stx7's ruling D): before any byte goes out
             let Ok(f) = dispatch::inner_hop_fields(n.body) else {
                 tracing::warn!("cluster dispatch: the handler's nested request does not decode");
                 return NestedAnswer::Violation("a nested request that does not decode");
@@ -318,7 +318,7 @@ pub(crate) fn outer_request(
         Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
     };
     let if_match = revision_of(if_match_text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
-    // SEAM-20 §3.16: the key is required on this route and judged before anything runs
+    // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16)
     let key = match input.idempotency_key {
         Ok(Some(k)) => k,
         Ok(None) => return Err(Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),

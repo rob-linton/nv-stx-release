@@ -7,12 +7,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::publication::Body;
+#[allow(clippy::wildcard_imports)]
+use super::*;
 
-/// `(type name, SCHEMA_ID)` of each listed body.
+/// `(path, SCHEMA_ID)` of each listed body; [`type_name`] gives the path's type name. One `path` fragment, never a
+/// path pasted from two metavariables (SEAM-01 INV-WS-40).
 macro_rules! bodies {
-    ($($m:ident::$t:ident),+ $(,)?) => {
-        &[$((stringify!($t), <super::$m::$t as Body>::SCHEMA_ID)),+]
+    ($($p:path),+ $(,)?) => {
+        &[$((stringify!($p), <$p as Body>::SCHEMA_ID)),+]
     };
+}
+
+/// The type name at the end of a listed path (`stringify!` may space the `::`).
+fn type_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path).trim()
 }
 
 /// Every `Body` impl of this crate.
@@ -101,7 +109,9 @@ fn body_impls(dir: &std::path::Path, out: &mut BTreeSet<String>) {
             if !matches!(line.as_bytes().get(at.wrapping_sub(1)), Some(b' ' | b':')) {
                 continue;
             }
-            let rest = line.get(at + "Body for ".len()..).unwrap_or_default();
+            let rest = line
+                .get(at.saturating_add("Body for ".len())..)
+                .unwrap_or_default();
             let name: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -118,7 +128,10 @@ fn every_body_is_in_the_central_list() {
         std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
         &mut found,
     );
-    let listed: BTreeSet<String> = BODIES.iter().map(|(n, _)| (*n).to_owned()).collect();
+    let listed: BTreeSet<String> = BODIES
+        .iter()
+        .map(|(n, _)| type_name(n).to_owned())
+        .collect();
     assert_eq!(listed.len(), BODIES.len(), "a body is listed twice");
     let missing: Vec<_> = found.difference(&listed).collect();
     assert!(
@@ -138,7 +151,7 @@ fn every_body_is_in_the_central_list() {
 fn every_schema_id_is_unique() {
     let mut by_id: BTreeMap<u16, Vec<&str>> = BTreeMap::new();
     for (name, id) in BODIES {
-        by_id.entry(*id).or_default().push(name);
+        by_id.entry(*id).or_default().push(type_name(name));
     }
     let shared: Vec<_> = by_id
         .iter()
@@ -149,6 +162,6 @@ fn every_schema_id_is_unique() {
         shared.is_empty(),
         "schema_id shared by several bodies: {shared:?}"
     );
-    // SEAM-03 (nv-stx, 14 November 2026): 0x0332 is TenantRecord
+    // nv-stx's SEAM-03 ruling (14 November 2026): 0x0332 is TenantRecord
     assert_eq!(by_id.get(&0x0332), Some(&vec!["TenantRecord"]));
 }

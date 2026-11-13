@@ -121,7 +121,7 @@ fn kms2e_ii_a2_the_outer_dispatch_carries_the_sessions_caller() {
     assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
     assert_eq!(r.target_chain[1].kind, ScopeKind::Namespace as i32);
     let b = r.idempotency.as_ref().unwrap();
-    // SEAM-20 §3.16: SHA-256("nv-stx/idem-key/v1" 0x00 key)[..8], computed outside Rust
+    // The SEAM-20 §3.16 fingerprint, SHA-256("nv-stx/idem-key/v1" 0x00 key)[..8], computed outside Rust
     assert_eq!(b.key_fingerprint, hex("a8f2d7a51e1f9180"));
     assert_eq!(b.binding_digest.len(), 32);
     assert!(dispatch::check_request(&r).is_ok());
