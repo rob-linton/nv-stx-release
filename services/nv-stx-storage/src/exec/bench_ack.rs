@@ -2679,6 +2679,7 @@ fn commit_part_job(
         ..staged.clone()
     };
     let req = PartCommitRequest {
+        leaves: &[],
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,

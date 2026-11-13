@@ -1885,6 +1885,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 }
             }
         }
+        // q79 C7: a part of more than one page's records is staged as leaf pages of its own manifest, each under its own
+        // kernel-minted commit identity
+        let mut leaves = Vec::new();
+        if self.part.is_some() {
+            for _ in 0..chunk_count(records) {
+                match ids::mint::<Storage, CommitKind>(&mut self.entropy) {
+                    Ok(c) => leaves.push(c),
+                    Err(_) => {
+                        let r = internal(PutCheck::Engine);
+                        return PutAnswer::Refused(self.abandon(r));
+                    }
+                }
+            }
+        }
         // WP-D0-11 (e): the IDs of the publication's T1 audit record and of the outbox event carrying it (SEAM-02 0x00A3,
         // 0x0022: the storage kernel's), drawn before anything is published
         // WP-D0-13 task 6: and of the `gc.handoff` events an overwrite, and a chunked PUT's first chunk, commit with
@@ -1951,6 +1965,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 ec: None,
             };
             let req = PartCommitRequest {
+                leaves: &leaves,
                 staged: &staged,
                 upload_id: part.upload_id,
                 part_number: part.part_number,

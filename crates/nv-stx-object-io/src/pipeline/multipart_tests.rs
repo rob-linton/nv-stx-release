@@ -163,6 +163,7 @@ fn part_alg(
     block_on(commit_part(
         md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: part,
@@ -426,6 +427,7 @@ fn every_part_directory_entry_commits_with_its_owner() {
     let o = block_on(commit_part(
         &md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: 1,
@@ -592,6 +594,7 @@ fn part_with_sum(
     block_on(commit_part(
         md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: n,
@@ -1458,6 +1461,7 @@ fn thirty_two_concurrent_parts_of_one_upload_each_commit_in_one_attempt() {
         let out = block_on(commit_part(
             &md,
             &PartCommitRequest {
+                leaves: &[],
                 staged: &staged,
                 upload_id: upload_id(),
                 part_number: u16::from(n),
@@ -2681,6 +2685,7 @@ fn part_at(
     block_on(commit_part_ordered(
         md,
         &PartCommitRequest {
+            leaves: &[],
             staged: &staged,
             upload_id: upload_id(),
             part_number: n,
@@ -2786,6 +2791,7 @@ fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
     let mut late = case.req(&ctx);
     late.committed_at_ns = 1_762_000_000_000_000_900;
     let req = |staged| PartCommitRequest {
+        leaves: &[],
         staged,
         upload_id: upload_id(),
         part_number: 1,
@@ -2991,3 +2997,7 @@ fn s625_a_superseded_ordered_complete_writes_no_record() {
     );
     assert!(complete_records(&md, &ctx).is_empty());
 }
+
+// q79 C7: parts over 16 records (leaf pages under an Interior root)
+#[path = "multipart_c7_tests.rs"]
+mod c7;
