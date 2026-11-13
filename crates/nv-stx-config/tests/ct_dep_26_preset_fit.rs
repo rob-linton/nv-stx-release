@@ -209,6 +209,90 @@ fn ct_dep_26_the_starting_table_fits_16_cpus_and_not_8_online_naming_the_offline
     assert!(e.to_string().contains("offline"), "{e}");
 }
 
+/// The shipped budgeted preset (WP-M0-20 task 0): `dev-combined-bf3-b3220@2`, `proposed`, laid out for fsp01's 8
+/// online CPUs and bound to the r3 BOM.
+fn shipped_at2() -> Value {
+    serde_json::from_str(&repo(
+        "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
+    ))
+    .expect("harness: shipped preset is not JSON (NO DATA)")
+}
+
+/// ALLOW: the shipped `dev-combined-bf3-b3220@2` is a budgeted, `proposed` `dev-combined` preset whose card totals
+/// are the r3 BOM's (plain JSON, the independent oracle) and that fits fsp01 as the agent sees it under `nr_cpus=8`,
+/// hosting CP-020 and CP-023. The sums are by hand: units 16 GiB + workers 2 GiB + baseline 4 GiB + reserves
+/// 6.5 GiB = 28.5 GiB of 31,989 MiB; memlock 320 + 196 MiB; CPU quota 6 cores on CPUs 2-7.
+#[test]
+fn ct_dep_26_the_shipped_8_core_preset_fits_fsp01() {
+    let v = shipped_at2();
+    let bom = r3();
+    assert_eq!(v["id"], "dev-combined-bf3-b3220@2");
+    assert_eq!(v["bom"], bom["bom_digest"]);
+    let card = &v["card"];
+    assert_eq!(
+        card["cpus"],
+        json!(format!(
+            "0-{}",
+            bom["card"]["arm_cores"].as_u64().unwrap() - 1
+        ))
+    );
+    assert_eq!(
+        card["ram_bytes"].as_u64(),
+        Some(bom["card"]["usable_ram_mib"].as_u64().unwrap() * MIB)
+    );
+    assert_eq!(
+        card["os_memlock_limit_bytes"].as_u64(),
+        Some(bom["os"]["memlock_login_shell_kib"].as_u64().unwrap() * 1024)
+    );
+    assert_eq!(card["hugepages_2m"], bom["os"]["hugepages_total"]);
+    let p = parse(&v).unwrap();
+    assert!(p.is_budgeted());
+    assert_eq!(p.profile, PlacementProfile::DevCombined);
+    assert_eq!(v["status"], "proposed", "never presented as measured");
+    assert_eq!(
+        fit(&v, Some(&fsp01()), &["cp-023", "cp-020"]).unwrap(),
+        FitOutcome::Fits(FitSummary {
+            memory_need_bytes: 28 * GIB + 512 * MIB,
+            memory_have_bytes: 31989 * MIB,
+            memlock_bytes: 516 * MIB,
+            registered_pool_bytes: 448 * MIB,
+            cpu_quota_milli: 6000,
+            cpu_capacity_milli: 6000,
+            hugepages_2m: 0,
+            nic_queues: 0,
+        })
+    );
+    // every unit with a CPU set stays on CPUs 2-7, outside the platform's 0-1
+    for u in p.budget.as_ref().unwrap().units() {
+        if let Some(c) = &u.allowed_cpus {
+            assert!(c.cpus().iter().all(|x| (2..8).contains(x)), "{}", u.unit);
+        }
+    }
+}
+
+/// DENY: the same shipped preset is refused with `DEP_PRESET_UNFIT` on a node that cannot hold it: 6 online CPUs
+/// (rule 3, naming the offline CPUs of nv-stx-lb and CP-020) and 24 GiB of RAM (rule 1).
+#[test]
+fn ct_dep_26_the_shipped_8_core_preset_is_refused_on_a_smaller_node() {
+    let v = shipped_at2();
+    let mut six = fsp01();
+    six.online_cpus = (0..6).collect();
+    let e = unfit(&v, Some(&six), &["cp-023", "cp-020"]);
+    assert!(e.breaks(FitRule::R3Cpu), "{e}");
+    let text = e.to_string();
+    for n in [
+        "nv-stx-lb.service allowed_cpus 6-7",
+        "nv-stx-provider@cp-020.service allowed_cpus 7",
+        "offline",
+    ] {
+        assert!(text.contains(n), "{n:?} not in: {e}");
+    }
+    let mut small = fsp01();
+    small.ram_bytes = 24 * GIB;
+    let e = unfit(&v, Some(&small), &["cp-023", "cp-020"]);
+    assert_eq!(rules(&e), [FitRule::R1Memory], "{e}");
+}
+
 /// The independent oracle: every fixture's card totals are the values the committed r3 BOM records (read as plain
 /// JSON), and each fixture binds that BOM by its recorded digest.
 #[test]
@@ -645,6 +729,7 @@ fn ct_dep_26_schema_and_parser_accept_the_same_presets() {
     for rel in [
         "packaging/core/share/presets/empty-core@1.json",
         "packaging/core/share/presets/empty-core@2.json",
+        "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
         "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@1.json.raw",
         "schemas/config/fixtures/resource-preset/fit-bf3-8c@1.json",
         "schemas/config/fixtures/resource-preset/starting-table-16c@1.json",

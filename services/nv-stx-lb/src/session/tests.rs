@@ -2342,7 +2342,8 @@ mod session_share {
 
     #[test]
     fn deny_a_second_lb_at_the_default_share_is_refused_by_name_when_storage_is_full() {
-        // DENY: the first lb at the default share holds 36 of storage's 40; the second forms 4 more, then storage
+        // DENY: the first lb at the default share holds 36 of storage's 40 (52 of 56 on a generic host); the second
+        // forms 4 more, then storage
         // closes the next connection at once. The start ends with a named error: target 0, the 4 opened, the share,
         // a suspected session limit, and today's exit code (75)
         let (out, r) = run("share-deny", STORAGE_MAX_SESSIONS, &[1, 1]);
@@ -2351,7 +2352,13 @@ mod session_share {
             .next()
             .expect("lb a")
             .expect("lb a forms its whole pool");
-        assert_eq!(held(&a), 36, "32 exec + 4 META-only");
+        let exec1 = exec_sessions_for(1).expect("share 1") as usize;
+        assert_eq!(held(&a), exec1 + 4, "{exec1} exec + 4 META-only");
+        assert_eq!(
+            STORAGE_MAX_SESSIONS as usize - held(&a),
+            4,
+            "the second lb's room"
+        );
         let e = match out.next().expect("lb b") {
             Ok(b) => panic!("lb b formed {} sessions past storage's limit", held(&b)),
             Err(e) => e,
@@ -2367,12 +2374,12 @@ mod session_share {
         assert_eq!(e.exit_code(), EXIT_TEMPFAIL);
         assert!(
             SESSION_LIMIT_HINT.contains("lbs_per_storage")
-                && SESSION_LIMIT_HINT.contains("(40)")
+                && SESSION_LIMIT_HINT.contains(&format!("({STORAGE_MAX_SESSIONS})"))
                 && SESSION_LIMIT_HINT.contains("may be"),
             "{SESSION_LIMIT_HINT}"
         );
-        // the oracle, storage's side: 40 sessions ready, at least the next connection closed unserved
-        assert_eq!(r.ready, 40, "{r:?}");
+        // the oracle, storage's side: every session ready, at least the next connection closed unserved
+        assert_eq!(r.ready, STORAGE_MAX_SESSIONS as usize, "{r:?}");
         assert!(r.refused >= 1, "{r:?}");
         // PRESERVE: a start that failed another way (no connection, no answer, a local failure) is not called a
         // session limit, and keeps its own exit code
@@ -2393,21 +2400,28 @@ mod session_share {
     #[test]
     fn allow_two_lbs_at_share_two_both_form_every_session_on_one_storage() {
         // ALLOW: at lbs_per_storage 2 each lb holds 15 exec + 4 META-only = 19, so both form their whole pool and
-        // storage holds 38 of its 40, one slot left for a re-established session
+        // storage holds 38 of its 40, one slot left for a re-established session (generic host: 23 + 4 = 27 each, 54
+        // of 56)
         let (out, r) = run("share-allow", STORAGE_MAX_SESSIONS, &[2, 2]);
+        let exec2 = exec_sessions_for(2).expect("share 2") as usize;
+        assert_eq!(
+            STORAGE_MAX_SESSIONS as usize - 2 * (exec2 + 4),
+            2,
+            "two slots left"
+        );
         for (lb, s) in out.iter().enumerate() {
             let s = s.as_ref().unwrap_or_else(|e| panic!("lb {lb}: {e:?}"));
-            assert_eq!(held(s), 19, "lb {lb}");
+            assert_eq!(held(s), exec2 + 4, "lb {lb}");
             assert_eq!(
                 (s.1.len(), s.2.len()),
-                (14, 4),
+                (exec2 - 1, 4),
                 "lb {lb}: the pool beside the first, and META"
             );
         }
         assert_eq!(
             r,
             LimitReport {
-                ready: 38,
+                ready: 2 * (exec2 + 4),
                 refused: 0
             }
         );
