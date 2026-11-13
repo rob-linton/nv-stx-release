@@ -327,6 +327,33 @@ fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
     ExecFail { code, rule }
 }
 
+/// D503: the rule of a GET whose storage session was lost before storage sent anything for it: its reservation could
+/// not open or ended unanswered, or (with no explicit reservation answered) its `Dispatch` could not open or the
+/// stream ended before its first frame. Nothing reached the client and no answer byte arrived, so the GET may run once
+/// on another session ([`ExecPool::repick_get`]); [`ExecFail::lost_before_answer`] is the only test of it.
+pub(crate) const GET_LOST_BEFORE_ANSWER: &str =
+    "the storage session was lost before storage answered any of the GET";
+/// The reservation's own stream did not open (the session had ended).
+const RESERVE_OPEN_LOST: &str = "the reservation stream could not open";
+/// The session ended before the reservation's answer.
+const RESERVE_LOST: &str = "the session ended during the reservation";
+
+impl ExecFail {
+    /// D503: a GET lost before storage answered anything of it ([`GET_LOST_BEFORE_ANSWER`]); nothing else is.
+    pub(crate) fn lost_before_answer(&self) -> bool {
+        self.code == err::ERR_TRANSPORT_LOST && self.rule == GET_LOST_BEFORE_ANSWER
+    }
+
+    /// D503: this failure as [`GET_LOST_BEFORE_ANSWER`] when `unanswered` and it is a transport loss, else unchanged.
+    fn before_answer_if(self, unanswered: bool) -> ExecFail {
+        if unanswered && self.code == err::ERR_TRANSPORT_LOST {
+            fail(err::ERR_TRANSPORT_LOST, GET_LOST_BEFORE_ANSWER)
+        } else {
+            self
+        }
+    }
+}
+
 /// S6.29-AIS-L1 option C: a placed PUT's reservation declined `DECLINED_INELIGIBLE` after its probe chose the worker
 /// (the single alternate's, or the own node's whose pools changed since its probe): a retryable overload, never a
 /// further worker (SEAM-08 INV-RPC-08).
@@ -683,6 +710,10 @@ struct Member<T> {
     now: std::sync::RwLock<std::sync::Arc<T>>,
     load: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
+    /// D503: the place's session task has ended ([`ExecPool::mark_lost`]); a place only `lost` is a running session of
+    /// a node another of whose sessions ended ([`ExecPool::mark_suspect`]). When every eligible place is lost, an ended
+    /// one is the last choice.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl<T> Member<T> {
@@ -762,6 +793,7 @@ impl<T> ExecPool<T> {
                     now: std::sync::RwLock::new(std::sync::Arc::new(m)),
                     load: std::sync::atomic::AtomicUsize::new(0),
                     lost: std::sync::atomic::AtomicBool::new(false),
+                    ended: std::sync::atomic::AtomicBool::new(false),
                 })
                 .collect(),
             next: std::sync::Arc::default(),
@@ -794,6 +826,9 @@ impl<T> ExecPool<T> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Arc::new(m);
         member
+            .ended
+            .store(false, std::sync::atomic::Ordering::Release);
+        member
             .lost
             .store(false, std::sync::atomic::Ordering::Release);
         // S6.29-AIS-L1 option C: no topology or placement generation reaches the lb yet, so a re-established session
@@ -811,9 +846,60 @@ impl<T> ExecPool<T> {
             return false;
         };
         member
+            .ended
+            .store(true, std::sync::atomic::Ordering::Release);
+        member
             .lost
             .store(true, std::sync::atomic::Ordering::Release);
         true
+    }
+
+    /// D503: marks place `i` lost while its session still runs, because another session of its node ended (the node
+    /// may be down, and its other sessions have not seen it yet): [`ExecPool::pick`] passes it over while any other
+    /// eligible place is live, and prefers it to an ended place. [`ExecPool::mark_live`] or [`ExecPool::replace`] clears
+    /// it. `false` when there is no place `i`.
+    pub(crate) fn mark_suspect(&self, i: usize) -> bool {
+        let Some(member) = self.members.get(i) else {
+            return false;
+        };
+        member
+            .lost
+            .store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// D503: place `i`'s running session is live again (its node formed a new session); a place whose session ended
+    /// stays lost until [`ExecPool::replace`]. `false` when there is no place `i` or its session ended.
+    pub(crate) fn mark_live(&self, i: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(member) = self.members.get(i) else {
+            return false;
+        };
+        if member.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        member.lost.store(false, Ordering::Release);
+        true
+    }
+
+    /// D503: the places whose current session satisfies `f`: how many are live (not lost), and how many in all.
+    pub(crate) fn places_where(&self, f: impl Fn(&T) -> bool) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        self.members
+            .iter()
+            .filter(|m| f(&m.current()))
+            .fold((0, 0), |(live, all), m| {
+                (
+                    live.saturating_add(usize::from(!m.lost.load(Ordering::Acquire))),
+                    all.saturating_add(1),
+                )
+            })
+    }
+
+    /// D503: [`ExecPool::pick`] among the live (not lost) places whose current session satisfies `f`; `None` when no
+    /// live place does (never a lost one).
+    pub(crate) fn pick_live(&self, f: impl Fn(&T) -> bool) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| !m.lost.load(std::sync::atomic::Ordering::Acquire) && f(&m.current()))
     }
 
     /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
@@ -1060,6 +1146,13 @@ impl<T> ExecPool<T> {
                 .iter()
                 .zip(&ok)
                 .any(|(m, ok)| *ok && !m.lost.load(Ordering::Acquire));
+            // D503: with no eligible place live, a running session (only suspect) before one whose task ended (a dead
+            // session's relays fail at once, so it would stay the least loaded)
+            let any_running = self
+                .members
+                .iter()
+                .zip(&ok)
+                .any(|(m, ok)| *ok && !m.ended.load(Ordering::Acquire));
             let mut best = None;
             let mut best_load = usize::MAX;
             for k in 0..n {
@@ -1067,7 +1160,12 @@ impl<T> ExecPool<T> {
                 let (Some(m), Some(true)) = (self.members.get(i), ok.get(i)) else {
                     continue;
                 };
-                let l = if any_live && m.lost.load(Ordering::Acquire) {
+                let passed_over = if any_live {
+                    m.lost.load(Ordering::Acquire)
+                } else {
+                    any_running && m.ended.load(Ordering::Acquire)
+                };
+                let l = if passed_over {
                     usize::MAX
                 } else {
                     m.load.load(Ordering::Acquire)
@@ -1108,6 +1206,31 @@ impl ExecPool<ExecClient> {
         worker: Option<nv_stx_types::topology::InstanceRef>,
     ) -> Option<Picked<'_, ExecClient>> {
         self.pick_for_holder(worker, |c, w| c.peer.storage.instance == *w)
+    }
+
+    /// D503: the places of storage instance `w`: how many are live (not lost), and how many in all.
+    pub(crate) fn holder_places(&self, w: &nv_stx_types::topology::InstanceRef) -> (usize, usize) {
+        self.places_where(|c| c.peer.storage.instance == *w)
+    }
+
+    /// D503: the one other session a GET whose session `failed` was lost before storage answered anything may run on,
+    /// never `failed` itself and never a lost place. A named holder (`Some`): a live place of that holder only (another
+    /// node's read is never the answer). No holder (a plan with no candidate, which any storage serves): a live place
+    /// of another node, else a live place of the same node. `None` when there is none: the first failure is the answer.
+    pub(crate) fn repick_get(
+        &self,
+        holder: Option<nv_stx_types::topology::InstanceRef>,
+        failed: &ExecClient,
+    ) -> Option<Picked<'_, ExecClient>> {
+        let other = |c: &ExecClient| !core::ptr::eq(c, failed);
+        match holder {
+            Some(w) => self.pick_live(|c| other(c) && c.peer.storage.instance == w),
+            None => {
+                let node = failed.peer.storage.instance;
+                self.pick_live(|c| other(c) && c.peer.storage.instance != node)
+                    .or_else(|| self.pick_live(other))
+            }
+        }
     }
 
     /// S6.29-AIS-L1 option C (module [`place`]): the session a single-shot PutObject of `namespace` runs on, by the
@@ -1368,18 +1491,14 @@ impl ExecClient {
         let (envelope, wait) =
             self.envelope_at(h, method::RESERVE_CREDITS, body, false, attempt)?;
         let first = tokio::time::timeout(wait, async {
-            let mut s = self.session.open_unary(envelope, wait).await.map_err(|_| {
-                fail(
-                    err::ERR_TRANSPORT_LOST,
-                    "the reservation stream could not open",
-                )
-            })?;
-            s.recv().await.map_err(|_| {
-                fail(
-                    err::ERR_TRANSPORT_LOST,
-                    "the session ended during the reservation",
-                )
-            })
+            let mut s = self
+                .session
+                .open_unary(envelope, wait)
+                .await
+                .map_err(|_| fail(err::ERR_TRANSPORT_LOST, RESERVE_OPEN_LOST))?;
+            s.recv()
+                .await
+                .map_err(|_| fail(err::ERR_TRANSPORT_LOST, RESERVE_LOST))
         })
         .await
         .map_err(|_| {
@@ -1773,7 +1892,14 @@ impl ExecClient {
         let timer = crate::spans::Timer::start();
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await;
         timer.end("exec.reserve", grant.is_ok());
-        let grant = grant?;
+        // D503: a reservation that never opened, or ended unanswered, is a loss before any answer
+        let grant = grant.map_err(|e| {
+            let unanswered = e.rule == RESERVE_OPEN_LOST || e.rule == RESERVE_LOST;
+            e.before_answer_if(unanswered)
+        })?;
+        // D503: until storage's first frame on the Dispatch stream nothing of the GET is answered, unless an explicit
+        // reservation was granted (then storage already answered on this session, and nothing is run again)
+        let mut unanswered = matches!(grant, px::credit_ref::Kind::ReserveInline(_));
         // operator q44 R-E: on a session with a bound relay pool, the GET's windows come in the pool's slots, all of
         // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
         // inline
@@ -1801,7 +1927,7 @@ impl ExecClient {
         let mut to_stream_end: Option<crate::spans::Timer> = None;
         let mut to_completed: Option<crate::spans::Timer> = None;
         let mut stream = Owned(
-            dispatched?,
+            dispatched.map_err(|e| e.before_answer_if(unanswered))?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
             slots,
             // and so does its hold on the session's exec slot
@@ -1826,7 +1952,10 @@ impl ExecClient {
         // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
         let mut body = false;
         loop {
-            let frame = recv_until(&mut stream, if body { idle() } else { until }).await?;
+            let frame = recv_until(&mut stream, if body { idle() } else { until })
+                .await
+                .map_err(|e| e.before_answer_if(unanswered))?;
+            unanswered = false;
             held.slot.step();
             match frame {
                 Inbound::Event { body: mut b, .. } => {
@@ -2125,6 +2254,30 @@ impl ExecClient {
         {
             px::outcome::Kind::IdentityMapping(done) => Ok(done),
             _ => Err(internal("an identity-mapping Completed outside its shape")),
+        }
+    }
+
+    /// (S4.7, WP-D3-07) One folder-security operation: a unary `Dispatch` with the `FolderSecurity` target whose only
+    /// answer is `Completed` with `FolderSecurityDone` ([`Self::identity_mapping`]'s shape; never replayed).
+    pub(crate) async fn folder_security(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::FolderSecurityTarget,
+    ) -> Result<px::FolderSecurityDone, ExecFail> {
+        let op = Operation::folder_security(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::FolderSecurity(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::FolderSecurity(done) => Ok(done),
+            _ => Err(internal("a folder-security Completed outside its shape")),
         }
     }
 
@@ -3892,6 +4045,48 @@ mod pool_tests {
             one.pick_upload_writer().is_none(),
             "one target: the reading session writes"
         );
+    }
+
+    /// D503: node 1's places marked suspect (a session of node 1 ended; these still run) are passed over while node 0
+    /// has a live place; among node 1's own places, with all of them lost, a running (suspect) one is chosen before an
+    /// ended one, even when the ended one is idle; `mark_live` makes a suspect place live again and never an ended one;
+    /// `pick_live` never returns a lost place, and `places_where` counts live and all.
+    #[test]
+    fn d503_suspect_places_are_passed_over_and_an_ended_place_is_the_last_choice() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (1, 20), (1, 21)]).unwrap();
+        assert!(pool.mark_lost(1));
+        assert!(pool.mark_suspect(2));
+        assert!(!pool.mark_suspect(3), "no place 3");
+        for _ in 0..6 {
+            assert_eq!(*pool.pick(), 10, "node 0's live place only");
+        }
+        // node 1 only (a holder pick): the running suspect place, never the idle ended one
+        let held: Vec<_> = (0..3)
+            .map(|_| pool.pick_where(|m| *m >= 20).unwrap())
+            .collect();
+        assert!(
+            held.iter().all(|p| **p == 21),
+            "the ended place is the last choice"
+        );
+        drop(held);
+        assert_eq!(pool.places_where(|m| *m >= 20), (0, 2));
+        assert!(
+            pool.pick_live(|m| *m >= 20).is_none(),
+            "no live place of node 1"
+        );
+        // node 1 formed a session again
+        assert!(pool.mark_live(2));
+        assert!(
+            !pool.mark_live(1),
+            "an ended place waits for its replacement"
+        );
+        assert_eq!(pool.places_where(|m| *m >= 20), (1, 2));
+        assert_eq!(*pool.pick_live(|m| *m >= 20).unwrap(), 21);
+        // every place of node 1 ended: one of them is still the holder pick (its relay fails: the 503)
+        assert!(pool.mark_lost(2));
+        assert!([20, 21].contains(&*pool.pick_where(|m| *m >= 20).unwrap()));
+        assert!(pool.replace(1, 22));
+        assert_eq!(pool.places_where(|m| *m >= 20), (1, 2));
     }
 }
 

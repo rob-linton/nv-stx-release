@@ -1338,6 +1338,7 @@ async fn preserve_complete_then_get_round_trip() {
         commit_part(
             &md,
             &PartCommitRequest {
+                leaves: &[],
                 staged: &staged,
                 upload_id: upload_id(),
                 part_number: u16::from(n) + 1,

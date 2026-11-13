@@ -114,6 +114,15 @@ pub enum Op {
     DeleteIdentityMapping,
     /// (S4.7, pilot) `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` (68).
     ListIdentityMappings,
+    /// (S4.7, WP-D3-07, pilot) `PUT /{b}?x-nv-stx-folder-security=<exact prefix>` with the canonical self-relative
+    /// descriptor as the body: the namespace owner creates or replaces one exact prefix's folder security
+    /// (`S3OperationId::PutFolderSecurity`, 69). An nv-stx extension of the S3 surface; its SEAM-07 §3.8 row is owed in
+    /// the docs PR. The prefix and the body's head are checked by `folder::folder_security_args` (400, never 501).
+    PutFolderSecurity,
+    /// (S4.7, pilot) `GET /{b}?x-nv-stx-folder-security=<exact prefix>` (70).
+    GetFolderSecurity,
+    /// (S4.7, pilot) `DELETE /{b}?x-nv-stx-folder-security=<exact prefix>` (71).
+    DeleteFolderSecurity,
 }
 
 /// (S4.7) The parameters ListIdentityMappings accepts besides its flag.
@@ -328,6 +337,11 @@ pub fn classify<'a>(
             // Slice 1 of SEAM-21: exactly `x-nv-stx-limits` with no value or an empty one (names are case-sensitive)
             b"GET" if only_flag(&ps, b"x-nv-stx-limits") => Op::GetBucketLimits,
             b"PUT" if only_flag(&ps, b"x-nv-stx-limits") => Op::PutBucketLimits,
+            // S4.7 (WP-D3-07): exactly the one nv-stx parameter (names are case-sensitive), whatever its value, which
+            // `folder::folder_security_args` checks (400, never 501)
+            b"PUT" if only_param(&ps, b"x-nv-stx-folder-security") => Op::PutFolderSecurity,
+            b"GET" if only_param(&ps, b"x-nv-stx-folder-security") => Op::GetFolderSecurity,
+            b"DELETE" if only_param(&ps, b"x-nv-stx-folder-security") => Op::DeleteFolderSecurity,
             // S4.6 Object Lock slice 2: exactly `object-lock`, with no value or an empty one
             b"GET" if only_flag(&ps, b"object-lock") => Op::GetObjectLockConfiguration,
             b"PUT" if only_flag(&ps, b"object-lock") => Op::PutObjectLockConfiguration,
@@ -951,6 +965,69 @@ mod tests {
             (Op::GetIdentityMapping, 66),
             (Op::DeleteIdentityMapping, 67),
             (Op::ListIdentityMappings, 68),
+        ] {
+            assert_eq!(crate::adapter::operation_id(op).code(), code);
+        }
+    }
+
+    /// S4.7 (WP-D3-07): the three folder-security operations classify only on a bucket path with exactly their one
+    /// parameter, whatever its value (the args check reads it). PRESERVE each form; DENY another method, the service and
+    /// object paths, an extra or repeated parameter, another spelling of the name.
+    #[test]
+    fn folder_security_operations_classify_only_as_their_bucket_forms() {
+        for (m, q, op) in [
+            (
+                "PUT",
+                "x-nv-stx-folder-security=a%2Fb",
+                Op::PutFolderSecurity,
+            ),
+            ("GET", "x-nv-stx-folder-security=a", Op::GetFolderSecurity),
+            ("GET", "x-nv-stx-folder-security", Op::GetFolderSecurity),
+            (
+                "DELETE",
+                "x-nv-stx-folder-security=a%2F",
+                Op::DeleteFolderSecurity,
+            ),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/b1", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op,
+                    bucket: Some(&b"b1"[..]),
+                    key: None
+                },
+                "{m} /b1?{q}"
+            );
+        }
+        for (m, p, q) in [
+            ("POST", "/b1", "x-nv-stx-folder-security=a"), // another method
+            ("PUT", "/", "x-nv-stx-folder-security=a"),    // the service path
+            ("GET", "/b1/k", "x-nv-stx-folder-security=a"), // an object path
+            (
+                "PUT",
+                "/b1",
+                "x-nv-stx-folder-security=a&x-nv-stx-folder-security=b",
+            ), // a repeated prefix
+            ("GET", "/b1", "x-nv-stx-folder-security=a&acl"), // an extra parameter
+            ("GET", "/b1", "X-Nv-Stx-Folder-Security=a"),  // names are case-sensitive
+        ] {
+            assert!(
+                !matches!(
+                    classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), false),
+                    Classified::Op {
+                        op: Op::PutFolderSecurity
+                            | Op::GetFolderSecurity
+                            | Op::DeleteFolderSecurity,
+                        ..
+                    }
+                ),
+                "{m} {p}?{q}"
+            );
+        }
+        for (op, code) in [
+            (Op::PutFolderSecurity, 69),
+            (Op::GetFolderSecurity, 70),
+            (Op::DeleteFolderSecurity, 71),
         ] {
             assert_eq!(crate::adapter::operation_id(op).code(), code);
         }

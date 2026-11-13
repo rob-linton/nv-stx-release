@@ -461,6 +461,30 @@ impl Client {
     pub(crate) fn same(&self, other: &Client) -> bool {
         self.commands.same_channel(&other.commands)
     }
+
+    /// D503: a client on a session whose storage node is down, as the lb sees it before anything is marked: every open
+    /// is dropped unanswered, so it fails `Lost` before any answer. The count is the opens it saw. Spawns its drain, so
+    /// it needs a runtime.
+    pub(crate) fn lost(features: FeatureSet) -> (Client, Arc<std::sync::atomic::AtomicUsize>) {
+        let (commands, mut queue) = mpsc::channel::<Command>(COMMAND_QUEUE);
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(c) = queue.recv().await {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(c);
+            }
+        });
+        (
+            Client {
+                commands,
+                features,
+                request_cap: nv_stx_rpc::exec::FRAME_BODY_MAX,
+                credit_batch: 1,
+            },
+            seen,
+        )
+    }
 }
 
 /// One of the lb's open streams: its frames, in order.

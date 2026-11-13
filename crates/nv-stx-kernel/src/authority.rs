@@ -151,6 +151,14 @@ pub mod op {
     pub const DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(67);
     /// (S4.7) `ListIdentityMappings` (68): likewise.
     pub const LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(68);
+    /// (S4.7, WP-D3-07, pilot allocation; SEAM-07 row owed in the docs PR) `PutFolderSecurity` (69): a kind 13
+    /// `BucketAdmin` token whose target is `FolderSecurity`. Each folder-security code equals nv-stx-metadata's
+    /// `OP_*_FOLDER_SECURITY`, the operation a `FolderSecurityAdmin` scope carries.
+    pub const PUT_FOLDER_SECURITY: OperationCode = OperationCode(69);
+    /// (S4.7) `GetFolderSecurity` (70): likewise.
+    pub const GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
+    /// (S4.7) `DeleteFolderSecurity` (71): likewise.
+    pub const DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1975,6 +1983,51 @@ mod tests {
         }
         for other in [op::CREATE_PRINCIPAL, op::CREATE_BUCKET] {
             let e = MetadataScope::for_identity_admin(&with_op(other)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "{other:?}");
+        }
+    }
+
+    /// S4.7 (WP-D3-07): the kernel's three folder-security codes are nv-stx-metadata's, 69-71 (literals as the
+    /// independent oracle). PRESERVE: a kernel-minted context of each opens a `FolderSecurityAdmin` scope carrying it.
+    /// DENY: an identity-mapping and a principal create's contexts never open one, and a folder-security context never
+    /// opens an `IdentityAdmin` or `PrincipalAdmin` scope.
+    #[test]
+    fn md_scope_for_folder_security_admin_takes_the_kernels_folder_codes() {
+        use nv_stx_metadata::authority::{
+            MetadataScope, OP_DELETE_FOLDER_SECURITY, OP_GET_FOLDER_SECURITY,
+            OP_PUT_FOLDER_SECURITY, ScopePurpose,
+        };
+        let pairs = [
+            (op::PUT_FOLDER_SECURITY, OP_PUT_FOLDER_SECURITY, 69),
+            (op::GET_FOLDER_SECURITY, OP_GET_FOLDER_SECURITY, 70),
+            (op::DELETE_FOLDER_SECURITY, OP_DELETE_FOLDER_SECURITY, 71),
+        ];
+        let a = authority(2, 7);
+        let with_op = |op: OperationCode| {
+            let mut p = parts(2);
+            p.operation = op;
+            p.access = AccessClass::Admin;
+            mint_request_context(&a, &local(), p).unwrap()
+        };
+        for (kernel, md, code) in pairs {
+            assert_eq!(kernel, md);
+            assert_eq!(kernel, OperationCode(code));
+            let s = MetadataScope::for_folder_security_admin(&with_op(kernel)).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::FolderSecurityAdmin);
+            assert_eq!(s.operation(), Some(kernel));
+            for e in [
+                MetadataScope::for_identity_admin(&with_op(kernel)).unwrap_err(),
+                MetadataScope::for_principal_admin(&with_op(kernel)).unwrap_err(),
+            ] {
+                assert_eq!(
+                    e.code(),
+                    nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                    "{kernel:?}"
+                );
+            }
+        }
+        for other in [op::PUT_IDENTITY_MAPPING, op::CREATE_PRINCIPAL] {
+            let e = MetadataScope::for_folder_security_admin(&with_op(other)).unwrap_err();
             assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "{other:?}");
         }
     }

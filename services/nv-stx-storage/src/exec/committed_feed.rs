@@ -302,7 +302,7 @@ impl JobLease for ChannelLease {
 }
 
 /// (S3.4) The coordinator's refusal of a worker's step, as the worker sees it: a lease the coordinator no longer holds
-/// (`MD_LEASE_FENCED`, the interim code) is `EXT_LEASE_FENCED`; any other failure is the coordinator's own
+/// (`MD_LEASE_FENCED`, SEAM-03's code, which the coordinator keeps) is `EXT_LEASE_FENCED`; any other failure is the coordinator's own
 /// (`EXT_DEPENDENCY_UNAVAILABLE`), never a pass.
 fn lease_refusal(e: &NvStxError) -> ExtError {
     if e.code() == nv_stx_errors::md::MD_LEASE_FENCED {
@@ -911,6 +911,7 @@ impl CommittedFeed {
                     return Settled::Retry;
                 };
                 let input = JobInput {
+                    binding: None,
                     hook: HOOK,
                     partition,
                     order,
