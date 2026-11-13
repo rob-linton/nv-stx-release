@@ -109,7 +109,7 @@ fn req(guard_keys: Vec<PolicyGuardKey>, bucket: Option<Vec<u8>>) -> ReadPolicySt
         },
         guard_keys,
         bucket,
-        folder_prefixes: Vec::new(),
+        folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
     }
 }
 

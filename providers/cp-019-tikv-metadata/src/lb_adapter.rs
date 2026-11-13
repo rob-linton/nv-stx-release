@@ -1302,8 +1302,12 @@ where
                 keys.push(k.clone());
             }
         }
-        // S4.7: one key's candidate ancestors, owned for the same reason; at most 128 (the shape check held it)
-        let prefixes: Vec<nv_stx_types::FolderPrefix> = req.folder_prefixes.clone();
+        // S4.7: one key's candidate ancestors (`key[..len]` per length), owned for the same reason; at most 128 (the
+        // decode held the chain's rules, so every one is a FolderPrefix; one that is not is malformed, never skipped)
+        let prefixes: Vec<nv_stx_types::FolderPrefix> = req.folder_chain.prefixes();
+        if prefixes.len() != req.folder_chain.len() {
+            return Err(error(err::ERR_MALFORMED_MESSAGE));
+        }
         let credential = req.credential.id;
         for k in &keys {
             match k {

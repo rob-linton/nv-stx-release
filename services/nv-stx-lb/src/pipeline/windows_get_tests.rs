@@ -205,6 +205,165 @@ fn s47_no_mapping_under_a_present_folder_denies_and_a_mapping_allows() {
     assert_head_served(&a[0], "a key under no folder");
 }
 
+/// `NO_PROPAGATE_INHERIT_ACE`.
+const NP: u8 = 0x04;
+
+/// Pilot L1 (fail open): a directory-marker key's own trailing '/' is no level below its folder. DENY: an
+/// OBJECT_INHERIT|NO_PROPAGATE deny for the user on `dir/` denies a GET and a HEAD of `dir/b/` (depth 0, a direct
+/// child, where the NO_PROPAGATE ACE still applies; counting the trailing '/' made it depth 1 and dropped the deny).
+/// ALLOW: the same key under the folder's allow ACE alone is served, and `dir/b/c` (depth 1) under the NO_PROPAGATE
+/// deny is served (it does not propagate past the direct children).
+#[test]
+fn s47_a_no_propagate_deny_reaches_a_directory_marker_child_and_stops_below_it() {
+    let np_deny = sd(&[(DENY, OI | NP, READ, user()), (ALLOW, OI, READ, user())]);
+    let (a, _) = answers(
+        "p-s47-np-marker",
+        folder_world(np_deny.clone(), true),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("GET", "/own/dir/b/", &[])),
+            (NAME, signed("HEAD", "/own/dir/b/", &[])),
+            (NAME, signed("HEAD", "/own/dir/b/c", &[])),
+        ],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "GET of a marker under a NO_PROPAGATE deny",
+    );
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_head_denied(&a[1], "HEAD of a marker under a NO_PROPAGATE deny");
+    assert_head_served(&a[2], "a grandchild below a NO_PROPAGATE deny");
+    let (a, _) = answers(
+        "p-s47-np-marker-allow",
+        folder_world(sd(&[(ALLOW, OI, READ, user())]), true),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("GET", "/own/dir/b/", &[])),
+            (NAME, signed("HEAD", "/own/dir/b/", &[])),
+        ],
+    );
+    assert_authorized(&a[0], "GET of a marker under an allow ACE");
+    assert_head_served(&a[1], "HEAD of a marker under an allow ACE");
+    // the rule itself: the trailing '/' at the key's end is no level, any other '/' below the prefix is one
+    for (key, depth) in [
+        (&b"dir/b/"[..], 0),
+        (b"dir/k", 0),
+        (b"dir/b/c", 1),
+        (b"dir/b/c/", 1),
+        (b"dir/b//", 1),
+    ] {
+        assert_eq!(
+            authz::depth_below(key, 4),
+            depth,
+            "{}",
+            String::from_utf8_lossy(key)
+        );
+    }
+}
+
+/// Pilot HIGH: a CopyObject's source read gets the folder ACL layer (FILE_READ_DATA on the source key, its own chain
+/// and nearest descriptor). DENY: copying out of `dir/` under a deny ACE for the user is refused 403 AccessDenied at
+/// the decision, before the source is resolved and before any EXEC session (so no PUT can be dispatched and nothing
+/// is written). ALLOW: under the user's allow ACE the same copy is authorized: the source resolves once and the request
+/// reaches the EXEC step (this harness's 503). Read #2 of the source names its chain.
+#[test]
+fn s47_a_copy_out_of_a_folder_denied_source_is_refused_before_anything_moves() {
+    let src = "/own/dir/k";
+    let copy = || copy_head(OWNER_KEY, SECRET, src, "/own/dst");
+    let (a, d) = answers(
+        "p-s47-copy-deny",
+        folder_world(
+            sd(&[(DENY, OI, READ, user()), (ALLOW, OI, READ, user())]),
+            true,
+        ),
+        directory(NAME),
+        true,
+        vec![(NAME, copy())],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "a copy out of a folder-denied source",
+    );
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(a[0].stage, Stage::Authz, "refused at the decision");
+    assert_eq!(
+        resolve_calls(&d),
+        0,
+        "the source never resolves: nothing is read or written"
+    );
+    assert!(
+        d.folder_requests
+            .lock()
+            .unwrap()
+            .contains(&vec![b"dir/".to_vec()]),
+        "the source's read #2 named its chain"
+    );
+    let (a, d) = answers(
+        "p-s47-copy-allow",
+        folder_world(sd(&[(ALLOW, OI, READ, user())]), true),
+        directory(NAME),
+        true,
+        vec![(NAME, copy())],
+    );
+    assert_authorized(&a[0], "a copy out of a folder the user may read");
+    assert_eq!(
+        resolve_calls(&d),
+        1,
+        "the allowed copy resolves its source once"
+    );
+}
+
+/// Pilot HIGH, the same pair for UploadPartCopy, whose source read shares CopyObject's (`copy_side`). DENY: a part
+/// copied out of a folder-denied source is refused 403 at the decision, before the source resolves. ALLOW: under the
+/// user's allow ACE it is authorized and reaches the EXEC step.
+#[test]
+fn s47_an_upload_part_copy_out_of_a_folder_denied_source_is_refused_before_anything_moves() {
+    let part = || part_copy_head(OWNER_KEY, SECRET, "/own/dir/k", "/own/dst", None);
+    let (a, d) = answers(
+        "p-s47-part-copy-deny",
+        folder_world(
+            sd(&[(DENY, OI, READ, user()), (ALLOW, OI, READ, user())]),
+            true,
+        ),
+        directory(NAME),
+        true,
+        vec![(NAME, part())],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "a part copy out of a folder-denied source",
+    );
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(a[0].op, Some(S3OperationId::UploadPartCopy));
+    assert_eq!(a[0].stage, Stage::Authz, "refused at the decision");
+    assert_eq!(
+        resolve_calls(&d),
+        0,
+        "the source never resolves: nothing is read or written"
+    );
+    let (a, d) = answers(
+        "p-s47-part-copy-allow",
+        folder_world(sd(&[(ALLOW, OI, READ, user())]), true),
+        directory(NAME),
+        true,
+        vec![(NAME, part())],
+    );
+    assert_authorized(&a[0], "a part copy out of a folder the user may read");
+    assert_eq!(
+        resolve_calls(&d),
+        1,
+        "the allowed part copy resolves its source once"
+    );
+}
+
 /// Tenancy (SEAM-14 INV-AUZ-26): namespace B's bucket `b`, its gate open and a folder in it, is concealed from A's
 /// endpoint exactly as a bucket that exists nowhere (no read #2, so no prefix is ever sent for it).
 #[test]
@@ -248,24 +407,54 @@ fn s47_another_namespaces_same_name_bucket_is_concealed() {
     );
 }
 
-/// DENY: a key with 129 candidate folders is refused by the lb before any read (403, never truncated). PRESERVE: 128
-/// candidates are sent on read #2, every one, in order.
+/// Pilot M1 (no new denial in a bucket that never had a folder). ALLOW: in a bucket that never had a folder, a key with
+/// 129 candidate folders is served exactly as before S4.7 (GET reaches the relay, HEAD is served) and read #2 names no
+/// prefix. DENY: the same key in a bucket with folders is refused (403 AccessDenied, never decided on a truncated
+/// chain), GET and HEAD alike. PRESERVE: 128 candidates are sent on read #2, every one, in order.
 #[test]
-fn s47_a_key_with_129_candidate_folders_is_refused_before_any_read() {
+fn s47_a_key_with_129_candidate_folders_is_served_without_folders_and_refused_with_them() {
     let deep = |n: usize| format!("/own/{}k", "a/".repeat(n));
     let (a, d) = answers(
-        "p-s47-129",
+        "p-s47-129-no-folders",
         world().serving_plan(),
         directory(NAME),
         true,
-        vec![(NAME, signed("HEAD", &deep(129), &[]))],
+        vec![
+            (NAME, signed("GET", &deep(129), &[])),
+            (NAME, signed("HEAD", &deep(129), &[])),
+        ],
     );
-    assert_head_denied(&a[0], "129 candidate folders");
-    assert_eq!(
-        d.calls(double::READ_POLICY_STATE),
-        0,
-        "refused before any read"
+    assert_authorized(
+        &a[0],
+        "GET of 129 candidate folders in a bucket that never had one",
     );
+    assert_head_served(
+        &a[1],
+        "HEAD of 129 candidate folders in a bucket that never had one",
+    );
+    assert!(
+        d.folder_requests.lock().unwrap().iter().all(Vec::is_empty),
+        "no prefix is sent for a key over the bound"
+    );
+    // DENY: the gate is open (bucket `own` has folders), so the over-long chain is refused, never truncated
+    let (a, _) = answers(
+        "p-s47-129-folders",
+        folder_world(sd(&[(ALLOW, OI, READ, everyone())]), true),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("GET", &deep(129), &[])),
+            (NAME, signed("HEAD", &deep(129), &[])),
+        ],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "GET of 129 candidate folders under folders",
+    );
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_head_denied(&a[1], "HEAD of 129 candidate folders under folders");
     let (a, d) = answers(
         "p-s47-128",
         world().serving_plan(),
@@ -412,26 +601,29 @@ fn s47_the_policy_cache_keeps_only_no_folder_answers() {
     );
 }
 
-/// SEAM-08 §3.3 (S4.7's frame exception): the worst-case `ReadPolicyState` (a 1,024-byte key with 128 candidates, the
-/// longest possible: 896..=1,023 bytes) and the worst-case `PolicyStateAnswer` (128 Present folders, the nearest with
-/// a 61,440-byte descriptor, a 20,480-byte bucket policy, a 68-byte SID) each fit its carriage bound and, in its
-/// envelope, one 128 KiB META frame; neither fits the 64 KiB default.
+/// SEAM-08 §3.3, S4.7 shape (B): the worst-case `ReadPolicyState` (a 1,024-byte key with 128 candidates, the longest
+/// possible: 896..=1,023 bytes) carries the key once and 128 lengths, so it fits its 4,096-byte carriage bound and the
+/// 64 KiB default frame with no exception. The worst-case `PolicyStateAnswer` (128 Present folders, the nearest with a
+/// 61,440-byte descriptor, a 20,480-byte bucket policy, a 68-byte SID) fits its carriage bound and, in its envelope,
+/// one 128 KiB frame; it needs the one response exception. ALLOW: a session machine takes that answer on a stream
+/// opened for `ReadPolicyState`, as the lb's `open` opens it. DENY: the same answer on a stream opened for another
+/// method (`ListObjects`) ends the session, refused from its header.
 #[test]
 fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
     use nv_stx_metadata::lb_adapter::{
-        CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState, folder_chain,
+        CallerSidMapping, FolderAnswer, FolderChain, FolderDescriptor, FolderRead, SidRowState,
         wire,
     };
-    use nv_stx_rpc::frame::FrameType;
+    use nv_stx_rpc::frame::{END_STREAM, FrameHeader, FrameType};
     let key: Vec<u8> = [vec![b'x'; 895], vec![b'/'; 128], vec![b'k']].concat();
     assert_eq!(key.len(), 1_024);
-    let prefixes = folder_chain(&key).unwrap();
-    let prefix_bytes: usize = prefixes.iter().map(|p| p.as_bytes().len()).sum();
-    assert_eq!((prefixes.len(), prefix_bytes), (128, 122_816));
+    let chain = FolderChain::of(&key).unwrap();
+    let prefix_bytes: usize = chain.lengths().iter().map(|l| usize::from(*l)).sum();
+    assert_eq!((chain.len(), prefix_bytes), (128, 122_816));
     let golden = wire::decode_read_policy_state(&double::md_golden("read-policy-state")).unwrap();
     let mut req = golden.clone();
     req.bucket = Some(vec![b'b'; 63]);
-    req.folder_prefixes = prefixes;
+    req.folder_chain = chain;
     let body = wire::encode_read_policy_state(&req).unwrap();
     let envelope = |b: nv_stx_rpc::proto::envelope::Body| {
         nv_stx_rpc::proto::Envelope {
@@ -518,6 +710,7 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
     }
     .encode_to_vec();
     let bound = usize::try_from(nv_stx_rpc::exec::POLICY_STATE_BODY_MAX).unwrap();
+    let default = usize::try_from(nv_stx_rpc::exec::FRAME_BODY_MAX).unwrap();
     // the numbers this slice reports (stderr, `--nocapture`)
     let sub = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -526,23 +719,89 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
         tracing::warn!(
             request_body = body.len(),
             request_frame = request_frame.len(),
+            request_carriage = nv_stx_rpc::meta::MAX_READ_POLICY_STATE,
             answer_body = answered.len(),
             answer_frame = response_frame.len(),
-            carriage = nv_stx_rpc::meta::MAX_POLICY_STATE_ANSWER,
+            answer_carriage = nv_stx_rpc::meta::MAX_POLICY_STATE_ANSWER,
             frame = bound,
             "s47.frame: worst-case ReadPolicyState sizes"
         );
     });
+    // the request: within its carriage bound and the default frame, no exception
     assert!(body.len() <= nv_stx_rpc::meta::MAX_READ_POLICY_STATE);
+    assert!(request_frame.len() <= default);
+    assert!(nv_stx_rpc::exec::body_within_bound(
+        FrameType::Request,
+        &request_frame
+    ));
+    // the answer: within its carriage bound and the exception's frame, over the default
     assert!(answered.len() <= nv_stx_rpc::meta::MAX_POLICY_STATE_ANSWER);
-    for (what, t, frame) in [
-        ("request", FrameType::Request, &request_frame),
-        ("answer", FrameType::Response, &response_frame),
-    ] {
-        assert!(frame.len() <= bound, "{what}: {} > {bound}", frame.len());
-        assert!(frame.len() > 64 * 1_024, "{what} needs the exception");
-        assert!(nv_stx_rpc::exec::body_within_bound(t, frame), "{what}");
-    }
+    assert!(response_frame.len() <= bound && response_frame.len() > default);
+    // the machine takes it on a ReadPolicyState stream only, from the header
+    let len = u32::try_from(response_frame.len()).unwrap();
+    let ready = || {
+        let mut s = nv_stx_rpc::machine::Session::new(
+            nv_stx_rpc::session::Side::Initiator,
+            nv_stx_rpc::machine::SessionConfig {
+                hello_timeout_ms: 5_000,
+                ping_interval_ms: 1_000,
+                ping_miss_limit: 3,
+                session_drain_ms: 30_000,
+            },
+            0,
+        );
+        let ack = FrameHeader::new(
+            FrameType::HelloAck,
+            0,
+            0,
+            0,
+            nv_stx_rpc::frame::DecodeLimits::PRE_HELLO,
+        )
+        .unwrap();
+        assert!(s.on_frame(ack, &[], 1).is_empty());
+        s.send_finish(vec![0x30; 72]).unwrap();
+        s.hello_verified(
+            nv_stx_rpc::hello::Negotiated {
+                major: 1,
+                features: nv_stx_rpc::features::FeatureSet::EMPTY,
+                limits: nv_stx_rpc::session::Limits {
+                    max_frame_body: nv_stx_rpc::exec::POLICY_STATE_BODY_MAX,
+                    max_streams: 8,
+                    initial_event_credits: 4,
+                },
+            },
+            2,
+        )
+        .unwrap();
+        s
+    };
+    let mut s = ready();
+    let id = s
+        .open_stream_for(
+            nv_stx_rpc::exec::service::META,
+            nv_stx_rpc::meta::method::READ_POLICY_STATE,
+        )
+        .unwrap();
+    let h = FrameHeader::new(FrameType::Response, END_STREAM, id, len, s.decode_limits()).unwrap();
+    assert!(
+        s.on_frame(h, &response_frame, 3).is_empty(),
+        "ALLOW the worst-case answer"
+    );
+    let mut s = ready();
+    let id = s
+        .open_stream_for(
+            nv_stx_rpc::exec::service::META,
+            nv_stx_rpc::meta::method::LIST_OBJECTS,
+        )
+        .unwrap();
+    let h = FrameHeader::new(FrameType::Response, END_STREAM, id, len, s.decode_limits()).unwrap();
+    assert_eq!(
+        s.on_frame(h, &response_frame, 3),
+        vec![nv_stx_rpc::machine::Action::Close {
+            status: nv_stx_rpc::status::RpcStatus::ProtocolViolation
+        }],
+        "DENY the same bytes on another kind's stream"
+    );
     // and the decoder takes both back
     assert_eq!(wire::decode_read_policy_state(&body).unwrap(), req);
     assert_eq!(

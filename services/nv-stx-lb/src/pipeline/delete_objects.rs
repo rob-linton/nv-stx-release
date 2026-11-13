@@ -298,7 +298,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             b.ev,
             bucket,
             Some(key),
-            &[],
+            &nv_stx_metadata::lb_adapter::FolderChain::default(),
         )
         .await
         .map_err(refused)?;

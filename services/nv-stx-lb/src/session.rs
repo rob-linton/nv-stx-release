@@ -1223,9 +1223,10 @@ pub(crate) enum SessionKind {
 impl SessionKind {
     /// The lb's `max_frame_body` offer: the hard cap on an exec session, so a 10,000-part CompleteMultipartUpload fits
     /// in one REQUEST (SEAM-08 §3.3, clarified in place at 1.0, 7 November 2026); on a META-only session, which never
-    /// carries one, (S4.7) `nv_stx_rpc::exec::POLICY_STATE_BODY_MAX` (128 KiB), so a `ReadPolicyState` naming a 1 KiB
-    /// key's folder chain, or its answer carrying a 60 KiB folder descriptor, fits one frame; every other frame on it
-    /// stays within 64 KiB (`body_within_bound`).
+    /// carries one, (S4.7) `nv_stx_rpc::exec::POLICY_STATE_BODY_MAX` (128 KiB), so a `PolicyStateAnswer` carrying a
+    /// 60 KiB folder descriptor fits one frame; every other frame on it stays within 64 KiB (the machine holds each
+    /// RESPONSE to its stream's `exec::response_body_max` from the header, and every other frame to
+    /// `body_within_bound`).
     fn max_frame_body(self) -> u32 {
         match self {
             SessionKind::Exec => HARD_MAX_FRAME_BODY,

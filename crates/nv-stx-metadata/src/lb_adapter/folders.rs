@@ -2,11 +2,13 @@
 //! 2026): the folder half of `ReadPolicyState`, which lets nv-stx-lb apply the Windows ACL layer (SEAM-14 §3.10 L3) to
 //! a GetObject or HeadObject.
 //!
-//! - **Request** (field 6, `folder_prefixes`): the candidate explicit ancestors of ONE object key, every strict prefix
-//!   of the key that ends in `/` ([`folder_chain`]), in strictly increasing length, each a prefix of the next, at most
-//!   [`FOLDER_PREFIXES_MAX`]. Any other list is outside the fixed shape. Still a point read per prefix: no scan, no
-//!   enumeration. A key with more candidates is refused by nv-stx-lb before it sends anything, never decided on a
-//!   partial set.
+//! - **Request** (fields 6 `folder_key` and 7 `folder_lengths`, the SEAM-03/SEAM-08 owners' ruling (B) of 13 November
+//!   2026): ONE object key, once, and the lengths of its candidate explicit ancestors ([`FolderChain`]): each
+//!   ancestor is `key[..len]`. The lengths are strictly increasing, each at most the key's length and ending at a `/`
+//!   (`key[len - 1] == b'/'`), at most [`FOLDER_PREFIXES_MAX`]; the key is at most 1,024 bytes of UTF-8, present
+//!   exactly when a length is. Any other pair is malformed, never clamped. Still a point read per prefix: no scan, no
+//!   enumeration. nv-stx-lb sends every strict prefix of the key ending in `/`; a key with more candidates is never
+//!   sent a partial set (the lb refuses it in a bucket that has folders).
 //! - **Gate** (answer field 8, `bucket_has_folders`): the answered bucket's `BucketRecord.folders_ever`. The broker
 //!   reads folders and identity rows only when it is true; otherwise the answer carries no folder and no mapping, even
 //!   for a non-empty request (the hot path reads exactly what it read before).
@@ -24,11 +26,13 @@ use nv_stx_types::FolderPrefix;
 use nv_stx_types::id::DescriptorId;
 
 use super::ShapeReject;
-use crate::records::folder_security::{FOLDER_SEPARATOR, MAX_DESCRIPTOR_BYTES, is_exact_prefix};
+use crate::records::folder_security::{FOLDER_SEPARATOR, MAX_DESCRIPTOR_BYTES, MAX_PREFIX_BYTES};
 use crate::records::identity_mapping::is_binary_sid;
 
-/// §3.16 `ReadPolicyState.folder_prefixes`: at most 128 candidate ancestors of one key (S4.7, XO ruling).
+/// §3.16 `ReadPolicyState.folder_lengths`: at most 128 candidate ancestors of one key (S4.7, XO ruling).
 pub const FOLDER_PREFIXES_MAX: usize = 128;
+/// §3.16 `ReadPolicyState.folder_key`: an object key, at most 1,024 bytes (the longest FolderSecurity prefix).
+pub const FOLDER_KEY_MAX: usize = MAX_PREFIX_BYTES;
 
 const OP: &str = "ReadPolicyState";
 
@@ -36,57 +40,148 @@ fn reject(why: &'static str) -> ShapeReject {
     ShapeReject::shape(OP, why)
 }
 
-/// Why a key's candidate ancestors cannot be sent: it has more than [`FOLDER_PREFIXES_MAX`] of them.
+/// Why a key's candidate ancestors cannot be sent: it has more than [`FOLDER_PREFIXES_MAX`] of them (or it is no
+/// object key at all: over 1,024 bytes or not UTF-8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainTooLong;
 
-/// The candidate explicit ancestors of object `key`: every strict prefix of the key that ends in
-/// [`FOLDER_SEPARATOR`], shortest first (`a/b/c` has `a/` and `a/b/`; `a` has none, and `a/` has none, the key itself
-/// never being its own ancestor). The order and the rule are the ones the broker checks ([`check_chain`]).
-///
-/// # Errors
-/// [`ChainTooLong`] for a key with more than [`FOLDER_PREFIXES_MAX`] candidates: refused, never truncated.
-pub fn folder_chain(key: &[u8]) -> Result<Vec<FolderPrefix>, ChainTooLong> {
-    let last = key.len().saturating_sub(1);
-    let mut out = Vec::new();
-    for (i, b) in key.iter().enumerate() {
-        // a strict prefix: the separator is not the key's own last byte
-        if *b == FOLDER_SEPARATOR && i < last {
-            // SEAM-14 §3.14: the decision never rests on a partial ancestor set
-            if out.len() == FOLDER_PREFIXES_MAX {
-                return Err(ChainTooLong);
-            }
-            let p = key
-                .get(..=i)
-                .and_then(|p| FolderPrefix::new(p).ok())
-                .ok_or(ChainTooLong)?;
-            out.push(p);
-        }
-    }
-    Ok(out)
+/// One object key's candidate explicit ancestors as `ReadPolicyState` carries them (fields 6 and 7): the key once and
+/// the length of each ancestor, shortest first; ancestor `i` is `key[..lengths[i]]`. The fields are private, so every
+/// value holds the module's request rules: it is built only by [`FolderChain::of`] (nv-stx-lb) or
+/// [`FolderChain::from_wire`] (the broker's decode). The default is the empty chain (nothing asked).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FolderChain {
+    key: Vec<u8>,
+    lengths: Vec<u16>,
 }
 
-/// Whether `prefixes` is one key's ancestor chain: at most [`FOLDER_PREFIXES_MAX`], each 1..=1,024 bytes, strictly
-/// increasing in length and each a prefix of the next (so no duplicates).
-pub(crate) fn check_chain(prefixes: &[FolderPrefix]) -> Result<(), ShapeReject> {
-    // SEAM-03 INV-MD-34: a fixed-shape point read per prefix; the bound holds before any read
-    if prefixes.len() > FOLDER_PREFIXES_MAX {
-        return Err(reject("more than 128 folder prefixes"));
+impl core::fmt::Debug for FolderChain {
+    // SEAM-18 INV-TEL-10: an object key is customer data; only its length and the count show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FolderChain")
+            .field("key_len", &self.key.len())
+            .field("count", &self.lengths.len())
+            .finish()
     }
-    if !prefixes.iter().all(|p| is_exact_prefix(p.as_bytes())) {
-        return Err(reject("a folder prefix is not 1..=1024 bytes"));
+}
+
+impl FolderChain {
+    /// The candidate explicit ancestors of object `key`: every strict prefix of the key that ends in
+    /// [`FOLDER_SEPARATOR`], shortest first (`a/b/c` has `a/` and `a/b/`; `a` has none, and `a/` has none, the key
+    /// itself never being its own ancestor). A key with none is the empty chain (the key is not kept).
+    ///
+    /// # Errors
+    /// [`ChainTooLong`] for a key with more than [`FOLDER_PREFIXES_MAX`] candidates, refused and never truncated, and
+    /// for a key the request cannot carry (over [`FOLDER_KEY_MAX`] bytes, or not UTF-8).
+    pub fn of(key: &[u8]) -> Result<Self, ChainTooLong> {
+        let last = key.len().saturating_sub(1);
+        let mut lengths = Vec::new();
+        for (i, b) in key.iter().enumerate() {
+            // a strict prefix: the separator is not the key's own last byte
+            if *b == FOLDER_SEPARATOR && i < last {
+                // SEAM-14 §3.14: the decision never rests on a partial ancestor set
+                if lengths.len() == FOLDER_PREFIXES_MAX {
+                    return Err(ChainTooLong);
+                }
+                lengths.push(u16::try_from(i.saturating_add(1)).map_err(|_| ChainTooLong)?);
+            }
+        }
+        if lengths.is_empty() {
+            return Ok(Self::default());
+        }
+        if key.len() > FOLDER_KEY_MAX || core::str::from_utf8(key).is_err() {
+            return Err(ChainTooLong);
+        }
+        Ok(Self {
+            key: key.to_vec(),
+            lengths,
+        })
     }
-    // SEAM-03 INV-MD-34: ONE key's chain only, never an enumeration of a bucket's prefixes
-    let chained = prefixes.windows(2).all(|w| match w {
-        [a, b] => a.as_bytes().len() < b.as_bytes().len() && b.as_bytes().starts_with(a.as_bytes()),
-        _ => true,
-    });
-    if !chained {
-        return Err(reject(
-            "the folder prefixes are not one key's ancestor chain",
-        ));
+
+    /// The chain a request's fields 6 and 7 carry, under the broker's rules (module docs): at most
+    /// [`FOLDER_PREFIXES_MAX`] lengths, strictly increasing, each at most the key's length with `key[len - 1] == b'/'`;
+    /// a key of at most [`FOLDER_KEY_MAX`] bytes of UTF-8, present exactly when a length is.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for anything else: malformed, never clamped.
+    pub fn from_wire(key: Vec<u8>, lengths: &[u32]) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-34: a fixed-shape point read per prefix; the bounds hold before any prefix is formed
+        if lengths.len() > FOLDER_PREFIXES_MAX {
+            return Err(reject("more than 128 folder lengths"));
+        }
+        if key.len() > FOLDER_KEY_MAX {
+            return Err(reject("folder_key above 1024 bytes"));
+        }
+        if key.is_empty() != lengths.is_empty() {
+            return Err(reject(
+                "a folder_key without folder_lengths, or lengths without a key",
+            ));
+        }
+        // SEAM-02 INV-DM-21: an object key is UTF-8, so every prefix cut after a '/' is a FolderPrefix
+        if core::str::from_utf8(&key).is_err() {
+            return Err(reject("folder_key is not UTF-8"));
+        }
+        let mut out = Vec::with_capacity(lengths.len());
+        let mut previous = 0_u32;
+        for &len in lengths {
+            // SEAM-03 INV-MD-34: ONE key's ancestors, shortest first, each once (so never an enumeration)
+            if len <= previous {
+                return Err(reject("folder_lengths are not strictly increasing"));
+            }
+            let end = usize::try_from(len).map_err(|_| reject("a folder length past the key"))?;
+            match key.get(end.saturating_sub(1)) {
+                Some(&FOLDER_SEPARATOR) if end <= key.len() => {}
+                Some(_) => return Err(reject("a folder length does not end at a '/'")),
+                None => return Err(reject("a folder length past the key")),
+            }
+            out.push(u16::try_from(len).map_err(|_| reject("a folder length past the key"))?);
+            previous = len;
+        }
+        Ok(Self { key, lengths: out })
     }
-    Ok(())
+
+    /// The number of ancestors.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Whether no ancestor is asked for.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lengths.is_empty()
+    }
+
+    /// Field 6: the key (empty when no ancestor is asked for).
+    #[must_use]
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// Field 7: each ancestor's length, shortest first.
+    #[must_use]
+    pub fn lengths(&self) -> &[u16] {
+        &self.lengths
+    }
+
+    /// Ancestor `i`'s bytes, `key[..lengths[i]]`.
+    #[must_use]
+    pub fn prefix_bytes(&self, i: usize) -> Option<&[u8]> {
+        let len = usize::from(*self.lengths.get(i)?);
+        self.key.get(..len)
+    }
+
+    /// Ancestor `i` as a `FolderPrefix` (every ancestor of a chain is one: 1..=1,024 bytes of UTF-8).
+    #[must_use]
+    pub fn prefix(&self, i: usize) -> Option<FolderPrefix> {
+        FolderPrefix::new(self.prefix_bytes(i)?).ok()
+    }
+
+    /// Every ancestor as a `FolderPrefix`, shortest first, one per length.
+    #[must_use]
+    pub fn prefixes(&self) -> Vec<FolderPrefix> {
+        (0..self.len()).filter_map(|i| self.prefix(i)).collect()
+    }
 }
 
 /// What the FolderSecurity `0x40` row at one requested prefix holds.
@@ -218,7 +313,7 @@ pub(crate) fn check_folders(
     bucket_has_folders: bool,
     folders: &[FolderAnswer],
     caller: Option<&CallerSidMapping>,
-    requested: &[FolderPrefix],
+    requested: usize,
 ) -> Result<(), ShapeReject> {
     // SEAM-03 INV-MD-34: the flag travels with an answered bucket only, and a closed gate answers nothing
     if bucket_has_folders && !has_bucket {
@@ -231,7 +326,7 @@ pub(crate) fn check_folders(
         return Ok(());
     }
     // SEAM-03 INV-MD-34: every requested prefix exactly once, in request order, and no other
-    if folders.len() != requested.len() {
+    if folders.len() != requested {
         return Err(reject("a folder answer per requested prefix"));
     }
     let nearest = folders

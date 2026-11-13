@@ -1278,24 +1278,18 @@ impl<C: MonotonicClock> Pipeline<C> {
             );
         }
         // S4.7 (SEAM-14 §3.10 L3, XO ruling of 13 November 2026): a GetObject or HeadObject sends its key's candidate
-        // folder prefixes on read #2; a key with more than FOLDER_PREFIXES_MAX of them is refused before any read,
-        // never truncated (rendered as the evaluator's deny)
+        // folder chain on read #2. A key with more than FOLDER_PREFIXES_MAX of them sends none and is refused only if
+        // the answered bucket has folders (`authz::windows_layer`), never decided on a truncated chain; in a bucket that
+        // never had a folder it is served exactly as before (pilot M1)
         let windows_op = matches!(p.op(), S3OperationId::GetObject | S3OperationId::HeadObject);
-        let folder_prefixes = match key {
-            Some(k) if windows_op => match nv_stx_metadata::lb_adapter::folder_chain(k) {
-                Ok(c) => c,
-                Err(nv_stx_metadata::lb_adapter::ChainTooLong) => {
-                    tracing::debug!(
-                        "authz: a key with more candidate folders than one read names; denied"
-                    );
-                    return fail(S3Error::code(auz::AUZ_DENIED), Stage::Authz);
-                }
-            },
-            _ => Vec::new(),
+        let (folder_chain, too_long) = match key {
+            Some(k) if windows_op => authz::folder_chain_of(k),
+            _ => (nv_stx_metadata::lb_adapter::FolderChain::default(), false),
         };
         let parts = authz::DecideParts {
             windows: windows_op.then_some(authz::WindowsInputs {
-                prefixes: &folder_prefixes,
+                chain: &folder_chain,
+                too_long,
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
                 upper_ms: u64::try_from(now.upper().as_millis()).unwrap_or(0),
@@ -1331,7 +1325,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             ev,
             bucket,
             key,
-            &folder_prefixes,
+            &folder_chain,
         );
         // R4 (bed_spans): the policy-state read alone, named by where it was answered from (the cache or C2)
         let read_timer = crate::spans::Timer::start();
@@ -1360,7 +1354,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     ev,
                     bucket,
                     key,
-                    &folder_prefixes,
+                    &folder_chain,
                 );
                 let read_timer = crate::spans::Timer::start();
                 match read.await {
@@ -1918,7 +1912,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let ev = a.ev;
         let authz_fail = |code| (S3Error::code(code), Stage::Authz);
         // never through the cache: this is the fresh read (S4.7: with the same folder prefixes the decision names)
-        let folders = a.parts.windows.map_or(&[][..], |w| w.prefixes);
+        let none = nv_stx_metadata::lb_adapter::FolderChain::default();
+        let folders = a.parts.windows.map_or(&none, |w| w.chain);
         let answer =
             authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key(), folders)
                 .await

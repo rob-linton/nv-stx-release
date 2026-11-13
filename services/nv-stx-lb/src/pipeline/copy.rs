@@ -8,7 +8,8 @@
 //! 2. Both buckets resolve inside the request's own namespace (the SNI binding's): a source in another namespace is
 //!    never named, so it is not found (SEAM-07 INV-S3-16, "No native cross-namespace copy").
 //! 3. Two decisions: `s3:GetObject` on the source key, `s3:PutObject` on the destination key, each read, decided and
-//!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities.
+//!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities. (S4.7) The source
+//!    decision carries the folder ACL layer as a GetObject's does; its deny refuses the copy before anything moves.
 //! 4. The source's current version is resolved (C2), its bytes read under an `ObjectRead` token for that generation.
 //! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
 //!    the permit over the bytes read (their MD5 and SHA-256).
@@ -27,7 +28,7 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_kernel::ids;
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::LbReadPlan;
+use nv_stx_metadata::lb_adapter::{FolderChain, LbReadPlan};
 use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -114,6 +115,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         bucket: &[u8],
         key: &[u8],
     ) -> Result<Side, Failed> {
+        // S4.7 (SEAM-14 §3.10 L3; pilot HIGH): the source side is a read of the source key, so the folder ACL layer
+        // (FILE_READ_DATA) applies to it as to a GetObject, with the source key's own chain and nearest descriptor
+        // under the same fail-closed rules; a Windows deny refuses the whole copy before anything is read or written.
+        // The destination write (PutObject, UploadPart) has no Windows layer
+        let read_side = op == S3OperationId::GetObject;
+        let (chain, too_long) = if read_side {
+            authz::folder_chain_of(key)
+        } else {
+            (FolderChain::default(), false)
+        };
         let parts = authz::DecideParts {
             endpoint: c.endpoint,
             cluster: self.cluster,
@@ -124,24 +135,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             restriction: c.restriction,
             version_selected: false,
             bypass_requested: false,
-            // (S4.7) the Windows layer applies to GetObject and HeadObject only (XO ruling, 13 November 2026)
-            windows: None,
+            windows: read_side.then_some(authz::WindowsInputs {
+                chain: &chain,
+                too_long,
+                // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
+                lower_ms: u64::try_from(c.now.lower().as_millis()).unwrap_or(0),
+                upper_ms: u64::try_from(c.now.upper().as_millis()).unwrap_or(0),
+            }),
         };
         // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace
-        let decided = match authz::read_policy_state(
-            &self.meta,
-            c.header,
-            c.ev,
-            bucket,
-            Some(key),
-            &[],
-        )
-        .await
-        {
-            Ok(answer) => authz::decide(&parts, &answer),
-            Err(code) => Err(code),
-        }
-        .map_err(|code| (S3Error::code(code), Stage::Authz))?;
+        let decided =
+            match authz::read_policy_state(&self.meta, c.header, c.ev, bucket, Some(key), &chain)
+                .await
+            {
+                Ok(answer) => authz::decide(&parts, &answer),
+                Err(code) => Err(code),
+            }
+            .map_err(|code| (S3Error::code(code), Stage::Authz))?;
         let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
             .map_err(|r| {
                 let code = authz::authority_code(r);

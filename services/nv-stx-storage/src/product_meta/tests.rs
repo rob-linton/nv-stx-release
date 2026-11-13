@@ -394,7 +394,7 @@ fn request() -> ReadPolicyState {
         },
         guard_keys: vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
         bucket: None,
-        folder_prefixes: Vec::new(),
+        folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
     }
 }
 

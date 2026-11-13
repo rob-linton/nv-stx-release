@@ -72,12 +72,15 @@ message ReadPolicyStateRequest {
   bytes credential = 3;           // CredentialRef, DM-CBE, from the verified SigningKeyGrant
   repeated bytes guard_keys = 4;  // PolicyGuardKey each, DM-CBE; <= 32, kinds 0x0001-0x0006
   optional bytes bucket = 5;      // bucket name, <= 63 bytes; absent: no bucket named
-  // S4.7 (SEAM-03 §3.16 [PROPOSED], agreed with the SEAM-03 owner, XO ruling of 13 November 2026): ONE object key's
-  // candidate explicit ancestors under `bucket` (required when non-empty): every strict prefix of the key ending in
-  // '/', each a FolderPrefix of 1..=1,024 bytes, strictly increasing in length, each a prefix of the next, at most 128
-  // (nv-stx-metadata FOLDER_PREFIXES_MAX). Any other list is refused as malformed. Point reads only: no scan, no
-  // enumeration. nv-stx-lb sends it on a GetObject's or HeadObject's read #2 only.
-  repeated bytes folder_prefixes = 6;
+  // S4.7 (SEAM-03 §3.16 [PROPOSED], XO ruling of 13 November 2026; shape (B), the SEAM-03/SEAM-08 owners' ruling of
+  // 13 November 2026): ONE object key, once, and the lengths of its candidate explicit ancestors under `bucket`
+  // (required when non-empty); ancestor i is folder_key[0, folder_lengths[i]). The lengths are strictly increasing,
+  // each <= len(folder_key) with folder_key[len - 1] == '/', at most 128 (nv-stx-metadata FOLDER_PREFIXES_MAX); the
+  // key is <= 1,024 bytes of UTF-8, present exactly when a length is. Anything else is refused as malformed, never
+  // clamped. Point reads only: no scan, no enumeration. nv-stx-lb sends every strict prefix of the key ending in '/',
+  // on the read #2 of a GetObject, a HeadObject or a copy's source read only.
+  bytes folder_key = 6;
+  repeated uint32 folder_lengths = 7; // packed; each in 1..=1,024 (u16 range)
 }
 
 // S4.7: one requested folder prefix's FolderSecurity 0x40 row, positionally (answer i is request prefix i).
@@ -119,7 +122,7 @@ message PolicyStateAnswer {
   optional uint32 bucket_versioning = 7; // S4.6 slice 2: the BucketRecord's Versioning, 1 Unversioned, 2 Enabled,
                                          // 3 Suspended; present exactly when bucket_context is; 0 and others refused
   // S4.7: the answered bucket's BucketRecord.folders_ever (false without an answered bucket). Only when it is true are
-  // folders and identity rows read; otherwise fields 9 and 10 are empty even for a non-empty folder_prefixes.
+  // folders and identity rows read; otherwise fields 9 and 10 are empty even for a non-empty folder_lengths.
   bool bucket_has_folders = 8;
   // S4.7: with bucket_has_folders, every requested folder prefix exactly once, in request order; else empty.
   repeated FolderAnswer folders = 9;

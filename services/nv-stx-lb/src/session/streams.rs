@@ -944,9 +944,15 @@ async fn open(
     else {
         return Ok(Err(OpenError::TooLarge));
     };
+    // SEAM-08 INV-RPC-28: (S4.7) the stream's RESPONSE bound is chosen from this REQUEST's service and method (only a
+    // META ReadPolicyState answer may pass 64 KiB), so the machine checks each RESPONSE from its header alone. The lb
+    // encodes every envelope itself; one that is not a field sequence is refused unsent, as an oversized one
+    let Some((service, method)) = nv_stx_rpc::exec::request_kind(envelope) else {
+        return Ok(Err(OpenError::TooLarge));
+    };
     // SEAM-08 INV-RPC-16: the machine bounds the lb's open streams by the negotiated max_streams; a full table refuses
     // the call, it never evicts an open stream
-    let id = match conn.session.open_stream() {
+    let id = match conn.session.open_stream_for(service, method) {
         Ok(id) => id,
         Err(e) => return Ok(Err(OpenError::from_machine(e))),
     };

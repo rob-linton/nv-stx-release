@@ -32,7 +32,7 @@ use nv_stx_metadata::lb_adapter::{
     SigningKey, UserMetadataEntry,
 };
 use nv_stx_metadata::lb_adapter::{
-    CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState, folder_chain,
+    CallerSidMapping, FolderAnswer, FolderChain, FolderDescriptor, FolderRead, SidRowState,
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::artifact::ArtifactDigest;
@@ -189,7 +189,7 @@ fn read_policy_state(with_bucket: bool) -> ReadPolicyState {
         credential: cred_ref(),
         guard_keys: policy_keys(),
         bucket: with_bucket.then(|| b"photos".to_vec()),
-        folder_prefixes: Vec::new(),
+        folder_chain: FolderChain::default(),
     }
 }
 
@@ -515,7 +515,7 @@ fn request_for(name: &str) -> ReadPolicyState {
         "read-policy-state-no-ns-policy" => only(PolicyGuardKey::TenantMirror),
         // S4.7: the candidate ancestors of `photos/2026/cat.jpg`
         "read-policy-state-folders" => ReadPolicyState {
-            folder_prefixes: folder_chain(b"photos/2026/cat.jpg").unwrap(),
+            folder_chain: FolderChain::of(b"photos/2026/cat.jpg").unwrap(),
             ..read_policy_state(true)
         },
         other => panic!("no request {other}"),
@@ -781,10 +781,10 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // pa-bucket-without-versioning)
     // (SEAM-21 slice 1) LookupLimits (C2 method 6) adds four ok cases (two requests, a configured and a no-document
     // answer) and 14 rejects (ll-*, la-*)
-    // S4.7 (the folder half, request field 6 and answer fields 8-10) adds five ok cases (a request and four answers:
-    // gate open with and without an absent ancestor, none present, gate closed) and 29 rejects (rp-* chain rules,
-    // pa-folder*, pa-caller*)
-    assert_eq!((ok.len(), bad.len()), (35, 171), "case set changed");
+    // S4.7 (the folder half, request fields 6-7 and answer fields 8-10) adds five ok cases (a request and four
+    // answers: gate open with and without an absent ancestor, none present, gate closed) and 33 rejects (11 rp-* chain
+    // rules of shape (B), pa-folder*, pa-caller*)
+    assert_eq!((ok.len(), bad.len()), (35, 175), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -973,10 +973,10 @@ fn ct_md_65_lb_adapter_wire_golden() {
     }
 }
 
-/// S4.7 non-vacuity: every folder reject is refused because of its folder fields alone. With request field 6, or answer
-/// fields 8-10, taken out of the very same bytes, each one decodes (an answer against the same request with its prefixes
-/// removed too), so no other rule refused it. And the chain the Rust side computes for the reference's key is exactly
-/// the reference's (`request_for` builds it with `folder_chain`).
+/// S4.7 non-vacuity: every folder reject is refused because of its folder fields alone. With request fields 6-7, or
+/// answer fields 8-10, taken out of the very same bytes, each one decodes (an answer against the same request with its
+/// chain removed too), so no other rule refused it. And the chain the Rust side computes for the reference's key is
+/// exactly the reference's (`request_for` builds it with `FolderChain::of`).
 #[test]
 fn ct_md_65_s47_folder_rejects_are_refused_for_their_folder_fields() {
     use nv_stx_metadata::lb_adapter::wire::pb;
@@ -991,12 +991,12 @@ fn ct_md_65_s47_folder_rejects_are_refused_for_their_folder_fields() {
                     || c.name.starts_with("pa-caller"))
         })
         .collect();
-    assert_eq!(s47.len(), 29, "the S4.7 rejects");
+    assert_eq!(s47.len(), 33, "the S4.7 rejects");
     for c in &s47 {
         assert!(run(c).is_err(), "{}: accepted", c.name);
         if c.op == "read-policy-state" {
             let mut w = pb::ReadPolicyStateRequest::decode(c.bytes.as_slice()).unwrap();
-            w.folder_prefixes.clear();
+            (w.folder_key, w.folder_lengths) = (Vec::new(), Vec::new());
             assert!(
                 decode_read_policy_state(&w.encode_to_vec()).is_ok(),
                 "{}: refused for another rule",
@@ -1006,7 +1006,7 @@ fn ct_md_65_s47_folder_rejects_are_refused_for_their_folder_fields() {
             let mut w = pb::PolicyStateAnswer::decode(c.bytes.as_slice()).unwrap();
             (w.bucket_has_folders, w.folders, w.caller_mapping) = (false, Vec::new(), None);
             let req = ReadPolicyState {
-                folder_prefixes: Vec::new(),
+                folder_chain: FolderChain::default(),
                 ..request_for(&c.ctx)
             };
             assert!(
@@ -1019,14 +1019,68 @@ fn ct_md_65_s47_folder_rejects_are_refused_for_their_folder_fields() {
     // a chain of 128 is the bound, 129 is refused by the lb's own function before anything is sent
     let deep: Vec<u8> = b"a/".repeat(129).into_iter().chain(*b"x").collect();
     assert_eq!(
-        folder_chain(&deep),
+        FolderChain::of(&deep),
         Err(nv_stx_metadata::lb_adapter::ChainTooLong)
     );
     let ok: Vec<u8> = b"a/".repeat(128).into_iter().chain(*b"x").collect();
-    assert_eq!(folder_chain(&ok).unwrap().len(), 128);
-    // the key itself is never its own ancestor, and a key without a separator has none
-    assert_eq!(folder_chain(b"a/").unwrap().len(), 0);
-    assert!(folder_chain(b"cat.jpg").unwrap().is_empty());
+    let c = FolderChain::of(&ok).unwrap();
+    assert_eq!(
+        (c.len(), c.key(), c.lengths().last()),
+        (128, &ok[..], Some(&256))
+    );
+    // the key itself is never its own ancestor, and a key without a separator has none (nor any key sent)
+    assert_eq!(FolderChain::of(b"a/").unwrap(), FolderChain::default());
+    assert!(FolderChain::of(b"cat.jpg").unwrap().key().is_empty());
+    // the reference's chain: the key once, and two lengths naming its two ancestors
+    let c = FolderChain::of(b"photos/2026/cat.jpg").unwrap();
+    assert_eq!(
+        (c.key(), c.lengths()),
+        (&b"photos/2026/cat.jpg"[..], &[7_u16, 12][..])
+    );
+    let prefixes: Vec<Vec<u8>> = c.prefixes().iter().map(|p| p.as_bytes().to_vec()).collect();
+    assert_eq!(prefixes, [b"photos/".to_vec(), b"photos/2026/".to_vec()]);
+}
+
+/// S4.7 shape (B), the broker's length rules on their own (`FolderChain::from_wire`). ALLOW: strictly increasing
+/// lengths ending at a '/', the longest the key's own length when the key ends in '/', 128 of them, a 1,024-byte key.
+/// DENY (malformed, never clamped): a length not ending at a '/', a repeated or decreasing length, a length of 0 or past
+/// the key, 129 lengths, a 1,025-byte key, a key without lengths and lengths without a key.
+#[test]
+fn ct_md_65_s47_the_broker_refuses_every_chain_outside_the_length_rules() {
+    let key = b"photos/2026/cat.jpg".to_vec();
+    let ok = |k: &[u8], l: &[u32]| FolderChain::from_wire(k.to_vec(), l).is_ok();
+    // ALLOW
+    assert!(ok(&key, &[7, 12]));
+    assert!(
+        ok(&key, &[12]),
+        "a subset of the candidates is still one key's"
+    );
+    assert!(ok(b"photos/", &[7]), "a length equal to the key's own");
+    assert!(ok(b"", &[]), "the empty chain");
+    let deep: Vec<u8> = b"a/".repeat(128).into_iter().chain(*b"x").collect();
+    let all: Vec<u32> = (1..=128).map(|i| 2 * i).collect();
+    assert!(ok(&deep, &all), "128 lengths");
+    let long: Vec<u8> = [vec![b'x'; 1_023], vec![b'/']].concat();
+    assert!(ok(&long, &[1_024]), "a 1,024-byte key");
+    // DENY
+    assert!(!ok(&key, &[7, 11]), "a length not ending at '/'");
+    assert!(!ok(&key, &[6]), "a length not ending at '/'");
+    assert!(!ok(&key, &[7, 7]), "a repeated length");
+    assert!(!ok(&key, &[12, 7]), "decreasing lengths");
+    assert!(!ok(&key, &[0, 7]), "a length of 0");
+    assert!(!ok(b"photos/", &[7, 8]), "a length past the key");
+    assert!(
+        !ok(b"photos/", &[u32::MAX]),
+        "a length past the key, out of u16 range"
+    );
+    let deeper: Vec<u8> = b"a/".repeat(129).into_iter().chain(*b"x").collect();
+    let more: Vec<u32> = (1..=129).map(|i| 2 * i).collect();
+    assert!(!ok(&deeper, &more), "129 lengths");
+    let over: Vec<u8> = [vec![b'x'; 1_024], vec![b'/']].concat();
+    assert!(!ok(&over, &[1_025]), "a 1,025-byte key");
+    assert!(!ok(&key, &[]), "a key without lengths");
+    assert!(!ok(b"", &[7]), "lengths without a key");
+    assert!(!ok(b"\xff/x", &[2]), "a key that is not UTF-8");
 }
 
 #[test]
@@ -1040,14 +1094,13 @@ fn writers_refuse_what_readers_refuse() {
         .map(|s| PolicyGuardKey::NsPolicy { stripe: s })
         .collect();
     assert!(encode_read_policy_state(&rp).is_err());
-    // S4.7: a list that is not one key's chain, or one without a bucket, is never encoded
-    let mut rp = read_policy_state(true);
-    rp.folder_prefixes = folder_chain(b"photos/2026/cat.jpg").unwrap();
-    rp.folder_prefixes.reverse();
-    assert!(encode_read_policy_state(&rp).is_err());
+    // S4.7: a chain without a bucket is never encoded (a chain outside the length rules cannot be built at all:
+    // `ct_md_65_s47_the_broker_refuses_every_chain_outside_the_length_rules`)
     let mut rp = read_policy_state(false);
-    rp.folder_prefixes = folder_chain(b"photos/2026/cat.jpg").unwrap();
+    rp.folder_chain = FolderChain::of(b"photos/2026/cat.jpg").unwrap();
     assert!(encode_read_policy_state(&rp).is_err());
+    rp.bucket = Some(b"photos".to_vec());
+    assert!(encode_read_policy_state(&rp).is_ok());
     // S4.7: an answer outside the folder rules is never encoded: a descriptor on the outer folder too
     let req = request_for("read-policy-state-folders");
     let mut a = policy_answer(Some(bucket_context(false)));

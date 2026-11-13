@@ -193,16 +193,24 @@ def credential_answer(k=bytes(range(32)), cred=None, principal=PRINCIPAL, ns=NS,
 POLICY_KEYS = [gk_ns(3), gk_bucket(), gk_cred(), gk_tenant_mirror()]
 
 
-def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7, prefixes=()):
-    """S4.7: `prefixes` is field 6, `repeated bytes folder_prefixes`, one key's ancestor chain, shortest first."""
+def f_packed(field, values):
+    """A proto3 packed `repeated uint32`: one length-delimited field of varints, omitted when empty."""
+    return b"" if not values else f_bytes(field, b"".join(varint(v) for v in values))
+
+
+def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7, folder_key=b"", lengths=()):
+    """S4.7, shape (B): `folder_key` is field 6 (`bytes`, the object key once) and `lengths` field 7 (packed
+    `repeated uint32 folder_lengths`), each ancestor being folder_key[:length], shortest first."""
     keys = POLICY_KEYS if keys is None else keys
     b = b"" if bucket is None else f_present(5, bucket)
     return (f_bytes(1, endpoint) + f_varint(2, gen) + f_bytes(3, cred_ref()) + f_repeated(4, keys) + b
-            + f_repeated(6, list(prefixes)))
+            + f_bytes(6, folder_key) + f_packed(7, list(lengths)))
 
 
-# S4.7: the candidate ancestors of the key `photos/2026/cat.jpg`, shortest first.
-FOLDER_CHAIN = [b"photos/", b"photos/2026/"]
+# S4.7: the key `photos/2026/cat.jpg` and the lengths of its candidate ancestors `photos/` and `photos/2026/`.
+FOLDER_KEY = b"photos/2026/cat.jpg"
+FOLDER_LENGTHS = [7, 12]
+assert [FOLDER_KEY[:n] for n in FOLDER_LENGTHS] == [b"photos/", b"photos/2026/"]
 DESCRIPTOR = ident(0x5D)
 # A self-relative descriptor (SEAM-14 §3.14 binary form): revision 1, control SE_SELF_RELATIVE, nothing else. MD never
 # parses it; any 1..=61,440 bytes pass the codec.
@@ -488,7 +496,7 @@ def cases():
         ("policy-state-answer-versioning-enabled", PA, "read-policy-state", "bucket_versioning 2 Enabled (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=2)),
         ("policy-state-answer-versioning-suspended", PA, "read-policy-state", "bucket_versioning 3 Suspended (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=3)),
         # S4.7: the folder half (request field 6; answer fields 8-10)
-        ("read-policy-state-folders", RP, "-", "a key's two candidate ancestors, shortest first (S4.7)", read_policy_state(prefixes=FOLDER_CHAIN)),
+        ("read-policy-state-folders", RP, "-", "a key's two candidate ancestors, shortest first (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS)),
         ("policy-state-answer-folders", PA, "read-policy-state-folders", "gate open: both present, the nearest with its descriptor, the caller's mapping (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(did=ident(0x5C), dgen=1, ggen=4), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_until=1_900_000_000_000))),
         ("policy-state-answer-folders-absent", PA, "read-policy-state-folders", "gate open: the shorter absent, the nearest present, no mapping held (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())])),
         ("policy-state-answer-folders-none-present", PA, "read-policy-state-folders", "gate open: both absent, so no descriptor and no identity read (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()])),
@@ -523,13 +531,17 @@ def cases():
         ("rp-unknown-kind", RP, "-", "guard kind 0x0000", read_policy_state(keys=[u16(0)])),
         ("rp-bucket-64", RP, "-", "bucket name above 63 bytes", read_policy_state(bucket=b"b" * 64)),
         # S4.7: one key's chain only, at most 128, under a named bucket
-        ("rp-129-prefixes", RP, "-", "129 folder prefixes (S4.7)", read_policy_state(prefixes=[b"a/" * k for k in range(1, 130)])),
-        ("rp-prefixes-not-chain", RP, "-", "two prefixes of different keys (S4.7)", read_policy_state(prefixes=[b"photos/", b"other/x/"])),
-        ("rp-prefixes-duplicate", RP, "-", "a prefix twice (S4.7)", read_policy_state(prefixes=[b"photos/", b"photos/"])),
-        ("rp-prefixes-decreasing", RP, "-", "the chain longest first (S4.7)", read_policy_state(prefixes=[b"photos/2026/", b"photos/"])),
-        ("rp-prefix-empty", RP, "-", "an empty prefix, the bucket root (S4.7)", read_policy_state(prefixes=[b""])),
-        ("rp-prefix-1025", RP, "-", "a prefix above 1,024 bytes (S4.7)", read_policy_state(prefixes=[b"p" * 1024 + b"/"])),
-        ("rp-prefixes-no-bucket", RP, "-", "folder prefixes with no bucket named (S4.7)", read_policy_state(bucket=None, prefixes=FOLDER_CHAIN)),
+        ("rp-129-prefixes", RP, "-", "129 folder lengths (S4.7)", read_policy_state(folder_key=b"a/" * 129 + b"k", lengths=range(2, 259, 2))),
+        ("rp-prefix-not-at-separator", RP, "-", "a length not ending at a '/' (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[7, 11])),
+        ("rp-prefixes-duplicate", RP, "-", "a length twice (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[7, 7])),
+        ("rp-prefixes-decreasing", RP, "-", "the lengths longest first (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[12, 7])),
+        ("rp-prefix-empty", RP, "-", "a length of 0, the bucket root (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[0, 7])),
+        ("rp-prefix-past-key", RP, "-", "a length past the key (S4.7)", read_policy_state(folder_key=b"photos/", lengths=[7, 8])),
+        ("rp-prefix-key-1025", RP, "-", "a folder_key above 1,024 bytes (S4.7)", read_policy_state(folder_key=b"p" * 1024 + b"/", lengths=[1025])),
+        ("rp-prefix-key-not-utf8", RP, "-", "a folder_key that is not UTF-8 (S4.7)", read_policy_state(folder_key=b"\xff/x", lengths=[2])),
+        ("rp-prefix-key-without-lengths", RP, "-", "a folder_key with no length (S4.7)", read_policy_state(folder_key=FOLDER_KEY)),
+        ("rp-prefix-lengths-without-key", RP, "-", "lengths with no folder_key (S4.7)", read_policy_state(lengths=[7])),
+        ("rp-prefixes-no-bucket", RP, "-", "folder lengths with no bucket named (S4.7)", read_policy_state(bucket=None, folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS)),
         ("pa-folders-behind-closed-gate", PA, "read-policy-state-folders", "folders with bucket_has_folders false (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), folders=[folder_absent(), folder_absent()])),
         ("pa-folders-without-bucket", PA, "read-policy-state-no-bucket", "bucket_has_folders with no answered bucket (S4.7)", policy_state_answer(has_folders=True)),
         ("pa-folders-one-of-two", PA, "read-policy-state-folders", "one folder answer for two prefixes (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent()])),

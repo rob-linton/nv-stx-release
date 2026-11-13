@@ -36,11 +36,11 @@ use crate::error::MdCodecError;
 /// The wire form v1 of `md-lb-adapter.v1.proto` (SEAM-03 0.14).
 pub mod wire;
 
-/// S4.7: the folder half of `ReadPolicyState` (fields 6, 8, 9 and 10).
+/// S4.7: the folder half of `ReadPolicyState` (request fields 6 and 7, answer fields 8, 9 and 10).
 pub mod folders;
 pub use folders::{
-    CallerSidMapping, ChainTooLong, FOLDER_PREFIXES_MAX, FolderAnswer, FolderDescriptor,
-    FolderRead, SidRowState, folder_chain,
+    CallerSidMapping, ChainTooLong, FOLDER_KEY_MAX, FOLDER_PREFIXES_MAX, FolderAnswer, FolderChain,
+    FolderDescriptor, FolderRead, SidRowState,
 };
 
 /// SEAM-07 §3.6.4 `AccessKeyId`: ASCII, at most 128 bytes, as received.
@@ -1422,9 +1422,10 @@ pub struct ReadPolicyState {
     pub guard_keys: Vec<PolicyGuardKey>,
     /// The bucket name from the request, at most 63 bytes; its name rules are SEAM-02's `BucketName`.
     pub bucket: Option<Vec<u8>>,
-    /// (S4.7, wire field 6) One object key's candidate ancestors under `bucket` ([`folder_chain`]), at most
-    /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a GetObject's or HeadObject's read #2.
-    pub folder_prefixes: Vec<nv_stx_types::FolderPrefix>,
+    /// (S4.7, wire fields 6 and 7) One object key's candidate ancestors under `bucket` ([`FolderChain::of`]), at most
+    /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a read #2 under the folder layer (a GetObject's,
+    /// HeadObject's or copy source's).
+    pub folder_chain: FolderChain,
 }
 
 impl core::fmt::Debug for ReadPolicyState {
@@ -1436,7 +1437,7 @@ impl core::fmt::Debug for ReadPolicyState {
             .field("credential", &self.credential)
             .field("guard_keys", &self.guard_keys)
             .field("bucket_len", &self.bucket.as_ref().map(Vec::len))
-            .field("folder_prefixes", &self.folder_prefixes)
+            .field("folder_chain", &self.folder_chain)
             .finish()
     }
 }
@@ -1463,11 +1464,12 @@ impl ReadPolicyState {
             return Err(ShapeReject::shape(OP, "bucket name above 63 bytes"));
         }
         // SEAM-03 INV-MD-04: (S4.7) folder prefixes are read under the named bucket only, inside the endpoint's
-        // namespace; a list without a bucket would name no folder
-        if !self.folder_prefixes.is_empty() && self.bucket.is_none() {
+        // namespace; a chain without a bucket would name no folder. The chain's own rules hold by construction
+        // (`FolderChain::from_wire`)
+        if !self.folder_chain.is_empty() && self.bucket.is_none() {
             return Err(ShapeReject::shape(OP, "folder prefixes without a bucket"));
         }
-        folders::check_chain(&self.folder_prefixes)
+        Ok(())
     }
 }
 
@@ -1776,7 +1778,7 @@ impl PolicyStateAnswer {
             self.bucket_has_folders,
             &self.folders,
             self.caller_mapping.as_ref(),
-            &request.folder_prefixes,
+            request.folder_chain.len(),
         )
     }
 

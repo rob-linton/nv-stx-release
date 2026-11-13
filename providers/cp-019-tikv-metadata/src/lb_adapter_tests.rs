@@ -1303,7 +1303,7 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
         },
         guard_keys: vec![PolicyGuardKey::TenantMirror],
         bucket: None,
-        folder_prefixes: Vec::new(),
+        folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
     })
     .unwrap();
     let direct = run(a.read_policy_state(&lb(), &rps)).unwrap();
@@ -2305,7 +2305,7 @@ mod policy_state {
             },
             guard_keys: keys,
             bucket: bucket.map(<[u8]>::to_vec),
-            folder_prefixes: Vec::new(),
+            folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
         }
     }
 
@@ -2560,12 +2560,8 @@ mod policy_state {
         (subject, sid_key)
     }
 
-    fn chain(key: &[u8]) -> Vec<nv_stx_types::FolderPrefix> {
-        nv_stx_metadata::lb_adapter::folder_chain(key).unwrap()
-    }
-
     fn with_prefixes(mut r: ReadPolicyState, key: &[u8]) -> ReadPolicyState {
-        r.folder_prefixes = chain(key);
+        r.folder_chain = nv_stx_metadata::lb_adapter::FolderChain::of(key).unwrap();
         r
     }
 
@@ -2595,7 +2591,7 @@ mod policy_state {
         assert_eq!(today.caller_mapping, None);
         // the same request naming a deep key's chain, on a bucket that never had a folder
         let named = with_prefixes(base.clone(), b"a/b/c/d/e.jpg");
-        assert_eq!(named.folder_prefixes.len(), 4);
+        assert_eq!(named.folder_chain.len(), 4);
         reset_counts(&m);
         let closed = call(&adapter_both(), &m, &stand, &lb(), &named).unwrap();
         assert_eq!(
@@ -2804,25 +2800,41 @@ mod policy_state {
         assert!(call(&adapter_both(), &ok, &Stand { tenant: true }, &lb(), &r).is_ok());
     }
 
-    /// Field 6 bytes appended to an encoded request (a repeated field may follow the others on the wire).
-    fn append_prefixes(mut bytes: Vec<u8>, prefixes: &[Vec<u8>]) -> Vec<u8> {
-        for p in prefixes {
+    /// One protobuf varint.
+    fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+        while n >= 0x80 {
+            out.push(u8::try_from(n & 0x7F).unwrap() | 0x80);
+            n >>= 7;
+        }
+        out.push(u8::try_from(n).unwrap());
+    }
+
+    /// Fields 6 (`folder_key`) and 7 (packed `folder_lengths`) appended to an encoded request, each only when
+    /// non-empty, as raw bytes (so a chain the Rust type cannot hold still reaches the broker).
+    fn append_chain(mut bytes: Vec<u8>, key: &[u8], lengths: &[u32]) -> Vec<u8> {
+        if !key.is_empty() {
             bytes.push(0x32);
-            let mut n = p.len();
-            while n >= 0x80 {
-                bytes.push(u8::try_from(n & 0x7F).unwrap() | 0x80);
-                n >>= 7;
+            put_varint(&mut bytes, u64::try_from(key.len()).unwrap());
+            bytes.extend_from_slice(key);
+        }
+        if !lengths.is_empty() {
+            let mut packed = Vec::new();
+            for l in lengths {
+                put_varint(&mut packed, u64::from(*l));
             }
-            bytes.push(u8::try_from(n).unwrap());
-            bytes.extend_from_slice(p);
+            bytes.push(0x3A);
+            put_varint(&mut bytes, u64::try_from(packed.len()).unwrap());
+            bytes.extend_from_slice(&packed);
         }
         bytes
     }
 
-    /// DENY: the broker refuses 129 prefixes, a list that is not one key's chain, and prefixes without a bucket as
-    /// malformed, before any read. PRESERVE: 128 chained prefixes are answered.
+    /// S4.7 shape (B), the broker's length rules (the SEAM-03/SEAM-08 owners' ruling of 13 November 2026). DENY, as
+    /// malformed and before any read: 129 lengths, a length not ending at a '/', non-increasing and repeated lengths, a
+    /// length of 0 or past the key, a key over 1,024 bytes, a key without lengths, lengths without a key, and a chain
+    /// with no bucket. PRESERVE: the bound itself (128 lengths) and a two-length chain are answered.
     #[test]
-    fn s47_the_broker_refuses_an_over_long_or_unchained_prefix_list_before_any_read() {
+    fn s47_the_broker_refuses_a_chain_outside_the_length_rules_before_any_read() {
         let m = seeded();
         let stand = Stand { tenant: true };
         let base = |bucket: Option<&[u8]>| {
@@ -2834,29 +2846,37 @@ mod policy_state {
             ))
             .unwrap()
         };
-        let chained = |n: usize| -> Vec<Vec<u8>> { (1..=n).map(|i| b"a/".repeat(i)).collect() };
+        let photos = || base(Some(b"photos"));
+        let deep = |n: usize| -> (Vec<u8>, Vec<u32>) {
+            let key: Vec<u8> = b"a/".repeat(n).into_iter().chain(*b"x").collect();
+            let lengths = (1..=n).map(|i| u32::try_from(2 * i).unwrap()).collect();
+            (key, lengths)
+        };
+        let (key129, lengths129) = deep(129);
+        let over: Vec<u8> = [vec![b'a'; 1_024], vec![b'/']].concat();
         for (what, bytes) in [
+            ("129 lengths", append_chain(photos(), &key129, &lengths129)),
             (
-                "129 prefixes",
-                append_prefixes(base(Some(b"photos")), &chained(129)),
+                "a length not ending at a '/'",
+                append_chain(photos(), b"a/b/x", &[3]),
+            ),
+            ("not increasing", append_chain(photos(), b"a/b/x", &[4, 2])),
+            (
+                "a repeated length",
+                append_chain(photos(), b"a/b/x", &[2, 2]),
+            ),
+            ("a length of 0", append_chain(photos(), b"a/b/x", &[0, 2])),
+            (
+                "a length past the key",
+                append_chain(photos(), b"a/", &[2, 3]),
             ),
             (
-                "not increasing",
-                append_prefixes(base(Some(b"photos")), &[b"a/b/".to_vec(), b"a/".to_vec()]),
+                "a key over 1,024 bytes",
+                append_chain(photos(), &over, &[1_025]),
             ),
-            (
-                "a duplicate",
-                append_prefixes(base(Some(b"photos")), &[b"a/".to_vec(), b"a/".to_vec()]),
-            ),
-            (
-                "not a prefix of the next",
-                append_prefixes(base(Some(b"photos")), &[b"a/".to_vec(), b"b/c/".to_vec()]),
-            ),
-            (
-                "an empty prefix",
-                append_prefixes(base(Some(b"photos")), &[Vec::new()]),
-            ),
-            ("no bucket", append_prefixes(base(None), &[b"a/".to_vec()])),
+            ("a key without lengths", append_chain(photos(), b"a/x", &[])),
+            ("lengths without a key", append_chain(photos(), b"", &[2])),
+            ("no bucket", append_chain(base(None), b"a/x", &[2])),
         ] {
             assert_eq!(
                 raw(&adapter_both(), &m, &stand, &lb(), &bytes).map_err(|e| e.code()),
@@ -2869,8 +2889,11 @@ mod policy_state {
             0,
             "refused before any read"
         );
-        // PRESERVE: the bound itself is answered
-        let bytes = append_prefixes(base(Some(b"photos")), &chained(128));
+        // PRESERVE: the bound itself, and an ordinary chain, are answered
+        let (key128, lengths128) = deep(128);
+        let bytes = append_chain(photos(), &key128, &lengths128);
+        assert!(raw(&adapter_both(), &m, &stand, &lb(), &bytes).is_ok());
+        let bytes = append_chain(photos(), b"a/b/x", &[2, 4]);
         assert!(raw(&adapter_both(), &m, &stand, &lb(), &bytes).is_ok());
     }
 

@@ -136,9 +136,12 @@ pub mod pb {
         pub guard_keys: Vec<Vec<u8>>,
         #[prost(bytes = "vec", optional, tag = "5")]
         pub bucket: Option<Vec<u8>>,
-        /// S4.7: one key's candidate ancestors, shortest first.
-        #[prost(bytes = "vec", repeated, tag = "6")]
-        pub folder_prefixes: Vec<Vec<u8>>,
+        /// S4.7 (ruling (B)): the object key whose candidate ancestors are asked for, once.
+        #[prost(bytes = "vec", tag = "6")]
+        pub folder_key: Vec<u8>,
+        /// S4.7 (ruling (B)): each ancestor's length in `folder_key`, shortest first (packed).
+        #[prost(uint32, repeated, tag = "7")]
+        pub folder_lengths: Vec<u32>,
     }
 
     /// `FolderAnswer` (S4.7): one requested prefix's FolderSecurity row, positionally.
@@ -989,10 +992,12 @@ pub fn encode_read_policy_state(r: &ReadPolicyState) -> Result<Vec<u8>, ShapeRej
         credential: r.credential.to_cbe_vec(),
         guard_keys: r.guard_keys.iter().map(Cbe::to_cbe_vec).collect(),
         bucket: r.bucket.clone(),
-        folder_prefixes: r
-            .folder_prefixes
+        folder_key: r.folder_chain.key().to_vec(),
+        folder_lengths: r
+            .folder_chain
+            .lengths()
             .iter()
-            .map(|p| p.as_bytes().to_vec())
+            .map(|l| u32::from(*l))
             .collect(),
     }))
 }
@@ -1007,10 +1012,9 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
     if w.guard_keys.len() > super::POLICY_GUARD_KEYS_MAX {
         return Err(reject(OP_POLICY, "more than 32 guard keys"));
     }
-    // SEAM-03 INV-MD-34: (S4.7) the prefix count bound holds before any prefix is decoded
-    if w.folder_prefixes.len() > super::FOLDER_PREFIXES_MAX {
-        return Err(reject(OP_POLICY, "more than 128 folder prefixes"));
-    }
+    // SEAM-03 INV-MD-34: (S4.7) the chain's rules hold before any guard key is decoded (`FolderChain::from_wire`:
+    // at most 128 lengths, strictly increasing, each ending at a '/' of a key of at most 1,024 bytes)
+    let folder_chain = super::FolderChain::from_wire(w.folder_key, &w.folder_lengths)?;
     let r = ReadPolicyState {
         endpoint: id(
             &w.endpoint,
@@ -1035,14 +1039,7 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
             .map(|k| cbe::<PolicyGuardKey>(k, OP_POLICY, "a guard key is not a PolicyGuardKey"))
             .collect::<Result<_, _>>()?,
         bucket: w.bucket,
-        folder_prefixes: w
-            .folder_prefixes
-            .iter()
-            .map(|p| {
-                nv_stx_types::FolderPrefix::new(p)
-                    .map_err(|_| reject(OP_POLICY, "a folder prefix is not a FolderPrefix"))
-            })
-            .collect::<Result<_, _>>()?,
+        folder_chain,
     };
     r.check_shape()?;
     Ok(r)

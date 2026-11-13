@@ -975,12 +975,15 @@ impl Double {
         req: &nv_stx_metadata::lb_adapter::ReadPolicyState,
         index: usize,
     ) {
-        self.folder_requests.lock().unwrap().push(
-            req.folder_prefixes
-                .iter()
-                .map(|p| p.as_bytes().to_vec())
-                .collect(),
-        );
+        let prefixes: Vec<Vec<u8>> = (0..req.folder_chain.len())
+            .map(|i| {
+                req.folder_chain
+                    .prefix_bytes(i)
+                    .expect("harness: a chain's prefix")
+                    .to_vec()
+            })
+            .collect();
+        self.folder_requests.lock().unwrap().push(prefixes.clone());
         let name = req.bucket.clone().unwrap_or_default();
         let gate = index >= self.folders_from
             && a.bucket.is_some()
@@ -994,14 +997,11 @@ impl Double {
         if !gate {
             return;
         }
-        let rows: Vec<Option<&FolderRow>> = req
-            .folder_prefixes
+        let rows: Vec<Option<&FolderRow>> = prefixes
             .iter()
             .map(|p| {
                 self.folders.iter().find(|r| {
-                    r.namespace.as_slice() == namespace
-                        && r.bucket == name
-                        && r.prefix.as_slice() == p.as_bytes()
+                    r.namespace.as_slice() == namespace && r.bucket == name && r.prefix == *p
                 })
             })
             .collect();
