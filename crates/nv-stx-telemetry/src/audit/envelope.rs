@@ -346,6 +346,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_STORE_RECOVERED, &LEAF),
         (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
+        (kinds::CON_DEV_SESSION_FAULT, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
@@ -448,6 +449,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConStoreRecovered(_) => kinds::CON_STORE_RECOVERED,
         Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
+        Details::ConDevSessionFault(_) => kinds::CON_DEV_SESSION_FAULT,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
@@ -557,6 +559,19 @@ fn key_id_text(k: &str) -> bool {
 
 fn opt_len(b: &[u8], n: usize) -> bool {
     b.is_empty() || b.len() == n
+}
+
+/// A SEAM-17 §3.18.6 failpoint name: 1-128 bytes, `<domain>.<step>.<point>`, each part 1-64 bytes of `[a-z0-9_]`
+/// starting with a letter.
+fn failpoint_name(s: &str) -> bool {
+    let part = |p: &str| {
+        (1..=64).contains(&p.len())
+            && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let parts: Vec<&str> = s.split('.').collect();
+    (1..=128).contains(&s.len()) && parts.len() == 3 && parts.into_iter().all(part)
 }
 
 fn scope_ok(s: Option<&TelemetryScope>, path: &'static str) -> Result<(), AuditCodecError> {
@@ -1258,6 +1273,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&c.authorization_id), "details.authorization_id")?;
             ensure(id16(&c.node_id), "details.node_id")?;
             ensure((1..=3).contains(&c.observed_by), "details.observed_by")
+        }
+        Details::ConDevSessionFault(c) => {
+            ensure(id16(&c.session_id), "details.session_id")?;
+            ensure((1..=2).contains(&c.op), "details.op")?;
+            ensure(c.seq >= 1, "details.seq")?;
+            ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
+            ensure(id16(&c.node_id), "details.node_id")
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;
