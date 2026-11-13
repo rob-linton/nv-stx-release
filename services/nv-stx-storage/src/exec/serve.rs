@@ -634,7 +634,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     put_zero_copy: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
-    /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
+    /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
+    /// configured, then `Present` ([`Self::with_keys`], WP-M0-20 task 4c), which still refuses every key-using request.
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
     put_meters: PutMeters,
@@ -648,6 +649,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// SEAM-18 S1 slice: the node spool's writer, handed each refused exec request after its answer (`None` only
     /// when its thread could not start; an unavailable spool still has a writer, which counts).
     s1: Option<Arc<nv_stx_kernel::resources::audit::writer::S1Audit>>,
+    /// The S1 spool's boot, this process's audit `boot_epoch` (`None`: the spool did not open; `audit_s1::start`).
+    s1_boot: Option<u32>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
     /// the `object.committed` feed, whose deliveries are `ext.hook` root lines (WP-D1-07 task 6).
     spans: Arc<super::spans::ExecSpans>,
@@ -843,10 +846,23 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// WP-M0-20 task 4c: the key provider every PUT and derived output admits its key path through (`[kms]`'s
+    /// `Present` handle); `Absent` without one. Set before [`Self::derived_sink`], which takes a copy.
+    pub(crate) fn with_keys(mut self, keys: KeyProviderHandle) -> Self {
+        self.keys = keys;
+        self
+    }
+
     /// S4.6: the cluster writer-lock tokens are bound to (SEAM-06 §3.8 step 2, the header's `cluster`).
     pub(crate) fn with_cluster(mut self, cluster: Option<nv_stx_types::id::ClusterId>) -> Self {
         self.cluster = cluster;
         self
+    }
+
+    /// This process's audit `boot_epoch`: the S1 spool's boot, `None` when the spool did not open (KMS 2e (ii-a2): the
+    /// SCC profile update's T1 event names it and refuses without one).
+    pub(crate) fn s1_boot(&self) -> Option<u32> {
+        self.s1_boot
     }
 
     /// Option (A): the flag the start's crash replay sets when it finished, for the META host's object reads.
@@ -879,7 +895,7 @@ impl<S: ExecSource> ExecHost<S> {
             })
             .collect();
         // the S1 node spool on this node's first pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
-        let s1 = super::audit_s1::start(
+        let (s1, s1_boot) = super::audit_s1::start(
             rows.first().map(|(mount, _)| mount.as_path()),
             Path::new(super::audit_s1::PRODUCERS_DIR),
             *service.issuer.node.as_bytes(),
@@ -922,6 +938,7 @@ impl<S: ExecSource> ExecHost<S> {
             failpoints: Arc::new(knobs.failpoints),
             sealer,
             s1,
+            s1_boot,
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
@@ -1120,7 +1137,7 @@ impl<S: ExecSource> ExecHost<S> {
             reads: self.reads.clone(),
             data: self.data.clone(),
             service: self.service,
-            keys: self.keys,
+            keys: self.keys.clone(),
             limits: self.limits,
             sealer: self.sealer.clone(),
             index: self.index.clone(),
@@ -5304,10 +5321,11 @@ impl<S: ExecSource> SessionExec<S> {
                 // the background publication mints its own (`route_put::MdPublisher::complete_upload_ordered`)
                 committed_event_id: None,
                 audit,
-                // ungated (checked above): no pre-publish result, candidate or recheck
+                // ungated (checked above): no pre-publish result, candidate, recheck or release decision
                 metadata: None,
                 gated: None,
                 gate: None,
+                release: None,
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -5358,6 +5376,8 @@ impl<S: ExecSource> SessionExec<S> {
             metadata: None,
             gated: None,
             gate: None,
+            // S3.5: `gated_complete` sets the gate's release decision; none, the ungated row
+            release: None,
             // S4.6 slice 2b: the assembled version is published under the bound provider's disposition, as a PUT's
             versioning: super::versioning::object_policy(),
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
@@ -5656,6 +5676,14 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
+        // q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE): only a start naming exactly one storage node
+        // answers a Complete one-sync; none, unknown or more than one takes two-sync, decided before anything is written
+        if !super::complete_sync::one_sync_single_holder(
+            self.host.source.window_source().map(|(holders, _)| holders),
+        ) {
+            ack.fell_back();
+            return two_sync();
+        }
         // SEAM-21 INV-ADM-02: a limited bucket's Complete is charged in its own transaction, so it takes two-sync
         // (`complete_sync::one_sync_unlimited`); decided before anything is written
         let scope = *a.ctx.scope();
@@ -5924,9 +5952,17 @@ fn gated_complete<S: ExecSource>(
     })
 }
 
-/// The answer gate a Complete's candidate goes to.
-type CompleteGate<'g> = dyn Fn(&CompleteCandidate) -> Result<nv_stx_object_io::pipeline::engine::PutMetadata, NvStxError>
-    + 'g;
+/// The answer gate a Complete's candidate goes to: the version's metadata and, for its version release row, the
+/// kernel's decision that released the candidate (S3.5; `None`, the ungated row).
+type CompleteGate<'g> = dyn Fn(
+        &CompleteCandidate,
+    ) -> Result<
+        (
+            nv_stx_object_io::pipeline::engine::PutMetadata,
+            Option<nv_stx_object_io::pipeline::publication::ReleaseRecord>,
+        ),
+        NvStxError,
+    > + 'g;
 
 /// [`gated_complete`]'s two gates, handed to `complete` (object-io's `complete_upload_gated` in the product): the answer
 /// gate over the candidate, and, in the request, the [`super::pre_publish::ProposalGate`] the commit runs inside its
@@ -5945,7 +5981,9 @@ pub(super) fn complete_gated_with<R>(
     // the upload keeps no requested headers yet, so the gate's proposal is the version's only metadata
     let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
     let gate = |c: &CompleteCandidate| {
-        super::pre_publish::run(
+        // S3.5 (WP-D2-05 slice 1, #2258 review M1): the decision that released the candidate goes to its release row,
+        // as a PUT's
+        super::pre_publish::run_released(
             g,
             req.ctx,
             &super::pre_publish::Candidate {
@@ -6112,16 +6150,29 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         let _warm = (self.host.warm.as_ref())
             .filter(|_| matches!(kind, TargetKind::Put | TargetKind::Part))
             .map(super::warm::WarmWorker::arm);
+        // S2.10 b1: a write's span ID is drawn before it runs, so a publication it leaves to a publisher thread (one-sync)
+        // records its line under it; other kinds draw only when kept, as before
+        let early = (attached
+            && matches!(
+                kind,
+                TargetKind::Put | TargetKind::Part | TargetKind::Complete
+            ))
+        .then(super::spans::span_id)
+        .flatten();
+        super::spans::set_publish_parent(
+            early.map(|id| super::spans::PublishSpan::new(&self.host.spans, env, id)),
+        );
         super::spans::open();
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
+        super::spans::set_publish_parent(None);
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
         // D36 / SEAM-18 §3.14: nothing is formatted for a span that is not recorded
         let Some(start_ns) = start_ns.filter(|_| super::spans::keep(env, &answer)) else {
             return answer;
         };
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let span = super::spans::span_id();
+        let span = early.or_else(super::spans::span_id);
         self.host.spans.record(&super::spans::dispatch_lines(
             env, op, start_ns, took, span, &answer, &children,
         ));
