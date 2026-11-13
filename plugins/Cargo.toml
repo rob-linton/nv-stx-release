@@ -7,6 +7,8 @@ members = [
   "cp-001-notifications", "cp-002-inventory", "cp-003-bulk-jobs", "cp-004-lifecycle",
   "cp-007-validator", "cp-008-derived-output",
   "pdk-probe",   # WP-D1-08: the PDK probe plugin, a permanent conformance consumer apart from CP-007 (OQ-D1-06)
+  "m0-sample-validator",   # WP-M0-15: the first sample, one configless put.admit gate (EX-M0-18)
+  "dev0-noop",   # WP-D0-02: the unsigned development plugin of WP-D0-12 steps 8-9a, built with the SDK (EX-M0-18)
 ]
 
 [workspace.package]

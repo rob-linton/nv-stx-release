@@ -73,7 +73,7 @@ pub(crate) struct Values {
     md5_workers: Option<u32>,
     /// Every build: how many lbs dial each storage process, 1..=[`MAX_LBS_PER_STORAGE`]; absent means 1. Storage holds
     /// at most [`STORAGE_MAX_SESSIONS`] sessions, so each lb's sessions per storage target are sized to its share
-    /// ([`exec_sessions_for`]): 1 keeps [`MAX_EXEC_SESSIONS`], 2 gives 15 (19 with the META-only ones), 7 gives 1. For a
+    /// ([`exec_sessions_for`]): 1 keeps [`MAX_EXEC_SESSIONS`], 2 gives 15 on a card (19 with the META-only ones), 7 gives 1. For a
     /// host where two or more lbs share one storage.
     #[serde(default)]
     lbs_per_storage: Option<u32>,
@@ -229,45 +229,148 @@ struct Authz {
     cp018_provider: String,
 }
 
-/// D9-4c PILOT: the most storage sessions the lb's exec path opens, and its default (T1-37's 32 concurrent requests;
-/// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`). A product build always opens this many (S1.23: the
-/// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
-pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
+/// Whether this build is the `generic-host` deployment profile (SEAM-19 §3.28): the `generic` feature set, as the
+/// agent's `lifecycle::probe::deployment_profile` decides. Every other build is the BlueField card's.
+pub(crate) const GENERIC_HOST: bool = cfg!(feature = "generic");
+
+/// q114 (operator decision, 12 November 2026: "48 on big hosts only"): the exec pool of a profile. A generic host
+/// opens 48 (aisf2, LAB ae1a90973: es48 vs es32, AU 92.62 vs 88.48 %, +4.7 % MiB/s, one run per arm); the BlueField
+/// card keeps 32 (T1-37's 32 concurrent requests) until a card A/B, which must resize the RDMA locked-memory limit
+/// first. nv-stx-storage sizes its acceptor and its GET engine from the same feature.
+pub(crate) const fn max_exec_sessions(generic_host: bool) -> u32 {
+    if generic_host { 48 } else { 32 }
+}
+
+/// Storage's session limit in a profile (nv-stx-storage `acceptor::MAX_SESSIONS`): the exec pool, the
+/// [`META_SESSIONS`] and four to spare.
+pub(crate) const fn storage_max_sessions(generic_host: bool) -> u32 {
+    if generic_host { 56 } else { 40 }
+}
+
+/// D9-4c PILOT: the most storage sessions the lb's exec path opens ([`max_exec_sessions`] of this build's profile;
+/// storage accepts [`STORAGE_MAX_SESSIONS`]): the bed's `exec_sessions` key's ceiling (S1.23: a bed tunable, not a
+/// SEAM-19 key). The pool a start opens without that key is [`default_exec_sessions`].
+pub(crate) const MAX_EXEC_SESSIONS: u32 = max_exec_sessions(GENERIC_HOST);
+
+/// q114's size class ("48 on big hosts only"): the host the 48-session evidence measured, aisf2, an i8ge.24xlarge
+/// (96 vCPU, 768 GiB). A host at or above both bounds is "big"; 700 GiB leaves room for the memory the kernel and
+/// firmware keep out of `MemTotal` on a 768 GiB host.
+pub(crate) const BIG_HOST_MIN_CPUS: usize = 96;
+/// `MemTotal` in KiB at or above which a host is big (with [`BIG_HOST_MIN_CPUS`]).
+pub(crate) const BIG_HOST_MIN_MEM_KIB: u64 = 700 * 1024 * 1024;
+
+/// Whether a host of `cpus` usable CPUs and `mem_kib` KiB of `MemTotal` is in q114's big size class. Pure.
+pub(crate) const fn host_is_big(cpus: usize, mem_kib: u64) -> bool {
+    cpus >= BIG_HOST_MIN_CPUS && mem_kib >= BIG_HOST_MIN_MEM_KIB
+}
+
+/// The exec pool a start opens without the bed's `exec_sessions` key: 48 only on a generic host of q114's big size
+/// class, 32 on every smaller generic host and always on the card (whose build never has the `generic` feature).
+pub(crate) const fn exec_sessions_default(generic_host: bool, big_host: bool) -> u32 {
+    if generic_host && big_host {
+        max_exec_sessions(true)
+    } else {
+        max_exec_sessions(false)
+    }
+}
+
+/// This host's size, read once at start: the CPUs this process may use (`available_parallelism`: affinity and cgroup
+/// quota) and `/proc/meminfo`'s `MemTotal`. A value that cannot be read counts as small (0), so an unreadable host
+/// never gets the larger pool.
+fn host_size() -> (usize, u64) {
+    let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.trim().strip_suffix("kB"))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    (cpus, mem_kib)
+}
+
+/// [`exec_sessions_default`] for this build on this host, read once (the first start that needs it); the decision is
+/// logged with the values it read.
+pub(crate) fn default_exec_sessions() -> u32 {
+    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let (cpus, mem_kib) = host_size();
+        let big = host_is_big(cpus, mem_kib);
+        let n = exec_sessions_default(GENERIC_HOST, big);
+        tracing::info!(
+            generic_host = GENERIC_HOST,
+            cpus,
+            mem_kib,
+            big_host = big,
+            exec_sessions = n,
+            "q114: exec pool by host size class"
+        );
+        n
+    })
+}
 
 // SEAM-08 INV-RPC-16: storage holds at most this many sessions (nv-stx-storage `acceptor::MAX_SESSIONS`) and closes a
 // further connection at once, with no wire signal; every lb that dials it shares them
-pub(crate) const STORAGE_MAX_SESSIONS: u32 = 40;
+pub(crate) const STORAGE_MAX_SESSIONS: u32 = storage_max_sessions(GENERIC_HOST);
 
 /// The storage sessions beside an exec pool of more than one session that carry META only. Storage answers META on a
 /// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
 /// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
-/// 6.3 / 8.6 ms and 13 / 16 ms). Four keep the 32-session pool and these under storage's 40 sessions, with room left
-/// for a re-established one.
+/// 6.3 / 8.6 ms and 13 / 16 ms). Four keep the exec pool and these under storage's sessions, with room left for a
+/// re-established one.
 pub(crate) const META_SESSIONS: u32 = 4;
 
-/// The highest `lbs_per_storage`: the most lbs whose sessions ([`exec_sessions_for`]) fit one storage.
+/// The highest `lbs_per_storage`: the most lbs whose sessions ([`exec_sessions_for`]) fit one card storage (the key's
+/// range in every profile).
 pub(crate) const MAX_LBS_PER_STORAGE: u32 = 7;
 
-/// The exec sessions per storage target of an lb that shares each storage with `lbs_per_storage - 1` others, or `None`
-/// when no exec session fits that share. Each lb takes an equal part of storage's [`STORAGE_MAX_SESSIONS`] less one
-/// (the slot a re-established session takes while its lost one still holds its own), and [`META_SESSIONS`] of that
-/// part go to the META-only sessions; the rest, at most [`MAX_EXEC_SESSIONS`], is the exec pool. 1 → 32, 2 → 15, 3 → 9,
-/// 7 → 1 (which then carries META too), 0 or 8 and more → `None`.
-pub(crate) const fn exec_sessions_for(lbs_per_storage: u32) -> Option<u32> {
-    if lbs_per_storage == 0 {
+/// The exec sessions per storage target of an lb that shares each storage with `lbs_per_storage - 1` others, for a
+/// storage of `storage_max` sessions and an exec pool of at most `max_exec`, or `None` when no exec session fits that
+/// share or it is past [`MAX_LBS_PER_STORAGE`]. Each lb takes an equal part of `storage_max` less one (the slot a
+/// re-established session takes while its lost one still holds its own), and [`META_SESSIONS`] of that part go to the
+/// META-only sessions; the rest, at most `max_exec`, is the exec pool. Card (40, 32): 1 → 32, 2 → 15, 3 → 9, 7 → 1
+/// (which then carries META too); generic host (56, 48): 1 → 48, 2 → 23, 7 → 3; 0 or 8 and more → `None`.
+pub(crate) const fn exec_sessions_sized(
+    lbs_per_storage: u32,
+    storage_max: u32,
+    max_exec: u32,
+) -> Option<u32> {
+    if lbs_per_storage == 0 || lbs_per_storage > MAX_LBS_PER_STORAGE {
         return None;
     }
-    let part = (STORAGE_MAX_SESSIONS - 1) / lbs_per_storage;
+    let part = (storage_max - 1) / lbs_per_storage;
     match part.saturating_sub(META_SESSIONS) {
         0 => None,
-        n if n > MAX_EXEC_SESSIONS => Some(MAX_EXEC_SESSIONS),
+        n if n > max_exec => Some(max_exec),
         n => Some(n),
     }
 }
 
-// the key's range is exactly the shares `exec_sessions_for` sizes
-const _: () = assert!(exec_sessions_for(MAX_LBS_PER_STORAGE).is_some());
+/// [`exec_sessions_sized`] for this build's profile.
+pub(crate) const fn exec_sessions_for(lbs_per_storage: u32) -> Option<u32> {
+    exec_sessions_sized(lbs_per_storage, STORAGE_MAX_SESSIONS, MAX_EXEC_SESSIONS)
+}
+
+// the key's range is exactly the shares `exec_sessions_for` sizes, in both profiles
+const _: () = assert!(exec_sessions_sized(MAX_LBS_PER_STORAGE, 40, 32).is_some());
+const _: () = assert!(exec_sessions_sized(MAX_LBS_PER_STORAGE, 56, 48).is_some());
 const _: () = assert!(exec_sessions_for(MAX_LBS_PER_STORAGE + 1).is_none());
+
+/// The `exec_sessions` refusal's range, this profile's.
+#[cfg(feature = "bed-file-identity")]
+const EXEC_SESSIONS_RANGE: &str = if GENERIC_HOST {
+    "must be 1-48"
+} else {
+    "must be 1-32"
+};
+/// The `lbs_per_storage` refusal, naming this profile's storage sessions.
+const LBS_PER_STORAGE_RANGE: &str = if GENERIC_HOST {
+    "must be 1-7 (the lbs that dial each storage process share its 56 sessions)"
+} else {
+    "must be 1-7 (the lbs that dial each storage process share its 40 sessions)"
+};
 
 /// S6.27: the most PUT-ETag MD5 workers the lb starts, and the `md5_workers` key's upper bound.
 pub(crate) const MAX_MD5_WORKERS: usize = 16;
@@ -605,8 +708,9 @@ pub(crate) struct LbConfig {
     pub(crate) catalog: Option<CatalogConfig>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
     pub(crate) topology: Topology,
-    /// D9-4c PILOT: the exec path's storage sessions per target (the bed's `exec_sessions`, 1..=32, default 32; a
-    /// product build's is [`MAX_EXEC_SESSIONS`]), at most [`exec_sessions_for`] `lbs_per_storage`: the smaller wins.
+    /// D9-4c PILOT: the exec path's storage sessions per target (the bed's `exec_sessions`, 1..=[`MAX_EXEC_SESSIONS`],
+    /// default [`default_exec_sessions`]; a product build's is that default), at most [`exec_sessions_for`]
+    /// `lbs_per_storage`: the smaller wins.
     pub(crate) exec_sessions: u32,
     /// S6.29-AIS-L1 option C: whether a single-shot PutObject prefers the lb's own node (the `put_local_preference`
     /// key, every build, default off).
@@ -945,9 +1049,9 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(feature = "bed-file-identity")]
     let exec_sessions = match v.exec_sessions {
-        None => MAX_EXEC_SESSIONS,
+        None => default_exec_sessions(),
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
-        Some(_) => return Err(field("exec_sessions", "must be 1-32")),
+        Some(_) => return Err(field("exec_sessions", EXEC_SESSIONS_RANGE)),
     };
     let storage_targets = match v.storage_targets {
         None => Vec::new(),
@@ -971,17 +1075,14 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
     };
     #[cfg(not(feature = "bed-file-identity"))]
-    let exec_sessions = MAX_EXEC_SESSIONS;
+    let exec_sessions = default_exec_sessions();
     // S6.29-AIS-L1 option C: off unless the file turns it on (measure first)
     let put_local_preference = v.put_local_preference.unwrap_or(false);
     // SEAM-08 INV-RPC-16: every lb on one storage within its share of storage's sessions, or the last to start is
     // closed at once (no wire signal) and cannot form its pool
     let lbs_per_storage = v.lbs_per_storage.unwrap_or(1);
     let Some(share) = exec_sessions_for(lbs_per_storage) else {
-        return Err(field(
-            "lbs_per_storage",
-            "must be 1-7 (the lbs that dial each storage process share its 40 sessions)",
-        ));
+        return Err(field("lbs_per_storage", LBS_PER_STORAGE_RANGE));
     };
     let exec_sessions = exec_sessions.min(share);
     let md5_workers = match v.md5_workers.map(usize::try_from) {

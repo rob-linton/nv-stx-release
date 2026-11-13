@@ -937,14 +937,18 @@ fn ex_d0_02_r3_admits_the_fsp01_snapshot_and_r2_refuses_it_on_the_part_number() 
         revision: NonZeroU32::new(revision).unwrap(),
     };
 
-    let r3 = super::preset::resolve(&share, &preset(2)).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    let r3 = super::preset::resolve(&share, &preset(2))
+        .unwrap_or_else(|e| panic!("exit 78: {e}"))
+        .bom;
     assert_eq!(r3, evidence("r3"));
     let (node, platform) = super::facts::admit(&r3, &s).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(node.part_number, "900-9D3B6-00CV-AA0");
     assert_eq!(node.doca.as_deref(), Some("3.5.0098"));
     assert_eq!(platform.card, "bf3-b3220");
 
-    let r2 = super::preset::resolve(&share, &preset(1)).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    let r2 = super::preset::resolve(&share, &preset(1))
+        .unwrap_or_else(|e| panic!("exit 78: {e}"))
+        .bom;
     assert_eq!(r2, evidence("r2"));
     let e = super::facts::admit(&r2, &s).unwrap_err();
     assert_eq!(e.exit_code(), EX_UNAVAILABLE, "{e}");

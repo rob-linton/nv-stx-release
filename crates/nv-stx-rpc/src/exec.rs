@@ -570,7 +570,21 @@ pub enum TargetKind {
     /// `TargetIdentity::IdentityMapping` (S4.7, pilot Put/Get/Delete/ListIdentityMappings): unary; its `Completed` is
     /// `IdentityMapping`.
     IdentityMapping,
+    /// `TargetIdentity::FolderSecurity` (S4.7, WP-D3-07, pilot Put/Get/DeleteFolderSecurity): unary; its `Completed` is
+    /// `FolderSecurity`.
+    FolderSecurity,
 }
+
+/// (S4.7, WP-D3-07, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutFolderSecurity: a `FolderSecurity`
+/// Dispatch's `op` for `PUT` (2 bytes, big-endian).
+pub const FOLDER_SECURITY_OPERATION_PUT: u16 = 69;
+/// SEAM-07 §3.9 `S3OperationId` of GetFolderSecurity.
+pub const FOLDER_SECURITY_OPERATION_GET: u16 = 70;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteFolderSecurity.
+pub const FOLDER_SECURITY_OPERATION_DELETE: u16 = 71;
+/// The shortest and longest S3 bucket names (a `FolderSecurityTarget.bucket`).
+const BUCKET_NAME_MIN: usize = 3;
+const BUCKET_NAME_MAX: usize = 63;
 
 /// (S4.7, WP-D3-07 task 2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutIdentityMapping: an `IdentityMapping`
 /// Dispatch's `op` for `PUT` (2 bytes, big-endian).
@@ -1224,6 +1238,22 @@ pub fn validate_dispatch(
             });
         }
     }
+    // S4.7 (WP-D3-07): a FolderSecurity Dispatch's op is its target's S3OperationId
+    if let Some(px::target_identity::Kind::FolderSecurity(f)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        // validate_target refused every other op above
+        let want = match f.op {
+            px::FOLDER_SECURITY_OP_PUT => FOLDER_SECURITY_OPERATION_PUT,
+            px::FOLDER_SECURITY_OP_GET => FOLDER_SECURITY_OPERATION_GET,
+            _ => FOLDER_SECURITY_OPERATION_DELETE,
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "a FolderSecurity Dispatch's op is its target's S3OperationId",
+            });
+        }
+    }
     // S4.6 writer locks: a WriterLock Dispatch's op is its target's S3OperationId
     if let Some(px::target_identity::Kind::WriterLock(w)) =
         d.target.as_ref().and_then(|t| t.kind.as_ref())
@@ -1858,6 +1888,40 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::IdentityMapping)
         }
+        // S4.7 (WP-D3-07): every op names a bucket name and an exact prefix; only a put carries a descriptor
+        Some(px::target_identity::Kind::FolderSecurity(f)) => {
+            if !matches!(
+                f.op,
+                px::FOLDER_SECURITY_OP_PUT
+                    | px::FOLDER_SECURITY_OP_GET
+                    | px::FOLDER_SECURITY_OP_DELETE
+            ) {
+                return Err(ExecError::BadCode {
+                    field: "target.op",
+                    code: f.op,
+                });
+            }
+            bounded(&f.bucket, BUCKET_NAME_MIN, BUCKET_NAME_MAX, "target.bucket")?;
+            bounded(
+                &f.prefix,
+                1,
+                px::FOLDER_SECURITY_PREFIX_MAX,
+                "target.prefix",
+            )?;
+            if f.op == px::FOLDER_SECURITY_OP_PUT {
+                bounded(
+                    &f.descriptor,
+                    1,
+                    px::FOLDER_SECURITY_DESCRIPTOR_MAX,
+                    "target.descriptor",
+                )?;
+            } else if !f.descriptor.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.descriptor",
+                });
+            }
+            Ok(TargetKind::FolderSecurity)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -1950,6 +2014,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Metadata
         | TargetKind::WriterLock
         | TargetKind::IdentityMapping
+        | TargetKind::FolderSecurity
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1963,7 +2028,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Principal
         | TargetKind::Metadata
         | TargetKind::WriterLock
-        | TargetKind::IdentityMapping => Err(ExecError::Unexpected {
+        | TargetKind::IdentityMapping
+        | TargetKind::FolderSecurity => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -2050,7 +2116,8 @@ pub fn validate_accepted(
         | TargetKind::Principal
         | TargetKind::Metadata
         | TargetKind::WriterLock
-        | TargetKind::IdentityMapping => {
+        | TargetKind::IdentityMapping
+        | TargetKind::FolderSecurity => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -2486,6 +2553,11 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (Some(px::outcome::Kind::IdentityMapping(m)), TargetKind::IdentityMapping) => {
             validate_identity_mapping_done(m)?;
         }
+        // S4.7 (WP-D3-07): a descriptor within the bound, generations both set or both 0, an optional commit; the lb,
+        // which knows the op it sent, requires the per-op shape (bytes on a GET, none on a PUT or DELETE)
+        (Some(px::outcome::Kind::FolderSecurity(f)), TargetKind::FolderSecurity) => {
+            validate_folder_security_done(f)?;
+        }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }
@@ -2496,6 +2568,31 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         return Err(ExecError::Missing {
             field: "audit.persisted",
         });
+    }
+    Ok(())
+}
+
+/// (S4.7, WP-D3-07) A `FolderSecurityDone`: a descriptor of at most [`px::FOLDER_SECURITY_DESCRIPTOR_MAX`] bytes, the
+/// two generations both >= 1 or (a delete) both 0 with no descriptor, a commit that is empty or 16 bytes. The bytes are
+/// never named in the error.
+fn validate_folder_security_done(f: &px::FolderSecurityDone) -> Result<()> {
+    bounded(
+        &f.descriptor,
+        0,
+        px::FOLDER_SECURITY_DESCRIPTOR_MAX,
+        "descriptor",
+    )?;
+    match (f.descriptor_generation, f.guard_generation) {
+        (0, 0) if f.descriptor.is_empty() => {}
+        (0, _) | (_, 0) => {
+            return Err(ExecError::Inconsistent {
+                rule: "a folder answer's generations are both set, or both 0 with no descriptor",
+            });
+        }
+        _ => {}
+    }
+    if !f.commit_id.is_empty() {
+        id(&f.commit_id, "commit_id")?;
     }
     Ok(())
 }
