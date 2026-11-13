@@ -763,6 +763,8 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster())
+                // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
+                .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
