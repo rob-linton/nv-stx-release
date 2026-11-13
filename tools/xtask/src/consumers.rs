@@ -362,6 +362,13 @@ mod tests {
             "{s3}"
         );
 
+        // S3.13 (WP-D2-13 task 1): a host-side hook or receipt contract reaches the hosted CP-007 run (the plugin
+        // crate itself never depends on the host).
+        for symbol in ["HookDispatcher", "ProcessingReceipt"] {
+            let host = find(&ws, &root, &reg, symbol).expect("find");
+            assert!(ids(&host).contains(&"cp-007-hosted".to_owned()), "{host}");
+        }
+
         // A symbol only xtask defines and uses reaches no registered consumer.
         let own = find(&ws, &root, &reg, "RegressionConsumer").expect("find");
         assert!(ids(&own).is_empty(), "{own}");
