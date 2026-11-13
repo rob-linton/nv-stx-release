@@ -40,14 +40,16 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
     }
 }
 
-const KEY: &str = "ik-test-0001";
+/// A client's Idempotency-Key and its fingerprint as the agent hands it over (CP-023 never sees the key).
+const KEY: &str = "ik-test-key-0001-abcdef";
+const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
 
 fn update_k(
     req: &DispatchRequest,
     authz: &dyn ProfileAuthorizer,
     fwd: &dyn MetadataForward,
 ) -> DispatchResponse {
-    update(req, KEY, authz, fwd)
+    update(req, &FP, authz, fwd)
 }
 
 const NONE: &str = r#"{"encryption_default":{"kind":"none"}}"#;
@@ -299,7 +301,9 @@ fn a_failed_forward_commits_nothing_and_an_unanswered_one_is_unknown() {
     let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(p["effect"], "unknown");
     assert_eq!(p["reconcile"]["kind"], "idempotency");
-    assert_eq!(p["reconcile"]["id"], KEY);
+    assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304");
+    // SEAM-20 §3.16: the key itself never appears in the document
+    assert!(!String::from_utf8_lossy(&r.body).contains(KEY));
 
     let f = Fwd::failing(
         1,

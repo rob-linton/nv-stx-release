@@ -123,15 +123,17 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 }
 
 /// An answer whose write may have committed (SEAM-20 INV-ERR-13: an unknown effect always names what to reconcile by):
-/// the route's `Idempotency-Key`, which the client retries under to learn the first answer.
-fn unknown(id: &[u8; 16], idempotency_key: &str) -> DispatchResponse {
+/// the route's idempotency record, by the 8-byte fingerprint of its `Idempotency-Key` as lowercase hex
+/// (`ReconcileRef::Idempotency`; never the key itself, which CP-023 never holds), so a replay under the same key
+/// reconciles.
+fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
     use nv_stx_errors::map::problem::{ProblemReconcile, ProblemReconcileKind};
     dispatch::problem_response_reconciled(
         nv_stx_errors::err::ERR_OUTCOME_UNKNOWN,
         id,
         Some(ProblemReconcile {
             kind: ProblemReconcileKind::Idempotency,
-            id: idempotency_key.to_owned(),
+            id: key_fingerprint.iter().map(|b| format!("{b:02x}")).collect(),
         }),
     )
     .unwrap_or_else(|| refuse(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN, id))
@@ -146,7 +148,7 @@ fn answer(
     r: DispatchResponse,
     target: &ProfileTarget,
     id: &[u8; 16],
-    idempotency_key: &str,
+    key_fingerprint: &[u8; 8],
 ) -> DispatchResponse {
     if r.status != 200 {
         return r;
@@ -156,7 +158,7 @@ fn answer(
         nv_stx_types::id::NamespaceId::from_bytes(target.namespace),
     ) else {
         tracing::error!("cp-023: CP-019 answered 200 with no revision");
-        return unknown(id, idempotency_key);
+        return unknown(id, key_fingerprint);
     };
     let body = serde_json::json!({
         "namespace_id": ns.to_string(),
@@ -171,12 +173,12 @@ fn answer(
 }
 
 /// Handles one `PATCH /v1/namespaces/{namespace_id}/security-profile` (module docs). `request` is the route's
-/// dispatch as the agent sent it (its `request_id` already checked by `decode_request`); `idempotency_key` is the
-/// route's required `Idempotency-Key` (from the dispatch's IdempotencyBinding once that field is filled), the
-/// reconcile reference of an unknown outcome.
+/// dispatch as the agent sent it (its `request_id` already checked by `decode_request`); `key_fingerprint` is the
+/// 8-byte fingerprint of the route's required `Idempotency-Key` (from the dispatch's IdempotencyBinding once that field
+/// is filled; the agent computes it, CP-023 never sees the key), the reconcile reference of an unknown outcome.
 pub fn update(
     request: &DispatchRequest,
-    idempotency_key: &str,
+    key_fingerprint: &[u8; 8],
     authz: &dyn ProfileAuthorizer,
     forward: &dyn MetadataForward,
 ) -> DispatchResponse {
@@ -212,7 +214,7 @@ pub fn update(
         deadline_unix_ms: request.deadline_unix_ms,
     };
     match forward.forward(&inner) {
-        Forwarded::Answered(r) => answer(r, &target, &id, idempotency_key),
+        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint),
         Forwarded::NotSent => {
             tracing::warn!("cp-023: security-profile update not forwarded; nothing committed");
             refuse(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, &id)
@@ -221,7 +223,7 @@ pub fn update(
             tracing::warn!(
                 "cp-023: security-profile update forwarded with no answer; outcome unknown"
             );
-            unknown(&id, idempotency_key)
+            unknown(&id, key_fingerprint)
         }
     }
 }
