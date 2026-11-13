@@ -348,6 +348,10 @@ nv-stx-mint-seal = ["nv-stx-types", "nv-stx-kernel"]
 # only through the kernel feature `buffers` and its re-export (the XO's Q1 condition (a); INV-WS-09 [kernel-features]).
 nv-stx-buffer-seal    = ["nv-stx-transport", "nv-stx-kernel-buffers"]
 nv-stx-kernel-buffers = ["nv-stx-kernel"]
+# SEAM-15 OD-KEY-07 interim ruling (b): the shared locked arena is named only by its two reviewed users. Everything
+# else (nv-stx-lb, nv-stx-storage, CP-022) reaches it through nv-stx-kms-client or nv-stx-kms-core's re-exports, so a new
+# user of locked secret memory is a reviewed change here
+nv-stx-secret-mem     = ["nv-stx-kms-core", "nv-stx-kms-client"]
 # SEAM-01 0.63 (nv-stx ruling P1, 4 November 2026; WP-D0-05 S4c): the bounded first-party HTTP/1.1 head reader of
 # agent.mgmt.local (SEAM-17 §3.10.5) and its client in nv-stxctl. Only these three may name it; it arrives elsewhere only
 # transitively (CP-019's hyper). Its class is [library] above.
@@ -379,3 +383,12 @@ tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
 h2            = ["nv-stx-agent", "nv-stx-console"]
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart
+
+# Granted features (`"<crate>/<feature>" = [packages]`): only the listed first-party packages may enable the feature,
+# in any dependency table of their own manifest or as a `[features]` forward (`"crate/feat"`, `"crate?/feat"`). No
+# workspace-root `[workspace.dependencies]` entry may enable it (that would turn it on for every user), and no other
+# feature of the owning crate (`default` included) may chain to it. Enforced by `cargo xtask check-deps`.
+[first-party.granted-features]
+# SEAM-15 OD-KEY-07 (b), SEAM-22 INV-KMS-13: the officer-share read from an inherited descriptor, whose soundness rests
+# on the KMS's single-threaded start-up exec protocol (read_inherited_fd_into's precondition)
+"nv-stx-secret-mem/inherited-fd" = ["nv-stx-kms-core"]
