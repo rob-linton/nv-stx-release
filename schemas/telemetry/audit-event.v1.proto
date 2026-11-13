@@ -373,6 +373,10 @@ message MgtTrustUpdated {
   uint64 to_generation = 3;                     // > from_generation
   string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
   string policy_class = 5;                      // "production", "pre-release" or "fixture"
+  optional uint64 freshness_sequence = 6;       // >= 1 when present: the new policy's freshness.sequence (F3 of #2150)
+  optional string timestamp_sha256 = 7;         // 64 lowercase hex when present: SHA-256 of the verified trust
+                                                // timestamp envelope's exact bytes, never the envelope; absent when
+                                                // the PUT sent none (an unchanged freshness)
 }
 
 // mgt.trust.reprovisioned (S1.6 S6-R27, C4): node-root replaced the trust policy over agent.admin.local; never key bytes.
