@@ -11161,7 +11161,17 @@ fn one_served_get(
     w: Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
     head: Vec<u8>,
 ) -> (Answer, Arc<Double>, Vec<u8>) {
-    let d = Arc::new(world().serving_plan());
+    one_served_get_on(tag, world().serving_plan(), w, head)
+}
+
+/// [`one_served_get`] over the double `d` (S3.5 slice 3a: a lineage or zero-length version).
+fn one_served_get_on(
+    tag: &str,
+    d: Double,
+    w: Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
+    head: Vec<u8>,
+) -> (Answer, Arc<Double>, Vec<u8>) {
+    let d = Arc::new(d);
     let (c, storage) = case(tag);
     let sc = get_serving_script(&storage, &d);
     let ((a, written), _, _) =
@@ -12232,4 +12242,122 @@ fn b3_a_full_reserve_never_refuses_a_request() {
     // B2: no producer, the same answer
     let (b, _) = one("p-meter-none", world(), signed("HEAD", "/own", &[]));
     assert_eq!((b.response.status, b.stage), (200, Stage::Served));
+}
+
+// ---- S3.5 slice 3a: lineage versions fail closed on every lb read path (SEAM-16 INV-EXT-27) -----------------------
+
+/// DENY the refusal: `EXT_LINEAGE_DENIED` rendered 403, with the S3 code `AccessDenied` where there is a body.
+fn assert_lineage_denied(a: &Answer, what: &str) {
+    assert_eq!(
+        (
+            a.response.status,
+            a.code == nv_stx_errors::ext::EXT_LINEAGE_DENIED
+        ),
+        (403, true),
+        "DENY {what}: got {:?}",
+        a.code.name()
+    );
+}
+
+/// HEAD. DENY: a lineage version's HEAD is 403 with no body (its plan's length, ETag and metadata never rendered).
+/// ALLOW: an ordinary version's HEAD is served. Both ResolveReads were lineage-aware.
+#[test]
+fn s35_a_lineage_versions_head_is_403_and_an_ordinary_head_is_served() {
+    let (a, d) = one(
+        "lin-head",
+        world().serving_lineage_plan(false),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_lineage_denied(&a, "a lineage version's HEAD");
+    assert!(a.head_only && a.response.body.is_empty());
+    assert_eq!(a.response.header("etag"), None, "nothing from the plan");
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    let (a, d) = one(
+        "lin-head-ok",
+        world().serving_plan(),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_head_served(&a, "ALLOW an ordinary HEAD");
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+}
+
+/// GET from the plan (`versionId=null` takes the resolved path). DENY: a lineage version's zero-length GET (answered
+/// from the plan alone, never reaching storage) and its GET with bytes are 403 `AccessDenied`, no object byte written.
+/// ALLOW: an ordinary zero-length GET is 200 with an empty body, and an ordinary GET is served its bytes.
+#[test]
+fn s35_a_lineage_versions_get_is_403_and_an_ordinary_get_is_served() {
+    let get = || {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            "versionId=null",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    for (empty, what) in [(true, "zero-length"), (false, "5-byte")] {
+        let d = world().serving_lineage_plan(empty);
+        let (a, _, written) = one_served_get_on("lin-get", d, w(), get());
+        assert_lineage_denied(&a, what);
+        assert_eq!(s3_code(&a), "AccessDenied", "{what}");
+        assert!(!written.ends_with(SERVED_BYTES), "{what}: no object byte");
+    }
+    let (a, _, _) = one_served_get_on("lin-get-empty-ok", world().serving_empty_plan(), w(), get());
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(a.response.body.is_empty());
+    let (a, _, written) = one_served_get_on("lin-get-ok", world().serving_plan(), w(), get());
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+}
+
+/// COPY source. DENY: a lineage source, zero-length or not, is 403 `AccessDenied` at its resolution, before any read.
+/// ALLOW: an ordinary source is authorized (this harness has no EXEC session, so it stops at 503 after the resolution).
+#[test]
+fn s35_a_lineage_copy_source_is_403_and_an_ordinary_source_is_authorized() {
+    for empty in [true, false] {
+        let (a, d) = one(
+            "lin-copy",
+            world().serving_lineage_plan(empty),
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+        );
+        assert_lineage_denied(&a, "a lineage COPY source");
+        assert_refused(&a, 403, "AccessDenied", "a lineage COPY source");
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    }
+    let (a, _) = one(
+        "lin-copy-ok",
+        world().serving_plan(),
+        copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+    );
+    assert_authorized(&a, "ALLOW an ordinary COPY source");
+}
+
+/// DELETE is not a read: a lineage version's key DELETE and its named-version DELETE are dispatched and answered 204,
+/// on a plan CP-019 gave because the lb asked lineage-aware.
+#[test]
+fn s35_a_lineage_versions_delete_is_not_blocked() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let q = format!("versionId={}", PublicVersionId::Versioned(t));
+    for head in [
+        signed("DELETE", "/own/k", &[]),
+        signed_query_at("DELETE", NAME, "/own/k", &q, &[], OWNER_KEY, SECRET, 0),
+    ] {
+        let d = Arc::new(world().serving_lineage_plan(false));
+        let deleted = Arc::default();
+        let a = exec_answers_with("lin-del", &d, None, true, &deleted, vec![head]);
+        assert_eq!(
+            (a[0].response.status, a[0].stage),
+            (204, Stage::Served),
+            "got {:?}",
+            a[0].code.name()
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    }
 }
