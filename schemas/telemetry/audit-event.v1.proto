@@ -639,7 +639,8 @@ message ConDevSessionCreated {
 message ConDevSessionOperation {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle,
-                                                // 7 core_bootstrap, 8 run, 9 run_cancel
+                                                // 7 core_bootstrap, 8 run, 9 run_cancel, 10 workspace_reset,
+                                                // 11 workspace_reseed
   optional uint64 seq = 3;                      // >= 1 when present, the record's seq in the session
   bytes digest = 4;                             // 0 or 32 B, the SHA-256 artifact digest the record names
 }

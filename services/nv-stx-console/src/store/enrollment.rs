@@ -311,6 +311,38 @@ pub(crate) struct DevSession {
     pub(crate) created_unix_ms: u64,
     /// Unix milliseconds.
     pub(crate) expires_unix_ms: u64,
+    /// The last workspace replacement asked for (`D/reset` or `D/reseed`, WP-D1-04 task 5). `None` is the session's
+    /// first workspace, generation 1. Left out of the JSON while `None`, so a session never reset encodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_reset: Option<WorkspaceReset>,
+}
+
+impl DevSession {
+    /// The workspace generation: 1, then one more per `D/reset` or `D/reseed`.
+    pub(crate) fn workspace_generation(&self) -> u64 {
+        self.workspace_reset.map_or(1, |r| r.generation)
+    }
+}
+
+/// Which replacement a `D/reset` or `D/reseed` asked for (PDE §2 L37: reset replaces the disposable workspace, and
+/// reseed also reseeds its synthetic fixtures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkspaceResetKind {
+    Reset,
+    Reseed,
+}
+
+/// A workspace replacement the console recorded. The card applies it with `dev.workspace.reset|reseed`, which is
+/// not carried yet, so this records the request only and never that the card's workspace was replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceReset {
+    /// The new workspace generation, 2 or more.
+    pub(crate) generation: u64,
+    pub(crate) kind: WorkspaceResetKind,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) at_unix_ms: u64,
 }
 
 /// The SSH/OS actions of SEAM-23 §3.20.4.

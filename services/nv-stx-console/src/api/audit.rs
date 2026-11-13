@@ -268,12 +268,17 @@ pub(crate) const ACTION_STORE_RECOVER: u32 = 70;
 pub(crate) const ACTION_DEV_RUNS_CREATE: u32 = 71;
 /// SEAM-17 audit code 72, `dev.sessions.runs.cancel`: a PDK run cancel (nv-stx3's ruling, 10 November 2026).
 pub(crate) const ACTION_DEV_RUNS_CANCEL: u32 = 72;
+/// SEAM-17 audit code 89, `dev.sessions.reset`: a session's workspace reset recorded (XO and the SEAM-17 owner, 12
+/// November 2026).
+pub(crate) const ACTION_DEV_SESSIONS_RESET: u32 = 89;
+/// SEAM-17 audit code 90, `dev.sessions.reseed`: a session's workspace reseed recorded (as 89).
+pub(crate) const ACTION_DEV_SESSIONS_RESEED: u32 = 90;
 
 /// Every console audit code with the operation it names (SEAM-17 §3.2: a code names one operation, so a code the
 /// card's route registry also holds must name the same operation there). Names from §3.2's register or the owner's
 /// rulings; 25, 28, 29, 34 and 36 carry the console's own names until §3.2 lists them (owed docs rows).
 #[cfg(test)]
-pub(crate) fn action_operations() -> [(u32, &'static str); 34] {
+pub(crate) fn action_operations() -> [(u32, &'static str); 36] {
     use super::{cache_evict, groups, sources, trust};
     [
         (ACTION_SESSION_CREATE, "auth.sessions.create"),
@@ -342,6 +347,8 @@ pub(crate) fn action_operations() -> [(u32, &'static str); 34] {
         (ACTION_STORE_RECOVER, "console.store.recover"),
         (ACTION_DEV_RUNS_CREATE, "dev.sessions.runs.create"),
         (ACTION_DEV_RUNS_CANCEL, "dev.sessions.runs.cancel"),
+        (ACTION_DEV_SESSIONS_RESET, "dev.sessions.reset"),
+        (ACTION_DEV_SESSIONS_RESEED, "dev.sessions.reseed"),
         (
             trust::AUDIT_TRUST_CHANGED_ACTION.into(),
             "console.trust.update",
@@ -691,10 +698,11 @@ pub(crate) fn admin(session: &nv_stx_auth::session::VerifiedSession) -> Who {
     }
 }
 
-/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71 and 72) of development session
-/// `ds` by `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4 build_cancel, 5
-/// artifact, 6 bundle, 7 core_bootstrap, 8 run, 9 run_cancel), the record's `seq` when it has one and the artifact digest it names, if any. Target the
-/// session; never a unit name, package, label, path or payload.
+/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71, 72, 89 and 90) of development
+/// session `ds` by `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4
+/// build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap, 8 run, 9 run_cancel, 10 workspace_reset, 11
+/// workspace_reseed), the record's `seq` when it has one and the artifact digest it names, if any. Target the session;
+/// never a unit name, package, label, path or payload.
 pub(crate) fn dev_operation(
     who: Who,
     ds: [u8; 16],

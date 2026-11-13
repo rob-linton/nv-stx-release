@@ -2223,6 +2223,23 @@ impl PackageHost {
             .is_some_and(|set| set.release_running(digest))
     }
 
+    /// The node's installed plugin and provider count, read from the host journal's `0x8032` records
+    /// (`super::installations::installed_count`), for `GET /v1/readiness` and the node view. Takes the journal's lock
+    /// alone, never under `inner`. `None` when the lock is poisoned or a `0x8032` record does not decode: callers fail
+    /// closed, never report an invented count (SEAM-17 INV-MGT-04).
+    pub(crate) fn installed_count(&self) -> Option<u32> {
+        let j = self.journal.lock().ok()?;
+        super::installations::installed_count(j.frames())
+            .map_err(|e| {
+                tracing::warn!(
+                    f.seq = e.seq,
+                    error = e.error.class(),
+                    "installations: no installed count, a 0x8032 record does not decode"
+                );
+            })
+            .ok()
+    }
+
     /// See [`Self::set_channel_config`].
     pub(crate) fn channel_config(&self) -> Option<&ChannelConfig> {
         self.channel_config.get()
