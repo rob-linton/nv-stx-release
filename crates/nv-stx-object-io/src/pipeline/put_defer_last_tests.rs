@@ -201,3 +201,80 @@ fn the_last_receipt_must_complete_the_body() {
     ready.push_deferred_receipt(good).unwrap();
     assert_eq!(ready.receipts().len(), 2);
 }
+
+/// S6.29 q121 (the SEAM-04 owner's ruling on #2259, 13 November 2026): the held last record and a chained carrier are
+/// their PUT's data records, so they take its size-gate hint like every earlier batch: `Direct` at the gate, `Buffered`
+/// below it, `Pool` with the gate off. A Complete's root-page carrier (`CommitLane::for_record`) holds no PUT's bytes
+/// and stays `Pool`. The held record's receipt is still the store's own answer after its write (rider (b); CP-014's
+/// covering sync and its small/unaligned rule are pinned in its own tests).
+#[test]
+fn s629_the_held_last_record_and_a_kept_lanes_carrier_take_their_puts_hint() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let b = body(2 * 4096 + 7);
+    let n = b.len() as u64;
+    for (gate, want) in [
+        (0, WriteIo::Pool),
+        (n + 1, WriteIo::Buffered),
+        (n, WriteIo::Direct),
+    ] {
+        let limits = EngineLimits {
+            direct_min_object_bytes: gate,
+            ..LIMITS
+        };
+        let ctx = context();
+        // the held last record
+        let st = MemStore::default();
+        let mut s =
+            PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), &BUDGET)
+                .unwrap();
+        assert!(s.defer_last_record());
+        let mut ids = Counter(0);
+        for w in b.chunks(5000) {
+            block_on(s.write(w, &mut ids)).unwrap();
+        }
+        let (mut ready, held) = s.finish_deferred().unwrap();
+        let r = block_on(held.expect("held").write(
+            RecordId::from_bytes([0x77; 16]).unwrap(),
+            Some(b"v5".to_vec()),
+        ))
+        .unwrap();
+        ready.push_deferred_receipt(r).unwrap();
+        assert_eq!(st.0.lock().unwrap().payloads.concat(), b, "gate {gate}");
+        assert_eq!(
+            st.0.lock().unwrap().ios,
+            vec![want, want],
+            "gate {gate}: the earlier batch and the held record"
+        );
+        // a carrier on the lane a finished PUT kept
+        let st = MemStore::default();
+        let mut s =
+            PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), &BUDGET)
+                .unwrap();
+        let mut ids = Counter(0);
+        for w in b.chunks(5000) {
+            block_on(s.write(w, &mut ids)).unwrap();
+        }
+        let (_, lane) = s.finish_keeping_lane().unwrap();
+        block_on(
+            lane.expect("kept")
+                .write_commit(RecordId::from_bytes([0x78; 16]).unwrap(), b"v5".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(
+            st.0.lock().unwrap().ios.last(),
+            Some(&want),
+            "gate {gate}: the chained carrier"
+        );
+    }
+    // a Complete's root-page carrier: Pool
+    let ctx = context();
+    let st = MemStore::default();
+    let lane = CommitLane::for_record(&st, scope(2), &ctx, lease()).unwrap();
+    block_on(lane.write_payload(
+        RecordId::from_bytes([0x79; 16]).unwrap(),
+        b"root",
+        b"v5".to_vec(),
+    ))
+    .unwrap();
+    assert_eq!(st.0.lock().unwrap().ios, vec![WriteIo::Pool]);
+}
