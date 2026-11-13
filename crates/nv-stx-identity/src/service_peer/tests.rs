@@ -275,6 +275,7 @@ fn decision(td: &str, spki: [u8; 32], signer: &Member, now_ms: u64) -> Admission
             },
             config_generation: 1,
             development_epoch: 1,
+            instance_id: None,
         }),
     }
 }

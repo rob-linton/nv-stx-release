@@ -94,7 +94,7 @@ use super::engine::{MAX_INLINE_RECORDS, PutMetadata};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
-    PublishRequest, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
+    PublishRequest, ReleaseRecord, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
     commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, part_leaf, part_root,
     precheck, precheck_part, sha256, staged_manifest, version_absent, version_rows,
 };
@@ -704,6 +704,13 @@ async fn commit_part_with<Md: MetadataAuthority>(
             uploaded_ns,
         };
         txn.put_if_revision(&part_key, &part, base)?;
+        // q79 C8a (review M1; nv-stx's ruling, condition 1): the replaced row's manifest is unreferenced staging once no
+        // part row names it; its durable handoff commits with the replacement (two-sync and by-order alike), never after
+        if let Some(p) = &previous
+            && p.record.staged_manifest_id != staged.manifest_id.as_bytes()
+        {
+            replaced_handoff(txn, req, bucket, &p.record.staged_manifest_id).await?;
+        }
         // q79 C7 (nv-stx's ruling, condition (ii)): the staged leaves are exactly pages 1..=n of this manifest, each
         // the page its root entry's digest names, and no page n + 1
         if !leaves.is_empty() {
@@ -729,6 +736,63 @@ async fn commit_part_with<Md: MetadataAuthority>(
         },
         fate,
     ))
+}
+
+/// q79 C8a: emits the `PartReplaced` handoff (kind 8) for the stored part row `req` replaces, whose manifest is
+/// `replaced`, inside the replacing transaction. The handoff carries the SHA-256 of that manifest's root (page 0, read
+/// here) for the consumer's walk, under the request's `handoff_event_id` (unused otherwise by a part, which commits no
+/// version). An invalid manifest ID or a missing root page is `ERR_INTERNAL`.
+async fn replaced_handoff<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PartCommitRequest<'_>,
+    bucket: BucketId,
+    replaced: &[u8],
+) -> Result<(), NvStxError> {
+    let staged = req.staged;
+    let bad = || refuse(err::ERR_INTERNAL);
+    // a part commits no version, so its request's overwrite handoff ID is free for this one
+    let event_id = staged.handoff_event_id;
+    let manifest = ManifestId::from_bytes(<[u8; 16]>::try_from(replaced).map_err(|_| bad())?)
+        .map_err(|_| bad())?;
+    let root = txn
+        .get::<ManifestPageBody>(&ManifestPageKey {
+            bucket,
+            key: staged.put.key.clone(),
+            manifest,
+            page: 0,
+        })
+        .await?
+        .ok_or_else(|| {
+            tracing::error!(
+                request_id = %staged.ctx.request_id(),
+                origin = ORIGIN,
+                "io.multipart: a stored part names a manifest with no root page; the re-upload is refused"
+            );
+            bad()
+        })?;
+    let root_digest: [u8; 32] = sha256(root.record.as_bytes())
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad())?;
+    let h = Handoff::PartReplaced {
+        bucket,
+        key: staged.put.key.clone(),
+        generation: staged.put.generation,
+        upload: req.upload_id,
+        part_number: req.part_number,
+        manifest,
+        root_digest,
+    };
+    let ev = gc_handoff::draft(
+        staged.ctx,
+        event_id,
+        staged.commit_id,
+        staged.committed_at_ns,
+        &h,
+    )
+    .ok_or_else(bad)?;
+    txn.emit(ev).await?;
+    Ok(())
 }
 
 /// q79 C7: stages a part's leaf pages (pages 1..=n of its manifest, [`MAX_INLINE_RECORDS`] records each, in order),
@@ -1019,6 +1083,10 @@ pub struct CompleteRequest<'a> {
     /// BucketRecord and NsPolicy stripe 0 (read only when a gate is set), before any write: the recheck of a
     /// pre-publish answer's generations. A refusal ends the Complete with nothing written and is never retried.
     pub gate: Option<&'a dyn PublishGate>,
+    /// S3.5 (WP-D2-05 slice 1): the kernel's release decision on a gated Complete, written into the version release
+    /// row as a PUT's ([`PublishRequest`]'s `release`); `None` (every ungated Complete) writes `Released`, no receipts
+    /// and generation 0.
+    pub release: Option<&'a ReleaseRecord>,
     /// S4.6 slice 2b: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read, as
     /// a PUT publication asks it ([`super::versioning::publish_disposition`]); `None` serves only an unversioned bucket.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
@@ -1415,7 +1483,8 @@ pub async fn complete_candidate<Md: MetadataAuthority>(
 
 /// (WP-D2-02) A CompleteMultipartUpload through a required `object.pre-publish` gate (SEAM-16 §3.10.4 `deny` policy):
 /// the candidate is read ([`complete_candidate`]), `gate` is asked about it with no transaction open (SEAM-16
-/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26). A gate's `Err`
+/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26), with the
+/// release decision the gate's `Ok` carries in its version release row (S3.5; `None`, the ungated row). A gate's `Err`
 /// is returned with nothing committed and the upload still `Initiated`.
 ///
 /// # Errors
@@ -1428,15 +1497,17 @@ pub async fn complete_upload_gated<Md, G>(
 ) -> Result<CompleteOutcome, NvStxError>
 where
     Md: MetadataAuthority,
-    G: FnOnce(&CompleteCandidate) -> Result<PutMetadata, NvStxError>,
+    G: FnOnce(&CompleteCandidate) -> Result<(PutMetadata, Option<ReleaseRecord>), NvStxError>,
 {
     let candidate = complete_candidate(md, req).await?;
-    let metadata = gate(&candidate)?;
+    let (metadata, release) = gate(&candidate)?;
     complete_upload(
         md,
         &CompleteRequest {
             metadata: Some(&metadata),
             gated: Some(&candidate),
+            // SEAM-05 INV-IO-26: E5 records the decision that released this candidate
+            release: release.as_ref(),
             ..*req
         },
     )
@@ -1604,6 +1675,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 .unwrap_or_default(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
+            // S3.5 (SEAM-05 INV-IO-26): E5, a gated Complete's release decision; none, the ungated row
+            release: req.release,
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -1807,6 +1880,10 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         .bucket()
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    // q79 C8d (nv-stx's ruling (b)): this transaction begins after the caller took the key's place and its order stamp
+    // `T_c`, so its snapshot sees every part re-upload committed before it, and one committed later has a commit order
+    // above `T_c`, whose reclaim waits on this node's window row. Never hoist this read before the place: the
+    // cross-node proof that no answered Complete's pinned part is retired depends on it.
     let mut txn = md
         .begin(&scope, TxnOptions::publication(ctx.deadline()))
         .await?;
@@ -2094,6 +2171,9 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // the null row
             version: super::versioning::PublicVersion::Null,
             prior_null: Vec::new(),
+            // S3.5: an ordered (one-sync) Complete is never gated (storage takes it only with no object.pre-publish
+            // gate bound, WP-D2-02), so it writes the ungated row
+            release: None,
         };
         let set = version_rows(
             &facts,

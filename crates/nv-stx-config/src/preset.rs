@@ -12,9 +12,11 @@ use serde_json::Value;
 
 use crate::bom::is_lower_hex_64;
 
+mod dropin;
 mod fit;
 mod model;
 
+pub use dropin::{PRESET_DROPIN, PresetDropIn};
 pub use fit::{
     AGENT_MEMORY_FLOOR_BYTES, AGENT_TASKS_FLOOR, FitFailure, FitOutcome, FitRule, FitSummary,
     Observed, PresetUnfit, REGISTERED_HARD_CAP_BYTES, check_fit, needs_worker_pool, provider_unit,

@@ -171,6 +171,7 @@ impl World {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         }
     }
@@ -312,7 +313,63 @@ impl World {
         d.common.generation = generation;
         (leaf, self.sign(&self.member, &d))
     }
+
+    /// S5.6-3a: storage's `storage.rpc` identity for the in-process acceptor: a §3.12 `svc` leaf from `ca` for the P-256
+    /// `point`, its identity URI naming `leaf_node` and `role`, its admission URI naming `admission_id`; valid from
+    /// [`TLS_NB`] (rustls judges validity at the system clock, the session at [`NOW_S`]). Its production decision, signed
+    /// by `signer`, is bound to that leaf and names the acceptor's `node`, `admission_id` and `generation`, and (slice 1c)
+    /// carries key 39 `instance` when given.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture: one input each departs from the ALLOW"
+    )]
+    pub(crate) fn storage_rpc_session(
+        &self,
+        ca: &pki::Ca,
+        signer: &EcdsaKeyPair,
+        point: &[u8],
+        (leaf_node, role): ([u8; 16], &str),
+        node: [u8; 16],
+        admission_id: [u8; 16],
+        generation: u64,
+        instance: Option<[u8; 16]>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let admission = format!(
+            "nvstx://{TD}/{}/admission/{}",
+            ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+            nv_stx_types::id::AdmissionId::from_bytes(admission_id)
+                .unwrap()
+                .to_text()
+        );
+        let leaf = ca
+            .issue_leaf_with_uris(
+                point,
+                "storage",
+                &[&uri(leaf_node, role), &admission],
+                (TLS_NB, NOW_S + 86_400),
+            )
+            .unwrap();
+        let mut d = self.decision(
+            ServiceRole::Storage,
+            leaf_spki_sha256(&leaf).unwrap(),
+            node,
+            DecisionMode::Production,
+        );
+        d.common.admission_id = admission_id;
+        d.common.generation = generation;
+        if let Some(s) = d.service.as_mut() {
+            s.instance_id = instance;
+        }
+        (leaf, self.sign(signer, &d))
+    }
 }
+
+/// S5.6-3a: the start of a `storage.rpc` leaf's validity, in 2023: rustls judges certificate validity at the system
+/// clock during the TLS handshake, the nvrpc/1 handshake at the identity's injected [`NOW_S`]; these leaves are valid at
+/// both.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const TLS_NB: u64 = 1_700_000_000;
 
 /// ALLOW: the lb's provisioned product identity loads at the injected time, takes the bundle's generation and
 /// production rule, and gives the svc anchors. DENY: the same store at a clock past its leaf and decision, and a
