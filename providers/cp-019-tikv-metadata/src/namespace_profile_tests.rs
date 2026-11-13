@@ -754,6 +754,41 @@ fn kms2e_ii_a2_deny_a_moved_generation_allow_the_root_at_an_equal_one() {
     assert!(stored(&mem, A, 2).is_some());
 }
 
+/// nv-stx7's SEAM-14 condition (KMS 2e (ii-a2)): a cluster session's dispatch carries its session ID as the field-4
+/// credential at the constant generation 1, so nothing may bind `Credential(c)` (the §3.12 `0x08` re-read) for it. The
+/// update binds `Principal(p)` instead: the actor's `0x04` read locked and compared at the field-14 generation (with
+/// the tenant's `0x01`, locked), and no `0x08` key is read and no guard is bound. A session at another generation is
+/// refused by that same binding.
+#[test]
+fn kms2e_ii_a2_a_cluster_dispatch_binds_principal_at_field_14_and_no_credential() {
+    let mem = owned();
+    upd_at(&mem, GEN).unwrap();
+    let principal_key = PrincipalKey {
+        home: Some(TenantId::from_bytes(TENANT).unwrap()),
+        principal: actor(),
+    }
+    .encode(&grant_scope(A))
+    .unwrap();
+    let log = mem.read_log();
+    assert!(log.contains(&(principal_key, true)), "0x04 read locked");
+    assert!(
+        log.contains(&(tenant_key(TENANT), true)),
+        "0x01 read locked"
+    );
+    let family = |k: &[u8]| {
+        nv_stx_metadata::key::read_header(k)
+            .map(|(h, _)| h.family)
+            .ok()
+    };
+    assert!(
+        log.iter().all(|(k, _)| family(k) != Some(0x08)),
+        "no 0x08 credential read: {log:?}"
+    );
+    assert_eq!(mem.guards(), 0, "no guard bound (no Credential(c))");
+    // the binding is field 14's generation: one generation off is refused
+    assert_denied(&mem, GEN + 1, "another generation than the 0x04 row's");
+}
+
 /// A generation of 0 is "absent" (SEAM-17 dispatch field 14): refused as malformed before any transaction or read.
 #[test]
 fn kms2e_ii_a2_deny_generation_zero_before_anything_is_read() {

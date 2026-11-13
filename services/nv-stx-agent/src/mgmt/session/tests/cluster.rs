@@ -35,6 +35,8 @@ const T0: u64 = 1_800_000_000_000;
 const NOW: u64 = T0 + 10 * MINUTE_MS;
 /// The storage launch's instance token byte.
 const LAUNCH: u8 = 0x5a;
+/// The session principal's home tenant, as its `0x04` row holds it (KMS 2e (ii-a2)).
+const HOME_TENANT: [u8; 16] = [0x61; 16];
 
 fn cluster(b: u8) -> ClusterId {
     ClusterId::from_bytes([b; 16]).unwrap()
@@ -231,8 +233,13 @@ fn storage_at(
     let hash = tok.hash();
     let found = ResolvedSession {
         record: rec,
-        standing: PrincipalStateGeneration::new(standing)
-            .map(|state_generation| ClusterStanding { state_generation }),
+        standing: PrincipalStateGeneration::new(standing).map(|state_generation| ClusterStanding {
+            state_generation,
+            kind: nv_stx_types::principal::PrincipalKind::LocalUser,
+            home: nv_stx_types::principal::PrincipalHome::Tenant(
+                nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap(),
+            ),
+        }),
     };
     // the wire form at a reading, with the time stripped for an older storage
     let at = move |body: Vec<u8>| match time {

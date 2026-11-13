@@ -41,6 +41,11 @@ message SessionResolveResult {
   uint64 standing_state_generation = 3;    // FOUND only
   bytes cluster_id = 4;                    // FOUND only: 16 B, the cluster storage's verified catalog names
   QualifiedTimeWire time = 5;              // FOUND and NOT_FOUND; absent = no trusted time (503 at the agent)
+  // (KMS 2e (ii-a2), additive; nv-stx7's SEAM-14 ruling of 14 November 2026) The same 0x04 read's kind and home, which
+  // the agent's dispatch field 4 needs; FOUND with a standing only (both absent otherwise). A standing without either is
+  // malformed, never defaulted; the agent never infers them from a request's target. NOT_FOUND is unchanged.
+  uint32 standing_kind = 6;                // SEAM-02 PrincipalKind code 1..=6; 0 = absent
+  bytes standing_home = 7;                 // 16 B: all zero = system home, else the TenantId; empty = absent
 }
 
 // Storage's `QualifiedNow` for one answer: the true time lies in [lower_ms, upper_ms].
