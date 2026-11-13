@@ -146,6 +146,33 @@ pub struct DeleteOutcome {
 /// One attempt's result: the removed version's root, or the marker written.
 type Attempted = (Option<ManifestRootRef>, Option<WrittenMarker>);
 
+/// (S3.5 slice 2; SEAM-16 §3.17) Queues the delete of `version`'s DerivedArtifact `0x17` row in `txn`, the transaction
+/// that removes the version (a versioned DELETE, or CP-017 reclaim of a superseded inline version), so a version with
+/// `lineage_ref` has its row and a row has its version. A version with no lineage queues nothing. A source's own DELETE
+/// never touches this row: the derived object stays, and slice 3's `LineageGuard` refuses it once a source is gone.
+///
+/// # Errors
+/// `MD_BOUND_EXCEEDED` past the transaction's bounds.
+pub(crate) fn delete_lineage_in<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+    version: &ObjectVersion,
+) -> Result<(), NvStxError> {
+    if let Some(artifact) = version.lineage() {
+        txn.delete::<nv_stx_metadata::records::derived_artifact::DerivedArtifact>(
+            &nv_stx_metadata::authority::DerivedArtifactKey {
+                bucket,
+                key: key.clone(),
+                generation,
+                artifact,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
@@ -261,6 +288,8 @@ async fn attempt<T: GuardedTxn + Send>(
         key: req.key.clone(),
         generation: req.generation,
     })?;
+    // S3.5 slice 2: and so does a derived version's lineage row
+    delete_lineage_in(txn, req.bucket, req.key, req.generation, &version.record)?;
     // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the removed version commits with the
     // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06).
     // design v2 H1: a Complete's version (linked, field 23) owns no record, so it hands off its upload instead of a
@@ -467,6 +496,8 @@ async fn delete_named<T: GuardedTxn + Send>(
         key: req.key.clone(),
         generation: req.generation,
     })?;
+    // S3.5 slice 2: and so does a derived version's lineage row
+    delete_lineage_in(txn, req.bucket, req.key, req.generation, &version.record)?;
     // as a key DELETE: the removed version's handoff (a marker has no manifest, so none); a Complete's version (linked,
     // field 23; only ever a null version) owns no record, so it hands off its upload, never its root (design v2 H1):
     // only the upload-level gate retires its parts, the unlisted ones included

@@ -704,6 +704,7 @@ impl MetadataAuthority for Mem {
                 committed_at_ns: Some(v.committed_at_ns),
                 user_metadata: metadata_pairs(VersionKind::Object, &v.user_metadata),
                 inline_payload: None,
+                lineage: v.lineage(),
                 manifest_root: v.manifest_root,
                 logical_length: Some(v.logical_length),
                 owner_tenant: scope.tenant_id().unwrap(),
@@ -915,6 +916,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         payload_sha256: vec![], // R19 (0.24): absent, no whole-object digest recorded
         inline_payload: vec![], // B4: absent, the bytes are in records
         upload_id: vec![],      // q87 MP2: absent, not a Complete's version
+        lineage_ref: vec![],    // S3.5 slice 2: absent, an ordinary version
         provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }
