@@ -54,6 +54,16 @@ pub(crate) trait BrokerClient: Send + Sync {
     /// # Errors
     /// [`BrokerUnavailable`] when the socket cannot be reached, a timeout runs out or the answer frame is malformed.
     fn call(&self, request: &[u8]) -> Result<Vec<u8>, BrokerUnavailable>;
+
+    /// [`BrokerClient::call`] with `timeout` per read and write instead of [`CALL_TIMEOUT`]: a version count (S4.2 C2)
+    /// runs longer than a search page. A client with no socket of its own answers as `call`.
+    ///
+    /// # Errors
+    /// As [`BrokerClient::call`].
+    fn call_within(&self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, BrokerUnavailable> {
+        let _ = timeout;
+        self.call(request)
+    }
 }
 
 /// The broker client over `<runtime_dir>/mdbroker/broker.sock`.
@@ -72,6 +82,10 @@ impl UnixBrokerClient {
 
 impl BrokerClient for UnixBrokerClient {
     fn call(&self, request: &[u8]) -> Result<Vec<u8>, BrokerUnavailable> {
+        self.call_within(request, CALL_TIMEOUT)
+    }
+
+    fn call_within(&self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, BrokerUnavailable> {
         let unavailable = |what: &str| {
             tracing::warn!(
                 listener = "storage.broker.local",
@@ -81,8 +95,8 @@ impl BrokerClient for UnixBrokerClient {
             BrokerUnavailable
         };
         let mut s = UnixStream::connect(&self.path).map_err(|_| unavailable("connect"))?;
-        s.set_read_timeout(Some(CALL_TIMEOUT))
-            .and_then(|()| s.set_write_timeout(Some(CALL_TIMEOUT)))
+        s.set_read_timeout(Some(timeout))
+            .and_then(|()| s.set_write_timeout(Some(timeout)))
             .map_err(|_| unavailable("timeouts"))?;
         let head =
             broker::frame_header(request.len(), REQUEST_MAX).map_err(|_| unavailable("request"))?;
