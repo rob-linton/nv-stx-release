@@ -869,7 +869,7 @@ impl Session<'_> {
             digest_input.extend_from_slice(&value);
             items.push(value);
         }
-        // SEAM-22: (§3.10) wrapped_digest = SHA-256(count u16 ‖ for each item: length u16 ‖ wrapped_dek_value)
+        // (SEAM-22 §3.10) wrapped_digest = SHA-256(count u16 ‖ for each item: length u16 ‖ wrapped_dek_value)
         let wrapped_digest: [u8; 32] = digest(&SHA256, &digest_input)
             .as_ref()
             .try_into()
