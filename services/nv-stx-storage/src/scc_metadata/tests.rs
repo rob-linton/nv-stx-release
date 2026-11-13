@@ -946,15 +946,88 @@ fn kms2e_ii_a2_profile_operation_and_action_are_the_registrys() {
     assert_eq!(row.audit_code.map(u32::from), Some(PROFILE_ACTION));
 }
 
-/// Ruling (a): an update names the S1 spool's real boot epoch. DENY: no spool (no boot) or a boot of 0 yields none,
-/// and `update` refuses `ERR_DEPENDENCY_UNAVAILABLE` before the grant, so nothing is read or written. ALLOW: a boot of
-/// 1 or more is used as is.
+/// XO condition 1 (ruling (a), DENY): with no S1 spool (`None`) or a boot of 0, `admit_update` (the step
+/// `ProductHandler::update` runs before it mints an ID or touches CP-019) refuses `ERR_DEPENDENCY_UNAVAILABLE`, which
+/// `update` renders as a 503 problem; the kernel clock, the live view (CP-019's namespace read) and so the grant and
+/// any transaction are never reached: zero reads of each. ALLOW (non-vacuity): the same request with boot 3 reads the
+/// clock once and the live view once and is granted, naming boot 3.
 #[test]
-fn kms2e_ii_a2_an_update_needs_the_spools_real_boot_epoch() {
-    assert_eq!(boot_epoch_of(None), None);
-    assert_eq!(boot_epoch_of(Some(0)), None);
-    assert_eq!(boot_epoch_of(Some(1)), Some(1));
-    assert_eq!(boot_epoch_of(Some(7)), Some(7));
+fn kms2e_ii_a2_no_spool_or_boot_0_refuses_the_update_503_before_any_read() {
+    let now = 1_800_000_000_000i128;
+    let mut req = profile_request();
+    req.deadline_unix_ms = 1_800_000_002_000;
+    let clocks = std::cell::Cell::new(0u32);
+    let reads = std::cell::Cell::new(0u32);
+    let read_clock = || {
+        clocks.set(clocks.get() + 1);
+        clock(now, 0)
+    };
+    let live = |s: nv_stx_types::NamespaceScope| -> Result<ProfileLive, ErrorCode> {
+        reads.set(reads.get() + 1);
+        Ok(admitted_live(s))
+    };
+    let local = grant_local();
+    for boot in [None, Some(0)] {
+        let refused = admit_update(&req, boot, read_clock, live, &local)
+            .err()
+            .unwrap_or_else(|| panic!("boot {boot:?} was admitted"));
+        assert_eq!(refused, err::ERR_DEPENDENCY_UNAVAILABLE, "boot {boot:?}");
+        let r = dispatch::problem_response(refused, &RID).unwrap();
+        assert_eq!(r.status, 503, "boot {boot:?}");
+        assert_eq!(detail_code(&r), "ERR_DEPENDENCY_UNAVAILABLE");
+        assert!(r.audit_ref.is_empty() && r.etag_revision.is_none());
+    }
+    assert_eq!((clocks.get(), reads.get()), (0, 0));
+    // ALLOW: a real boot reaches the clock and the live view once each and is granted
+    let a = admit_update(&req, Some(3), read_clock, live, &local).unwrap();
+    assert_eq!(a.boot_epoch, 3);
+    assert_eq!(a.grant.scope(), grant_scope());
+    assert_eq!((clocks.get(), reads.get()), (1, 1));
+}
+
+/// XO condition 2 (ruling (a), ALLOW): a real boot (3) lands in the T1 row. The admitted update's event is built by
+/// `ProfileEvent::of` exactly as `update` builds it, its outbox draft's data decodes with the SEAM-18 codec, and
+/// `source.live` names boot epoch 3, this node and service `storage`; field 13 (trace_id) is empty, field 12 is the
+/// dispatch's request ID, and the draft carries no trace ID.
+#[test]
+fn kms2e_ii_a2_a_real_boot_lands_in_the_t1_row() {
+    use nv_stx_telemetry::audit::proto::audit_source::Source;
+    let mut req = profile_request();
+    req.deadline_unix_ms = 1_800_000_002_000;
+    let local = grant_local();
+    let a = admit_update(
+        &req,
+        Some(3),
+        || clock(1_800_000_000_000, 0),
+        |s| Ok(admitted_live(s)),
+        &local,
+    )
+    .unwrap();
+    let event = ProfileEvent::of(
+        &a.input,
+        a.boot_epoch,
+        &local,
+        5,
+        (
+            nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+            [0xae; 16],
+            nv_stx_types::id::OutboxEventId::from_bytes([0xe1; 16]).unwrap(),
+        ),
+        RID,
+        1_800_000_000_000_000_000,
+    );
+    let (draft, _) = event.draft(1, 2).unwrap();
+    assert_eq!(draft.trace_id, None);
+    let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+    let ev = d.event();
+    let Some(Source::Live(s)) = ev.source.as_ref().and_then(|s| s.source.as_ref()) else {
+        panic!("source {:?}", ev.source)
+    };
+    assert_eq!(s.boot_epoch, 3);
+    assert_eq!(s.node_id, local.issuer.node.as_bytes().to_vec());
+    assert_eq!(s.service, "storage");
+    assert!(ev.trace_id.is_empty());
+    assert_eq!(ev.request_id, RID);
 }
 
 fn updated(replayed: bool) -> nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated {

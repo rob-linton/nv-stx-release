@@ -665,6 +665,39 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     })
 }
 
+/// A profile update admitted up to its grant: the checked request, the boot epoch its event names, the kernel's grant.
+struct Admitted {
+    input: UpdateInput,
+    boot_epoch: u32,
+    grant: nv_stx_types::context::NamespaceProfileGrant,
+}
+
+/// Everything [`ProductHandler::update`] does before it mints an ID or touches CP-019, in order: the request
+/// ([`update_input`]), this process's audit boot epoch ([`boot_epoch_of`]), then the kernel clock and the live view
+/// for the grant ([`grant_for`]). A refusal at any step reads nothing after it.
+///
+/// # Errors
+/// [`update_input`]'s; `ERR_DEPENDENCY_UNAVAILABLE` without a boot epoch (no S1 spool, or boot 0), before the clock
+/// or the live view is read; [`grant_for`]'s.
+fn admit_update<L: nv_stx_kernel::authority::LiveAuthority>(
+    request: &DispatchRequest,
+    boot: Option<u32>,
+    clock: impl FnOnce() -> io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
+    local: &nv_stx_kernel::authority::LocalService,
+) -> Result<Admitted, ErrorCode> {
+    let input = update_input(request)?;
+    // a live audit source names this process's real boot epoch, never 0; without one the event cannot be written, so
+    // nothing is (nv-stx3's SEAM-18 ruling of 13 November 2026)
+    let boot_epoch = boot_epoch_of(boot).ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    let grant = grant_for(input.scope, request.deadline_unix_ms, clock(), live, local)?;
+    Ok(Admitted {
+        input,
+        boot_epoch,
+        grant,
+    })
+}
+
 /// The audit `boot_epoch` an update may name: the S1 spool's boot when known and >= 1, else `None` (the update is
 /// refused, `ERR_DEPENDENCY_UNAVAILABLE`, before the grant).
 fn boot_epoch_of(boot: Option<u32>) -> Option<u32> {
@@ -719,6 +752,40 @@ fn namespace_scope(
 }
 
 impl ProfileEvent {
+    /// The event of an admitted update `input` on `local`'s node, naming `boot_epoch`, with the kernel-minted
+    /// `(commit, audit event ID, outbox event ID)`, the namespace's `policy_generation`, the dispatch's `request_id`
+    /// (field 12; no trace ID) and the time it occurred. [`ProductHandler::update`] builds its event here only.
+    fn of(
+        input: &UpdateInput,
+        boot_epoch: u32,
+        local: &nv_stx_kernel::authority::LocalService,
+        policy_generation: u64,
+        ids: (
+            nv_stx_types::id::CommitId,
+            [u8; 16],
+            nv_stx_types::id::OutboxEventId,
+        ),
+        request_id: [u8; 16],
+        occurred_unix_ns: i64,
+    ) -> Self {
+        let (commit, event_id, outbox_event_id) = ids;
+        Self {
+            event_id,
+            outbox_event_id,
+            commit,
+            policy_generation,
+            node: *local.issuer.node.as_bytes(),
+            boot_epoch,
+            scope: input.scope,
+            actor: *input.caller.principal.as_bytes(),
+            request_id,
+            occurred_unix_ns,
+            encryption_kind: input.body.kind,
+            key_fingerprint: input.caller.fingerprint,
+            idempotency_digest: input.caller.actor_key_digest,
+        }
+    }
+
     /// The unencoded event of the version change `from` → `to`.
     fn event(&self, from: u64, to: u64) -> nv_stx_telemetry::audit::proto::AuditEvent {
         use nv_stx_telemetry::audit::proto::{
@@ -920,26 +987,16 @@ impl ProductHandler {
                 }
             })
         };
-        let UpdateInput {
-            scope,
-            caller,
-            if_match,
-            body,
-        } = match update_input(request) {
-            Ok(i) => i,
-            Err(code) => return refuse(code),
-        };
-        // a live audit source names this process's real boot epoch, never 0; without one the event cannot be written,
-        // so nothing is (nv-stx3's SEAM-18 ruling of 13 November 2026)
-        let Some(boot_epoch) = boot_epoch_of(self.boot_epoch) else {
-            return refuse(err::ERR_DEPENDENCY_UNAVAILABLE);
-        };
         // the outbox event carries the namespace's policy generation as the grant's live view read it
         let policy = std::cell::Cell::new(None);
-        let grant = match grant_for(
-            scope,
-            request.deadline_unix_ms,
-            nv_stx_kernel_clock::read(),
+        let Admitted {
+            input,
+            boot_epoch,
+            grant,
+        } = match admit_update(
+            request,
+            self.boot_epoch,
+            nv_stx_kernel_clock::read,
             |s| {
                 let live = self.live(s)?;
                 policy.set(live.namespace.as_ref().map(|n| n.policy_generation.get()));
@@ -947,7 +1004,7 @@ impl ProductHandler {
             },
             &self.local,
         ) {
-            Ok(g) => g,
+            Ok(a) => a,
             Err(code) => return refuse(code),
         };
         let Some(policy_generation) = policy.get() else {
@@ -972,6 +1029,21 @@ impl ProductHandler {
             tracing::error!("SCC profile update: no CommitId, AuditEventId or OutboxEventId drawn");
             return refuse(err::ERR_INTERNAL);
         };
+        let event = ProfileEvent::of(
+            &input,
+            boot_epoch,
+            &self.local,
+            policy_generation,
+            (commit, *audit_event.as_bytes(), outbox_event),
+            *id,
+            crate::exec::audit_s1::wall_ns(),
+        );
+        let UpdateInput {
+            scope,
+            caller,
+            if_match,
+            body,
+        } = input;
         let md_scope = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
             grant,
             commit,
@@ -985,21 +1057,6 @@ impl ProductHandler {
             committed_unix_ms: crate::exec::audit_s1::wall_ns()
                 .div_euclid(1_000_000)
                 .max(1),
-        };
-        let event = ProfileEvent {
-            event_id: *audit_event.as_bytes(),
-            outbox_event_id: outbox_event,
-            commit,
-            policy_generation,
-            node: *self.local.issuer.node.as_bytes(),
-            boot_epoch,
-            scope,
-            actor: *caller.principal.as_bytes(),
-            request_id: *id,
-            occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
-            encryption_kind: body.kind,
-            key_fingerprint: caller.fingerprint,
-            idempotency_digest: caller.actor_key_digest,
         };
         let result = self.rt.block_on(
             nv_stx_cp_019_tikv_metadata::namespace_profile::update_namespace_profile(
