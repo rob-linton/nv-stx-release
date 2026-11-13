@@ -1853,3 +1853,35 @@ fn addendum_13_stage_c_per_direction_and_the_cached_get_judged_on_l() {
     }
     done(ob);
 }
+
+/// EX-D0-16 (T1-100 pass 4): a configuration whose s3-load failed and wrote no output file is NoData for that cell, and
+/// the session is still analysed. Before this the whole run failed with "invalid outbox: FileNotFoundError" and no
+/// t1-analysis.json (pass 4's four failed t2 PUT 1 GiB c32 cells cost a 7 h run). DENY: the missing cell is never
+/// scored; ALLOW: the cells that have their file are.
+#[test]
+fn a_cell_with_no_s3load_file_is_nodata_and_the_rest_is_scored() {
+    let ob = outbox(
+        "missing-cell",
+        &base(flat(4.6, 0.01), flat(4.4, 0.01)),
+        |_| {},
+        &[],
+    );
+    std::fs::remove_file(ob.join("t1-37-x86_64").join("nvstx--put-64m-c32.jsonl")).unwrap();
+    let (rc, a, _) = analyse(&ob);
+    assert_eq!(rc, 0);
+    let gone = conf(&a, "nvstx", "put");
+    assert_eq!(gone["verdict"], "NoData", "{gone}");
+    assert!(
+        gone["nodata"].as_array().unwrap().iter().any(|x| x
+            .as_str()
+            .unwrap()
+            .contains("s3-load wrote no output file nvstx--put-64m-c32.jsonl")),
+        "{gone}"
+    );
+    assert!(gone.get("mean").is_none(), "a missing cell has no mean: {gone}");
+    for (arm, mix) in [("minio", "put"), ("nvstx", "get"), ("minio", "get")] {
+        let c = conf(&a, arm, mix);
+        assert!(c["mean"].is_number(), "{arm} {mix} is still scored: {c}");
+    }
+    done(ob);
+}
