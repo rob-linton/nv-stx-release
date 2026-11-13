@@ -34,8 +34,8 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_object_io::pipeline::reclaim::{
-    LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER, TRIM_BATCH,
-    apply_sweep, consume_handoffs, plan_sweep, trim_outbox,
+    COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
+    TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
@@ -211,6 +211,8 @@ async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
 pub(crate) struct ReclaimRun {
     pub(crate) retired_rows: usize,
     pub(crate) unlinked_segments: usize,
+    /// S4.3 slice 2: live records compaction relocated (their rows switched to the copies).
+    pub(crate) relocated_records: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
 }
@@ -442,8 +444,19 @@ impl Reclaimer {
             }
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
-                let plan = match plan_sweep(md, store, &scope, &read, now, self.delay_ms, orphans)
-                    .await
+                // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
+                let compact = rc.ops.contains(COMPACTION_OPS);
+                let plan = match plan_pass(
+                    md,
+                    store,
+                    &scope,
+                    &read,
+                    now,
+                    self.delay_ms,
+                    orphans,
+                    compact,
+                )
+                .await
                 {
                     Ok(p) => p,
                     Err(e) => {
@@ -451,7 +464,20 @@ impl Reclaimer {
                         continue;
                     }
                 };
-                for d in &plan {
+                for c in &plan.compact {
+                    // Option (A): a segment the start's replay holds keeps its bytes where they are
+                    if self.is_held(&c.segment.segment_id) {
+                        continue;
+                    }
+                    let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                    match apply_compaction(md, store, &scope, &rc, c, &mut mint).await {
+                        Ok(n) => run.relocated_records += n,
+                        Err(e) => {
+                            tracing::warn!(code = %e.code(), "exec: a mostly-dead segment was not compacted")
+                        }
+                    }
+                }
+                for d in &plan.dead {
                     // Option (A): a segment holding an answered PUT the replay did not publish keeps its bytes
                     if self.is_held(&d.segment.segment_id) {
                         tracing::debug!(
@@ -476,6 +502,7 @@ impl Reclaimer {
                 trimmed = run.trimmed,
                 retired_rows = run.retired_rows,
                 unlinked_segments = run.unlinked_segments,
+                relocated_records = run.relocated_records,
                 "exec: reclaim pass"
             );
         }
