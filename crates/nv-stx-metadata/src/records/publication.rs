@@ -13,7 +13,7 @@ use crate::lb_adapter::release_state_from_code;
 pub use crate::value::INLINE_PAYLOAD_MAX;
 use nv_stx_types::Cbe;
 use nv_stx_types::ProviderAttachment;
-use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::processing::{EvidenceState, ReceiptRef, ReleaseState};
 use prost::Message;
 
 /// `schema_version` of every v1 body (§3.6.11).
@@ -36,6 +36,8 @@ pub const MAX_MARKER_KEY_LEN: usize = 4096;
 pub const DIGEST_ALG_SHA256: u32 = 0x01;
 /// R19 (0.24): ObjectVersion `payload_sha256` is absent or exactly this many bytes (one SHA-256).
 pub const PAYLOAD_SHA256_LEN: usize = 32;
+/// R6 (S3.3): a release row's `required_receipts` holds at most this many `ReceiptRef`s.
+pub const MAX_REQUIRED_RECEIPTS: usize = 32;
 
 pub(crate) fn bad(why: &'static str) -> MdCodecError {
     MdCodecError::ValueMalformed(why)
@@ -658,16 +660,52 @@ impl Body for PolicyStripe {
 impl Body for VersionReleaseRow {
     const SCHEMA_ID: u16 = 0x0306;
     fn check(&self) -> Result<(), MdCodecError> {
-        self.state()?;
-        // SEAM-16 OD-EXT-02: no ReceiptRef bytes exist yet, so a v1 row carries none (R6)
-        if !self.required_receipts.is_empty() {
-            return Err(bad("required_receipts is not empty in v1"));
+        let state = self.state()?;
+        // SEAM-03 INV-MD-38: §3.6.7 R6 (S3.3, WP-D2-03; SEAM-16 OD-EXT-02 default (a)), every entry is one strict v1
+        // ReceiptRef, on the write and the read path alike; a bad entry refuses the row, never read as absent or skipped
+        if self.required_receipts.len() > MAX_REQUIRED_RECEIPTS {
+            return Err(bad("required_receipts above 32 entries"));
+        }
+        let refs = self.receipt_refs()?;
+        // R6 canonical form: one set order, ascending by receipt ID bytes; a duplicate or an unsorted pair is refused
+        if refs
+            .iter()
+            .zip(refs.iter().skip(1))
+            .any(|(a, b)| a.receipt.as_bytes() >= b.receipt.as_bytes())
+        {
+            return Err(bad(
+                "required_receipts unsorted or with a duplicate receipt",
+            ));
+        }
+        if !refs.is_empty() && self.binding_set_generation == 0 {
+            return Err(bad("required_receipts without a binding_set_generation"));
+        }
+        // SEAM-16 INV-EXT-18: a released version's every counted receipt is clean
+        if state == ReleaseState::Released
+            && refs.iter().any(|r| r.evidence != EvidenceState::Clean)
+        {
+            return Err(bad("Released with a required receipt that is not Clean"));
         }
         Ok(())
     }
 }
 
 impl VersionReleaseRow {
+    /// The row's `required_receipts`, each decoded as a SEAM-16 [`ReceiptRef`] v1, in stored order. Only the row's own
+    /// `MetadataScope` may look the receipts up (a ref names no namespace).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for any entry that is not a strict v1 `ReceiptRef`; never a partial list.
+    pub fn receipt_refs(&self) -> Result<Vec<ReceiptRef>, MdCodecError> {
+        self.required_receipts
+            .iter()
+            .map(|b| {
+                ReceiptRef::from_bytes(b)
+                    .map_err(|_| bad("a required_receipts entry is not a v1 ReceiptRef"))
+            })
+            .collect()
+    }
+
     /// The row's `ReleaseState`.
     ///
     /// # Errors
