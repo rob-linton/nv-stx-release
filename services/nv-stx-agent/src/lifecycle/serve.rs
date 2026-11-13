@@ -332,6 +332,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             resources,
             providers,
             inventory,
+            identity,
         },
         platform,
     ) = match preflight(&a) {
@@ -815,12 +816,73 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // one host for both sockets: the claim's account and sessions are the ones login, me and logout see
     // S4.2 c: POST /v1/search reaches the CP-019 broker at <runtime_dir>/mdbroker/broker.sock (SEAM-12 0x0026); a
     // storage that does not serve it answers 503 per request, never at start
-    let claim_host = std::sync::Arc::new(claim_host.with_broker(Some(std::sync::Arc::new(
-        mgmt::search::UnixBrokerClient::under(&runtime_dir),
-    ))));
+    // WP-M0-20 task 4c slice 2d (SEAM-17 §3.21.3): on a KMS card (the KMS unit's account installed, as for
+    // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. S4.17: its anchors come from node.toml's
+    // [identity.store] (the signed bundle at or above the 0x8013 floor, read only) and its revocation knowledge from
+    // [identity.feed]; either missing or refused only closes the relay, never the start (kms_relay::source). No launch
+    // token is held until the role supervisor launches the KMS (503)
+    let kms_relay = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+        crate::service_admission::PASSWD,
+    ))
+    .role_installed(nv_stx_types::ServiceRole::Kms)
+    .then(|| {
+        let floors = node.floors.clone();
+        let relay = mgmt::kms_relay::source::open(
+            mgmt::kms_relay::source::Inputs {
+                identity: &identity,
+                floor: std::sync::Arc::new(move || {
+                    use nv_stx_identity::floors::FloorStore as _;
+                    floors
+                        .load()
+                        .ok()
+                        .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+                }),
+                keys: std::sync::Arc::clone(&node.keys),
+                mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
+            },
+            std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+                runtime_dir.join("supervisor/kms/supervisor.sock"),
+            )),
+        );
+        tracing::info!(
+            route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
+            closed = relay
+                .closed_reason(devmode.as_deref().is_some_and(|d| {
+                    d.state().mode == nv_stx_config::devmode::NodeMode::Development
+                }))
+                .unwrap_or("no"),
+            "KMS card: the KmsAdmin relay is served"
+        );
+        std::sync::Arc::new(relay)
+    });
+    if kms_relay.is_none() {
+        mgmt::kms_relay::source::warn_unused(&identity);
+    }
+    let claim_host = std::sync::Arc::new(
+        claim_host
+            .with_broker(Some(std::sync::Arc::new(
+                mgmt::search::UnixBrokerClient::under(&runtime_dir),
+            )))
+            .with_kms_relay(kms_relay),
+    );
+    // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)
+    let node_tls = match claim_host
+        .kms_relay
+        .as_ref()
+        .and_then(|r| r.client_verifier())
+    {
+        Some(v) => {
+            match mgmt::listener::tls_config_with_clients(std::sync::Arc::clone(&node.certified), v)
+            {
+                Ok(c) => c,
+                Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
+            }
+        }
+        None => std::sync::Arc::clone(&tls),
+    };
     let _server = tokio::spawn(mgmt::listener::serve(
         listeners,
-        std::sync::Arc::clone(&tls),
+        node_tls,
         std::sync::Arc::clone(&claim_host),
         mgmt::session::Authority::Node,
     ));
@@ -1023,6 +1085,7 @@ pub(crate) fn preflight(
             resources: loaded.config.resources,
             providers: loaded.config.providers,
             inventory,
+            identity: loaded.config.identity,
         },
         platform,
     ))
@@ -1075,6 +1138,8 @@ pub(crate) struct Binds {
     pub(crate) providers: nv_stx_config::bootstrap::Providers,
     /// The inventory's startup facts; `None` when MemTotal or the interface names could not be read.
     pub(crate) inventory: Option<StartupInventory>,
+    /// node.toml's `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused (never fatal).
+    pub(crate) identity: nv_stx_config::bootstrap::Identity,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

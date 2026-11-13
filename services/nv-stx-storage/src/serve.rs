@@ -750,6 +750,7 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
+                crate::scc_metadata::start(&authority, &start.catalog, &own, service); // KMS 2e (ii-a1)
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -895,6 +896,8 @@ async fn start_and_serve(
     #[cfg(feature = "bed-config-source")]
     if let Some(ack) = &bench {
         ack.set_group_publication(cfg.object_meta_group_publication);
+        // E5b tail run: the bed's publication hold file, absent unless the bed sets it
+        ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
         ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)

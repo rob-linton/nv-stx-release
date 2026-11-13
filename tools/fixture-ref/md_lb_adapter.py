@@ -193,10 +193,50 @@ def credential_answer(k=bytes(range(32)), cred=None, principal=PRINCIPAL, ns=NS,
 POLICY_KEYS = [gk_ns(3), gk_bucket(), gk_cred(), gk_tenant_mirror()]
 
 
-def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7):
+def f_packed(field, values):
+    """A proto3 packed `repeated uint32`: one length-delimited field of varints, omitted when empty."""
+    return b"" if not values else f_bytes(field, b"".join(varint(v) for v in values))
+
+
+def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7, folder_key=b"", lengths=()):
+    """S4.7, shape (B): `folder_key` is field 6 (`bytes`, the object key once) and `lengths` field 7 (packed
+    `repeated uint32 folder_lengths`), each ancestor being folder_key[:length], shortest first."""
     keys = POLICY_KEYS if keys is None else keys
     b = b"" if bucket is None else f_present(5, bucket)
-    return (f_bytes(1, endpoint) + f_varint(2, gen) + f_bytes(3, cred_ref()) + f_repeated(4, keys) + b)
+    return (f_bytes(1, endpoint) + f_varint(2, gen) + f_bytes(3, cred_ref()) + f_repeated(4, keys) + b
+            + f_bytes(6, folder_key) + f_packed(7, list(lengths)))
+
+
+# S4.7: the key `photos/2026/cat.jpg` and the lengths of its candidate ancestors `photos/` and `photos/2026/`.
+FOLDER_KEY = b"photos/2026/cat.jpg"
+FOLDER_LENGTHS = [7, 12]
+assert [FOLDER_KEY[:n] for n in FOLDER_LENGTHS] == [b"photos/", b"photos/2026/"]
+DESCRIPTOR = ident(0x5D)
+# A self-relative descriptor (SEAM-14 §3.14 binary form): revision 1, control SE_SELF_RELATIVE, nothing else. MD never
+# parses it; any 1..=61,440 bytes pass the codec.
+CANONICAL = bytes([1, 0, 0x00, 0x80]) + bytes(16)
+# The caller's SID S-1-5-21-1-2-3-1001 in MS-DTYP binary form: revision 1, 5 sub-authorities, authority 5.
+CALLER_SID = (bytes([1, 5, 0, 0, 0, 0, 0, 5]) + (21).to_bytes(4, "little") + (1).to_bytes(4, "little")
+              + (2).to_bytes(4, "little") + (3).to_bytes(4, "little") + (1001).to_bytes(4, "little"))
+
+
+def folder_answer(state=1, did=DESCRIPTOR, dgen=2, ggen=5, descriptor=None):
+    """FolderAnswer: state 1, descriptor_id 2, descriptor_generation 3, guard_generation 4, descriptor 5 (a message,
+    written when present). An absent folder (state 2) carries nothing else."""
+    d = b"" if descriptor is None else f_present(5, descriptor)
+    return f_varint(1, state) + f_bytes(2, did) + f_varint(3, dgen) + f_varint(4, ggen) + d
+
+
+def folder_absent():
+    return folder_answer(state=2, did=b"", dgen=0, ggen=0)
+
+
+def folder_descriptor(gen=2, canonical=CANONICAL):
+    return f_varint(1, gen) + f_bytes(2, canonical)
+
+
+def caller_mapping(sid=CALLER_SID, row=1, valid_from=1_700_000_000_000, valid_until=0):
+    return f_bytes(1, sid) + f_varint(2, row) + f_varint(3, valid_from) + f_varint(4, valid_until)
 
 
 def guard_answer(k, state, gen):
@@ -240,14 +280,16 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
 
 
 def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
-                        versioning=AUTO):
+                        versioning=AUTO, has_folders=False, folders=(), caller=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
     bytes: those bytes. `ns_owner` (0.18, field 5): None: no field 5; bytes: those bytes.
     `view` (0.25, field 6, required) AUTO: the valid default view; None: no field 6; bytes: that message body.
     `versioning` (S4.6 slice 2, field 7, `optional uint32`) AUTO: 1 (Unversioned) exactly when a bucket context is
-    answered; None: no field 7; int: that value, written even when 0 (explicit presence)."""
+    answered; None: no field 7; int: that value, written even when 0 (explicit presence).
+    S4.7: `has_folders` is field 8 (`bool`, omitted when false), `folders` field 9 (FolderAnswer bodies), `caller`
+    field 10 (a CallerSidMapping body, written when not None)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -263,7 +305,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     if versioning is AUTO:
         versioning = None if bucket_ctx is None else 1
     w = b"" if versioning is None else key(7, 0) + varint(versioning)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w
+    hf = f_varint(8, 1 if has_folders else 0)
+    fs = f_repeated(9, list(folders))
+    c = b"" if caller is None else f_present(10, caller)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -450,6 +495,12 @@ def cases():
         # S4.6 slice 2: field 7, the bucket's versioning (1 Unversioned is every bucket answer above)
         ("policy-state-answer-versioning-enabled", PA, "read-policy-state", "bucket_versioning 2 Enabled (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=2)),
         ("policy-state-answer-versioning-suspended", PA, "read-policy-state", "bucket_versioning 3 Suspended (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=3)),
+        # S4.7: the folder half (request field 6; answer fields 8-10)
+        ("read-policy-state-folders", RP, "-", "a key's two candidate ancestors, shortest first (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS)),
+        ("policy-state-answer-folders", PA, "read-policy-state-folders", "gate open: both present, the nearest with its descriptor, the caller's mapping (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(did=ident(0x5C), dgen=1, ggen=4), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_until=1_900_000_000_000))),
+        ("policy-state-answer-folders-absent", PA, "read-policy-state-folders", "gate open: the shorter absent, the nearest present, no mapping held (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())])),
+        ("policy-state-answer-folders-none-present", PA, "read-policy-state-folders", "gate open: both absent, so no descriptor and no identity read (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()])),
+        ("policy-state-answer-folders-closed", PA, "read-policy-state-folders", "gate closed (folders_ever false): no folder answered for a non-empty request (S4.7)", policy_state_answer(bucket_ctx=bucket_context())),
         # ListBuckets (C2 method 11)
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
         ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
@@ -479,6 +530,40 @@ def cases():
         ("rp-system-mirror", RP, "-", "a kind outside 0x0001-0x0006", read_policy_state(keys=[gk_system_mirror()])),
         ("rp-unknown-kind", RP, "-", "guard kind 0x0000", read_policy_state(keys=[u16(0)])),
         ("rp-bucket-64", RP, "-", "bucket name above 63 bytes", read_policy_state(bucket=b"b" * 64)),
+        # S4.7: one key's chain only, at most 128, under a named bucket
+        ("rp-129-prefixes", RP, "-", "129 folder lengths (S4.7)", read_policy_state(folder_key=b"a/" * 129 + b"k", lengths=range(2, 259, 2))),
+        ("rp-prefix-not-at-separator", RP, "-", "a length not ending at a '/' (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[7, 11])),
+        ("rp-prefixes-duplicate", RP, "-", "a length twice (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[7, 7])),
+        ("rp-prefixes-decreasing", RP, "-", "the lengths longest first (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[12, 7])),
+        ("rp-prefix-empty", RP, "-", "a length of 0, the bucket root (S4.7)", read_policy_state(folder_key=FOLDER_KEY, lengths=[0, 7])),
+        ("rp-prefix-past-key", RP, "-", "a length past the key (S4.7)", read_policy_state(folder_key=b"photos/", lengths=[7, 8])),
+        ("rp-prefix-key-1025", RP, "-", "a folder_key above 1,024 bytes (S4.7)", read_policy_state(folder_key=b"p" * 1024 + b"/", lengths=[1025])),
+        ("rp-prefix-key-not-utf8", RP, "-", "a folder_key that is not UTF-8 (S4.7)", read_policy_state(folder_key=b"\xff/x", lengths=[2])),
+        ("rp-prefix-key-without-lengths", RP, "-", "a folder_key with no length (S4.7)", read_policy_state(folder_key=FOLDER_KEY)),
+        ("rp-prefix-lengths-without-key", RP, "-", "lengths with no folder_key (S4.7)", read_policy_state(lengths=[7])),
+        ("rp-prefixes-no-bucket", RP, "-", "folder lengths with no bucket named (S4.7)", read_policy_state(bucket=None, folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS)),
+        ("pa-folders-behind-closed-gate", PA, "read-policy-state-folders", "folders with bucket_has_folders false (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), folders=[folder_absent(), folder_absent()])),
+        ("pa-folders-without-bucket", PA, "read-policy-state-no-bucket", "bucket_has_folders with no answered bucket (S4.7)", policy_state_answer(has_folders=True)),
+        ("pa-folders-one-of-two", PA, "read-policy-state-folders", "one folder answer for two prefixes (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent()])),
+        ("pa-folders-three-of-two", PA, "read-policy-state-folders", "three folder answers for two prefixes (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent()] * 3)),
+        ("pa-folder-state-0", PA, "read-policy-state-folders", "a folder state 0 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(state=0, did=b"", dgen=0, ggen=0), folder_absent()])),
+        ("pa-folder-state-3", PA, "read-policy-state-folders", "a folder state 3 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(state=3), folder_absent()])),
+        ("pa-folder-descriptor-id-zero", PA, "read-policy-state-folders", "a present folder's descriptor_id all zero (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(did=bytes(16), descriptor=folder_descriptor())])),
+        ("pa-folder-descriptor-id-15", PA, "read-policy-state-folders", "a present folder's descriptor_id of 15 bytes (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(did=DESCRIPTOR[:15], descriptor=folder_descriptor())])),
+        ("pa-folder-guard-generation-0", PA, "read-policy-state-folders", "a present folder at guard generation 0 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(ggen=0, descriptor=folder_descriptor())])),
+        ("pa-folder-absent-with-state", PA, "read-policy-state-folders", "an absent folder carrying a guard generation (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(state=2, did=b"", dgen=0, ggen=4), folder_answer(descriptor=folder_descriptor())])),
+        ("pa-folder-descriptor-not-nearest", PA, "read-policy-state-folders", "the descriptor on a present folder that is not the nearest (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(descriptor=folder_descriptor()), folder_answer(descriptor=folder_descriptor())])),
+        ("pa-folder-nearest-without-descriptor", PA, "read-policy-state-folders", "the nearest present folder without its descriptor (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer()])),
+        ("pa-folder-descriptor-generation", PA, "read-policy-state-folders", "the descriptor at generation 3, the folder naming 2 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor(gen=3))])),
+        ("pa-folder-canonical-empty", PA, "read-policy-state-folders", "an empty canonical descriptor (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor(canonical=b""))])),
+        ("pa-folder-canonical-61441", PA, "read-policy-state-folders", "a canonical descriptor above the 0x41 bound, 61,441 bytes (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor(canonical=bytes(61441)))])),
+        ("pa-caller-without-present-folder", PA, "read-policy-state-folders", "a caller mapping with no present folder (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()], caller=caller_mapping())),
+        ("pa-caller-behind-closed-gate", PA, "read-policy-state-folders", "a caller mapping with bucket_has_folders false (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), caller=caller_mapping())),
+        ("pa-caller-sid-row-0", PA, "read-policy-state-folders", "sid_row 0 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(row=0))),
+        ("pa-caller-sid-row-5", PA, "read-policy-state-folders", "sid_row 5, unknown (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(row=5))),
+        ("pa-caller-sid-not-binary", PA, "read-policy-state-folders", "a SID one byte short (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(sid=CALLER_SID[:-1]))),
+        ("pa-caller-valid-from-0", PA, "read-policy-state-folders", "valid_from_ms 0 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_from=0))),
+        ("pa-caller-until-before-from", PA, "read-policy-state-folders", "valid_until_ms before valid_from_ms (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_until=1))),
         ("pa-state-0", PA, "read-policy-state", "a guard state 0", policy_state_answer(guards=[(gk_ns(3), 0, 11)] + GOOD_ANSWERS[1:])),
         ("pa-state-3", PA, "read-policy-state", "a guard state 3", policy_state_answer(guards=[(gk_ns(3), 3, 11)] + GOOD_ANSWERS[1:])),
         ("pa-present-gen-0", PA, "read-policy-state", "present with generation 0", policy_state_answer(guards=[(gk_ns(3), 1, 0)] + GOOD_ANSWERS[1:])),
