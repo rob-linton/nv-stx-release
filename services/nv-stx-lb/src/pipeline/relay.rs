@@ -219,7 +219,28 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
         rule = e.rule,
         "a relayed S3 operation failed"
     );
+    // D503: a GET lost before storage answered anything keeps that fact (operator-only origin, never rendered), so
+    // `relay_pooled` may run it once more elsewhere
+    if e.lost_before_answer() {
+        return S3Error::new(
+            NvStxError::builder(e.code)
+                .origin(LOST_BEFORE_ANSWER_ORIGIN)
+                .build(),
+        );
+    }
     code(e.code)
+}
+
+/// D503: the origin of the `ERR_TRANSPORT_LOST` a GET answers when its storage session was lost before storage
+/// answered anything of it ([`super::exec::GET_LOST_BEFORE_ANSWER`]). No response renders it; only
+/// [`lost_before_answer`] reads it.
+pub(crate) const LOST_BEFORE_ANSWER_ORIGIN: &str = "nv-stx-lb/relay.lost-before-answer";
+
+/// D503: whether `e` is a GET lost before storage answered anything (nothing reached the client, no answer byte
+/// arrived): the only failure `relay_pooled` runs once more, on another session.
+pub(super) fn lost_before_answer(e: &S3Error) -> bool {
+    e.error().code() == err::ERR_TRANSPORT_LOST
+        && e.error().origin() == Some(LOST_BEFORE_ANSWER_ORIGIN)
 }
 
 /// A refused mint: `ScopeMismatch` is the concealed `403` (SEAM-02 INV-DM-18), anything else an internal error.
@@ -807,18 +828,41 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Some(slot) = &hint
             && let Some(holder) = self.holder_hints.get(slot)
         {
-            match pool.pick_holder(Some(holder)) {
-                Some(exec) => match self.relay(&exec, r, body).await {
-                    Err(e) if e.error().code() == err::ERR_NOT_AVAILABLE => {
-                        tracing::debug!(
-                            "E4: the key's holder hint did not hold; routed by ResolveRead"
-                        );
-                        self.holder_hints.forget(slot);
-                    }
-                    done => return done,
-                },
+            match pool.holder_places(&holder) {
                 // the hinted node is no session of this lb any more
-                None => self.holder_hints.forget(slot),
+                (_, 0) => self.holder_hints.forget(slot),
+                // D503: the hinted node has no live session (it is down, or being re-established): the hint is skipped
+                // and the GET routed by ResolveRead, never sent to a dead session
+                (0, _) => tracing::warn!(
+                    storage.instance = %holder.id,
+                    reason = "the hinted node has no live session",
+                    route_attempt = 1u32,
+                    "D503: a GET's holder hint was skipped; routed by ResolveRead"
+                ),
+                _ => match pool.pick_holder(Some(holder)) {
+                    Some(exec) => match self.relay(&exec, r, body).await {
+                        Err(e) if e.error().code() == err::ERR_NOT_AVAILABLE => {
+                            tracing::debug!(
+                                "E4: the key's holder hint did not hold; routed by ResolveRead"
+                            );
+                            self.holder_hints.forget(slot);
+                        }
+                        // D503: the hinted node's session was lost before storage answered anything of the GET:
+                        // as a hint that did not hold (nothing reached the client, so it may be routed once more)
+                        Err(e) if lost_before_answer(&e) => {
+                            tracing::warn!(
+                                storage.instance = %holder.id,
+                                reason = "transport lost before any answer",
+                                route_attempt = 1u32,
+                                "D503: the holder hint's node was lost; the hint is dropped and the GET routed by \
+                                 ResolveRead"
+                            );
+                            self.holder_hints.forget(slot);
+                        }
+                        done => return done,
+                    },
+                    None => self.holder_hints.forget(slot),
+                },
             }
         }
         let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
@@ -838,7 +882,33 @@ impl<C: MonotonicClock> Pipeline<C> {
             resolved: plan.as_ref(),
             ..r
         };
-        let answered = self.relay(&exec, r, body).await;
+        let answered = match self.relay(&exec, r, body).await {
+            // D503: a GET whose session was lost before storage answered anything runs once more, on another live
+            // session (the plan's holder's, or for a plan with no holder any node's), never twice and never after an
+            // answer byte; with none, the first failure is the answer
+            Err(e) if r.p.op() == S3OperationId::GetObject && lost_before_answer(&e) => {
+                let holder = plan
+                    .as_ref()
+                    .and_then(|p| p.as_ref().ok())
+                    .and_then(plan_holder);
+                match pool.repick_get(holder, &exec) {
+                    Some(again) => {
+                        tracing::warn!(
+                            storage.instance = %exec.peer().storage.instance.id,
+                            retry.instance = %again.peer().storage.instance.id,
+                            holder_named = holder.is_some(),
+                            reason = "transport lost before any answer",
+                            route_attempt = 2u32,
+                            "D503: a GET's session was lost before any answer; it runs once on another live session"
+                        );
+                        drop(exec);
+                        self.relay(&again, r, body).await
+                    }
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
         if let Some((slot, holder)) = seed {
             self.holder_hints.seed_put(slot, holder, &answered);
         }
