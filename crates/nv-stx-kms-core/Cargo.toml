@@ -23,8 +23,11 @@ zeroize   = { workspace = true }
 openraft  = { workspace = true, features = ["storage-v2"] }   # v2 log/state-machine traits are sealed without it
 redb      = { workspace = true }
 tokio     = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
-# locked, non-dumpable secret arena (module secret_memory; SEAM-22 INV-KMS-31): mmap/mlock/madvise, page size, rlimit
-rustix    = { workspace = true, features = ["mm", "param", "process"] }
+# page size (arena sizing) and the memlock rlimit (examples, tests)
+rustix    = { workspace = true, features = ["param", "process"] }
+# the locked, non-dumpable secret arena (SEAM-22 INV-KMS-31; SEAM-15 OD-KEY-07 (b)), re-exported as `secret_memory`
+# and in `custody`; `inherited-fd` for the officer-share descriptor read (INV-KMS-13). L4 -> L1, downward
+nv-stx-secret-mem = { workspace = true, features = ["inherited-fd"] }
 # SEAM-18 §3.2 (CT-TEL-03): SecretSlot (which also holds the recombined ARR) and the Shamir Share implement
 # nv_stx_telemetry::scope::NeverEmit; L4 -> L1, downward
 nv-stx-telemetry = { workspace = true }
@@ -39,6 +42,8 @@ rustls     = { workspace = true }
 # encode a request the strict encoder refuses (prost), so the decoder's refusal is what the test sees
 nv-stx-dcbor = { workspace = true }
 prost        = { workspace = true }
+# the arena's test hooks (dev-dependency only, never a normal edge): the memory scans' address ranges and raw slot reads
+nv-stx-secret-mem = { workspace = true, features = ["inherited-fd", "test-hooks"] }
 
 # WP-M0-16 test tooling (D17; SEAM-01 INV-WS-50: built off card with `xtask dist --example`, never packaged).
 # `test = true` so `cargo test -p nv-stx-kms-core` and `cargo test --workspace` (xtask ci, the build train) run it.
@@ -54,7 +59,7 @@ seams-owned    = ["SEAM-22"]
 seams-consumed = ["SEAM-02", "SEAM-06", "SEAM-11", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-18", "SEAM-20", "SEAM-24"]
 layer          = "engine"
 role           = "library"
-unsafe-policy  = "restricted"
-unsafe-modules = ["secret_memory"]
+unsafe-policy  = "forbid"
+unsafe-modules = []
 targets        = ["card"]
 owner          = "protocol-key"

@@ -2375,7 +2375,7 @@ for case, kw, GETENT in (('default', {{}}, None), ('custom', {{'s3_name': 'objec
     san = subprocess.run(['openssl', 'x509', '-in', os.path.join(pki, 'server.crt'), '-noout', '-ext', 'subjectAltName'],
                          capture_output=True, text=True).stdout
     r.s3load('f.jsonl', 'put', 1 << 20, 1, 1)
-    load = next(a for a in t.calls if a and a[0].endswith('s3-load'))
+    load = next(a for a in map(t1_bed_run.status_unwrapped, t.calls) if a and a[0].endswith('s3-load'))
     seen = []
     r.objcheck = lambda argv: (seen.append(argv), ('red', {{'verdict': 'red', 'reason': 'stub'}}))[1]
     r.s.session['minio'] = {{'parity': 0}}
@@ -2443,7 +2443,7 @@ sudo = [a for a in t.calls if 'sudo' in a]
 t.calls = []
 r.stage_c()
 start = [a[2] for a in t.calls if a[:2] == ['sh', '-c'] and 's3-sink' in a[2]]
-load = [a for a in t.calls if a and a[0].endswith('s3-load')]
+load = [a for a in map(t1_bed_run.status_unwrapped, t.calls) if a and a[0].endswith('s3-load')]
 out['sink'] = {{'ok': ok, 'puts': sorted({{tuple(p) for p in t.puts if p[1].split('.')[0] in ('sink', 'server')}}),
                 'start': start[0] if start else None,
                 'host': load[0][load[0].index('--host') + 1] if load else None,
@@ -3597,6 +3597,11 @@ def world(left, populate_min=5.0, get_min=2.0, overhead_s=0.0):
     R.arm_health = lambda a: R.health.append(a) or True
     R.arm_stop = lambda a: R.stopped.append(a)
     def run(host, argv, timeout=None):
+        # EX-D0-16 (b): s3-load runs under the status wrapper; read the command it wraps. A failed step's client
+        # diagnostics (dmesg, free) are not part of the eviction order this world records
+        argv = m.status_unwrapped(argv)
+        if argv[:2] == ['sh', '-c'] and 'client-diag' in argv[2]:
+            return 0, '', ''
         # Addendum 11 (c): the storage host's eviction and evidence commands, in the order they ran
         if '--mode' not in argv:
             text = ' '.join(argv)

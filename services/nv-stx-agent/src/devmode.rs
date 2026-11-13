@@ -673,6 +673,12 @@ impl DevMode {
         &self.faults
     }
 
+    /// Drops the failpoints the development session `dev_session` armed (`dev.workspace.reset|reseed`, which calls
+    /// it holding [`Self::read`]); the number dropped (always 0 without `dev-failpoints`).
+    pub(crate) fn clear_session_faults(&self, dev_session: [u8; 16]) -> usize {
+        self.faults.clear_session(dev_session)
+    }
+
     /// Per SEAM-17 §3.18.6: a mode transition disarms every armed failpoint. Called under the write lock once the
     /// transition's batch is durable.
     fn disarm_faults(&self, to: ModeState) {
