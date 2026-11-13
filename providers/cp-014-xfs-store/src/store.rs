@@ -1055,8 +1055,18 @@ fn header_for(
     r: &nv_stx_encoded_store::store::RecordWrite<'_>,
 ) -> Result<RecordHeaderV1, PfError> {
     let rep: Representation = r.representation;
+    // SEAM-04 INV-PF-25: q79 C10, a chained body's record carries REQ_CHAINED, derived from its own TLVs (the
+    // codec refuses any disagreement), so a reader that does not know it refuses the record rather than misread it
+    #[cfg(feature = "object-meta")]
+    let required_features = if nv_stx_format::object_meta::chained_tlvs(r.tlvs) {
+        nv_stx_format::record::REQ_CHAINED
+    } else {
+        0
+    };
+    #[cfg(not(feature = "object-meta"))]
+    let required_features = 0;
     Ok(RecordHeaderV1 {
-        required_features: 0,
+        required_features,
         optional_features: 0,
         kind: r.kind,
         representation_version: rep.representation_version,
