@@ -22,7 +22,10 @@
 //!
 //! Not claimed here: SEAM-15 OD-KEY-23 (the AES key schedule aws-lc-rs builds lives in its own heap, outside the locked
 //! arena); the KMS calls block the PUT's ingest thread and the GET's verify worker (one `IssueDekBatch` per up to 256
-//! records, one `UnwrapDeks` per record); multipart and COPY of an encrypted bucket are refused before this module.
+//! records, one `UnwrapDeks` per record). Multipart and COPY of an encrypted bucket never reach this module: the lb
+//! refuses CreateMultipartUpload on an encrypted bucket (`nv-stx-lb` `pipeline/mod.rs`) and every CopyObject and
+//! UploadPartCopy with an encrypted source or destination (`pipeline/copy.rs` `refuse_encrypted`, interim until a
+//! re-seal copy exists), each `ERR_UNSUPPORTED`; storage refuses an UploadPart into one ([`sealer_for`]).
 
 use aws_lc_rs::aead::{AES_256_GCM, LessSafeKey, UnboundKey};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};

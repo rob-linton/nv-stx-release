@@ -3068,9 +3068,8 @@ mod bed_rerun {
 
         /// WP-M0-20 4c slice 2b (SEAM-15 INV-KEY-03), DENY, `provider-cp-011` builds: a configured data-KMS whose
         /// last connect failed refuses the same encrypted-bucket PUT with `ERR_DEPENDENCY_UNAVAILABLE` before
-        /// `Accepted`, nothing written or published; an UploadPart into an encrypted bucket with a live KMS is refused
-        /// `ERR_UNSUPPORTED` (multipart is not served). ALLOW: the same unavailable KMS still serves a raw bucket's PUT
-        /// (no key call on the raw path, INV-KEY-01).
+        /// `Accepted`, nothing written or published (the UploadPart refusal is `cp011::tests`'s `sealer_for` case).
+        /// ALLOW: the same unavailable KMS still serves a raw bucket's PUT (no key call on the raw path, INV-KEY-01).
         #[cfg(feature = "provider-cp-011")]
         #[test]
         fn deny_unavailable_kms_refuses_an_encrypted_bucket_put_and_serves_a_raw_one() {

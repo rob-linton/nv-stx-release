@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_014_xfs_store::store::{XfsStore, XfsStoreConfig};
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
-use nv_stx_errors::err;
+use nv_stx_errors::{err, io};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::record::{TLV_AEAD_PARAMS, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK};
 use nv_stx_identity::decision::DecisionMode;
@@ -32,11 +32,11 @@ use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
 use nv_stx_kms_client::session::{ClientKey, LocalKmsConfig};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, GetRequest, VersionSelector};
-use nv_stx_object_io::pipeline::get::{GetEngine, GetError, Unsupported};
+use nv_stx_object_io::pipeline::get::{GetEngine, GetError, Integrity, Unsupported};
 use nv_stx_object_io::pipeline::publication::{PublishRequest, publish};
 use nv_stx_object_io::pipeline::put::PutSession;
 use nv_stx_object_io::pipeline::read::ReadConfig;
-use nv_stx_object_io::pipeline::seal::{OpenError, RecordOpener};
+use nv_stx_object_io::pipeline::seal::{OpenError, RecordOpener, RecordSealer};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary, RequestContext};
 use nv_stx_types::generation::ExecutionGeneration;
@@ -383,13 +383,179 @@ fn engine(md: Mem, set: &Arc<DriveSet<XfsStore>>) -> GetEngine<Snaps> {
     )
 }
 
+/// How a [`TamperingSealer`] alters a record after the real sealer sealed it, before the store writes it (so the
+/// store's own CRCs cover the altered bytes, as for an attacker who rewrites a record and its checksums).
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+    Ciphertext,
+    WrappedDek,
+    Tag,
+}
+
+/// The real [`Cp011Sealer`], then one [`Tamper`]: the record reaches the GET's opener through the engine with valid
+/// CRCs and a tag that does not verify (or an envelope the KMS refuses).
+struct TamperingSealer {
+    inner: Cp011Sealer,
+    tamper: Tamper,
+}
+
+impl RecordSealer for TamperingSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_errors::NvStxError> {
+        self.inner.seal(header, buf)?;
+        let mut flip = |typ: u16, at: usize| {
+            header.tlvs.iter_mut().find(|t| t.typ == typ).unwrap().value[at] ^= 0x01;
+        };
+        match self.tamper {
+            Tamper::Ciphertext => buf[100] ^= 0x01,
+            Tamper::WrappedDek => flip(TLV_WRAPPED_DEK, 20),
+            Tamper::Tag => flip(TLV_AEAD_PARAMS, 12),
+        }
+        Ok(())
+    }
+}
+
+/// Flips one byte of the only place `window` occurs in the pool's segment files, in place (no CRC rewritten).
+fn flip_on_disk(dir: &Path, window: &[u8]) {
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.metadata().unwrap().is_dir() {
+                files(&e.path(), out);
+            } else {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut all = Vec::new();
+    files(dir, &mut all);
+    let hits: Vec<(PathBuf, usize)> = all
+        .into_iter()
+        .filter_map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            bytes
+                .windows(window.len())
+                .position(|w| w == window)
+                .map(|at| (p, at))
+        })
+        .collect();
+    assert_eq!(hits.len(), 1, "harness: the window is in exactly one file");
+    let (path, at) = &hits[0];
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[*at + 10] ^= 0x01;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Writes `body` as object `key` through a sealed PUT session with `sealer`, and publishes it into `md` under
+/// generation, commit and manifest IDs drawn from `n`; the receipts.
+#[allow(clippy::too_many_arguments, reason = "one PUT's inputs")]
+async fn put_publish(
+    set: &Arc<DriveSet<XfsStore>>,
+    home: nv_stx_encoded_store::store::StoreScope,
+    ctx: &Arc<RequestContext>,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    limits: &EngineLimits,
+    sealer: Box<dyn RecordSealer>,
+    n: u8,
+) -> Vec<nv_stx_encoded_store::receipt::DurabilityReceipt> {
+    let mut req = put_req(body.len() as u64, key);
+    req.generation = nv_stx_types::id::InternalGenerationId::from_bytes([0x11 + n; 16]).unwrap();
+    let mut s = PutSession::begin_sealed(
+        ctx,
+        &**set,
+        home,
+        &req,
+        limits,
+        StagingLeaseId::from_bytes([0x41 + n; 16]).unwrap(),
+        sealer,
+    )
+    .unwrap();
+    let mut rids = Ids(0xC5 + n, 0);
+    for w in body.chunks(100_000) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let sha = *ready.sha256();
+    let commit = CommitId::from_bytes([0x61 + n; 16]).unwrap();
+    let verdict = ready
+        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
+        .unwrap();
+    publish(
+        md,
+        &PublishRequest {
+            retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
+                None,
+            ),
+            tso_ordered: false,
+            ctx,
+            put: &req,
+            verdict: &verdict,
+            commit_id: commit,
+            manifest_id: ManifestId::from_bytes([0x71 + n; 16]).unwrap(),
+            receipts: ready.receipts(),
+            inline: ready.inline(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: 1,
+            placement_generation: 1,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3 + n; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22 + 4 * n; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23 + 4 * n; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24 + 4 * n; 16]).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            writer: None,
+            quota: None,
+            ec: None,
+        },
+    )
+    .await
+    .unwrap();
+    ready.receipts().to_vec()
+}
+
+/// What a GET delivered before it ended: its bytes, and the failure that ended it (at open or mid-stream).
+async fn drain(
+    engine: &GetEngine<Snaps>,
+    ctx: &Arc<RequestContext>,
+    req: &GetRequest,
+    scopes: nv_stx_object_io::pipeline::get::ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
+    let exec = ExecutionGeneration::new(1).unwrap();
+    let mut g = match engine.get(Arc::clone(ctx), req, scopes, exec).await {
+        Ok(g) => g,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let (mut bytes, mut failure) = (Vec::new(), None);
+    while let Some(item) = g.next().await {
+        match item {
+            Ok(v) => bytes.extend_from_slice(v.view()),
+            Err(e) => {
+                assert!(failure.is_none(), "nothing follows a failure");
+                failure = Some(e);
+            }
+        }
+    }
+    (bytes, failure)
+}
+
 /// ALLOW (WP-M0-20 4c slice 2b; SEAM-15 §3.8, SEAM-04 §3.10-§3.11): a PUT of three records to an encrypted bucket,
 /// sealed with DEKs from the real KMS, is stored with the suite's code and its key TLVs and never as plaintext (no
 /// window of the body is in any pool file); published, its GET through the engine with storage's opener returns the
-/// body whole and by a range across a record boundary. DENY: the same object's GET with no opener (a build without
-/// CP-011, or no key provider) is refused as an unsupported representation before any read; and a record read back
-/// from the store does not open, with no byte left, when one input of its open changes: a namespace AAD field, its
-/// KEY_CONTEXT, its WRAPPED_DEK, a ciphertext byte, or a bucket naming another BEP. PRESERVE: the untouched record
+/// body whole and by a range across a record boundary. DENY, through the GET engine (the XO's ask: a tampered sealed
+/// record is an error, never zero-filled bytes): objects whose record was altered after sealing and written with valid
+/// CRCs (a ciphertext byte, the tag, WRAPPED_DEK) reach the real opener and end the GET with `IO_INTEGRITY_FAILURE` and
+/// zero bytes delivered; a ciphertext byte flipped on disk (CRCs not rewritten) ends it at the CRC check, zero bytes. The
+/// same object's GET with no opener is refused as an unsupported representation before any read. And a record read
+/// back from the store does not open, leaving zeros, when one input of its open changes: a namespace AAD field,
+/// KEY_CONTEXT, WRAPPED_DEK, the tag, a ciphertext byte, or a bucket naming another BEP. PRESERVE: the untouched record
 /// opens to its plaintext.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
@@ -417,24 +583,22 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
         record_size: RECORD,
         ..EngineLimits::DEFAULT
     };
+    let md = Mem::default();
     let sealer = Cp011Sealer::new(f.keys.clone(), &ctx, 3).unwrap();
-    let mut s = PutSession::begin_sealed(
+    let receipts = put_publish(
+        &set,
+        home.clone(),
         &ctx,
-        &*set,
-        home,
-        &req,
+        &md,
+        b"sealed-object",
+        &body,
         &limits,
-        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
         Box::new(sealer),
+        0,
     )
-    .unwrap();
-    let mut rids = Ids(0xC5, 0);
-    for w in body.chunks(100_000) {
-        s.write(w, &mut rids).await.unwrap();
-    }
-    let ready = s.finish().unwrap();
-    assert_eq!(ready.receipts().len(), 3);
-    for r in ready.receipts() {
+    .await;
+    assert_eq!(receipts.len(), 3);
+    for r in &receipts {
         assert_eq!(r.representation.encryption, crate::cp011::SUITE);
     }
     // not stored as plaintext: no 64-byte window of any record is in any pool file
@@ -446,50 +610,40 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
             "plaintext at {at} is on disk"
         );
     }
-    let sha = *ready.sha256();
-    let verdict = ready
-        .verdict(
-            CommitId::from_bytes([0x61; 16]).unwrap(),
-            [0x5A; 16],
-            len as u64,
-            &sha,
+    // the tampered objects (one record each, altered after sealing, CRCs valid) and one for the on-disk flip
+    let small = &body[..RECORD as usize];
+    let tampers = [
+        (Tamper::Ciphertext, b"t-ciphertext".as_slice()),
+        (Tamper::Tag, b"t-tag".as_slice()),
+        (Tamper::WrappedDek, b"t-wrapped-dek".as_slice()),
+    ];
+    for (n, (tamper, key)) in (1u8..).zip(tampers) {
+        let inner = Cp011Sealer::new(f.keys.clone(), &ctx, 1).unwrap();
+        put_publish(
+            &set,
+            home.clone(),
+            &ctx,
+            &md,
+            key,
+            small,
+            &limits,
+            Box::new(TamperingSealer { inner, tamper }),
+            n,
         )
-        .unwrap();
-    let md = Mem::default();
-    publish(
+        .await;
+    }
+    let flipped = put_publish(
+        &set,
+        home.clone(),
+        &ctx,
         &md,
-        &PublishRequest {
-            retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
-                None,
-            ),
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
-            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
-            receipts: ready.receipts(),
-            inline: ready.inline(),
-            etag: b"\"e\"".to_vec(),
-            committed_at_ns: 1,
-            placement_generation: 1,
-            chunks: &[],
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            ec: None,
-        },
+        b"t-disk-flip",
+        small,
+        &limits,
+        Box::new(Cp011Sealer::new(f.keys.clone(), &ctx, 1).unwrap()),
+        4,
     )
-    .await
-    .unwrap();
+    .await;
     let rows = md.rows.lock().unwrap().clone();
     let opener = Arc::new(Cp011Opener::new(f.keys.clone()));
     let with_opener = engine(md, &set);
@@ -520,6 +674,70 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
         }
         assert!(got == want, "{r:?}: {} bytes back", got.len());
     }
+    // DENY, through the engine: each tampered record reaches the real opener and the GET fails, no byte delivered
+    let get_key = |key: &[u8]| GetRequest {
+        bucket: req.bucket,
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(key).unwrap(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    for (tamper, key) in tampers {
+        let scopes = read_scopes(&pools, &ctx, CAP).unwrap();
+        let (bytes, failure) = drain(&with_opener, &ctx, &get_key(key), scopes).await;
+        assert!(
+            bytes.is_empty(),
+            "{tamper:?}: {} bytes delivered",
+            bytes.len()
+        );
+        let e = failure.unwrap_or_else(|| panic!("{tamper:?}: the GET did not fail"));
+        assert!(
+            matches!(e, GetError::Integrity(Integrity::Sealed)),
+            "{tamper:?}: {e:?}"
+        );
+        assert_eq!(
+            e.into_error().code(),
+            io::IO_INTEGRITY_FAILURE,
+            "{tamper:?}"
+        );
+    }
+    // DENY, the CRC path: a ciphertext byte flipped in the segment file (no CRC rewritten) fails before the opener
+    let rc = &flipped[0];
+    let rscope = super::store_scope_only(&pools[0], &ctx);
+    let mut raw = vec![0u8; rc.stored_length as usize];
+    let ciphertext = set
+        .read_record(
+            &rscope,
+            ReadRequest {
+                record_id: rc.record_id,
+                security_domain: rc.security_domain,
+                locator: rc.locator,
+                range: None,
+            },
+            &mut raw,
+        )
+        .await
+        .unwrap()
+        .payload
+        .to_vec();
+    flip_on_disk(&root.0, &ciphertext[5000..5064]);
+    let scopes = read_scopes(&pools, &ctx, CAP).unwrap();
+    let (bytes, failure) = drain(&with_opener, &ctx, &get_key(b"t-disk-flip"), scopes).await;
+    assert!(
+        bytes.is_empty(),
+        "disk flip: {} bytes delivered",
+        bytes.len()
+    );
+    let e = failure.expect("disk flip: the GET did not fail");
+    assert!(
+        !matches!(e, GetError::Integrity(Integrity::Sealed)),
+        "disk flip: caught before the opener, got {e:?}"
+    );
+    // the store's block CRCs catch it on the whole read (SEAM-04 §3.17), before the directory CRC and the opener
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::pf::PF_CHECKSUM_MISMATCH,
+        "disk flip"
+    );
     // DENY: no opener, no read (the representation is refused before any byte)
     let without = Mem::default();
     *without.rows.lock().unwrap() = rows;
@@ -535,8 +753,7 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
     );
     assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
     // DENY: one record read back, then opened with one input changed at a time
-    let rc = &ready.receipts()[1];
-    let rscope = super::store_scope_only(&pools[0], &ctx);
+    let rc = &receipts[1];
     let mut raw = vec![0u8; rc.stored_length as usize];
     let rec = set
         .read_record(
