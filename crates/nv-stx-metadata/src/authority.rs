@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
-    RequestContext,
+    AuthzPolicyReadGrant, ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode,
+    OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -283,6 +283,13 @@ pub enum ScopePurpose {
     /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
     /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     NamespaceProfileAdmin = 17,
+    /// (S4.7 S1, WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 2) One authorization evaluation's read-only
+    /// policy read under a kernel-minted [`AuthzPolicyReadGrant`] ([`MetadataScope::for_authz_policy_read`]): range
+    /// reads and point gets of exactly three ranges, the RoleBinding `0x06` rows of the system administrative scope and
+    /// of the target tenant's, and the NamespaceRoleBinding `0x43` rows of the target namespace, each at most
+    /// [`AUTHZ_POLICY_READ_RANGE_CAP`] rows; every write, delete, marker, other family, scope or range is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). 18 is `ClusterSessionRead` (lane nv-stx8's #2275).
+    AuthzPolicyRead = 19,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -801,6 +808,51 @@ impl MetadataScope {
         );
         scope.self_marked = Some(commit);
         scope
+    }
+
+    /// (S4.7 S1) A test `AuthzPolicyRead` scope that no kernel minted, as [`MetadataScope::for_authz_policy_read`]
+    /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_authz_policy_read(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::AuthzPolicyRead,
+            None,
+        )
+    }
+
+    /// (S4.7 S1, WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 2) The read-only `AuthzPolicyRead` scope of
+    /// a kernel-minted [`AuthzPolicyReadGrant`] (consumed: one grant, one evaluation): the grant's target tenant,
+    /// namespace and epoch, no principal (the actor is the grant's storage instance), the grant's deadline (the
+    /// dispatch's own, capped by the kernel), not self-marked (it writes nothing). The store admits under it only reads
+    /// of the three binding ranges ([`ScopePurpose::AuthzPolicyRead`], [`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_authz_policy_read(grant: AuthzPolicyReadGrant) -> Self {
+        let s = grant.scope();
+        Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::AuthzPolicyRead,
+            None,
+        )
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -3849,8 +3901,20 @@ pub struct ScopedRange<R: Record> {
     /// (S4.7) A one-byte lead after the family header: IdentityMapping `0x07`'s `subject_kind`, so a listing reads
     /// one kind's subject rows and never the `0xFF` SID rows of the same family.
     lead_byte: Option<u8>,
+    /// (S4.7 S1) For an administrative family: which of the scope's administrative ranges ([`AdminRange`]).
+    admin: Option<AdminRange>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
+}
+
+/// (S4.7 S1) The administrative range a [`ScopedRange`] of an administrative family reads: the system administrative
+/// scope's rows, or the rows of the scope's own tenant. Never a tenant named by the caller: the tenant is the scope's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminRange {
+    /// `01 20 00 ‖ family`.
+    System,
+    /// `01 20 01 ‖ scope tenant ‖ family`.
+    ScopeTenant,
 }
 
 impl<R: Record> ScopedRange<R> {
@@ -3860,8 +3924,19 @@ impl<R: Record> ScopedRange<R> {
         Self {
             lead: None,
             lead_byte: None,
+            admin: None,
             after: None,
             _record: core::marker::PhantomData,
+        }
+    }
+
+    /// (S4.7 S1) Every row of the administrative family `R` in the scope's administrative range `which`. Only an
+    /// `AuthzPolicyRead` scope builds its bounds ([`Self::bounds`]).
+    #[must_use]
+    pub fn admin(which: AdminRange) -> Self {
+        Self {
+            admin: Some(which),
+            ..Self::family()
         }
     }
 
@@ -3897,14 +3972,30 @@ impl<R: Record> ScopedRange<R> {
     /// is named.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero `Some` lead or a
-    /// resume key outside the range (INV-MD-07: refused, never clamped).
+    /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain (S4.7 S1: an administrative family's range only
+    /// under an `AuthzPolicyRead` scope, with no lead); `MD_KEY_MALFORMED` for an all-zero `Some` lead or a resume key
+    /// outside the range (INV-MD-07: refused, never clamped).
     pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
         // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
-        if R::DOMAIN != DomainClass::Namespace {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
-        let mut p = scope.key(R::FAMILY)?;
+        let mut p = match (R::DOMAIN, self.admin) {
+            (DomainClass::Namespace, None) => scope.key(R::FAMILY)?,
+            // SEAM-03 INV-MD-02: (S4.7 S1, the SEAM-03 owner's ruling item 2) an administrative range only for the
+            // policy-read scope, only the system's or the scope's own tenant's, never with a lead
+            (DomainClass::Administrative, Some(which))
+                if scope.purpose == ScopePurpose::AuthzPolicyRead
+                    && self.lead.is_none()
+                    && self.lead_byte.is_none() =>
+            {
+                let admin = match which {
+                    AdminRange::System => crate::key::AdminScope::System,
+                    AdminRange::ScopeTenant => {
+                        crate::key::AdminScope::Tenant(*scope.ns_header()?.0.as_bytes())
+                    }
+                };
+                KeyBuf::administrative(admin, R::FAMILY)?
+            }
+            _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+        };
         if let Some(lead) = &self.lead {
             // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
             p.id_or_zero(lead.as_ref())?;
@@ -5381,6 +5472,13 @@ pub trait ReadSnapshot: Send {
         }
     }
 }
+
+// S4.7 S1 (WP-D3-07): the role-binding keys, their Record impls and the AuthzPolicyRead range cap
+#[path = "authority_authz.rs"]
+mod authz;
+pub use authz::{
+    AUTHZ_POLICY_READ_RANGE_CAP, AdminBindingScope, NamespaceRoleBindingKey, RoleBindingKey,
+};
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

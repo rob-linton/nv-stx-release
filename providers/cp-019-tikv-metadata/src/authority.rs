@@ -3408,6 +3408,9 @@ impl GuardedTxn for TikvTxn<'_> {
         // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
         // timestamp, never locked
         let b = r.bounds(&self.scope)?;
+        // SEAM-03 INV-MD-08: (S4.7 S1) a policy-read scope reads each of its ranges once, from its start, at most one
+        // row past the cap
+        self.gate.range::<R>(&b.start, limit)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)

@@ -21,6 +21,8 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+/// S4.7 S1 (WP-D3-07): the role bindings one authorization evaluation reads, under the kernel-minted policy-read scope.
+pub mod authz_read;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
 /// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.

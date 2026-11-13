@@ -5465,6 +5465,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // KMS 2e (ii-a1) (SEAM-03 owner's ruling of 13 November 2026): the namespace-profile grant, built only by the
     // kernel's `mint_namespace_profile_grant` (kernel feature `namespace-profile-mint`)
     ("NamespaceProfileGrant", "mint"),
+    // S4.7 S1 (SEAM-03 owner's ruling of 14 November 2026, item 2): the read-only authorization policy grant, built only
+    // by the kernel's `mint_authz_policy_read_grant` (kernel feature `authz-read-mint`)
+    ("AuthzPolicyReadGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,

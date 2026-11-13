@@ -39,18 +39,27 @@
 //! is restricted to its own namespace's NamespaceSecurityProfile `0xC0` rows: point gets, range reads (the reverse scan
 //! for the highest version), and writes only as insert-if-absent (`put_if_revision` expecting absent). Every other
 //! family, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
+//!
+//! (S4.7 S1, WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 2) [`ScopePurpose::AuthzPolicyRead`] reads and
+//! nothing else, of exactly three ranges: the administrative RoleBinding `0x06` rows of the system scope
+//! (`01 20 00 06`), those of the scope's own tenant (`01 20 01 ‖ tenant ‖ 06`), and the NamespaceRoleBinding `0x43` rows
+//! of its own namespace. A point get names exactly one row of those ranges; a range read ([`ScopeGate::range`]) starts
+//! at one of the three prefixes (no resume, so no paging past the cap), asks at most
+//! [`AUTHZ_POLICY_READ_RANGE_CAP`] + 1 rows, and reads each range at most once per transaction. Every put, delete,
+//! marker and unchecked operation, every other family, tenant or namespace, `resolve` and read snapshots are refused.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
-    FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
-    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
+    AUTHZ_POLICY_READ_RANGE_CAP, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB,
+    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
+    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_PLUGIN_BINDING,
+    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
 };
-use crate::key::{DomainClass, ScopeHeader, read_header};
+use crate::key::{AdminScope, DomainClass, KeyBuf, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
+use crate::records::role_binding::{FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING};
 
 /// What a typed operation does to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +85,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::AuthzPolicyRead
     )
 }
 
@@ -96,6 +106,19 @@ pub fn family_admitted(
         return domain == DomainClass::Administrative
             && family == FAMILY_CLUSTER_BOOTSTRAP
             && matches!(op, Get | Put);
+    }
+    if purpose == ScopePurpose::AuthzPolicyRead {
+        // SEAM-03 INV-MD-02: (S4.7 S1, the SEAM-03 owner's ruling item 2) reads only, of the two binding families: no
+        // write, no delete, no other family
+        return matches!(
+            (domain, family, op),
+            (DomainClass::Administrative, FAMILY_ROLE_BINDING, Get | Scan)
+                | (
+                    DomainClass::Namespace,
+                    FAMILY_NAMESPACE_ROLE_BINDING,
+                    Get | Scan
+                )
+        );
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -157,6 +180,9 @@ pub struct ScopeGate {
     /// Whether this transaction wrote (put or deleted) a row the gate admitted: a `FeedDelivery` commit writes its
     /// marker only then.
     wrote: bool,
+    /// `AuthzPolicyRead` (S4.7 S1): the three range prefixes (system `0x06`, own tenant `0x06`, own namespace `0x43`),
+    /// each with whether this transaction has range-read it; empty for every other purpose.
+    authz_ranges: Vec<(Vec<u8>, bool)>,
 }
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
@@ -200,13 +226,73 @@ impl ScopeGate {
             }
             _ => Vec::new(),
         };
+        let authz_ranges = match (scope.purpose(), t, n) {
+            (ScopePurpose::AuthzPolicyRead, Some(t), Some(_)) => {
+                let admin = |a| -> Result<Vec<u8>, MdError> {
+                    Ok(KeyBuf::administrative(a, FAMILY_ROLE_BINDING)?.finish()?)
+                };
+                let mut ns = header.clone();
+                ns.push(FAMILY_NAMESPACE_ROLE_BINDING);
+                vec![
+                    (admin(AdminScope::System)?, false),
+                    (admin(AdminScope::Tenant(*t.as_bytes()))?, false),
+                    (ns, false),
+                ]
+            }
+            _ => Vec::new(),
+        };
         Ok(Self {
             purpose: scope.purpose(),
             header,
             own_cursor,
             cursors: Vec::new(),
             wrote: false,
+            authz_ranges,
         })
+    }
+
+    /// Under `AuthzPolicyRead`: `key` is exactly one row of one of the three ranges, of `family` (a range prefix
+    /// ending in `family`, then one non-zero 16-byte binding ID, nothing after it).
+    fn authz_key(&self, family: u8, key: &[u8]) -> bool {
+        self.authz_ranges.iter().any(|(p, _)| {
+            p.last() == Some(&family)
+                && key.len() == p.len().saturating_add(16)
+                && key.starts_with(p.as_slice())
+                && key
+                    .get(p.len()..)
+                    .is_some_and(|id| id.iter().any(|b| *b != 0))
+        })
+    }
+
+    /// Before a range read of `R` whose bounds start at `start` and which asks for `limit` rows. Every purpose but
+    /// `AuthzPolicyRead` admits it here (its family is [`Self::scan_of`]'s question). Under `AuthzPolicyRead` the read
+    /// must start exactly at one of the three range prefixes of `R`'s family (a resumed page is refused, so nothing is
+    /// read past the cap), ask at most [`AUTHZ_POLICY_READ_RANGE_CAP`] + 1 rows (one over the cap, so the caller can
+    /// tell a full range from an over-full one), and read that range for the first time in this transaction.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside those rules.
+    // SEAM-03 INV-MD-08: (S4.7 S1, the SEAM-03 owner's ruling item 2) a hard cap per range, never paged around
+    pub fn range<R: Record>(&mut self, start: &[u8], limit: u32) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::AuthzPolicyRead {
+            return Ok(());
+        }
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        if limit > AUTHZ_POLICY_READ_RANGE_CAP.saturating_add(1) {
+            return Err(violation());
+        }
+        let Some((_, read)) = self
+            .authz_ranges
+            .iter_mut()
+            .find(|(p, _)| p.as_slice() == start && p.last() == Some(&R::FAMILY))
+        else {
+            return Err(violation());
+        };
+        if *read {
+            return Err(violation());
+        }
+        *read = true;
+        Ok(())
     }
 
     /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
@@ -215,6 +301,15 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        if self.purpose == ScopePurpose::AuthzPolicyRead {
+            // SEAM-03 INV-MD-02: (S4.7 S1) exactly one row of the system's, the own tenant's or the own namespace's
+            // binding range; another tenant's or namespace's row cannot be named
+            return if self.authz_key(family, key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
@@ -277,6 +372,10 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-08: (S4.7 S1) a policy-read scope range-reads only through `range`, which holds the cap
+        if self.purpose == ScopePurpose::AuthzPolicyRead {
+            return Err(violation());
+        }
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
     }
 
@@ -369,7 +468,8 @@ impl ScopeGate {
             ScopePurpose::OutboxScan
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
-            | ScopePurpose::NamespaceProfileAdmin => Err(violation()),
+            | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::AuthzPolicyRead => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -405,3 +505,6 @@ fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules
 #[cfg(test)]
 mod tests;
+// S4.7 S1: the AuthzPolicyRead ranges, keys, cap and read-only rule
+#[cfg(test)]
+mod tests_authz;

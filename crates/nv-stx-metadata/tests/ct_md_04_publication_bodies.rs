@@ -749,6 +749,13 @@ fn schema_ids_match_the_generated_registry() {
             nv_stx_metadata::records::multipart::MULTIPART_PART_SCHEMA_ID,
             "MultipartPart",
         ),
+        // S4.7 S1 (SEAM-03 owner's ruling of 14 November 2026, item 1): the NamespaceRoleBinding body
+        // (role-binding.v1.proto), from its code constant
+        ns(
+            0x43,
+            nv_stx_metadata::records::role_binding::NAMESPACE_ROLE_BINDING_SCHEMA_ID,
+            "NamespaceRoleBinding",
+        ),
         ns(0x45, 0x030B, "S3CredentialById"),
         // WP-D0-11 (e): the outbox bodies (outbox.v1.proto)
         ns(0x70, 0x030F, "OutboxEvent"),
@@ -766,6 +773,14 @@ fn schema_ids_match_the_generated_registry() {
             "JobIdempotencyEntry",
         ),
         ns(0x90, 0x1201, "AuditBatch"),
+        // S4.7 S1: the administrative RoleBinding body (role-binding.v1.proto), from its code constant
+        (
+            "administrative".to_string(),
+            0x06,
+            nv_stx_metadata::records::role_binding::ROLE_BINDING_SCHEMA_ID,
+            1u16,
+            "RoleBinding".to_string(),
+        ),
         // #1284: the deployment-domain GC coordination bodies (deployment-gc.v1.proto)
         dep(0x02, 0x0314, "SafePoint"),
         dep(0x03, 0x0315, "RegistrationEpoch"),

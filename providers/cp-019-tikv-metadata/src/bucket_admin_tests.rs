@@ -167,6 +167,7 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
+    gate: nv_stx_metadata::scope_gate::ScopeGate,
 }
 
 impl MemTxn<'_> {
@@ -245,7 +246,10 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
+        // CP-019's rule: the purpose's family gate and (S4.7 S1) the policy-read range rules, before the store is asked
+        self.gate.scan_of::<R>()?;
         let b = r.bounds(&self.scope)?;
+        self.gate.range::<R>(&b.start, limit)?;
         let rows = self.mem.rows.lock().unwrap().clone();
         rows.range(b.start..b.end)
             .take(usize::try_from(limit).unwrap())
@@ -398,6 +402,7 @@ impl MetadataAuthority for Mem {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
+            gate: nv_stx_metadata::scope_gate::ScopeGate::new(scope)?,
         })
     }
 
