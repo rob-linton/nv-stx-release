@@ -301,6 +301,9 @@ pub(crate) struct BenchAck {
     groups: Grouper,
     /// S6.28 L1: whether [`Grouper`] is used at all (`object_meta_group_publication`; off by default).
     group_publication: std::sync::atomic::AtomicBool,
+    /// q79 slice 3: whether a PutObject of 2..=16 records is held one-sync (`object_meta_one_sync_multi_record`, set at
+    /// start; the process default before that is off).
+    multi_record: std::sync::atomic::AtomicBool,
 }
 
 /// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
@@ -689,6 +692,24 @@ impl BenchAck {
                  transaction (up to 8); off by default until the card and arm64 A/Bs"
             );
         }
+    }
+
+    /// q79 slice 3: turns multi-record one-sync on or off (`object_meta_one_sync_multi_record`, read at start; on by
+    /// default since slice 4); one WARN when on.
+    pub(crate) fn set_multi_record(&self, on: bool) {
+        self.multi_record.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY,
+                "q79: a PutObject of 2 to 16 records is answered one-sync, its last record carrying the OBJECT_META v5 \
+                 once every earlier record is durable; the start's replay checks each earlier record's SHA-256"
+            );
+        }
+    }
+
+    /// q79 slice 3: whether the start turned multi-record one-sync on (with one-sync itself).
+    pub(crate) fn multi_record(&self) -> bool {
+        self.one_sync() && self.multi_record.load(Ordering::Relaxed)
     }
 }
 
@@ -2679,6 +2700,7 @@ fn commit_part_job(
         ..staged.clone()
     };
     let req = PartCommitRequest {
+        leaves: &[],
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,
