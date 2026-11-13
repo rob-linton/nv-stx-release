@@ -120,3 +120,20 @@ message        = "The quota reservation was released before the commit."
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-21 §6.1 row 12 (holder fenced or reservation released before commit; abandon); SEAM-20 §3.6 ADM row"
+
+# WP-D3-19 task 2 (tenant and namespace /limits): the code a PATCH raises when a value exceeds its parent's ceiling,
+# at its §6.1 table position. Kind and retry are §6.1's management and retry columns (409 parent_limit_exceeded,
+# `no`); management only, so no `s3` field.
+
+[[code]]
+name           = "ADM_PARENT_LIMIT"
+ordinal        = 3
+kind           = "parent_limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "adm.parent_limit"
+message        = "The limit exceeds the ceiling of its parent scope."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (ADMIN §6 L208); SEAM-21 §6.1 row 3, §3.5 \"PATCH validation\" (a value above the effective parent ceiling; INV-ADM-18); SEAM-20 §3.6 ADM row"
