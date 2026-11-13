@@ -20,8 +20,7 @@ fn session() -> ClusterSessionRecord {
         aal: 1,
         factors: 1,
         auth_time_ms: T0,
-        credential_generation: 3,
-        policy_generation: 7,
+        principal_state_generation: 3,
         access_hash: HASH.to_vec(),
         access_expires_at_ms: T0 + 15 * 60_000,
         refresh_hash: vec![0xB6; 32],
@@ -54,8 +53,7 @@ fn principal() -> PrincipalRecord {
         kind: 1,
         home_tenant_id: TENANT.to_vec(),
         state: PRINCIPAL_ACTIVE,
-        credential_generation: 3,
-        policy_generation: 7,
+        state_generation: 3,
     }
 }
 
@@ -114,7 +112,7 @@ fn a_malformed_session_is_refused() {
         |r| r.idle_expires_at_ms = r.absolute_expires_at_ms + 1,
         |r| r.access_expires_at_ms = T0,
         |r| r.provider_generation = 1,
-        |r| r.credential_generation = 0,
+        |r| r.principal_state_generation = 0,
     ];
     for (i, f) in edits.iter().enumerate() {
         let mut r = session();
@@ -134,7 +132,8 @@ fn a_malformed_session_is_refused() {
     assert!(decode_body::<ClusterSessionRecord>(&extra).is_err());
 }
 
-/// DENY: an index of another kind or a short hash, and a principal of an unknown kind or state, are malformed.
+/// DENY: an index of another kind or a short hash, and a principal of an unknown kind, an unknown state (0, 4) or state
+/// generation 0, are malformed. PRESERVE: the three SEAM-14 §3.3 states (Active, Suspended, Deleted) are well formed.
 #[test]
 fn a_malformed_index_or_principal_is_refused() {
     let mut i = index();
@@ -145,14 +144,24 @@ fn a_malformed_index_or_principal_is_refused() {
     assert!(encode_body(&i).is_err());
     for f in [
         (|p: &mut PrincipalRecord| p.kind = 7) as fn(&mut PrincipalRecord),
-        |p| p.state = 3,
-        |p| p.credential_generation = 0,
+        |p| p.state = 0,
+        |p| p.state = 4,
+        |p| p.state_generation = 0,
         |p| p.home_tenant_id = vec![1; 15],
     ] {
         let mut p = principal();
         f(&mut p);
         assert!(encode_body(&p).is_err());
     }
+    for state in [PRINCIPAL_ACTIVE, PRINCIPAL_SUSPENDED, PRINCIPAL_DELETED] {
+        let mut p = principal();
+        p.state = state;
+        assert!(encode_body(&p).is_ok(), "state {state}");
+    }
+    // R4: the reserved principal.v1 fields (6..=10) are unknown to this v1 reader and refused, never stripped
+    let mut extra = encode_body(&principal()).unwrap();
+    extra.extend_from_slice(&[0x32, 0x01, 0x61]);
+    assert!(decode_body::<PrincipalRecord>(&extra).is_err());
 }
 
 /// DENY (nv-stx5's conditions 1 and 4): each break in the chain is a mismatch: an index of another hash or kind, a
@@ -211,10 +220,23 @@ fn every_break_in_the_chain_is_a_mismatch() {
         ck(1, &HASH, &i, &SID, &s, Some(&TENANT), &p2),
         Err(ChainMismatch::Principal)
     );
+    // nv-stx7's SEAM-14 ruling: a Suspended or Deleted principal, and an Active one at another state generation than
+    // the session was issued at (suspended and reactivated since), end the session
+    for state in [PRINCIPAL_SUSPENDED, PRINCIPAL_DELETED] {
+        let mut p2 = principal();
+        p2.state = state;
+        assert_eq!(
+            ck(1, &HASH, &i, &SID, &s, Some(&TENANT), &p2),
+            Err(ChainMismatch::Principal),
+            "state {state}"
+        );
+    }
     let mut p2 = principal();
-    p2.state = PRINCIPAL_DISABLED;
+    p2.state_generation = 5;
     assert_eq!(
         ck(1, &HASH, &i, &SID, &s, Some(&TENANT), &p2),
         Err(ChainMismatch::Principal)
     );
+    // PRESERVE: Active at the issue generation passes
+    assert_eq!(ck(1, &HASH, &i, &SID, &s, Some(&TENANT), &p), Ok(()));
 }

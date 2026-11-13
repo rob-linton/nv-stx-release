@@ -30,9 +30,12 @@ message ClusterSessionRecord {
   uint32 aal = 8;                    // assurance level 1..=3
   uint32 factors = 9;                // SEAM-14 §3.6 FactorSet bits, <= 0xFFFF
   uint64 auth_time_ms = 10;          // Unix ms on trusted time, > 0
-  uint64 credential_generation = 11; // the principal's credential generation at issue, >= 1 (compared with 0x04 at use)
-  uint64 policy_generation = 12;     // the principal's role/policy generation at issue (compared with 0x04 at use)
-  bytes access_hash = 13;            // 32 B SHA-256 of the current access token text
+  uint64 principal_state_generation = 11; // the Principal 0x04 row's state_generation at issue, >= 1; compared with
+                                     // that row at use. A cluster session is its own credential: its revocation is
+                                     // this row's state, never a principal credential generation
+  // 12 was policy_generation: role and policy currency is the route's Tenant(t)/System guard, never the session's
+  reserved 12;
+  bytes access_hash = 13;           // 32 B SHA-256 of the current access token text
   uint64 access_expires_at_ms = 14;  // Unix ms, > auth_time_ms, <= absolute_expires_at_ms
   bytes refresh_hash = 15;           // empty, or 32 B SHA-256 of the current refresh token text
   uint32 refresh_seq = 16;           // rotations so far
@@ -60,14 +63,16 @@ message CredentialHashIndexRecord {
   bytes principal_id = 4;            // 16 B non-zero: equal to the indexed Session row's principal_id
 }
 
-// Principal `0x04` body, AdminScope of the principal's home, keyed `(principal_id:id128)`: a minimal v1 holding what the
-// SEAM-14 §3.7 per-use standing check reads (kind, home, state, generations). Later versions add fields at new numbers.
-// `schema_id` 0x0331.
+// Principal `0x04` body, AdminScope of the principal's home, keyed `(principal_id:id128)`: SEAM-14 §3.3 principal.v1
+// (minimal subset), what the SEAM-14 §3.7 per-use standing check reads. `schema_id` 0x0331.
 message PrincipalRecord {
   bytes principal_id = 1;            // 16 B PrincipalId, non-zero; equal to the key's
   uint32 kind = 2;                   // SEAM-02 PrincipalKind code 1..=6
-  bytes home_tenant_id = 3;          // empty = system, else 16 B non-zero TenantId; equal to the key's scope
-  uint32 state = 4;                  // 1 active, 2 disabled; any other value is malformed
-  uint64 credential_generation = 5;  // >= 1, bumped on reset, revocation and disable
-  uint64 policy_generation = 6;      // bumped on a privilege change
+  bytes home_tenant_id = 3;          // empty = System, else 16 B non-zero TenantId; equal to the key's scope
+  uint32 state = 4;                  // 1 Active, 2 Suspended, 3 Deleted (tombstone); any other value is malformed
+  uint64 state_generation = 5;       // PrincipalStateGeneration, non-zero: the Principal(p) guard of SEAM-14 §3.12,
+                                     // bumped on every state change
+  // the rest of principal.v1, at these numbers when written: login_name 6, display_name 7, created_by 8,
+  // created_at_ms 9, revision 10
+  reserved 6 to 10;
 }

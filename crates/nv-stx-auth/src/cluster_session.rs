@@ -18,9 +18,17 @@
 //!    Else `AUZ_TOKEN_INVALID`.
 //! 5. Access, idle and absolute deadlines are all after now (`AUZ_TOKEN_EXPIRED`), on the one trusted reading.
 //! 6. The session is active (`AUZ_SESSION_REVOKED`, `AUZ_TOKEN_EXPIRED`) and the principal (admin `0x04`, named by the
-//!    session row, never the caller) is present, active and at the record's generations (SEAM-14 §3.7 L704). Any
-//!    failure there answers `AUZ_TOKEN_INVALID`, like every other miss (nv-stx5's SEAM-03 ruling, 13 November 2026),
-//!    so the answer never tells that the principal exists.
+//!    session row, never the caller) is present, Active and at the `state_generation` the session was issued at
+//!    (SEAM-14 §3.7 L704; nv-stx7's ruling of 13 November 2026). Any failure there answers `AUZ_TOKEN_INVALID`, like
+//!    every other miss (nv-stx5's SEAM-03 ruling, 13 November 2026), so the answer never tells that the principal
+//!    exists.
+//!
+//! **Cluster types, not the node's.** A cluster session is its own credential (its revocation is the `0x28` row's
+//! state) and carries no role/policy generation (role and policy currency is the route's guard). The node
+//! [`crate::session::SessionRecord`] requires a credential generation, a policy generation, a boot ID, `last_used_ms`
+//! and a revision, none of which a cluster session has; so the cluster path uses its own [`ClusterSessionView`],
+//! [`ClusterStanding`] and [`VerifiedClusterSession`] instead of filling them with invented values (nv-stx7's
+//! amendment, 13 November 2026).
 //!
 //! A record whose deadlines exceed §3.7's cluster maxima (idle 4 h, absolute 24 h, access 60 min) is malformed and
 //! refused, never clamped (nv-stx7's SEAM-14 ruling).
@@ -32,16 +40,17 @@
 //!
 //! Nothing here logs; the caller logs without the token or its hash (both are credentials: the hash is an index key).
 
-use nv_stx_types::id::ClusterId;
+use core::fmt;
+
+use nv_stx_types::generation::PrincipalStateGeneration;
+use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::AuthError;
 use crate::local::StoreError;
 use crate::realm::Audience;
 use crate::s3cred::Clock;
-use crate::session::{
-    PrincipalStanding, Restriction, SessionRecord, SessionState, VerifiedSession,
-};
+use crate::session::{Assurance, Restriction, SessionState};
 use crate::token::{self, TokenHash, TokenKind};
 
 const MINUTE_MS: u64 = 60_000;
@@ -54,14 +63,87 @@ pub const MAX_CLUSTER_IDLE_MS: u64 = 4 * HOUR_MS;
 /// The longest access-token life: §3.7's access bound, 60 min.
 pub const MAX_CLUSTER_ACCESS_MS: u64 = 60 * MINUTE_MS;
 
-/// What a cluster session lookup found for one access-token hash: the session record and its principal's current
-/// standing (`None`: the principal is absent or inactive).
+/// The fields of one `0x28` cluster Session row the verifier reads (SEAM-14 §3.7), as CP-019 decoded them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClusterSessionView {
+    /// The session (its own credential).
+    pub session_id: CredentialId,
+    /// Its principal.
+    pub principal_id: PrincipalId,
+    /// The issuing authority: a cluster.
+    pub authority: AuthorityScope,
+    /// The one audience: `ClusterMgmt(cluster)`.
+    pub audience: Audience,
+    /// The assurance reached.
+    pub assurance: Assurance,
+    /// When the principal authenticated (Unix ms, trusted time).
+    pub auth_time_ms: u64,
+    /// The Principal `0x04` row's `state_generation` at issue.
+    pub principal_state_generation: PrincipalStateGeneration,
+    /// SHA-256 of the current access token.
+    pub access_hash: TokenHash,
+    /// When the current access token expires.
+    pub access_expires_at_ms: u64,
+    /// Idle deadline, set by the issuer's refresh.
+    pub idle_expires_at_ms: u64,
+    /// Absolute deadline.
+    pub absolute_expires_at_ms: u64,
+    /// State.
+    pub state: SessionState,
+    /// The restriction fixed at issue.
+    pub restriction: Restriction,
+}
+
+impl fmt::Debug for ClusterSessionView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: no token hash in a log
+        f.debug_struct("ClusterSessionView")
+            .field("session_id", &self.session_id)
+            .field("principal_id", &self.principal_id)
+            .field("audience", &self.audience)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The principal's current standing as the `0x04` row holds it, present only while the row is Active (SEAM-14 §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterStanding {
+    /// The row's `state_generation` (the `Principal(p)` guard), bumped on every state change.
+    pub state_generation: PrincipalStateGeneration,
+}
+
+/// What a cluster session lookup found for one access-token hash: the session and its principal's current standing
+/// (`None`: the principal is absent, Suspended or Deleted).
 #[derive(Clone, Debug)]
 pub struct ResolvedSession {
-    /// The `0x28` Session record the `0x29` index named.
-    pub record: SessionRecord,
-    /// The principal's current generations, or `None` when it is absent or not active.
-    pub standing: Option<PrincipalStanding>,
+    /// The `0x28` Session row the `0x29` index named.
+    pub record: ClusterSessionView,
+    /// The principal's standing, or `None` when it is absent or not Active.
+    pub standing: Option<ClusterStanding>,
+}
+
+/// A verified cluster session: what a route may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedClusterSession {
+    /// The session.
+    pub session_id: CredentialId,
+    /// Its principal.
+    pub principal_id: PrincipalId,
+    /// Its audience: `ClusterMgmt(cluster)`.
+    pub audience: Audience,
+    /// Its assurance.
+    pub assurance: Assurance,
+    /// The principal state generation it was checked against.
+    pub principal_state_generation: PrincipalStateGeneration,
+    /// When the access token expires.
+    pub access_expires_at_ms: u64,
+    /// The session's restriction (always `None` today: a restricted cluster row is refused).
+    pub restriction: Restriction,
+    /// When the principal authenticated.
+    pub auth_time_ms: u64,
+    /// The session's absolute deadline.
+    pub absolute_expires_at_ms: u64,
 }
 
 /// One lookup by access-token hash: `Ok(None)` when no session is indexed under it (every miss answers alike), `Err`
@@ -75,7 +157,7 @@ pub type ResolveFn<'a> =
 /// The idle and access windows are measured from `now`, never from `last_used_ms`: nothing in this slice advances that
 /// field, so it is never read as fresh (nv-stx5's ruling). Whatever refresh set them, a granted idle deadline is at most
 /// 4 h and an access deadline at most 60 min after a moment at or before `now`, so one further ahead is malformed.
-fn within_bounds(rec: &SessionRecord, now: u64) -> bool {
+fn within_bounds(rec: &ClusterSessionView, now: u64) -> bool {
     let start = rec.auth_time_ms;
     rec.absolute_expires_at_ms > start
         && rec.absolute_expires_at_ms - start <= MAX_CLUSTER_ABSOLUTE_MS
@@ -95,7 +177,7 @@ pub fn verify_cluster_access(
     presented: &str,
     clock: &dyn Clock,
     resolve: ResolveFn<'_>,
-) -> Result<VerifiedSession, AuthError> {
+) -> Result<VerifiedClusterSession, AuthError> {
     let h = token::parse(TokenKind::Access, presented)?;
     // SEAM-14 OD-AUZ-05: cluster expiry needs trusted time, never the local wall clock; checked before the lookup, so
     // an untrusted clock answers every token alike (§3.8 placement rule). This is the one reading; TrustedClock
@@ -126,21 +208,19 @@ pub fn verify_cluster_access(
         SessionState::Revoked { .. } => return Err(AuthError::SessionRevoked),
         SessionState::Expired => return Err(AuthError::TokenExpired),
     }
-    // SEAM-14 §3.7 L704: the principal's current state at every use. SEAM-03 INV-MD-05 (nv-stx5's ruling): an absent,
-    // foreign or inactive principal, or one whose generations moved, answers exactly like an unknown token, so the
-    // answer never tells that the principal still exists
+    // SEAM-03 INV-MD-05: (SEAM-14 §3.7 L704, the principal's current state at every use; nv-stx5's ruling) an absent,
+    // foreign, Suspended or Deleted principal, or one whose state generation moved since issue (nv-stx7's ruling),
+    // answers exactly like an unknown token, so the answer never tells that the principal still exists
     match found.standing {
-        Some(s)
-            if s.credential_generation == rec.session_generation
-                && s.policy_generation == rec.policy_generation => {}
+        Some(s) if s.state_generation == rec.principal_state_generation => {}
         _ => return Err(AuthError::TokenInvalid),
     }
-    Ok(VerifiedSession {
+    Ok(VerifiedClusterSession {
         session_id: rec.session_id,
         principal_id: rec.principal_id,
         audience: rec.audience,
         assurance: rec.assurance,
-        policy_generation: rec.policy_generation,
+        principal_state_generation: rec.principal_state_generation,
         access_expires_at_ms: rec.access_expires_at_ms,
         restriction: rec.restriction,
         auth_time_ms: rec.auth_time_ms,

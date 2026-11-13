@@ -4,8 +4,8 @@
 //! - [`ClusterSessionRecord`], Session `0x28` (`schema_id` 0x032F), AdminScope System, keyed `(session_id)`.
 //! - [`CredentialHashIndexRecord`], CredentialHashIndex `0x29` (0x0330), AdminScope System, keyed
 //!   `(credential_kind, token_hash)`.
-//! - [`PrincipalRecord`], Principal `0x04` (0x0331), under the principal's home scope, keyed `(principal_id)`; a minimal
-//!   v1 holding what the per-use standing check reads.
+//! - [`PrincipalRecord`], Principal `0x04` (0x0331), under the principal's home scope, keyed `(principal_id)`: SEAM-14
+//!   §3.3 principal.v1 (minimal subset: id, kind, home, state, state generation), what the per-use standing check reads.
 //!
 //! Layout (nv-stx5's SEAM-03 ruling, 13 November 2026): the session and its index both live at AdminScope System, so a
 //! write transaction carries one scope (§3.3); the session's home scope is a value field, checked against the Principal
@@ -41,10 +41,12 @@ pub const STATE_ACTIVE: u32 = 1;
 pub const STATE_REVOKED: u32 = 2;
 /// Session state `expired`.
 pub const STATE_EXPIRED: u32 = 3;
-/// Principal state `active`.
+/// Principal state `Active` (SEAM-14 §3.3 principal.v1).
 pub const PRINCIPAL_ACTIVE: u32 = 1;
-/// Principal state `disabled`.
-pub const PRINCIPAL_DISABLED: u32 = 2;
+/// Principal state `Suspended`.
+pub const PRINCIPAL_SUSPENDED: u32 = 2;
+/// Principal state `Deleted` (a tombstone).
+pub const PRINCIPAL_DELETED: u32 = 3;
 
 /// A group a claim rule mapped.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -90,12 +92,10 @@ pub struct ClusterSessionRecord {
     /// Unix ms, > 0.
     #[prost(uint64, tag = "10")]
     pub auth_time_ms: u64,
-    /// >= 1.
+    /// The Principal `0x04` row's `state_generation` at issue, >= 1 (a cluster session is its own credential; 12 is
+    /// reserved: role and policy currency is the route's guard, never the session's).
     #[prost(uint64, tag = "11")]
-    pub credential_generation: u64,
-    /// The policy generation at issue.
-    #[prost(uint64, tag = "12")]
-    pub policy_generation: u64,
+    pub principal_state_generation: u64,
     /// 32 B SHA-256.
     #[prost(bytes = "vec", tag = "13")]
     pub access_hash: Vec<u8>,
@@ -148,7 +148,8 @@ pub struct CredentialHashIndexRecord {
     pub principal_id: Vec<u8>,
 }
 
-/// Principal `0x04` body (minimal v1).
+/// Principal `0x04` body: SEAM-14 §3.3 principal.v1 (minimal subset). Fields 6-10 are reserved for `login_name`,
+/// `display_name`, `created_by`, `created_at_ms` and `revision`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct PrincipalRecord {
     /// 16 B PrincipalId.
@@ -157,18 +158,15 @@ pub struct PrincipalRecord {
     /// SEAM-02 PrincipalKind code 1..=6.
     #[prost(uint32, tag = "2")]
     pub kind: u32,
-    /// Empty = system, else a 16 B TenantId.
+    /// Empty = System, else a 16 B TenantId.
     #[prost(bytes = "vec", tag = "3")]
     pub home_tenant_id: Vec<u8>,
-    /// 1 active, 2 disabled.
+    /// 1 Active, 2 Suspended, 3 Deleted.
     #[prost(uint32, tag = "4")]
     pub state: u32,
-    /// >= 1.
+    /// PrincipalStateGeneration, non-zero: the `Principal(p)` guard of SEAM-14 §3.12, bumped on every state change.
     #[prost(uint64, tag = "5")]
-    pub credential_generation: u64,
-    /// The role/policy generation.
-    #[prost(uint64, tag = "6")]
-    pub policy_generation: u64,
+    pub state_generation: u64,
 }
 
 fn hash32(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
@@ -191,7 +189,7 @@ impl Body for ClusterSessionRecord {
             "session principal_id is not a 16-byte non-zero id",
         )?;
         opt_id(&self.home_tenant_id, "session home_tenant_id is malformed")?;
-        // SEAM-03 INV-MD-05 (nv-stx5's ruling): a cluster session's authority is a cluster; nothing else is representable
+        // SEAM-03 INV-MD-05: (nv-stx5's ruling) a cluster session's authority is a cluster; nothing else is representable
         id(
             &self.cluster_id,
             "session cluster_id is not a 16-byte non-zero id",
@@ -212,8 +210,10 @@ impl Body for ClusterSessionRecord {
         if !(1..=3).contains(&self.aal) || self.factors > u32::from(u16::MAX) {
             return Err(bad("session assurance is malformed"));
         }
-        if self.auth_time_ms == 0 || self.credential_generation == 0 {
-            return Err(bad("session auth_time_ms or credential_generation is 0"));
+        if self.auth_time_ms == 0 || self.principal_state_generation == 0 {
+            return Err(bad(
+                "session auth_time_ms or principal_state_generation is 0",
+            ));
         }
         hash32(&self.access_hash, "session access_hash is not 32 bytes")?;
         if !self.refresh_hash.is_empty() {
@@ -294,11 +294,14 @@ impl Body for PrincipalRecord {
             &self.home_tenant_id,
             "principal home_tenant_id is malformed",
         )?;
-        if !matches!(self.state, PRINCIPAL_ACTIVE | PRINCIPAL_DISABLED) {
+        if !matches!(
+            self.state,
+            PRINCIPAL_ACTIVE | PRINCIPAL_SUSPENDED | PRINCIPAL_DELETED
+        ) {
             return Err(bad("principal state is malformed"));
         }
-        if self.credential_generation == 0 {
-            return Err(bad("principal credential_generation is 0"));
+        if self.state_generation == 0 {
+            return Err(bad("principal state_generation is 0"));
         }
         Ok(())
     }
@@ -312,15 +315,17 @@ pub enum ChainMismatch {
     Index,
     /// The session row's key, hash or principal differs from the index's.
     Session,
-    /// The principal row is under another home, another principal, or not active.
+    /// The principal row is under another home, another principal, not Active, or at another state generation than
+    /// the session was issued at.
     Principal,
 }
 
 /// The §3.5 owner check across the three rows a cluster session check reads (nv-stx5's ruling, conditions 1 and 4):
 /// the index's `token_hash` and kind equal its key's; its `credential_id` and `token_hash` equal the session row's key
 /// and `access_hash`; the session's `principal_id` equals the index's; the principal row (read under the session's
-/// `home_tenant_id`, `principal_home_scope`) names that principal, that home and is active. Generations are compared
-/// by the verifier (SEAM-14 §3.7), not here.
+/// `home_tenant_id`, `principal_home_scope`) names that principal and that home, is Active, and is at the
+/// `state_generation` the session was issued at (nv-stx7's SEAM-14 ruling of 13 November 2026: a suspend and reactivate
+/// since issue ends the session). The session's own windows and state are the verifier's (SEAM-14 §3.7).
 ///
 /// # Errors
 /// The first [`ChainMismatch`].
@@ -348,6 +353,7 @@ pub fn check_session_chain(
         || principal.home_tenant_id.as_slice() != home
         || principal.principal_id != session.principal_id
         || principal.state != PRINCIPAL_ACTIVE
+        || principal.state_generation != session.principal_state_generation
     {
         return Err(ChainMismatch::Principal);
     }

@@ -7,8 +7,7 @@
 
 use std::cell::Cell;
 
-use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{ClusterId, CredentialId, NodeId, PrincipalId, RealmId};
+use nv_stx_types::id::{ClusterId, CredentialId, NodeId, PrincipalId};
 
 use super::*;
 use crate::session::{Assurance, RevokeReason};
@@ -21,8 +20,8 @@ fn cluster(b: u8) -> ClusterId {
     ClusterId::from_bytes([b; 16]).unwrap()
 }
 
-fn cgen(n: u64) -> CredentialGeneration {
-    CredentialGeneration::new(n).unwrap()
+fn sgen(n: u64) -> PrincipalStateGeneration {
+    PrincipalStateGeneration::new(n).unwrap()
 }
 
 /// Trusted time at a fixed reading, or none.
@@ -34,39 +33,29 @@ impl Clock for At {
 }
 
 /// An active cluster-9 session for `tok`, issued at T0 with the §3.7 defaults (access 15 min, idle 60 min, absolute
-/// 12 h), principal at credential generation 3 and policy generation 7.
-fn record(tok: &IssuedToken) -> SessionRecord {
-    SessionRecord {
+/// 12 h), its principal at state generation 3 when it was issued.
+fn record(tok: &IssuedToken) -> ClusterSessionView {
+    ClusterSessionView {
         session_id: CredentialId::from_bytes([0x51; 16]).unwrap(),
         principal_id: PrincipalId::from_bytes([0xa1; 16]).unwrap(),
         authority: AuthorityScope::Cluster(cluster(9)),
         audience: Audience::ClusterMgmt(cluster(9)),
-        realm: RealmId::from_bytes([0x71; 16]).unwrap(),
-        provider: None,
         assurance: Assurance::new(1, 0).unwrap(),
         auth_time_ms: T0,
-        mapped_groups: vec![],
-        session_generation: cgen(3),
-        policy_generation: 7,
+        principal_state_generation: sgen(3),
         access_hash: tok.hash(),
         access_expires_at_ms: T0 + 15 * MINUTE_MS,
-        refresh_hash: None,
-        refresh_seq: 0,
-        prior_refresh: vec![],
         idle_expires_at_ms: T0 + 60 * MINUTE_MS,
         absolute_expires_at_ms: T0 + 12 * HOUR_MS,
-        last_used_ms: T0,
-        boot_id: [0; 16],
-        rev: 1,
         state: SessionState::Active,
         restriction: Restriction::None,
     }
 }
 
-fn standing() -> Option<PrincipalStanding> {
-    Some(PrincipalStanding {
-        credential_generation: cgen(3),
-        policy_generation: 7,
+/// The principal's `0x04` row Active at state generation 3.
+fn standing() -> Option<ClusterStanding> {
+    Some(ClusterStanding {
+        state_generation: sgen(3),
     })
 }
 
@@ -77,7 +66,7 @@ fn verify(
     now: Option<u64>,
     found: Result<Option<ResolvedSession>, StoreError>,
     cluster: ClusterId,
-) -> (Result<VerifiedSession, AuthError>, u32) {
+) -> (Result<VerifiedClusterSession, AuthError>, u32) {
     let calls = Cell::new(0);
     let mut answer = Some(found);
     let mut resolve = |_: &TokenHash| {
@@ -88,7 +77,7 @@ fn verify(
     (r, calls.get())
 }
 
-fn ok(rec: SessionRecord) -> Result<Option<ResolvedSession>, StoreError> {
+fn ok(rec: ClusterSessionView) -> Result<Option<ResolvedSession>, StoreError> {
     Ok(Some(ResolvedSession {
         record: rec,
         standing: standing(),
@@ -150,7 +139,6 @@ fn deny_expired_access_idle_and_absolute() {
     // absolute: a session refreshed near its end, idle and access ahead of now, absolute reached
     let mut rec = record(&tok);
     let end = T0 + 12 * HOUR_MS;
-    rec.last_used_ms = end - 10 * MINUTE_MS;
     rec.access_expires_at_ms = end;
     rec.idle_expires_at_ms = end;
     let (r, _) = verify(tok.text(), Some(end), ok(rec.clone()), cluster(9));
@@ -172,7 +160,7 @@ fn deny_wrong_audience_cluster_authority_or_hash() {
     let (r, _) = verify(tok.text(), Some(NOW), ok(record(&tok)), cluster(8));
     assert_eq!(r.unwrap_err(), AuthError::TokenInvalid);
     let node = NodeId::from_bytes([0x31; 16]).unwrap();
-    let edits: [fn(&mut SessionRecord, NodeId); 4] = [
+    let edits: [fn(&mut ClusterSessionView, NodeId); 4] = [
         |r, n| r.audience = Audience::NodeMgmt(n),
         |r, n| r.audience = Audience::Recovery(n),
         |r, n| r.authority = AuthorityScope::Node(n),
@@ -196,9 +184,9 @@ fn deny_wrong_audience_cluster_authority_or_hash() {
 #[test]
 fn deny_a_record_over_the_cluster_maxima() {
     let tok = token::issue(TokenKind::Access).unwrap();
-    let edits: [fn(&mut SessionRecord); 4] = [
+    let edits: [fn(&mut ClusterSessionView); 4] = [
         |r| r.absolute_expires_at_ms = T0 + 24 * HOUR_MS + 1,
-        // the idle and access windows count from now, never from last_used_ms (nv-stx5's ruling)
+        // the idle and access windows count from now (nv-stx5's ruling; a cluster row has no last_used_ms)
         |r| r.idle_expires_at_ms = NOW + 4 * HOUR_MS + 1,
         |r| r.access_expires_at_ms = NOW + 60 * MINUTE_MS + 1,
         |r| r.restriction = Restriction::HostMaintenance,
@@ -214,19 +202,14 @@ fn deny_a_record_over_the_cluster_maxima() {
     rec.absolute_expires_at_ms = T0 + 24 * HOUR_MS;
     rec.idle_expires_at_ms = NOW + 4 * HOUR_MS;
     rec.access_expires_at_ms = NOW + 60 * MINUTE_MS;
-    assert!(
-        verify(tok.text(), Some(NOW), ok(rec.clone()), cluster(9))
-            .0
-            .is_ok()
-    );
-    // a stale last_used_ms changes nothing: it is never read as fresh
-    rec.last_used_ms = 0;
     assert!(verify(tok.text(), Some(NOW), ok(rec), cluster(9)).0.is_ok());
 }
 
-/// DENY: a revoked session is AUZ_SESSION_REVOKED; an expired one AUZ_TOKEN_EXPIRED. A disabled principal (absent
-/// standing) whose session is still inside its access deadline, and a principal whose credential or policy
-/// generation moved, answer AUZ_TOKEN_INVALID like an unknown token (nv-stx5's SEAM-03 ruling: no existence oracle).
+/// DENY: a revoked session is AUZ_SESSION_REVOKED; an expired one AUZ_TOKEN_EXPIRED. A Suspended or Deleted principal
+/// (CP-019 answers no standing) whose session is still inside its access deadline, and an Active principal whose state
+/// generation moved since issue (suspended and reactivated), answer exactly the unknown token's error (nv-stx5's SEAM-03
+/// ruling: no existence oracle; nv-stx7's SEAM-14 ruling: the moved generation renders like an unknown session).
+/// PRESERVE: Active at the issue generation verifies.
 #[test]
 fn deny_revoked_session_and_disabled_or_moved_principal() {
     let tok = token::issue(TokenKind::Access).unwrap();
@@ -248,20 +231,18 @@ fn deny_revoked_session_and_disabled_or_moved_principal() {
             .unwrap_err(),
         AuthError::TokenExpired
     );
+    // the oracle: what an unknown token answers
+    let unknown = verify(tok.text(), Some(NOW), Ok(None), cluster(9))
+        .0
+        .unwrap_err();
+    assert_eq!(unknown, AuthError::TokenInvalid);
     for (why, s) in [
-        ("disabled", None),
+        ("suspended", None),
+        ("deleted", None),
         (
-            "credential generation moved",
-            Some(PrincipalStanding {
-                credential_generation: cgen(4),
-                policy_generation: 7,
-            }),
-        ),
-        (
-            "policy generation moved",
-            Some(PrincipalStanding {
-                credential_generation: cgen(3),
-                policy_generation: 8,
+            "state generation moved",
+            Some(ClusterStanding {
+                state_generation: sgen(4),
             }),
         ),
     ] {
@@ -269,14 +250,18 @@ fn deny_revoked_session_and_disabled_or_moved_principal() {
             record: record(&tok),
             standing: s,
         }));
-        assert_eq!(
-            verify(tok.text(), Some(NOW), found, cluster(9))
-                .0
-                .unwrap_err(),
-            AuthError::TokenInvalid,
-            "{why}"
-        );
+        let refused = verify(tok.text(), Some(NOW), found, cluster(9))
+            .0
+            .unwrap_err();
+        assert_eq!(refused, unknown, "{why}");
+        assert_eq!(refused.code(), unknown.code(), "{why}");
     }
+    // PRESERVE: Active at the generation the session was issued at
+    assert!(
+        verify(tok.text(), Some(NOW), ok(record(&tok)), cluster(9))
+            .0
+            .is_ok()
+    );
 }
 
 /// DENY: an unknown token is AUZ_TOKEN_INVALID; a store that cannot be read is AUZ_DEPENDENCY_UNAVAILABLE (503), never
