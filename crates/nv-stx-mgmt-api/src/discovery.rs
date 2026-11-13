@@ -404,6 +404,14 @@ impl Readiness {
             development,
         }
     }
+
+    /// This answer with `installed_count` set to `n`, the count the serving host read from its own installation
+    /// state (§3.11 "installed count", ADMIN §1.1 L26). This crate does no I/O: the caller supplies the number.
+    #[must_use]
+    pub fn with_installed_count(mut self, n: u32) -> Self {
+        self.installed_count = n;
+        self
+    }
 }
 
 /// One component of [`SystemHealth`].
@@ -1045,6 +1053,12 @@ mod tests {
         assert_eq!(v["as_of"], "1970-01-01T00:00:00.000Z");
         // S6-R11: readiness's role list is the node routes' one source
         assert_eq!(r.roles, crate::node::empty_host_roles());
+        assert_eq!(v["installed_count"], 0);
+        let counted = r.clone().with_installed_count(1);
+        assert_eq!(
+            serde_json::to_value(&counted).unwrap()["installed_count"],
+            1
+        );
         assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
     }
 
