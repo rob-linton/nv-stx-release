@@ -53,6 +53,37 @@ pub(crate) const OFF_NETWORK: [&str; 2] = ["local_only", "recovery"];
 /// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today): `node.admin`, and
 /// the two a node administrator grants to node-local accounts (`system.accounts.create`).
 const NODE_ROLES: [&str; 3] = ["node.admin", "node.operator", "node.read-only"];
+/// SEAM-17 §3.2 `ProviderRole`: (wire name, `nv_stx_mgmt_api::discovery::ProviderRole` variant), in §3.2 order. A
+/// `product_dispatch` row names one of these; the test `provider_roles_match_the_mgmt_api_enum` reads the enum's
+/// `as_str` arms from its source, so this table cannot drift from it.
+const PROVIDER_ROLES: [(&str, &str); 9] = [
+    ("product_admin", "ProductAdmin"),
+    ("authorization", "Authorization"),
+    ("metadata", "Metadata"),
+    ("rack_telemetry", "RackTelemetry"),
+    ("telemetry_export", "TelemetryExport"),
+    ("s3_adapter", "S3Adapter"),
+    ("backup", "Backup"),
+    ("kms_admin", "KmsAdmin"),
+    ("service_operation", "ServiceOperation"),
+];
+/// SEAM-17 §3.2 "Reserved prefixes" (INV-MGT-05): `Builtin`, `LocalOnly` or `Recovery` only, never `ProductDispatch`.
+const RESERVED_PREFIXES: [&str; 14] = [
+    "/v1/auth/",
+    "/v1/me",
+    "/v1/recovery",
+    "/v1/openapi.json",
+    "/v1/capabilities",
+    "/v1/health",
+    "/v1/readiness",
+    "/v1/operations",
+    "/v1/system/plugin-packages",
+    "/v1/system/plugin-installations",
+    "/v1/system/upgrades",
+    "/v1/system/enrollment-claims",
+    "/v1/system/console-bindings",
+    "/local/v1/",
+];
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
 const CHANNEL_GROUPS: [(&str, &str); 8] = [
     ("observe", "Observe"),
@@ -112,6 +143,9 @@ struct Class {
     kind: String,
     #[serde(default)]
     stage: Option<String>,
+    /// `product_dispatch` only: the SEAM-17 §3.2 `ProviderRole` wire name of the handler that serves the row.
+    #[serde(default)]
+    role: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +278,19 @@ fn template_params(t: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// Whether `path` lies under the §3.2 reserved `prefix`: one ending in `/` covers what follows it, any other covers
+/// itself and its sub-paths (`/v1/me` covers `/v1/me/x` but not `/v1/metrics`).
+fn under_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
 /// Every rule violation, each prefixed `SEAM-17 §3.2:`; empty when the registry and frame are valid.
 /// Whether the console channel may carry `row` (SEAM-23 §3.12 check 6, INV-CON-14): node authority only (no cluster
 /// authority), not a `local_only` or `recovery` class, and not under `/local/` or `/v1/recovery`.
@@ -345,12 +392,27 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
                 row.authorities
             ));
         }
-        match (row.class.kind.as_str(), &row.class.stage) {
-            ("builtin" | "local_only" | "recovery", None) => {}
-            ("reserved", Some(s)) | ("recovery", Some(s)) if stage_re.is_match(s) => {}
-            (k, s) => err(format!(
-                "class {k} with stage {s:?}: builtin and local_only take no stage, reserved needs one, recovery may have one"
+        match (row.class.kind.as_str(), &row.class.stage, &row.class.role) {
+            ("builtin" | "local_only" | "recovery", None, None) => {}
+            ("reserved" | "recovery", Some(s), None) if stage_re.is_match(s) => {}
+            ("product_dispatch", None, Some(role))
+                if PROVIDER_ROLES.iter().any(|(w, _)| w == role) => {}
+            (k, s, role) => err(format!(
+                "class {k} with stage {s:?} and role {role:?}: builtin and local_only take neither, reserved needs a \
+                 stage, recovery may have one, product_dispatch needs a ProviderRole wire name ({:?}) and no stage",
+                PROVIDER_ROLES.map(|(w, _)| w)
             )),
+        }
+        // SEAM-17 INV-MGT-05: a reserved host prefix is Builtin, LocalOnly or Recovery, never ProductDispatch
+        if row.class.kind == "product_dispatch"
+            && let Some(p) = RESERVED_PREFIXES
+                .iter()
+                .find(|p| under_prefix(&row.path_template, p))
+        {
+            err(format!(
+                "{}: product_dispatch under the reserved host prefix {p}",
+                row.path_template
+            ));
         }
         // SEAM-14 INV-AUZ-12: the /v1/recovery family is the Recovery class and nothing else, so no builtin or product
         // row can be served there, and a Recovery row cannot leave the family
@@ -523,6 +585,18 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
             b,
             "        class: {p}RouteClass::Recovery {{ stage: None }},"
         )?,
+        // validated: the role is a PROVIDER_ROLES wire name (an unknown one would render a variant that does not
+        // compile, never a silent default)
+        ("product_dispatch", _) => {
+            let variant = PROVIDER_ROLES
+                .iter()
+                .find(|(w, _)| Some(*w) == row.class.role.as_deref())
+                .map_or("UnknownProviderRole", |(_, v)| v);
+            writeln!(
+                b,
+                "        class: {p}RouteClass::ProductDispatch {{ role: crate::discovery::ProviderRole::{variant} }},"
+            )?
+        }
         _ => writeln!(b, "        class: {p}RouteClass::Builtin,")?,
     }
     writeln!(
@@ -616,6 +690,11 @@ fn openapi_operation(row: &Row) -> Value {
         "local_only" => ("LocalOnly", "agent.mgmt.local"),
         "reserved" => ("Reserved", "agent.mgmt"),
         "recovery" => ("Recovery", "agent.recovery.local"),
+        // a network row: on agent.mgmt.cluster when it is served at cluster authority only (SEAM-17 OD-MGT-01)
+        "product_dispatch" if !row.authorities.iter().any(|a| a == "node") => {
+            ("ProductDispatch", "agent.mgmt.cluster")
+        }
+        "product_dispatch" => ("ProductDispatch", "agent.mgmt"),
         _ => ("Builtin", "agent.mgmt"),
     };
     op.insert("x-nv-stx-listener".into(), json!(listener));
@@ -1420,6 +1499,154 @@ mod tests {
         let op = openapi_operation(&r);
         assert_eq!(op["x-nv-stx-listener"], "agent.recovery.local");
         assert_eq!(op["security"], json!([{ "recoverySession": [] }]));
+    }
+
+    /// A `product_dispatch` row at cluster authority only, with class `{"kind":"product_dispatch","role":role}`.
+    fn dispatch_row(op: &str, method: &str, path: &str, role: &str) -> String {
+        row(op, method, path)
+            .replacen(
+                r#""class":{"kind":"builtin"}"#,
+                &format!(r#""class":{{"kind":"product_dispatch"{role}}}"#),
+                1,
+            )
+            .replacen(
+                r#""authorities":["node"]"#,
+                r#""authorities":["cluster"]"#,
+                1,
+            )
+    }
+
+    /// KMS 2e (ii-a2) ALLOW: a `product_dispatch` row with a `ProviderRole` wire name compiles to
+    /// `RouteClass::ProductDispatch` with that role, and is a network row: the document carries it under its path, as
+    /// route class `ProductDispatch` on `agent.mgmt.cluster` (cluster authority only) with a session.
+    #[test]
+    fn a_product_dispatch_row_compiles_to_its_role_on_the_network_document() {
+        let mut rows = good();
+        rows.push(dispatch_row(
+            "namespaces.security_profile.update",
+            "PATCH",
+            "/v1/namespaces/{item_id}/security-profile",
+            r#","role":"product_admin""#,
+        ));
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(
+            out[0].1.contains(
+                "class: crate::route::RouteClass::ProductDispatch { role: crate::discovery::ProviderRole::ProductAdmin },"
+            ),
+            "{}",
+            out[0].1
+        );
+        assert!(
+            out[0].1.contains(
+                "authorities: crate::route::AuthoritySet { node: false, cluster: true },"
+            )
+        );
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let op = &doc["paths"]["/v1/namespaces/{item_id}/security-profile"]["patch"];
+        assert_eq!(op["operationId"], "namespaces.security_profile.update");
+        assert_eq!(op["x-nv-stx-route-class"], "ProductDispatch");
+        assert_eq!(op["x-nv-stx-listener"], "agent.mgmt.cluster");
+        assert_eq!(op["x-nv-stx-authority"], json!(["cluster"]));
+        assert_eq!(op["security"], json!([{ "session": [] }]));
+        // one more network path than the two good rows
+        assert_eq!(doc["paths"].as_object().unwrap().len(), 3);
+        // every role of the table renders its own variant
+        for (wire, variant) in PROVIDER_ROLES {
+            let mut rows = good();
+            rows.push(dispatch_row(
+                "namespaces.x.update",
+                "PATCH",
+                "/v1/namespaces/x",
+                &format!(r#","role":"{wire}""#),
+            ));
+            let out = generate_from(&reg(&rows), FRAME).unwrap();
+            assert!(
+                out[0].1.contains(&format!("ProviderRole::{variant} }},")),
+                "{wire}"
+            );
+        }
+    }
+
+    /// KMS 2e (ii-a2) DENY: a `product_dispatch` row with an unknown role, with no role, or with a stage is refused; a
+    /// role on any other class is refused; and a `product_dispatch` row under a §3.2 reserved host prefix is refused
+    /// (INV-MGT-05), while a path that only shares its first letters (`/v1/metering` against `/v1/me`) is not.
+    #[test]
+    fn a_product_dispatch_row_needs_a_known_role_and_no_reserved_prefix() {
+        let refused = |extra: String, want: &str| {
+            let mut rows = good();
+            rows.push(extra);
+            let e = errs(&rows);
+            assert!(e.contains(want), "{e}");
+        };
+        let class_err = "product_dispatch needs a ProviderRole wire name";
+        refused(
+            dispatch_row("ns.a.update", "PATCH", "/v1/a", r#","role":"cp_023""#),
+            class_err,
+        );
+        refused(
+            dispatch_row("ns.a.update", "PATCH", "/v1/a", r#","role":"ProductAdmin""#),
+            class_err,
+        );
+        refused(dispatch_row("ns.a.update", "PATCH", "/v1/a", ""), class_err);
+        refused(
+            dispatch_row(
+                "ns.a.update",
+                "PATCH",
+                "/v1/a",
+                r#","role":"product_admin","stage":"M1""#,
+            ),
+            class_err,
+        );
+        refused(
+            row("ns.a.update", "PATCH", "/v1/a").replacen(
+                r#""class":{"kind":"builtin"}"#,
+                r#""class":{"kind":"builtin","role":"product_admin"}"#,
+                1,
+            ),
+            class_err,
+        );
+        for path in [
+            "/v1/system/plugin-installations/x",
+            "/v1/auth/x",
+            "/v1/me",
+            "/v1/me/x",
+            "/v1/operations",
+        ] {
+            refused(
+                dispatch_row("ns.a.update", "PATCH", path, r#","role":"product_admin""#),
+                "under the reserved host prefix",
+            );
+        }
+        let mut rows = good();
+        rows.push(dispatch_row(
+            "metering.update",
+            "PATCH",
+            "/v1/metering",
+            r#","role":"product_admin""#,
+        ));
+        assert_eq!(errs(&rows), "");
+    }
+
+    /// [`PROVIDER_ROLES`] is the `ProviderRole` of `nv-stx-mgmt-api` (independent side: the enum's `as_str` arms, read
+    /// from its source): the same wire names for the same variants, in the same order.
+    #[test]
+    fn provider_roles_match_the_mgmt_api_enum() {
+        let src =
+            std::fs::read_to_string(crate::root().join("crates/nv-stx-mgmt-api/src/discovery.rs"))
+                .unwrap();
+        let start = src.find("impl ProviderRole {").expect("impl ProviderRole");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("end of impl ProviderRole")];
+        let arm = Regex::new(r#"Self::([A-Za-z0-9]+) => "([a-z0-9_]+)""#).unwrap();
+        let arms: Vec<(String, String)> = arm
+            .captures_iter(body)
+            .map(|c| (c[2].to_owned(), c[1].to_owned()))
+            .collect();
+        let table: Vec<(String, String)> = PROVIDER_ROLES
+            .iter()
+            .map(|(w, v)| ((*w).to_owned(), (*v).to_owned()))
+            .collect();
+        assert_eq!(arms, table);
     }
 
     /// The committed network document has no `/local/v1` path (LocalOnly rows live on `agent.mgmt.local` only), and

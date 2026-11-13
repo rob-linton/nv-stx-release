@@ -54,7 +54,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::NvStxError;
-use nv_stx_metadata::records::node_window::{MAX_WINDOW_BUCKETS, NodeWindow};
+use nv_stx_metadata::records::node_window::{
+    MAX_WINDOW_BUCKETS, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
+};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NodeId};
 
@@ -181,7 +183,24 @@ struct Cache {
     /// Another row at the last refresh's snapshot had never published `seen` (a pre-Q4 writer, which stamps without
     /// the handshake, or a node that has not refreshed yet): no read passes from the cache (XO ruling on review L3).
     unpublished_peer: bool,
+    /// q79 C10 (XO must-fix (1)): rows at the last refresh's snapshot that advertise CP-017's cross-node barrier
+    /// ([`NODE_WINDOW_UPLOAD_BARRIER`]) and were written within [`LEASE`] of it, this node's own included.
+    barrier_rows: usize,
+    /// q79 C10: some row at that snapshot does not (an older build's, or one whose writer stopped rewriting it, such as
+    /// a node rolled back to a build that cannot decode its own row).
+    barrier_gap: bool,
 }
+
+/// q79 C10: [`LEASE`] in TSO units (PD's physical milliseconds, shifted past the 18 logical bits).
+fn lease_in_tso() -> u64 {
+    u64::try_from(LEASE.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(1 << 18)
+}
+
+/// q79 C10: what this node's rows advertise. Every bed start that keeps rows also installs CP-017's cross-node
+/// barrier (`Server::start_window` and `set_remote` run in the same bed start), so its rows carry the bit.
+const ADVERTISED: u32 = NODE_WINDOW_UPLOAD_BARRIER;
 
 /// q90 Q4b instrumentation (XO: name the PUT c32 cost from counters before any fix): cumulative, logged every
 /// [`STATS_PERIOD`] by the tick thread when anything moved. Times are microseconds of the process's monotonic clock.
@@ -466,6 +485,12 @@ impl NodeWindows {
         // after its L′ sees this node
         let present = read.iter().any(|w| w.node.as_slice() == own);
         let unpublished_peer = read.iter().any(|w| w.node.as_slice() != own && w.seen == 0);
+        // q79 C10: a row advertises the barrier only while its writer keeps rewriting it (every REFRESH)
+        let fresh_from = c.saturating_sub(lease_in_tso());
+        let advertises =
+            |w: &NodeWindow| w.features & NODE_WINDOW_UPLOAD_BARRIER != 0 && w.s >= fresh_from;
+        let barrier_rows = read.iter().filter(|w| advertises(w)).count();
+        let barrier_gap = barrier_rows < read.len();
         let others: HashSet<[u8; 16]> = read
             .iter()
             .filter(|w| w.node.as_slice() != own)
@@ -478,6 +503,8 @@ impl NodeWindows {
             let e = cache.entry(*ns).or_default();
             e.others = others;
             e.unpublished_peer = unpublished_peer;
+            e.barrier_rows = barrier_rows;
+            e.barrier_gap = barrier_gap;
         }
         let published = {
             let mut rows = self.lock();
@@ -525,6 +552,18 @@ impl NodeWindows {
                 "q90: the window read cache was not refreshed; its lease lapses and reads take the barrier"
             );
         }
+    }
+
+    /// q79 C10 (XO must-fix (1)): whether a multi-node one-sync Complete in `ns` is covered: under a live cache lease,
+    /// every row at the last refresh's snapshot advertises CP-017's cross-node barrier and was written within [`LEASE`]
+    /// of it, and at least `holders` rows do. Fail closed: no refresh yet, a lapsed lease, a row from an older build or
+    /// a stale one, or fewer advertising rows than holders answer `false` (two-sync). No metadata call: the tick
+    /// thread's refresh fills the cache.
+    pub(crate) fn holders_advertise(&self, ns: &NamespaceScope, holders: usize) -> bool {
+        let now = self.clock.now();
+        self.cache().get(ns).is_some_and(|c| {
+            c.lease_until.is_some_and(|u| now < u) && !c.barrier_gap && c.barrier_rows >= holders
+        })
     }
 
     /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live, every
@@ -730,6 +769,7 @@ impl NodeWindows {
             epoch: row.epoch,
             // read before S, so never above it (a body rule)
             seen: seen.map_or(row.seen, |c| c.max(row.seen)),
+            features: ADVERTISED,
         };
         match self.port.write(ns, &window, row.revision) {
             Ok(revision) => {

@@ -155,6 +155,9 @@ pub enum GapReason {
     Unlinked,
     /// A write left no publication span (storage's only), so its publication state is unknown.
     PublicationUnrecorded,
+    /// Its span writer dropped lines (queue full) within the request's time window ([`SpanLoss`]): some of its spans
+    /// may be missing.
+    SpansDropped,
 }
 
 impl GapReason {
@@ -165,7 +168,42 @@ impl GapReason {
             Self::NoSpans => "no_spans",
             Self::Unlinked => "unlinked",
             Self::PublicationUnrecorded => "publication_unrecorded",
+            Self::SpansDropped => "spans_dropped",
         }
+    }
+}
+
+/// The `op` of a span writer's loss marker (S2.10 b1; SEAM-18 §3.14 "ring overwrite is counted ... and reported as a
+/// coverage gap"): a line with no request, written by the writer thread itself (never queued, so never dropped) once
+/// the lines it dropped since its last batch are known.
+pub const SPAN_LOSS_OP: &str = "span.loss";
+
+/// One loss marker: `dropped` span lines of `svc` were dropped between `first_unix_ns` and `last_unix_ns` (the writer's
+/// previous batch and the one that saw the drops; a line dropped is a line sent, at its request's end, in between).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanLoss {
+    /// The writer.
+    pub svc: SpanService,
+    /// The window's start (unix ns).
+    pub first_unix_ns: u64,
+    /// The window's end (unix ns).
+    pub last_unix_ns: u64,
+    /// The lines dropped in it.
+    pub dropped: u64,
+}
+
+impl SpanLoss {
+    /// The marker's `nv-stx.span.v1` line (no newline): `start_unix_ns` the window's start, `duration_ns` its length.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "{{\"schema\":\"{SPAN_SCHEMA}\",\"svc\":\"{}\",\"op\":\"{SPAN_LOSS_OP}\",\"start_unix_ns\":{},\
+             \"duration_ns\":{},\"dropped\":{},\"status\":\"FAILED\"}}",
+            self.svc.name(),
+            self.first_unix_ns,
+            self.last_unix_ns.saturating_sub(self.first_unix_ns),
+            self.dropped
+        )
     }
 }
 
@@ -476,6 +514,19 @@ pub fn explain(
     lines: &[SpanLine],
     sources: &[(SpanService, SourceRead)],
 ) -> CausalExplanation {
+    explain_with_losses(request_id, lines, &[], sources)
+}
+
+/// [`explain`], also reading the spools' loss markers: a marker of a service whose window overlaps the request's (its
+/// lines' earliest start to latest end) is a [`GapReason::SpansDropped`] gap for that service, and rules out
+/// `uncommitted` (the dropped line may have been the dispatch or the publication).
+#[must_use]
+pub fn explain_with_losses(
+    request_id: &str,
+    lines: &[SpanLine],
+    losses: &[SpanLoss],
+    sources: &[(SpanService, SourceRead)],
+) -> CausalExplanation {
     let read_of = |svc: SpanService| {
         sources
             .iter()
@@ -535,6 +586,20 @@ pub fn explain(
             }
         }
     }
+    // the request's window: its lines' earliest start to their latest end
+    let from = lines.iter().map(|l| l.start_unix_ns).min();
+    let to = lines
+        .iter()
+        .map(|l| l.start_unix_ns.saturating_add(l.duration_ns))
+        .max();
+    if let (Some(from), Some(to)) = (from, to) {
+        for g in losses {
+            if g.dropped > 0 && g.first_unix_ns <= to && g.last_unix_ns >= from {
+                missing.push((g.svc, GapReason::SpansDropped));
+            }
+        }
+    }
+    let lossy = missing.iter().any(|(_, r)| *r == GapReason::SpansDropped);
     let pubs: Vec<&ExplainStep> = steps
         .iter()
         .filter(|s| s.kind == Some(StepKind::Publication))
@@ -547,6 +612,7 @@ pub fn explain(
             Publication::Confirmed
         })
     } else if write
+        && !lossy
         && lb_detail
         && !dispatched
         && !has(SpanService::Storage)
