@@ -1,0 +1,34 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.4 / SEAM-17 §3.6 / SEAM-20 §3.16: the namespace-domain Idempotency `0x0B` body v1 (`schema_id` 0x032E, a
+// pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed `(actor_id:id128, idem_key:esc)`.
+//
+// KMS slice 2e (ii-a2), the first writer: a cluster-authority management mutation's idempotency record, written in the
+// SAME transaction as the mutation and its T1 audit row (SEAM-17 §3.6 "Storage": cluster authority; XO ruling of 13
+// November 2026). Only a committed success is recorded: a request refused before execution records nothing (SEAM-20
+// §3.16). A replay with the same binding digest answers the stored outcome; a different digest is
+// ERR_IDEMPOTENCY_KEY_REUSED with nothing executed.
+//
+// The key's `idem_key` is the lowercase hex of the SEAM-20 8-byte key fingerprint (16 ASCII bytes), never the
+// Idempotency-Key itself: storage never holds the key (nv-stx's ruling of 13 November 2026; the fingerprint-as-key is an
+// owner question for the SEAM-03 owner, recorded in the (ii-a2) PR). The tenant and namespace are the §3.5 value
+// header's (INV-MD-05). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// Idempotency `0x0B` body.
+message IdempotencyRecord {
+  bytes actor_id = 1;              // 16 B PrincipalId, non-zero; equal to the key's actor_id
+  bytes key_fingerprint = 2;       // 8 B SEAM-20 key fingerprint; its lowercase hex is the key's idem_key
+  bytes binding_digest = 3;        // 32 B SEAM-20 binding digest, non-zero: what a replay compares
+  string operation = 4;            // the committed inner operation, 1-128 bytes
+  uint32 status = 5;               // the stored answer's HTTP status: 200..=299 (only a committed success is recorded)
+  optional uint64 etag_revision = 6;  // the answer's revision, >= 1 when present
+  bytes commit_id = 7;             // 16 B CommitId of the writing transaction, non-zero
+  bytes audit_event_id = 8;        // 16 B SEAM-18 event ID of the T1 audit row the transaction wrote, non-zero
+  uint32 audit_partition = 9;      // that row's outbox partition, < OUTBOX_PARTITIONS (256)
+  uint64 audit_commit_order = 10;  // that row's commit order, >= 1
+  int64 committed_unix_ms = 11;    // when the writer committed it (advisory; retention runs from it), > 0
+}

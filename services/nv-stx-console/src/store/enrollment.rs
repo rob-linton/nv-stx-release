@@ -14,10 +14,10 @@ use super::import_op::{self, ImportOperation};
 use super::sources::{self, PackageSource};
 use super::{
     REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
-    REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_RUN, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
-    REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_IMPORT_OPERATION,
-    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE, REC_PROFILE_DEPLOYMENT,
-    REC_REGISTERED_DEVICE,
+    REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_FAULT, REC_DEV_RUN, REC_DEV_SESSION,
+    REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT,
+    REC_IMPORT_OPERATION, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE,
+    REC_PROFILE_DEPLOYMENT, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -521,6 +521,133 @@ pub(crate) struct DevRun {
     pub(crate) finished_unix_ms: Option<u64>,
 }
 
+/// A fault's states (S2.13 WP-D1-13). The console only relays: `requested` is written before `dev.faults.arm` goes
+/// out, then the card's answer decides `armed` (its 200), `refused` (its refusal, or nothing sent) or `unknown` (the
+/// request went out and no answer came back). `removed` follows the card's `dev.faults.disarm` 200, or a remove of a
+/// fault the card never armed (`refused`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FaultState {
+    Requested,
+    Armed,
+    Refused,
+    Unknown,
+    Removed,
+}
+
+impl FaultState {
+    /// Whether the card certainly holds no entry for the fault (the per-session bound evicts only these).
+    pub(crate) const fn is_terminal(self) -> bool {
+        matches!(self, Self::Refused | Self::Removed)
+    }
+}
+
+/// A fault's `target` (SEAM-17 §3.18.6): a card the session pinned, one service on it and, optionally, one instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FaultTarget {
+    /// `nd_…`.
+    pub(crate) node_id: String,
+    pub(crate) service: String,
+    #[serde(default)]
+    pub(crate) instance: Option<String>,
+}
+
+/// A `probability` trigger: `p` is the exact decimal text as sent, never a float; `seed` a u64 as a decimal string
+/// (as a run's seed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FaultProbability {
+    pub(crate) p: String,
+    pub(crate) seed: String,
+}
+
+/// A fault's `action` (SEAM-17 §3.18.6), externally tagged: a unit variant is a plain string (`"crash"`), the others
+/// one-key objects (`{"delay": {"ms": 5}}`). The bounds are the card's wire type's (`DevFaultArm::validate`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum FaultAction {
+    Delay { ms: u64 },
+    Error { code: String },
+    KillProcess,
+    DropConnection,
+    ExhaustBudget { resource: String },
+    WithholdDestination,
+    Reorder { window: u64 },
+    Crash,
+}
+
+/// A fault's `trigger` (SEAM-17 §3.18.6), externally tagged as [`FaultAction`] is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum FaultTrigger {
+    Always,
+    Nth { n: u64 },
+    Probability(FaultProbability),
+    After { ms: u64 },
+}
+
+/// A fault's `lifetime` (SEAM-17 §3.18.6, "bounded; ≤ 1 h"): both members required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FaultLifetime {
+    pub(crate) max_hits: u64,
+    pub(crate) expires_ms: u64,
+}
+
+/// A fault's `cleanup` (SEAM-17 §3.18.6); `auto` when the create names none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FaultCleanup {
+    #[default]
+    Auto,
+    OnSessionStop,
+}
+
+/// One `D/faults` record (`0xC018`; SEAM-17 §3.18.5, §3.18.6; S2.13 WP-D1-13), keyed by (`session`, `seq`): the fault
+/// as it was relayed to the card and what the card answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevFault {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session, never reused (an evicted record's included).
+    pub(crate) seq: u32,
+    /// `<domain>.<step>.<point>`.
+    pub(crate) failpoint: String,
+    pub(crate) target: FaultTarget,
+    pub(crate) action: FaultAction,
+    pub(crate) trigger: FaultTrigger,
+    pub(crate) lifetime: FaultLifetime,
+    pub(crate) cleanup: FaultCleanup,
+    pub(crate) state: FaultState,
+    /// The administrator who created it, `pr_…`.
+    pub(crate) requested_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+    /// The card's ID of the armed entry (an `armed` answer).
+    #[serde(default)]
+    pub(crate) armed_id: Option<u64>,
+    /// The console's clock plus the card's `expires_in_ms` at its answer (an `armed` answer).
+    #[serde(default)]
+    pub(crate) expires_unix_ms: Option<u64>,
+    /// The card's refusal code name (`refused`), or the reason an answer is `unknown`.
+    #[serde(default)]
+    pub(crate) detail_code: Option<String>,
+    /// The card's hit count at the disarm.
+    #[serde(default)]
+    pub(crate) hits: Option<u64>,
+    /// The card's disarm state: `disarmed`, `ended` or `absent`.
+    #[serde(default)]
+    pub(crate) card_disarm: Option<String>,
+    /// When it was removed.
+    #[serde(default)]
+    pub(crate) removed_unix_ms: Option<u64>,
+    /// The tombstone: removed by the per-session bound. Left out of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) evicted: bool,
+}
+
 /// One `D/artifacts` record (SEAM-17 §3.18.5; WP-D1-05 task 4's inspection fields), keyed by (`session`,
 /// `artifact_digest`): the package digest (SEAM-19 `ArtifactDigest`, hex), the source, target, ABI and symbol
 /// identities. A development artifact is never signed or provenance-checked here (SEAM-23 §3.20.1 "Unsigned
@@ -702,6 +829,8 @@ pub(crate) enum Rec {
     Group(DeviceGroup),
     /// A `D/runs` record (`0xC017`).
     Run(DevRun),
+    /// A `D/faults` record (`0xC018`).
+    Fault(DevFault),
     Cache(CacheEntry),
     /// A deployment job (`0xC00E`).
     Job(DeploymentJob),
@@ -789,6 +918,7 @@ impl Rec {
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
             Self::Run(x) => Some((REC_DEV_RUN, serde_json::to_vec(x).ok()?)),
+            Self::Fault(x) => Some((REC_DEV_FAULT, serde_json::to_vec(x).ok()?)),
             Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
             Self::Job(x) => Some((REC_DEPLOYMENT_JOB, serde_json::to_vec(x).ok()?)),
             Self::Rollout(x) => Some((REC_DEVICE_ROLLOUT, serde_json::to_vec(x).ok()?)),
@@ -835,6 +965,7 @@ impl Rec {
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
             REC_DEV_RUN => serde_json::from_slice(payload).ok().map(Self::Run),
+            REC_DEV_FAULT => serde_json::from_slice(payload).ok().map(Self::Fault),
             REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
             REC_DEPLOYMENT_JOB => serde_json::from_slice(payload).ok().map(Self::Job),
             REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
@@ -1162,6 +1293,10 @@ pub(crate) struct Enrollment {
     /// The device groups, tombstones included ([`groups`]).
     pub(crate) device_groups: Vec<DeviceGroup>,
     pub(crate) runs: Vec<DevRun>,
+    /// The `D/faults` records, evicted ones removed.
+    pub(crate) faults: Vec<DevFault>,
+    /// Each session's highest fault `seq` ever written, an evicted record's included.
+    pub(crate) fault_seqs: std::collections::BTreeMap<String, u32>,
     pub(crate) cache: Vec<CacheEntry>,
     /// The deployment jobs, in creation order.
     pub(crate) jobs: Vec<DeploymentJob>,
@@ -1260,6 +1395,23 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.runs.push(x);
+                }
+            }
+            Rec::Fault(x) => {
+                // the session's high-water seq survives the record's eviction, so a seq is never reused
+                let hw = self.fault_seqs.entry(x.session.clone()).or_default();
+                *hw = (*hw).max(x.seq);
+                if x.evicted {
+                    self.faults
+                        .retain(|y| !(y.session == x.session && y.seq == x.seq));
+                } else if let Some(slot) = self
+                    .faults
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.faults.push(x);
                 }
             }
             Rec::Artifact(x) => {

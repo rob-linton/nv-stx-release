@@ -1514,6 +1514,7 @@ fn stop_unsupervised(p: &PackageHost, instance: HostedInstance, seq: u64) {
         node,
         wait,
         retry: super::unit_requests::RETRY_PAUSE,
+        dropins: p.preset_dropins(),
     };
     let spawned = std::thread::Builder::new()
         .name("revoke-unit-stop".into())
@@ -2394,6 +2395,18 @@ fn start_unit(
     instance: HostedInstance,
     artifact: ArtifactDigest,
 ) -> Step {
+    // S1.4 (a), SEAM-19 §3.5: the service's preset drop-in, when the admitted preset budgets it, is in place before
+    // the socket can activate the service; a drop-in not installed starts nothing
+    let service = format!("nv-stx-provider@{}.service", instance.as_str());
+    if let Some(action) = super::unit_requests::install_unit_action(&p.preset_dropins(), &service) {
+        let step = ask(p, b, action);
+        if step != Step::Executed {
+            tracing::warn!(f.installation_id = %b.installation_id.to_text(), f.instance = instance.as_str(),
+                f.journal_seq = b.seq, outcome = ?step,
+                "plugin installation: the preset drop-in was not installed; the provider socket is not started");
+            return step;
+        }
+    }
     let unit = provider_run::provider_socket(instance);
     let Ok(unit) = unit.parse() else {
         tracing::error!(f.unit = %unit, "installations: the provider socket is not a unit name");

@@ -595,6 +595,42 @@ pub fn client_config(
     }
 }
 
+/// The client half of `tls.service` (`svc-mtls-v1`, §3.6), for an nv-stx service dialling another's service listener
+/// (E-07: nv-stx-lb to `storage.rpc`; S5.6-3a):
+///
+/// * `builder_with_provider(aws-lc-rs)`; TLS 1.3 only; groups [`SERVICE_KX_GROUPS`]; ALPN `alpn` (the listener's
+///   protocol, for example `nvrpc/1`);
+/// * the server is judged by `server` alone (SEAM-13's svc check: chain to the bundle, the svc identity and role),
+///   never by a DNS name or the OS store; the client presents the certificate `client` resolves (its admitted svc leaf);
+/// * no early data and no resumption (SEAM-12 INV-NET-06), no key log.
+///
+/// # Errors
+/// [`TlsConfigError::Tls`] for an empty `alpn` or a configuration rustls refuses.
+pub fn service_client_config(
+    server: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    client: Arc<dyn rustls::client::ResolvesClientCert>,
+    alpn: &'static [&'static [u8]],
+) -> Result<rustls::ClientConfig, TlsConfigError> {
+    if alpn.is_empty() {
+        return Err(TlsConfigError::Tls(rustls::Error::General(
+            "tls.service needs the listener's ALPN".into(),
+        )));
+    }
+    let mut cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider(SERVICE_KX_GROUPS)))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(TlsConfigError::Tls)?
+            .dangerous()
+            .with_custom_certificate_verifier(server)
+            .with_client_cert_resolver(client);
+    // SEAM-12 INV-NET-06: no 0-RTT on any nv-stx TLS, client side included
+    cfg.enable_early_data = false;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    cfg.key_log = Arc::new(NoKeyLog);
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

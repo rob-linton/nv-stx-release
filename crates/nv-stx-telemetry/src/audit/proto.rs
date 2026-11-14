@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -645,6 +645,9 @@ pub mod audit_details {
         /// 0x00070010 `mgt.recovery.journal_rebuilt` (SEAM-17; WP-D1-18 S2.18).
         #[prost(message, tag = "458768")]
         MgtRecoveryJournalRebuilt(super::MgtRecoveryJournalRebuilt),
+        /// 0x00070011 `mgt.namespace.security_profile_updated` (SEAM-17; KMS 2e (ii-a2)).
+        #[prost(message, tag = "458769")]
+        MgtNamespaceSecurityProfileUpdated(super::MgtNamespaceSecurityProfileUpdated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -705,6 +708,9 @@ pub mod audit_details {
         /// 0x000B0021 `con.enrollment.expired` (SEAM-23).
         #[prost(message, tag = "720929")]
         ConEnrollmentExpired(super::ConEnrollmentExpired),
+        /// 0x000B0022 `con.dev_session.fault` (SEAM-23; S2.13).
+        #[prost(message, tag = "720930")]
+        ConDevSessionFault(super::ConDevSessionFault),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -882,6 +888,28 @@ pub struct MgtRecoveryJournalRebuilt {
     /// `sha256:` and the 64 lowercase hex SHA-256 of the session's recovery public key.
     #[prost(string, tag = "4")]
     pub key_id: String,
+}
+
+/// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
+/// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
+/// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceSecurityProfileUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced version (0: the namespace had none).
+    #[prost(uint64, tag = "2")]
+    pub from_version: u64,
+    /// The new version: `from_version + 1`.
+    #[prost(uint64, tag = "3")]
+    pub to_version: u64,
+    /// The new default's mode: 1 explicit none, 2 selected.
+    #[prost(uint32, tag = "4")]
+    pub encryption_kind: u32,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
@@ -1340,6 +1368,26 @@ pub struct ConEnrollmentExpired {
     /// The route that observed the transition: 1 approve, 2 deny, 3 redeem.
     #[prost(uint32, tag = "3")]
     pub observed_by: u32,
+}
+
+/// `ConDevSessionFault` (SEAM-17 §3.18.6; S2.13): a `D/faults` arm or disarm the PDK console relays to the card.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionFault {
+    /// 16 bytes, the `DevSessionId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: Vec<u8>,
+    /// 1 arm, 2 disarm.
+    #[prost(uint32, tag = "2")]
+    pub op: u32,
+    /// At least 1: the fault's seq in the session.
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    /// 1-128 bytes, the failpoint name (`<domain>.<step>.<point>`).
+    #[prost(string, tag = "4")]
+    pub failpoint: String,
+    /// 16 bytes, the target card's `NodeId`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub node_id: Vec<u8>,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

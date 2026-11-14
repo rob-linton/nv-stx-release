@@ -109,7 +109,7 @@ fn golden_grant() -> wire::LeaseGrant {
     match golden("response-grant-object-record") {
         Message::Response(r) => match r.body {
             Some(wire::response::Body::LeaseGrant(g)) => g,
-            None => panic!("no grant"),
+            _ => panic!("no grant"),
         },
         other => panic!("{other:?}"),
     }

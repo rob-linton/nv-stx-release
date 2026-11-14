@@ -79,11 +79,12 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
         ("GET", d("/events"), None),
         // L2591 debug sessions: none. The whole `D/debug-sessions` family is retired by operator ruling q78, which
         // removed the live debugger (SEAM-17 owner ruling, 10 November 2026; #1637 marks the row "Retired (q78)")
-        // L2592 failure control: `D/faults` create/list/detail/remove
-        ("POST", d("/faults"), None),
-        ("GET", d("/faults"), None),
-        ("GET", d("/faults/{fault_id}"), None),
-        ("DELETE", d("/faults/{fault_id}"), None),
+        // L2592 failure control: `D/faults` create/list/detail/remove; as built (S2.13 WP-D1-13) a fault is keyed by its
+        // `{seq}` in the session, as a run is, and the four are served (relayed to the card's dev.faults.*)
+        ("POST", d("/faults"), Some(true)),
+        ("GET", d("/faults"), Some(true)),
+        ("GET", d("/faults/{seq}"), Some(true)),
+        ("DELETE", d("/faults/{seq}"), Some(true)),
         // L2594 core bootstrap records: `POST D/core-bootstraps`, `GET D/core-bootstraps`, `GET D/core-bootstraps/{seq}`
         ("POST", d("/core-bootstraps"), None),
         ("GET", d("/core-bootstraps"), None),
@@ -217,8 +218,9 @@ fn planned_operations_carry_the_management_marker_and_no_body() {
         }
     }
     // 19: the whole D/debug-sessions family (5 operations) retired by q78 (SEAM-17 owner ruling, 10 November 2026),
-    // the four D/runs operations served since WP-D1-09, and D/reset and D/reseed since WP-D1-04 task 5
-    assert_eq!(planned, 19);
+    // the four D/runs operations served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, and the four
+    // D/faults operations since S2.13 WP-D1-13
+    assert_eq!(planned, 15);
     // the reader drops a planned feature's operations too, the same as the management document's
     let none = nv_stx_mgmt_api::discovery::served_document_of(
         DOC,

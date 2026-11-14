@@ -4843,6 +4843,7 @@ async fn s11_resolve_read(
             version: PublicVersionSelector::Current,
             range: None,
             window_pages: 1,
+            lineage_aware: true,
         })
     };
     // PRESERVE: A's endpoint

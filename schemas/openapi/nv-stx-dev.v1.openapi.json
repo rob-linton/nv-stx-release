@@ -59,13 +59,6 @@
         "description": "A job's ID; its form is frozen with the slice that serves it",
         "schema": {"type": "string"}
       },
-      "fault_id": {
-        "name": "fault_id",
-        "in": "path",
-        "required": true,
-        "description": "A fault's ID; its form is frozen with the slice that serves it",
-        "schema": {"type": "string"}
-      },
       "checkpoint_id": {
         "name": "checkpoint_id",
         "in": "path",
@@ -300,6 +293,60 @@
           "status": {"type": "integer"},
           "title": {"type": "string"},
           "type": {"type": "string"}
+        }
+      },
+      "FaultRequest": {
+        "description": "POST D/faults (SEAM-17 §3.18.6). Unknown members are refused; a member out of the card wire type's form or bounds (nv-stx-console-proto DevFaultArm::validate) is ERR_MALFORMED_MESSAGE. Whether the card's build registers the failpoint, action and service is the card's decision",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "failpoint", "lifetime", "target", "trigger"],
+        "properties": {
+          "action": {"description": "Externally tagged: \"kill_process\", \"drop_connection\", \"withhold_destination\", \"crash\", or one of {\"delay\": {\"ms\"}}, {\"error\": {\"code\"}}, {\"exhaust_budget\": {\"resource\"}}, {\"reorder\": {\"window\"}}"},
+          "cleanup": {"description": "Default auto", "type": "string", "enum": ["auto", "on_session_stop"]},
+          "failpoint": {"description": "<domain>.<step>.<point>: three parts of [a-z][a-z0-9_]{0,63}, 1-128 bytes", "type": "string", "maxLength": 128},
+          "lifetime": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["expires_ms", "max_hits"],
+            "properties": {
+              "expires_ms": {"type": "integer", "minimum": 1, "maximum": 3600000},
+              "max_hits": {"type": "integer", "minimum": 1, "maximum": 1000000}
+            }
+          },
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node_id", "service"],
+            "properties": {
+              "instance": {"type": ["string", "null"]},
+              "node_id": {"description": "SEAM-02 NodeId text form; a card the session pinned at start", "type": "string"},
+              "service": {"type": "string"}
+            }
+          },
+          "trigger": {"description": "Externally tagged: \"always\", or one of {\"nth\": {\"n\"}}, {\"after\": {\"ms\"}}, {\"probability\": {\"p\", \"seed\"}} where p is an exact decimal string in (0, 1] with at most 6 fraction digits and seed a RunSeed"}
+        }
+      },
+      "FaultView": {
+        "description": "A fault as relayed to the card and what the card answered (0xC018). state: requested before the card answers, armed (its 200), refused (its refusal, or nothing sent), unknown (no answer came back), removed (its disarm answer, or a remove of a refused fault)",
+        "type": "object",
+        "required": ["action", "armed_id", "card_disarm", "cleanup", "created_at", "detail_code", "expires_at", "failpoint", "hits", "lifetime", "removed_at", "seq", "session_id", "state", "target", "trigger"],
+        "properties": {
+          "action": {},
+          "armed_id": {"description": "The card's armed entry ID; null unless armed", "type": ["integer", "null"]},
+          "card_disarm": {"type": ["string", "null"], "enum": ["disarmed", "ended", "absent", null]},
+          "cleanup": {"type": "string", "enum": ["auto", "on_session_stop"]},
+          "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis", "type": ["string", "null"]},
+          "detail_code": {"description": "The card's refusal code, or why the answer is unknown", "type": ["string", "null"]},
+          "expires_at": {"description": "The console's clock plus the card's expires_in_ms at its answer", "type": ["string", "null"]},
+          "failpoint": {"type": "string"},
+          "hits": {"description": "The card's hit count at the disarm", "type": ["integer", "null"]},
+          "lifetime": {"type": "object", "required": ["expires_ms", "max_hits"], "properties": {"expires_ms": {"type": "integer"}, "max_hits": {"type": "integer"}}},
+          "removed_at": {"type": ["string", "null"]},
+          "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+          "session_id": {"type": "string"},
+          "state": {"type": "string", "enum": ["requested", "armed", "refused", "unknown", "removed"]},
+          "target": {"type": "object", "required": ["instance", "node_id", "service"], "properties": {"instance": {"type": ["string", "null"]}, "node_id": {"type": "string"}, "service": {"type": "string"}}},
+          "trigger": {}
         }
       },
       "RunRequest": {
@@ -1156,66 +1203,87 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.faults.create",
-        "summary": "Create a fault (SEAM-17 §3.18.5 D/faults create; §3.18.6 failpoint registry)",
+        "summary": "Create a fault (SEAM-17 §3.18.5 D/faults create; §3.18.6 failpoint registry; S2.13 WP-D1-13): relayed to the target card's dev.faults.arm over its live nvcc/1 session at the epoch the session pinned, and the card decides (its mode, its build's failpoint registry, its bounds). The record and its con.dev_session.fault audit record are durable before the request goes out. Needs the session's faults operation (else CON_ACTION_NOT_DELEGATED) and a card the session pinned (else CON_TARGET_MISMATCH); at most 256 records per session, the oldest refused or removed one evicted first (else ERR_LIMIT_EXCEEDED). A card refusal is answered with the card's code unchanged (for example 409 CON_MODE_EPOCH_STALE, 501 ERR_UNSUPPORTED from a build without dev-failpoints)",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FaultRequest"}}}},
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/FaultView"}}}, "description": "The fault, armed by the card"},
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
           "501": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       },
       "get": {
         "operationId": "dev.sessions.faults.list",
         "summary": "The session's faults (SEAM-17 §3.18.5 D/faults list)",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/FaultView"}}}
+                }
+              }
+            },
+            "description": "The session's faults"
+          },
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
-          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
-    "/dev/v1/sessions/{session_id}/faults/{fault_id}": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/fault_id"}],
+    "/dev/v1/sessions/{session_id}/faults/{seq}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
       "get": {
         "operationId": "dev.sessions.faults.get",
         "summary": "One fault (SEAM-17 §3.18.5 D/faults detail)",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/FaultView"}}}, "description": "The fault"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
-          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       },
       "delete": {
         "operationId": "dev.sessions.faults.remove",
-        "summary": "Remove a fault (SEAM-17 §3.18.5 D/faults remove)",
+        "summary": "Remove a fault (SEAM-17 §3.18.5 D/faults remove; S2.13 WP-D1-13): no body. Relayed to the card's dev.faults.disarm; its answer makes the fault removed with the card's hit count. A removed fault is answered unchanged; a refused one (never armed) is removed without a relay; a requested one (its arm still in flight) is ERR_FAILED_PREREQUISITE. A card refusal is answered with the card's code unchanged",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/FaultView"}}}, "description": "The fault, removed"},
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
           "501": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
     "/dev/v1/sessions/{session_id}/checkpoints": {

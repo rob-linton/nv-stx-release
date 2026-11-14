@@ -18,13 +18,15 @@
 //!   a part of an unknown or closed request, a header (role, origin) that changes between parts, a total over 1 MiB +
 //!   64 KiB, more than 32 open. A part whose own `request_id` is malformed cannot be answered and is dropped (logged).
 //! - **Before any handler** (the SEAM-17 owners' ruling, 13 November 2026), in this order: the origin is present and well
-//!   formed (`check_origin`); the role is `metadata` (`authorization` is unsupported until its handler exists, never a
-//!   silent no-op; anything else a protocol violation); the request decodes and passes every field rule; its
-//!   `request_id` is the SCC part's; and the [allowlist](allowed), keyed by origin and deny by default, names its
-//!   operation. Each refusal is logged with the origin (code, provider, digest) and the operation, never the body.
+//!   formed (`check_origin`); the role is `metadata` or `authorization` (anything else a protocol violation); the request
+//!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is the one
+//!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`; every other is
+//!   `ERR_UNSUPPORTED`, never a silent no-op); and the role's allowlist ([`allowed`] for `metadata`,
+//!   `scc_session::allowed` for `authorization`), keyed by origin and deny by default, names its operation. Each refusal
+//!   is logged with the origin (code, provider, digest) and the operation, never the body.
 //! - **HelloAck**: role `Storage`, this pid, the launch's `NVSTX_INSTANCE_TOKEN` (read once at start, never logged), the
 //!   interim loaded-artifact digest (SHA-256 of this executable, as nv-stx-kms does until the SEAM-19 manifest digest
-//!   reaches the process), this release's version and `mgmt-handler.v1:metadata`.
+//!   reaches the process), this release's version, `mgmt-handler.v1:metadata` and `mgmt-handler.v1:authorization`.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -147,7 +149,11 @@ impl SccLaunch {
             instance_token: self.token.wire_bytes().to_vec(),
             loaded_artifact_digest: self.digest.to_vec(),
             release_version: env!("CARGO_PKG_VERSION").to_owned(),
-            capabilities: vec![HandlerRole::Metadata.capability()],
+            // (S1.18 step 4) the Authorization role answers `internal.auz.session_resolve` (`scc_session`)
+            capabilities: vec![
+                HandlerRole::Metadata.capability(),
+                HandlerRole::Authorization.capability(),
+            ],
         }
     }
 }
@@ -244,17 +250,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             }
         };
         let (code, provider, digest) = shown(&origin);
-        match HandlerRole::from_wire(role) {
-            Some(HandlerRole::Metadata) => {}
-            Some(HandlerRole::Authorization) => {
-                tracing::warn!(
-                    role,
-                    origin_code = code,
-                    provider,
-                    "SCC dispatch refused: no authorization handler"
-                );
-                return self.refuse(&a.request_id, err::ERR_UNSUPPORTED);
-            }
+        let handler_role = match HandlerRole::from_wire(role) {
+            Some(r @ (HandlerRole::Metadata | HandlerRole::Authorization)) => r,
             _ => {
                 tracing::warn!(
                     role,
@@ -264,7 +261,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                 );
                 return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
             }
-        }
+        };
         let request = match dispatch::decode_request(&a.encoded) {
             Ok(r) => r,
             Err(e) => {
@@ -287,7 +284,25 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             );
             return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
         }
-        if !allowed(&origin, &request.operation) {
+        // (S1.18 step 4) the Authorization role serves `internal.auz.session_resolve` alone; any other operation of the
+        // role is unsupported, never a silent no-op, whatever its origin
+        if handler_role == HandlerRole::Authorization
+            && !crate::scc_session::served(&request.operation)
+        {
+            tracing::warn!(
+                operation = %request.operation,
+                origin_code = code,
+                provider,
+                "SCC dispatch refused: an authorization operation storage does not serve"
+            );
+            return self.refuse(&a.request_id, err::ERR_UNSUPPORTED);
+        }
+        // each role's allowlist names its own operations only, so an operation never crosses roles
+        let admitted = match handler_role {
+            HandlerRole::Authorization => crate::scc_session::allowed(&origin, &request.operation),
+            _ => allowed(&origin, &request.operation),
+        };
+        if !admitted {
             tracing::warn!(
                 operation = %request.operation,
                 origin_code = code,
@@ -510,6 +525,12 @@ pub(crate) struct ProductHandler {
     own: Arc<crate::acceptor::OwnAdmission>,
     local: nv_stx_kernel::authority::LocalService,
     rt: tokio::runtime::Handle,
+    /// This process's audit `boot_epoch` (the S1 spool's boot, >= 1); `None`: the spool did not open, and every update
+    /// is refused before anything is read or written.
+    boot_epoch: Option<u32>,
+    /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
+    /// qualified time.
+    time: crate::time_sampler::TimeHandle,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -592,6 +613,320 @@ fn deadline_of(
     ))
 }
 
+/// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
+const PROFILE_OPERATION: &str = "namespaces.security_profile.update";
+
+/// The route's registry `audit_code` (SEAM-17; the event's `action`).
+const PROFILE_ACTION: u32 = 93;
+
+/// The dispatch's attribution and replay binding (SEAM-17 §3.2.1 fields 4 and 9), as the agent filled them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Caller {
+    principal: nv_stx_types::id::PrincipalId,
+    fingerprint: [u8; 8],
+    digest: [u8; 32],
+    /// SEAM-17 field 9.3, the agent's SEAM-18 `idempotency_digest`: copied into the audit event only, never a
+    /// deduplication key or an authority input (nv-stx3's and nv-stx's rulings of 13 November 2026).
+    actor_key_digest: Option<[u8; 32]>,
+}
+
+/// The request's [`Caller`], or `None` when field 4 or 9 is absent or breaks a rule (a principal that is not a SEAM-02
+/// `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
+/// `actor_key_digest` present but not 32 bytes).
+fn caller_of(request: &DispatchRequest) -> Option<Caller> {
+    let principal = request.principal.as_ref()?.to_domain()?.principal;
+    let binding = request.idempotency.as_ref()?;
+    let fingerprint = binding.fingerprint()?;
+    let digest = <[u8; 32]>::try_from(binding.binding_digest.as_slice()).ok()?;
+    if !binding.actor_key_digest_ok() {
+        return None;
+    }
+    Some(Caller {
+        principal,
+        fingerprint,
+        digest,
+        actor_key_digest: binding.actor_key_digest(),
+    })
+}
+
+/// A profile update's request, checked before anything is granted, read or written.
+struct UpdateInput {
+    scope: nv_stx_types::NamespaceScope,
+    caller: Caller,
+    if_match: u64,
+    body: nv_stx_metadata::records::namespace_security_profile::EncryptionDefaultBody,
+}
+
+/// `request`'s [`UpdateInput`].
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal
+/// (field 4) or idempotency binding (field 9), or a body the record's codec refuses; `ERR_PRECONDITION_REQUIRED`
+/// without `If-Match`.
+fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
+    let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // fields 4 and 9 (SEAM-17 §3.2.1): the agent fills both on this route; without them nothing is attributable or
+    // replayable, so nothing is written (fail closed before the grant)
+    let caller = caller_of(request).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
+    // SEAM-03 INV-MD-38: the metadata crate's own codec (wire, canonical form, the record's rules), never a parse of
+    // storage's own (nv-stx5's ask)
+    let body = nv_stx_metadata::records::namespace_security_profile::decode_encryption_default(
+        &request.body,
+    )
+    .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    Ok(UpdateInput {
+        scope,
+        caller,
+        if_match,
+        body,
+    })
+}
+
+/// A profile update admitted up to its grant: the checked request, the boot epoch its event names, the kernel's grant.
+struct Admitted {
+    input: UpdateInput,
+    boot_epoch: u32,
+    grant: nv_stx_types::context::NamespaceProfileGrant,
+}
+
+/// Everything [`ProductHandler::update`] does before it mints an ID or touches CP-019, in order: the request
+/// ([`update_input`]), this process's audit boot epoch ([`boot_epoch_of`]), then the kernel clock and the live view
+/// for the grant ([`grant_for`]). A refusal at any step reads nothing after it.
+///
+/// # Errors
+/// [`update_input`]'s; `ERR_DEPENDENCY_UNAVAILABLE` without a boot epoch (no S1 spool, or boot 0), before the clock
+/// or the live view is read; [`grant_for`]'s.
+fn admit_update<L: nv_stx_kernel::authority::LiveAuthority>(
+    request: &DispatchRequest,
+    boot: Option<u32>,
+    clock: impl FnOnce() -> io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
+    local: &nv_stx_kernel::authority::LocalService,
+) -> Result<Admitted, ErrorCode> {
+    let input = update_input(request)?;
+    // a live audit source names this process's real boot epoch, never 0; without one the event cannot be written, so
+    // nothing is (nv-stx3's SEAM-18 ruling of 13 November 2026)
+    let boot_epoch = boot_epoch_of(boot).ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    let grant = grant_for(input.scope, request.deadline_unix_ms, clock(), live, local)?;
+    Ok(Admitted {
+        input,
+        boot_epoch,
+        grant,
+    })
+}
+
+/// The audit `boot_epoch` an update may name: the S1 spool's boot when known and >= 1, else `None` (the update is
+/// refused, `ERR_DEPENDENCY_UNAVAILABLE`, before the grant).
+fn boot_epoch_of(boot: Option<u32>) -> Option<u32> {
+    boot.filter(|b| *b >= 1)
+}
+
+/// The partition of a namespace-level outbox event (SEAM-03 §3.12), and so of the T1 stream's partition bytes.
+const PROFILE_PARTITION: u16 = 0;
+
+/// Everything of the profile update's `mgt.namespace.security_profile_updated` event but its versions, which only the
+/// transaction reads (SEAM-18 §3.6; KMS 2e (ii-a2)).
+struct ProfileEvent {
+    event_id: [u8; 16],
+    outbox_event_id: nv_stx_types::id::OutboxEventId,
+    commit: nv_stx_types::id::CommitId,
+    policy_generation: u64,
+    node: [u8; 16],
+    /// The S1 spool's boot (>= 1), this process's audit `boot_epoch`.
+    boot_epoch: u32,
+    scope: nv_stx_types::NamespaceScope,
+    actor: [u8; 16],
+    request_id: [u8; 16],
+    occurred_unix_ns: i64,
+    encryption_kind: u32,
+    key_fingerprint: [u8; 8],
+    /// The dispatch's `actor_key_digest`, the event's `idempotency_digest` (field 15) verbatim; `None` leaves it unset.
+    idempotency_digest: Option<[u8; 32]>,
+}
+
+/// The T1 stream of `scope`'s namespace, partition [`PROFILE_PARTITION`].
+fn profile_stream(
+    scope: nv_stx_types::NamespaceScope,
+) -> nv_stx_telemetry::audit::proto::AuditStreamRef {
+    use nv_stx_telemetry::audit::proto;
+    proto::AuditStreamRef {
+        scope: Some(namespace_scope(scope)),
+        stream_kind: proto::StreamKind::T1 as i32,
+        partition: PROFILE_PARTITION.to_be_bytes().to_vec(),
+    }
+}
+
+fn namespace_scope(
+    scope: nv_stx_types::NamespaceScope,
+) -> nv_stx_telemetry::audit::proto::TelemetryScope {
+    use nv_stx_telemetry::audit::proto;
+    proto::TelemetryScope {
+        kind: proto::ScopeKind::Namespace as i32,
+        tenant_id: scope.tenant.as_bytes().to_vec(),
+        namespace_id: scope.namespace.as_bytes().to_vec(),
+        ..Default::default()
+    }
+}
+
+impl ProfileEvent {
+    /// The event of an admitted update `input` on `local`'s node, naming `boot_epoch`, with the kernel-minted
+    /// `(commit, audit event ID, outbox event ID)`, the namespace's `policy_generation`, the dispatch's `request_id`
+    /// (field 12; no trace ID) and the time it occurred. [`ProductHandler::update`] builds its event here only.
+    fn of(
+        input: &UpdateInput,
+        boot_epoch: u32,
+        local: &nv_stx_kernel::authority::LocalService,
+        policy_generation: u64,
+        ids: (
+            nv_stx_types::id::CommitId,
+            [u8; 16],
+            nv_stx_types::id::OutboxEventId,
+        ),
+        request_id: [u8; 16],
+        occurred_unix_ns: i64,
+    ) -> Self {
+        let (commit, event_id, outbox_event_id) = ids;
+        Self {
+            event_id,
+            outbox_event_id,
+            commit,
+            policy_generation,
+            node: *local.issuer.node.as_bytes(),
+            boot_epoch,
+            scope: input.scope,
+            actor: *input.caller.principal.as_bytes(),
+            request_id,
+            occurred_unix_ns,
+            encryption_kind: input.body.kind,
+            key_fingerprint: input.caller.fingerprint,
+            idempotency_digest: input.caller.actor_key_digest,
+        }
+    }
+
+    /// The unencoded event of the version change `from` → `to`.
+    fn event(&self, from: u64, to: u64) -> nv_stx_telemetry::audit::proto::AuditEvent {
+        use nv_stx_telemetry::audit::proto::{
+            self, actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
+            audit_source::Source, mode_stamp::Mode,
+        };
+        proto::AuditEvent {
+            schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+            event_id: self.event_id.to_vec(),
+            kind_code: nv_stx_telemetry::audit::kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED,
+            stream: Some(profile_stream(self.scope)),
+            occurred_unix_ns: self.occurred_unix_ns,
+            clock: Some(proto::ClockQualityStamp {
+                state: proto::ClockState::Unqualified as i32,
+                uncertainty_ns: None,
+                policy_generation: 0,
+            }),
+            source: Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: self.node.to_vec(),
+                    service: "storage".into(),
+                    boot_epoch: u64::from(self.boot_epoch),
+                    console_id: Vec::new(),
+                })),
+            }),
+            actor: Some(proto::Actor {
+                actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                    principal_id: self.actor.to_vec(),
+                    ..Default::default()
+                })),
+            }),
+            target: Some(proto::AuditTarget {
+                scope: Some(namespace_scope(self.scope)),
+                resource_kind: "namespace".into(),
+                resource_id: self.scope.namespace.as_bytes().to_vec(),
+            }),
+            action: PROFILE_ACTION,
+            outcome: Some(proto::AuditOutcome {
+                outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+            }),
+            // field 13 (trace_id) stays unset: no TraceContext reaches this path (nv-stx3's ruling)
+            request_id: self.request_id.to_vec(),
+            idempotency_digest: self
+                .idempotency_digest
+                .map_or_else(Vec::new, |d| d.to_vec()),
+            mode: Some(proto::ModeStamp {
+                mode: Some(Mode::Production(proto::Production {})),
+            }),
+            details: Some(proto::AuditDetails {
+                details: Some(Details::MgtNamespaceSecurityProfileUpdated(
+                    proto::MgtNamespaceSecurityProfileUpdated {
+                        common: Some(proto::MgtCommon {
+                            origin: proto::MgtOrigin::HttpCluster as i32,
+                            operation_name: PROFILE_OPERATION.into(),
+                            route_registry_version: u32::from(
+                                nv_stx_mgmt_api::generated::routes::REGISTRY_VERSION,
+                            ),
+                            accepted_async: false,
+                        }),
+                        from_version: from,
+                        to_version: to,
+                        encryption_kind: self.encryption_kind,
+                        key_fingerprint: self.key_fingerprint.to_vec(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The `audit.required` outbox draft (partition [`PROFILE_PARTITION`]) carrying the encoded event of `from` →
+    /// `to`, and the event's ID.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): nothing commits without its audit row.
+    fn draft(
+        self,
+        from: u64,
+        to: u64,
+    ) -> Result<(nv_stx_metadata::authority::OutboxEventDraft, [u8; 16]), nv_stx_errors::NvStxError>
+    {
+        let data = nv_stx_telemetry::audit::encode(&self.event(from, to)).map_err(|e| {
+            tracing::error!(
+                err.reason = e.reason(),
+                "SCC profile update: the audit event was refused by its codec; nothing commits"
+            );
+            nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build()
+        })?;
+        Ok((
+            nv_stx_metadata::authority::OutboxEventDraft {
+                event_id: self.outbox_event_id,
+                class: nv_stx_metadata::outbox::EventClass::AuditRequired,
+                partition: PROFILE_PARTITION,
+                time_ns: self.occurred_unix_ns,
+                commit_id: Some(self.commit),
+                policy_generation: self.policy_generation,
+                // no TraceContext reaches this path; the request ID is not a trace ID
+                trace_id: None,
+                data,
+            },
+            self.event_id,
+        ))
+    }
+}
+
+/// The encoded SEAM-18 `AuditRef` of `u`'s T1 audit row in `scope`'s namespace stream (what CP-023's
+/// `check_route_audit` demands of the 2xx). A replay answers the first commit's row.
+fn profile_audit_ref(
+    scope: nv_stx_types::NamespaceScope,
+    u: &nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated,
+) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{AuditRef, OutboxPosition, audit_ref::Position};
+    AuditRef {
+        stream: Some(profile_stream(scope)),
+        event_id: u.audit_event_id.to_vec(),
+        position: Some(Position::Outbox(OutboxPosition {
+            partition: u32::from(u.audit.partition),
+            commit_order: u.audit.commit_order,
+        })),
+    }
+    .encode_to_vec()
+}
+
 impl ProductHandler {
     pub(crate) fn new(
         authority: crate::meta_serve::SharedAuthority,
@@ -599,6 +934,8 @@ impl ProductHandler {
         own: Arc<crate::acceptor::OwnAdmission>,
         local: nv_stx_kernel::authority::LocalService,
         rt: tokio::runtime::Handle,
+        boot_epoch: Option<u32>,
+        time: crate::time_sampler::TimeHandle,
     ) -> Self {
         Self {
             authority,
@@ -606,6 +943,8 @@ impl ProductHandler {
             own,
             local,
             rt,
+            boot_epoch,
+            time,
         }
     }
 
@@ -664,102 +1003,211 @@ impl ProductHandler {
                     status: 500,
                     body: Vec::new(),
                     etag_revision: None,
+                    audit_ref: Vec::new(),
                 }
             })
         };
-        let Some(scope) = chain_scope(&request.target_chain) else {
-            return refuse(err::ERR_MALFORMED_MESSAGE);
-        };
-        let Some(if_match) = request.if_match else {
-            return refuse(err::ERR_PRECONDITION_REQUIRED);
-        };
-        // SEAM-03 INV-MD-38: the metadata crate's own codec (wire, canonical form, the record's rules), never a parse
-        // of storage's own (nv-stx5's ask)
-        let Ok(body) =
-            nv_stx_metadata::records::namespace_security_profile::decode_encryption_default(
-                &request.body,
-            )
-        else {
-            return refuse(err::ERR_MALFORMED_MESSAGE);
-        };
-        let grant = match grant_for(
-            scope,
-            request.deadline_unix_ms,
-            nv_stx_kernel_clock::read(),
-            |s| self.live(s),
+        // the outbox event carries the namespace's policy generation as the grant's live view read it
+        let policy = std::cell::Cell::new(None);
+        let Admitted {
+            input,
+            boot_epoch,
+            grant,
+        } = match admit_update(
+            request,
+            self.boot_epoch,
+            nv_stx_kernel_clock::read,
+            |s| {
+                let live = self.live(s)?;
+                policy.set(live.namespace.as_ref().map(|n| n.policy_generation.get()));
+                Ok(live)
+            },
             &self.local,
         ) {
-            Ok(g) => g,
+            Ok(a) => a,
             Err(code) => return refuse(code),
         };
-        let commit = match nv_stx_kernel::ids::mint::<
-            nv_stx_kernel::ids::Storage,
-            nv_stx_types::id::CommitKind,
-        >(&mut crate::exec::entropy::OsEntropy::new())
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(error = ?e, "SCC profile update: no CommitId drawn");
-                return refuse(err::ERR_INTERNAL);
-            }
+        let Some(policy_generation) = policy.get() else {
+            // the kernel grants only over a live namespace; never reached
+            return refuse(err::ERR_INTERNAL);
         };
-        let md_scope =
-            nv_stx_metadata::authority::MetadataScope::for_namespace_profile(grant, commit);
-        match self.rt.block_on(
+        // CommitId (0x0013), AuditEventId (0x00A3) and OutboxEventId (0x0022) are the storage kernel's to mint (SEAM-02)
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let ids = (
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<
+                nv_stx_kernel::ids::Storage,
+                nv_stx_types::id::OutboxEventKind,
+            >(&mut entropy),
+        );
+        let (Ok(commit), Ok(audit_event), Ok(outbox_event)) = ids else {
+            tracing::error!("SCC profile update: no CommitId, AuditEventId or OutboxEventId drawn");
+            return refuse(err::ERR_INTERNAL);
+        };
+        let event = ProfileEvent::of(
+            &input,
+            boot_epoch,
+            &self.local,
+            policy_generation,
+            (commit, *audit_event.as_bytes(), outbox_event),
+            *id,
+            crate::exec::audit_s1::wall_ns(),
+        );
+        let UpdateInput {
+            scope,
+            caller,
+            if_match,
+            body,
+        } = input;
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
+            grant,
+            commit,
+            caller.principal,
+        );
+        let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
+            actor: caller.principal,
+            key_fingerprint: caller.fingerprint,
+            binding_digest: caller.digest,
+            operation: PROFILE_OPERATION.into(),
+            committed_unix_ms: crate::exec::audit_s1::wall_ns()
+                .div_euclid(1_000_000)
+                .max(1),
+        };
+        let result = self.rt.block_on(
             nv_stx_cp_019_tikv_metadata::namespace_profile::update_namespace_profile(
                 self.authority.authority(),
                 &md_scope,
                 if_match,
                 body,
+                &idem,
+                move |from, to| event.draft(from, to),
             ),
-        ) {
-            Ok(v) => {
-                tracing::info!(
-                    profile_version = v,
-                    "SCC profile update: 0xC0 version appended"
-                );
-                DispatchResponse {
-                    status: 200,
-                    body: format!("{{\"profile_version\":\"{v}\"}}").into_bytes(),
-                    etag_revision: Some(v),
-                }
+        );
+        profile_answer(result, scope, id, commit)
+    }
+}
+
+/// The dispatch answer to CP-019's result for `scope`: a commit or a replay is 200 with the version, its ETag and the
+/// encoded T1 AuditRef of the first commit's row (a replay's is byte-identical); `MD_AMBIGUOUS_COMMIT` carries `commit`
+/// to reconcile by; any other refusal is its registered problem document, so a concurrent loser's `MD_CONFLICT` reaches
+/// the client as its registry's retryable `overloaded`/`backoff`, never a 2xx and never `ERR_IDEMPOTENCY_KEY_REUSED`.
+fn profile_answer(
+    result: Result<
+        nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated,
+        nv_stx_errors::NvStxError,
+    >,
+    scope: nv_stx_types::NamespaceScope,
+    id: &[u8; 16],
+    commit: nv_stx_types::id::CommitId,
+) -> DispatchResponse {
+    let internal = || DispatchResponse {
+        status: 500,
+        body: Vec::new(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    match result {
+        Ok(u) => {
+            tracing::info!(
+                profile_version = u.version,
+                replayed = u.replayed,
+                audit.partition = u.audit.partition,
+                audit.commit_order = u.audit.commit_order,
+                "SCC profile update: 0xC0 version committed with its T1 audit row and idempotency record"
+            );
+            let v = u.version;
+            DispatchResponse {
+                status: 200,
+                body: format!("{{\"profile_version\":\"{v}\"}}").into_bytes(),
+                etag_revision: Some(v),
+                audit_ref: profile_audit_ref(scope, &u),
             }
-            // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
-            Err(e) if e.code() == nv_stx_errors::md::MD_AMBIGUOUS_COMMIT => {
-                let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
-                    kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
-                    id: commit.to_text(),
-                };
-                dispatch::problem_response_reconciled(e.code(), id, Some(reconcile))
-                    .unwrap_or_else(|| refuse(err::ERR_INTERNAL))
-            }
-            Err(e) => {
-                tracing::warn!(code = %e.code(), "SCC profile update refused by CP-019");
-                dispatch::problem_response(e.code(), id)
-                    .unwrap_or_else(|| refuse(err::ERR_INTERNAL))
-            }
+        }
+        // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
+        Err(e) if e.code() == nv_stx_errors::md::MD_AMBIGUOUS_COMMIT => {
+            let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
+                kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+                id: commit.to_text(),
+            };
+            dispatch::problem_response_reconciled(e.code(), id, Some(reconcile))
+                .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
+                .unwrap_or_else(internal)
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC profile update refused by CP-019");
+            dispatch::problem_response(e.code(), id)
+                .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
+                .unwrap_or_else(internal)
         }
     }
 }
 
+// (S1.18 step 4) the product's inputs to one `internal.auz.session_resolve`: the same store, admission and runtime the
+// profile update uses, and the verified catalog's cluster
+impl crate::scc_session::SessionResolveDeps for ProductHandler {
+    type Authority = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    type Live = crate::scc_session::AdmissionLive;
+    fn authority(&self) -> &Self::Authority {
+        self.authority.authority()
+    }
+    fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
+        self.stand_ins.cluster()
+    }
+    fn local(&self) -> &nv_stx_kernel::authority::LocalService {
+        &self.local
+    }
+    fn time(&self) -> Option<nv_stx_auth::cluster_session::wire::ServedTime> {
+        // SEAM-14 OD-AUZ-05: (XO ruling TT-A1) the T2 Evaluator's qualified time, never the kernel or system clock
+        let (q, quality) = self.time.now().ok()?;
+        crate::scc_session::served_time(&q, quality)
+    }
+    fn live(&self) -> Result<Self::Live, ErrorCode> {
+        use crate::own_admission::NotAdmitted;
+        let admission = match self.own.admitted_now() {
+            Ok(a) => Some(a),
+            Err(NotAdmitted::FeedStale) => return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
+            Err(_) => None,
+        };
+        Ok(crate::scc_session::AdmissionLive {
+            local: self.local,
+            admission,
+        })
+    }
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        self.rt.block_on(f)
+    }
+}
+
 impl MetadataHandler for ProductHandler {
-    fn handle(&self, _origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
+    fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
         let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
             // decode_request checked it; never reached
             return DispatchResponse {
                 status: 500,
                 body: Vec::new(),
                 etag_revision: None,
+                audit_ref: Vec::new(),
             };
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
-            // the allowlist names nothing else; a new entry needs its own arm here
+            // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
+            crate::scc_session::OP_SESSION_RESOLVE => {
+                crate::scc_session::answer(self, origin, &id, request)
+            }
+            // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
                     status: 501,
                     body: Vec::new(),
                     etag_revision: None,
+                    audit_ref: Vec::new(),
                 })
             }
         }
@@ -774,13 +1222,22 @@ pub(crate) fn start(
     catalog: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
     own: &Arc<crate::acceptor::OwnAdmission>,
     local: nv_stx_kernel::authority::LocalService,
+    boot_epoch: Option<u32>,
+    time: crate::time_sampler::TimeHandle,
 ) {
+    if boot_epoch.is_none() {
+        tracing::warn!(
+            "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
+        );
+    }
     spawn(ProductHandler::new(
         authority.clone(),
         catalog.clone(),
         Arc::clone(own),
         local,
         tokio::runtime::Handle::current(),
+        boot_epoch,
+        time,
     ));
 }
 
