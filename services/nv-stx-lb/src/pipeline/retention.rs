@@ -123,6 +123,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         let plan = self
             .resolve_version(&r, &eh, scope, key_bytes, selector)
             .await?;
+        // S3.5 slice 3b-i (SEAM-16 INV-EXT-27; 3a review MED): a GetObjectRetention reads the version, so a derived
+        // one's sources are decided first; a PutObjectRetention reads nothing of it
+        if !put {
+            self.guard_lineage(&r, &plan).await?;
+        }
         let bucket = r.decided.bucket.clone();
         let local = LocalService {
             issuer: peer.own_admission.service,

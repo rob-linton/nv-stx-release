@@ -1072,16 +1072,24 @@ fn header_for(
     r: &nv_stx_encoded_store::store::RecordWrite<'_>,
 ) -> Result<RecordHeaderV1, PfError> {
     let rep: Representation = r.representation;
+    // SEAM-04 INV-PF-25: the required bits follow the applied codes, so a flag and its code never disagree; a raw record
+    // carries neither bit (INV-PF-05), exactly as before
+    let mut required_features = 0;
+    if rep.encryption.code != repr::ENCRYPTION_NONE {
+        required_features |= nv_stx_format::record::REQ_ENCRYPTED;
+    }
+    if rep.compression.code != repr::COMPRESSION_NONE {
+        required_features |= nv_stx_format::record::REQ_COMPRESSED;
+    }
     // SEAM-04 INV-PF-25: q79 C10, a chained body's record carries REQ_CHAINED, derived from its own TLVs (the
     // codec refuses any disagreement), so a reader that does not know it refuses the record rather than misread it
     #[cfg(feature = "object-meta")]
-    let required_features = if nv_stx_format::object_meta::chained_tlvs(r.tlvs) {
-        nv_stx_format::record::REQ_CHAINED
-    } else {
-        0
-    };
+    let chained = nv_stx_format::object_meta::chained_tlvs(r.tlvs);
     #[cfg(not(feature = "object-meta"))]
-    let required_features = 0;
+    let chained = false;
+    if chained {
+        required_features |= nv_stx_format::record::REQ_CHAINED;
+    }
     Ok(RecordHeaderV1 {
         required_features,
         optional_features: 0,
