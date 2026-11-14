@@ -201,7 +201,8 @@ impl LastCapacity {
         };
         self.usable.store(usable, Ordering::Relaxed);
         self.free.store(free, Ordering::Relaxed);
-        let ms = u64::try_from(at.saturating_duration_since(self.base).as_millis()).unwrap_or(u64::MAX - 1);
+        let ms = u64::try_from(at.saturating_duration_since(self.base).as_millis())
+            .unwrap_or(u64::MAX - 1);
         self.read_ms.store(ms.saturating_add(1), Ordering::Release);
     }
 
@@ -510,7 +511,12 @@ pub(super) fn home_of<T>(
 ) -> nv_stx_cp_013_placement::HomePick {
     let view = |i: usize| {
         let (id, _) = scopes.get(i)?;
-        pools.iter().find(|p| p.id == *id)?.placement.as_ref()?.view(now)
+        pools
+            .iter()
+            .find(|p| p.id == *id)?
+            .placement
+            .as_ref()?
+            .view(now)
     };
     pick_home(scopes.len(), view, SLOT_BYTES, cursor)
 }
