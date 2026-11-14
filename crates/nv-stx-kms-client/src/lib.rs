@@ -180,6 +180,27 @@ impl KeyProviderHandle {
         }
     }
 
+    /// [`Self::admit`] for a caller that seals and opens records itself (WP-M0-20 task 4c slice 2b: storage's
+    /// `provider-cp-011` build, the one key-using consumer): an unselected request proceeds with no key call, and a
+    /// selected one proceeds when a configured KMS has not failed its last connect or `HELLO`. The DEK requests that
+    /// follow fail closed on their own if the KMS then refuses (SEAM-15 INV-KEY-03). A caller without a record sealer
+    /// keeps [`Self::admit`], which refuses every selected request.
+    ///
+    /// # Errors
+    /// For a `selected` request: [`KeyError::NotConfigured`] with an [`Self::Absent`] handle;
+    /// [`KeyError::AuthorityUnavailable`] when the configured KMS's last connect or `HELLO` failed.
+    pub fn admit_sealing(&self, selected: bool) -> Result<(), KeyError> {
+        match (self, selected) {
+            (_, false) => Ok(()),
+            (Self::Absent, true) => Err(KeyError::NotConfigured),
+            // SEAM-15 INV-KEY-03: a KMS known to be unavailable refuses before any byte, never a raw write
+            (Self::Present(p), true) => match p.status() {
+                DataKmsStatus::Unavailable(_) => Err(KeyError::AuthorityUnavailable),
+                _ => Ok(()),
+            },
+        }
+    }
+
     /// Pool-mode write DEKs (SEAM-15 §3.13 `IssueDekBatch`; slice 2a): `count` single-use DEKs for `bep` and record
     /// suite `suite` in the provider's locked arena, each with its envelope values. Taken one at a time with
     /// [`pool::DekBatch::next_write_key`].
@@ -238,6 +259,9 @@ mod tests {
         let h = KeyProviderHandle::default();
         assert_eq!(h.admit(false), Ok(()));
         assert_eq!(h.admit(true), Err(KeyError::NotConfigured));
+        // slice 2b: a record-sealing caller is refused the same way when no KMS is configured
+        assert_eq!(h.admit_sealing(false), Ok(()));
+        assert_eq!(h.admit_sealing(true), Err(KeyError::NotConfigured));
     }
 
     /// SEAM-15 INV-KEY-01/-03, slice 2a. DENY: an `Absent` handle refuses `IssueDekBatch` and `UnwrapDeks` with

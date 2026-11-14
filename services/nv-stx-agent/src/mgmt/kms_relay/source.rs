@@ -198,7 +198,8 @@ pub(crate) fn start_feed(
     keys: &Keys,
     mk_cert: &[u8],
 ) -> Result<HeldFeed, Closed> {
-    FeedClient::spawn(FeedClientConfig {
+    // WP-D3-17 L2b: the agent is one of the services that alert on a stale feed (q122)
+    FeedClient::spawn_alerting(FeedClientConfig {
         voters: voters(feed, bundle, keys, mk_cert)?,
         trust_domain: bundle.trust_domain().to_owned(),
         cluster_id: bundle.cluster_id(),
