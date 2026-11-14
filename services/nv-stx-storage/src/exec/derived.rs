@@ -235,34 +235,6 @@ pub(crate) struct DerivedSink {
     /// S6.22 slice A: the bench gate whose option (A) flag says commit times come from PD's TSO (read at each publish,
     /// as a PUT's; `None`: never configured, the commit clock's wall time).
     pub(crate) bench: Option<Arc<super::bench_ack::BenchAck>>,
-    /// Rob q125: the host's EC layout and PD reader ([`crate::ec::EcSetup`]; `None`: no layout). Under a layout an
-    /// output publishes only where its inline copy has the layout's tolerance ([`ec_inline_covered`]).
-    pub(crate) ec: Option<crate::ec::EcSetup>,
-}
-
-/// Rob q125, INTERIM (XO ruling of 14 November 2026, #2413): slice 1 publishes a derived output only inline, in its
-/// version row in TiKV. Under an EC layout an inline body counts as protected only when PD keeps at least `m + 1`
-/// replicas of that row (the PUT path's rule, `exec::ec::limits`). When PD keeps fewer, or its count is unknown (no
-/// production reader yet, [`crate::ec::UnreadPdReplicas`]), the output is refused `ERR_UNSUPPORTED` before any read or
-/// write, and its job dead-letters as for an output over the inline bound. So no derived output is stored with less than
-/// the layout's loss tolerance. Acceptable only as an interim: no production plugin binding exists (the zero-plugin
-/// host; derived outputs are `dev-gate` only). The m + 1 copies route for derived outputs replaces it (follow-up PR).
-pub(super) fn ec_inline_covered(
-    m: u8,
-    replicas: &dyn crate::ec::PdReplicas,
-) -> Result<(), PublishFailure> {
-    let need = u64::from(m).saturating_add(1);
-    let have = replicas.max_replicas();
-    if have.is_some_and(|r| r >= need) {
-        return Ok(());
-    }
-    tracing::warn!(
-        pd.max_replicas = ?have,
-        need,
-        "exec: a derived output is refused under the EC layout: its inline copy would not have m + 1 replicas (PD \
-         keeps fewer, or its count is unknown); ERR_UNSUPPORTED until derived outputs take the copies route"
-    );
-    Err(refused(err::ERR_UNSUPPORTED))
 }
 
 impl core::fmt::Debug for DerivedSink {
@@ -417,9 +389,6 @@ impl DerivedSink {
     ) -> Result<PublishedVersion, PublishFailure> {
         let scope = *source.scope();
         let grant = precheck(self.grant, &self.limits, p)?;
-        if let Some(ec) = &self.ec {
-            ec_inline_covered(ec.layout.m, ec.replicas.as_ref())?;
-        }
         let facts = self
             .reads
             .job_facts(&scope, p.bucket)

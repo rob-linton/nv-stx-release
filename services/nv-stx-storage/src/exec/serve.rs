@@ -1139,8 +1139,8 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`],
-    /// [`Self::with_content_type_index`] and [`Self::with_ec`] (Rob q125: it takes the host's EC layout and PD reader).
+    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`] and
+    /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
         &self,
@@ -1170,7 +1170,6 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
-            ec: self.ec.clone(),
         })
     }
 
