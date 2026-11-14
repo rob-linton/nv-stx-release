@@ -568,6 +568,114 @@ fn the_bed_build_refuses_the_store_beside_the_files() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 
+/// WP-D3-17 L2b: the lb's `[identity.feed]`, in nv-stx-config's one shape and validation (the SEAM-19 key owner's
+/// conditions 1 and 3). ALLOW: a feed with one voter parses, defaults applied; absent is no feed. DENY: a threshold at
+/// TTL_MAX (259200 s) is refused by its own reason, an unknown key in the table is refused.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn l2b_the_bed_build_takes_the_feed_and_refuses_a_threshold_at_ttl_max() {
+    let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16])
+        .expect("node")
+        .to_text();
+    let with_feed = |tag: &str, staleness: Option<u64>| {
+        let mut v = values(tag);
+        v["identity"]["feed"] = json!({
+            "cluster_id": "c1".repeat(16),
+            "voters": [{ "member_id": "4d".repeat(16), "node": node, "addr": "10.0.0.9:7470" }],
+        });
+        if let Some(s) = staleness {
+            v["identity"]["feed"]["max_staleness_s"] = json!(s);
+        }
+        v
+    };
+    // ALLOW
+    let c = parse_mapped(&file(values("no-feed"), ROLE)).expect("valid");
+    assert!(c.identity_feed.is_none());
+    let c = parse_mapped(&file(with_feed("feed", None), ROLE)).expect("valid");
+    let f = c.identity_feed.expect("the feed");
+    assert_eq!(
+        (
+            f.cluster_id,
+            f.voters.len(),
+            f.max_staleness_s,
+            f.max_clock_skew_s
+        ),
+        ([0xc1; 16], 1, 120, 300)
+    );
+    // DENY
+    assert_eq!(
+        refused(with_feed(
+            "ttl",
+            Some(nv_stx_config::bootstrap::SERVICE_TTL_MAX_S)
+        )),
+        LbConfigError::Field {
+            key: "identity.feed.max_staleness_s",
+            rule: "must be below the service decision TTL_MAX"
+        }
+    );
+    let mut v = with_feed("unknown", None);
+    v["identity"]["feed"]["refuse_when_stale"] = json!(true);
+    assert_ne!(
+        parse_mapped(&file(v, ROLE)).map(|c| c.identity_feed.is_some()),
+        Ok(true),
+        "a key outside the one shape never parses"
+    );
+}
+
+/// WP-D3-17 L2b (the XO's HIGH 2; the SEAM-19 key owner's condition (c)): a product build parses `[identity.feed]`
+/// with the same one parser ([`nv_stx_config::bootstrap::FeedValues::validate`]). ALLOW: beside `[identity.store]`,
+/// defaults applied. DENY: a bed-only key (`identity.files` beside it, `admission_signers` inside the table) is an
+/// unknown key; a threshold at TTL_MAX is refused by its own reason.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_a_production_build_parses_the_feed_with_the_one_parser() {
+    let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16])
+        .expect("node")
+        .to_text();
+    let with_feed = |tag: &str| {
+        let mut v = values(tag);
+        v["identity"] = json!({
+            "store": store_values(),
+            "feed": {
+                "cluster_id": "c1".repeat(16),
+                "voters": [{ "member_id": "4d".repeat(16), "node": node, "addr": "10.0.0.9:7470" }],
+            },
+        });
+        v
+    };
+    // ALLOW
+    let c = parse_mapped(&file(with_feed("prod-feed"), ROLE)).expect("valid");
+    let f = c.identity_feed.expect("the feed, in a product build");
+    assert_eq!(
+        (
+            f.cluster_id,
+            f.voters.len(),
+            f.max_staleness_s,
+            f.max_clock_skew_s
+        ),
+        ([0xc1; 16], 1, 120, 300)
+    );
+    assert!(c.identity_store.is_some());
+    // DENY (c): the bed's identity table beside the feed
+    let mut v = with_feed("prod-feed-files");
+    v["identity"]["files"] = json!({ "admission_signers": "/etc/nvstx-bed/signers.cbor" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // DENY (c): a bed-only key inside the feed table
+    let mut v = with_feed("prod-feed-signers");
+    v["identity"]["feed"]["admission_signers"] = json!("/etc/nvstx-bed/signers.cbor");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // DENY: the threshold at TTL_MAX
+    let mut v = with_feed("prod-feed-ttl");
+    v["identity"]["feed"]["max_staleness_s"] = json!(nv_stx_config::bootstrap::SERVICE_TTL_MAX_S);
+    assert_eq!(
+        refused(v),
+        LbConfigError::Field {
+            key: "identity.feed.max_staleness_s",
+            rule: "must be below the service decision TTL_MAX"
+        }
+    );
+}
+
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn a_production_build_refuses_the_file_identity() {
@@ -1471,6 +1579,9 @@ fn product_config(
     v["net"]["frontend"] = json!({ "interface": "lo", "address": "127.0.0.1" });
     v["net"]["listeners"]["lb_s3"]["port"] = json!(port);
     v["runtime_dir"] = json!(d.to_str().expect("utf-8"));
+    // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): a `prod` bundle's start needs `[identity.feed]`; the
+    // world's one feed-sign member as the voter, at a closed loopback port (the feed stays stale: an advisory)
+    v["identity"]["feed"] = l2b_world_feed();
     let mut cfg = parse_mapped(&file(v, ROLE)).expect("harness: a valid product configuration");
     // the store's parse is `a_production_build_takes_the_endpoint_keys_all_or_none`'s; here its files are the world's
     cfg.identity_store = Some(store);
@@ -1478,6 +1589,70 @@ fn product_config(
     assert_eq!(cfg.exec_sessions, default_exec_sessions());
     cfg.exec_sessions = 1;
     (cfg, held, w)
+}
+
+/// WP-D3-17 L2b: the product [`World`](crate::admission::product_tests::World)'s `[identity.feed]`: its cluster and
+/// its one feed-sign member (node `0x11..`), read at a loopback port nothing listens on.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn l2b_world_feed() -> Value {
+    let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16])
+        .expect("node")
+        .to_text();
+    json!({
+        "cluster_id": "5c".repeat(16),
+        "voters": [{ "member_id": "4d".repeat(16), "node": node, "addr": "127.0.0.1:9" }],
+    })
+}
+
+/// WP-D3-17 L2b: a product configuration parsed by the lb's real parser with `feed` as `[identity.feed]` (the
+/// session's product tests).
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn l2b_parsed_with_feed(feed: Value) -> LbConfig {
+    let mut v = values("l2b-session");
+    v["identity"]["feed"] = feed;
+    parse_mapped(&file(v, ROLE)).expect("harness: a valid product configuration")
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b), through the real product start: a node admitted in the `prod`
+/// trust domain whose configuration carries dev-looking strings (its runtime directory and world are named
+/// `dev-0123456789abcdef`) and no `[identity.feed]`: exit 78 naming `identity.feed`, no storage session, no bind, never
+/// READY. The domain is the verified bundle's, never configuration text. ALLOW: the product start test above, the same
+/// configuration with the feed, reaches the lb.s3 bind.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_a_prod_node_with_dev_looking_config_and_no_feed_refuses_to_start() {
+    use crate::admission::product_tests::at_now;
+    let (mut cfg, _held, w) = product_config("dev-0123456789abcdef");
+    assert!(
+        cfg.runtime_dir
+            .to_string_lossy()
+            .contains("dev-0123456789abcdef"),
+        "harness: the configuration carries the dev-looking string"
+    );
+    cfg.identity_feed = None;
+    let agent = l2_agent_for(&cfg, &w);
+    let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+    agent.stop();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("the lb's service decision is the agent's")),
+        "harness: the start reached the feed step on a prod identity; {lines:#?}"
+    );
+    assert_eq!(code, 78, "DENY: no feed in prod; {lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("configuration refused") && l.contains("identity.feed")),
+        "DENY: the refusal names identity.feed; {lines:#?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("storage session ready") || l.contains("lb.s3 cannot be bound")),
+        "DENY: no session, no bind; {lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("READY=1")), "{lines:#?}");
 }
 
 /// WP-D3-17 L2: a fake agent on `cfg`'s runtime directory serving the world's production Lb decision for `cfg`'s
