@@ -18,7 +18,7 @@
 //!   Not `Enabled`, a revocation floor, another release or schema digest, or a subscribed hook outside its allowed
 //!   hooks: `ERR_FAILED_PREREQUISITE`. Nothing is written.
 //! - **DEV-1 reconciler** (S3.6 replaces it). The binding is created `Active` when its release is staged on this node
-//!   (`staged_here`, in-memory, decided before the transaction), else `Pending`; a required gate of a `Pending` binding
+//!   ([`ReleaseStaging::staged_here`], in-memory: no I/O, no await), else `Pending`; a required gate of a `Pending` binding
 //!   refuses the PUT (SEAM-16 INV-EXT-18). A binding created before its release is staged stays `Pending` until the
 //!   owner re-enables it.
 //! - **One transaction** (R22/R23): the binding at generation 1 (insert-if-absent), the bucket's head row advanced from
@@ -41,14 +41,39 @@ use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::tenant_installation::TenantInstallation;
 use nv_stx_types::id::{BindingId, InstallationId, OutboxEventId, PrincipalId};
 
+/// DEV-1 reconciler hook (S3.6 replaces it; nv-stx3's condition i): whether `release` is staged on this node. In
+/// memory only (no I/O, no await: it is asked inside the transaction). A build with no staged release answers `false`
+/// always, so every binding it creates stays `Pending` and fails closed.
+pub trait ReleaseStaging: Send + Sync {
+    fn staged_here(&self, release: &[u8; 32]) -> bool;
+}
+
+/// No release is staged on this node: every binding is created `Pending`.
+pub struct NothingStaged;
+
+impl ReleaseStaging for NothingStaged {
+    fn staged_here(&self, _: &[u8; 32]) -> bool {
+        false
+    }
+}
+
+/// Exactly one release is staged on this node (the DEV-1 bed's `[dev_gate] release_digest`).
+pub struct StagedRelease(pub [u8; 32]);
+
+impl ReleaseStaging for StagedRelease {
+    fn staged_here(&self, release: &[u8; 32]) -> bool {
+        &self.0 == release
+    }
+}
+
 /// What the bucket owner asked for (the route body, already parsed and bounded by the caller).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingCreate {
     /// The new binding's ID, minted fresh by the caller (never a request field).
     pub binding: BindingId,
     pub installation: InstallationId,
+    /// Must equal the installation's (the binding pins the installation's schema digest as it is).
     pub release_digest: [u8; 32],
-    pub schema_digest: [u8; 32],
     /// At least one; R22's rules apply (each hook subscribable, a mode it offers, strictly increasing).
     pub subscriptions: Vec<Subscription>,
     /// The binding's validated settings (canonical JSON, field 32), or `None` for a configless binding.
@@ -132,7 +157,7 @@ pub async fn create_binding<A, F>(
     scope: &MetadataScope,
     req: &BindingCreate,
     idem: &CreateIdempotency,
-    staged_here: bool,
+    staging: &(impl ReleaseStaging + ?Sized),
     events: CreateEvents<F>,
 ) -> Result<BindingCreated, MdError>
 where
@@ -151,7 +176,7 @@ where
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    match stage(&mut txn, scope, req, idem, staged_here, events).await {
+    match stage(&mut txn, scope, req, idem, staging, events).await {
         // the commit is self-marked (the scope's CommitId): no marker row
         Ok(c) if !c.replayed => txn.commit(None).await.map(|_| c),
         Ok(c) => {
@@ -170,7 +195,7 @@ async fn stage<T: GuardedTxn + Send, F>(
     scope: &MetadataScope,
     req: &BindingCreate,
     idem: &CreateIdempotency,
-    staged_here: bool,
+    staging: &(impl ReleaseStaging + ?Sized),
     events: CreateEvents<F>,
 ) -> Result<BindingCreated, MdError>
 where
@@ -239,7 +264,6 @@ where
     // schema, and every subscribed hook one it allows
     let pins = install.pinnable()
         && install.release() == Some(req.release_digest)
-        && install.schema() == Some(req.schema_digest)
         && !req.subscriptions.is_empty()
         && req
             .subscriptions
@@ -258,7 +282,7 @@ where
         .checked_add(1)
         .ok_or_else(|| malformed("the binding set generation is exhausted"))?;
     // DEV-1 reconciler (S3.6 replaces it): Active only when the pinned release is staged on this node
-    let effective = if staged_here {
+    let effective = if staging.staged_here(&req.release_digest) {
         EffectiveState::Active
     } else {
         EffectiveState::Pending
@@ -270,7 +294,7 @@ where
         installation_id: req.installation.as_bytes().to_vec(),
         installation_generation: install.generation,
         release_digest: req.release_digest.to_vec(),
-        schema_digest: req.schema_digest.to_vec(),
+        schema_digest: install.schema_digest.clone(),
         desired_state: DesiredState::Enabled as i32,
         disable_mode: 0,
         effective_state: effective as i32,

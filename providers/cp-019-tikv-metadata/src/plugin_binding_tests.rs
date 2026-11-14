@@ -13,7 +13,9 @@
 )]
 
 use super::*;
-use crate::plugin_binding::{BindingCreate, CreateEvents, CreateIdempotency, create_binding};
+use crate::plugin_binding::{
+    BindingCreate, CreateEvents, CreateIdempotency, NothingStaged, StagedRelease, create_binding,
+};
 use nv_stx_metadata::authority::{
     IdempotencyRecordKey, OutboxEventDraft, PluginBindingKey, TenantInstallationKey,
 };
@@ -101,7 +103,6 @@ fn req(binding: u8, hooks: &[u32]) -> BindingCreate {
         binding: BindingId::from_bytes([binding; 16]).unwrap(),
         installation: InstallationId::from_bytes(INSTALL).unwrap(),
         release_digest: RELEASE,
-        schema_digest: SCHEMA,
         subscriptions: hooks
             .iter()
             .map(|&hook| Subscription {
@@ -161,7 +162,19 @@ fn run(
     i: &CreateIdempotency,
     staged: bool,
 ) -> Result<crate::plugin_binding::BindingCreated, MdError> {
-    block_on(create_binding(mem, s, r, i, staged, events()))
+    // The DEV-1 staging answer: RELEASE staged here, or nothing staged (a build with no dev_gate).
+    if staged {
+        block_on(create_binding(
+            mem,
+            s,
+            r,
+            i,
+            &StagedRelease(RELEASE),
+            events(),
+        ))
+    } else {
+        block_on(create_binding(mem, s, r, i, &NothingStaged, events()))
+    }
 }
 
 /// The stored rows of `family` (by the key's own family byte).
@@ -193,6 +206,8 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
         .record;
     assert_eq!(b.effective_state, EffectiveState::Active as i32);
     assert_eq!(b.installation_id, INSTALL.to_vec());
+    // the binding pins the installation's schema digest (the route body carries none)
+    assert_eq!(b.schema_digest, SCHEMA.to_vec());
     let head = mem
         .get::<BindingSetHead>(&s, &PluginBindingKey::head(bucket(BK)))
         .unwrap();
@@ -305,14 +320,6 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
             installation(),
             BindingCreate {
                 release_digest: [0xEE; 32],
-                ..req(0xB1, &[1])
-            },
-            err::ERR_FAILED_PREREQUISITE,
-        ),
-        (
-            installation(),
-            BindingCreate {
-                schema_digest: [0xEE; 32],
                 ..req(0xB1, &[1])
             },
             err::ERR_FAILED_PREREQUISITE,
