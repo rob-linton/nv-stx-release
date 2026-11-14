@@ -203,7 +203,7 @@ fn notifications_are_not_answered_and_ping_is() {
 }
 
 #[test]
-fn tools_list_is_exactly_the_33_tools_with_closed_schemas() {
+fn tools_list_is_exactly_the_35_tools_with_closed_schemas() {
     let r = drive(&no_child(), req(3, "tools/list", json!({})).as_bytes(), 1);
     let tools = r[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -243,15 +243,17 @@ fn tools_list_is_exactly_the_33_tools_with_closed_schemas() {
             "dev_faults_show",
             "dev_faults_remove",
             "dev_sessions_readiness",
+            "dev_sessions_reset",
+            "dev_sessions_reseed",
         ]
     );
-    assert_eq!(tools.len(), 33);
-    // 21 read-only and twelve writes
+    assert_eq!(tools.len(), 35);
+    // 21 read-only and fourteen writes
     let read_only = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == json!(true))
         .count();
-    assert_eq!((read_only, tools.len() - read_only), (21, 12));
+    assert_eq!((read_only, tools.len() - read_only), (21, 14));
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -683,15 +685,17 @@ fn tools_list_is_exactly_the_33_tools_with_closed_schemas() {
 /// The initialize instructions name the ten writing tools, say the record tools only record (none builds, captures,
 /// bootstraps, runs or touches a card), that the core-bootstrap record takes no credential, and what no tool does.
 #[test]
-fn initialize_instructions_name_the_twelve_writes_and_that_records_only_record() {
+fn initialize_instructions_name_the_fourteen_writes_and_that_records_only_record() {
     let r = drive(&no_child(), req(1, "initialize", json!({})).as_bytes(), 1);
     let text = r[0]["result"]["instructions"].as_str().unwrap();
     for needle in [
-        "except twelve",
+        "except fourteen",
         "dev_faults_create and dev_faults_remove are the two that reach a card",
         "ARM and DISARM a failpoint fault",
         "dev_sessions_create",
         "dev_sessions_stop",
+        "dev_sessions_reset and dev_sessions_reseed, which RECORD the session's next workspace generation and reach \
+         no card",
         "dev_os_actions_report",
         "dev_artifacts_record",
         "dev_bundles_create",
@@ -749,6 +753,20 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
                 "sessions",
                 "readiness",
                 DS,
+            ],
+        ),
+        (
+            "dev_sessions_reset",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "reset", DS,
+            ],
+        ),
+        (
+            "dev_sessions_reseed",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "reseed", DS,
             ],
         ),
         (
@@ -817,7 +835,7 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
 }
 
 /// DENY: a lost answer to a write (the CLI's exit 12) is an error with kind outcome_unknown, never a success, for
-/// every one of the twelve writes, the cancels and `dev_faults_remove` included; the CLI's stderr line stays inside the untrusted
+/// every one of the fourteen writes, the cancels and `dev_faults_remove` included; the CLI's stderr line stays inside the untrusted
 /// wrapper. Paired with the exit-0 ALLOWs.
 #[test]
 fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
@@ -828,6 +846,9 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
             json!({"cards": [ND], "workspace": "ws", "operations": ["a"]}),
         ),
         ("dev_sessions_stop", json!({"session_id": DS})),
+        // a lost answer to a reset or reseed may have recorded the next workspace generation
+        ("dev_sessions_reset", json!({"session_id": DS})),
+        ("dev_sessions_reseed", json!({"session_id": DS})),
         ("dev_os_actions_report", report_ok()),
         ("dev_artifacts_record", record_ok("dev_artifacts_record")),
         ("dev_bundles_create", record_ok("dev_bundles_create")),

@@ -17,6 +17,8 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_sessions_list` | `nv-stxctl --output json [--profile <p>] console dev sessions list` | no |
 | `dev_sessions_show` | `nv-stxctl --output json [--profile <p>] console dev sessions show <session_id>` | no |
 | `dev_sessions_readiness` | `nv-stxctl --output json [--profile <p>] console dev sessions readiness <session_id>` | no |
+| `dev_sessions_reset` | `nv-stxctl --output json [--profile <p>] console dev sessions reset <session_id>` | yes: records the session's next workspace generation (reaches no card) |
+| `dev_sessions_reseed` | `nv-stxctl --output json [--profile <p>] console dev sessions reseed <session_id>` | yes: records the session's next workspace generation (reaches no card) |
 | `dev_sessions_create` | `nv-stxctl --output json [--profile <p>] console dev sessions create --card <nd_…> [--card …] --workspace <ws> --operations <a,b,…> [--endpoint-allow <e>]… [--ttl <ttl_s>]` | yes: creates a development session |
 | `dev_sessions_stop` | `nv-stxctl --output json [--profile <p>] console dev sessions stop <session_id>` | yes: stops a development session |
 | `dev_os_actions_list` | `nv-stxctl --output json [--profile <p>] console dev os-actions list <session_id>` | no |
@@ -49,7 +51,8 @@ JSON-RPC error -32602 before anything runs. The child's argv is built only from 
 become an option.
 
 - `operations_show` takes `op_id` (the canonical `op_…` text form) and an optional `wait_s` from 1 to 3600.
-- `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_stop` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
+- `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_stop`, `dev_sessions_reset`,
+  `dev_sessions_reseed` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
   form. Every other `dev_*` tool except `dev_sessions_create` takes it too.
 - `dev_os_actions_report` takes four arguments, all required:
   - `session_id`: the canonical `ds_…` text form;
@@ -119,10 +122,13 @@ become an option.
   As for sessions, the adapter is stricter than the CLI: a target, an ABI, a label, a trust anchor or a fault instance
   may not start with `-`.
 
-**Writes.** Exactly twelve tools write, all on the PDK console's `/dev/v1`:
+**Writes.** Exactly fourteen tools write, all on the PDK console's `/dev/v1`:
 
 - `dev_sessions_create` and `dev_sessions_stop` create and stop a development session
   (`POST /dev/v1/sessions` and `POST /dev/v1/sessions/{ds}/stop`);
+- `dev_sessions_reset` and `dev_sessions_reseed` record the session's next workspace generation
+  (`POST /dev/v1/sessions/{ds}/reset` and `…/reseed`): the console reaches no card for them, the card side stays
+  `pending`, and each call records another generation;
 - `dev_os_actions_report` appends an OS-action record to a session (`POST /dev/v1/sessions/{ds}/os-actions`);
 - `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
   `dev_runs_submit` add an artifact, bundle, core-bootstrap, build or run record to a session
@@ -155,11 +161,11 @@ records an SSH/OS action that the tooling has already performed by other means: 
 for it. Run the action first, then report it. A card the session did not pin is refused (`permission_denied`, exit 4),
 and a session that is not the caller's, or is stopped or expired, is `not_found` (exit 5).
 
-**Console authority.** The 23 `dev_*` tools run at console authority. The profile
+**Console authority.** The 26 `dev_*` tools run at console authority. The profile
 they use (`profile`, or the file's `default_profile`) must be a profile of authority `console` for a PDK console. Any
 other profile gets the CLI's own refusal.
 
-**A lost answer.** When the answer to any of the ten writes is lost, the CLI exits 12. The result is then an error
+**A lost answer.** When the answer to any of the fourteen writes is lost, the CLI exits 12. The result is then an error
 (`isError` true) with kind `outcome_unknown`, never a success. The same holds when the adapter kills a write tool at
 its deadline, or a write tool's child ends on a signal. The session may or may not have been created or stopped, the
 record may or may not have been written, and the build or run may or may not have been cancelled: check with the

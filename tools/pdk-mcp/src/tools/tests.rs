@@ -122,6 +122,28 @@ fn each_dev_session_tool_builds_its_exact_argv() {
             ],
         ),
         (
+            "dev_sessions_reset",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "reset", DS,
+            ],
+        ),
+        (
+            "dev_sessions_reseed",
+            json!({"session_id": DS, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "reseed",
+                DS,
+            ],
+        ),
+        (
             "dev_sessions_stop",
             json!({"session_id": DS, "profile": "pdk"}),
             &[
@@ -312,13 +334,16 @@ fn injected_or_malformed_arguments_are_refused() {
 }
 
 /// DENY: a session ID that is an option, reshapes the path, is another kind, upper case, the wrong length, all zeros,
-/// missing or not a string, for show, readiness and stop alike. Paired with the ALLOW of the same tools above.
+/// missing or not a string, for show, readiness, stop, reset and reseed alike. Paired with the ALLOW of the same tools
+/// above.
 #[test]
 fn bad_session_ids_are_refused() {
     for name in [
         "dev_sessions_show",
         "dev_sessions_readiness",
         "dev_sessions_stop",
+        "dev_sessions_reset",
+        "dev_sessions_reseed",
     ] {
         let t = find(name).unwrap();
         for id in [
@@ -681,8 +706,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 33 tool names, in `tools/list` order.
-const NAMES: [&str; 33] = [
+/// The 35 tool names, in `tools/list` order.
+const NAMES: [&str; 35] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -716,10 +741,12 @@ const NAMES: [&str; 33] = [
     "dev_faults_show",
     "dev_faults_remove",
     "dev_sessions_readiness",
+    "dev_sessions_reset",
+    "dev_sessions_reseed",
 ];
 
-/// The twelve writing tools, in `tools/list` order.
-const WRITERS: [&str; 12] = [
+/// The fourteen writing tools, in `tools/list` order.
+const WRITERS: [&str; 14] = [
     "dev_sessions_create",
     "dev_sessions_stop",
     "dev_os_actions_report",
@@ -732,13 +759,15 @@ const WRITERS: [&str; 12] = [
     "dev_runs_cancel",
     "dev_faults_create",
     "dev_faults_remove",
+    "dev_sessions_reset",
+    "dev_sessions_reseed",
 ];
 
-/// The listing is exactly 33 tools with closed schemas: 21 read-only and the twelve dev writes, which are the only ones
-/// not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
+/// The listing is exactly 35 tools with closed schemas: 21 read-only and the fourteen dev writes, which are the only
+/// ones not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
-fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (33, 12));
+fn listing_is_closed_and_only_the_fourteen_dev_tools_write() {
+    assert_eq!((TOOLS.len(), WRITERS.len()), (35, 14));
     assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 21);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
@@ -793,6 +822,16 @@ fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
     let stop = find("dev_sessions_stop").unwrap().listing();
     assert_eq!(stop["annotations"]["idempotentHint"], json!(true));
     assert_eq!(stop["annotations"]["destructiveHint"], json!(true));
+    // each reset or reseed records another workspace generation, reaches no card and destroys nothing
+    for name in ["dev_sessions_reset", "dev_sessions_reseed"] {
+        let l = find(name).unwrap().listing();
+        assert_eq!(l["annotations"]["readOnlyHint"], json!(false), "{name}");
+        assert_eq!(l["annotations"]["destructiveHint"], json!(false), "{name}");
+        assert_eq!(l["annotations"]["idempotentHint"], json!(false), "{name}");
+        let text = l["description"].as_str().unwrap();
+        assert!(text.contains("RECORDS"), "{text}");
+        assert!(text.contains("reaches no card"), "{text}");
+    }
     // each report appends a record, and it destroys nothing
     let report = find("dev_os_actions_report").unwrap().listing();
     assert_eq!(report["annotations"]["readOnlyHint"], json!(false));

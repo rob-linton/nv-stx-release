@@ -1,7 +1,9 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly twelve tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
-//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
+//! Exactly fourteen tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
+//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_sessions_reset` and
+//! `dev_sessions_reseed` record the session's next workspace generation (the console reaches no card for them; the
+//! card side stays `pending`); `dev_os_actions_report`,
 //! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
@@ -623,6 +625,32 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         words: &["console", "dev", "sessions", "readiness"],
         args: Args::Session,
         effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_sessions_reset",
+        description: "WRITES. Runs `nv-stxctl console dev sessions reset <session_id> --output json` (POST \
+                      /dev/v1/sessions/{session_id}/reset on the PDK console): RECORDS the session's next workspace \
+                      generation, a reset; the console reaches no card for it, and the card side stays pending. Each \
+                      call records another generation; a created or active session of the caller's only (another \
+                      administrator's, or none, is not_found, exit 5). Needs a console-authority profile. A lost \
+                      answer is an error with kind outcome_unknown (exit 12): run dev_sessions_show and read \
+                      workspace_generation before resetting again.",
+        words: &["console", "dev", "sessions", "reset"],
+        args: Args::Session,
+        effect: Effect::Record,
+    },
+    ToolSpec {
+        name: "dev_sessions_reseed",
+        description: "WRITES. Runs `nv-stxctl console dev sessions reseed <session_id> --output json` (POST \
+                      /dev/v1/sessions/{session_id}/reseed on the PDK console): RECORDS the session's next workspace \
+                      generation, a reseed; the console reaches no card for it, and the card side stays pending. Each \
+                      call records another generation; a created or active session of the caller's only (another \
+                      administrator's, or none, is not_found, exit 5). Needs a console-authority profile. A lost \
+                      answer is an error with kind outcome_unknown (exit 12): run dev_sessions_show and read \
+                      workspace_generation before reseeding again.",
+        words: &["console", "dev", "sessions", "reseed"],
+        args: Args::Session,
+        effect: Effect::Record,
     },
 ];
 
