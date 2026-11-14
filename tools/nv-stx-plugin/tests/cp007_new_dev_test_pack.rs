@@ -57,9 +57,12 @@ fn cp007_runs_new_dev_test_and_pack_check() {
         "harness: {CP007}/Cargo.toml is missing (NO DATA)"
     );
 
-    // 1. new: the generator's manifest and descriptor for the package name are the checked-in plugin's, byte for
-    //    byte (MKT §11: kept as generated). src/main.rs is author code and has grown past the template's hooks
-    //    (WP-D2-08's metadata schema), so it is no longer compared; it must still start from the template's header.
+    // 1. new: the generator's descriptor for the package name is the checked-in plugin's, byte for byte (MKT §11:
+    //    kept as generated). The author manifest is the author's to grow (MKT §11: "selected hooks and requested
+    //    capabilities"; the file says "Edit it as the plugin grows"), and WP-D2-08's observe-committed feature adds a
+    //    hook, two capabilities and two metrics to it, so every line `new` generates must still be in it, in order,
+    //    with the additions between. src/main.rs is author code and has grown past the template's hooks (WP-D2-08's
+    //    metadata schema), so it is no longer compared; it must still start from the template's header.
     let parent = std::env::temp_dir().join(format!("nvstx-cp007-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&parent);
     std::fs::create_dir_all(&parent).unwrap();
@@ -73,16 +76,27 @@ fn cp007_runs_new_dev_test_and_pack_check() {
         parent_s,
     ]);
     assert_eq!(code, 0, "{err}");
-    for f in ["nv-stx-plugin.toml", "config.schema.json"] {
-        assert_eq!(
-            std::fs::read(parent.join(NAME).join(f)).unwrap(),
-            std::fs::read(Path::new(CP007).join(f)).unwrap(),
-            "{f} is not what `new {NAME}` generates"
+    assert_eq!(
+        std::fs::read(parent.join(NAME).join("config.schema.json")).unwrap(),
+        std::fs::read(Path::new(CP007).join("config.schema.json")).unwrap(),
+        "config.schema.json is not what `new {NAME}` generates"
+    );
+    let generated = std::fs::read_to_string(parent.join(NAME).join("nv-stx-plugin.toml")).unwrap();
+    let checked_in = std::fs::read_to_string(Path::new(CP007).join("nv-stx-plugin.toml")).unwrap();
+    let mut rest = checked_in.lines();
+    for line in generated.lines() {
+        assert!(
+            rest.any(|l| l == line),
+            "nv-stx-plugin.toml lost or reordered the generated line {line:?} of `new {NAME}`"
         );
     }
+    // whitespace aside: rustfmt puts a `plugin!` call with three or more handlers on several lines
     let plugin_line = format!("nv_stx_plugin_sdk::plugin!(\"{NAME}\"");
     for main in [parent.join(NAME), PathBuf::from(CP007)] {
-        let src = std::fs::read_to_string(main.join("src/main.rs")).unwrap();
+        let src: String = std::fs::read_to_string(main.join("src/main.rs"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
         assert!(
             src.contains("#![forbid(unsafe_code)]") && src.contains(&plugin_line),
             "{}: not a worker of package {NAME}",
@@ -114,8 +128,8 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    // CP-007's own unit tests: 7 in main.rs (both answers of each hook) and 5 in schema.rs
-    assert_eq!(host["tests_passed"], 12, "{j}");
+    // CP-007's own unit tests: 9 in main.rs (both answers of each hook) and 5 in schema.rs
+    assert_eq!(host["tests_passed"], 14, "{j}");
 
     // 4. pack --check: the extension manifest derives, and its entry is the binary cargo builds for the package
     let (code, out, err) = tool(&["pack", "--dir", CP007, "--check"]);

@@ -30,7 +30,49 @@ fn hide_embargoed(ctx: &MetadataContext) -> Decision {
     }
 }
 
-nv_stx_plugin_sdk::plugin!("nv-stx-cp-007-validator", validate_metadata, hide_embargoed);
+/// The counters `audit` adds to, declared in `nv-stx-plugin.toml`'s `[[metrics]]`.
+const OBJECTS_CONFORMING: &str = "objects_conforming";
+const OBJECTS_NONCONFORMING: &str = "objects_nonconforming";
+
+/// The message of the one log line per nonconforming object: fixed text, never built from request data.
+const NONCONFORMING_LOG: &str = "cp-007: a committed object's metadata does not match the schema";
+
+/// The `observe-committed` feature (WP-D2-08): checks a committed object's user metadata against the same schema as
+/// `put.admit`, which catches objects that reached the bucket without that gate (written before the binding, or by a
+/// path it does not cover). It counts each object as conforming or not, and logs the violated key and constraint of a
+/// nonconforming one, never the object's key, bucket or a metadata value. An observer never vetoes (SEAM-16
+/// INV-EXT-24): it always acknowledges, and a refused metric or log call is the host's to count, never a failure of
+/// the observer (SEAM-18 INV-TEL-36).
+#[hook("object.committed")]
+fn audit(ev: &CommittedEvent) -> Result<(), Reason> {
+    match conformance(ev) {
+        Ok(()) => {
+            let _ = ev.emit_counter(OBJECTS_CONFORMING, 1);
+        }
+        Err(violation) => {
+            let _ = ev.emit_counter(OBJECTS_NONCONFORMING, 1);
+            let said = violation.to_string();
+            let _ = ev.log_fields(
+                Level::Warn,
+                NONCONFORMING_LOG,
+                &[("violation", said.as_str())],
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether a committed object's user metadata matches [`schema::DEFAULT`]: the verdict `audit` counts.
+fn conformance(ev: &CommittedEvent) -> Result<(), schema::Violation> {
+    schema::check(schema::DEFAULT, |key| ev.user_metadata(key))
+}
+
+nv_stx_plugin_sdk::plugin!(
+    "nv-stx-cp-007-validator",
+    validate_metadata,
+    hide_embargoed,
+    audit
+);
 
 /// Unit tests of this worker's own decision logic: each declared hook has at least one case that continues and one
 /// that does not, built with `MetadataContext::new` and nothing beyond the SDK (SEAM-16 INV-EXT-58). They are never
@@ -108,6 +150,34 @@ mod author_unit_tests {
     fn unit_head_admit_continue_when_embargo_false() {
         let c = ctx("head.admit", &[("embargo", "false")]);
         assert_eq!(hide_embargoed(&c), Decision::Continue);
+    }
+
+    fn event(metadata: &[(&str, &str)]) -> CommittedEvent {
+        let md: BTreeMap<String, String> = metadata
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        CommittedEvent::new("datasets", "in/a.csv", 4096, md, "text/csv")
+    }
+
+    /// ALLOW: a committed object whose metadata matches the schema is conforming, and the observer acknowledges it.
+    #[test]
+    fn unit_object_committed_counts_a_conforming_object_and_acks() {
+        let e = event(&[("dataset-id", "ds-7"), ("classification", "internal")]);
+        assert_eq!(conformance(&e), Ok(()));
+        assert_eq!(audit(&e).map_err(|r| r.as_str().to_owned()), Ok(()));
+    }
+
+    /// DENY half: a committed object without a required key is nonconforming, with the key and the constraint and no
+    /// value; the observer still acknowledges it, because an observer never vetoes (INV-EXT-24).
+    #[test]
+    fn unit_object_committed_flags_a_nonconforming_object_and_never_vetoes() {
+        let e = event(&[("classification", "secret")]);
+        assert_eq!(
+            conformance(&e).map_err(|v| v.to_string()),
+            Err("dataset-id: required".to_owned())
+        );
+        assert_eq!(audit(&e).map_err(|r| r.as_str().to_owned()), Ok(()));
     }
 
     #[test]
