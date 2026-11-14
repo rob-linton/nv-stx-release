@@ -191,6 +191,7 @@ fn ids_are_unique_sorted_and_looked_up() {
         (0x0005, "svc.supervisor"),
         (0x0006, "agent.admin.local"),
         (0x0010, "lb.s3"),
+        (0x0020, "storage.rpc"),
         (0x0021, "storage.rpc.local"),
         (0x0022, "storage.payload.local"),
     ] {
@@ -289,9 +290,15 @@ fn the_table_matches_the_seam_12_rows() {
         match l.transport {
             ListenerTransport::TcpTls { alpn } => {
                 assert!(t.starts_with("TCP, TLS"), "{ctx}");
+                // each ALPN token is a part's leading backticked word; a trailing citation such as
+                // "`nvrpc/1` (SEAM-08)" is not part of the token
                 let ticks: Vec<&str> = t
                     .split(", ")
-                    .filter_map(|p| p.strip_prefix('`').and_then(|p| p.strip_suffix('`')))
+                    .filter_map(|p| {
+                        p.strip_prefix('`')
+                            .and_then(|p| p.split_once('`'))
+                            .map(|(tok, _)| tok)
+                    })
                     .collect();
                 assert_eq!(ticks, alpn, "{ctx}");
             }
@@ -304,6 +311,7 @@ fn the_table_matches_the_seam_12_rows() {
         match l.tls_policy {
             None => assert!(!t.contains("TLS"), "{ctx}"),
             Some("tls.s3") => assert!(t.contains("TLS (S3 policy)"), "{ctx}"),
+            Some("tls.service") => assert!(t.contains("TLS 1.3 mTLS"), "{ctx}"),
             Some(other) => panic!("extend CT-NET-05 for {other}"),
         }
         match (l.default_port, l.default_socket) {

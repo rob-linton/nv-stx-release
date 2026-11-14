@@ -339,6 +339,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1150,6 +1151,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1487,6 +1489,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1621,6 +1624,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1676,6 +1680,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1922,6 +1927,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             now_ns: T0 + 300,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             marker_generation: None,
             versioning: None,
         },
@@ -1977,6 +1983,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             versioning: None,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
         },
     ))
     .unwrap();
@@ -2062,6 +2069,7 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
                 versioning: None,
                 withdraw: &[],
                 withdraw_ids: &[],
+                withdraw_chunks: &[],
             },
         ))
         .unwrap();
@@ -3136,4 +3144,368 @@ fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
             "every row is untouched"
         );
     }
+}
+
+/// q79 C8c (nv-stx's SEAM-05 rulings (a)-(c) and the direct-retire rules of 13 November 2026): an Aborted upload holding
+/// a given-up ordered Complete records a paged part attempt no row names (kind 7 meets Held) on its own row; the gate
+/// drops the hold only on a terminal marker and then retires the recorded attempt directly.
+/// - DENY (c): an absent marker keeps the hold; nothing retires and the attempt stays listed.
+/// - DENY (a): `Committed` with no completion of that commit recorded keeps the hold, is counted, retires nothing.
+/// - DENY rule 3: the last hold dropped and a new hold added before the attempts pass: nothing retires, the attempt
+///   stays listed, and the pass answers the wake (`HeldAgain`).
+/// - ALLOW: `Abandoned` (the S6.23 DELETE withdrawal) drops the hold; the attempt's 40 leaf records retire and it is
+///   unlisted; a published version of the same key (another write) survives: only the upload's own list is read.
+///
+/// Before C8c a hold was never dropped, so these leaves stayed `Protected` for good.
+#[test]
+fn c8c_a_terminal_marker_clears_the_hold_and_the_gate_retires_the_attempts_recorded_while_held() {
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big, leaf_commits};
+    use crate::pipeline::multipart::tests::{abort, create, page_key_in, seed_bucket, upload_id};
+    use crate::pipeline::reclaim::{HOLDS_COMMITTED_UNRECORDED, LiveLeases};
+    use nv_stx_metadata::authority::{MultipartUploadKey, PublicationMarkerKey, Record};
+    use nv_stx_metadata::records::multipart::{MultipartUpload, UploadHold};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    let ctx = context();
+    let md = Mem::default();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let big = big_case();
+    // the part commit fails after its leaves are staged: no row names them (a page in the way of leaf 4)
+    let stray = crate::pipeline::publication::staged_manifest(
+        &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+    )
+    .unwrap()
+    .page;
+    let k = page_key_in(KEY, big.manifest, 4).encode(&scope).unwrap();
+    let mut body = Vec::new();
+    stray.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    assert!(commit_big(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).is_err());
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let uk = MultipartUploadKey {
+        bucket: bucket_ctx().bucket,
+        upload: upload_id(),
+    };
+    let raw = |k: Vec<u8>, body: Vec<u8>| {
+        let mut st = md.0.lock().unwrap();
+        let rev = st.rows.get(&k).map_or(1, |(_, r)| r + 1);
+        st.rows.insert(k, (body, rev));
+    };
+    let upload = || read::<MultipartUpload>(&md, &ctx, &uk).unwrap().record;
+    let set_holds = |holds: Vec<UploadHold>| {
+        let mut u = upload();
+        u.holds = holds;
+        let mut body = Vec::new();
+        u.encode_body(&mut body).unwrap();
+        raw(uk.encode(&scope).unwrap(), body);
+    };
+    let held = CommitId::from_bytes([0xC9; 16]).unwrap();
+    let hold = |c: CommitId| UploadHold {
+        commit_id: c.as_bytes().to_vec(),
+        order_ts: 50,
+    };
+    let set_marker = |outcome: MarkerOutcome| {
+        let m = PublicationMarker {
+            commit_id: held.as_bytes().to_vec(),
+            outcome: outcome as i32,
+            bucket_id: bucket_ctx().bucket.as_bytes().to_vec(),
+            key: KEY.to_vec(),
+            generation: vec![0x6A; 16],
+            expires_after_ns: 0,
+        };
+        let k = PublicationMarkerKey::Object {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            commit: held,
+        };
+        let mut body = Vec::new();
+        m.encode_body(&mut body).unwrap();
+        raw(k.encode(&scope).unwrap(), body);
+    };
+    set_holds(vec![hold(held)]);
+    // another write of the key: a published version, which no gate pass of this upload may touch
+    put(&md, &ctx, 0x6C);
+    let leaves = |md: &Mem| -> Vec<ProtectionState> {
+        big.receipts
+            .iter()
+            .map(|r| state(md, &ctx, r.record_id))
+            .collect()
+    };
+    // kind 7 meets Held: recorded on the upload's own row, consumed
+    let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    assert!(!done.stopped);
+    assert_eq!(upload().held_attempts.len(), 1, "the attempt is recorded");
+    assert_eq!(
+        upload().held_attempts[0].manifest_id,
+        big.manifest.as_bytes()
+    );
+    let u = aborted_upload(0xA1);
+    let gate = |md: &Mem| {
+        block_on(reclaim_upload(
+            md,
+            &maintenance(&ctx),
+            &u,
+            &LiveLeases::default(),
+            u64::MAX,
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    let kept = |why: &str| {
+        assert_eq!(upload().holds.len(), 1, "{why}: the hold is kept");
+        assert_eq!(
+            upload().held_attempts.len(),
+            1,
+            "{why}: the attempt stays listed"
+        );
+        assert!(
+            leaves(&md).iter().all(|s| *s == ProtectionState::Protected),
+            "{why}: nothing retires"
+        );
+    };
+    // DENY (c): no marker
+    assert_eq!(gate(&md), Some(0));
+    kept("absent marker");
+    // DENY (a): Committed, no completion recorded
+    set_marker(MarkerOutcome::Committed);
+    let faults = HOLDS_COMMITTED_UNRECORDED.load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(gate(&md), Some(0));
+    kept("committed without its completion");
+    assert!(HOLDS_COMMITTED_UNRECORDED.load(core::sync::atomic::Ordering::Relaxed) > faults);
+    // DENY rule 3: the hold dropped, a new one taken before the attempts pass (the pass's list read before it)
+    set_marker(MarkerOutcome::Abandoned);
+    set_holds(Vec::new());
+    let listed = upload().held_attempts;
+    set_holds(vec![hold(CommitId::from_bytes([0xCA; 16]).unwrap())]);
+    let again = block_on(retire_held_attempts(
+        &md,
+        &maintenance(&ctx),
+        &u,
+        &listed,
+        &LiveLeases::default(),
+        RETIRED_AT,
+        &mut mint(),
+    ))
+    .unwrap();
+    assert_eq!(again, Attempts::HeldAgain);
+    kept("held again");
+    // ALLOW: Abandoned clears the hold, and the gate retires the recorded attempt
+    set_holds(vec![hold(held)]);
+    let flipped = gate(&md);
+    assert!(flipped.is_some(), "{flipped:?}");
+    assert!(upload().holds.is_empty(), "the Abandoned hold is dropped");
+    assert!(upload().held_attempts.is_empty(), "the attempt is unlisted");
+    assert!(
+        leaves(&md).iter().all(|s| *s == ProtectionState::Retiring),
+        "the attempt's 40 leaf records retire: {:?}",
+        leaves(&md)
+    );
+    assert_eq!(
+        state(&md, &ctx, record_of(0x6C)),
+        ProtectionState::Protected,
+        "another write of the key survives"
+    );
+}
+
+/// q79 C8b: kind 9 `AnsweredPartStagedPages` round-trips (kind 7's fields then the part's commit), and its bounds are
+/// kind 7's; a zero commit or a short payload decodes as `None`.
+#[test]
+fn c8b_kind_9_answered_part_staged_pages_round_trips_within_its_bounds() {
+    use crate::pipeline::gc_handoff::Handoff;
+    let h = |part_number: u16, leaves: u16| Handoff::AnsweredPartStagedPages {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(0x21),
+        upload: nv_stx_types::id::UploadId::from_bytes([0x55; 16]).unwrap(),
+        part_number,
+        manifest: ManifestId::from_bytes([0x81; 16]).unwrap(),
+        lease: nv_stx_types::id::StagingLeaseId::from_bytes([0x4E; 16]).unwrap(),
+        leaves,
+        commit: CommitId::from_bytes([0x31; 16]).unwrap(),
+    };
+    for (n, l) in [(1u16, 1u16), (10_000, 509), (7, 80)] {
+        let b = h(n, l).encode().unwrap();
+        assert_eq!(b[1], 9, "kind 9");
+        assert_eq!(Handoff::decode(&b), Some(h(n, l)));
+        assert_eq!(Handoff::decode(&b[..b.len() - 1]), None, "short");
+        let mut z = b.clone();
+        let end = z.len();
+        z[end - 16..].fill(0);
+        assert_eq!(Handoff::decode(&z), None, "zero commit");
+    }
+    for (n, l) in [(0u16, 3u16), (10_001, 3), (1, 0), (1, 510)] {
+        assert!(h(n, l).encode().is_none(), "{n} {l}");
+    }
+}
+
+/// q79 C8b (lane nv-stx's SEAM-05 ruling of 13 November 2026): an ANSWERED part's staged leaves retire only once its
+/// own marker is terminal and nothing names its manifest.
+/// - ABSENT: the part's staging stopped after its leaves (a stray page 4 refuses its commit): its marker is absent, so
+///   kind 9 is consumed as a skip (counted), the cursor moves on, and the 40 leaf records stay Protected.
+/// - ORPHANED: the part publishes after its upload was aborted: the marker alone commits, with a second kind 9 in that
+///   same transaction; consumed, the 40 records retire, exactly once (the first kind 9 flips nothing more).
+/// - COMPLETED: the part is stored and the upload completed over it: its kind 9 consumed, nothing flips.
+#[test]
+fn c8b_an_answered_parts_leaves_retire_only_once_its_marker_is_terminal() {
+    use crate::pipeline::gc_handoff::Handoff;
+    use crate::pipeline::multipart::PartFate;
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big_ordered, leaf_commits};
+    use crate::pipeline::multipart::tests::{
+        E1, abort, complete, create, page_key_in, seed_bucket,
+    };
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::reclaim::{ANSWERED_PART_SKIPS, LiveLeases};
+    use ProtectionState::{Protected, Retiring};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    for case in ["absent", "orphaned", "completed"] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let big = big_case();
+        let leaves = leaf_commits(3, 0xD4);
+        match case {
+            "absent" => {
+                let stray = crate::pipeline::publication::staged_manifest(
+                    &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+                )
+                .unwrap()
+                .page;
+                let k = page_key_in(KEY, big.manifest, 4)
+                    .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+                    .unwrap();
+                let mut body = Vec::new();
+                stray.encode_body(&mut body).unwrap();
+                md.0.lock().unwrap().rows.insert(k, (body, 1));
+                assert!(commit_big_ordered(&md, &ctx, &big, 1, &leaves).is_err());
+            }
+            "orphaned" => {
+                abort(&md, &ctx, KEY, 0xA1).unwrap();
+                let (_, fate) = commit_big_ordered(&md, &ctx, &big, 1, &leaves).unwrap();
+                assert_eq!(fate, PartFate::Orphaned);
+            }
+            _ => {
+                let (_, fate) = commit_big_ordered(&md, &ctx, &big, 1, &leaves).unwrap();
+                assert_eq!(fate, PartFate::Stored);
+                complete(&md, &ctx, KEY, &[(1, E1)], 0xC5).unwrap();
+            }
+        }
+        let nines = handoffs(&md, &ctx)
+            .into_iter()
+            .filter(|(_, _, h)| matches!(h, Handoff::AnsweredPartStagedPages { .. }))
+            .count();
+        assert_eq!(
+            nines,
+            if case == "orphaned" { 2 } else { 1 },
+            "{case}: kind 9 count"
+        );
+        assert!(
+            handoffs(&md, &ctx)
+                .iter()
+                .all(|(_, _, h)| !matches!(h, Handoff::PartStagedPages { .. })),
+            "{case}: an answered part never hands its leaves off as kind 7"
+        );
+        let skips = ANSWERED_PART_SKIPS.load(core::sync::atomic::Ordering::Relaxed);
+        let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+        assert!(!done.stopped, "{case}: never stops the cursor");
+        let states: Vec<ProtectionState> = big
+            .receipts
+            .iter()
+            .map(|r| state(&md, &ctx, r.record_id))
+            .collect();
+        match case {
+            "orphaned" => {
+                assert!(states.iter().all(|s| *s == Retiring), "{case}: {states:?}");
+                assert!(done.retired_rows >= 40, "{case}");
+            }
+            _ => assert!(states.iter().all(|s| *s == Protected), "{case}: {states:?}"),
+        }
+        if case == "absent" {
+            assert!(ANSWERED_PART_SKIPS.load(core::sync::atomic::Ordering::Relaxed) > skips);
+        }
+    }
+}
+
+/// q79 C8b (writer (b) of nv-stx's ruling): a given-up answered part (its leaves staged, its own marker absent: kind 9
+/// skipped) is withdrawn by a DELETE of its key, whose transaction writes its `Abandoned` marker and emits kind 9 for its
+/// one manifest; consumed, the 40 leaf records retire. Before the withdrawal they stay Protected.
+#[test]
+fn c8b_a_withdrawn_given_up_part_hands_its_leaves_over_in_the_withdrawal() {
+    use crate::pipeline::delete::{WithdrawRequest, WithdrawalIds, withdraw_given_up_only};
+    use crate::pipeline::gc_handoff::{AnsweredChunks, AnsweredPart};
+    use crate::pipeline::multipart::tests::c7::{big_case, commit_big_ordered, leaf_commits};
+    use crate::pipeline::multipart::tests::{create, page_key_in, seed_bucket, upload_id};
+    use crate::pipeline::reclaim::LiveLeases;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::id::{AuditEventId, OutboxEventId};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let big = big_case();
+    let stray = crate::pipeline::publication::staged_manifest(
+        &crate::pipeline::publication::tests::Case::new(0x2A, 0x3A, &[5]).req(&ctx),
+    )
+    .unwrap()
+    .page;
+    let k = page_key_in(KEY, big.manifest, 4)
+        .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+        .unwrap();
+    let mut body = Vec::new();
+    stray.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    assert!(commit_big_ordered(&md, &ctx, &big, 1, &leaf_commits(3, 0xD4)).is_err());
+    c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    let protected = |md: &Mem| {
+        big.receipts
+            .iter()
+            .all(|r| state(md, &ctx, r.record_id) == ProtectionState::Protected)
+    };
+    assert!(
+        protected(&md),
+        "the given-up part's leaves stay before its withdrawal"
+    );
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let w = [(big.commit, big.put.generation)];
+    let ids = [WithdrawalIds {
+        audit_event_id: AuditEventId::from_bytes([0xA9; 16]).unwrap(),
+        outbox_event_id: OutboxEventId::from_bytes([0x29; 16]).unwrap(),
+        wake: None,
+    }];
+    let chunks = [AnsweredChunks {
+        commit: big.commit,
+        lease: big.receipts[0].staging_lease_id,
+        chunks: vec![big.manifest],
+        event_id: OutboxEventId::from_bytes([0x2B; 16]).unwrap(),
+        time_ns: 1,
+        part: Some(AnsweredPart {
+            upload: upload_id(),
+            part_number: 1,
+            leaves: 3,
+        }),
+    }];
+    block_on(withdraw_given_up_only(
+        &md,
+        &WithdrawRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            withdraw_chunks: &chunks,
+            now_ns: 1_762_000_000_000_000_000,
+        },
+    ))
+    .unwrap();
+    let done = c7_consume(&md, &ctx, &LiveLeases::default()).unwrap();
+    assert!(!done.stopped);
+    assert!(
+        big.receipts
+            .iter()
+            .all(|r| state(&md, &ctx, r.record_id) == ProtectionState::Retiring),
+        "withdrawn: the leaves retire"
+    );
 }

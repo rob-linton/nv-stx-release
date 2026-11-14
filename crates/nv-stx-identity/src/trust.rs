@@ -691,6 +691,17 @@ impl VerifiedTrustBundle {
             .find(|(p, _)| *p == plane)
             .map_or(&[], |(_, c)| c.as_slice())
     }
+    /// `plane`'s issuing CAs, DER, minus every CA whose SPKI digest is in `retired` (the certificates
+    /// [`Self::plane_anchors`] reads): what a rustls verifier built on [`crate::service_peer::ServicePeerPolicy`] takes
+    /// (S5.6-3a).
+    pub fn plane_anchor_certs(&self, plane: Plane) -> Vec<Vec<u8>> {
+        // SEAM-13 INV-ID-12: a retired CA anchors nothing
+        self.plane(plane)
+            .iter()
+            .filter(|c| cert_spki_sha256(c).is_some_and(|d| !self.content.retired.contains(&d)))
+            .cloned()
+            .collect()
+    }
     /// `plane`'s issuing CAs as webpki trust anchors, minus every CA whose SPKI digest is in `retired`.
     ///
     /// # Errors

@@ -37,12 +37,16 @@ pub enum EgressOwner {
     Console,
     /// A provider process, by its CP instance name (`Provider("cp-006")` for E-10; S4.22 S2b-2, nv-stx8's Q13).
     Provider(&'static str),
+    /// nv-stx-lb (E-07: `storage.rpc` on the Control plane; S5.6-3a).
+    Lb,
 }
 
 /// The §3.5 egress row a grant serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EgressPurpose {
+    /// E-07: nv-stx-lb to `storage.rpc` (SEAM-08 `nvrpc/1` over `svc-mtls-v1`), Control plane, under the lb role.
+    E07,
     /// E-10: CP-006's export to an OTLP destination the node's `S/observability/config` names (S4.22 S2b-2).
     E10,
     /// E-17: nv-stx-console to a marketplace or private registry.
@@ -55,6 +59,7 @@ impl EgressPurpose {
     /// The §3.5 row name.
     pub const fn as_str(self) -> &'static str {
         match self {
+            EgressPurpose::E07 => "E-07",
             EgressPurpose::E10 => "E-10",
             EgressPurpose::E17 => "E-17",
             EgressPurpose::E18 => "E-18",
@@ -819,6 +824,7 @@ mod tests {
         assert_eq!(g.log_id(), "7/otel");
         assert!(!g.log_id().contains("10.1.2.3"));
         assert_eq!(EgressPurpose::E10.as_str(), "E-10");
+        assert_eq!(EgressPurpose::E07.as_str(), "E-07");
         assert!(matches!(
             g.server_identity.server_name_for(&g.destination),
             Ok(ServerName::IpAddress(_))

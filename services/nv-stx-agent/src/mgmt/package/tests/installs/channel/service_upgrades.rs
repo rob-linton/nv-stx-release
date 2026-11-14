@@ -12,7 +12,7 @@
 //! The independent side of each check is the journal and the helper: the `0x0040` records, the `0x0100` audit records
 //! and the requests the helper took, never the channel answer alone.
 
-use nv_stx_mgmt_api::service_upgrade::SERVICE_UPGRADES_PATH;
+use nv_stx_mgmt_api::service_upgrade::{SERVICE_UPGRADES_PATH, ServiceUpgradeView};
 use nv_stx_telemetry::audit::proto::MgtOrigin;
 use nv_stx_types::id::OperationId;
 
@@ -146,6 +146,14 @@ fn a_console_plans_starts_and_reads_a_native_dependency_upgrade_to_installed() {
         serde_json::to_value(vec![nv_stx_mgmt_api::installation::plugin_change_warning()]).unwrap();
     assert_eq!(body_json(&planned)["warnings"], warned);
     assert_eq!(body_json(&started)["warnings"], warned);
+    for answer in [&planned, &started, &settled] {
+        let typed: ServiceUpgradeView = serde_json::from_value(body_json(answer)).unwrap();
+        assert_eq!(
+            typed.check_served(),
+            Ok(()),
+            "the card's own rule: {typed:?}"
+        );
+    }
     let v = body_json(&settled);
     assert!(v.get("warnings").is_none(), "the view: {v}");
     assert_eq!(v["state"], "installed", "{v}");
