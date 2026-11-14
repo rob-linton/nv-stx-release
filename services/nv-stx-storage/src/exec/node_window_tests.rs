@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{NvStxError, md};
-use nv_stx_metadata::records::node_window::NodeWindow;
+use nv_stx_metadata::records::node_window::{NODE_WINDOW_UPLOAD_BARRIER, NodeWindow};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
@@ -33,7 +33,7 @@ fn node() -> NodeId {
 }
 
 #[derive(Default)]
-struct Inner {
+pub(crate) struct Inner {
     tso: u64,
     rows: HashMap<NamespaceScope, (NodeWindow, u64)>,
     /// "tso" and "write" in call order.
@@ -50,16 +50,16 @@ struct Inner {
 
 /// The rows in a map, with TiKV's revision rule; TSOs count up by 10 from 100.
 #[derive(Default)]
-struct MapPort(Mutex<Inner>);
+pub(crate) struct MapPort(Mutex<Inner>);
 
 impl MapPort {
-    fn with(f: impl FnOnce(&mut Inner)) -> Self {
+    pub(crate) fn with(f: impl FnOnce(&mut Inner)) -> Self {
         let p = Self::default();
         p.0.lock().unwrap().tso = 100;
         f(&mut p.0.lock().unwrap());
         p
     }
-    fn row(&self, n: &NamespaceScope) -> Option<(NodeWindow, u64)> {
+    pub(crate) fn row(&self, n: &NamespaceScope) -> Option<(NodeWindow, u64)> {
         self.0.lock().unwrap().rows.get(n).cloned()
     }
     fn writes(&self) -> usize {
@@ -129,10 +129,10 @@ impl WindowPort for MapPort {
 
 /// Pending places: bucket → floors.
 #[derive(Default)]
-struct Places(Mutex<BTreeMap<BucketId, Vec<u64>>>);
+pub(crate) struct Places(Mutex<BTreeMap<BucketId, Vec<u64>>>);
 
 impl Places {
-    fn take(&self, b: BucketId, floor: u64) {
+    pub(crate) fn take(&self, b: BucketId, floor: u64) {
         self.0.lock().unwrap().entry(b).or_default().push(floor);
     }
     fn finish(&self, b: BucketId, floor: u64) {
@@ -319,6 +319,66 @@ fn q90_the_start_settles_the_crashed_processs_row_at_the_next_epoch() {
     w.settle(&[ns(1)], &places);
     let (row, _) = port.row(&ns(1)).unwrap();
     assert_eq!((listed(&row), row.mark), (vec![7], 70));
+}
+
+/// S6.23 restart replay DENY: the crashed process's row lists buckets 7 and 8; the start's replay left an answered PUT
+/// of bucket 7 unpublished (and names bucket 9, which no row lists). The settle keeps 7 listed and drops the drained 8,
+/// never adds 9, and holds the mark at `HELD_FLOOR`: the next epoch's row still holds bucket 7 for every reader. A
+/// listing of another bucket and the heartbeat ticks keep 7 and the mark.
+/// PRESERVE: the same start with nothing held drops both buckets and moves the mark past the old one (the q90 settle).
+#[test]
+fn s623_a_bucket_the_restart_replay_left_unpublished_stays_listed_with_its_mark_held() {
+    use super::node_window::HELD_FLOOR;
+    let stale = NodeWindow {
+        node: node().as_bytes().to_vec(),
+        s: 60,
+        mark: 40,
+        buckets: vec![vec![7; 16], vec![8; 16]],
+        epoch: 3,
+        seen: 0,
+        features: NODE_WINDOW_UPLOAD_BARRIER,
+    };
+    let crashed = || {
+        std::sync::Arc::new(MapPort::with(|i| {
+            i.rows.insert(ns(1), (stale.clone(), 9));
+        }))
+    };
+    let port = crashed();
+    let w = NodeWindows::new(node(), std::sync::Arc::clone(&port) as _);
+    w.hold_replayed(BTreeSet::from([bucket(7), bucket(9)]));
+    w.ready();
+    let places = Places::default();
+    w.settle(&[ns(1)], &places);
+    let (row, revision) = port.row(&ns(1)).unwrap();
+    assert_eq!(
+        (revision, row.epoch),
+        (10, 4),
+        "rewritten at the next epoch"
+    );
+    assert_eq!(listed(&row), vec![7], "7 kept, 8 dropped, 9 never added");
+    assert_eq!(row.mark, HELD_FLOOR);
+    assert!(row.holds(&[7; 16], row.s - 1), "every reader of 7 waits");
+    assert!(!row.holds(&[8; 16], row.s - 1));
+    // a new listing keeps the held mark
+    places.take(bucket(5), 300);
+    assert!(w.ensure_listed(&ns(1), bucket(5), &places));
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![5, 7], HELD_FLOOR));
+    // the heartbeat after 5 published: 5 dropped, 7 and the mark kept
+    places.finish(bucket(5), 300);
+    w.finished();
+    w.tick(&places, Instant::now() + ROW_HEARTBEAT);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![7], HELD_FLOOR));
+    // PRESERVE: nothing held
+    let port = crashed();
+    let w = NodeWindows::new(node(), std::sync::Arc::clone(&port) as _);
+    w.hold_replayed(BTreeSet::new());
+    w.ready();
+    w.settle(&[ns(1)], &Places::default());
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert!(row.buckets.is_empty());
+    assert!(row.mark > stale.mark);
 }
 
 /// DENY: another process wrote this node's row (a second claimant of the node id): the CAS refuses the write, nothing is
