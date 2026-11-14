@@ -1555,8 +1555,9 @@ fn rotated_audit() -> (u16, u16, Vec<u8>) {
         .unwrap()
 }
 
-/// Development, disabling and production-ineligible at epoch 3 (the disable's batch floors at key epoch 1).
-fn ineligible(s: &JournalFloorStore) {
+/// Development, disabling and production-ineligible at epoch 3 (the disable's batch floors at key epoch 1). Also the
+/// console renew's real-floors test's way to a production-ineligible node.
+pub(crate) fn ineligible(s: &JournalFloorStore) {
     use NodeMode::{Development, Disabling, ProductionIneligible};
     s.advance_mode(&mode_rec_of(Development, 2), &[]).unwrap();
     s.advance_mode(&mode_rec_of(Disabling, 3), &[]).unwrap();

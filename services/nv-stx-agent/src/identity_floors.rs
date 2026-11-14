@@ -7,8 +7,10 @@
 //!   handle's state, then the journal; a poisoned lock is `Unavailable`.
 //! - **The fold at open.** Every `0x8013` record, in seq order:
 //!   - decodes and verifies its `floor_mac` under the key derived from the current `MK` (SEAM-13 §3.5 item 3);
-//!   - names the current `MK`: `NodeFingerprint(record.node_id, MK)` equals its `mk_fingerprint` (MK rotation is not
-//!     in this slice, so every record names the current key);
+//!   - names the current `MK`: `NodeFingerprint(record.node_id, MK)` equals its `mk_fingerprint`. After an `MK`
+//!     recovery rotation (S5.5 slice 2, SEAM-13 §3.5) the fold starts from the latest verified `0x8010` rotation
+//!     record's prior floors, authenticated under the new `MK`, and the older records (under the old key) are
+//!     skipped (the history fold below);
 //!   - passes `check_step` against the record before it, so a replayed or appended older record is a rollback.
 //!
 //!   The last record must then agree with the mode record (`check_mode`). No `0x8050` frame reads as
@@ -38,7 +40,7 @@
 //!
 //! What this does not prove locally (SEAM-13 §3.3): a restore of the whole journal to an older, self-consistent copy
 //! under the same `MK`. The verifier and console copies of the floors detect that at the next exchange. Not here yet:
-//! the `NodeId` cross-check against `0x8010 NodeIdentityRef` (its own slice), the `0x8020`/`0x8021` floors (CON
+//! the `NodeId` cross-check against the `0x8010` activation record, the `0x8020`/`0x8021` floors (CON
 //! payloads with no codec yet), the audit record and log line at a latch (the agent has no `tracing` edge yet), and the
 //! wiring into the service (S4c).
 // The fold reads untrusted on-disk bytes (through the codec): no panic, truncation or overflow (SEAM-01 §3.11).
@@ -243,7 +245,7 @@ fn sync(inner: &mut Inner, j: &dyn Journal) -> Result<(), FloorError> {
         return Err(FloorError::Unavailable);
     }
     // SEAM-13 INV-ID-12: another handle's records are taken only after the checks a restart applies (fold)
-    inner.state = fold(&fold_frames(&*j), false, &inner.keys);
+    inner.state = fold(&fold_frames(j), false, &inner.keys);
     inner.seen = last;
     Ok(())
 }
@@ -1253,5 +1255,6 @@ impl FoldOwner for IdentityFloorsFold {
     }
 }
 
+// crate-visible for the console renew's real-floors test (its `ineligible` helper)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

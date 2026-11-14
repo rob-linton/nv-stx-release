@@ -985,6 +985,10 @@ K_CON_REQUESTED = 0x000B0001
 CONSOLE_BINDINGS_CREATE = 10
 CON_BINDING = bytes.fromhex("63620000000000000000000000000010")
 CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
+# S5.5 slice 2: node-root asks the console to re-authorize the binding (SEAM-23 §3.6.3), in the renew's claim batch;
+# kind and action 104 = system.console_bindings.credentials_renew from the XO's number register (15 November 2026)
+K_CON_REAUTH_REQUESTED = 0x000B0023
+CONSOLE_BINDINGS_CREDENTIALS_RENEW = 104
 # slice 3b: the poller's activation and failure records (the system agent, action 10)
 K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
 # WP-D1-01 C3: the card's con.delegation.update record
@@ -1401,6 +1405,14 @@ def goldens():
               request_id=b"", claim_class=3, mode={"production": {}},
               target={"scope": dict(NODE_SCOPE), "resource_kind": "node_identity"})
     g["kind-id-recovery-mk-rotated"] = ev
+    # S5.5 slice 2: node-root renews the binding's credential (POST .../credentials/renew on agent.mgmt.local, action
+    # 104) in the batch of the re-authorization claim: the binding as the target, the request ID, no details (a
+    # re-authorization reserves no generation, so con.binding.requested's floor + 1 rule never applies)
+    ev = base(83, K_CON_REAUTH_REQUESTED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=CONSOLE_BINDINGS_CREDENTIALS_RENEW,
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    g["kind-con-binding-reauth-requested"] = ev
     # MASTER_PLAN §9.4.19 task 1 (ruling R3): POST /v1/system/console-bindings by a node.admin session, in the register
     # batch; the binding as the target, action 10 = system.console_bindings.create, the idempotency digest, details
     # without the URL's path or query or any trust digest

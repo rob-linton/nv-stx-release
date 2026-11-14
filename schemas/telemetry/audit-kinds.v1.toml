@@ -1194,3 +1194,18 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDevSessionFault"
 owner_seam     = "SEAM-23"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; SEAM-17 §3.18.6"
+
+# S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
+# its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
+# `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),
+# written in the batch of the kind 3 `reauthorization` 0x8023 claim. Not `con.binding.requested`: that kind records a
+# reservation (g = floor + 1), which a re-authorization never makes. Actor node-root, target the binding, the request
+# ID set. No details: the outcome is `con.binding.activated` (action 104) with the new credential generation.
+[[kind]]
+code           = 0x000B0023
+name           = "con.binding.reauth_requested"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.3, §3.6.4 (re-authorization, recovery)"

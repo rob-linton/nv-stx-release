@@ -1717,6 +1717,10 @@ mod desired;
 /// S1.9 C2c: the install of a renewed credential (RN-7), each DENY paired with an ALLOW.
 mod renew;
 
+/// S5.5 slice 2: the card's console renew (re-authorization, recovery after an MK rotation), each DENY paired with an
+/// ALLOW, and the recovery path on real floors.
+mod reauth;
+
 /// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
 mod unbind;
 
