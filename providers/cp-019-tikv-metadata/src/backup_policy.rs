@@ -48,16 +48,22 @@ pub struct BackupPolicyCreated {
     pub replayed: bool,
 }
 
-/// The caller's T1 audit event of one create, given the policy's ID: the `audit.required` outbox draft (partition 0)
-/// and that event's 16-byte event ID. A refusal is returned as is, and nothing commits.
+/// The create's two T1 audit rows (SEAM-24 §3.19): `bak.policy.created`, the one the idempotency record and the 2xx
+/// name, with its 16-byte event ID; and `bak.destination.granted`. Both are `audit.required` drafts in partition 0.
+#[derive(Debug)]
+pub struct PolicyAuditDrafts {
+    /// The `bak.policy.created` draft and its event ID.
+    pub policy: (OutboxEventDraft, [u8; 16]),
+    /// The `bak.destination.granted` draft.
+    pub destination: OutboxEventDraft,
+}
+
+/// The caller's T1 audit events of one create, given the policy's ID. A refusal is returned as is, and nothing commits.
 pub trait PolicyAudit:
-    FnOnce(&BackupPolicyId) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
+    FnOnce(&BackupPolicyId) -> Result<PolicyAuditDrafts, MdError> + Send
 {
 }
-impl<F: FnOnce(&BackupPolicyId) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send> PolicyAudit
-    for F
-{
-}
+impl<F: FnOnce(&BackupPolicyId) -> Result<PolicyAuditDrafts, MdError> + Send> PolicyAudit for F {}
 
 fn malformed(why: &'static str) -> MdError {
     MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
@@ -182,9 +188,19 @@ async fn stage<T: BucketAdminTxn, F: PolicyAudit>(
     // SEAM-03 INV-MD-12: both rows insert-if-absent; a fresh ID that exists is a conflict, never an overwrite
     txn.put_if_revision(&dest_key, &destination, None)?;
     txn.put_if_revision(&BackupPolicyKey { policy: policy_id }, &policy, None)?;
-    // SEAM-18 INV-TEL-02: the create's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
-    let (draft, audit_event_id) = audit(&policy_id)?;
-    let at = txn.emit(draft).await?;
+    // SEAM-18 INV-TEL-02: the create's two T1 audit rows commit with it or not at all (SEAM-17 §3.6 "Storage";
+    // SEAM-24 §3.19: the policy created, the destination granted)
+    let PolicyAuditDrafts {
+        policy: (draft, audit_event_id),
+        destination: granted,
+    } = audit(&policy_id)?;
+    // SEAM-03 INV-MD-31: one head read and write for both, so they take consecutive orders (never two `emit`s)
+    let at = txn
+        .emit_all(vec![draft, granted])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| malformed("outbox emit gave no position"))?;
     let commit = scope
         .self_marked_commit()
         .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;

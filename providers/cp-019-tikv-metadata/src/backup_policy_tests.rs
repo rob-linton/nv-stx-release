@@ -1,5 +1,5 @@
 //! S4.18 B4: the backup-policy create, `create_backup_policy`, over the in-memory double. ALLOW: one create commits
-//! exactly one BackupPolicy `0xB0`, one Destination `0x0E`, one T1 audit row and one Idempotency `0x0B` record naming
+//! exactly one BackupPolicy `0xB0`, one Destination `0x0E`, two T1 audit rows and one Idempotency `0x0B` record naming
 //! the policy (field 12); a replay under the same key and digest answers that policy and writes nothing. DENY, each
 //! with nothing written: another caller than the tenant's active root (`AUZ_DENIED`), the same key with another digest,
 //! a scope that is not the grant's (or names another actor), a pair that is not one backup create, a second create of
@@ -9,7 +9,7 @@
 use std::sync::atomic::AtomicU64;
 
 use super::*;
-use crate::backup_policy::{BackupPolicyCreated, create_backup_policy};
+use crate::backup_policy::{BackupPolicyCreated, PolicyAuditDrafts, create_backup_policy};
 use crate::namespace_profile::ProfileIdempotency;
 use nv_stx_metadata::authority::{BackupPolicyKey, DestinationKey, OutboxEventDraft};
 use nv_stx_metadata::outbox::EventClass;
@@ -77,20 +77,25 @@ fn policy(p: u8, d: u8) -> BackupPolicy {
     }
 }
 
-fn audit_of(p: &BackupPolicyId) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
-    Ok((
-        OutboxEventDraft {
-            event_id: OutboxEventId::from_bytes([0xE2; 16]).unwrap(),
-            class: EventClass::AuditRequired,
-            partition: 0,
-            time_ns: 1,
-            commit_id: Some(commit(0x78)),
-            policy_generation: 1,
-            trace_id: None,
-            data: format!("backup policy {:02x}", p.as_bytes()[0]).into_bytes(),
-        },
-        [0xAF; 16],
-    ))
+fn draft(event: u8, data: String) -> OutboxEventDraft {
+    OutboxEventDraft {
+        event_id: OutboxEventId::from_bytes([event; 16]).unwrap(),
+        class: EventClass::AuditRequired,
+        partition: 0,
+        time_ns: 1,
+        commit_id: Some(commit(0x78)),
+        policy_generation: 1,
+        trace_id: None,
+        data: data.into_bytes(),
+    }
+}
+
+fn audit_of(p: &BackupPolicyId) -> Result<PolicyAuditDrafts, MdError> {
+    let b = p.as_bytes()[0];
+    Ok(PolicyAuditDrafts {
+        policy: (draft(0xE2, format!("policy created {b:02x}")), [0xAF; 16]),
+        destination: draft(0xE3, format!("destination granted {b:02x}")),
+    })
 }
 
 static NEXT_FP: AtomicU64 = AtomicU64::new(1 << 40);
@@ -130,7 +135,8 @@ fn s418_allow_one_create_commits_the_pair_one_audit_row_and_one_record_and_repla
     assert_eq!(rows_of(&mem, 0xB0), 1);
     assert_eq!(rows_of(&mem, 0x0E), 1);
     assert_eq!(rows_of(&mem, 0x0B), 1);
-    assert_eq!(rows_of(&mem, 0x70), 1);
+    // two T1 rows: the policy created, the destination granted (SEAM-24 §3.19)
+    assert_eq!(rows_of(&mem, 0x70), 2);
     let pk = BackupPolicyKey {
         policy: c.policy_id,
     };
@@ -151,6 +157,10 @@ fn s418_allow_one_create_commits_the_pair_one_audit_row_and_one_record_and_repla
         .record;
     assert_eq!(rec.resource_id, vec![0xB1; 16]);
     assert_eq!(rec.status, 201);
+    // the 0x0B record names the policy event's row, committed in the same transaction (nv-stx3's SEAM-18 ask)
+    assert_eq!(rec.audit_event_id, c.audit_event_id.to_vec());
+    assert_eq!(rec.audit_partition, u32::from(c.audit.partition));
+    assert_eq!(rec.audit_commit_order, c.audit.commit_order);
     // a replay under the same key and digest answers the first policy, even when the body names another: nothing written
     let before = mem.snapshot();
     let again = create_with(&mem, &s, destination(0xD6), policy(0xB9, 0xD6), &id).unwrap();
@@ -279,7 +289,7 @@ fn s418_deny_a_second_create_of_the_same_ids_and_a_refused_audit() {
     assert!(create(&mem, destination(0xD5), policy(0xB4, 0xD5)).is_err());
     assert_eq!(mem.snapshot(), before);
     // a refused audit event commits nothing
-    let refuse = |_: &BackupPolicyId| -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+    let refuse = |_: &BackupPolicyId| -> Result<PolicyAuditDrafts, MdError> {
         Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build())
     };
     let r = block_on(create_backup_policy(
