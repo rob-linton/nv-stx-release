@@ -1068,7 +1068,7 @@ impl DevMode {
             step: NodeMode::Disabling,
             remaining: DISABLE_STEPS.iter().map(|(s, _)| *s).collect(),
         });
-        // SEAM-19 §3.21 requalification, through the one pure gate (`nv_stx_config::devmode`). No record is held yet:
+        // Requalification (SEAM-19 §3.21), through the one pure gate (`nv_stx_config::devmode`). No record is held yet:
         // persisting it is `0x8050` payload v2 (S5.5 slice 1b), so every requirement stays pending and a node that
         // ever entered development stays production-ineligible (CT-DEP-18, CT-ID-20: a flag cleared by hand never
         // reports production-ready).
