@@ -243,3 +243,47 @@ fn s118_issue_request_probe_and_issue() {
         .is_err()
     );
 }
+
+/// (S1.18 wiring) The realm confirm body: the bytes written out by hand (field 1 then field 2, 16 bytes each) round
+/// trip; an empty body, a zero or short ID, an unknown field and a non-canonical encoding are refused.
+#[test]
+fn s118_realm_confirm_body_round_trips_and_refuses_a_malformed_one() {
+    let mut want = vec![0x0A, 0x10];
+    want.extend_from_slice(&[0x71; 16]);
+    want.extend_from_slice(&[0x12, 0x10]);
+    want.extend_from_slice(&[0x09; 16]);
+    let body = encode_realm_confirmed(&[0x71; 16], &[0x09; 16]);
+    assert_eq!(body, want);
+    assert_eq!(
+        decode_realm_confirmed(&body).unwrap(),
+        ([0x71; 16], [0x09; 16])
+    );
+    let mut unknown = want.clone();
+    unknown.extend_from_slice(&[0x18, 0x01]);
+    let mut reordered = want[18..].to_vec();
+    reordered.extend_from_slice(&want[..18]);
+    for (what, b) in [
+        ("empty", Vec::new()),
+        ("garbage", vec![0xFF; 7]),
+        ("an unknown field", unknown),
+        ("fields out of order", reordered),
+        (
+            "a zero realm",
+            encode_realm_confirmed(&[0; 16], &[0x09; 16]),
+        ),
+        (
+            "a zero cluster",
+            encode_realm_confirmed(&[0x71; 16], &[0; 16]),
+        ),
+        (
+            "a short cluster",
+            RealmConfirmResult {
+                realm_id: vec![0x71; 16],
+                cluster_id: vec![0x09; 15],
+            }
+            .encode_to_vec(),
+        ),
+    ] {
+        assert_eq!(decode_realm_confirmed(&b), Err(MalformedBody), "{what}");
+    }
+}

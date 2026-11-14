@@ -1,6 +1,11 @@
 //! S1.18 cluster session issuer (nv-stx5's SEAM-03 rulings Q1-Q3 and nv-stx7's SEAM-14 rulings Q1-Q6 of 13 November
-//! 2026): the CP-019 halves of the host-internal dispatch operations `internal.auz.account_lookup` ([`account_lookup`])
-//! and `internal.auz.session_issue` ([`session_issue`], [`replay`]).
+//! 2026): the CP-019 halves of the host-internal dispatch operations `internal.auz.account_lookup` ([`account_lookup`]),
+//! `internal.auz.session_issue` ([`session_issue`], [`replay`]) and `internal.auz.realm_confirm` ([`realm_confirm`]).
+//!
+//! - **Realm confirm** (nv-stx5's SEAM-03 conditions of 14 November 2026). Under the same `ClusterAccountLookup`
+//!   scope: exactly one exact get of the System ProductRealm `0x03` row for the realm ID storage derived from its own
+//!   bootstrap statement. Present, naming that realm and Active: confirmed; absent, not Active or failing its body
+//!   checks: a refusal the caller logs. Nothing is created or defaulted.
 //!
 //! - **Account lookup.** Only a `ClusterAccountLookup` scope (`MetadataScope::for_cluster_account_lookup`, from a
 //!   kernel-minted grant); the gate admits exact gets of `0x03`, `0x05`, `0x04` and `0x25` only. One snapshot: the
@@ -154,6 +159,69 @@ pub async fn account_lookup<A: MetadataAuthority>(
     let got = lookup_in(&mut txn, realm, login).await;
     let _ = txn.rollback().await;
     got
+}
+
+/// What [`realm_confirm`] found for the realm it was asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealmConfirm {
+    /// The ProductRealm `0x03` row is present, names the asked realm and is Active.
+    Active,
+    /// No `0x03` row under that realm ID.
+    Absent,
+    /// The row is present and well formed but not Active.
+    NotActive,
+    /// The row failed its body checks: it did not decode, is stamped for another owner, or names another realm.
+    BodyCheck,
+}
+
+impl RealmConfirm {
+    /// The refusal's reason for a log line (`None` for [`RealmConfirm::Active`]).
+    #[must_use]
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Active => None,
+            Self::Absent => Some("no ProductRealm 0x03 row for the statement's realm"),
+            Self::NotActive => Some("the ProductRealm 0x03 row is not Active"),
+            Self::BodyCheck => Some("the ProductRealm 0x03 row failed its body checks"),
+        }
+    }
+}
+
+/// (S1.18 issuer wiring; nv-stx5's SEAM-03 conditions of 14 November 2026) Confirms the product realm `realm` (the ID
+/// storage derived from its own verified bootstrap statement, never the agent's or a request's): exactly one exact get
+/// of the System ProductRealm `0x03` row under that ID, in a read-only transaction under the `ClusterAccountLookup`
+/// scope (its gate admits that get and refuses a range or another family). Nothing is created, defaulted or written:
+/// an absent row, a row that is not Active and a row that fails its body checks are each answered as such, for the
+/// caller to refuse.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION` for a scope that is not `ClusterAccountLookup`, before anything is read.
+/// - The store's failure class (`MD_DEADLINE`, `MD_QUORUM_UNAVAILABLE`, ...): never an absent row.
+pub async fn realm_confirm<A: MetadataAuthority>(
+    authority: &A,
+    scope: &MetadataScope,
+    realm: [u8; 16],
+) -> Result<RealmConfirm, MdError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 4) the same kernel-minted lookup scope as the account lookup, nothing wider
+    if scope.purpose() != ScopePurpose::ClusterAccountLookup {
+        return Err(violation());
+    }
+    let mut txn = authority.begin(scope, read_only(scope)).await?;
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 2) exactly one exact get of System 0x03, for the derived ID only
+    let got = txn
+        .get::<ProductRealmBody>(&ProductRealmKey { realm_id: realm })
+        .await
+        .map(|o| o.map(|v| v.record));
+    let _ = txn.rollback().await;
+    // SEAM-03 INV-MD-05: (nv-stx5's condition 3) a row fault is a refusal, never a store failure and never a default
+    Ok(match got {
+        Ok(None) => RealmConfirm::Absent,
+        Ok(Some(r)) if r.realm_id.as_slice() != realm => RealmConfirm::BodyCheck,
+        Ok(Some(r)) if r.state == REALM_ACTIVE => RealmConfirm::Active,
+        Ok(Some(_)) => RealmConfirm::NotActive,
+        Err(e) if RECORD_FAULTS.contains(&e.code()) => RealmConfirm::BodyCheck,
+        Err(e) => return Err(e),
+    })
 }
 
 /// The four reads of one lookup, in one snapshot.

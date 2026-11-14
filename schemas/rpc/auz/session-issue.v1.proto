@@ -24,6 +24,15 @@
 // absent, the same bytes for every refusal (a probe's included). An ambiguous commit is `ERR_OUTCOME_UNKNOWN` (500). A
 // second issue under the same token hash replays the stored session (`replayed`), never a second mint.
 //
+// realm_confirm (S1.18 wiring; nv-stx5's SEAM-03 conditions of 14 November 2026): `DispatchRequest.body` is empty
+// (anything else is `ERR_MALFORMED_MESSAGE`). Storage derives the realm ID from its own verified bootstrap statement
+// (`nv_stx_identity::bootstrap::bootstrap_realm_id` of the statement's payload digest; never from the agent or a
+// request) and, under a kernel-minted `ClusterAccountLookupGrant`, reads exactly one exact System ProductRealm 0x03 row
+// for it. Result: status 200 with `body` = a `RealmConfirmResult` only when the row is present, names that realm and is
+// Active. An absent row, a row not Active or failing its body checks, no verified statement or no verified catalog is a
+// problem document (`AUZ_DEPENDENCY_UNAVAILABLE`, 503) and nothing is created; no qualified time is
+// `AUZ_TIME_UNTRUSTED` (503). The agent retries until confirmed, then attaches its cluster login.
+//
 // The access token is minted by the agent; only its SHA-256 crosses. The PHC verifier crosses storage -> agent only, in
 // FOUND. The hand-written prost mirror is `nv_stx_auth::cluster_session::issue_wire` (no build.rs, no protoc); its Debug
 // prints no verifier, token hash or login name. Field numbers are never reused.
@@ -83,4 +92,9 @@ message SessionIssueResult {
   uint64 absolute_expires_at_ms = 7;       // = access_expires_at_ms
   bytes cluster_id = 8;                    // 16 B, the session's authority and audience
   bool replayed = 9;                       // the token hash already named this session; nothing written now
+}
+
+message RealmConfirmResult {
+  bytes realm_id = 1;                      // 16 B, bootstrap_realm_id of storage's verified statement; its 0x03 is Active
+  bytes cluster_id = 2;                    // 16 B, storage's verified catalog's cluster
 }

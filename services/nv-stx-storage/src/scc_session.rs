@@ -42,10 +42,17 @@ pub(crate) const OP_SESSION_RESOLVE: &str = "internal.auz.session_resolve";
 pub(crate) const OP_ACCOUNT_LOOKUP: &str = "internal.auz.account_lookup";
 /// (S1.18 issuer) The cluster login's session issue (`crate::scc_issue`).
 pub(crate) const OP_SESSION_ISSUE: &str = "internal.auz.session_issue";
+/// (S1.18 wiring) The agent's start-time product realm confirm (`crate::scc_issue`).
+pub(crate) const OP_REALM_CONFIRM: &str = "internal.auz.realm_confirm";
 
 /// Every Authorization-role operation storage serves: host-internal, none with a RouteSpec, an OpenAPI operation or a
 /// coverage-manifest entry.
-const SERVED: &[&str] = &[OP_SESSION_RESOLVE, OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE];
+const SERVED: &[&str] = &[
+    OP_SESSION_RESOLVE,
+    OP_ACCOUNT_LOOKUP,
+    OP_SESSION_ISSUE,
+    OP_REALM_CONFIRM,
+];
 
 /// The longest one lookup's grant lives, whatever deadline the dispatch carries: the kernel's own cap, applied here too
 /// so a longer budget is never even converted.
@@ -57,7 +64,7 @@ pub(crate) fn served(operation: &str) -> bool {
 }
 
 /// The Authorization role's allowlist, keyed by origin and deny by default (the SEAM-17 owners' ruling, 13 November
-/// 2026): the agent's own (host) dispatches may name the three served operations; no provider may name anything.
+/// 2026): the agent's own (host) dispatches may name the four served operations; no provider may name anything.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const HOST: &[&str] = SERVED;

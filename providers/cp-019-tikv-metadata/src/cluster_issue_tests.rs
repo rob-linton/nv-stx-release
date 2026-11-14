@@ -944,3 +944,119 @@ fn s118_no_debug_prints_the_hash_or_the_session_id() {
     assert!(!printed.to_lowercase().contains("5a5a"), "{printed}");
     assert!(!printed.contains("40, 40"), "{printed}");
 }
+
+fn confirm(store: &Store, realm: [u8; 16]) -> Result<RealmConfirm, MdError> {
+    block_on(realm_confirm(store, &lookup_scope(), realm))
+}
+
+/// ALLOW (S1.18 wiring; nv-stx5's conditions 2 and 4): a present, Active realm row is confirmed with exactly one exact
+/// point read under the lookup scope, in one read-only transaction that is rolled back: nothing locked, committed or
+/// written.
+#[test]
+fn s118_realm_confirm_reads_one_exact_row_and_writes_nothing() {
+    let st = Store::default();
+    st.seed_realm(&realm());
+    let before = st.row_keys();
+    assert_eq!(confirm(&st, REALM).unwrap(), RealmConfirm::Active);
+    assert_eq!(
+        (
+            st.n(&st.begins),
+            st.n(&st.gets),
+            st.n(&st.locked),
+            st.n(&st.commits),
+            st.n(&st.rollbacks),
+        ),
+        (1, 1, 0, 0, 1)
+    );
+    assert_eq!(st.row_keys(), before);
+    assert_eq!(RealmConfirm::Active.refusal(), None);
+}
+
+/// DENY (nv-stx5's condition 3): an absent row (no row at all, or only another realm's), a disabled realm, a row whose
+/// body names another realm, a row stamped for a tenant owner and a value that does not decode are each refused, with
+/// one point read for the asked realm only, and nothing is created, defaulted or written.
+#[test]
+fn s118_realm_confirm_refuses_an_absent_inactive_or_faulty_row_and_creates_nothing() {
+    let other: [u8; 16] = [0x72; 16];
+    let mut cases: Vec<(&str, Store, RealmConfirm)> = Vec::new();
+    cases.push(("no row", Store::default(), RealmConfirm::Absent));
+
+    let st = Store::default();
+    let k = ProductRealmKey { realm_id: other }
+        .encode(&lookup_scope())
+        .unwrap();
+    st.put_raw(
+        k.clone(),
+        value_of(
+            &k,
+            [0; 16],
+            &ProductRealmBody {
+                realm_id: other.to_vec(),
+                ..realm()
+            },
+        ),
+    );
+    cases.push(("only another realm's row", st, RealmConfirm::Absent));
+
+    let st = Store::default();
+    st.seed_realm(&ProductRealmBody {
+        state: REALM_DISABLED,
+        ..realm()
+    });
+    cases.push(("a disabled realm", st, RealmConfirm::NotActive));
+
+    let st = Store::default();
+    st.seed_realm(&ProductRealmBody {
+        realm_id: other.to_vec(),
+        ..realm()
+    });
+    cases.push((
+        "a row whose body names another realm",
+        st,
+        RealmConfirm::BodyCheck,
+    ));
+
+    let st = Store::default();
+    let k = realm_key();
+    st.put_raw(k.clone(), value_of(&k, TENANT, &realm()));
+    cases.push((
+        "a row stamped for a tenant owner",
+        st,
+        RealmConfirm::BodyCheck,
+    ));
+
+    let st = Store::default();
+    st.put_raw(realm_key(), vec![0xFF; 40]);
+    cases.push(("a value that does not decode", st, RealmConfirm::BodyCheck));
+
+    for (what, st, want) in cases {
+        let before = st.row_keys();
+        let got = confirm(&st, REALM).unwrap();
+        assert_eq!(got, want, "{what}");
+        assert!(got.refusal().is_some(), "{what}");
+        assert_eq!(st.n(&st.gets), 1, "{what}: one point read");
+        assert_eq!(st.n(&st.commits), 0, "{what}");
+        assert_eq!(st.n(&st.locked), 0, "{what}");
+        assert_eq!(st.row_keys(), before, "{what}: nothing created");
+    }
+}
+
+/// DENY: a store failure is the store's error, never an absent realm; any scope but the lookup's (the issue scope, the
+/// session-read scope) is `MD_SCOPE_VIOLATION` before anything is begun or read.
+#[test]
+fn s118_realm_confirm_store_failure_is_an_error_and_other_scopes_read_nothing() {
+    let st = Store::default();
+    st.seed_realm(&realm());
+    st.unreachable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        confirm(&st, REALM).unwrap_err().code(),
+        md::MD_QUORUM_UNAVAILABLE
+    );
+    for scope in [issue_scope(), read_scope()] {
+        let st = Store::default();
+        st.seed_realm(&realm());
+        let e = block_on(realm_confirm(&st, &scope, REALM)).unwrap_err();
+        assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+        assert_eq!((st.n(&st.begins), st.n(&st.gets)), (0, 0));
+    }
+}

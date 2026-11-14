@@ -56,6 +56,12 @@ use crate::scc_metadata::{MetadataHandler, Next, SccLaunch, Session};
 use crate::scc_session::{AdmissionLive, OP_SESSION_RESOLVE};
 
 const REALM: [u8; 16] = [0x71; 16];
+/// The payload digest of the bootstrap statement the product start verified.
+const DIGEST: [u8; 32] = [0xD5; 32];
+/// `bootstrap_realm_id(DIGEST)`, written out from nv-stx2's pinned vector (never derived here).
+const STATEMENT_REALM: [u8; 16] = [
+    0xb4, 0x14, 0xc2, 0xd2, 0x52, 0x32, 0x12, 0x82, 0x57, 0x53, 0x9e, 0xde, 0xbe, 0x5f, 0xf5, 0x3f,
+];
 const LOGIN: &str = "zq-operator-login";
 const PID: [u8; 16] = [0xA1; 16];
 const CID: [u8; 16] = [0x25; 16];
@@ -285,6 +291,8 @@ struct Deps {
     cluster: Option<ClusterId>,
     local: LocalService,
     time: Option<wire::ServedTime>,
+    /// The verified statement's digest (`None`: storage started without one).
+    digest: Option<[u8; 32]>,
     /// Admission views read: a grant is minted only after one.
     lives: AtomicUsize,
     /// ID pairs minted.
@@ -299,6 +307,7 @@ impl Deps {
             cluster: Some(ClusterId::from_bytes(CLUSTER).unwrap()),
             local: local(),
             time: Some(AT),
+            digest: Some(DIGEST),
             lives: AtomicUsize::new(0),
             mints: AtomicUsize::new(0),
             rt: tokio::runtime::Builder::new_current_thread()
@@ -457,6 +466,12 @@ impl IssueDeps for Deps {
     }
 }
 
+impl RealmConfirmDeps for Deps {
+    fn statement_digest(&self) -> Option<[u8; 32]> {
+        self.digest
+    }
+}
+
 // The product handler's routing for this role, over the test deps
 impl MetadataHandler for Deps {
     fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
@@ -465,6 +480,7 @@ impl MetadataHandler for Deps {
             OP_SESSION_RESOLVE => crate::scc_session::answer(self, origin, &id, request),
             OP_ACCOUNT_LOOKUP => answer_lookup(self, origin, &id, request),
             OP_SESSION_ISSUE => answer_issue(self, origin, &id, request),
+            OP_REALM_CONFIRM => answer_realm_confirm(self, origin, &id, request),
             _ => dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap(),
         }
     }
@@ -912,9 +928,135 @@ fn s118_issuer_no_route_registry_openapi_or_coverage_entry_names_the_operations(
         let text = std::fs::read_to_string(root.join(f)).unwrap();
         assert!(text.len() > 100, "harness: {f} is empty");
         read += 1;
-        for op in [OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE] {
+        for op in [OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE, OP_REALM_CONFIRM] {
             assert!(!text.contains(op), "{f} names {op}");
         }
     }
     assert_eq!(read, 3);
+}
+
+// ---- realm confirm (S1.18 wiring; nv-stx5's SEAM-03 conditions of 14 November 2026) ----------------------------------
+
+impl Deps {
+    /// The ProductRealm `0x03` row under `key_realm`, its body naming `body_realm` in `state`.
+    fn seed_realm_row(&self, key_realm: [u8; 16], body_realm: [u8; 16], state: u32) {
+        self.put(
+            &ProductRealmKey {
+                realm_id: key_realm,
+            },
+            &ProductRealmBody {
+                realm_id: body_realm.to_vec(),
+                state,
+            },
+        );
+    }
+}
+
+/// ALLOW (nv-stx5's conditions 1, 2, 4): the host's realm confirm, with the statement's realm row present and Active,
+/// answers 200 with the realm derived from storage's own statement (nv-stx2's pinned vector) and the catalog's cluster:
+/// one admission view, one transaction, exactly one point read, no commit, no ID minted, nothing written.
+#[test]
+fn s118_realm_confirm_answers_the_statements_realm_when_its_row_is_active() {
+    let (l, d) = (launch(), Deps::new());
+    d.seed_realm_row(STATEMENT_REALM, STATEMENT_REALM, REALM_ACTIVE);
+    let before = d.row_count();
+    let mut s = opened(&l, &d);
+    let r = send(&mut s, &host(), OP_REALM_CONFIRM, Vec::new());
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        nv_stx_auth::cluster_session::issue_wire::decode_realm_confirmed(&r.body).unwrap(),
+        (STATEMENT_REALM, CLUSTER)
+    );
+    assert_eq!(d.counts(), (1, 1, 1, 0, 0));
+    assert_eq!(d.row_count(), before);
+}
+
+/// DENY (nv-stx5's condition 3): no row for the statement's realm (none at all, or only another realm's), a disabled
+/// realm, and a row whose body names another realm are each 503 `AUZ_DEPENDENCY_UNAVAILABLE` after one point read for
+/// the statement's realm, and nothing is created or written.
+#[test]
+fn s118_realm_confirm_refuses_an_absent_inactive_or_foreign_row_and_writes_nothing() {
+    type Seed<'a> = &'a dyn Fn(&Deps);
+    let cases: [(&str, Seed<'_>); 4] = [
+        ("no realm row", &|_| {}),
+        ("only another realm's row", &|d| d.seed_realm(REALM_ACTIVE)),
+        ("a disabled realm", &|d| {
+            d.seed_realm_row(STATEMENT_REALM, STATEMENT_REALM, REALM_DISABLED);
+        }),
+        ("a row whose body names another realm", &|d| {
+            d.seed_realm_row(STATEMENT_REALM, REALM, REALM_ACTIVE);
+        }),
+    ];
+    for (what, seed) in cases {
+        let (l, d) = (launch(), Deps::new());
+        seed(&d);
+        let before = d.row_count();
+        let mut s = opened(&l, &d);
+        let r = send(&mut s, &host(), OP_REALM_CONFIRM, Vec::new());
+        assert_eq!(r.status, 503, "{what}");
+        assert_eq!(detail_code(&r), "AUZ_DEPENDENCY_UNAVAILABLE", "{what}");
+        assert_eq!(d.counts(), (1, 1, 1, 0, 0), "{what}");
+        assert_eq!(d.row_count(), before, "{what}: nothing created");
+    }
+}
+
+/// DENY: a provider origin is `AUZ_DENIED`; a request naming a realm (any body) is `ERR_MALFORMED_MESSAGE`; no
+/// qualified time is `AUZ_TIME_UNTRUSTED`; a storage started without a verified statement, or with no verified catalog,
+/// is 503: each before any admission view, grant or read. ALLOW on the same fixture: the empty host request.
+#[test]
+fn s118_realm_confirm_refuses_providers_named_realms_and_a_storage_without_a_statement() {
+    let (l, d) = (launch(), Deps::new());
+    d.seed_realm_row(STATEMENT_REALM, STATEMENT_REALM, REALM_ACTIVE);
+    let mut s = opened(&l, &d);
+    for origin in [
+        provider(
+            nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            "cp-023",
+        ),
+        provider(7, "cp-005"),
+    ] {
+        let r = send(&mut s, &origin, OP_REALM_CONFIRM, Vec::new());
+        assert_eq!(detail_code(&r), "AUZ_DENIED");
+    }
+    for body in [STATEMENT_REALM.to_vec(), REALM.to_vec(), vec![0]] {
+        let r = send(&mut s, &host(), OP_REALM_CONFIRM, body);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    }
+    assert_eq!(d.counts(), (0, 0, 0, 0, 0), "nothing viewed or read");
+    assert_eq!(
+        send(&mut s, &host(), OP_REALM_CONFIRM, Vec::new()).status,
+        200,
+        "the allow on the same fixture"
+    );
+
+    for (what, change, code) in [
+        (
+            "no qualified time",
+            (|d: &mut Deps| d.time = None) as fn(&mut Deps),
+            "AUZ_TIME_UNTRUSTED",
+        ),
+        (
+            "no verified statement",
+            |d: &mut Deps| d.digest = None,
+            "AUZ_DEPENDENCY_UNAVAILABLE",
+        ),
+        (
+            "no verified catalog",
+            |d: &mut Deps| d.cluster = None,
+            "AUZ_DEPENDENCY_UNAVAILABLE",
+        ),
+    ] {
+        let (l, mut d) = (launch(), Deps::new());
+        d.seed_realm_row(STATEMENT_REALM, STATEMENT_REALM, REALM_ACTIVE);
+        change(&mut d);
+        let mut s = opened(&l, &d);
+        let r = send(&mut s, &host(), OP_REALM_CONFIRM, Vec::new());
+        assert_eq!(r.status, 503, "{what}");
+        assert_eq!(detail_code(&r), code, "{what}");
+        assert_eq!(
+            d.counts(),
+            (0, 0, 0, 0, 0),
+            "{what}: nothing viewed or read"
+        );
+    }
 }

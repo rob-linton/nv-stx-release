@@ -21,7 +21,8 @@
 //!   formed (`check_origin`); the role is `metadata` or `authorization` (anything else a protocol violation); the request
 //!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is one
 //!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`) or the issuer's
-//!   `internal.auz.account_lookup` and `internal.auz.session_issue` (`crate::scc_issue`) (every other is
+//!   `internal.auz.account_lookup`, `internal.auz.session_issue` and `internal.auz.realm_confirm` (`crate::scc_issue`)
+//!   (every other is
 //!   `ERR_UNSUPPORTED`, never a silent no-op); and the role's allowlist ([`allowed`] for `metadata`,
 //!   `scc_session::allowed` for `authorization`), keyed by origin and deny by default, names its operation. Each refusal
 //!   is logged with the origin (code, provider, digest) and the operation, never the body.
@@ -565,6 +566,10 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
+    /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
+    /// statement, and every realm confirm is refused.
+    statement_digest: Option<[u8; 32]>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -987,7 +992,15 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            statement_digest: None,
         }
+    }
+
+    /// (S1.18 wiring) The verified bootstrap statement's payload digest, the realm confirm's only realm source.
+    #[must_use]
+    pub(crate) fn with_statement_digest(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.statement_digest = digest;
+        self
     }
 
     /// The live view for `scope`, read now.
@@ -1231,6 +1244,13 @@ impl crate::scc_issue::IssueDeps for ProductHandler {
     }
 }
 
+// (S1.18 wiring) the realm confirm's one input beyond the verifier's: the product start's verified statement
+impl crate::scc_issue::RealmConfirmDeps for ProductHandler {
+    fn statement_digest(&self) -> Option<[u8; 32]> {
+        self.statement_digest
+    }
+}
+
 /// `ProductHandler::live`'s answer over storage's shared own admission `own` (the one the feed watch alerts on).
 /// q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
 /// SEAM-13 INV-ID-09: expired, revoked or invalid is `admission: None`, and the kernel refuses the grant.
@@ -1270,6 +1290,10 @@ impl MetadataHandler for ProductHandler {
             crate::scc_session::OP_SESSION_ISSUE => {
                 crate::scc_issue::answer_issue(self, origin, &id, request)
             }
+            // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
+            crate::scc_session::OP_REALM_CONFIRM => {
+                crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
+            }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
@@ -1293,21 +1317,25 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    statement_digest: Option<[u8; 32]>,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(ProductHandler::new(
-        authority.clone(),
-        catalog.clone(),
-        Arc::clone(own),
-        local,
-        tokio::runtime::Handle::current(),
-        boot_epoch,
-        time,
-    ));
+    spawn(
+        ProductHandler::new(
+            authority.clone(),
+            catalog.clone(),
+            Arc::clone(own),
+            local,
+            tokio::runtime::Handle::current(),
+            boot_epoch,
+            time,
+        )
+        .with_statement_digest(statement_digest),
+    );
 }
 
 /// [`start`]'s body over an already built handler.

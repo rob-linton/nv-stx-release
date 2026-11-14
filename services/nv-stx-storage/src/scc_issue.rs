@@ -23,11 +23,21 @@
 //!   token hash, principal and realm is answered `replayed` (never a second mint); anything else `REFUSED`. An
 //!   ambiguous commit is `ERR_OUTCOME_UNKNOWN` (500, reconcile `commit` = the issue's CommitId; the agent answers its
 //!   caller 503). Access only: no refresh hash crosses or is stored.
+//! - **Realm confirm** (`internal.auz.realm_confirm`; S1.18 wiring, nv-stx5's SEAM-03 conditions of 14 November 2026).
+//!   The agent's start-time question "which product realm may the cluster login use". The request body is empty: the
+//!   realm ID comes only from storage's own verified bootstrap statement (`bootstrap_realm_id` of the digest the product
+//!   start passed in), never from the agent or a request. After the time read, under one kernel-minted
+//!   `ClusterAccountLookupGrant` (the lookup's purpose and deadline cap; its gate is unchanged), CP-019's
+//!   `cluster_issue::realm_confirm` reads exactly one exact System `0x03` row for that ID. Present and Active: 200 with
+//!   the realm and the catalog's cluster. No verified statement, no catalog, an absent row, a row not Active or failing
+//!   its body checks: `AUZ_DEPENDENCY_UNAVAILABLE` (503) and a `warn!` naming the reason; nothing is created or
+//!   defaulted, and the agent retries.
 //! - **Logs.** Never the login, the verifier, the token hash or the minted session ID: a refusal logs its code only.
 
 use nv_stx_auth::cluster_session::issue_wire::{self, FoundAccount, IssueAsk, IssuedSession};
 use nv_stx_cp_019_tikv_metadata::cluster_issue::{
-    AccountFound, Issue, IssueRequest, account_lookup, replay, session_issue,
+    AccountFound, Issue, IssueRequest, RealmConfirm, account_lookup, realm_confirm, replay,
+    session_issue,
 };
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::MetadataScope;
@@ -38,13 +48,20 @@ use nv_stx_types::id::{CommitId, CredentialId, PrincipalId, TenantId};
 use zeroize::Zeroizing;
 
 use crate::scc_session::{
-    OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE, SessionResolveDeps, allowed, deadline_of,
+    OP_ACCOUNT_LOOKUP, OP_REALM_CONFIRM, OP_SESSION_ISSUE, SessionResolveDeps, allowed, deadline_of,
 };
 
 /// What one issue needs beyond the verifier's deps: the two IDs storage mints for it.
 pub(crate) trait IssueDeps: SessionResolveDeps {
     /// A fresh session CredentialId and a fresh CommitId (`None`: the entropy source failed; never a substitute).
     fn mint_issue_ids(&self) -> Option<(CredentialId, CommitId)>;
+}
+
+/// What a realm confirm needs beyond the verifier's deps: the product start's verified bootstrap statement.
+pub(crate) trait RealmConfirmDeps: SessionResolveDeps {
+    /// The payload digest of the bootstrap statement the product start verified (`product_start::Checked::digest`);
+    /// `None` when storage started without one.
+    fn statement_digest(&self) -> Option<[u8; 32]>;
 }
 
 fn ok(body: Vec<u8>) -> DispatchResponse {
@@ -119,6 +136,85 @@ fn lookup_body<D: SessionResolveDeps>(
         Ok(None) => Ok(issue_wire::encode_lookup_not_found()),
         Err(e) => {
             tracing::warn!(code = %e.code(), "SCC account lookup: the store was not read");
+            Err(auz::AUZ_DEPENDENCY_UNAVAILABLE)
+        }
+    }
+}
+
+/// The answer to an admitted `internal.auz.realm_confirm` (module docs, "Realm confirm").
+pub(crate) fn answer_realm_confirm<D: RealmConfirmDeps>(
+    deps: &D,
+    origin: &Origin,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+) -> DispatchResponse {
+    match realm_confirm_body(deps, origin, request) {
+        Ok(body) => ok(body),
+        Err(code) => refusal("realm_confirm", code, id),
+    }
+}
+
+fn realm_confirm_body<D: RealmConfirmDeps>(
+    deps: &D,
+    origin: &Origin,
+    request: &DispatchRequest,
+) -> Result<Vec<u8>, ErrorCode> {
+    // SEAM-14 INV-AUZ-34: the agent's own start alone (the allowlist refused every other origin already)
+    if !allowed(origin, OP_REALM_CONFIRM) || request.operation != OP_REALM_CONFIRM {
+        return Err(auz::AUZ_DENIED);
+    }
+    // SEAM-14 INV-AUZ-07: (nv-stx5's condition 1) the request names no realm; anything in it is refused
+    if !request.body.is_empty() {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    // SEAM-14 OD-AUZ-05: (XO ruling TT-A1) storage's qualified time, read once, before any grant or read
+    let now = deps.time().ok_or(auz::AUZ_TIME_UNTRUSTED)?;
+    // SEAM-14 INV-AUZ-07: (nv-stx5's condition 1) the realm only from storage's own verified bootstrap statement
+    let Some(digest) = deps.statement_digest() else {
+        tracing::warn!(
+            op = "realm_confirm",
+            "SCC realm confirm refused: storage started without a verified bootstrap statement"
+        );
+        return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    };
+    let realm = nv_stx_identity::bootstrap::bootstrap_realm_id(&digest).map_err(|_| {
+        tracing::warn!(
+            op = "realm_confirm",
+            "SCC realm confirm refused: no realm ID derives from the statement"
+        );
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    })?;
+    let cluster = deps.cluster().ok_or_else(|| {
+        tracing::warn!(
+            op = "realm_confirm",
+            "SCC realm confirm refused: no verified catalog cluster"
+        );
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    })?;
+    let deadline = deadline_of(request.deadline_unix_ms, &now)?;
+    let live = deps.live()?;
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 4) the account lookup's kernel-minted grant and deadline cap, one per
+    // dispatch, never cached
+    let grant =
+        nv_stx_kernel::authority::mint_cluster_account_lookup_grant(&live, deps.local(), deadline)
+            .map_err(grant_refused)?;
+    let scope = MetadataScope::for_cluster_account_lookup(grant);
+    match deps.block_on(realm_confirm(deps.authority(), &scope, *realm.as_bytes())) {
+        Ok(RealmConfirm::Active) => Ok(issue_wire::encode_realm_confirmed(
+            realm.as_bytes(),
+            cluster.as_bytes(),
+        )),
+        // SEAM-03 INV-MD-05: (nv-stx5's condition 3) a refusal and a warning; nothing is created or defaulted
+        Ok(refused) => {
+            tracing::warn!(
+                op = "realm_confirm",
+                reason = refused.refusal().unwrap_or("unknown"),
+                "SCC realm confirm refused"
+            );
+            Err(auz::AUZ_DEPENDENCY_UNAVAILABLE)
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC realm confirm: the store was not read");
             Err(auz::AUZ_DEPENDENCY_UNAVAILABLE)
         }
     }

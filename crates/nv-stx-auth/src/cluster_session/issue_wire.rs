@@ -511,6 +511,42 @@ pub fn decode_lookup_request(body: &[u8]) -> Result<([u8; 16], String), Malforme
     Ok((id16(&r.realm_id)?, r.login))
 }
 
+/// `RealmConfirmResult`: the answer to `internal.auz.realm_confirm` (S1.18 wiring), the product realm storage confirmed
+/// from its own bootstrap statement and the cluster of storage's verified catalog. Its request body is empty. Neither
+/// ID is a secret.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RealmConfirmResult {
+    /// 16 B RealmId, `bootstrap_realm_id` of storage's verified statement, its `0x03` row present and Active.
+    #[prost(bytes = "vec", tag = "1")]
+    pub realm_id: Vec<u8>,
+    /// 16 B ClusterId, storage's verified catalog's.
+    #[prost(bytes = "vec", tag = "2")]
+    pub cluster_id: Vec<u8>,
+}
+
+/// The confirmed realm's body (storage's side).
+#[must_use]
+pub fn encode_realm_confirmed(realm: &[u8; 16], cluster: &[u8; 16]) -> Vec<u8> {
+    RealmConfirmResult {
+        realm_id: realm.to_vec(),
+        cluster_id: cluster.to_vec(),
+    }
+    .encode_to_vec()
+}
+
+/// Decodes a confirmed realm's body (the agent's side): `(realm, cluster)`.
+///
+/// # Errors
+/// [`MalformedBody`]: not the message in its canonical encoding (an unknown field included), or an ID that is not 16
+/// non-zero bytes.
+pub fn decode_realm_confirmed(body: &[u8]) -> Result<([u8; 16], [u8; 16]), MalformedBody> {
+    let r = RealmConfirmResult::decode(body).map_err(|_| MalformedBody)?;
+    if r.encode_to_vec() != body {
+        return Err(MalformedBody);
+    }
+    Ok((id16(&r.realm_id)?, id16(&r.cluster_id)?))
+}
+
 #[cfg(test)]
 #[path = "issue_wire_tests.rs"]
 mod tests;
