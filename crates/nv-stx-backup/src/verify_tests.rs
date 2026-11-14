@@ -173,3 +173,149 @@ fn an_anchor_that_is_not_one_p256_spki_is_refused() {
     assert_eq!(TrustAnchor::from_spki_der(&compressed), Err(AnchorRefused));
     assert_eq!(TrustAnchor::from_spki_der(&[]), Err(AnchorRefused));
 }
+
+fn scope() -> RepositoryScope {
+    RepositoryScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+        repository: Id128::from_bytes([0x33; 16]).unwrap(),
+    }
+}
+
+fn unsigned(kind: ObjectKind, seq: u64) -> Vec<u8> {
+    let mut h = header(kind, 0);
+    h.checkpoint_seq = seq;
+    bytes(&Container {
+        header: h,
+        body: vec![5; 8],
+        trailer: None,
+    })
+}
+
+/// A whole repository of one checkpoint (§3.10.1 keys): descriptor, signed manifest and seal at seq 9, a segment, a
+/// snapshot part and an inventory part at seq 9.
+fn repository(op: &EcdsaKeyPair) -> Vec<(String, Vec<u8>)> {
+    let der = spki(op);
+    vec![
+        ("repository".into(), unsigned(ObjectKind::Repository, 0)),
+        (
+            "ckpt/0000000000000009.mf".into(),
+            bytes(&signed(ObjectKind::Manifest, op, &der)),
+        ),
+        (
+            "ckpt/0000000000000009.seal".into(),
+            bytes(&signed(ObjectKind::Seal, op, &der)),
+        ),
+        (
+            "seg/0000/0000000000000000-0000000000000009.sg".into(),
+            unsigned(ObjectKind::Segment, 9),
+        ),
+        (
+            "snap/0000000000000009/00000000.sp".into(),
+            unsigned(ObjectKind::SnapshotPart, 9),
+        ),
+        (
+            "inv/0000000000000009/00000000.iv".into(),
+            unsigned(ObjectKind::InventoryPart, 9),
+        ),
+    ]
+}
+
+fn run(objects: &[(String, Vec<u8>)], a: &TrustAnchor) -> RepositoryReport {
+    let mut r = RepositoryReport::default();
+    for (k, b) in objects {
+        verify_repository_object(&mut r, k, b, &scope(), a, &AwsLc);
+    }
+    r
+}
+
+/// ALLOW: a repository whose every object verifies, sits under its §3.10.1 key and names the job's scope passes.
+#[test]
+fn a_whole_repository_in_scope_passes() {
+    let op = key();
+    let r = run(&repository(&op), &anchor(&op));
+    assert!(r.passed(), "{r:?}");
+    assert_eq!((r.objects, r.verified, r.signed), (6, 6, 2));
+}
+
+/// DENY: an object of another namespace, a manifest under a segment key, a seal whose key names another sequence, an
+/// unknown key, a corrupted object and a manifest signed by another key are each refused by key; a repository with no
+/// descriptor does not pass.
+#[test]
+fn a_foreign_misplaced_or_corrupted_object_fails_the_repository() {
+    let op = key();
+    let other = key();
+    let der = spki(&op);
+    let a = anchor(&op);
+    let mut foreign_h = header(ObjectKind::Segment, 0);
+    foreign_h.namespace = NamespaceId::from_bytes([0x99; 16]).unwrap();
+    let foreign = bytes(&Container {
+        header: foreign_h,
+        body: vec![1],
+        trailer: None,
+    });
+    let mut corrupt = unsigned(ObjectKind::InventoryPart, 9);
+    corrupt[90] ^= 0x01;
+    let cases: Vec<(&str, Vec<u8>, ObjectRefused)> = vec![
+        (
+            "seg/0001/0000000000000000-0000000000000009.sg",
+            foreign,
+            ObjectRefused::ForeignScope,
+        ),
+        (
+            "seg/0002/0000000000000000-0000000000000009.sg",
+            bytes(&signed(ObjectKind::Manifest, &op, &der)),
+            ObjectRefused::KindMismatch,
+        ),
+        (
+            "ckpt/000000000000000a.seal",
+            bytes(&signed(ObjectKind::Seal, &op, &der)),
+            ObjectRefused::SeqMismatch,
+        ),
+        (
+            "ckpt/notes.txt",
+            unsigned(ObjectKind::Repository, 0),
+            ObjectRefused::UnknownKey,
+        ),
+        (
+            "inv/0000000000000009/00000001.iv",
+            corrupt,
+            ObjectRefused::Object(Refused::Container(ContainerError::ObjectDigest)),
+        ),
+        (
+            "ckpt/0000000000000009.mf",
+            bytes(&signed(ObjectKind::Manifest, &other, &der)),
+            ObjectRefused::Object(Refused::BadSignature),
+        ),
+    ];
+    for (k, b, want) in cases {
+        let mut objects = repository(&op);
+        objects.push((k.to_owned(), b));
+        let r = run(&objects, &a);
+        assert!(!r.passed(), "{k}");
+        assert_eq!(r.refused, vec![(k.to_owned(), want)], "{k}");
+    }
+    let mut no_descriptor = repository(&op);
+    no_descriptor.remove(0);
+    let r = run(&no_descriptor, &a);
+    assert!(r.refused.is_empty() && !r.descriptor_present && !r.passed());
+    assert!(!run(&[], &a).passed());
+}
+
+#[test]
+fn keys_map_to_their_kinds_and_sequences() {
+    assert_eq!(key_kind("repository"), Some((ObjectKind::Repository, None)));
+    assert_eq!(
+        key_kind("ckpt/00000000000000ff.mf"),
+        Some((ObjectKind::Manifest, Some(255)))
+    );
+    assert_eq!(key_kind("ckpt/00000000000000FF.mf"), None, "uppercase hex");
+    assert_eq!(key_kind("ckpt/ff.mf"), None, "short sequence");
+    assert_eq!(key_kind("ckpt/00000000000000ff.tmp"), None);
+    assert_eq!(
+        key_kind("rec/ab/x.rc"),
+        Some((ObjectKind::DataRecord, None))
+    );
+    assert_eq!(key_kind("../repository"), None);
+    assert_eq!(key_kind(""), None);
+}
