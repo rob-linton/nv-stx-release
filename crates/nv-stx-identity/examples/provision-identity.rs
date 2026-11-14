@@ -669,6 +669,7 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
             },
             config_generation: 1,
             development_epoch: 1,
+            instance_id: None,
         }),
     };
     let decision = sign_decision(&d, |tbs| {

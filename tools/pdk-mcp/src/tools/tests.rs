@@ -662,8 +662,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 28 tool names, in `tools/list` order.
-const NAMES: [&str; 28] = [
+/// The 32 tool names, in `tools/list` order.
+const NAMES: [&str; 32] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -692,10 +692,14 @@ const NAMES: [&str; 28] = [
     "dev_runs_list",
     "dev_runs_show",
     "dev_runs_cancel",
+    "dev_faults_create",
+    "dev_faults_list",
+    "dev_faults_show",
+    "dev_faults_remove",
 ];
 
-/// The ten writing tools, in `tools/list` order.
-const WRITERS: [&str; 10] = [
+/// The twelve writing tools, in `tools/list` order.
+const WRITERS: [&str; 12] = [
     "dev_sessions_create",
     "dev_sessions_stop",
     "dev_os_actions_report",
@@ -706,14 +710,16 @@ const WRITERS: [&str; 10] = [
     "dev_builds_cancel",
     "dev_runs_submit",
     "dev_runs_cancel",
+    "dev_faults_create",
+    "dev_faults_remove",
 ];
 
-/// The listing is exactly 28 tools with closed schemas: 18 read-only and the ten dev writes, which are the only ones
+/// The listing is exactly 32 tools with closed schemas: 20 read-only and the twelve dev writes, which are the only ones
 /// not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
-fn listing_is_closed_and_only_the_ten_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (28, 10));
-    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 18);
+fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
+    assert_eq!((TOOLS.len(), WRITERS.len()), (32, 12));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 20);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS
@@ -1715,8 +1721,8 @@ fn each_runs_tool_builds_its_exact_argv() {
             "{name}"
         );
     }
-    // every runs tool has an exact-argv case above, and they are the last four served
-    assert_eq!(NAMES[24..], RUN_TOOLS);
+    // every runs tool has an exact-argv case above, and they are served after the builds tools
+    assert_eq!(NAMES[24..28], RUN_TOOLS);
     for name in RUN_TOOLS {
         assert!(cases.iter().any(|(n, _, _)| *n == name), "{name}");
     }
@@ -2043,5 +2049,614 @@ fn runs_tool_annotations_and_descriptions() {
             !l["description"].as_str().unwrap().starts_with("WRITES."),
             "{n}"
         );
+    }
+}
+
+/// The four `console dev faults` tools, in `tools/list` order.
+const FAULT_TOOLS: [&str; 4] = [
+    "dev_faults_create",
+    "dev_faults_list",
+    "dev_faults_show",
+    "dev_faults_remove",
+];
+
+/// A request of `tool` that passes every check; each refusal case changes one member of it.
+fn fault_ok(tool: &str) -> Value {
+    match tool {
+        "dev_faults_create" => json!({
+            "session_id": DS, "failpoint": "io.put.stage", "card": ND1, "service": "nv-stx-storage",
+            "action": "delay:5", "trigger": "always", "max_hits": 1, "expires_ms": 60000,
+        }),
+        "dev_faults_show" | "dev_faults_remove" => json!({"session_id": DS, "seq": 1}),
+        _ => json!({"session_id": DS}),
+    }
+}
+
+/// `fault_ok(tool)` with `key` set to `v`.
+fn fault_with(tool: &str, key: &str, v: Value) -> Value {
+    let mut a = fault_ok(tool);
+    if let Some(m) = a.as_object_mut() {
+        m.insert(key.to_owned(), v);
+    }
+    a
+}
+
+/// ALLOW: the four faults tools build exactly the CLI's `console dev faults` argv: `--output json` and `--profile`
+/// before the console words, the session ID (and a seq) as the positional words, then `--failpoint`, `--fault-card`,
+/// `--fault-service`, `--fault-instance`, `--fault-action`, `--fault-trigger`, `--fault-max-hits`, `--fault-expires`
+/// and `--fault-cleanup`, each value as the one word after its option; an absent optional member sends no option.
+#[test]
+fn each_faults_tool_builds_its_exact_argv() {
+    let pre = ["--output", "json", "console", "dev", "faults"];
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        (
+            "dev_faults_create",
+            fault_ok("dev_faults_create"),
+            vec![
+                "create",
+                DS,
+                "--failpoint",
+                "io.put.stage",
+                "--fault-card",
+                ND1,
+                "--fault-service",
+                "nv-stx-storage",
+                "--fault-action",
+                "delay:5",
+                "--fault-trigger",
+                "always",
+                "--fault-max-hits",
+                "1",
+                "--fault-expires",
+                "60000",
+            ],
+        ),
+        (
+            "dev_faults_create",
+            json!({
+                "session_id": DS, "failpoint": "a1.b_2.c", "card": ND2, "service": "svc@1", "instance": "w.0",
+                "action": "error:ERR_INTERNAL", "trigger": "probability:0.000001:18446744073709551615",
+                "max_hits": 1_000_000, "expires_ms": 3_600_000, "cleanup": "on_session_stop",
+            }),
+            vec![
+                "create",
+                DS,
+                "--failpoint",
+                "a1.b_2.c",
+                "--fault-card",
+                ND2,
+                "--fault-service",
+                "svc@1",
+                "--fault-instance",
+                "w.0",
+                "--fault-action",
+                "error:ERR_INTERNAL",
+                "--fault-trigger",
+                "probability:0.000001:18446744073709551615",
+                "--fault-max-hits",
+                "1000000",
+                "--fault-expires",
+                "3600000",
+                "--fault-cleanup",
+                "on_session_stop",
+            ],
+        ),
+        (
+            "dev_faults_list",
+            fault_ok("dev_faults_list"),
+            vec!["list", DS],
+        ),
+        (
+            "dev_faults_show",
+            json!({"session_id": DS, "seq": 4_294_967_295_u64}),
+            vec!["show", DS, "4294967295"],
+        ),
+        (
+            "dev_faults_remove",
+            fault_ok("dev_faults_remove"),
+            vec!["remove", DS, "1"],
+        ),
+    ];
+    for (name, args, words) in &cases {
+        let want: Vec<&str> = pre.iter().chain(words).copied().collect();
+        let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv, want, "{name} {args}");
+        assert_eq!(wait, None, "{name}");
+    }
+    for name in FAULT_TOOLS {
+        let (argv, _) = find(name)
+            .unwrap()
+            .argv(Some(&fault_with(name, "profile", json!("pdk"))))
+            .unwrap();
+        assert_eq!(
+            argv[..7],
+            [
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "faults"
+            ],
+            "{name}"
+        );
+    }
+    // every faults tool has an exact-argv case above, and they are the last four served
+    assert_eq!(NAMES[28..], FAULT_TOOLS);
+    for name in FAULT_TOOLS {
+        assert!(cases.iter().any(|(n, _, _)| *n == name), "{name}");
+    }
+}
+
+/// The action and trigger words are the CLI's grammar, with the console's bounds: each bound passes and one past it
+/// is refused, and every number is canonical decimal.
+#[test]
+fn fault_action_and_trigger_words_follow_the_cli_grammar() {
+    let code63 = format!("error:E{}", "9".repeat(63));
+    let code64 = format!("error:E{}", "9".repeat(64));
+    let res64 = format!("exhaust_budget:{}", "r".repeat(64));
+    let res65 = format!("exhaust_budget:{}", "r".repeat(65));
+    let fp64 = format!("{}.b.c", "a".repeat(64));
+    let fp65 = format!("{}.b.c", "a".repeat(65));
+    let fp130 = format!("{}.{}.c", "a".repeat(64), "b".repeat(64));
+    for ok in [
+        "delay:1",
+        "delay:60000",
+        "error:E",
+        "error:ERR_LIMIT_EXCEEDED",
+        &code63,
+        "exhaust_budget:a",
+        "exhaust_budget:-x",
+        &res64,
+        "reorder:1",
+        "reorder:1024",
+        "kill_process",
+        "drop_connection",
+        "withhold_destination",
+        "crash",
+    ] {
+        assert!(valid_action(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "delay",
+        "delay:",
+        "delay:0",
+        "delay:60001",
+        "delay:01",
+        "delay:+5",
+        "delay:-5",
+        "error:",
+        "error:e",
+        "error:1E",
+        &code64,
+        "exhaust_budget:",
+        "exhaust_budget:A",
+        &res65,
+        "reorder:0",
+        "reorder:1025",
+        "crash:1",
+        "Crash",
+        "-crash",
+        "--fault-action",
+        "kill",
+    ] {
+        assert!(!valid_action(bad), "{bad:?}");
+    }
+    for ok in [
+        "always",
+        "nth:1",
+        "nth:1000000",
+        "probability:1:0",
+        "probability:1.000000:1",
+        "probability:0.5:42",
+        "probability:0.000001:18446744073709551615",
+        "after:1",
+        "after:3600000",
+    ] {
+        assert!(valid_trigger(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "Always",
+        "always:1",
+        "nth:0",
+        "nth:1000001",
+        "nth:01",
+        "probability:0:1",
+        "probability:0.0:1",
+        "probability:0.0000001:1",
+        "probability:1.1:1",
+        "probability:1.:1",
+        "probability:.5:1",
+        "probability:0.5",
+        "probability:0.5:",
+        "probability:0.5:01",
+        "probability:0.5:-1",
+        "probability:0.5:18446744073709551616",
+        "after:0",
+        "after:3600001",
+        "-always",
+        "--fault-trigger",
+    ] {
+        assert!(!valid_trigger(bad), "{bad:?}");
+    }
+    for ok in ["a.b.c", "io.put.stage", "a1_.b_9.c__", &fp64] {
+        assert!(valid_failpoint(ok), "{ok}");
+    }
+    for bad in [
+        "", "a.b", "a.b.c.d", "a..c", "1.b.c", "_a.b.c", "A.b.c", "a.b-c.d", "-a.b.c", &fp65,
+        &fp130,
+    ] {
+        assert!(!valid_failpoint(bad), "{bad:?}");
+    }
+}
+
+/// The integer bounds pass and one past each is refused: max_hits 1-1000000, expires_ms 1-3600000.
+#[test]
+fn fault_tool_bounds_pass_and_one_past_is_refused() {
+    let t = find("dev_faults_create").unwrap();
+    for (k, lo, hi) in [("max_hits", 1, 1_000_000), ("expires_ms", 1, 3_600_000)] {
+        for n in [lo, hi] {
+            let (argv, _) = t
+                .argv(Some(&fault_with("dev_faults_create", k, json!(n))))
+                .unwrap();
+            assert!(argv.contains(&n.to_string()), "{k} {n}");
+        }
+        for n in [lo - 1, hi + 1] {
+            assert!(
+                t.argv(Some(&fault_with("dev_faults_create", k, json!(n))))
+                    .is_err(),
+                "{k} {n}"
+            );
+        }
+    }
+}
+
+/// Every value the faults tools pass is one word, with no whitespace, that cannot start with `-`: after the six fixed
+/// words come the positional words, then options and values alternating, each option the CLI's own.
+#[test]
+fn no_faults_tool_value_can_be_an_option() {
+    let flags = [
+        "--failpoint",
+        "--fault-card",
+        "--fault-service",
+        "--fault-instance",
+        "--fault-action",
+        "--fault-trigger",
+        "--fault-max-hits",
+        "--fault-expires",
+        "--fault-cleanup",
+    ];
+    let full: Vec<(&str, Value, usize)> = vec![
+        (
+            "dev_faults_create",
+            json!({
+                "session_id": DS, "failpoint": "a.b.c", "card": ND1, "service": "s", "instance": "i-1",
+                "action": "exhaust_budget:-r", "trigger": "nth:3", "max_hits": 2, "expires_ms": 5,
+                "cleanup": "auto",
+            }),
+            1,
+        ),
+        ("dev_faults_list", fault_ok("dev_faults_list"), 1),
+        ("dev_faults_show", fault_ok("dev_faults_show"), 2),
+        ("dev_faults_remove", fault_ok("dev_faults_remove"), 2),
+    ];
+    for (name, args, positional) in &full {
+        let (argv, _) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv[4], "faults", "{name}");
+        for w in &argv {
+            assert!(
+                !w.is_empty() && !w.contains(char::is_whitespace),
+                "{name} {w:?}"
+            );
+        }
+        let tail = &argv[6..];
+        assert_eq!(tail[0], DS, "{name}");
+        for w in &tail[..*positional] {
+            assert!(!w.starts_with('-'), "{name} {w}");
+        }
+        let opts = &tail[*positional..];
+        assert_eq!(opts.len() % 2, 0, "{name} {argv:?}");
+        for pair in opts.chunks(2) {
+            assert!(flags.contains(&pair[0].as_str()), "{name} {pair:?}");
+            assert!(!pair[1].starts_with('-'), "{name} {pair:?}");
+        }
+    }
+}
+
+/// DENY: per faults tool, every rule of the CLI's checks, each case one change to a request that passes: a leading
+/// `-` in every string argument, bad session IDs, failpoints, cards, services, instances, actions, triggers, integer
+/// bounds (floats, strings, negatives), cleanups and seqs, the CLI's option names and properties the tool does not
+/// take; each required member missing. Paired with `fault_ok`.
+#[test]
+fn bad_faults_tool_arguments_are_refused() {
+    let bad_ds = [
+        json!("-ds_0123456789abcdefghjkmnpqrs"),
+        json!("--failpoint"),
+        json!(format!("{DS}/../../v1/system")),
+        json!(format!("{DS}/faults")),
+        json!(ND1),
+        json!(1),
+        json!(null),
+    ];
+    let bad_seq = [
+        json!(0),
+        json!(-1),
+        json!(4_294_967_296_u64),
+        json!(1.5),
+        json!(1.0),
+        json!("1"),
+        json!("01"),
+        json!(null),
+    ];
+    let mut cases: Vec<(&str, &str, Value)> = Vec::new();
+    let mut add = |tool: &'static str, key: &'static str, vs: &[Value]| {
+        for v in vs {
+            cases.push((tool, key, v.clone()));
+        }
+    };
+    for tool in FAULT_TOOLS {
+        add(tool, "session_id", &bad_ds);
+        add(tool, "profile", &[json!("-p"), json!("--endpoint=x")]);
+        add(tool, "evil", &[json!(true)]);
+        add(tool, "token", &[json!("t")]);
+        // the runs verbs' members
+        add(tool, "scenario", &[json!("a/b")]);
+    }
+    for tool in ["dev_faults_show", "dev_faults_remove"] {
+        add(tool, "seq", &bad_seq);
+        add(tool, "failpoint", &[json!("a.b.c")]);
+    }
+    add("dev_faults_list", "seq", &[json!(1)]);
+    add("dev_faults_list", "action", &[json!("crash")]);
+    let fc = "dev_faults_create";
+    add(
+        fc,
+        "failpoint",
+        &[
+            json!(""),
+            json!("-a.b.c"),
+            json!("--failpoint"),
+            json!("a.b"),
+            json!("A.b.c"),
+            json!("a.b.c "),
+            json!(["a.b.c"]),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "card",
+        &[
+            json!("-nd_00000000000000000000000001"),
+            json!("--fault-card"),
+            json!("nd_00000000000000000000000000"),
+            json!(DS),
+            json!([ND1]),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "service",
+        &[
+            json!(""),
+            json!("-svc"),
+            json!("--fault-service"),
+            json!("1svc"),
+            json!("Svc"),
+            json!("s vc"),
+            json!("s".repeat(65)),
+            json!(1),
+        ],
+    );
+    add(
+        fc,
+        "instance",
+        &[
+            json!(""),
+            json!("-i"),
+            json!("--fault-instance"),
+            json!("I"),
+            json!("i@1"),
+            json!("i".repeat(65)),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "action",
+        &[
+            json!("-crash"),
+            json!("--fault-action"),
+            json!("delay:0"),
+            json!("delay:60001"),
+            json!("error:e"),
+            json!("reorder:1025"),
+            json!("explode"),
+            json!({"delay": {"ms": 5}}),
+            json!("crash "),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "trigger",
+        &[
+            json!("-always"),
+            json!("--fault-trigger"),
+            json!("nth:0"),
+            json!("after:3600001"),
+            json!("probability:0:1"),
+            json!("probability:0.5:-1"),
+            json!("probability:0.5"),
+            json!("sometimes"),
+            json!({"nth": {"n": 3}}),
+            json!(null),
+        ],
+    );
+    for k in ["max_hits", "expires_ms"] {
+        add(
+            fc,
+            k,
+            &[
+                json!(0),
+                json!(-1),
+                json!(1.5),
+                json!(1.0),
+                json!("1"),
+                json!("-1"),
+                json!(4_294_967_297_u64),
+                json!(null),
+            ],
+        );
+    }
+    add(
+        fc,
+        "cleanup",
+        &[
+            json!(""),
+            json!("Auto"),
+            json!("-auto"),
+            json!("never"),
+            json!(["auto"]),
+            json!(null),
+        ],
+    );
+    // the CLI's option names and the console's body names are not this tool's members
+    for key in [
+        "fault_card",
+        "fault_service",
+        "fault_action",
+        "max_hits_s",
+        "expires",
+        "target",
+        "lifetime",
+        "node_id",
+        "seq",
+    ] {
+        add(fc, key, &[json!(1)]);
+    }
+    for (tool, key, v) in &cases {
+        assert!(
+            find(tool)
+                .unwrap()
+                .argv(Some(&fault_with(tool, key, v.clone())))
+                .is_err(),
+            "{tool} {key} {v}"
+        );
+    }
+    // each required member missing
+    for tool in FAULT_TOOLS {
+        let ok = fault_ok(tool);
+        assert!(find(tool).unwrap().argv(Some(&ok)).is_ok(), "{tool}");
+        for key in ok.as_object().unwrap().keys() {
+            let mut a = ok.clone();
+            a.as_object_mut().unwrap().remove(key);
+            assert!(
+                find(tool).unwrap().argv(Some(&a)).is_err(),
+                "{tool} without {key}"
+            );
+        }
+        assert!(find(tool).unwrap().argv(None).is_err(), "{tool}");
+    }
+}
+
+/// The faults tools' annotations, schema and descriptions: `dev_faults_create` writes, is destructive (an armed fault
+/// fails, delays or kills what passes it on the card) and is not idempotent (each call arms another);
+/// `dev_faults_remove` is destructive and idempotent, like the cancels; list and show are read-only. The create
+/// schema's required set and closed members are the CLI's options.
+#[test]
+fn faults_tool_annotations_schema_and_descriptions() {
+    let hints = |n: &str| {
+        let l = find(n).unwrap().listing();
+        let a = &l["annotations"];
+        (
+            a["readOnlyHint"].as_bool().unwrap(),
+            a["destructiveHint"].as_bool().unwrap(),
+            a["idempotentHint"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(hints("dev_faults_create"), (false, true, false));
+    assert_eq!(hints("dev_faults_list"), (true, false, true));
+    assert_eq!(hints("dev_faults_show"), (true, false, true));
+    assert_eq!(hints("dev_faults_remove"), (false, true, true));
+    assert!(find("dev_faults_create").unwrap().writes());
+    assert!(find("dev_faults_remove").unwrap().writes());
+    assert!(!find("dev_faults_list").unwrap().writes());
+    assert!(!find("dev_faults_show").unwrap().writes());
+    let create = find("dev_faults_create").unwrap().listing();
+    let schema = &create["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!([
+            "session_id",
+            "failpoint",
+            "card",
+            "service",
+            "action",
+            "trigger",
+            "max_hits",
+            "expires_ms"
+        ])
+    );
+    let mut members: Vec<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    members.sort_unstable();
+    let mut allowed = Args::FaultCreate.allowed().to_vec();
+    allowed.sort_unstable();
+    assert_eq!(members, allowed);
+    let p = &schema["properties"];
+    assert_eq!(
+        (&p["max_hits"]["minimum"], &p["max_hits"]["maximum"]),
+        (&json!(1), &json!(1_000_000))
+    );
+    assert_eq!(
+        (&p["expires_ms"]["minimum"], &p["expires_ms"]["maximum"]),
+        (&json!(1), &json!(3_600_000))
+    );
+    assert_eq!(p["cleanup"]["enum"], json!(["auto", "on_session_stop"]));
+    let text = create["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES."), "{text}");
+    for needle in [
+        "POST /dev/v1/sessions/{session_id}/faults",
+        "ARMS a fault on a card",
+        "dev.faults.arm",
+        "Each call arms another fault",
+        "outcome_unknown (exit 12)",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let remove = find("dev_faults_remove").unwrap().listing();
+    let text = remove["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES."), "{text}");
+    for needle in [
+        "DELETE /dev/v1/sessions/{session_id}/faults/{seq}",
+        "DISARMS a fault",
+        "dev.faults.disarm",
+        "a repeat answers the same record",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    for (n, route) in [
+        (
+            "dev_faults_list",
+            "GET /dev/v1/sessions/{session_id}/faults ",
+        ),
+        (
+            "dev_faults_show",
+            "GET /dev/v1/sessions/{session_id}/faults/{seq}",
+        ),
+    ] {
+        let l = find(n).unwrap().listing();
+        let text = l["description"].as_str().unwrap();
+        assert!(!text.starts_with("WRITES."), "{n}");
+        assert!(text.contains(route), "{n}: {text}");
     }
 }

@@ -61,7 +61,7 @@ use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
     EncodedStore, MAX_READ_WINDOW, ReadRequest, StoreOps, StoreScope, StoredRange, VerifiedBlocks,
 };
-use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
+use nv_stx_errors::{ErrorCode, NvStxError, dm, err, ext, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::{crc32c_combine, crc32c_of_blocks};
 use nv_stx_format::locator::decode_locator;
@@ -250,6 +250,11 @@ pub enum GetError {
     NotFound,
     /// The version's release state is not `Released` (`None`: it has no release row). Nothing is released.
     NotReleased(Option<ReleaseState>),
+    /// (S3.5 slice 3b-i; SEAM-16 INV-EXT-27) A derived version (ObjectVersion field 24 `lineage_ref`) whose lineage is
+    /// not cleared: read unpinned (as the key's current version), or its DerivedArtifact `0x17` row is absent, names
+    /// another artifact or is unreadable, or a source the row names is missing, itself derived or not Released. Nothing
+    /// is released: fail closed.
+    LineageDenied,
     /// The range is empty or reaches past the object (refused, never truncated; INV-DM-21).
     InvalidRange,
     Unsupported(Unsupported),
@@ -310,6 +315,9 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         // SEAM-05 INV-IO-49: an unreleased version (pending, denied or with no release row) releases nothing; the
         // registered code (SEAM-05 0.5 §6, ordinal 23, kind not_released, S3 403 InvalidObjectState)
         GetError::NotReleased(_) => io::IO_NOT_RELEASED,
+        // SEAM-16 INV-EXT-27: a derived object whose lineage is not cleared (ext.v1.toml ordinal 19, permission_denied,
+        // S3 403 AccessDenied)
+        GetError::LineageDenied => ext::EXT_LINEAGE_DENIED,
         GetError::InvalidRange => dm::DM_RANGE_INVALID,
         // stated, fail-closed limits: staged and assembly manifests, transformed records, a record longer than the
         // slot (SEAM-04 0.12 §3.17), a covering window the read window cannot hold
@@ -346,6 +354,115 @@ fn reported(e: GetError, generation: &InternalGenerationId, record: Option<&[u8;
         );
     }
     e
+}
+
+/// (S3.5 slice 3b-i; SEAM-16 INV-EXT-27, INV-EXT-28) The metadata half of a derived version's read (`lineage_ref` set),
+/// in the GET's own snapshot, before any record read, lease or byte. Defence in depth beside nv-stx-lb's guard, which
+/// alone decides each source against the caller's rights (storage decides no per-source authorization):
+/// - an unpinned read (the key's current version, resolved here) is refused: the lb resolves a derived version and
+///   guards its sources before it reads it, so it reads it pinned to its generation (an unresolved GET that meets one
+///   is refused, and the lb then resolves, guards and reads it pinned);
+/// - the version's DerivedArtifact `0x17` row is present and names the version's own artifact;
+/// - every source the row names exists in this namespace (the row names none: INV-EXT-28) as an object version at its
+///   exact generation, is not itself derived (no transitive guard yet: fail closed), and its release row is Released.
+///
+/// A snapshot bound, and a concealed miss of the row, keep their own answer; any other failure (a row or source row the
+/// store refuses, for example one stored under another artifact; a source missing) is the lineage refusal. Logged with
+/// the generation and the reason only, never a key.
+async fn lineage_check<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    req: &GetRequest,
+    generation: InternalGenerationId,
+    artifact: nv_stx_types::id::DerivedArtifactId,
+) -> Result<(), GetError> {
+    use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
+    use nv_stx_metadata::records::publication::{EntryKind, ObjectVersion};
+    let refused = |reason: &'static str| {
+        tracing::warn!(
+            err.code = "EXT_LINEAGE_DENIED",
+            err.kind = "permission_denied",
+            generation = ?generation,
+            reason,
+            "io.get: derived version refused by its lineage; nothing is released"
+        );
+        GetError::LineageDenied
+    };
+    if matches!(req.version, VersionSelector::Current) {
+        return Err(refused("unpinned read of a derived version"));
+    }
+    let row = snap
+        .get::<DerivedArtifact>(&nv_stx_metadata::authority::DerivedArtifactKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation,
+            artifact,
+        })
+        .await;
+    let row = match row {
+        Ok(Some(r)) => r.record,
+        Ok(None) => return Err(refused("no lineage row")),
+        Err(e) => match md(e) {
+            e @ (GetError::NotFound | GetError::Snapshot(_)) => return Err(e),
+            _ => return Err(refused("lineage row unreadable")),
+        },
+    };
+    // SEAM-03 INV-MD-38: the row must name the artifact the version names
+    if row.artifact() != Some(artifact) {
+        return Err(refused("lineage row names another artifact"));
+    }
+    for s in &row.sources {
+        let ids = (
+            <[u8; 16]>::try_from(s.bucket_id.as_slice())
+                .ok()
+                .and_then(|b| nv_stx_types::id::BucketId::from_bytes(b).ok()),
+            nv_stx_types::name::ObjectKey::from_wire_bytes(&s.key).ok(),
+            <[u8; 16]>::try_from(s.generation.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok()),
+        );
+        let (Some(bucket), Some(key), Some(source)) = ids else {
+            return Err(refused("a lineage source out of shape"));
+        };
+        // a snapshot bound keeps its answer; any other failure, a concealed miss included, is the source's refusal
+        let version = snap
+            .get::<ObjectVersion>(&nv_stx_metadata::authority::ObjectVersionKey {
+                bucket,
+                key: key.clone(),
+                generation: source,
+            })
+            .await;
+        let version = match version {
+            Ok(Some(v)) => v.record,
+            Ok(None) => return Err(refused("a lineage source does not exist")),
+            Err(e) => match md(e) {
+                e @ GetError::Snapshot(_) => return Err(e),
+                _ => return Err(refused("a lineage source unreadable")),
+            },
+        };
+        if EntryKind::try_from(version.kind) != Ok(EntryKind::Object) {
+            return Err(refused("a lineage source is not an object version"));
+        }
+        if !version.lineage_ref.is_empty() {
+            return Err(refused("a lineage source is itself derived"));
+        }
+        let release = snap
+            .get::<VersionReleaseRow>(&VersionReleaseRowKey {
+                bucket,
+                key,
+                generation: source,
+            })
+            .await;
+        // SEAM-05 INV-IO-49: a source that is not Released releases nothing, so neither does what was derived from it
+        match release {
+            Ok(Some(r)) if r.record.state().ok() == Some(ReleaseState::Released) => {}
+            Ok(_) => return Err(refused("a lineage source is not Released")),
+            Err(e) => match md(e) {
+                e @ GetError::Snapshot(_) => return Err(e),
+                _ => return Err(refused("a lineage source's release row unreadable")),
+            },
+        }
+    }
+    Ok(())
 }
 
 fn md(e: NvStxError) -> GetError {
@@ -1615,6 +1732,11 @@ impl<M: SnapshotSource> GetEngine<M> {
         // SEAM-05 INV-IO-49: a version that is not Released releases nothing: no read, no lease, no byte
         if state != ReleaseState::Released {
             return Err(GetError::NotReleased(Some(state)));
+        }
+        // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): a derived version is read only pinned and only through its lineage, in
+        // this snapshot, before any record read, lease or byte
+        if let Some(artifact) = view.lineage {
+            lineage_check(&mut snap, req, generation, artifact).await?;
         }
         // S4.6: the version's tag count, from its ObjectTags 0x15 row in the same snapshot (absent: none)
         let tag_count = snap

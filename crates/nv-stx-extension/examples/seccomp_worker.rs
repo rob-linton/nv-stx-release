@@ -12,6 +12,9 @@
 //! - `listen`: tries to open a TCP listener (`TcpListener::bind`, so `socket`, `bind`, `listen`) before serving,
 //!   the CT-EXT-54 case "no plugin can open a listener";
 //! - anything else: the normal worker.
+//!
+//! In every mode, `put.admit` busy-waits for the number of microseconds in the `m4-spin-us` user-metadata entry, if
+//! there is one: the injected gate delay of the M4 harness's falsification arm (`gate_overhead`).
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)] // the `panic` mode is the fixture's purpose; SEAM-01 §3.11 allows panics in test code
 
@@ -37,6 +40,16 @@ fn require_dataset_id(ctx: &MetadataContext) -> Decision {
     }
     if mode.as_deref() == Some("forbidden-hook".as_ref()) {
         let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+    }
+    // the M4 harness's falsification knob (`gate_overhead`, design note §5.3): busy-wait this many microseconds
+    if let Some(us) = ctx
+        .user_metadata("m4-spin-us")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_micros(us) {
+            std::hint::spin_loop();
+        }
     }
     match ctx.user_metadata("dataset-id") {
         Some(id) if !id.is_empty() => Decision::Continue,

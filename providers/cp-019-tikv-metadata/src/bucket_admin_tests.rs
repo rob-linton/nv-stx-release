@@ -82,6 +82,8 @@ pub(crate) struct Mem {
     rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     begins: AtomicUsize,
     pages: AtomicUsize,
+    /// Point reads (`get`, `get_for_update`) through a transaction.
+    reads: AtomicUsize,
 }
 
 impl Mem {
@@ -94,6 +96,9 @@ impl Mem {
     }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
+    }
+    pub(crate) fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
     pub(crate) fn get<R: Record>(&self, scope: &MetadataScope, k: &R::Key) -> Option<Versioned<R>> {
         let key = k.encode(scope).unwrap();
@@ -171,6 +176,7 @@ pub(crate) struct MemTxn<'a> {
 
 impl MemTxn<'_> {
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        self.mem.reads.fetch_add(1, Ordering::SeqCst);
         let key = k.encode(&self.scope)?;
         let bytes = self.mem.rows.lock().unwrap().get(&key).cloned();
         bytes
@@ -892,6 +898,7 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
             buckets: vec![vec![b; 16]],
             epoch: 1,
             seen: 0,
+            features: 0,
         };
         let owner = nv_stx_types::NamespaceScope {
             tenant: s.tenant_id().unwrap(),

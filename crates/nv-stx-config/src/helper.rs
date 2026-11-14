@@ -18,21 +18,40 @@
 //! ```json
 //! {"verb": "install_release", "artifact": "sha256:<hex>"}
 //! {"verb": "activate_generation", "target": {"installation": "cp-023"}, "artifact": "sha256:<hex>", "generation": 0}
+//! {"verb": "activate_generation", "target": {"role": "kms"}, "artifact": "sha256:<hex>", "generation": 0}
 //! ```
 //!
 //! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
-//! instance list. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
-//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, a target other than a hostable installation, a
-//! `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
+//! instance list.
+//!
+//! `install_unit` (S1.4 (a)) is §3.6 `InstallUnit` with only its preset drop-in half: a `.service` unit and the
+//! typed values of its `50-nv-stx-preset.conf` ([`PresetDropIn`]), never file text or a path:
+//!
+//! ```json
+//! {"verb": "install_unit", "unit": "nv-stx-provider@cp-023.service",
+//!  "dropin": {"preset": "dev-combined-bf3-b3220@2", "allowed_cpus": "5-6", "cpu_weight": 100, "cpu_quota_milli": 1500,
+//!             "memory_high_bytes": 1, "memory_max_bytes": 2, "memlock_bytes": 0, "tasks_max": 64, "nofile_max": 1024,
+//!             "io_weight": 100}}
+//! ```
+//! The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
+//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
+//! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
+//! hostable installation or the `kms` role (every other role is reserved: the SEAM-19 co-owners' Q2 lift of 13
+//! November 2026), a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
 use std::fmt;
 use std::str::FromStr;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::topology::ServiceRole;
 use serde::Deserialize;
+
+use crate::instance_token::{InstanceToken, InstanceTokenError};
+use crate::preset::{CpuSet, PresetDropIn};
 
 /// The request's `schema` tag: the one schema string of the helper queue.
 pub const REQUEST_SCHEMA: &str = "nv-stx.helper-request.v1";
@@ -51,9 +70,6 @@ pub const DONE_RING_ENTRIES: usize = 256;
 
 /// The largest request file.
 pub const MAX_REQUEST_BYTES: u64 = 64 << 10;
-
-/// The largest `instance_token` text.
-const MAX_INSTANCE_TOKEN_BYTES: usize = 256;
 
 /// The longest unit name accepted.
 const MAX_UNIT_BYTES: usize = 128;
@@ -124,6 +140,51 @@ impl FromStr for UnitName {
     }
 }
 
+/// A `UnitControl` request's `instance_token` (SEAM-19 §3.6, §3.7): a role launch's [`InstanceToken`] in its
+/// unit-environment form, exactly 64 lowercase hex characters and not all zero, checked by the token's own parser
+/// ([`InstanceToken::from_env_value`]). Like the token, it has no `Display` or serde form and its `Debug` prints no
+/// character of it, so a request reaches no log through formatting; equality (request round trips) compares in
+/// constant time.
+#[derive(Clone)]
+pub struct LaunchToken(String);
+
+impl LaunchToken {
+    /// The request form of `token`.
+    #[must_use]
+    pub fn from_token(token: &InstanceToken) -> Self {
+        Self(token.env_value())
+    }
+
+    /// Reads the request form.
+    ///
+    /// # Errors
+    /// As [`InstanceToken::from_env_value`]: not exactly 64 characters, not lowercase hex, or all zero.
+    pub fn parse(text: &str) -> Result<Self, InstanceTokenError> {
+        InstanceToken::from_env_value(text).map(|t| Self::from_token(&t))
+    }
+
+    /// The 64 lowercase hex characters: only for the request's JSON and the helper's root-only launch environment
+    /// file. Never log it.
+    #[must_use]
+    pub fn env_value(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for LaunchToken {
+    fn eq(&self, other: &Self) -> bool {
+        verify_slices_are_equal(self.0.as_bytes(), other.0.as_bytes()).is_ok()
+    }
+}
+
+impl Eq for LaunchToken {}
+
+impl fmt::Debug for LaunchToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LaunchToken(<redacted>)")
+    }
+}
+
 /// The largest `generation` a request may carry: 2^53 - 1, the largest integer every JSON reader holds exactly.
 pub const MAX_GENERATION: u64 = (1 << 53) - 1;
 
@@ -159,11 +220,36 @@ impl FromStr for HostedInstance {
 }
 
 /// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
-/// instance. `Role` is reserved and refused in v1, so it has no variant.
+/// instance, or (the co-owners' Q2 lift, 13 November 2026) a role, `{"role": "kms"}` on the wire. The parser builds a
+/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`); every other role is reserved and
+/// refused, and the helper checks the role again before it acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationTarget {
     /// `installations/<instance>/`.
     Installation(HostedInstance),
+    /// `roles/<role>/` (SEAM-19 §3.9), its name the SEAM-18 `svc` spelling.
+    Role(ServiceRole),
+}
+
+/// The wire name of a role target: the SEAM-18 `svc` spelling (`kms`).
+#[must_use]
+pub const fn role_target_name(role: ServiceRole) -> &'static str {
+    crate::readiness::role_name(role)
+}
+
+/// Reads a role target: a known role name that is activated (`kms`); a known role that is not is reserved.
+fn role_target(s: &str) -> Result<ServiceRole, RequestInvalid> {
+    let role = ServiceRole::ALL
+        .into_iter()
+        .find(|r| role_target_name(*r) == s)
+        .ok_or(RequestInvalid("target role is not a service role name"))?;
+    // the co-owners' Q2 lift: kms only, every other role reserved
+    if !crate::role_activation::activated(role) {
+        return Err(RequestInvalid(
+            "target role is reserved: only kms is activated",
+        ));
+    }
+    Ok(role)
 }
 
 /// The request's action.
@@ -180,9 +266,9 @@ pub enum HelperAction {
         op: UnitOp,
         /// The release the agent expects the unit to run.
         expected_release: ArtifactDigest,
-        /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit, and refused
-        /// for a provider unit.
-        instance_token: Option<String>,
+        /// The per-launch supervisor-channel token of a role unit's start or restart (§3.7), which the helper places
+        /// in that launch's unit environment; absent for every other request, and refused for a provider unit.
+        instance_token: Option<LaunchToken>,
     },
     /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2), or, for a
     /// `native-dependency`, into `releases/native-deps/<name>/<release_id>/` named by its verified manifest (joint
@@ -201,6 +287,15 @@ pub enum HelperAction {
         /// The generation the agent expects is current (`n`); the helper writes `n + 1`.
         generation: u64,
     },
+    /// §3.6 `InstallUnit`, its preset drop-in half only (S1.4 (a)): the helper renders `dropin` itself
+    /// ([`PresetDropIn::render`]) into `<unit>.d/50-nv-stx-preset.conf` and reloads systemd. No unit text, artifact,
+    /// file text or path: the unit-text half (`artifact`) is not in this revision and is refused as an unknown member.
+    InstallUnit {
+        /// A `.service` unit of the nv-stx set.
+        unit: UnitName,
+        /// The unit's budgeted limits.
+        dropin: PresetDropIn,
+    },
 }
 
 impl HelperAction {
@@ -211,6 +306,7 @@ impl HelperAction {
             Self::UnitControl { .. } => "unit_control",
             Self::InstallRelease { .. } => "install_release",
             Self::ActivateGeneration { .. } => "activate_generation",
+            Self::InstallUnit { .. } => "install_unit",
         }
     }
 }
@@ -268,17 +364,53 @@ enum RawAction {
         artifact: String,
     },
     ActivateGeneration {
-        target: RawTarget,
+        /// `{"installation": <instance>}` or `{"role": <role>}`: exactly one member, a string (a map of strings, so
+        /// a `null` member is refused rather than read as absent).
+        target: std::collections::BTreeMap<String, String>,
         artifact: String,
         generation: u64,
     },
+    InstallUnit {
+        unit: String,
+        dropin: RawDropIn,
+    },
 }
 
-/// `{"installation": <instance>}`; any other member (a reserved `role`) is refused.
+/// `install_unit`'s `dropin` ([`PresetDropIn`]); the two optional members are absent, never `null`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawTarget {
-    installation: String,
+struct RawDropIn {
+    preset: String,
+    #[serde(default)]
+    allowed_cpus: Option<String>,
+    cpu_weight: u16,
+    #[serde(default)]
+    cpu_quota_milli: Option<u32>,
+    memory_high_bytes: u64,
+    memory_max_bytes: u64,
+    memlock_bytes: u64,
+    tasks_max: u32,
+    nofile_max: u32,
+    io_weight: u16,
+}
+
+/// The target object: exactly one member, `installation` or `role`.
+fn activation_target(
+    t: &std::collections::BTreeMap<String, String>,
+) -> Result<ActivationTarget, RequestInvalid> {
+    let mut members = t.iter();
+    let (Some((k, v)), None) = (members.next(), members.next()) else {
+        return Err(RequestInvalid(
+            "target is not one member, installation or role",
+        ));
+    };
+    match k.as_str() {
+        "installation" => v.parse().map(ActivationTarget::Installation),
+        "role" => role_target(v).map(ActivationTarget::Role),
+        _ => Err(RequestInvalid(
+            "target is not one member, installation or role",
+        )),
+    }
 }
 
 fn text<T: FromStr>(s: &str, rule: &'static str) -> Result<T, RequestInvalid> {
@@ -296,6 +428,13 @@ impl HelperRequest {
         }
         let s = std::str::from_utf8(bytes).map_err(|_| RequestInvalid("not UTF-8"))?;
         let v = crate::strict_json::parse(s).map_err(|_| RequestInvalid("not strict JSON"))?;
+        // an optional drop-in member is absent, never `null` (the schema's integer and string types)
+        if v.pointer("/action/dropin")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|o| o.values().any(serde_json::Value::is_null))
+        {
+            return Err(RequestInvalid("a dropin member is null"));
+        }
         let raw: Raw = serde_json::from_value(v)
             .map_err(|_| RequestInvalid("not the helper request shape"))?;
         if raw.schema != REQUEST_SCHEMA {
@@ -311,13 +450,15 @@ impl HelperRequest {
                 expected_release,
                 instance_token,
             } => {
-                if let Some(t) = &instance_token
-                    && (t.is_empty()
-                        || t.len() > MAX_INSTANCE_TOKEN_BYTES
-                        || !t.bytes().all(|b| b.is_ascii_graphic()))
-                {
-                    return Err(RequestInvalid("instance_token is not a token"));
-                }
+                // exactly the InstanceToken's unit-environment form (SEAM-19 §3.7); the refusal names the rule only
+                let instance_token = instance_token
+                    .map(|t| LaunchToken::parse(&t))
+                    .transpose()
+                    .map_err(|_| {
+                        RequestInvalid(
+                            "instance_token is not 64 lowercase hex characters, not all zero",
+                        )
+                    })?;
                 HelperAction::UnitControl {
                     unit: unit.parse()?,
                     op,
@@ -340,10 +481,37 @@ impl HelperRequest {
                     return Err(RequestInvalid("generation is larger than 2^53 - 1"));
                 }
                 HelperAction::ActivateGeneration {
-                    target: ActivationTarget::Installation(target.installation.parse()?),
+                    target: activation_target(&target)?,
                     artifact: text(&artifact, "artifact is not an artifact digest")?,
                     generation,
                 }
+            }
+            RawAction::InstallUnit { unit, dropin } => {
+                let unit: UnitName = unit.parse()?;
+                if !unit.as_str().ends_with(".service") {
+                    return Err(RequestInvalid("install_unit names a .service unit"));
+                }
+                let allowed_cpus = match dropin.allowed_cpus {
+                    Some(c) => Some(
+                        CpuSet::try_from(c)
+                            .map_err(|_| RequestInvalid("allowed_cpus is not a CPU list"))?,
+                    ),
+                    None => None,
+                };
+                let dropin = PresetDropIn {
+                    preset: dropin.preset,
+                    allowed_cpus,
+                    cpu_weight: dropin.cpu_weight,
+                    cpu_quota_milli: dropin.cpu_quota_milli,
+                    memory_high_bytes: dropin.memory_high_bytes,
+                    memory_max_bytes: dropin.memory_max_bytes,
+                    memlock_bytes: dropin.memlock_bytes,
+                    tasks_max: dropin.tasks_max,
+                    nofile_max: dropin.nofile_max,
+                    io_weight: dropin.io_weight,
+                };
+                dropin.check().map_err(RequestInvalid)?;
+                HelperAction::InstallUnit { unit, dropin }
             }
         };
         Ok(Self {
@@ -385,7 +553,10 @@ impl HelperRequest {
                     Value::String(expected_release.to_string()),
                 );
                 if let Some(t) = instance_token {
-                    action.insert("instance_token".into(), Value::String(t.clone()));
+                    action.insert(
+                        "instance_token".into(),
+                        Value::String(t.env_value().to_owned()),
+                    );
                 }
             }
             HelperAction::InstallRelease { artifact } => {
@@ -393,19 +564,51 @@ impl HelperRequest {
                 action.insert("artifact".into(), Value::String(artifact.to_string()));
             }
             HelperAction::ActivateGeneration {
-                target: ActivationTarget::Installation(instance),
+                target: t,
                 artifact,
                 generation,
             } => {
                 let mut target = serde_json::Map::new();
-                target.insert(
-                    "installation".into(),
-                    Value::String(instance.as_str().into()),
-                );
+                match t {
+                    ActivationTarget::Installation(instance) => target.insert(
+                        "installation".into(),
+                        Value::String(instance.as_str().into()),
+                    ),
+                    ActivationTarget::Role(role) => {
+                        target.insert("role".into(), Value::String(role_target_name(*role).into()))
+                    }
+                };
                 action.insert("verb".into(), Value::String("activate_generation".into()));
                 action.insert("target".into(), Value::Object(target));
                 action.insert("artifact".into(), Value::String(artifact.to_string()));
                 action.insert("generation".into(), Value::from(*generation));
+            }
+            HelperAction::InstallUnit { unit, dropin } => {
+                let mut d = serde_json::Map::new();
+                d.insert("preset".into(), Value::String(dropin.preset.clone()));
+                if let Some(c) = &dropin.allowed_cpus {
+                    d.insert(
+                        "allowed_cpus".into(),
+                        Value::String(crate::preset::cpu_list(c.cpus())),
+                    );
+                }
+                d.insert("cpu_weight".into(), Value::from(dropin.cpu_weight));
+                if let Some(q) = dropin.cpu_quota_milli {
+                    d.insert("cpu_quota_milli".into(), Value::from(q));
+                }
+                for (k, n) in [
+                    ("memory_high_bytes", dropin.memory_high_bytes),
+                    ("memory_max_bytes", dropin.memory_max_bytes),
+                    ("memlock_bytes", dropin.memlock_bytes),
+                ] {
+                    d.insert(k.into(), Value::from(n));
+                }
+                d.insert("tasks_max".into(), Value::from(dropin.tasks_max));
+                d.insert("nofile_max".into(), Value::from(dropin.nofile_max));
+                d.insert("io_weight".into(), Value::from(dropin.io_weight));
+                action.insert("verb".into(), Value::String("install_unit".into()));
+                action.insert("unit".into(), Value::String(unit.as_str().into()));
+                action.insert("dropin".into(), Value::Object(d));
             }
         }
         let mut m = serde_json::Map::new();
@@ -853,6 +1056,53 @@ mod tests {
         }
     }
 
+    /// CT-DEP-54 (request half; the role-unit `UnitControl` slice): `instance_token` is exactly the §3.7
+    /// `InstanceToken`'s unit-environment form. ALLOW: a generated token reads back equal and round-trips through
+    /// `to_json`. DENY: 63 and 65 characters, an uppercase digit, a non-hex character, all zero and the old free-form
+    /// text are refused, each refusal naming the rule only; the request's `Debug` holds no character of the token.
+    #[test]
+    fn ct_dep_54_instance_token_is_the_64_hex_instance_token() {
+        let token = InstanceToken::generate().unwrap();
+        let hex = token.env_value();
+        let mut d = doc();
+        d["action"]["instance_token"] = json!(hex);
+        let r = parse(&d).unwrap();
+        let HelperAction::UnitControl { instance_token, .. } = &r.action else {
+            panic!("not unit_control");
+        };
+        assert_eq!(instance_token.as_ref().unwrap().env_value(), hex);
+        assert_eq!(
+            instance_token.as_ref(),
+            Some(&LaunchToken::from_token(&token))
+        );
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        let shown = format!("{r:?}");
+        assert!(!shown.contains(&hex), "Debug shows the token: {shown}");
+        assert!(!shown.contains(&hex[..16]), "Debug shows part of the token");
+        let mut upper = hex.clone();
+        upper.replace_range(..1, "A");
+        let mut not_hex = hex.clone();
+        not_hex.replace_range(..1, "g");
+        for bad in [
+            hex[..63].to_owned(),
+            format!("{hex}0"),
+            upper,
+            not_hex,
+            "0".repeat(64),
+            "tok".to_owned(),
+        ] {
+            let mut d = doc();
+            d["action"]["instance_token"] = json!(bad);
+            let e = parse(&d).unwrap_err();
+            assert_eq!(
+                e,
+                RequestInvalid("instance_token is not 64 lowercase hex characters, not all zero")
+            );
+            // the token-length values only: "tok" is a substring of the rule's own word "token"
+            assert!(bad.len() < 63 || !e.to_string().contains(&bad));
+        }
+    }
+
     #[test]
     fn every_other_shape_is_refused() {
         let mut cases: Vec<serde_json::Value> = Vec::new();
@@ -1013,6 +1263,165 @@ mod tests {
         // PRESERVE: the unchanged fixtures still read
         assert!(parse(&with_action(install())).is_ok());
         assert!(parse(&with_action(activate())).is_ok());
+    }
+
+    /// The co-owners' Q2 lift (13 November 2026). ALLOW: `{"role": "kms"}` reads as `Role(Kms)` and round-trips
+    /// through `to_json` in the wire shape written out here. DENY: every other role name is reserved, an unknown name,
+    /// a `null` member, a role beside an installation and an extra member are refused.
+    #[test]
+    fn the_kms_role_target_reads_and_every_other_role_is_reserved() {
+        let mut a = activate();
+        a["target"] = json!({"role": "kms"});
+        let r = parse(&with_action(a.clone())).unwrap();
+        assert!(matches!(
+            r.action,
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Role(ServiceRole::Kms),
+                generation: 0,
+                ..
+            }
+        ));
+        let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+        assert_eq!(wire["action"], a);
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        for name in [
+            "agent",
+            "lb",
+            "storage",
+            "console",
+            "verifier",
+            "plugin-worker",
+            "metadata-tikv",
+            "metadata-pd",
+            "frontend",
+        ] {
+            let mut a = activate();
+            a["target"] = json!({ "role": name });
+            assert_eq!(
+                parse(&with_action(a)),
+                Err(RequestInvalid(
+                    "target role is reserved: only kms is activated"
+                )),
+                "{name}"
+            );
+        }
+        for t in [
+            json!({"role": "KMS"}),
+            json!({"role": "nv-stx-kms"}),
+            json!({"role": ""}),
+            json!({"role": null}),
+            json!({"role": 4}),
+            json!({"role": "kms", "installation": "cp-023"}),
+            json!({"installation": "cp-023", "role": null}),
+            json!({"role": "kms", "x": "y"}),
+            json!({"kms": "role"}),
+        ] {
+            let mut a = activate();
+            a["target"] = t.clone();
+            assert!(parse(&with_action(a)).is_err(), "{t} was accepted");
+        }
+    }
+
+    fn install_unit() -> serde_json::Value {
+        json!({"verb": "install_unit", "unit": "nv-stx-provider@cp-023.service",
+               "dropin": {"preset": "dev-combined-bf3-b3220@2", "allowed_cpus": "5-6,8", "cpu_weight": 100,
+                          "cpu_quota_milli": 1500, "memory_high_bytes": 3221225472_u64,
+                          "memory_max_bytes": 4294967296_u64, "memlock_bytes": 0, "tasks_max": 512,
+                          "nofile_max": 65536, "io_weight": 50}})
+    }
+
+    /// S1.4 (a): `install_unit` reads to the typed drop-in and writes back the same JSON (the oracle is the
+    /// hand-written JSON, not `to_json`); without the optional members it reads too and writes none back.
+    #[test]
+    fn s14a_install_unit_round_trips_through_parse() {
+        let mut bare = install_unit();
+        let o = bare["dropin"].as_object_mut().unwrap();
+        o.remove("allowed_cpus");
+        o.remove("cpu_quota_milli");
+        for action in [install_unit(), bare] {
+            let d = with_action(action.clone());
+            let r = parse(&d).unwrap();
+            assert_eq!(r.action.verb(), "install_unit");
+            let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+            assert_eq!(wire, d, "{action}");
+            assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        }
+        let HelperAction::InstallUnit { unit, dropin } =
+            parse(&with_action(install_unit())).unwrap().action
+        else {
+            panic!("not install_unit");
+        };
+        assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.service");
+        assert_eq!(dropin.allowed_cpus.unwrap().cpus(), [5, 6, 8]);
+        assert_eq!(
+            (dropin.memory_max_bytes, dropin.cpu_quota_milli),
+            (4_294_967_296, Some(1500))
+        );
+    }
+
+    /// S1.4 (a) DENY: no path or file text, no unit outside the grammar or other than a `.service`, no value a preset
+    /// refuses, no `null`, no unit-text half, no unknown member.
+    #[test]
+    fn s14a_install_unit_refuses_every_other_shape() {
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        for (k, bad) in [
+            ("unit", json!("nv-stx-provider@cp-023.socket")),
+            ("unit", json!("sshd.service")),
+            ("unit", json!("nv-stx-x/../y.service")),
+            ("unit", json!("nvstx-dev.slice")),
+            ("artifact", json!(format!("sha256:{}", "ab".repeat(32)))),
+            (
+                "path",
+                json!("/etc/systemd/system/x.d/50-nv-stx-preset.conf"),
+            ),
+            ("text", json!("[Service]\nUser=root\n")),
+        ] {
+            let mut a = install_unit();
+            a[k] = bad;
+            cases.push(a);
+        }
+        for (k, bad) in [
+            ("preset", json!("dev-combined")),
+            ("preset", json!("../x@1")),
+            ("allowed_cpus", json!("6-5")),
+            ("allowed_cpus", json!("0-4096")),
+            ("allowed_cpus", json!("")),
+            ("allowed_cpus", json!(null)),
+            ("cpu_quota_milli", json!(0)),
+            ("cpu_quota_milli", json!(null)),
+            ("cpu_weight", json!(0)),
+            ("io_weight", json!(10_001)),
+            ("memory_max_bytes", json!(0)),
+            ("memory_high_bytes", json!(4294967297_u64)),
+            ("memory_max_bytes", json!(MAX_GENERATION + 1)),
+            ("tasks_max", json!(0)),
+            ("nofile_max", json!(0)),
+            ("memlock_bytes", json!(-1)),
+            ("memlock_bytes", json!("0")),
+            ("text", json!("[Service]\nUser=root\n")),
+            ("hugepages_2m", json!(0)),
+        ] {
+            let mut a = install_unit();
+            a["dropin"][k] = bad;
+            cases.push(a);
+        }
+        let mut a = install_unit();
+        a.as_object_mut().unwrap().remove("dropin");
+        cases.push(a);
+        let mut a = install_unit();
+        a["dropin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_max_bytes");
+        cases.push(a);
+        for (i, c) in cases.iter().enumerate() {
+            assert!(
+                parse(&with_action(c.clone())).is_err(),
+                "case {i} was accepted: {c}"
+            );
+        }
+        // PRESERVE: the unchanged fixture still reads
+        assert!(parse(&with_action(install_unit())).is_ok());
     }
 
     #[test]

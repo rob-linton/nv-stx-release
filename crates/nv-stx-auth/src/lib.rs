@@ -15,6 +15,7 @@
 pub mod action;
 pub mod assertion;
 pub mod capability;
+pub mod cluster_session;
 pub mod decision;
 pub mod ed25519;
 pub mod error;

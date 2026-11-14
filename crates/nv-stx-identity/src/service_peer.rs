@@ -303,8 +303,18 @@ fn check_leaf(
     now: UnixTime,
     policy: &ServicePeerPolicy,
 ) -> Result<(VerifiedLeaf, AdmissionId), IdCode> {
+    check_leaf_for(chain, now, policy, LeafUsage::ClientAuth)
+}
+
+/// [`check_leaf`] for a leaf of `usage` (serverAuth when the peer is the server: [`ServicePeerServerVerifier`]).
+fn check_leaf_for(
+    chain: &[CertificateDer<'_>],
+    now: UnixTime,
+    policy: &ServicePeerPolicy,
+    usage: LeafUsage,
+) -> Result<(VerifiedLeaf, AdmissionId), IdCode> {
     // SEAM-13 INV-ID-31: checks 1-4 in order, first failure wins (chain, validity, domain, role)
-    let leaf = VerifiedLeaf::verify(chain, &policy.anchors, now, LeafUsage::ClientAuth)?;
+    let leaf = VerifiedLeaf::verify(chain, &policy.anchors, now, usage)?;
     // SEAM-13 INV-ID-17: a leaf of another domain (dev-* under prod included) or cluster is refused before any role
     leaf.require_domain(&policy.trust_domain, policy.cluster_id)?;
     let first = chain.first().ok_or(IdCode::CertChainInvalid)?;
@@ -534,6 +544,111 @@ pub fn service_peer_server_config(
     service_server_config(ServerIdentity::Node(Arc::new(Fixed(leaf))), clients, alpn)
         .map_err(|e| TlsConfigError::Rustls(Error::General(e.to_string())))
 }
+
+/// The rustls `ServerCertVerifier` of a service client dialling another service's `tls.service` listener (E-07:
+/// nv-stx-lb to `storage.rpc`; S5.6-3a): §3.15 checks 1-4 on the server's chain at handshake time, the mirror of
+/// [`ServicePeerVerifier`] with serverAuth. The server is judged by its svc identity (the policy's anchors, domain,
+/// cluster and accepted roles, and one admission URI), never by a DNS name: the address dialled names no identity.
+/// Passing it admits nothing. Which node the server must be is the caller's later check, against the server's verified
+/// admission decision (for nvrpc/1, at HELLO_ACK), never a configured pin.
+#[derive(Debug, Clone)]
+pub struct ServicePeerServerVerifier {
+    policy: Arc<ServicePeerPolicy>,
+}
+
+impl ServicePeerServerVerifier {
+    /// A verifier under `policy`.
+    pub fn new(policy: Arc<ServicePeerPolicy>) -> Self {
+        Self { policy }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for ServicePeerServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, Error> {
+        let mut chain = Vec::with_capacity(intermediates.len().saturating_add(1));
+        chain.push(end_entity.clone());
+        chain.extend(intermediates.iter().cloned());
+        // SEAM-13 INV-ID-31: an unattested chain, an expired leaf, another domain or an unaccepted role fails the
+        // handshake before any application byte is sent
+        match check_leaf_for(&chain, now, &self.policy, LeafUsage::ServerAuth) {
+            Ok(_) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err(IdCode::CertExpired) => Err(Error::InvalidCertificate(CertificateError::Expired)),
+            Err(IdCode::CertChainInvalid) => {
+                Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+            }
+            Err(_) => Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        // SEAM-13 INV-ID-30: tls.service is TLS 1.3 only
+        Err(Error::General("tls.service is TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, cert, dss, &SIG_ALGS)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+/// The client's one certificate.
+#[derive(Debug)]
+struct FixedClient(Arc<CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for FixedClient {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// The client configuration of a service dialling a service-peer listener: `leaf` (the client's own admitted `svc`
+/// leaf and its key) under SEAM-12 `tls.service` (`nv_stx_net::tls::service_client_config`: TLS 1.3, the service
+/// groups, no early data, no resumption), the listener's `alpn`, the server judged by `servers`.
+///
+/// # Errors
+/// [`TlsConfigError::Rustls`] when the leaf and key do not match or SEAM-12's builder refuses.
+pub fn service_peer_client_config(
+    leaf: Arc<CertifiedKey>,
+    servers: Arc<ServicePeerServerVerifier>,
+    alpn: &'static [&'static [u8]],
+) -> Result<rustls::ClientConfig, TlsConfigError> {
+    leaf.keys_match().map_err(TlsConfigError::Rustls)?;
+    nv_stx_net::tls::service_client_config(servers, Arc::new(FixedClient(leaf)), alpn)
+        .map_err(|e| TlsConfigError::Rustls(Error::General(e.to_string())))
+}
+
+/// The SEAM-12 §3.3 ALPN of `storage.rpc` (0x0020), SEAM-08 `nvrpc/1`.
+pub const NVRPC_ALPN: &[&[u8]] = &[b"nvrpc/1"];
 
 #[cfg(test)]
 mod tests;
