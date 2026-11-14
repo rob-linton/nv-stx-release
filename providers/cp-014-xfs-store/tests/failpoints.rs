@@ -548,6 +548,110 @@ fn every_fanned_out_lane_issues_a_receipt_only_after_its_own_covering_sync() {
     failpoints::disarm(o.pool_id);
 }
 
+/// Storage's `large_record_lanes` keeps SEAM-04 INV-PF-11 on every large-record lane: with two large-record lanes
+/// per key, large PUTs (each over `FANOUT_MAX_PAYLOAD`) take the two lanes in turn.
+/// - DENY: both lanes' syncs fail (the point armed for two hits): both PUTs are refused with `PF_FLUSH_FAILED` and no
+///   receipt, each failure its own lane's (the point fires exactly twice, no sync retried), two segments.
+/// - ALLOW: the next four PUTs take two fresh lanes in turn (the failed ones dropped, never resumed). Each receipt is
+///   issued after its own lane's covering sync: the first two at `sync_seq` 1 on two distinct segments, the next two at
+///   `sync_seq` 2 on the same two segments in the same order. Every record reads back.
+#[test]
+fn every_large_record_lane_issues_a_receipt_only_after_its_own_covering_sync() {
+    use nv_stx_cp_014_xfs_store::store::FANOUT_MAX_PAYLOAD;
+    // its own pool ID: failpoints are armed per pool, and the tests run in parallel
+    let o = owner(0xD7);
+    let pool = Pool::new(&o);
+    let (st, sc) = store_on(&pool, &o);
+    let st = st.with_large_record_lanes(2);
+    let rep = Representation {
+        representation_version: 1,
+        chunking: ReprTag {
+            code: CHUNKING_RAW,
+            version: 1,
+        },
+        checksum_code: CHECKSUM_CRC32C_BLOCKED,
+        compression: ReprTag {
+            code: COMPRESSION_NONE,
+            version: 1,
+        },
+        encryption: ReprTag {
+            code: ENCRYPTION_NONE,
+            version: 1,
+        },
+    };
+    let tlvs = [profile_context()];
+    let put = |id: u64, p: &[u8]| {
+        let recs = [nv_stx_encoded_store::store::RecordWrite {
+            record_id: RecordId::from_bytes(test_id(0xB4, id)).unwrap(),
+            kind: RecordKind::DataChunk,
+            security_domain: SecurityDomainId::from_bytes(o.security_domain_id).unwrap(),
+            representation: rep,
+            logical_length: p.len() as u64,
+            payload: p,
+            tlvs: &tlvs,
+            staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+        }];
+        block_on(st.write_records(
+            &sc,
+            WriteBatch {
+                lane: LaneClass::LargeSequential,
+                media: MediaClass::Nvme,
+                records: &recs,
+                stream: None,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
+            },
+        ))
+    };
+    let ps: Vec<Vec<u8>> = (0..6)
+        .map(|i| pattern(40 + i, FANOUT_MAX_PAYLOAD + 1))
+        .collect();
+    // DENY: both lanes' syncs fail, so neither lane issues a receipt
+    failpoints::arm(o.pool_id, Failpoint::Fdatasync, 2);
+    for (i, p) in ps.iter().take(2).enumerate() {
+        let e = put(i as u64, p).expect_err("a PUT whose lane's sync failed has no receipt");
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED, "PUT {i}");
+    }
+    assert_eq!(
+        failpoints::remaining(o.pool_id, Failpoint::Fdatasync),
+        0,
+        "one failed sync per lane, none retried"
+    );
+    assert_eq!(segments(&pool, &o), 2, "the two PUTs took two lanes");
+    // ALLOW: two fresh lanes in turn, each receipt after its own lane's covering sync
+    let rs: Vec<_> = ps
+        .iter()
+        .enumerate()
+        .skip(2)
+        .map(|(i, p)| put(i as u64, p).unwrap().remove(0))
+        .collect();
+    assert_ne!(rs[0].locator.segment_id, rs[1].locator.segment_id);
+    assert_eq!(rs[0].locator.segment_id, rs[2].locator.segment_id);
+    assert_eq!(rs[1].locator.segment_id, rs[3].locator.segment_id);
+    let seqs: Vec<u64> = rs.iter().map(|r| r.sync_seq).collect();
+    assert_eq!(seqs, vec![1, 1, 2, 2], "each lane's own syncs, in order");
+    assert_eq!(
+        segments(&pool, &o),
+        4,
+        "the failed lanes were dropped, never resumed"
+    );
+    for (r, p) in rs.iter().zip(ps.iter().skip(2)) {
+        let mut buf = vec![0u8; p.len()];
+        let back = block_on(st.read_record(
+            &sc,
+            ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            },
+            &mut buf,
+        ))
+        .unwrap();
+        assert_eq!(back.payload, &p[..]);
+    }
+    failpoints::disarm(o.pool_id);
+}
+
 /// S6.29 q121, the PUT size gate (XO's condition): a `WriteIo::Direct` batch keeps SEAM-04 INV-PF-11. `O_DIRECT`
 /// changes how the bytes reach the file, never when a receipt is issued. The pool's `data_write_direct` is off, so
 /// only the hint sends the record direct.
