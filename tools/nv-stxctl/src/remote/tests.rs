@@ -798,6 +798,10 @@ fn cli_calls_resolve_to_their_operations() {
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
         ),
+        (
+            "console register",
+            client.console_register_head(key, 2).unwrap(),
+        ),
         // WP-D1-14 task 2: the heads login and logout send
         ("login", login::login_head("h:1", 2).unwrap()),
         (
@@ -1655,6 +1659,196 @@ fn service_upgrades_plan_sends_the_native_dependency_body_under_its_key() {
         );
         assert_eq!((code, out.as_str()), (0, planned), "{err}");
         assert!(key_lines(&err).is_empty(), "{err}");
+    }
+}
+
+const CA_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SPKI_HEX: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// `console register` (WP-D1-16 task 1, `/nv-dev-core` step 4). DENY: an `http://` URL, a URL with userinfo, a
+/// missing `--url` or `--ca-sha256`, a short or uppercase anchor hash, a duplicate group, an invalid key, an extra word
+/// and the register options on another verb are all refused by the parser, so nothing reaches the node; a refusal
+/// names the member and never echoes the refused value.
+#[test]
+fn console_register_refuses_a_bad_body_before_any_connection() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let ok = ["console", "register", "--url", "https://pdk.example:8443"];
+    let ca = ["--ca-sha256", CA_HEX];
+    assert!(parse(&[&ok[..], &ca[..]].concat()).is_ok());
+    let upper = CA_HEX.to_ascii_uppercase();
+    for (bad, member) in [
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "http://pdk.example",
+                "--ca-sha256",
+                CA_HEX,
+            ],
+            "console_url",
+        ),
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "https://u@pdk.example",
+                "--ca-sha256",
+                CA_HEX,
+            ],
+            "console_url",
+        ),
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "https://pdk.example",
+                "--ca-sha256",
+                "abcd",
+            ],
+            "expected_trust",
+        ),
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "https://pdk.example",
+                "--ca-sha256",
+                upper.as_str(),
+            ],
+            "expected_trust",
+        ),
+        (
+            [&ok[..], &ca[..], &["--spki-sha256", "00"][..]].concat(),
+            "expected_trust",
+        ),
+        (
+            [&ok[..], &ca[..], &["--groups", "observe,observe"][..]].concat(),
+            "requested_groups",
+        ),
+        (
+            [&ok[..], &ca[..], &["--groups", "observe,,dev"][..]].concat(),
+            "requested_groups",
+        ),
+    ] {
+        let e = parse(&bad).unwrap_err();
+        assert!(e.contains(member), "{bad:?}: {e}");
+        assert!(
+            !e.contains("http://") && !e.contains("abcd") && !e.contains("u@"),
+            "{e}"
+        );
+    }
+    for bad in [
+        vec!["console", "register", "--url", "https://pdk.example"],
+        vec!["console", "register", "--ca-sha256", CA_HEX],
+        [&ok[..], &ca[..], &["--idempotency-key", "short"][..]].concat(),
+        [&ok[..], &ca[..], &["extra"][..]].concat(),
+        [&ok[..], &ca[..], &["--if-match", "7"][..]].concat(),
+        vec!["trust", "show", "--url", "https://pdk.example"],
+        vec!["console", "bindings", "show", CB, "--ca-sha256", CA_HEX],
+        vec![
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--groups",
+            "dev",
+        ],
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// `console register` (WP-D1-16 task 1). ALLOW: the verb parses with every option; it sends `POST
+/// /v1/system/console-bindings` with the session token, the key given (or a generated `ik_…` one), the JSON
+/// Content-Type and exactly the body the node's own strict `RegisterConsoleRequest` reads and validates. The 202 exits
+/// 0 with the view on stdout. DENY: a 403 problem (a session without node.admin) exits non-zero and ends with the key
+/// line naming the replay.
+#[test]
+fn console_register_sends_the_checked_body_under_its_key() {
+    use nv_stx_mgmt_api::console::RegisterConsoleRequest as Req;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let body = Req {
+        console_url: "https://pdk.example:8443".to_owned(),
+        expected_trust: nv_stx_mgmt_api::console::ExpectedTrust {
+            ca_sha256: Some(CA_HEX.to_owned()),
+            spki_sha256: Some(SPKI_HEX.to_owned()),
+        },
+        requested_groups: Some(vec!["observe".to_owned(), "dev".to_owned()]),
+        channel_enabled: None,
+    };
+    let register = |key: Option<&str>| Command::ConsoleRegister {
+        body: body.clone(),
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(
+        parse(&[
+            "console",
+            "register",
+            "--url",
+            "https://pdk.example:8443",
+            "--ca-sha256",
+            CA_HEX,
+            "--spki-sha256",
+            SPKI_HEX,
+            "--groups",
+            "observe,dev",
+            "--idempotency-key",
+            "ik_register_key_000001",
+        ]),
+        Ok(register(Some("ik_register_key_000001")))
+    );
+    let accepted = r#"{"binding_id":"cb_x","user_code":"ABCD-EFGH","fingerprint":"nvfp1:x"}"#;
+    let forbidden =
+        r#"{"type":"about:blank","title":"t","status":403,"detail_code":"MGT_FORBIDDEN"}"#;
+    for (key, answer, tag) in [
+        (Some("ik_register_key_000001"), (202, accepted), "creg-key"),
+        (None, (202, accepted), "creg-gen"),
+        (Some("ik_register_key_000002"), (403, forbidden), "creg-403"),
+    ] {
+        let (code, out, err, req) = run_once(tag, register(key), (answer.0, answer.1.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, sent_body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/console-bindings HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert!(lower.contains(&format!("content-length: {}", sent_body.len())));
+        assert_eq!(operation_of(&text), "system.console_bindings.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(sent_body).unwrap(),
+            serde_json::json!({
+                "console_url": "https://pdk.example:8443",
+                "expected_trust": {"ca_sha256": CA_HEX, "spki_sha256": SPKI_HEX},
+                "requested_groups": ["observe", "dev"],
+            })
+        );
+        let parsed: Req = serde_json::from_str(sent_body).unwrap();
+        let valid = parsed.validate().unwrap();
+        assert_eq!(valid.console_identity, "pdk.example");
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_str()), (0, accepted), "{err}");
+            assert!(key_lines(&err).is_empty(), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            assert!(!out.contains("cb_"), "{out}");
+            assert_eq!(
+                key_lines(&err),
+                [console_register_replay_line(&sent, &body).as_str()]
+            );
+        }
     }
 }
 
