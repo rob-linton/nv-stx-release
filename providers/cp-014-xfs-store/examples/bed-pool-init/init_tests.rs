@@ -502,6 +502,7 @@ fn store_round_trip(bed: &Bed, d: &PoolDescriptorV1, args: &Args, ids: &DrawnIds
             media: MediaClass::Nvme,
             records: &recs,
             stream: None,
+            io: nv_stx_encoded_store::store::WriteIo::Pool,
         };
         let sc = scope(a, *id, a.generation);
         let receipts = st.write_blocking(&sc, batch()).unwrap();

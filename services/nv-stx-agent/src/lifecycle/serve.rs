@@ -967,6 +967,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
+            // whose answer carries storage's qualified time (XO ruling TT-A1). Interim, fail closed: no storage launch
+            // token until the role supervisor launches storage (WP-D3-14 task 0), so every cluster request answers
+            // 503 (mgmt::cluster_session module docs)
+            .with_cluster_verifier(Some(std::sync::Arc::new(
+                mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::new(
+                    mgmt::cluster_session::SupervisorStorageScc::new(
+                        runtime_dir.join("supervisor/storage/supervisor.sock"),
+                    ),
+                )),
+            )))
             .with_attester(attester)
             .with_service_decisions(service_decisions.clone()),
     );

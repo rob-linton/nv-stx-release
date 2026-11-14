@@ -23,6 +23,7 @@ const L: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: 0,
+    direct_min_object_bytes: 0,
 };
 
 fn code(r: Result<PutPlan, NvStxError>) -> ErrorCode {
@@ -93,6 +94,7 @@ fn deny_an_object_above_the_inline_bound() {
         record_size: 4096,
         max_inline_records: 15,
         inline_max: 0,
+        direct_min_object_bytes: 0,
     };
     assert_eq!(
         code(plan_put(Some(&b), &put(3, 4096 * 15 + 1), &narrow)),
@@ -121,6 +123,7 @@ fn deny_an_object_above_the_inline_bound() {
         record_size: u64::MAX,
         max_inline_records: 16,
         inline_max: 0,
+        direct_min_object_bytes: 0,
     };
     assert_eq!(
         code(plan_put(Some(&b), &put(3, 5), &huge)),
@@ -137,16 +140,19 @@ fn deny_invalid_limits() {
             record_size: 0,
             max_inline_records: 16,
             inline_max: 0,
+            direct_min_object_bytes: 0,
         },
         EngineLimits {
             record_size: 4096,
             max_inline_records: 0,
             inline_max: 0,
+            direct_min_object_bytes: 0,
         },
         EngineLimits {
             record_size: 4096,
             max_inline_records: 17,
             inline_max: 0,
+            direct_min_object_bytes: 0,
         },
     ] {
         assert_eq!(code(plan_put(Some(&b), &put(3, 1), &l)), err::ERR_INTERNAL);
@@ -277,4 +283,45 @@ fn b3_read_range_resolves_like_seam_07() {
     assert_eq!(from(0, Some(0)).resolve(0), None);
     assert_eq!(ReadRange::Exact(r(90, 101).unwrap()).resolve(100), None);
     assert_eq!(ReadRange::Exact(r(5, 5).unwrap()).resolve(100), None);
+}
+
+/// S6.29 q121, the PUT size gate: 0 is off, every length on the pool's own setting (`Pool`); a gate of G sends a
+/// declared length of G or more `Direct` and anything shorter, the empty object included, `Buffered`.
+#[test]
+fn s629_the_size_gate_follows_the_declared_length() {
+    for len in [0, 1, 64 << 20, MAX_PUT_SIZE] {
+        assert_eq!(L.write_io_for(len), WriteIo::Pool, "off at {len}");
+    }
+    let g = EngineLimits {
+        direct_min_object_bytes: 64 << 20,
+        ..L
+    };
+    for (len, want) in [
+        (0, WriteIo::Buffered),
+        ((64 << 20) - 1, WriteIo::Buffered),
+        (64 << 20, WriteIo::Direct),
+        (1 << 30, WriteIo::Direct),
+        (MAX_PUT_SIZE, WriteIo::Direct),
+    ] {
+        assert_eq!(g.write_io_for(len), want, "gate 64 MiB at {len}");
+    }
+}
+
+/// S6.29 q121, the rwx4 counted ruling: the default gate is 128 MiB on x86_64 (direct faster from 128 MiB, even at 64
+/// MiB) and off everywhere else (aarch64 even at every size). Literal numbers, not the constant, so a changed default
+/// fails here; and the default limits route a 64 MiB PUT buffered and a 128 MiB one direct on x86_64, the pool's own
+/// setting elsewhere.
+#[test]
+fn s629_the_default_gate_is_the_measured_per_arch_crossover() {
+    let d = EngineLimits::DEFAULT;
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(d.direct_min_object_bytes, 134_217_728);
+        assert_eq!(d.write_io_for((128 << 20) - 1), WriteIo::Buffered);
+        assert_eq!(d.write_io_for(64 << 20), WriteIo::Buffered);
+        assert_eq!(d.write_io_for(128 << 20), WriteIo::Direct);
+        assert_eq!(d.write_io_for(1 << 30), WriteIo::Direct);
+    } else {
+        assert_eq!(d.direct_min_object_bytes, 0);
+        assert_eq!(d.write_io_for(1 << 30), WriteIo::Pool);
+    }
 }

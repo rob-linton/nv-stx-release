@@ -1112,6 +1112,7 @@ impl BenchAck {
         let seq = s.next;
         s.next = s.next.wrapping_add(1);
         s.total = s.total.saturating_add(1);
+        super::reserve_prof::places(true, s.total); // measurement-only (NV_STX_PROF_RESERVE)
         let floor = s.seen_tso;
         s.lwm_floors.insert(seq, floor);
         s.buckets.entry(bucket).or_default().insert(seq);
@@ -1187,6 +1188,7 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        super::reserve_prof::places(false, s.total); // measurement-only (NV_STX_PROF_RESERVE)
         s.lwm_floors.remove(&t.seq);
         #[cfg(feature = "bed-config-source")]
         s.floors.remove(&t.seq);
