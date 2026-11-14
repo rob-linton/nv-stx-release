@@ -2072,6 +2072,35 @@
           },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
+      },
+      "BackupPolicyCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
+        "required": ["destination", "interval_s", "verify_every_s"],
+        "properties": {
+          "destination": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "bucket", "prefix"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["development_loopback"] },
+              "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+              "prefix": { "type": "string", "maxLength": 512, "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$" }
+            }
+          },
+          "interval_s": { "type": "integer", "minimum": 300, "maximum": 604800 },
+          "verify_every_s": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+        }
+      },
+      "BackupPolicyCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The created backup policy's ID (S4.18 B4, API-B21); the ETag carries its revision 1",
+        "required": ["policy_id"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
       }
     },
     "responses": {

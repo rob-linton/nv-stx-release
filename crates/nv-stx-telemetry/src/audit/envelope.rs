@@ -327,6 +327,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_JOURNAL_REBUILT, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED, &MGT_MEMBER),
+        (kinds::BAK_POLICY_CREATED, &MGT_MEMBER),
+        (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -433,6 +435,8 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceSecurityProfileUpdated(_) => {
             kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED
         }
+        Details::BakPolicyCreated(_) => kinds::BAK_POLICY_CREATED,
+        Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1083,6 +1087,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakPolicyCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 §3.19: identifiers only; never a path, secret or credential
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.generation >= 1, "details.generation")?;
+            ensure(id16(&m.repository_id), "details.repository_id")?;
+            ensure(id16(&m.dest_id), "details.dest_id")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BakDestinationGranted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 §3.19: the egress grant by its 16-byte id, never grant material
+            ensure(id16(&m.dest_id), "details.dest_id")?;
+            ensure(id16(&m.egress_grant), "details.egress_grant")?;
+            ensure(
+                proto::BakDestinationKind::try_from(m.destination_kind)
+                    .is_ok_and(|k| k != proto::BakDestinationKind::Unspecified),
+                "details.destination_kind",
+            )?;
+            ensure(id16(&m.policy_id), "details.policy_id")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

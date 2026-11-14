@@ -1620,6 +1620,97 @@ impl core::fmt::Debug for NamespaceProfileGrant {
     }
 }
 
+/// (S4.18 B4; SEAM-03 owner nv-stx5, the shared shape agreed with nv-stx6 on 14 November 2026: one grant per purpose)
+/// A storage instance's authority to write one namespace's first BackupPolicy `0xB0` kind `0x01` row and the
+/// Destination `0x0E` row it names, for a `metadata.backup_policy.create` dispatch the agent relayed from the cp-005
+/// provider. Like [`NamespaceProfileGrant`] it is NOT a [`RequestContext`] and names no principal: the dispatch's
+/// origin attests who caused it and grants nothing; the actor of the write is [`BackupPolicyGrant::minted_by`]. The
+/// one constructor takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it from its live
+/// view only (`nv_stx_kernel::authority::mint_backup_policy_grant`, kernel feature `backup-policy-mint`).
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_backup_policy`). Its `Debug` prints the namespace only.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{BackupPolicyGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &BackupPolicyGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::BackupPolicyGrant;
+/// let _ = BackupPolicyGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BackupPolicyGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::BackupPolicyGrant>();
+/// fn ns(g: &nv_stx_types::context::BackupPolicyGrant) -> nv_stx_types::NamespaceScope { g.scope() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BackupPolicyGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    namespace_epoch: NamespaceEpoch,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BackupPolicyGrant {
+    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: NamespaceScope,
+        namespace_epoch: NamespaceEpoch,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            namespace_epoch,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The grant's tenant and namespace.
+    pub fn scope(&self) -> NamespaceScope {
+        NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BackupPolicyGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BackupPolicyGrant")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S1.18 cluster session verifier, step 3; SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4) A
 /// storage instance's authority to read, for ONE `internal.auz.session_resolve` dispatch from the agent, exactly the
 /// administrative rows one cluster session check needs: the CredentialHashIndex `0x29` row of an access-token hash,

@@ -13,7 +13,8 @@
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
-//!   byte to storage's Metadata role under origin `(0x0101, "cp-023", the session's admitted release digest)`.
+//!   byte to storage's Metadata role under origin `(0x0101, <the role's instance>, the session's admitted release
+//!   digest)`: `cp-023` for a `product_admin` row, `cp-005` for a `backup` row (S4.18 B4; [`instance_of`]).
 //!   Storage's answer goes back as the `RESPONSE`; a relay that sent nothing answers `ERR_DEPENDENCY_UNAVAILABLE`, one
 //!   whose outcome is unknown `ERR_OUTCOME_UNKNOWN`.
 //! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag, and must carry an `audit_ref`
@@ -29,11 +30,12 @@ use nv_stx_errors::idempotency::{ActorScope, AuthorityScope as BindingAuthority,
 use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, ext};
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
+use nv_stx_mgmt_api::discovery::ProviderRole;
 use nv_stx_mgmt_api::dispatch::{
     self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind,
     ScopeRef,
 };
-use nv_stx_mgmt_api::route::{BodyKind, RouteSpec};
+use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteClass, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::sha256;
 use nv_stx_types::generation::CredentialGeneration;
@@ -49,8 +51,16 @@ use super::cluster_session::{SccFailure, StorageScc};
 /// field 14, the Principal `0x04` state generation the session was verified at (`Principal(p)`).
 pub(crate) const CLUSTER_SESSION_CREDENTIAL_GENERATION: u64 = 1;
 
-/// The admitted provider instance whose nested requests the agent relays (storage's allowlist names it).
-const CP023_INSTANCE: &str = "cp-023";
+/// The provider instance that serves the `ProductDispatch` rows of `role` on this host, and so the instance the relay's
+/// origin names (storage's allowlist keys on it): CP-023 for `product_admin`, CP-005 for `backup` (S4.18 B4); `None`
+/// for a role no hosted provider serves here (the row is planned).
+pub(crate) fn instance_of(role: ProviderRole) -> Option<&'static str> {
+    match role {
+        ProviderRole::ProductAdmin => Some("cp-023"),
+        ProviderRole::Backup => Some("cp-005"),
+        _ => None,
+    }
+}
 
 /// What became of one dispatch to the product handler.
 #[derive(Debug)]
@@ -63,15 +73,17 @@ pub(crate) enum RouteFailure {
     Refused(ErrorCode),
 }
 
-/// The product handler's session (CP-023): one routed `DISPATCH`, its nested host methods served by `relay`, which
-/// gets the session's admitted release digest with each nested request.
+/// The product handlers' sessions (CP-023, CP-005): one routed `DISPATCH` on the session of the provider serving
+/// `role` ([`instance_of`]), its nested host methods served by `relay`, which gets the session's admitted release
+/// digest with each nested request.
 pub(crate) trait RouteHandler: Send + Sync {
-    /// Dispatches `request`.
+    /// Dispatches `request` to the provider serving `role`.
     ///
     /// # Errors
     /// [`RouteFailure`].
     fn dispatch(
         &self,
+        role: ProviderRole,
         request: &DispatchRequest,
         relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
     ) -> Result<DispatchResponse, RouteFailure>;
@@ -194,6 +206,11 @@ impl ClusterDispatch {
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
+        // SEAM-17 INV-MGT-34: a row whose role no hosted provider serves here is planned, before anything is built
+        let RouteClass::ProductDispatch { role } = input.row.class else {
+            return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+        };
+        let instance = instance_of(role).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
         let outer = outer_request(session, input, request)?;
         let fingerprint = outer
             .idempotency
@@ -234,7 +251,7 @@ impl ClusterDispatch {
             };
             let origin = ProviderOrigin {
                 provider_code: HOST_METHOD_METADATA_DISPATCH,
-                provider: CP023_INSTANCE.to_owned(),
+                provider: instance.to_owned(),
                 release_digest: digest.to_vec(),
             };
             match storage.forward(HandlerRole::Metadata, &id, n.body, origin) {
@@ -245,7 +262,7 @@ impl ClusterDispatch {
                 Err(SccFailure::Unknown) => NestedAnswer::Respond(Err("ERR_OUTCOME_UNKNOWN")),
             }
         };
-        match self.handler.dispatch(&outer, &mut relay) {
+        match self.handler.dispatch(role, &outer, &mut relay) {
             Ok(r) if (200..300).contains(&r.status) => {
                 // SEAM-17 INV-MGT-12: a committed mutation carries its audit reference, or it is not a success
                 if r.audit_ref.is_empty() {
@@ -311,13 +328,20 @@ pub(crate) fn outer_request(
     {
         return Err(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413));
     }
-    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
-    let if_match_text = match input.if_match {
-        Ok(Some(t)) => t,
-        Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
-        Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; a row with no
+    // revision precondition (a create) does not read the header, so it is neither bound nor forwarded
+    let (if_match_text, if_match) = match row.revision {
+        RevisionRule::IfMatchRequired => {
+            let text = match input.if_match {
+                Ok(Some(t)) => t,
+                Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
+                Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+            };
+            let rev = revision_of(text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
+            (Some(text), Some(rev))
+        }
+        RevisionRule::None => (None, None),
     };
-    let if_match = revision_of(if_match_text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
     // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16)
     let key = match input.idempotency_key {
         Ok(Some(k)) => k,
@@ -375,7 +399,7 @@ pub(crate) fn outer_request(
         actor: *session.principal_id.as_bytes(),
         operation_id: row.operation.0,
         target: input.path,
-        if_match: Some(if_match_text.as_bytes()),
+        if_match: if_match_text.map(str::as_bytes),
         schema_digest: None,
         body_digest: super::idempotency::body_digest(input.body),
     }
@@ -387,7 +411,7 @@ pub(crate) fn outer_request(
         target_chain,
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
-        if_match: Some(if_match),
+        if_match,
         idempotency: Some(IdempotencyBinding {
             key_fingerprint: key_fingerprint.to_vec(),
             binding_digest: sha256(&binding).to_vec(),

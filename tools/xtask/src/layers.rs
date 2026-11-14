@@ -5471,6 +5471,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S4.18 B4 (SEAM-03 owner nv-stx5): the backup-policy grant, built only by the kernel's `mint_backup_policy_grant`
+    // (kernel feature `backup-policy-mint`)
+    ("BackupPolicyGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,

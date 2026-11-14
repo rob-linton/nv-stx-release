@@ -65,7 +65,7 @@ fn selected() -> EncryptionDefaultBody {
 }
 
 /// The dispatch's principal (field 4).
-fn actor() -> PrincipalId {
+pub(super) fn actor() -> PrincipalId {
     PrincipalId::from_bytes([0x5A; 16]).unwrap()
 }
 
@@ -81,7 +81,7 @@ fn grant_scope(ns: u8) -> MetadataScope {
 }
 
 /// The binding of key fingerprint `fp` with digest byte `d`, for a session verified at [`GEN`].
-fn idem(fp: u64, d: u8) -> ProfileIdempotency {
+pub(super) fn idem(fp: u64, d: u8) -> ProfileIdempotency {
     ProfileIdempotency {
         actor: actor(),
         key_fingerprint: fp.to_be_bytes(),
@@ -93,9 +93,9 @@ fn idem(fp: u64, d: u8) -> ProfileIdempotency {
 }
 
 /// The actor's Principal `0x04` state generation its session was verified at.
-const GEN: u64 = 3;
+pub(super) const GEN: u64 = 3;
 /// The scopes' tenant.
-const TENANT: [u8; 16] = [1; 16];
+pub(super) const TENANT: [u8; 16] = [1; 16];
 
 /// Stores `record` at `key` as CP-019 stores an administrative row: the value header owned by `owner` (the tenant, or
 /// zero for a system row; no namespace), read back through CP-019's own decoder.
@@ -143,7 +143,7 @@ fn tenant_key(tenant: [u8; 16]) -> Vec<u8> {
 }
 
 /// `tenant`'s TenantRecord `0x01`: root `root`, in `state`.
-fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
+pub(super) fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
     let record = TenantRecord {
         tenant_id: tenant.to_vec(),
         root_principal: root.to_vec(),
@@ -184,12 +184,12 @@ fn principal_row(
 }
 
 /// [`actor`]'s Principal `0x04` ([`principal_row`]).
-fn actor_row(mem: &Mem, home: Option<[u8; 16]>, state: u32, generation: u64) {
+pub(super) fn actor_row(mem: &Mem, home: Option<[u8; 16]>, state: u32, generation: u64) {
     principal_row(mem, home, *actor().as_bytes(), state, generation);
 }
 
 /// A store whose tenant root is the actor, Active at [`GEN`]: every update below passes the owner check.
-fn owned() -> Mem {
+pub(super) fn owned() -> Mem {
     let mem = Mem::default();
     tenant_row(&mem, TENANT, *actor().as_bytes(), TENANT_ACTIVE);
     actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
@@ -249,7 +249,7 @@ fn stored(mem: &Mem, ns: u8, v: u64) -> Option<NamespaceSecurityProfile> {
 }
 
 /// The stored rows of `family` (by the key's own family byte).
-fn rows_of(mem: &Mem, family: u8) -> usize {
+pub(super) fn rows_of(mem: &Mem, family: u8) -> usize {
     mem.snapshot()
         .keys()
         .filter(|k| nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| h.family == family))

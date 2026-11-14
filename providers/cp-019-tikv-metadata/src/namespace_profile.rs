@@ -175,9 +175,11 @@ fn record_fault(e: &MdError) -> bool {
 /// The owner check (module docs "Owner check"): the scope's tenant's TenantRecord `0x01` and the actor's Principal
 /// `0x04` under it, read with locks in this transaction, before anything else.
 ///
+/// (S4.18 B4) The backup-policy create makes the same check ([`crate::backup_policy`]).
+///
 /// # Errors
 /// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
-async fn owner_check<T: BucketAdminTxn>(
+pub(crate) async fn owner_check<T: BucketAdminTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
@@ -214,7 +216,8 @@ async fn owner_check<T: BucketAdminTxn>(
         Ok(())
     } else {
         tracing::info!(
-            "namespace profile update refused: the caller is not this tenant's active root"
+            operation = %idem.operation,
+            "owner-only mutation refused: the caller is not this tenant's active root"
         );
         Err(denied())
     }
@@ -301,6 +304,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             audit_partition: u32::from(at.partition),
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
+            resource_id: Vec::new(),
         },
         None,
     )?;

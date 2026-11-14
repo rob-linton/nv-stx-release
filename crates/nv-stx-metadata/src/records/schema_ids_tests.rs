@@ -27,6 +27,7 @@ fn type_name(path: &str) -> &str {
 const BODIES: &[(&str, u16)] = bodies![
     backup::BackupCoverage,
     backup::BackupKeyDependency,
+    backup_policy::BackupPolicy,
     bucket_limits::BucketLimitsDocument,
     cluster_bootstrap::ClusterBootstrap,
     cluster_session::ClusterSessionRecord,
@@ -39,6 +40,7 @@ const BODIES: &[(&str, u16)] = bodies![
     deployment_gc::RegistrationEpoch,
     deployment_gc::SafePoint,
     derived_artifact::DerivedArtifact,
+    destination::Destination,
     destination_grant::DestinationGrant,
     folder_security::FolderSecurity,
     folder_security::SecurityDescriptorBody,

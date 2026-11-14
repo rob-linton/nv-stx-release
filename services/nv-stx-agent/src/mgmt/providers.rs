@@ -30,6 +30,9 @@
 //! - [`CP006`] (S4.22 S2a): the agent is CP-006's host, on `providers/cp-006/nvpv.sock`, family
 //!   `nv-stx.telemetry-export.v1`. Its state also feeds the observability view's `provider` member
 //!   (`GET /v1/system/observability/config`), never a discovery fact.
+//! - [`CP005`] (S4.18 B4): CP-020's shape. nv-stx-storage is CP-005's data host; the agent holds only its management
+//!   session on `provider-mgmt/cp-005/mgmt.sock` (`exclusive`), and the cluster `ProductDispatch` rows of role
+//!   `backup` are dispatched on it ([`super::cluster_dispatch`]).
 //!
 //! Every instance's admitted releases come from the same rule and the same layout (SEAM-19 §3.9
 //! `installations/<installation-id>/active -> ../../releases/<d>`); only the `(instance, entrypoint)` key differs
@@ -154,9 +157,29 @@ pub(crate) const CP006: ProviderSpec = ProviderSpec {
     thread: "nvstx-cp006-supervisor",
 };
 
+/// CP-005's management session (S4.18 B4), CP-020's shape: nv-stx-storage is its data host (its `nvpv/1` session); the
+/// agent connects only to `provider-mgmt/cp-005/mgmt.sock`, where the provider's `HELLO` may list only
+/// `nv-stx.mgmt-handler.v1`, and routes the cluster `ProductDispatch` rows of role `backup` to it
+/// ([`super::cluster_dispatch`]). Its admitted release follows CP-023's rule: `installations/cp-005/active ->
+/// ../../releases/<d>`, with `bin/nv-stx-cp-005-backup` in it.
+// SEAM-19 INV-DEP-06: the agent derives the release and handshakes only; no cp-005 code runs in it
+pub(crate) const CP005: ProviderSpec = ProviderSpec {
+    instance: "cp-005",
+    account: "nvstx-cp005",
+    family: ("nv-stx.mgmt-handler.v1", 1),
+    release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[3],
+    socket: "provider-mgmt/cp-005/mgmt.sock",
+    unit_socket: "providers/cp-005/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-cp005-supervisor",
+};
+
+/// How many instances the agent supervises ([`HOSTED`]).
+pub(crate) const HOSTED_N: usize = 4;
+
 /// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
 /// also names [`AUTHN_REF`], dialled by the login broker instead).
-pub(crate) const HOSTED: [&ProviderSpec; 3] = [&CP023, &CP020, &CP006];
+pub(crate) const HOSTED: [&ProviderSpec; HOSTED_N] = [&CP023, &CP020, &CP006, &CP005];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
 #[cfg(test)]
@@ -1015,16 +1038,16 @@ fn listening_in(table: &str, path: &Path) -> bool {
 /// S2.2 task 5d-b).
 pub(crate) struct ProviderSet {
     hosted: Providers,
-    statuses: [ProviderStatus; 3],
+    statuses: [ProviderStatus; HOSTED_N],
     cfg: ConfigFor,
-    running: Mutex<[Option<Supervisor>; 3]>,
+    running: Mutex<[Option<Supervisor>; HOSTED_N]>,
     starter: OnceLock<Starter>,
-    restarts: Mutex<[Restart; 3]>,
+    restarts: Mutex<[Restart; HOSTED_N]>,
     restart_interval: Duration,
     restart_tick: Duration,
     ticker: Mutex<Option<(Arc<Control>, JoinHandle<()>)>>,
     stopper: OnceLock<Stopper>,
-    stops: Mutex<[Stopping; 3]>,
+    stops: Mutex<[Stopping; HOSTED_N]>,
     stop_interval: Duration,
     /// A `drain` revoke's wait for the session to close ([`REVOKE_DRAIN_GRACE`]; a test's shorter one).
     drain_grace: Duration,
@@ -1039,24 +1062,16 @@ impl ProviderSet {
     pub(crate) fn new(hosted: Providers, cfg: ConfigFor) -> Self {
         Self {
             hosted,
-            statuses: [
-                ProviderStatus::not_installed(),
-                ProviderStatus::not_installed(),
-                ProviderStatus::not_installed(),
-            ],
+            statuses: std::array::from_fn(|_| ProviderStatus::not_installed()),
             cfg,
-            running: Mutex::new([None, None, None]),
+            running: Mutex::new(std::array::from_fn(|_| None)),
             starter: OnceLock::new(),
-            restarts: Mutex::new([Restart::default(), Restart::default(), Restart::default()]),
+            restarts: Mutex::new(std::array::from_fn(|_| Restart::default())),
             restart_interval: RESTART_INTERVAL,
             restart_tick: RESTART_TICK,
             ticker: Mutex::new(None),
             stopper: OnceLock::new(),
-            stops: Mutex::new([
-                Stopping::default(),
-                Stopping::default(),
-                Stopping::default(),
-            ]),
+            stops: Mutex::new(std::array::from_fn(|_| Stopping::default())),
             stop_interval: STOP_INTERVAL,
             drain_grace: REVOKE_DRAIN_GRACE,
             stop_blocked_logged: Mutex::new(None),
@@ -1278,8 +1293,8 @@ impl ProviderSet {
         }
     }
 
-    /// Every instance's status, in [`HOSTED`] order (CP-023, CP-020, CP-006): the same views the routes read.
-    pub(crate) fn statuses(&self) -> [ProviderStatus; 3] {
+    /// Every instance's status, in [`HOSTED`] order (CP-023, CP-020, CP-006, CP-005): the same views the routes read.
+    pub(crate) fn statuses(&self) -> [ProviderStatus; HOSTED_N] {
         self.statuses.clone()
     }
 
@@ -1695,7 +1710,7 @@ impl ProviderSet {
     /// The same set with a route test's fixed statuses, in [`HOSTED`] order (no supervisor writes them until a run set
     /// names the instance).
     #[cfg(test)]
-    pub(crate) fn with_statuses(mut self, statuses: [ProviderStatus; 3]) -> Self {
+    pub(crate) fn with_statuses(mut self, statuses: [ProviderStatus; HOSTED_N]) -> Self {
         self.statuses = statuses;
         self
     }
@@ -1926,9 +1941,11 @@ fn watch_routes(control: &Control) -> String {
 }
 
 impl super::cluster_dispatch::RouteHandler for ProviderSet {
-    /// One routed request on CP-023's supervised session, held for the whole dispatch (nested requests included).
+    /// One routed request on the supervised session of the provider serving `role` (CP-023 or CP-005), held for the
+    /// whole dispatch (nested requests included).
     fn dispatch(
         &self,
+        role: nv_stx_mgmt_api::discovery::ProviderRole,
         request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
         relay: &mut dyn FnMut(
             &[u8; 32],
@@ -1938,9 +1955,10 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
     ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
     {
         use super::cluster_dispatch::RouteFailure;
+        let instance = super::cluster_dispatch::instance_of(role).ok_or(RouteFailure::NotSent)?;
         let slot = HOSTED
             .iter()
-            .position(|s| s.instance == CP023.instance)
+            .position(|s| s.instance == instance)
             .ok_or(RouteFailure::NotSent)?;
         let control = self
             .running
@@ -1956,7 +1974,7 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             .unwrap_or_else(PoisonError::into_inner);
         // the admitted release of the session held now (its supervisor set it before storing the session)
         let digest = self
-            .running_release(CP023.instance)
+            .running_release(instance)
             .ok_or(RouteFailure::NotSent)?;
         let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
         super::cluster_dispatch::dispatch_on(session, &digest, request, relay)

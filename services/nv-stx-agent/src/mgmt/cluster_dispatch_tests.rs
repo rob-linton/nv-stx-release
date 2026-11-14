@@ -153,15 +153,19 @@ struct Handler {
     answer: Result<DispatchResponse, fn() -> RouteFailure>,
     relayed: Mutex<Vec<NestedAnswer>>,
     calls: Mutex<usize>,
+    /// The role of each dispatch.
+    roles: Mutex<Vec<ProviderRole>>,
 }
 
 impl RouteHandler for Handler {
     fn dispatch(
         &self,
+        role: ProviderRole,
         _request: &DispatchRequest,
         relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
     ) -> Result<DispatchResponse, RouteFailure> {
         *self.calls.lock().unwrap() += 1;
+        self.roles.lock().unwrap().push(role);
         for body in &self.nested {
             let ids = DispatchIds::new(
                 nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
@@ -252,6 +256,7 @@ fn run_with(
         answer: Ok(stored()),
         relayed: Mutex::new(Vec::new()),
         calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
     });
     let s = Arc::new(Storage {
         forwards: Mutex::new(Vec::new()),
@@ -368,6 +373,7 @@ fn kms2e_ii_a2_the_answer_needs_its_audit_reference() {
                 answer,
                 relayed: Mutex::new(Vec::new()),
                 calls: Mutex::new(0),
+                roles: Mutex::new(Vec::new()),
             }),
             Arc::new(Storage {
                 forwards: Mutex::new(Vec::new()),
@@ -457,5 +463,91 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
             want,
             "{why}"
         );
+    }
+}
+
+/// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
+/// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
+/// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.
+#[test]
+fn s418_b4_a_create_row_needs_no_if_match_but_still_a_key() {
+    const CREATE: &str = "/v1/namespaces/ns_01h00000000000000000000035/backup-policies";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", CREATE).unwrap();
+    assert_eq!(row.revision, RevisionRule::None);
+    let body: &[u8] = br#"{"destination":{"kind":"development_loopback","bucket":"bak","prefix":""},"interval_s":300,"verify_every_s":1}"#;
+    let make = |if_match, key| RouteInput {
+        row,
+        path: CREATE,
+        params: &p,
+        if_match,
+        idempotency_key: key,
+        body,
+    };
+    let bare = outer_request(&session(), &make(Ok(None), Ok(Some(KEY))), &rid()).unwrap();
+    assert_eq!(bare.operation, "namespaces.backup_policies.create");
+    assert_eq!(bare.if_match, None);
+    let stray =
+        outer_request(&session(), &make(Ok(Some("\"r7\"")), Ok(Some(KEY))), &rid()).unwrap();
+    assert_eq!(stray.if_match, None);
+    assert_eq!(stray.idempotency, bare.idempotency);
+    assert_eq!(
+        outer_request(&session(), &make(Ok(None), Ok(None)), &rid()).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+}
+
+/// S4.18 B4: the row's role picks the provider. ALLOW: a `backup` row is dispatched with role `backup` and its nested
+/// request is relayed under origin `(0x0101, "cp-005", the session's digest)`; a `product_admin` row keeps `cp-023`.
+/// DENY: a row of a role no hosted provider serves here (`metadata`, `rack_telemetry`) is `ERR_FEATURE_PLANNED`
+/// before the handler is called or anything is relayed.
+#[test]
+fn s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin() {
+    let with_role = |role: ProviderRole| -> &'static RouteSpec {
+        Box::leak(Box::new(RouteSpec {
+            class: RouteClass::ProductDispatch { role },
+            ..*row()
+        }))
+    };
+    let run_role = |role: ProviderRole| {
+        let inner = inner_of(&outer()).encode_to_vec();
+        let h = Arc::new(Handler {
+            nested: vec![inner],
+            answer: Ok(stored()),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(
+            Arc::clone(&h) as Arc<dyn RouteHandler>,
+            Arc::clone(&s) as Arc<dyn StorageScc>,
+        );
+        let p = params();
+        let mut i = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
+        i.row = with_role(role);
+        (d.run(&session(), &i, &rid()), h, s)
+    };
+    for (role, instance) in [
+        (ProviderRole::Backup, "cp-005"),
+        (ProviderRole::ProductAdmin, "cp-023"),
+    ] {
+        let (r, h, s) = run_role(role);
+        assert!(r.is_ok(), "{role:?}: {r:?}");
+        assert_eq!(*h.roles.lock().unwrap(), vec![role]);
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, _, origin)] = f.as_slice() else {
+            panic!("{}", f.len())
+        };
+        assert_eq!(origin.provider, instance, "{role:?}");
+        assert_eq!(origin.provider_code, 0x0101);
+    }
+    for role in [ProviderRole::Metadata, ProviderRole::RackTelemetry] {
+        let (r, h, s) = run_role(role);
+        assert_eq!(r, Err(Refused::Code(err::ERR_FEATURE_PLANNED)), "{role:?}");
+        assert_eq!(*h.calls.lock().unwrap(), 0);
+        assert!(s.forwards.lock().unwrap().is_empty());
     }
 }
