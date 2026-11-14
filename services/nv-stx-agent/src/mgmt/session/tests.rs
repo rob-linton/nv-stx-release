@@ -993,7 +993,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
     // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
     // 63 = S4.2 C2's GET B/version-counts (62 + 1)
-    assert_eq!(ops.len(), 63, "the routes this host serves: {ops:?}");
+    // 64 = S1.6 part 3's POST /v1/system/config/apply (63 + 1)
+    assert_eq!(ops.len(), 64, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");

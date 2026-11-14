@@ -79,9 +79,26 @@ fn system_config_apply_needs_node_admin() {
             .unwrap()
             .0,
     );
-    let restricted = claim(&h, "admin");
+    let first = h;
+    let restricted = claim(&first, "admin");
+    // DENY: the claim's restricted session, on the host that issued it (sessions are in memory)
+    let (status, _, body) = apply(
+        &first,
+        Some(&restricted),
+        Some("\"0\""),
+        Some("cfg-apply-key-00001"),
+        KMS_DOC,
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "restricted: {body}"
+    );
+    let (status, _, _) = apply(&first, Some(&restricted), None, None, KMS_DOC);
+    assert_eq!(status, 403, "refused before the Idempotency-Key is read");
+    assert_eq!(desired_frames(&disk_frames(&d.0)), 0, "nothing journalled");
+    drop(first);
     seed_account(&j, "reader", &["node.read-only"], 0x62);
-    drop(h);
     let h = Arc::new(
         ClaimHost::open(Arc::clone(&j), node(161), 1_762_400_000_000)
             .unwrap()
@@ -101,23 +118,21 @@ fn system_config_apply_needs_node_admin() {
         (status, detail(&body)),
         (401, "AUZ_TOKEN_INVALID".to_owned())
     );
-    for (who, t) in [("restricted", &restricted), ("read-only", &reader)] {
-        let (status, _, body) = apply(
-            &h,
-            Some(t),
-            Some("\"0\""),
-            Some("cfg-apply-key-00001"),
-            KMS_DOC,
-        );
-        assert_eq!(
-            (status, detail(&body)),
-            (403, "AUZ_DENIED".to_owned()),
-            "{who}: {body}"
-        );
-        // refused before the Idempotency-Key is read
-        let (status, _, _) = apply(&h, Some(t), None, None, KMS_DOC);
-        assert_eq!(status, 403, "{who}");
-    }
+    // DENY: a full session of a node.read-only account
+    let (status, _, body) = apply(
+        &h,
+        Some(&reader),
+        Some("\"0\""),
+        Some("cfg-apply-key-00001"),
+        KMS_DOC,
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "read-only: {body}"
+    );
+    let (status, _, _) = apply(&h, Some(&reader), None, None, KMS_DOC);
+    assert_eq!(status, 403, "read-only, before the Idempotency-Key is read");
     assert_eq!(
         disk_frames(&d.0).len(),
         before,
