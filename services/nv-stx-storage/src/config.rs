@@ -185,6 +185,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_write_direct: Option<bool>,
+    /// S6.29 q121 ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]; Rob, "ship whatever is fastest"): the PUT size gate. A PUT
+    /// (or part) of at least this many declared bytes writes its records `O_DIRECT`, a smaller one buffered; 0 is the
+    /// gate off (every PUT on `data_write_direct`). 4 MiB to 5 GiB or 0; absent: the engine's per-arch default
+    /// (`EngineLimits::DEFAULT`: 128 MiB on x86_64, off elsewhere, rwx4 counted). `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_direct_min_object_bytes: Option<u64>,
     /// S6.28 P1 DIAGNOSTIC (`data_zero_ahead_off`; XO GO of 13 November 2026, a measurement switch, not a lever):
     /// `true` turns CP-014's zero-ahead off on every pool for the card's on/off A/B. OFF when absent (zero-ahead on,
     /// unchanged). `data-path` builds only (every other build: unknown key, exit 78).
@@ -244,19 +251,19 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     billing: BillingValues,
-    /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
-    /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
-    /// 503 (SEAM-14 INV-AUZ-62).
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
+    /// the META host's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search
+    /// in a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
-/// source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide its broker search.
-/// The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a stand-in for SEAM-16 package
-/// admission, which replaces both.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+/// source and the signed metadata catalog spell a namespace's `authz_selection`) that a namespace must select for
+/// CP-018 to decide its broker search. The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a
+/// stand-in for SEAM-16 package admission, which replaces both.
+#[cfg(feature = "provider-cp-018")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthzValues {
@@ -264,12 +271,12 @@ struct AuthzValues {
 }
 
 /// The key path of the CP-018 release the broker admits.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 pub(crate) const CP018_PROVIDER_KEY: &str = "authz.cp018_provider";
 
 /// The `ProviderRef` spelled by `s`: 128 lowercase hex digits that decode as exactly one DM-CBE `ProviderRef` (whose
 /// decoder refuses an all-zero ID). Anything else is `None`.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     use nv_stx_types::canon::{Cbe as _, Reader};
     let b = s.as_bytes();
@@ -415,6 +422,29 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 /// the tests name it.
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
+
+/// S6.29 q121: the key of the PUT size gate (0 off, else 4 MiB to 5 GiB; the engine default when absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_DIRECT_MIN_OBJECT_BYTES_KEY: &str = "data_direct_min_object_bytes";
+
+/// S6.29 q121: the size gate the values name ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]): absent is the engine default, 0
+/// is off, anything else must lie in one record (4 MiB) to S3's largest PUT (5 GiB); refused at start (exit 78) outside
+/// it, never clamped.
+#[cfg(feature = "data-path")]
+fn direct_min_object_bytes(n: Option<u64>) -> Result<u64, StorageConfigError> {
+    use nv_stx_object_io::pipeline::engine::{
+        EngineLimits, MAX_PUT_SIZE, MIN_DIRECT_MIN_OBJECT_BYTES,
+    };
+    match n {
+        None => Ok(EngineLimits::DEFAULT.direct_min_object_bytes),
+        Some(0) => Ok(0),
+        Some(n) if (MIN_DIRECT_MIN_OBJECT_BYTES..=MAX_PUT_SIZE).contains(&n) => Ok(n),
+        Some(_) => Err(field(
+            DATA_DIRECT_MIN_OBJECT_BYTES_KEY,
+            "0 (off) or 4194304 (4 MiB) to 5368709120 (5 GiB)",
+        )),
+    }
+}
 
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
@@ -1625,6 +1655,9 @@ pub(crate) struct StorageConfig {
     /// direct writes of large records by default (Rob, 13 November 2026).
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
+    /// S6.29 q121: the PUT size gate in bytes ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]); 0 is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) direct_min_object_bytes: u64,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
@@ -1649,7 +1682,7 @@ pub(crate) struct StorageConfig {
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
     /// names none and every output is refused.
@@ -2148,8 +2181,8 @@ fn parse_inner(
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
     }
-    // S4.2: refused at start when it does not spell one ProviderRef, never read as "no provider"
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match &v.authz {
         None => None,
         Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
@@ -2242,6 +2275,8 @@ fn parse_inner(
             v.data_zero_ahead_off,
         )?,
         #[cfg(feature = "data-path")]
+        direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
+        #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "data-path")]
         object_meta_one_sync_multi_record: v.object_meta_one_sync_multi_record,
@@ -2255,7 +2290,7 @@ fn parse_inner(
         kms: kms_config(v.kms.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
-        #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+        #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,

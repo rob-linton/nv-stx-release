@@ -42,7 +42,7 @@ const T: Timing = Timing {
 const ATTEMPT: Duration = Duration::from_secs(4);
 
 /// The attester of `b` against `v` at `run`, as `lifecycle::serve` builds it (development: the domain is `dev-*`).
-fn attester(v: &Verifier, run: &Run, b: &Bed) -> Arc<Attester> {
+pub(super) fn attester(v: &Verifier, run: &Run, b: &Bed) -> Arc<Attester> {
     let identity = Identity {
         store: IdentityInput::Set(signed_store(v, run, b)),
         feed: IdentityInput::Set(feed_of(v, run)),
@@ -84,7 +84,7 @@ fn verify_published(d: &DeviceDecision, run: &Run, b: &Bed) {
     assert_eq!(v.decision.common.node_id, *b.id.node_id.as_bytes());
 }
 
-fn attest_now() -> u64 {
+pub(super) fn attest_now() -> u64 {
     crate::mgmt::kms_relay::source::wall_ms()
 }
 
@@ -105,7 +105,7 @@ fn readiness(b: &Bed, a: &Arc<Attester>) -> Vec<String> {
 }
 
 /// Polls `f` every 20 ms until it holds, at most `within`; the verifier (when running) must stay alive.
-fn until(
+pub(super) fn until(
     within: Duration,
     what: &str,
     v: &Verifier,

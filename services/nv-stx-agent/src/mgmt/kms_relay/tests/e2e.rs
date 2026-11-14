@@ -482,3 +482,4 @@ fn s4_17_e2e_a_verifier_restart_reopens_the_relay_within_the_retry_interval() {
 
 /// WP-D3-17 L1: the device attestation loop against the same real verifier.
 mod attest;
+mod service;

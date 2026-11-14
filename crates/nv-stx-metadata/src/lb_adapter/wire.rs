@@ -21,8 +21,8 @@ use nv_stx_types::generation::{
     ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, NamespaceProfileId,
-    PrincipalId, UploadId,
+    BucketId, DerivedArtifactId, EndpointId, InstanceId, InternalGenerationId, NamespaceId,
+    NamespaceProfileId, PrincipalId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
@@ -323,6 +323,8 @@ pub mod pb {
         pub range: Option<Vec<u8>>,
         #[prost(uint32, tag = "6")]
         pub window_pages: u32,
+        #[prost(bool, tag = "7")]
+        pub lineage_aware: bool,
     }
 
     impl core::fmt::Debug for ResolveReadRequest {
@@ -744,6 +746,8 @@ pub mod pb {
         pub user_metadata: Vec<UserMetadataEntry>,
         #[prost(message, repeated, tag = "16")]
         pub tags: Vec<Tag>,
+        #[prost(bytes = "vec", tag = "17")]
+        pub lineage_ref: Vec<u8>,
     }
 
     impl core::fmt::Debug for LbReadPlan {
@@ -2030,6 +2034,7 @@ pub fn encode_resolve_read(r: &ResolveRead) -> Result<Vec<u8>, ShapeReject> {
         version: r.version.to_cbe_vec(),
         range: r.range.as_ref().map(Cbe::to_cbe_vec),
         window_pages: u32::from(r.window_pages),
+        lineage_aware: r.lineage_aware,
     }))
 }
 
@@ -2064,6 +2069,7 @@ pub fn decode_resolve_read(bytes: &[u8]) -> Result<ResolveRead, ShapeReject> {
             .transpose()?,
         window_pages: u16::try_from(w.window_pages)
             .map_err(|_| reject(OP_RESOLVE, "window_pages outside 1..=16"))?,
+        lineage_aware: w.lineage_aware,
     };
     r.check_shape()?;
     Ok(r)
@@ -2186,6 +2192,11 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
                 value: t.value.clone(),
             })
             .collect(),
+        // S3.5 slice 3a: absent costs zero bytes, so an ordinary version's plan is byte-identical to before field 17
+        lineage_ref: p
+            .lineage_ref
+            .map(|l| l.as_bytes().to_vec())
+            .unwrap_or_default(),
     }))
 }
 
@@ -2258,6 +2269,18 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
                 value: t.value,
             })
             .collect(),
+        // SEAM-03 INV-MD-38: S3.5 slice 3a, empty is an ordinary version; anything else is exactly one 16-byte non-zero
+        // DerivedArtifactId, never truncated, padded or read as absent
+        lineage_ref: if w.lineage_ref.is_empty() {
+            None
+        } else {
+            Some(id(
+                &w.lineage_ref,
+                DerivedArtifactId::from_bytes,
+                OP_RESOLVE,
+                "lineage_ref is not a 16-byte non-zero id",
+            )?)
+        },
     };
     p.check_shape(window_pages)?;
     Ok(p)

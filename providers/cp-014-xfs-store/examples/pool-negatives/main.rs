@@ -452,6 +452,7 @@ fn run_open(fx: &Fixture, reg_fs_uuid: [u8; 16]) -> Result<Observed, Fail> {
         media: MediaClass::Nvme,
         records: &[rec],
         stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
     };
     let receipt = match block_on(pool.write_records(&scope(StoreOps::WRITE)?, batch)) {
         Ok(mut r) if r.len() == 1 => r.remove(0),

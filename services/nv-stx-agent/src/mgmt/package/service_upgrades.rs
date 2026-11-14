@@ -42,7 +42,8 @@
 //!   ruling of 13 November 2026), so the plan's 201 and the start's 202, and their replays, carry the
 //!   plugin-installation routes' warning (`installation::plugin_change_warning`, MVP §20 L1456 verbatim) for every
 //!   kind served (today `native-dependency`), with no confirmation step (SEAM-17 INV-MGT-21). The view (`GET`)
-//!   carries none.
+//!   carries none. The card is the one judge of that text: it serves only views that pass
+//!   `ServiceUpgradeView::check_served`, and the console copies whatever warnings it receives (SEAM-23 INV-CON-50).
 //! - **Pin** ([`pins`]): a service upgrade that has not failed keeps its staged artifact: removing it is
 //!   `EXT_PACKAGE_REFERENCED` (`super::staged_remove`), since a dependent's `ActivateGeneration` reads the
 //!   dependency's staged manifest.
@@ -425,7 +426,8 @@ fn view(
             Answered::View => Vec::new(),
         },
     };
-    if let Err(e) = v.check() {
+    // the card's own rules, the warning rule included: a reader no longer judges the warnings (SEAM-23 INV-CON-50)
+    if let Err(e) = v.check_served() {
         tracing::error!(f.upgrade_id = %id, rule = ?e, "service upgrade: the view breaks a SEAM-17 rule; not served");
         return Err(err::ERR_INTERNAL);
     }
