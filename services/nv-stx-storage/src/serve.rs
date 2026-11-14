@@ -1730,6 +1730,11 @@ async fn start_and_serve(
     // step 8), then remove only our own socket files
     let _ = notifier.stopping();
     drop(acceptors);
+    // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
+    // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
+    // the rows are written through it). A process that keeps no rows does nothing
+    #[cfg(feature = "bed-config-source")]
+    let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     #[cfg(feature = "bed-config-source")]
     if let Some(b) = broker {
         b.stop();

@@ -44,9 +44,17 @@
 //!   - **Confirmed buckets.** A bucket skips the handshake only after one finished while it stayed listed. A drop
 //!     clears it.
 //!
+//! - **The planned leave** (S6.23; S6.22 design §5.2, "stop admissions, publish the window, leave";
+//!   [`NodeWindows::leave`]). At a stop (`SIGTERM`), once the listeners are closed, no bucket is listed any more (a
+//!   one-sync write still arriving takes two-sync), this node's pending places are given up to [`LEAVE_BOUND`] to
+//!   publish, and every row is rewritten without its drained buckets. A stopped node therefore holds no bucket on the
+//!   other nodes; a place still pending at the bound keeps its bucket listed (fail closed) until this node's restart
+//!   replay publishes it.
+//!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
-//! keep waiting elsewhere); a writer that is down holds its buckets on every other node until it restarts.
+//! keep waiting elsewhere); a writer that crashed, or stopped with a place pending past [`LEAVE_BOUND`], holds its
+//! buckets on every other node until it restarts.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,6 +81,9 @@ pub(crate) const LEASE: Duration = Duration::from_millis(500);
 pub(crate) const MARGIN: Duration = Duration::from_millis(500);
 /// q90 Q4: the handshake's re-read interval.
 pub(crate) const POLL: Duration = Duration::from_millis(10);
+/// S6.23 planned leave: the longest a stop waits for this node's pending places to publish before it rewrites its rows
+/// (a place still pending keeps its bucket listed). Well inside systemd's default 90 s stop timeout.
+pub(crate) const LEAVE_BOUND: Duration = Duration::from_secs(10);
 
 /// q90 Q4 (XO plan-check F3): the clock of the read lease and the handshake. CLOCK_BOOTTIME keeps counting through a
 /// suspend or a VM pause, so a resumed node never believes a stale lease is live.
@@ -245,6 +256,56 @@ enum Listing {
     Failed,
 }
 
+/// What a planned leave ([`NodeWindows::leave`]) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// Rows rewritten with no bucket.
+    pub(crate) cleared: usize,
+    /// Buckets still listed at the bound (each holds a pending place; this node's restart replay publishes it).
+    pub(crate) kept: usize,
+    /// Rows left listing buckets (busy at the bound, or not loaded or written).
+    pub(crate) open: usize,
+    /// How long the leave waited, on the window clock.
+    pub(crate) waited: Duration,
+}
+
+/// S6.23: the rows and pending places the stop's planned leave works on ([`leave_at_stop`]), set once by the start.
+static AT_STOP: std::sync::OnceLock<(Arc<NodeWindows>, Arc<dyn PendingPlaces + Send + Sync>)> =
+    std::sync::OnceLock::new();
+
+/// S6.23: names this process's rows and pending places for the stop's planned leave (the first call wins; a process
+/// keeps one set of rows).
+pub(crate) fn leave_on_stop(
+    windows: &Arc<NodeWindows>,
+    pending: &Arc<dyn PendingPlaces + Send + Sync>,
+) {
+    let _ = AT_STOP.set((Arc::clone(windows), Arc::clone(pending)));
+}
+
+/// S6.23: the stop's planned leave ([`NodeWindows::leave`] with [`LEAVE_BOUND`]), logged; `None` when this process keeps
+/// no rows (one storage node, or no window started). Blocks the calling thread.
+pub(crate) fn leave_at_stop() -> Option<Left> {
+    let (windows, pending) = AT_STOP.get()?;
+    let left = windows.leave(&**pending, LEAVE_BOUND);
+    if left.open == 0 {
+        tracing::info!(
+            rows_cleared = left.cleared,
+            waited_ms = u64::try_from(left.waited.as_millis()).unwrap_or(u64::MAX),
+            "S6.23 planned leave: this node's window rows list no bucket; other nodes no longer wait on it"
+        );
+    } else {
+        tracing::warn!(
+            rows_cleared = left.cleared,
+            rows_open = left.open,
+            buckets_kept = left.kept,
+            waited_ms = u64::try_from(left.waited.as_millis()).unwrap_or(u64::MAX),
+            "S6.23 planned leave: rows still list buckets at the bound (pending places, or a row not written); their \
+             buckets wait on other nodes until this node restarts and replays"
+        );
+    }
+    Some(left)
+}
+
 /// This node's NodeWindow rows (one per namespace it writes one-sync in).
 pub(crate) struct NodeWindows {
     node: NodeId,
@@ -254,6 +315,8 @@ pub(crate) struct NodeWindows {
     dirty: AtomicBool,
     /// The crash replay finished: rows may be rewritten.
     ready: AtomicBool,
+    /// S6.23: a planned leave began ([`Self::leave`]): no bucket is listed from now on.
+    leaving: AtomicBool,
     two_sync: AtomicU64,
     refusals: AtomicU64,
     clock: Arc<dyn WindowClock>,
@@ -301,6 +364,7 @@ impl NodeWindows {
             rows: Mutex::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             two_sync: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             clock,
@@ -353,8 +417,10 @@ impl NodeWindows {
     ) -> bool {
         // q90 Q4b: a confirmed bucket passes without the rows' mutex, which a refresh holds across its TiKV write
         // (bed counters, 10 Nov: 2.3 ms mean wait per PUT at c32). The caller took its place first (`BenchPut::start`),
-        // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`)
+        // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`). A leave lists
+        // nothing (S6.23; `list` checks it again under the rows' mutex)
         if self.ready.load(Ordering::Acquire)
+            && !self.leaving.load(Ordering::Acquire)
             && self
                 .listed_fast()
                 .get(ns)
@@ -395,6 +461,10 @@ impl NodeWindows {
             Some(&st.list_wait_max_us),
             asked.elapsed(),
         );
+        // S6.23: checked under the rows' mutex, so no listing lands after a leave's rewrite saw its rows
+        if self.leaving.load(Ordering::Acquire) {
+            return Listing::Failed;
+        }
         let row = rows.entry(*ns).or_default();
         let found = |row: &Row| {
             if row.confirmed.contains(&bucket) {
@@ -651,6 +721,59 @@ impl NodeWindows {
         drop(rows);
         if retry {
             self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// S6.23 planned leave (module doc): from now on nothing is listed, then, waiting at most `bound` on the window clock,
+    /// every row that lists buckets is rewritten without the drained ones as soon as none of its buckets holds a pending
+    /// place; at the bound the rows still listing are rewritten keeping only their busy buckets. A row that fails to load
+    /// or write is retried until the bound, then left as last committed (fail closed). Before the crash replay finished
+    /// ([`Self::ready`]) nothing is rewritten. Blocks the calling thread (the port's calls do).
+    pub(crate) fn leave(&self, pending: &dyn PendingPlaces, bound: Duration) -> Left {
+        self.leaving.store(true, Ordering::Release);
+        let mut out = Left::default();
+        if !self.ready.load(Ordering::Acquire) {
+            return out;
+        }
+        let start = self.clock.now();
+        loop {
+            let last = self.clock.now().saturating_sub(start) >= bound;
+            let mut rows = self.lock();
+            let mut open = 0usize;
+            let mut kept = 0usize;
+            for (ns, row) in rows.iter_mut() {
+                if self.load(ns, row).is_err() {
+                    open += 1;
+                    continue;
+                }
+                if row.listed.is_empty() && row.owed.is_empty() {
+                    continue;
+                }
+                let mut asked = row.listed.clone();
+                asked.extend(row.owed.iter().copied());
+                let (busy, _) = pending.pending_in(&asked);
+                if !busy.is_empty() && !last {
+                    open += 1;
+                    continue;
+                }
+                let all = row.listed.clone();
+                if self.write(ns, row, all, pending, true, None).is_err() {
+                    open += 1;
+                } else if row.listed.is_empty() {
+                    out.cleared += 1;
+                } else {
+                    kept += row.listed.len();
+                    open += 1;
+                }
+            }
+            drop(rows);
+            if open == 0 || last {
+                out.kept = kept;
+                out.open = open;
+                out.waited = self.clock.now().saturating_sub(start);
+                return out;
+            }
+            self.clock.sleep(ROW_PERIOD);
         }
     }
 

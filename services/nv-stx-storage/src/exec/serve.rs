@@ -1340,6 +1340,8 @@ impl<S: ExecSource> ExecHost<S> {
         windows.ready();
         bench.set_window(Arc::clone(&windows));
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        // S6.23: the stop's planned leave works on these rows
+        super::node_window::leave_on_stop(&windows, &pending);
         // the settle runs on the window's own thread: this caller may be inside the runtime (pilot review HIGH-1)
         if spawn_ticks(windows, pending, namespaces).is_err() {
             tracing::error!(
