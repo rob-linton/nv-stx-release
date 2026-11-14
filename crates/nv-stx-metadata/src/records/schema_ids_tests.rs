@@ -1,0 +1,169 @@
+//! SEAM-03 §3.6: every record body's `schema_id` is unique across nv-stx-metadata (nv-stx's ask, 14 November 2026,
+//! after 0x032F was handed out twice). [`BODIES`] is the central list; the completeness test reads this crate's own
+//! source for every `impl Body for` and fails when a body is missing from the list, so a new body cannot skip the
+//! uniqueness check. Pilot schema ids come in blocks from nv-stx (SEAM-03's owner); ask before taking one.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::publication::Body;
+#[allow(clippy::wildcard_imports)]
+use super::*;
+
+/// `(path, SCHEMA_ID)` of each listed body; [`type_name`] gives the path's type name. One `path` fragment, never a
+/// path pasted from two metavariables (SEAM-01 INV-WS-40).
+macro_rules! bodies {
+    ($($p:path),+ $(,)?) => {
+        &[$((stringify!($p), <$p as Body>::SCHEMA_ID)),+]
+    };
+}
+
+/// The type name at the end of a listed path (`stringify!` may space the `::`).
+fn type_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path).trim()
+}
+
+/// Every `Body` impl of this crate.
+const BODIES: &[(&str, u16)] = bodies![
+    admin_audit::AdminAuditHead,
+    backup::BackupCoverage,
+    backup::BackupKeyDependency,
+    bucket_limits::BucketLimitsDocument,
+    cluster_bootstrap::ClusterBootstrap,
+    cluster_session::ClusterSessionRecord,
+    cluster_session::CredentialHashIndexRecord,
+    cluster_session::PrincipalRecord,
+    credential::S3CredentialBody,
+    deployment_gc::DeploymentDescriptor,
+    deployment_gc::GcCoordinatorLease,
+    deployment_gc::ProtectedTimestampLease,
+    deployment_gc::RegistrationEpoch,
+    deployment_gc::SafePoint,
+    derived_artifact::DerivedArtifact,
+    destination_grant::DestinationGrant,
+    folder_security::FolderSecurity,
+    folder_security::SecurityDescriptorBody,
+    idempotency::IdempotencyRecord,
+    identity_mapping::IdentityMapping,
+    identity_mapping::SidLookup,
+    index::IndexDefinition,
+    index::IndexEntry,
+    job::Job,
+    job::JobIdempotencyEntry,
+    job::JobQueueEntry,
+    multipart::MultipartPart,
+    multipart::MultipartUpload,
+    namespace_fence::NamespaceFence,
+    namespace_security_profile::NamespaceSecurityProfile,
+    node_window::NodeWindow,
+    object_tags::ObjectTags,
+    outbox::OutboxConsumer,
+    outbox::OutboxEvent,
+    outbox::OutboxPartitionHead,
+    platform::OwnerCatalogEntry,
+    platform::PlatformResourceOwnership,
+    plugin_binding::BindingSetHead,
+    plugin_binding::PluginBinding,
+    policy_state::BucketNameEntry,
+    policy_state::BucketRecord,
+    policy_state::PolicyDocument,
+    policy_state::S3CredentialById,
+    principal_mirror::PrincipalMirror,
+    publication::ObjectHead,
+    publication::ObjectVersion,
+    publication::ObjectVersionOrder,
+    publication::PolicyStripe,
+    publication::PublicationMarker,
+    publication::VersionReleaseRow,
+    quota::QuotaReservation,
+    quota::UsageCounterShard,
+    record_directory::RecordDirectoryEntry,
+    record_directory::RecordOwner,
+    record_directory::RecordPin,
+    tenant_record::TenantRecord,
+    time_state::NodeTimeStatus,
+    time_state::TimeFrontier,
+    time_state::TimePolicy,
+    writer_lock::WriterLock,
+    writer_lock::WriterLockStateIndexEntry,
+];
+
+/// The type names of every `impl Body for <T>` (or `impl <path>::Body for <T>`) in `dir`, recursively.
+fn body_impls(dir: &std::path::Path, out: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            body_impls(&path, out);
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let line = line.trim_start();
+            if !line.starts_with("impl") {
+                continue;
+            }
+            let Some(at) = line.find("Body for ") else {
+                continue;
+            };
+            // `Body` itself, not `TimeStateBody` or `DeploymentBody`
+            if !matches!(line.as_bytes().get(at.wrapping_sub(1)), Some(b' ' | b':')) {
+                continue;
+            }
+            let rest = line
+                .get(at.saturating_add("Body for ".len())..)
+                .unwrap_or_default();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            out.insert(name);
+        }
+    }
+}
+
+#[test]
+fn every_body_is_in_the_central_list() {
+    let mut found = BTreeSet::new();
+    body_impls(
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+        &mut found,
+    );
+    let listed: BTreeSet<String> = BODIES
+        .iter()
+        .map(|(n, _)| type_name(n).to_owned())
+        .collect();
+    assert_eq!(listed.len(), BODIES.len(), "a body is listed twice");
+    let missing: Vec<_> = found.difference(&listed).collect();
+    assert!(
+        missing.is_empty(),
+        "add these bodies to BODIES (and check their schema_id): {missing:?}"
+    );
+    // non-vacuity: the scan sees the bodies it is meant to see, the newest included
+    assert!(found.contains("TenantRecord") && found.contains("ObjectHead"));
+    assert_eq!(
+        found.len(),
+        BODIES.len(),
+        "a listed body has no impl: {listed:?}"
+    );
+}
+
+#[test]
+fn every_schema_id_is_unique() {
+    let mut by_id: BTreeMap<u16, Vec<&str>> = BTreeMap::new();
+    for (name, id) in BODIES {
+        by_id.entry(*id).or_default().push(type_name(name));
+    }
+    let shared: Vec<_> = by_id
+        .iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(id, names)| format!("{id:#06x}: {names:?}"))
+        .collect();
+    assert!(
+        shared.is_empty(),
+        "schema_id shared by several bodies: {shared:?}"
+    );
+    // nv-stx's SEAM-03 ruling (14 November 2026): 0x0332 is TenantRecord
+    assert_eq!(by_id.get(&0x0332), Some(&vec!["TenantRecord"]));
+}

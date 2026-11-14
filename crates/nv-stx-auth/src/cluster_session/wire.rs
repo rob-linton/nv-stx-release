@@ -13,8 +13,8 @@
 use core::fmt;
 
 use nv_stx_types::generation::PrincipalStateGeneration;
-use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId};
-use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, TenantId};
+use nv_stx_types::principal::{AuthorityScope, PrincipalHome, PrincipalKind};
 use prost::Message as _;
 
 use super::{ClusterSessionView, ClusterStanding, ResolvedSession};
@@ -73,6 +73,14 @@ pub struct SessionResolveResult {
     pub cluster_id: Vec<u8>,
     #[prost(message, optional, tag = "5")]
     pub time: Option<QualifiedTimeWire>,
+    /// (KMS 2e (ii-a2), additive) The `0x04` row's kind, SEAM-02 `PrincipalKind` code 1..=6; 0 = absent. FOUND with a
+    /// standing only.
+    #[prost(uint32, tag = "6")]
+    pub standing_kind: u32,
+    /// (additive) The `0x04` row's home, 16 bytes: all zero for the system home, else the tenant ID; empty = absent.
+    /// FOUND with a standing only.
+    #[prost(bytes = "vec", tag = "7")]
+    pub standing_home: Vec<u8>,
 }
 
 impl fmt::Debug for SessionResolveResult {
@@ -219,8 +227,56 @@ pub fn encode_found(found: &ResolvedSession, cluster: ClusterId, time: &ServedTi
         standing_state_generation: found.standing.map_or(0, |s| s.state_generation.get()),
         cluster_id: cluster.as_bytes().to_vec(),
         time: Some(time.into()),
+        standing_kind: found.standing.map_or(0, |s| kind_code(s.kind)),
+        standing_home: found
+            .standing
+            .map_or_else(Vec::new, |s| home_bytes(s.home).to_vec()),
     }
     .encode_to_vec()
+}
+
+/// SEAM-02 `PrincipalKind`'s code (the `0x04` row's `kind`).
+const fn kind_code(k: PrincipalKind) -> u32 {
+    match k {
+        PrincipalKind::LocalUser => 1,
+        PrincipalKind::ServiceAccount => 2,
+        PrincipalKind::MappedExternal => 3,
+        PrincipalKind::ServiceIdentity => 4,
+        PrincipalKind::NodeMaintenance => 5,
+        PrincipalKind::ExtensionJob => 6,
+    }
+}
+
+/// The SEAM-02 `PrincipalKind` of a `0x04` row's (and this wire's) kind `code` 1..=6; `None` for 0 (absent) or an
+/// unlisted code, never a default.
+#[must_use]
+pub const fn kind_of(code: u32) -> Option<PrincipalKind> {
+    match code {
+        1 => Some(PrincipalKind::LocalUser),
+        2 => Some(PrincipalKind::ServiceAccount),
+        3 => Some(PrincipalKind::MappedExternal),
+        4 => Some(PrincipalKind::ServiceIdentity),
+        5 => Some(PrincipalKind::NodeMaintenance),
+        6 => Some(PrincipalKind::ExtensionJob),
+        _ => None,
+    }
+}
+
+/// The 16 wire bytes of `home`: all zero for the system home (no tenant ID is zero), else the tenant's ID.
+fn home_bytes(home: PrincipalHome) -> [u8; 16] {
+    match home {
+        PrincipalHome::System => [0; 16],
+        PrincipalHome::Tenant(t) => *t.as_bytes(),
+    }
+}
+
+/// The home of the wire bytes; `None` for anything but 16 bytes (empty = absent), never a default.
+fn home_of(b: &[u8]) -> Option<PrincipalHome> {
+    let b = <[u8; 16]>::try_from(b).ok()?;
+    if b == [0; 16] {
+        return Some(PrincipalHome::System);
+    }
+    TenantId::from_bytes(b).ok().map(PrincipalHome::Tenant)
 }
 
 fn id16(b: &[u8]) -> Result<[u8; 16], MalformedResult> {
@@ -253,7 +309,12 @@ pub fn decode(body: &[u8]) -> Result<Decoded, MalformedResult> {
     let found = match SessionResolveOutcome::try_from(r.outcome) {
         Ok(SessionResolveOutcome::NotFound) => {
             // the one miss encoding: nothing but the time may ride with it
-            if r.session.is_some() || r.standing_state_generation != 0 || !r.cluster_id.is_empty() {
+            if r.session.is_some()
+                || r.standing_state_generation != 0
+                || !r.cluster_id.is_empty()
+                || r.standing_kind != 0
+                || !r.standing_home.is_empty()
+            {
                 return Err(MalformedResult);
             }
             None
@@ -308,8 +369,17 @@ pub fn decode(body: &[u8]) -> Result<Decoded, MalformedResult> {
                 state,
                 restriction: Restriction::None,
             };
-            let standing = PrincipalStateGeneration::new(r.standing_state_generation)
-                .map(|state_generation| ClusterStanding { state_generation });
+            // SEAM-14 INV-AUZ-15: a standing carries the row's kind and home from the same read (nv-stx7's ruling,
+            // KMS 2e (ii-a2)); one without either is malformed, never defaulted, and no standing carries neither
+            let standing = match PrincipalStateGeneration::new(r.standing_state_generation) {
+                Some(state_generation) => Some(ClusterStanding {
+                    state_generation,
+                    kind: kind_of(r.standing_kind).ok_or(MalformedResult)?,
+                    home: home_of(&r.standing_home).ok_or(MalformedResult)?,
+                }),
+                None if r.standing_kind == 0 && r.standing_home.is_empty() => None,
+                None => return Err(MalformedResult),
+            };
             Some((ResolvedSession { record, standing }, cluster))
         }
         _ => return Err(MalformedResult),

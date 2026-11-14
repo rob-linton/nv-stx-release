@@ -44,6 +44,11 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # the grant the T2 administrative audit sealer (`exec::audit_t2_sealer`, its only caller) seals each commit under;
 # granted to this crate alone in SEAM-01 `[kernel-features]`.
 data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/admin-audit-seal-mint","nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
+# bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
+# SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an
+# encrypted bucket with nothing written and reads no encrypted record, as before. No other crate names CP-011.
+provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -136,6 +141,7 @@ nv-stx-malloc-trim = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
+nv-stx-cp-011-crypto-at-rest = { workspace = true, optional = true }
 nv-stx-cp-013-placement = { workspace = true, optional = true }
 nv-stx-cp-014-xfs-store = { workspace = true, optional = true }
 nv-stx-cp-015-nvidia-transport = { workspace = true, optional = true }

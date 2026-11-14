@@ -4946,6 +4946,254 @@ async fn s6_27_deny_read_scopes_that_are_not_the_requests_own() {
     assert_eq!(w.pool.stats().grants, 0, "no lease");
 }
 
+// ---- WP-M0-20 4c slice 2b: sealed (encrypted) records through the injected opener
+
+/// The SEAM-02 `aes-256-gcm` record suite code.
+const SEALED_SUITE: u16 = 0x0202;
+/// The KEY_CONTEXT value every test record carries.
+const TEST_KEY_CONTEXT: [u8; 40] = [0x4B; 40];
+
+/// A test opener with no cryptography: what is under test is the GET path's order (directory checks, open before any
+/// byte, narrowing, failure mapping), not an AEAD (CP-011's, in nv-stx-storage). A record's payload is its plaintext
+/// XOR 0x5A, and it "authenticates" only when its KEY_CONTEXT is the test's and its AEAD_PARAMS begin with the CRC-32C
+/// of its SEAM-04 §3.11 AAD followed by its plaintext, so any change to an AAD field or to KEY_CONTEXT is refused.
+#[derive(Default)]
+struct XorOpener {
+    key_error: bool,
+    opens: AtomicUsize,
+}
+
+fn xor_tag(header: &RecordHeaderV1, plain: &[u8]) -> [u8; 4] {
+    let mut aad = Vec::new();
+    nv_stx_format::record::record_aad_into(header, &mut aad).unwrap();
+    aad.extend_from_slice(plain);
+    crc32c(&aad).to_le_bytes()
+}
+
+impl RecordOpener for XorOpener {
+    fn open(
+        &self,
+        _ctx: &RequestContext,
+        header: &RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), OpenError> {
+        use nv_stx_format::record::{TLV_AEAD_PARAMS, TLV_KEY_CONTEXT};
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        if self.key_error {
+            buf.fill(0);
+            return Err(OpenError::Key(
+                NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build(),
+            ));
+        }
+        let tlv = |typ| header.tlvs.iter().find(|t| t.typ == typ);
+        for b in buf.iter_mut() {
+            *b ^= 0x5A;
+        }
+        let ok = match (tlv(TLV_KEY_CONTEXT), tlv(TLV_AEAD_PARAMS)) {
+            (Some(k), Some(a)) => {
+                k.value == TEST_KEY_CONTEXT && a.value[..4] == xor_tag(header, buf)
+            }
+            _ => false,
+        };
+        if !ok {
+            buf.fill(0);
+            return Err(OpenError::Authentication);
+        }
+        Ok(())
+    }
+}
+
+/// Rewrites every record of `wr` (published by [`put`] from `bytes` in records of `o.record` bytes) as a sealed record:
+/// header with the suite's code, the ENCRYPTED bit and its three key TLVs, payload the [`XorOpener`]'s ciphertext, and a
+/// directory entry naming the suite and the ciphertext's CRC (as a sealed PUT's receipt would).
+fn seal_written(w: &World, ctx: &RequestContext, wr: &Written, bytes: &[u8], o: &Opts) {
+    use nv_stx_format::record::{
+        REQ_ENCRYPTED, TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK,
+        Tlv,
+    };
+    let n = ctx.scope().namespace.as_bytes()[0];
+    for (record, plain) in wr.records.iter().zip(bytes.chunks(o.record)) {
+        let mut recs = w.store.recs.lock().unwrap();
+        let rec = recs.get_mut(record).unwrap();
+        let mut h = rec.header.clone();
+        h.required_features = REQ_ENCRYPTED;
+        h.encryption_code = SEALED_SUITE;
+        h.tlvs = vec![Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: TEST_KEY_CONTEXT.to_vec(),
+        }];
+        let mut aead = vec![0u8; 32];
+        aead[..4].copy_from_slice(&xor_tag(&h, plain));
+        h.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: aead,
+        });
+        h.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 72],
+        });
+        let sealed: Vec<u8> = plain.iter().map(|b| b ^ 0x5A).collect();
+        *rec = StoredRec::new(rec.tenant, rec.namespace, rec.allocation, h, sealed.clone());
+        drop(recs);
+        let mut entry = directory_entry(*record, &sealed, n, o.compression);
+        if let Some(r) = entry.representation.as_mut() {
+            r.encryption = Some(ReprTag {
+                code: u32::from(SEALED_SUITE),
+                version: 0,
+            });
+        }
+        w.meta.put(&wr.scope, &wr.dir(*record), &entry);
+    }
+}
+
+/// ALLOW (SEAM-15 §3.8 GET sequence; SEAM-05 INV-IO-11): with an opener injected, a sealed object reads back as its
+/// plaintext whole (the whole-object digest verified over the opened bytes), as a sub-record range and as a range
+/// across two records; each record is opened once per read, whole, never as a block window. PRESERVE: a raw object on
+/// the same engine reads as before and never reaches the opener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_sealed_object_reads_back_as_its_plaintext_through_the_opener() {
+    let w = world();
+    let opener = Arc::new(XorOpener::default());
+    assert!(w.engine.set_record_opener(Arc::clone(&opener) as _));
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 41);
+    let o = Opts::default();
+    let wr = put(&w, &ctx, BUCKET, b"sealed", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let mut s = open(&w, &ctx, &whole(b"sealed")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert_eq!(opener.opens.load(Ordering::Relaxed), 3);
+    for (a, b) in [(100, 5_100), (9_000, 11_000)] {
+        let req = get_req(BUCKET, b"sealed", VersionSelector::Current, range(a, b));
+        let mut s = open(&w, &ctx, &req).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{a}..{b}: {:?}", d.failure);
+        assert_eq!(d.bytes, &bytes[a as usize..b as usize], "{a}..{b}");
+    }
+    let opened = opener.opens.load(Ordering::Relaxed);
+    let raw = data(12_000, 42);
+    put(&w, &ctx, BUCKET, b"raw", &raw, &o);
+    let mut s = open(&w, &ctx, &whole(b"raw")).await.unwrap();
+    assert_eq!(drain(&mut s).await.bytes, raw);
+    assert_eq!(
+        opener.opens.load(Ordering::Relaxed),
+        opened,
+        "a raw record makes no key call"
+    );
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY (SEAM-05 INV-IO-11; the default build): an engine with no opener refuses a sealed record's representation
+/// before any read or lease, never serving the ciphertext as if it were raw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_sealed_object_without_an_opener_is_refused_before_any_read() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(12_000, 43);
+    let o = Opts::default();
+    let wr = put(&w, &ctx, BUCKET, b"sealed", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let e = open(&w, &ctx, &whole(b"sealed")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::Representation)),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+}
+
+/// DENY (SEAM-15 INV-KEY-28; SEAM-05 INV-IO-12): a sealed record whose AAD (here its namespace field) or KEY_CONTEXT was
+/// changed after sealing does not open: `IO_INTEGRITY_FAILURE` and no byte of it; a flipped ciphertext byte is refused
+/// by the directory CRC before the opener runs; an opener that has no key fails the GET closed with its own code. Each
+/// paired with the unchanged object reading back (PRESERVE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_tampered_sealed_record_releases_no_byte() {
+    use nv_stx_format::record::TLV_KEY_CONTEXT;
+    let w = world();
+    let opener = Arc::new(XorOpener::default());
+    w.engine.set_record_opener(Arc::clone(&opener) as _);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(9_000, 44);
+    let o = Opts::default();
+    type Tamper = fn(&mut StoredRec);
+    let tampers: [(&[u8], Tamper); 2] = [
+        (b"aad", |r| r.header.namespace[0] ^= 1),
+        (b"key-context", |r| {
+            r.header
+                .tlvs
+                .iter_mut()
+                .find(|t| t.typ == TLV_KEY_CONTEXT)
+                .unwrap()
+                .value[0] ^= 1;
+        }),
+    ];
+    for (key, tamper) in tampers {
+        let wr = put(&w, &ctx, BUCKET, key, &bytes, &o);
+        seal_written(&w, &ctx, &wr, &bytes, &o);
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        assert_eq!(
+            drain(&mut s).await.bytes,
+            bytes,
+            "PRESERVE before the change"
+        );
+        tamper(
+            w.store
+                .recs
+                .lock()
+                .unwrap()
+                .get_mut(&wr.records[0])
+                .unwrap(),
+        );
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.bytes.is_empty(), "{key:?}: no byte of the record");
+        assert_eq!(integrity(&d.failure), Some(Integrity::Sealed), "{key:?}");
+        assert_eq!(
+            d.failure.unwrap().into_error().code(),
+            io::IO_INTEGRITY_FAILURE
+        );
+    }
+    let wr = put(&w, &ctx, BUCKET, b"flip", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let before = opener.opens.load(Ordering::Relaxed);
+    w.store.flip(&wr.records[0], 10);
+    let mut s = open(&w, &ctx, &whole(b"flip")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.bytes.is_empty());
+    assert!(
+        matches!(integrity(&d.failure), Some(Integrity::Record(_))),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(
+        opener.opens.load(Ordering::Relaxed),
+        before,
+        "refused before the opener"
+    );
+    // no key: the opener's own code, nothing released
+    let w = world();
+    w.engine.set_record_opener(Arc::new(XorOpener {
+        key_error: true,
+        ..XorOpener::default()
+    }));
+    let wr = put(&w, &ctx, BUCKET, b"nokey", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let mut s = open(&w, &ctx, &whole(b"nokey")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.bytes.is_empty());
+    let e = d.failure.unwrap();
+    assert!(matches!(e.cause(), GetError::Key(_)), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
 // ---- q79 C7: a part over 16 records (leaf pages of its own manifest under an Interior root)
 
 /// q79 C7: a paged part's manifest, root page bytes, leaf pages' bytes and records ([`paged_part_manifest`]).
