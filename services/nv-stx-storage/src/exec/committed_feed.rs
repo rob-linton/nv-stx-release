@@ -2057,6 +2057,9 @@ pub(crate) struct WorkerDeliver {
     hook: nv_stx_extension_api::hooks::HookId,
     /// The release digest the worker is pinned to, named on each delivery's `ext.hook` span.
     package: [u8; 32],
+    /// (S3.2 output methods) The DestinationGrant `[dev_worker] output_grant` names: the only grant the worker's
+    /// `begin_output` may name. `None`: the worker's output calls answer `EXT_UNSUPPORTED` and nothing is staged.
+    output_grant: Option<nv_stx_types::id::DestinationGrantId>,
 }
 
 // S3.4 (review H1): a job delivery ends within its page's extra budget
@@ -2075,7 +2078,19 @@ impl WorkerDeliver {
             worker,
             hook: nv_stx_extension_api::hooks::HookId::from_name("object.committed")?,
             package,
+            output_grant: None,
         })
+    }
+
+    /// (S3.2 output methods) This port with the worker's derived output published under `grant` (`[dev_worker]
+    /// output_grant`): a job's worker may stage one output under exactly that grant, which the feed then publishes
+    /// through its sink. `None` keeps every output call `EXT_UNSUPPORTED`.
+    pub(crate) fn with_output_grant(
+        mut self,
+        grant: Option<nv_stx_types::id::DestinationGrantId>,
+    ) -> Self {
+        self.output_grant = grant;
+        self
     }
 
     fn observe(
@@ -2083,6 +2098,9 @@ impl WorkerDeliver {
         ev: &CommittedEvent,
         lease: Option<&dyn JobLease>,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        // S3.2 output methods: the job's lease, answering the host's grant and holding the one output the worker stages
+        let staging = lease.map(|l| OutputLease::new(l, self.output_grant));
+        let lease = staging.as_ref().map(|l| l as &dyn JobLease);
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
             .iter()
@@ -2117,7 +2135,69 @@ impl WorkerDeliver {
                 .worker
                 .observe(self.hook, object, Self::DEADLINE, lease),
         };
-        delivered(r.map(|()| None))
+        // S3.2 output methods: only an acknowledged job answers its staged output, which the feed then publishes
+        // through its sink (SEAM-16 INV-EXT-26: staging is a proposal; the sink rechecks the grant and the job fence)
+        delivered(r.map(|()| staging.and_then(OutputLease::take)))
+    }
+}
+
+/// (S3.2 output methods) The lease a [`WorkerDeliver`] job hands its worker: heartbeat and checkpoint go to the feed's
+/// lease unchanged; it names the port's output grant and keeps the one output the worker stages (SEAM-16 INV-EXT-35,
+/// [DESIGN] interim max_fanout 1), refusing a second.
+#[cfg(feature = "dev-worker")]
+struct OutputLease<'a> {
+    inner: &'a dyn JobLease,
+    grant: Option<nv_stx_types::id::DestinationGrantId>,
+    staged: Mutex<Option<DerivedOutput>>,
+}
+
+#[cfg(feature = "dev-worker")]
+impl<'a> OutputLease<'a> {
+    fn new(inner: &'a dyn JobLease, grant: Option<nv_stx_types::id::DestinationGrantId>) -> Self {
+        Self {
+            inner,
+            grant,
+            staged: Mutex::new(None),
+        }
+    }
+
+    /// The output the worker staged, if any.
+    fn take(self) -> Option<DerivedOutput> {
+        self.staged.into_inner().ok().flatten()
+    }
+}
+
+#[cfg(feature = "dev-worker")]
+impl JobLease for OutputLease<'_> {
+    fn heartbeat(&self) -> Result<(), ExtError> {
+        self.inner.heartbeat()
+    }
+
+    fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError> {
+        self.inner.checkpoint(progress)
+    }
+
+    fn output_grant(&self) -> Option<[u8; 16]> {
+        self.grant.map(|g| *g.as_bytes())
+    }
+
+    fn stage_output(&self, out: DerivedOutput) -> Result<(), ExtError> {
+        // no grant: nothing may be staged (the broker refuses begin_output first; this holds without it)
+        if self.grant.is_none() {
+            return Err(ExtError::Unsupported);
+        }
+        let mut staged = self
+            .staged
+            .lock()
+            .map_err(|_| ExtError::DependencyUnavailable)?;
+        if staged.is_some() {
+            tracing::warn!(
+                "object.committed feed: a job worker staged a second derived output; refused"
+            );
+            return Err(ExtError::WorkerResourceExceeded);
+        }
+        *staged = Some(out);
+        Ok(())
     }
 }
 

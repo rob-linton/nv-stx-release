@@ -29,7 +29,11 @@
 //! `object.committed` event as a job under the host's `JobLease`, with one Job handle (`HandleRef` kind 3) in
 //! `CommittedInput.job_handle`; 0x0009 `heartbeat` and 0x0008 `checkpoint` are allowed only in such an invocation and
 //! act only for that handle, answered from the coordinator's record (`EXT_LEASE_FENCED` once it no longer names the
-//! lease). A `HOST_RESULT` that would not fit the worker's
+//! lease). The S3.2 output methods (`derived.create`) stage one derived output per job invocation through the same
+//! lease: 0x0003 `begin_output` (only for the invocation's Job handle and only under the grant the lease names; another
+//! grant is `EXT_CAPABILITY_DENIED`, none `EXT_UNSUPPORTED`), 0x0004 `write_output` (at most `MAX_OUTPUT_BODY` in all)
+//! and 0x0005 `finish_output` (the bytes' SHA-256 and `DerivedOutput::check`, then `JobLease::stage_output`); an output
+//! still open when the invocation ends is dropped. A `HOST_RESULT` that would not fit the worker's
 //! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
 //!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
@@ -57,6 +61,7 @@ use nv_stx_extension_api::capability::CapabilitySet;
 use nv_stx_extension_api::dispatch::PrePublishOutcome;
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{BoundedReason, DenyCode, GateOutcome, HookId, callbacks};
+use nv_stx_extension_api::publication::{DerivedOutput, MAX_OUTPUT_BODY};
 use prost::Message;
 
 use super::callback;
@@ -203,6 +208,8 @@ pub struct BrokerSession<T: Transport> {
     read_calls: u32,
     /// The bytes the invocation in flight has read of its object: the only offset its next `read_range` may name.
     read_offset: u64,
+    /// S3.2 output methods: the invocation in flight's derived output; reset (an open one dropped) when it ends.
+    output: OutputSlot,
     /// The deadline of the invocation in flight, which bounds every send of it (`None`: between invocations). A worker
     /// that stops reading fills its socket; the broker's send then fails at this deadline instead of blocking.
     send_until: Option<Instant>,
@@ -269,6 +276,28 @@ struct InFlight {
     /// S3.4: the Job handle issued for the job this invocation delivers (`notify_job`): the only handle `heartbeat` and
     /// `checkpoint` act for.
     job: Option<Handle>,
+    /// S3.2 output methods: the key of the object an `object.committed` invocation is invoked on (kernel input, never
+    /// the worker's), which a derived output may never replace (`DerivedOutput::check`); empty for any other hook.
+    source_key: Vec<u8>,
+}
+
+/// The derived output of the invocation in flight (S3.2 output methods): one per invocation (max_fanout 1).
+enum OutputSlot {
+    /// No output was opened in this invocation.
+    Idle,
+    /// `begin_output` opened this output; `write_output` appends to it.
+    Open(OpenOutput),
+    /// The invocation's one output was opened and then finished (staged or refused): no other may be opened.
+    Used,
+}
+
+/// An output `begin_output` opened.
+struct OpenOutput {
+    /// The handle the worker names it by: random, compared in constant time.
+    token: [u8; OUTPUT_HANDLE_LEN],
+    key: Vec<u8>,
+    content_type: Vec<u8>,
+    body: Vec<u8>,
 }
 
 /// How a host call that passed the stream and invocation checks is answered.
@@ -313,6 +342,20 @@ const METHOD_CHECKPOINT: u16 = 0x0008;
 const METHOD_HEARTBEAT: u16 = 0x0009;
 /// The most bytes `heartbeat`'s args may have, checked before they are read (a 17-byte `HandleRef` and its tag).
 const HEARTBEAT_MAX_ARGS: usize = 64;
+/// Host method 0x0003 `begin_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
+const METHOD_BEGIN_OUTPUT: u16 = 0x0003;
+/// Host method 0x0004 `write_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
+const METHOD_WRITE_OUTPUT: u16 = 0x0004;
+/// Host method 0x0005 `finish_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
+const METHOD_FINISH_OUTPUT: u16 = 0x0005;
+/// The most bytes `begin_output`'s args may have, checked before they are read: a `HandleRef`, a grant, a key of at
+/// most 1,024 bytes, a content type of at most 256 bytes and their tags and lengths, with room to spare.
+const BEGIN_OUTPUT_MAX_ARGS: usize = 2048;
+/// The most bytes `finish_output`'s args may have, checked before they are read: a 16-byte handle, a 32-byte digest
+/// and their tags and lengths, with room to spare.
+const FINISH_OUTPUT_MAX_ARGS: usize = 128;
+/// The length of an output handle: 16 random bytes.
+const OUTPUT_HANDLE_LEN: usize = 16;
 /// The most bytes `checkpoint`'s args may have, checked before they are read: the progress and 64 bytes for the handle
 /// and the fields' tags and lengths.
 const CHECKPOINT_MAX_ARGS: usize = job::MAX_CHECKPOINT + 64;
@@ -385,6 +428,7 @@ impl<T: Transport> BrokerSession<T> {
             source_bytes: None,
             read_calls: 0,
             read_offset: 0,
+            output: OutputSlot::Idle,
             send_until: None,
         };
         let launch = proto::Launch {
@@ -727,6 +771,8 @@ impl<T: Transport> BrokerSession<T> {
         self.send_until = None;
         // SEAM-16 INV-EXT-32: an invocation's handles are revoked when it ends, however it ends (§3.14.3)
         self.handles.end_invocation(invocation);
+        // S3.2 output methods: an output still open when its invocation ends is dropped; nothing is staged
+        self.output = OutputSlot::Idle;
         r
     }
 
@@ -768,6 +814,11 @@ impl<T: Transport> BrokerSession<T> {
                 invocation,
                 source: None,
                 job: None,
+                // S3.2 output methods: the committed object's key, from the kernel's input
+                source_key: match &input {
+                    proto::hook_input::Input::Committed(c) => c.key.as_bytes().to_vec(),
+                    _ => Vec::new(),
+                },
             }),
             Invoked::Callback(_) => None,
         };
@@ -806,6 +857,7 @@ impl<T: Transport> BrokerSession<T> {
         self.describe_calls = 0;
         self.read_calls = 0;
         self.read_offset = 0;
+        self.output = OutputSlot::Idle;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -988,6 +1040,25 @@ impl<T: Transport> BrokerSession<T> {
                                 &self.handles,
                                 self.session_tag,
                                 lease,
+                                Instant::now(),
+                            ))
+                        }
+                        // S3.2 output methods: one derived output per job invocation, staged through its lease
+                        CallDecision::Allow
+                            if matches!(
+                                m,
+                                METHOD_BEGIN_OUTPUT | METHOD_WRITE_OUTPUT | METHOD_FINISH_OUTPUT
+                            ) =>
+                        {
+                            Answer::Reply(host_output(
+                                m,
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                lease,
+                                &mut self.output,
+                                self.max_body as usize,
                                 Instant::now(),
                             ))
                         }
@@ -1485,6 +1556,172 @@ fn host_job(
     Ok(Vec::new())
 }
 
+/// Host methods 0x0003 `begin_output`, 0x0004 `write_output` and 0x0005 `finish_output` (S3.2 output methods; SEAM-16
+/// §3.12.4, `derived.create`): the one derived output a job invocation stages through its [`JobLease`], a proposal the
+/// host publishes through its `PublicationSink` after the job's answer (§3.15, INV-EXT-26). `slot` is the invocation's
+/// output; `max_args` is the session's `max_control_body`.
+#[allow(clippy::too_many_arguments)]
+fn host_output(
+    method: u16,
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    lease: Option<&dyn JobLease>,
+    slot: &mut OutputSlot,
+    max_args: usize,
+    now: Instant,
+) -> Result<Vec<u8>, ExtError> {
+    match method {
+        METHOD_BEGIN_OUTPUT => begin_output(args, inv, table, session_tag, lease, slot, now),
+        METHOD_WRITE_OUTPUT => write_output(args, slot, max_args),
+        _ => finish_output(args, inv, lease, slot),
+    }
+}
+
+/// 0x0003 `begin_output`: opens the invocation's output under the host's grant. Args over [`BEGIN_OUTPUT_MAX_ARGS`],
+/// that do not read or carry an unknown critical extension: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the
+/// invocation's own Job handle (or an invocation that is not a job): `EXT_HANDLE_INVALID`. A host that names no grant:
+/// `EXT_UNSUPPORTED`. Another grant: `EXT_CAPABILITY_DENIED`, nothing opened. A second output in the invocation:
+/// `EXT_WORKER_RESOURCE_EXCEEDED`.
+fn begin_output(
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    lease: Option<&dyn JobLease>,
+    slot: &mut OutputSlot,
+    now: Instant,
+) -> Result<Vec<u8>, ExtError> {
+    if args.len() > BEGIN_OUTPUT_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_begin_output_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-32: only the invocation's own Job handle opens its job's output; a Source handle never names it
+    let h = handles::parse_handle_ref(a.job_handle, HandleKind::Job, session_tag)
+        .ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Job, inv.invocation, now)?;
+    let lease = match (inv.job, lease) {
+        (Some(issued), Some(lease)) if issued == h => lease,
+        _ => return Err(ExtError::HandleInvalid),
+    };
+    // a host that publishes no derived output says so: never a fake success
+    let grant = lease.output_grant().ok_or(ExtError::Unsupported)?;
+    // SEAM-14 INV-AUZ-36: the host names the destination grant (the sink rechecks its record in the publication
+    // transaction); a worker never picks it, and one naming another grant opens nothing
+    if a.destination_grant != grant.as_slice() {
+        tracing::warn!(
+            "nvwk/1: begin_output named a destination grant other than the host's; refused"
+        );
+        return Err(ExtError::CapabilityDenied);
+    }
+    // SEAM-16 INV-EXT-35: one output per invocation, open or finished ([DESIGN] interim max_fanout 1)
+    if !matches!(slot, OutputSlot::Idle) {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let mut token = [0u8; OUTPUT_HANDLE_LEN];
+    aws_lc_rs::rand::fill(&mut token).map_err(|_| ExtError::DependencyUnavailable)?;
+    *slot = OutputSlot::Open(OpenOutput {
+        token,
+        key: a.key.to_vec(),
+        content_type: a.content_type.as_bytes().to_vec(),
+        body: Vec::new(),
+    });
+    Ok(proto::BeginOutputValue {
+        output_handle: token.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec())
+}
+
+/// The open output `handle` names: it must be the invocation's open output's token (compared in constant time); any
+/// other handle, or no open output, is `EXT_HANDLE_INVALID`.
+fn open_output<'s>(
+    slot: &'s mut OutputSlot,
+    handle: &[u8],
+) -> Result<&'s mut OpenOutput, ExtError> {
+    match slot {
+        OutputSlot::Open(o)
+            if aws_lc_rs::constant_time::verify_slices_are_equal(handle, &o.token).is_ok() =>
+        {
+            Ok(o)
+        }
+        _ => Err(ExtError::HandleInvalid),
+    }
+}
+
+/// 0x0004 `write_output`: appends the chunk and answers its receipt. Args over `max_args`, that do not read or carry an
+/// unknown critical extension, or a total past `MAX_OUTPUT_BODY`: `EXT_WORKER_RESOURCE_EXCEEDED`, nothing appended.
+/// Any handle but the open output's: `EXT_HANDLE_INVALID`.
+fn write_output(args: &[u8], slot: &mut OutputSlot, max_args: usize) -> Result<Vec<u8>, ExtError> {
+    if args.len() > max_args {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_output_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    let o = open_output(slot, a.output_handle)?;
+    let offset = o.body.len();
+    if offset.saturating_add(a.bytes.len()) > MAX_OUTPUT_BODY {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    o.body.extend_from_slice(a.bytes);
+    Ok(proto::WriteOutputValue {
+        offset: u64::try_from(offset).unwrap_or(u64::MAX),
+        length: u64::try_from(a.bytes.len()).unwrap_or(u64::MAX),
+        extensions: Default::default(),
+    }
+    .encode_to_vec())
+}
+
+/// 0x0005 `finish_output`: checks the written bytes against the worker's SHA-256 and the output's bounds, then stages
+/// it through the lease and answers its length. Args over [`FINISH_OUTPUT_MAX_ARGS`], that do not read or carry an
+/// unknown critical extension: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the open output's: `EXT_HANDLE_INVALID`.
+/// A digest that is not the bytes' SHA-256: `EXT_HOOK_ERROR`. Outside `DerivedOutput::check` (its key, never the source
+/// object's, or its content type): that check's `EXT_PROVIDER_UNAVAILABLE`. The output closes whatever this answers.
+fn finish_output(
+    args: &[u8],
+    inv: &InFlight,
+    lease: Option<&dyn JobLease>,
+    slot: &mut OutputSlot,
+) -> Result<Vec<u8>, ExtError> {
+    if args.len() > FINISH_OUTPUT_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_output_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    open_output(slot, a.output_handle)?;
+    let OutputSlot::Open(o) = std::mem::replace(slot, OutputSlot::Used) else {
+        return Err(ExtError::HandleInvalid);
+    };
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &o.body);
+    if digest.as_ref() != a.bytes {
+        return Err(ExtError::HookError);
+    }
+    let out = DerivedOutput {
+        key: o.key,
+        content_type: o.content_type,
+        body: o.body,
+    };
+    // SEAM-16 INV-EXT-35: under the generated prefix, never the source object itself, so an output never re-triggers
+    out.check(&inv.source_key)?;
+    let length = u64::try_from(out.body.len()).unwrap_or(u64::MAX);
+    // SEAM-16 INV-EXT-26: staged only; the host publishes it through its PublicationSink, which rechecks the grant
+    // and the job fence inside the publication transaction (INV-EXT-33)
+    lease.ok_or(ExtError::HandleInvalid)?.stage_output(out)?;
+    Ok(proto::FinishOutputValue {
+        length,
+        extensions: Default::default(),
+    }
+    .encode_to_vec())
+}
+
 /// Dispatches an allowed host call: `log` (slice 3), `state_get` and `state_compare_exchange` (slice 5). `Ok` is the
 /// encoded result. Any other allowed method answers `EXT_UNSUPPORTED`, never a fake success.
 fn dispatch_host(
@@ -1874,6 +2111,7 @@ mod state_tests {
             invocation: 1,
             source: None,
             job: None,
+            source_key: Vec::new(),
         }
     }
 
@@ -2251,6 +2489,7 @@ mod job_tests {
             invocation: 1,
             source: None,
             job: Some(job),
+            source_key: b"photos/a.jpg".to_vec(),
         };
         (table, inv, source, job)
     }
@@ -2476,5 +2715,610 @@ mod job_tests {
         }
         let a = policy.for_hook(HookId::from_name("object.committed").unwrap(), true);
         assert!(a.allows(METHOD_HEARTBEAT) && a.allows(METHOD_CHECKPOINT));
+    }
+}
+
+/// S3.2 output methods (0x0003 `begin_output`, 0x0004 `write_output`, 0x0005 `finish_output`): the derived output a job
+/// invocation stages through its lease. ALLOW and DENY on the destination grant (SEAM-14 INV-AUZ-36): the worker names
+/// only the grant the host's lease names.
+#[cfg(test)]
+mod output_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use nv_stx_extension_api::capability::CapabilityName;
+    use std::sync::Mutex;
+
+    const TAG: u64 = 7;
+    const GRANT: [u8; 16] = [0xD8; 16];
+    const KEY: &[u8] = b".nvstx-derived/a.txt";
+
+    /// A host lease that names `grant` and records what was staged.
+    #[derive(Default)]
+    struct Staging {
+        grant: Option<[u8; 16]>,
+        staged: Mutex<Vec<DerivedOutput>>,
+    }
+
+    impl Staging {
+        fn granted() -> Staging {
+            Staging {
+                grant: Some(GRANT),
+                ..Staging::default()
+            }
+        }
+
+        fn staged(&self) -> Vec<DerivedOutput> {
+            self.staged.lock().unwrap().clone()
+        }
+    }
+
+    impl JobLease for Staging {
+        fn heartbeat(&self) -> Result<(), ExtError> {
+            Ok(())
+        }
+
+        fn checkpoint(&self, _: &[u8]) -> Result<(), ExtError> {
+            Ok(())
+        }
+
+        fn output_grant(&self) -> Option<[u8; 16]> {
+            self.grant
+        }
+
+        fn stage_output(&self, out: DerivedOutput) -> Result<(), ExtError> {
+            self.staged.lock().unwrap().push(out);
+            Ok(())
+        }
+    }
+
+    /// One job invocation (number 1) of `object.committed` on `photos/a.jpg`, with its Job and Source handles.
+    fn issued() -> (HandleTable, InFlight, Handle, Handle) {
+        let mut table = HandleTable::new(HANDLE_SLOTS);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let source = table.issue(HandleKind::Source, 1, later, now).unwrap();
+        let job = table.issue(HandleKind::Job, 1, later, now).unwrap();
+        let inv = InFlight {
+            hook: HookId::from_name("object.committed").unwrap(),
+            invocation_id: vec![1],
+            binding_set_generation: 1,
+            allow: Allowlist::default(),
+            invocation: 1,
+            source: None,
+            job: Some(job),
+            source_key: b"photos/a.jpg".to_vec(),
+        };
+        (table, inv, source, job)
+    }
+
+    fn begin_args(job: &[u8], grant: &[u8], key: &[u8], content_type: &str) -> Vec<u8> {
+        proto::BeginOutputArgs {
+            job_handle: job.to_vec(),
+            destination_grant: grant.to_vec(),
+            key: key.to_vec(),
+            content_type: content_type.to_owned(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn write_args(out: &[u8], data: &[u8]) -> Vec<u8> {
+        proto::WriteOutputArgs {
+            output_handle: out.to_vec(),
+            data: data.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn finish_args(out: &[u8], sha256: &[u8]) -> Vec<u8> {
+        proto::FinishOutputArgs {
+            output_handle: out.to_vec(),
+            sha256: sha256.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn sha256(bytes: &[u8]) -> Vec<u8> {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+            .as_ref()
+            .to_vec()
+    }
+
+    /// One output call of invocation `inv` with `slot`.
+    struct Call<'a> {
+        table: &'a HandleTable,
+        inv: &'a InFlight,
+        lease: Option<&'a dyn JobLease>,
+    }
+
+    impl Call<'_> {
+        fn run(
+            &self,
+            method: u16,
+            args: &[u8],
+            slot: &mut OutputSlot,
+        ) -> Result<Vec<u8>, ExtError> {
+            host_output(
+                method,
+                args,
+                self.inv,
+                self.table,
+                TAG,
+                self.lease,
+                slot,
+                DEFAULT_MAX_CONTROL_BODY as usize,
+                Instant::now(),
+            )
+        }
+
+        /// `begin_output` under `grant`; the output handle on success.
+        fn begin(
+            &self,
+            job: &[u8],
+            grant: &[u8],
+            slot: &mut OutputSlot,
+        ) -> Result<Vec<u8>, ExtError> {
+            let v = self.run(
+                METHOD_BEGIN_OUTPUT,
+                &begin_args(job, grant, KEY, "text/plain"),
+                slot,
+            )?;
+            Ok(proto::BeginOutputValue::decode(v.as_slice())
+                .unwrap()
+                .output_handle)
+        }
+    }
+
+    /// ALLOW: begin, two writes and finish stage exactly the bytes, key and content type, with each chunk's receipt and
+    /// the staged length; the output is then closed.
+    #[test]
+    fn an_output_under_the_hosts_grant_is_staged_byte_for_byte() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        let out = call
+            .begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot)
+            .unwrap();
+        assert_eq!(out.len(), OUTPUT_HANDLE_LEN);
+        let receipt = |v: Vec<u8>| {
+            let r = proto::WriteOutputValue::decode(v.as_slice()).unwrap();
+            (r.offset, r.length)
+        };
+        assert_eq!(
+            receipt(
+                call.run(
+                    METHOD_WRITE_OUTPUT,
+                    &write_args(&out, b"hello, "),
+                    &mut slot
+                )
+                .unwrap()
+            ),
+            (0, 7)
+        );
+        assert_eq!(
+            receipt(
+                call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"world"), &mut slot)
+                    .unwrap()
+            ),
+            (7, 5)
+        );
+        assert!(lease.staged().is_empty(), "nothing is staged before finish");
+        let v = call
+            .run(
+                METHOD_FINISH_OUTPUT,
+                &finish_args(&out, &sha256(b"hello, world")),
+                &mut slot,
+            )
+            .unwrap();
+        assert_eq!(
+            proto::FinishOutputValue::decode(v.as_slice())
+                .unwrap()
+                .length,
+            12
+        );
+        assert_eq!(
+            lease.staged(),
+            [DerivedOutput {
+                key: KEY.to_vec(),
+                content_type: b"text/plain".to_vec(),
+                body: b"hello, world".to_vec(),
+            }]
+        );
+        // closed: its handle names nothing any more
+        assert_eq!(
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"!"), &mut slot),
+            Err(ExtError::HandleInvalid)
+        );
+    }
+
+    /// DENY: a worker never picks its grant. Another grant (or a short or empty one) is `EXT_CAPABILITY_DENIED` and
+    /// opens nothing, so a later `begin_output` under the host's grant still opens the invocation's one output.
+    #[test]
+    fn a_grant_other_than_the_hosts_is_denied_and_opens_nothing() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let own = handles::handle_ref(job, TAG);
+        let mut slot = OutputSlot::Idle;
+        let mut other = GRANT;
+        other[15] ^= 0x01;
+        for bad in [&other[..], &GRANT[..15], &[][..]] {
+            assert_eq!(
+                call.begin(&own, bad, &mut slot),
+                Err(ExtError::CapabilityDenied),
+                "{bad:?}"
+            );
+            assert!(matches!(slot, OutputSlot::Idle), "nothing was opened");
+        }
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(b"")),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(lease.staged().len(), 1);
+    }
+
+    /// DENY: a host whose lease names no grant (it publishes no derived output) answers `EXT_UNSUPPORTED`, never a fake
+    /// success, and nothing is opened.
+    #[test]
+    fn a_host_that_names_no_grant_answers_unsupported() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::default();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        assert_eq!(
+            call.begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot),
+            Err(ExtError::Unsupported)
+        );
+        assert!(matches!(slot, OutputSlot::Idle));
+        // the trait's default answers the same way, never staging
+        struct Plain;
+        impl JobLease for Plain {
+            fn heartbeat(&self) -> Result<(), ExtError> {
+                Ok(())
+            }
+            fn checkpoint(&self, _: &[u8]) -> Result<(), ExtError> {
+                Ok(())
+            }
+        }
+        let plain = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&Plain),
+        };
+        assert_eq!(
+            plain.begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot),
+            Err(ExtError::Unsupported)
+        );
+        assert_eq!(
+            Plain.stage_output(DerivedOutput {
+                key: KEY.to_vec(),
+                content_type: Vec::new(),
+                body: Vec::new(),
+            }),
+            Err(ExtError::Unsupported)
+        );
+    }
+
+    /// DENY: a binding without `derived.create` is denied all three methods by its allowlist (`EXT_CAPABILITY_DENIED`
+    /// before any of them runs); ALLOW: with it, all three are allowed, for a job delivery and for a hook whose byte
+    /// access is none alike (the capability is non-body).
+    #[test]
+    fn the_output_methods_need_derived_create() {
+        let methods = [
+            METHOD_BEGIN_OUTPUT,
+            METHOD_WRITE_OUTPUT,
+            METHOD_FINISH_OUTPUT,
+        ];
+        let committed = HookId::from_name("object.committed").unwrap();
+        let without =
+            HostPolicy::PerHook(CapabilitySet::from_names([
+                CapabilityName::new("log.emit").unwrap()
+            ]))
+            .for_hook(committed, true);
+        let mut gate = CallGate::default();
+        for m in methods {
+            assert!(!without.allows(m), "{m:#06x}");
+            assert!(
+                matches!(
+                    gate.check(&without, m, None),
+                    CallDecision::Deny(ExtError::CapabilityDenied)
+                        | CallDecision::Terminate(ExtError::CapabilityDenied)
+                ),
+                "{m:#06x}"
+            );
+        }
+        let with = HostPolicy::PerHook(CapabilitySet::from_names([CapabilityName::new(
+            "derived.create",
+        )
+        .unwrap()]))
+        .for_hook(committed, true);
+        assert!(methods.iter().all(|m| with.allows(*m)));
+    }
+
+    /// DENY: an invocation that is not a job (no Job handle, no lease), or any handle but the invocation's own Job
+    /// handle, is `EXT_HANDLE_INVALID`; nothing is opened.
+    #[test]
+    fn only_the_invocations_own_job_handle_opens_an_output() {
+        let (table, inv, source, job) = issued();
+        let lease = Staging::granted();
+        let own = handles::handle_ref(job, TAG);
+        let mut slot = OutputSlot::Idle;
+        let no_job = InFlight {
+            job: None,
+            ..issued().1
+        };
+        let not_a_job = Call {
+            table: &table,
+            inv: &no_job,
+            lease: None,
+        };
+        assert_eq!(
+            not_a_job.begin(&own, &GRANT, &mut slot),
+            Err(ExtError::HandleInvalid)
+        );
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let src = handles::handle_ref(source, TAG);
+        let other_session = handles::handle_ref(job, TAG + 1);
+        for bad in [&src[..], &other_session[..], &own[..16], &[][..]] {
+            assert_eq!(
+                call.begin(bad, &GRANT, &mut slot),
+                Err(ExtError::HandleInvalid),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(slot, OutputSlot::Idle));
+        assert!(lease.staged().is_empty());
+    }
+
+    /// DENY: one output per invocation: a second `begin_output` while one is open, or after it was finished, is
+    /// `EXT_WORKER_RESOURCE_EXCEEDED`.
+    #[test]
+    fn a_second_output_in_one_invocation_is_refused() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let own = handles::handle_ref(job, TAG);
+        let mut slot = OutputSlot::Idle;
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        assert_eq!(
+            call.begin(&own, &GRANT, &mut slot),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(b"")),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(
+            call.begin(&own, &GRANT, &mut slot),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert_eq!(lease.staged().len(), 1);
+    }
+
+    /// DENY: a total past `MAX_OUTPUT_BODY`, args over the session's `max_control_body`, begin args over their bound or
+    /// with an unknown critical extension: `EXT_WORKER_RESOURCE_EXCEEDED`, nothing appended. ALLOW: exactly
+    /// `MAX_OUTPUT_BODY` in all is staged.
+    #[test]
+    fn writes_past_a_bound_are_refused() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let own = handles::handle_ref(job, TAG);
+        let critical = proto::BeginOutputArgs {
+            job_handle: own.to_vec(),
+            destination_grant: GRANT.to_vec(),
+            key: KEY.to_vec(),
+            content_type: String::new(),
+            extensions: [(
+                "x".to_owned(),
+                proto::Extension {
+                    critical: true,
+                    value: Vec::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }
+        .encode_to_vec();
+        let mut slot = OutputSlot::Idle;
+        assert_eq!(
+            call.run(METHOD_BEGIN_OUTPUT, &critical, &mut slot),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert_eq!(
+            call.run(
+                METHOD_BEGIN_OUTPUT,
+                &vec![0u8; BEGIN_OUTPUT_MAX_ARGS + 1],
+                &mut slot
+            ),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        // a chunk under the frame bound, 32 times: exactly MAX_OUTPUT_BODY
+        let chunk = vec![b'a'; MAX_OUTPUT_BODY / 32];
+        for _ in 0..32 {
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&out, &chunk), &mut slot)
+                .unwrap();
+        }
+        assert_eq!(
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"z"), &mut slot),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let over_frame = write_args(&out, &vec![b'a'; DEFAULT_MAX_CONTROL_BODY as usize]);
+        assert_eq!(
+            call.run(METHOD_WRITE_OUTPUT, &over_frame, &mut slot),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let all = vec![b'a'; MAX_OUTPUT_BODY];
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(&all)),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(lease.staged()[0].body.len(), MAX_OUTPUT_BODY);
+    }
+
+    /// DENY: a write or finish naming any handle but the open output's (forged, short, empty, or before any begin) is
+    /// `EXT_HANDLE_INVALID`, and the open output is untouched.
+    #[test]
+    fn a_wrong_output_handle_is_invalid() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        assert_eq!(
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&[0; 16], b"x"), &mut slot),
+            Err(ExtError::HandleInvalid),
+            "no output is open"
+        );
+        let out = call
+            .begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot)
+            .unwrap();
+        let mut forged = out.clone();
+        forged[0] ^= 0x01;
+        for bad in [&forged[..], &out[..15], &[][..]] {
+            assert_eq!(
+                call.run(METHOD_WRITE_OUTPUT, &write_args(bad, b"x"), &mut slot),
+                Err(ExtError::HandleInvalid),
+                "{bad:?}"
+            );
+            assert_eq!(
+                call.run(
+                    METHOD_FINISH_OUTPUT,
+                    &finish_args(bad, &sha256(b"")),
+                    &mut slot
+                ),
+                Err(ExtError::HandleInvalid),
+                "{bad:?}"
+            );
+        }
+        // the open output is untouched: it finishes empty under its own handle
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(b"")),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(lease.staged()[0].body, b"");
+    }
+
+    /// DENY: a digest that is not the written bytes' SHA-256 is `EXT_HOOK_ERROR` and stages nothing; an output outside
+    /// `DerivedOutput::check` (outside the generated prefix, or the source object's own key) is refused as that check
+    /// refuses it. Either way the output closes.
+    #[test]
+    fn a_bad_digest_or_an_unchecked_output_stages_nothing() {
+        let (table, mut inv, _, job) = issued();
+        let lease = Staging::granted();
+        let own = handles::handle_ref(job, TAG);
+        {
+            let call = Call {
+                table: &table,
+                inv: &inv,
+                lease: Some(&lease),
+            };
+            let mut slot = OutputSlot::Idle;
+            let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"abc"), &mut slot)
+                .unwrap();
+            for bad in [sha256(b"abd"), sha256(b"abc")[..31].to_vec(), Vec::new()] {
+                let mut s = OutputSlot::Open(OpenOutput {
+                    token: [9; OUTPUT_HANDLE_LEN],
+                    key: KEY.to_vec(),
+                    content_type: Vec::new(),
+                    body: b"abc".to_vec(),
+                });
+                assert_eq!(
+                    call.run(METHOD_FINISH_OUTPUT, &finish_args(&[9; 16], &bad), &mut s),
+                    Err(ExtError::HookError),
+                    "{bad:?}"
+                );
+                assert!(matches!(s, OutputSlot::Used), "the output closed");
+            }
+            assert_eq!(
+                call.run(
+                    METHOD_FINISH_OUTPUT,
+                    &finish_args(&out, &sha256(b"abd")),
+                    &mut slot
+                ),
+                Err(ExtError::HookError)
+            );
+            assert_eq!(
+                call.run(
+                    METHOD_FINISH_OUTPUT,
+                    &finish_args(&out, &sha256(b"abc")),
+                    &mut slot
+                ),
+                Err(ExtError::HandleInvalid),
+                "closed by the refused finish"
+            );
+        }
+        // outside the prefix, and the source object's own key
+        inv.source_key = KEY.to_vec();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        for key in [&b"photos/a.txt"[..], KEY] {
+            let mut slot = OutputSlot::Idle;
+            let v = call
+                .run(
+                    METHOD_BEGIN_OUTPUT,
+                    &begin_args(&own, &GRANT, key, ""),
+                    &mut slot,
+                )
+                .unwrap();
+            let out = proto::BeginOutputValue::decode(v.as_slice())
+                .unwrap()
+                .output_handle;
+            assert_eq!(
+                call.run(
+                    METHOD_FINISH_OUTPUT,
+                    &finish_args(&out, &sha256(b"")),
+                    &mut slot
+                ),
+                Err(ExtError::ProviderUnavailable),
+                "{key:?}"
+            );
+        }
+        assert!(lease.staged().is_empty());
     }
 }

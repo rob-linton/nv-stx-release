@@ -1,7 +1,8 @@
 //! The broker's allocation-free reader for the bodies a worker sends (SEAM-16 0.13 §3.12.1, §3.12.2; INV-EXT-76).
 //!
 //! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies, and the
-//! `StateGetArgs`/`StateCasArgs` a `HOST_CALL` carries (slice 5) and its `EmitMetricArgs` (slice 7), are read in
+//! `StateGetArgs`/`StateCasArgs` a `HOST_CALL` carries (slice 5), its `EmitMetricArgs` (slice 7) and its
+//! `BeginOutputArgs`/`WriteOutputArgs`/`FinishOutputArgs` (S3.2 output methods), are read in
 //! place: every string and byte field borrows the receive buffer, and the `extensions` map is counted and evaluated
 //! without being materialized. A body
 //! with more than [`MAX_WORKER_EXTENSIONS`] `extensions` entries on the wire (duplicates counted) is refused as soon as
@@ -330,6 +331,73 @@ pub fn read_job_args(body: &[u8]) -> R<JobArgsView<'_>> {
         match tag {
             1 => v.job_handle = c.bytes(wt)?,
             2 => v.progress = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0003 `begin_output` (`BeginOutputArgs`), read in place from a `HOST_CALL`'s `args`
+/// (S3.2 output methods).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BeginOutputArgsView<'a> {
+    /// Field 1, the Job `HandleRef`, borrowed.
+    pub job_handle: &'a [u8],
+    /// Field 2, the `DestinationGrantId` bytes, borrowed.
+    pub destination_grant: &'a [u8],
+    /// Field 3, the output's key, borrowed.
+    pub key: &'a [u8],
+    /// Field 4, the output's content type, borrowed (UTF-8, as prost requires).
+    pub content_type: &'a str,
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `BeginOutputArgs` body.
+pub fn read_begin_output_args(body: &[u8]) -> R<BeginOutputArgsView<'_>> {
+    let mut v = BeginOutputArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.job_handle = c.bytes(wt)?,
+            2 => v.destination_grant = c.bytes(wt)?,
+            3 => v.key = c.bytes(wt)?,
+            4 => v.content_type = c.string(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host methods 0x0004 `write_output` (`WriteOutputArgs`) and 0x0005 `finish_output` (`FinishOutputArgs`),
+/// read in place from a `HOST_CALL`'s `args` (S3.2 output methods). Both carry the output handle as field 1; field 2 is
+/// `write_output`'s data or `finish_output`'s SHA-256.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputArgsView<'a> {
+    /// Field 1, the output handle, borrowed.
+    pub output_handle: &'a [u8],
+    /// Field 2, the chunk (`WriteOutputArgs.data`) or the SHA-256 (`FinishOutputArgs.sha256`), borrowed.
+    pub bytes: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `WriteOutputArgs` or `FinishOutputArgs` body.
+pub fn read_output_args(body: &[u8]) -> R<OutputArgsView<'_>> {
+    let mut v = OutputArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.output_handle = c.bytes(wt)?,
+            2 => v.bytes = c.bytes(wt)?,
             EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
             _ => c.skip(wt, tag, RECURSION_LIMIT)?,
         }

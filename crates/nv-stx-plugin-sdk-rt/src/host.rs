@@ -447,6 +447,80 @@ pub fn checkpoint(job_handle: &[u8], progress: &[u8]) -> Result<(), HostError> {
     call(METHOD_CHECKPOINT, &args).map(|_| ())
 }
 
+/// Host method 0x0003 `begin_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
+pub const METHOD_BEGIN_OUTPUT: u16 = 0x0003;
+/// Host method 0x0004 `write_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
+pub const METHOD_WRITE_OUTPUT: u16 = 0x0004;
+/// Host method 0x0005 `finish_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
+pub const METHOD_FINISH_OUTPUT: u16 = 0x0005;
+/// The largest derived output (the host's inline bound, 1 MiB); a single chunk over it is refused before sending.
+pub const OUTPUT_MAX: usize = 1 << 20;
+/// The length of a `DestinationGrantId`.
+pub const DESTINATION_GRANT_LEN: usize = 16;
+
+/// Host method 0x0003 `begin_output` (S3.2): opens this job invocation's one derived output at `key` (under
+/// `.nvstx-derived/`) with `content_type`, under the destination grant `destination_grant` (the 16 bytes of the
+/// `DestinationGrantId` the host publishes under; any other is `EXT_CAPABILITY_DENIED`), and returns its opaque output
+/// handle. An empty job handle or a grant that is not 16 bytes is refused before sending. The broker answers
+/// `EXT_UNSUPPORTED` when its host publishes no output, and `EXT_WORKER_RESOURCE_EXCEEDED` for a second output.
+pub fn begin_output(
+    job_handle: &[u8],
+    destination_grant: &[u8],
+    key: &[u8],
+    content_type: &str,
+) -> Result<Vec<u8>, HostError> {
+    if job_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no job handle",
+        ));
+    }
+    if destination_grant.len() != DESTINATION_GRANT_LEN {
+        return Err(HostError::Refused("a destination grant is 16 bytes"));
+    }
+    let args = proto::BeginOutputArgs {
+        job_handle: job_handle.to_vec(),
+        destination_grant: destination_grant.to_vec(),
+        key: key.to_vec(),
+        content_type: content_type.to_owned(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::BeginOutputValue = call_decoded(METHOD_BEGIN_OUTPUT, &args)?;
+    Ok(v.output_handle)
+}
+
+/// Host method 0x0004 `write_output` (S3.2): appends `data` to the open output and returns the output's length before
+/// it (the chunk receipt's offset). A chunk over [`OUTPUT_MAX`], or a call that does not fit the session's
+/// `max_control_body`, is refused before sending; the broker refuses a total past [`OUTPUT_MAX`].
+pub fn write_output(output_handle: &[u8], data: &[u8]) -> Result<u64, HostError> {
+    if data.len() > OUTPUT_MAX {
+        return Err(HostError::Refused("a derived output is at most 1 MiB"));
+    }
+    let args = proto::WriteOutputArgs {
+        output_handle: output_handle.to_vec(),
+        data: data.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::WriteOutputValue = call_decoded(METHOD_WRITE_OUTPUT, &args)?;
+    Ok(v.offset)
+}
+
+/// Host method 0x0005 `finish_output` (S3.2): closes the open output with the SHA-256 of every byte written and stages
+/// it, a proposal the host publishes after this invocation answers (SEAM-16 §3.15); returns the staged length. The
+/// broker answers `EXT_HOOK_ERROR` for a digest that does not match, and refuses an output outside its bounds (a key
+/// outside `.nvstx-derived/` or the source's own key); the output closes either way.
+pub fn finish_output(output_handle: &[u8], sha256: &[u8; 32]) -> Result<u64, HostError> {
+    let args = proto::FinishOutputArgs {
+        output_handle: output_handle.to_vec(),
+        sha256: sha256.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::FinishOutputValue = call_decoded(METHOD_FINISH_OUTPUT, &args)?;
+    Ok(v.length)
+}
+
 /// Host method 0x0006 `state_get`: this binding's version and value of `key`, or `None` when the key is absent. A key
 /// outside 1..=256 bytes is refused before sending.
 pub fn state_get(key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, HostError> {
@@ -1428,5 +1502,112 @@ mod tests {
             emit_metric("nvstx_rows", 1, METRIC_KIND_GAUGE),
             Err(HostError::Refused(_))
         ));
+    }
+
+    // ---- S3.2 output methods: begin_output, write_output, finish_output ----
+
+    /// The Job `HandleRef` of the golden `host-call-begin-output.hex`: kind 3, slot 0, generation 1, session tag 7.
+    const GOLDEN_JOB: [u8; 17] = [3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7];
+
+    /// A gate that tries the output calls refused before sending, then opens, writes, finishes and writes again.
+    fn output_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
+        let key = b".nvstx-derived/a.txt";
+        seen(format!(
+            "{:?}",
+            begin_output(b"", &[0xD8; 16], key, "text/plain")
+        ));
+        seen(format!(
+            "{:?}",
+            begin_output(&GOLDEN_JOB, &[0xD8; 15], key, "text/plain")
+        ));
+        seen(format!(
+            "{:?}",
+            write_output(&[0x0F; 16], &vec![0; OUTPUT_MAX + 1])
+        ));
+        let out = begin_output(&GOLDEN_JOB, &[0xD8; 16], key, "text/plain");
+        seen(format!("{out:?}"));
+        let out = out.unwrap_or_default();
+        seen(format!("{:?}", write_output(&out, b"world")));
+        // the SHA-256 of "hello, world" as sha256sum computed it (host-call-finish-output.hex)
+        let golden = hex_fixture(include_str!(
+            "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-call-finish-output.hex"
+        ));
+        let call = proto::HostCall::decode(golden.as_slice()).unwrap();
+        let sha: [u8; 32] = proto::FinishOutputArgs::decode(call.args.as_slice())
+            .unwrap()
+            .sha256
+            .try_into()
+            .unwrap();
+        seen(format!("{:?}", finish_output(&out, &sha)));
+        seen(format!("{:?}", write_output(&out, b"!")));
+        cont()
+    }
+
+    /// A `HOST_RESULT` whose body is a golden fixture's, on the stream of the worker's last `HOST_CALL`.
+    fn answer_fixture(text: &'static str) -> Step {
+        Box::new(move |sent| {
+            let h = sent
+                .iter()
+                .rev()
+                .map(|m| decode_header(m, 1 << 20).unwrap())
+                .find(|h| h.frame_type == FrameType::HostCall)
+                .expect("a HOST_CALL to answer");
+            frame(FrameType::HostResult, h.stream_id, &hex_fixture(text))
+        })
+    }
+
+    /// ALLOW: `begin_output`, `write_output` and `finish_output` send exactly the golden `HOST_CALL` bodies and map the
+    /// golden answers to the output handle, the chunk's offset and the staged length; a host's refusal is its status.
+    /// DENY before sending: an empty job handle, a grant that is not 16 bytes and a chunk over 1 MiB send nothing.
+    #[test]
+    fn output_calls_are_the_golden_host_calls_and_are_answered() {
+        let (r, sent, got) = run_with(
+            output_gate,
+            vec![
+                launch(),
+                hello_ack(),
+                invoke(1),
+                answer_fixture(include_str!(
+                    "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-result-begin-output.hex"
+                )),
+                answer_fixture(include_str!(
+                    "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-result-write-output.hex"
+                )),
+                answer_fixture(include_str!(
+                    "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-result-finish-output.hex"
+                )),
+                answer("EXT_HANDLE_INVALID"),
+            ],
+        );
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(got.len(), 7);
+        for g in &got[..3] {
+            assert!(g.starts_with("Err(Refused("), "{g}");
+        }
+        assert_eq!(
+            got[3],
+            format!("{:?}", Ok::<_, HostError>(vec![0x0Fu8; 16]))
+        );
+        assert_eq!(
+            got[4..],
+            ["Ok(7)", "Ok(12)", "Err(Status(\"EXT_HANDLE_INVALID\"))"]
+        );
+        let calls = of_type(&sent, FrameType::HostCall);
+        assert_eq!(calls.len(), 4, "the refused calls were never sent");
+        for (i, name) in ["begin-output", "write-output", "finish-output"]
+            .iter()
+            .enumerate()
+        {
+            let path = format!(
+                "{}/../../schemas/rpc/fixtures/ext-worker/messages.v1/host-call-{name}.hex",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let golden = hex_fixture(&std::fs::read_to_string(path).unwrap());
+            assert_eq!(calls[i].1, golden, "{name}");
+        }
+        assert_eq!(
+            begin_output(&GOLDEN_JOB, &[0xD8; 16], b"k", ""),
+            Err(HostError::NoInvocation)
+        );
     }
 }

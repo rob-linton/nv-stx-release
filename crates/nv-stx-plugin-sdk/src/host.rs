@@ -177,7 +177,7 @@ impl fmt::Debug for SourceHandle {
 /// the host when the event is delivered as a job, through [`CommittedEvent::job`](crate::CommittedEvent::job). It means
 /// something only during the invocation that received it; an author cannot build one.
 ///
-/// [DESIGN] interim: the M1 subset of SEAM-16 §3.13's `JobContext` (heartbeat and checkpoint only).
+/// [DESIGN] interim: the M1 subset of SEAM-16 §3.13's `JobContext` (heartbeat, checkpoint and one derived output).
 #[derive(Clone, PartialEq, Eq)]
 pub struct JobHandle(Vec<u8>);
 
@@ -206,11 +206,63 @@ impl JobHandle {
     pub fn checkpoint(&self, progress: &[u8]) -> Result<(), HostError> {
         rt::checkpoint(&self.0, progress).map_err(HostError::from_rt)
     }
+
+    /// (S3.2 output methods, capability `derived.create`) Opens this job invocation's one derived output at `key`
+    /// (under `.nvstx-derived/`, never the source object's own key) with `content_type` (at most 256 printable ASCII
+    /// bytes; empty for none), under the destination grant the host names (method 0x0003). `Err` with code
+    /// `EXT_CAPABILITY_DENIED` for any other grant (nothing is opened), `EXT_UNSUPPORTED` when the host publishes no
+    /// derived output, `EXT_WORKER_RESOURCE_EXCEEDED` for a second output in the invocation; otherwise as
+    /// [`Self::heartbeat`].
+    ///
+    /// [DESIGN] interim: one output per invocation; the host publishes it after the handler returns (a proposal only,
+    /// SEAM-16 §3.15), and only if the handler succeeded.
+    pub fn begin_output(
+        &self,
+        destination_grant: &[u8; 16],
+        key: &[u8],
+        content_type: &str,
+    ) -> Result<OutputHandle, HostError> {
+        rt::begin_output(&self.0, destination_grant, key, content_type)
+            .map(OutputHandle)
+            .map_err(HostError::from_rt)
+    }
+
+    /// Appends `data` to the open `output` (method 0x0004) and returns the output's length before it. At most
+    /// [`OUTPUT_MAX`] bytes in all: a chunk over it is refused before sending, and the host refuses a total past it
+    /// (`EXT_WORKER_RESOURCE_EXCEEDED`). `EXT_HANDLE_INVALID` for an output that is not open.
+    pub fn write_output(&self, output: &OutputHandle, data: &[u8]) -> Result<u64, HostError> {
+        rt::write_output(&output.0, data).map_err(HostError::from_rt)
+    }
+
+    /// Closes `output` with the SHA-256 of every byte written and stages it (method 0x0005); returns its length. The
+    /// output closes whatever this answers: `EXT_HOOK_ERROR` for a digest that does not match, and a refusal for a key
+    /// or content type outside the bounds of [`Self::begin_output`].
+    pub fn finish_output(
+        &self,
+        output: &OutputHandle,
+        sha256: &[u8; 32],
+    ) -> Result<u64, HostError> {
+        rt::finish_output(&output.0, sha256).map_err(HostError::from_rt)
+    }
 }
 
 impl fmt::Debug for JobHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("JobHandle(..)")
+    }
+}
+
+/// The largest derived output: 1 MiB (S3.2 output methods).
+pub const OUTPUT_MAX: usize = rt::OUTPUT_MAX;
+
+/// The opaque handle of a derived output [`JobHandle::begin_output`] opened (S3.2 output methods). It means something
+/// only during the invocation that opened it; an author cannot build one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutputHandle(Vec<u8>);
+
+impl fmt::Debug for OutputHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OutputHandle(..)")
     }
 }
 
@@ -429,5 +481,34 @@ mod tests {
         let denied = HostError::from_rt(rt::HostError::Status("EXT_CAPABILITY_DENIED".to_owned()));
         assert!(!denied.is_version_mismatch());
         assert_eq!(denied.current_version(), None);
+    }
+
+    /// S3.2 output methods. DENY before sending: a chunk over [`OUTPUT_MAX`] is refused by the SDK even outside a
+    /// handler. Outside a handler every output call is `no_invocation` and sends nothing (the wire half is
+    /// `nv-stx-plugin-sdk-rt`'s `output_calls_are_the_golden_host_calls_and_are_answered`).
+    #[test]
+    fn output_calls_outside_a_handler_send_nothing() {
+        let job = JobHandle::from_wire(&[3; 17]).unwrap();
+        let out = OutputHandle(vec![0x0F; 16]);
+        assert_eq!(
+            job.write_output(&out, &vec![0; OUTPUT_MAX + 1])
+                .map_err(|e| e.code().to_owned()),
+            Err("EXT_WORKER_RESOURCE_EXCEEDED".to_owned())
+        );
+        assert_eq!(
+            job.begin_output(&[0xD8; 16], b".nvstx-derived/a.txt", "text/plain")
+                .map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
+        assert_eq!(
+            job.write_output(&out, b"x")
+                .map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
+        assert_eq!(
+            job.finish_output(&out, &[0; 32])
+                .map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
     }
 }

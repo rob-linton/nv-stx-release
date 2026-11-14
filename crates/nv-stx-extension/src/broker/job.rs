@@ -1,5 +1,6 @@
 //! The job context behind host methods 0x0009 `heartbeat` and 0x0008 `checkpoint` (SEAM-16 §3.12.4 "job context",
-//! §3.18; S3.4 / WP-D2-04 slice 1).
+//! §3.18; S3.4 / WP-D2-04 slice 1), and the derived output a job stages through 0x0003 `begin_output`, 0x0004
+//! `write_output` and 0x0005 `finish_output` (S3.2 output methods).
 //!
 //! A [`JobLease`] is the coordinator's lease of the one job an invocation delivers. The host passes it to
 //! `BrokerSession::notify_job` for that one invocation; the broker then issues the invocation one Job handle and
@@ -7,9 +8,15 @@
 //! job record, which checks the holder, fence and lease on every step (`EXT_LEASE_FENCED` once they no longer match),
 //! so the worker's refusal only mirrors that record: the coordinator still refuses the attempt's `finish` on its own,
 //! whether or not the worker ever called (owner constraint of 12 November 2026). [DESIGN] interim: the M1 subset of
-//! §3.13's `JobContext` (heartbeat and checkpoint, no progress read-back, no dependencies or outputs yet).
+//! §3.13's `JobContext` (heartbeat, checkpoint and one staged output; no progress read-back or dependencies).
+//!
+//! A staged output is a proposal only (SEAM-16 §3.15, INV-EXT-26): the host publishes it through its
+//! `PublicationSink`, which rechecks the destination grant, authority and the job fence in the publication
+//! transaction. The default lease names no grant and stages nothing, so a host that does not publish outputs answers
+//! `begin_output` with `EXT_UNSUPPORTED`, never a fake success.
 
 use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::publication::DerivedOutput;
 
 /// The largest checkpoint (§3.18.1: at most 4 KiB), checked by the broker before the port is asked. Equal to the job
 /// record's `MAX_JOB_PROGRESS_LEN` (SEAM-03), which storage's tests hold it to.
@@ -24,4 +31,19 @@ pub trait JobLease: Send + Sync {
     /// Record `progress` (at most [`MAX_CHECKPOINT`] bytes) as the job's checkpoint, under the lease. Errors as for
     /// [`Self::heartbeat`].
     fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError>;
+
+    /// (S3.2 output methods) The `DestinationGrantId` bytes the host publishes this job's derived output under, or
+    /// `None` when it publishes none (the default). The worker's `begin_output` must name exactly this grant: a worker
+    /// never picks its grant (SEAM-14 INV-AUZ-36).
+    fn output_grant(&self) -> Option<[u8; 16]> {
+        None
+    }
+
+    /// (S3.2 output methods) Stages `out`, already checked by the broker against `DerivedOutput::check`, as this job's
+    /// derived output: a proposal the host publishes after the job's answer (INV-EXT-26). The default stages nothing
+    /// and answers `EXT_UNSUPPORTED`.
+    fn stage_output(&self, out: DerivedOutput) -> Result<(), ExtError> {
+        let _ = out;
+        Err(ExtError::Unsupported)
+    }
 }

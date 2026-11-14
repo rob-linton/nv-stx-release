@@ -2201,6 +2201,52 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
     );
 }
 
+/// S3.2 output methods, `[dev_worker] output_grant` (authz: the destination grant a job worker's outputs publish
+/// under). ALLOW: a 32-hex ID names the DestinationGrant, byte for byte; absent names none (the worker's output calls
+/// answer `EXT_UNSUPPORTED`). DENY (exit 78): an ID that is short, long, upper-case, not hex or all zero refuses the
+/// whole config at `dev_worker.output_grant`, as `[dev_gate] output_grant` does (the same validation).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
+    let d = "5a".repeat(32);
+    let id = "000000000000000000000000000000d8";
+    let mut v = values("dw-grant");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "committed": true,
+        "output_grant": id});
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    let mut want = [0u8; 16];
+    want[15] = 0xd8;
+    assert_eq!(c.output_grant.map(|g| *g.as_bytes()), Some(want));
+    let mut v = values("dw-no-grant");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "committed": true});
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present")
+            .output_grant,
+        None
+    );
+    for bad in [
+        id[1..].to_owned(),
+        format!("{id}00"),
+        id.to_uppercase(),
+        "zz".repeat(16),
+        "0".repeat(32),
+    ] {
+        let mut v = values("dw-grant-bad");
+        v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d,
+            "output_grant": bad});
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_OUTPUT_GRANT_KEY),
+            "{bad} was accepted"
+        );
+    }
+}
+
 /// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
 /// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
 /// whole config (exit 78).

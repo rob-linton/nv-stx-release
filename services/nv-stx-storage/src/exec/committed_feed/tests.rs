@@ -2310,3 +2310,142 @@ mod job_lease {
         assert_eq!(acked(&mem, &c), 0);
     }
 }
+
+/// S3.2 output methods: the worker port's `OutputLease` (authz: the destination grant). ALLOW: with `[dev_worker]
+/// output_grant`, the job's worker sees exactly that grant, its heartbeat and checkpoint reach the feed's lease, its one
+/// staged output is answered after an acknowledged observe (so the feed publishes it through its sink), and a second
+/// staged output is refused. DENY: without a grant the worker sees none, staging is `EXT_UNSUPPORTED` and nothing is
+/// answered; an observe that does not acknowledge answers no output, even one staged; a delivery that is not a job
+/// has no lease to stage through.
+#[cfg(feature = "dev-worker")]
+#[test]
+fn s32_the_worker_port_answers_its_staged_output_under_its_grant_only() {
+    use nv_stx_extension::supervisor::{BindingConfigOffer, ObservedObject, WorkerKey};
+    use nv_stx_extension_api::hooks::HookId;
+    use nv_stx_types::id::DestinationGrantId;
+    const DEV: [u8; 32] = [0xD1; 32];
+    const GRANT: [u8; 16] = [0xD8; 16];
+    fn output() -> DerivedOutput {
+        DerivedOutput {
+            key: b".nvstx-derived/k1.txt".to_vec(),
+            content_type: b"text/plain".to_vec(),
+            body: b"hello".to_vec(),
+        }
+    }
+    /// The feed's lease double: counts what reached it.
+    #[derive(Default)]
+    struct Feed {
+        steps: Mutex<Vec<String>>,
+    }
+    impl JobLease for Feed {
+        fn heartbeat(&self) -> Result<(), ExtError> {
+            self.steps.lock().unwrap().push("heartbeat".to_owned());
+            Ok(())
+        }
+        fn checkpoint(&self, p: &[u8]) -> Result<(), ExtError> {
+            self.steps
+                .lock()
+                .unwrap()
+                .push(format!("checkpoint {}", String::from_utf8_lossy(p)));
+            Ok(())
+        }
+    }
+    /// What the worker saw of its lease: the grant it names and each staging's answer.
+    type Saw = (Option<[u8; 16]>, Vec<Result<(), ExtError>>);
+    /// A worker that heartbeats, checkpoints, stages the output twice and answers `answer`.
+    struct Stager {
+        answer: Result<(), ExtError>,
+        saw: Mutex<Vec<Saw>>,
+    }
+    impl Observe for Stager {
+        fn observe(
+            &self,
+            _: HookId,
+            _: ObservedObject<'_>,
+            _: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            if let Some(l) = lease {
+                l.heartbeat()?;
+                l.checkpoint(b"half")?;
+                let staged = vec![l.stage_output(output()), l.stage_output(output())];
+                self.saw.lock().unwrap().push((l.output_grant(), staged));
+            }
+            self.answer
+        }
+        fn observe_bound(
+            &self,
+            _: &WorkerKey,
+            _: &BindingConfigOffer,
+            hook: HookId,
+            object: ObservedObject<'_>,
+            deadline: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            self.observe(hook, object, deadline, lease)
+        }
+    }
+    let ev = CommittedEvent {
+        operation_id: u128::from_be_bytes([0x21; 16]),
+        bucket: hex(bucket().as_bytes()),
+        key: b"k1".to_vec(),
+        size: 5,
+        content_type: Vec::new(),
+        user_metadata: Vec::new(),
+        generation: [0x31; 16],
+        bucket_id: bucket(),
+        binding: None,
+    };
+    let port = |answer: Result<(), ExtError>, grant: Option<[u8; 16]>| {
+        let w = Arc::new(Stager {
+            answer,
+            saw: Mutex::default(),
+        });
+        let p = WorkerDeliver::new(w.clone(), DEV)
+            .unwrap()
+            .with_output_grant(grant.map(|g| DestinationGrantId::from_bytes(g).unwrap()));
+        (p, w)
+    };
+    // ALLOW: the port's grant, the one output answered, the second refused; the lease steps reach the feed's lease
+    let (p, w) = port(Ok(()), Some(GRANT));
+    let feed = Feed::default();
+    let (d, o, out) = p.deliver_job(&ev, &feed);
+    assert_eq!((d, o), (Delivery::Delivered, ACK));
+    assert!(out == Some(output()), "the staged output is answered");
+    assert_eq!(
+        *w.saw.lock().unwrap(),
+        vec![(
+            Some(GRANT),
+            vec![Ok(()), Err(ExtError::WorkerResourceExceeded)]
+        )]
+    );
+    assert_eq!(
+        *feed.steps.lock().unwrap(),
+        ["heartbeat", "checkpoint half"]
+    );
+    // DENY: no grant: the worker sees none, staging is refused, nothing is answered
+    let (p, w) = port(Ok(()), None);
+    let (d, o, out) = p.deliver_job(&ev, &Feed::default());
+    assert_eq!((d, o), (Delivery::Delivered, ACK));
+    assert!(out.is_none(), "no grant: no output");
+    assert_eq!(
+        *w.saw.lock().unwrap(),
+        vec![(
+            None,
+            vec![Err(ExtError::Unsupported), Err(ExtError::Unsupported)]
+        )]
+    );
+    // DENY: an observe that does not acknowledge answers no output, though one was staged
+    let (p, _) = port(Err(ExtError::HookError), Some(GRANT));
+    let (d, o, out) = p.deliver_job(&ev, &Feed::default());
+    assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+    assert!(out.is_none(), "an unacknowledged job publishes nothing");
+    let (p, _) = port(Err(ExtError::DependencyUnavailable), Some(GRANT));
+    let (d, _, out) = p.deliver_job(&ev, &Feed::default());
+    assert_eq!(d, Delivery::Retry);
+    assert!(out.is_none());
+    // a delivery that is not a job has no lease: nothing staged, nothing answered
+    let (p, w) = port(Ok(()), Some(GRANT));
+    assert_eq!(p.deliver(&ev), (Delivery::Delivered, ACK));
+    assert!(w.saw.lock().unwrap().is_empty());
+}

@@ -637,7 +637,8 @@ pub struct HostCall {
     /// The method's argument message, encoded ([`ReadRangeArgs`] for 0x0001, [`DescribeArgs`] for 0x0002,
     /// [`LogRecord`] for 0x000B `log`,
     /// [`StateGetArgs`] for 0x0006,
-    /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A).
+    /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A, [`HeartbeatArgs`] for 0x0009, [`CheckpointArgs`]
+    /// for 0x0008, [`BeginOutputArgs`] for 0x0003, [`WriteOutputArgs`] for 0x0004, [`FinishOutputArgs`] for 0x0005).
     #[prost(bytes = "vec", tag = "3")]
     pub args: Vec<u8>,
     /// Extensions.
@@ -653,7 +654,8 @@ pub struct HostResult {
     #[prost(string, tag = "1")]
     pub status: String,
     /// The method's result message, encoded; empty for `log`, for `emit_metric` and with every error status
-    /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007).
+    /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007, [`BeginOutputValue`] for 0x0003,
+    /// [`WriteOutputValue`] for 0x0004, [`FinishOutputValue`] for 0x0005).
     #[prost(bytes = "vec", tag = "2")]
     pub value: Vec<u8>,
     /// Extensions.
@@ -848,6 +850,92 @@ pub struct CheckpointArgs {
     /// The job's progress, at most 4 KiB; it replaces the job's last checkpoint.
     #[prost(bytes = "vec", tag = "2")]
     pub progress: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0003 begin_output`'s args (S3.2; SEAM-16 §3.12.4, capability `derived.create`): at most 2,048 bytes encoded.
+/// [DESIGN] interim: one output per job invocation; the idempotency key is the job's (the host's feed), the content
+/// type stands for the schema, and lineage is the host's, so none of them is a worker argument.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeginOutputArgs {
+    /// The Job `HandleRef` the broker issued in this invocation's `CommittedInput.job_handle`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_handle: Vec<u8>,
+    /// 16 bytes: the SEAM-14 §3.16 `DestinationGrantId` the host names; any other is refused.
+    #[prost(bytes = "vec", tag = "2")]
+    pub destination_grant: Vec<u8>,
+    /// The output's object key, under `.nvstx-derived/`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key: Vec<u8>,
+    /// The output's `Content-Type`, at most 256 printable ASCII bytes; empty for none.
+    #[prost(string, tag = "4")]
+    pub content_type: String,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0003 begin_output`'s value.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeginOutputValue {
+    /// 16 opaque bytes naming the open output, meaningful only in this invocation.
+    #[prost(bytes = "vec", tag = "1")]
+    pub output_handle: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0004 write_output`'s args: the chunk is appended to the open output (a total of at most 1 MiB).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WriteOutputArgs {
+    /// The open output's handle ([`BeginOutputValue::output_handle`]).
+    #[prost(bytes = "vec", tag = "1")]
+    pub output_handle: Vec<u8>,
+    /// The chunk.
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0004 write_output`'s value, the chunk receipt.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WriteOutputValue {
+    /// The output's length before this chunk.
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    /// This chunk's length.
+    #[prost(uint64, tag = "2")]
+    pub length: u64,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0005 finish_output`'s args: at most 128 bytes encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FinishOutputArgs {
+    /// The open output's handle.
+    #[prost(bytes = "vec", tag = "1")]
+    pub output_handle: Vec<u8>,
+    /// 32 bytes: the SHA-256 of every byte written.
+    #[prost(bytes = "vec", tag = "2")]
+    pub sha256: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0005 finish_output`'s value, the staged result (a proposal; the host publishes it, SEAM-16 §3.15).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FinishOutputValue {
+    /// The staged output's length.
+    #[prost(uint64, tag = "1")]
+    pub length: u64,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

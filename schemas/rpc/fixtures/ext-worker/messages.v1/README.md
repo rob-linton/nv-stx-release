@@ -48,6 +48,16 @@ are the object-bytes call of S3.2 (WP-D2-02); the bytes follow the answer as `DA
 last with `END_STREAM`. The worker's mirror encodes the same values to the same bytes, and the broker's reader reads the
 same handle, offset and length from the `args` as prost does.
 
+`host-call-begin-output.hex` (0x0003 `begin_output`, args a `BeginOutputArgs`: the Job `HandleRef` kind 3, slot 0,
+generation 1, session tag 7; the grant sixteen `D8` bytes; key `.nvstx-derived/a.txt`; content type `text/plain`),
+`host-call-write-output.hex` (0x0004 `write_output`, args a `WriteOutputArgs`: output handle sixteen `0F` bytes, data
+`world`) and `host-call-finish-output.hex` (0x0005 `finish_output`, args a `FinishOutputArgs`: the same handle and the
+SHA-256 of `hello, world`, computed with `sha256sum`), with their OK answers `host-result-begin-output.hex` (a
+`BeginOutputValue` carrying that handle), `host-result-write-output.hex` (a `WriteOutputValue`: offset 7, length 5) and
+`host-result-finish-output.hex` (a `FinishOutputValue`: length 12), are the derived-output calls of the S3.2 output
+methods (WP-D2-02). The worker's runtime sends exactly the three `HOST_CALL` bodies for those calls (`nv-stx-plugin-sdk-rt`
+host tests), and the broker's reader reads the same fields from their `args` as prost does.
+
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
 annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
 (`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the

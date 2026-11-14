@@ -496,6 +496,102 @@ fn ct_ext_21_message_golden_fixtures() {
                 assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                 (s, c)
             }
+            // S3.2 output methods: begin_output (the annotated Job HandleRef, grant, key and content type); the worker's
+            // mirror encodes the same values to the same bytes
+            "HostCall" if f.name == "host-call-begin-output.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x0003)
+                );
+                let a = proto::BeginOutputArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!(
+                    a.job_handle,
+                    [3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7]
+                );
+                assert_eq!(a.destination_grant, [0xD8; 16]);
+                assert_eq!(
+                    (a.key.as_slice(), a.content_type.as_str()),
+                    (&b".nvstx-derived/a.txt"[..], "text/plain")
+                );
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::BeginOutputArgs {
+                        job_handle: a.job_handle,
+                        destination_grant: a.destination_grant,
+                        key: a.key,
+                        content_type: a.content_type,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // S3.2 output methods: write_output (the output handle and the chunk)
+            "HostCall" if f.name == "host-call-write-output.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x0004)
+                );
+                let a = proto::WriteOutputArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!(
+                    (a.output_handle.as_slice(), a.data.as_slice()),
+                    (&[0x0F; 16][..], &b"world"[..])
+                );
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::WriteOutputArgs {
+                        output_handle: a.output_handle,
+                        data: a.data,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // S3.2 output methods: finish_output (the output handle and the SHA-256 sha256sum computed of "hello, world")
+            "HostCall" if f.name == "host-call-finish-output.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x0005)
+                );
+                let a = proto::FinishOutputArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!(a.output_handle, [0x0F; 16]);
+                assert_eq!(
+                    a.sha256,
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello, world").as_ref()
+                );
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::FinishOutputArgs {
+                        output_handle: a.output_handle,
+                        sha256: a.sha256,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             // WP-D2-02 slice 3: the host-call pair; the worker's mirror encodes the same values to the same bytes
             "HostCall" => {
                 let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
@@ -613,6 +709,68 @@ fn ct_ext_21_message_golden_fixtures() {
                 assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                 (s, c)
             }
+            // S3.2 output methods: the OK answers of begin_output, write_output and finish_output
+            "HostResult" if f.name == "host-result-begin-output.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::BeginOutputValue::decode(m.value.as_slice()).unwrap();
+                assert_eq!(v.output_handle, [0x0F; 16]);
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::BeginOutputValue {
+                        output_handle: v.output_handle,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            "HostResult" if f.name == "host-result-write-output.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::WriteOutputValue::decode(m.value.as_slice()).unwrap();
+                assert_eq!((v.offset, v.length), (7, 5));
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::WriteOutputValue {
+                        offset: v.offset,
+                        length: v.length,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            "HostResult" if f.name == "host-result-finish-output.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::FinishOutputValue::decode(m.value.as_slice()).unwrap();
+                assert_eq!(v.length, 12);
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::FinishOutputValue {
+                        length: v.length,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             "HostResult" => {
                 let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
                     has_unknown_critical(&m.extensions)
@@ -649,6 +807,7 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     let mut metric_args = 0;
     let mut describe_args = 0;
     let mut read_range_args = 0;
+    let mut output_args = 0;
     for f in &fixtures {
         match f.message.as_str() {
             "Hello" => {
@@ -859,6 +1018,50 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                         assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
                         describe_args += 1;
                     }
+                    // S3.2 output methods: begin_output's handle, grant, key and content type read in place
+                    0x0003 => {
+                        let p = proto::BeginOutputArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_begin_output_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.job_handle, r.destination_grant, r.key, r.content_type),
+                            (
+                                p.job_handle.as_slice(),
+                                p.destination_grant.as_slice(),
+                                p.key.as_slice(),
+                                p.content_type.as_str()
+                            ),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        output_args += 1;
+                    }
+                    // write_output's handle and chunk read in place
+                    0x0004 => {
+                        let p = proto::WriteOutputArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_output_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.output_handle, r.bytes),
+                            (p.output_handle.as_slice(), p.data.as_slice()),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        output_args += 1;
+                    }
+                    // finish_output's handle and digest read in place
+                    0x0005 => {
+                        let p = proto::FinishOutputArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_output_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.output_handle, r.bytes),
+                            (p.output_handle.as_slice(), p.sha256.as_slice()),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        output_args += 1;
+                    }
                     _ => {}
                 }
                 read += 1;
@@ -870,6 +1073,7 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     assert_eq!(metric_args, 1, "the metric-call fixture was read");
     assert_eq!(describe_args, 1, "the describe-call fixture was read");
     assert_eq!(read_range_args, 1, "the read_range-call fixture was read");
+    assert_eq!(output_args, 3, "the three output-call fixtures were read");
     // non-vacuous: the at-cap and over-cap fixtures exist, and every worker-sent fixture was compared
     assert!(read >= 5, "only {read} worker fixtures read");
     assert_eq!(refused, 1, "the over-cap fixture");
