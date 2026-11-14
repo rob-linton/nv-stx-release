@@ -314,7 +314,7 @@ impl Egress for WebhookEgress {
         let fail = |reason: &str| {
             // the grant's identity and the reason only: never the URL, an address or the key (class S3)
             tracing::warn!(
-                target: "nvstx_ext_egress",
+                target: "nv_stx_extension::egress",
                 grant = %grant.log_id(),
                 binding = %self.binding,
                 reason,
@@ -372,7 +372,7 @@ impl Egress for WebhookEgress {
         let _ = stream.flush();
         // SEAM-12 INV-NET-28: a redirect is never followed (also SEAM-16 §3.24); the 3xx is the answer
         tracing::info!(
-            target: "nvstx_ext_egress",
+            target: "nv_stx_extension::egress",
             grant = %grant.log_id(),
             binding = %self.binding,
             webhook_id = %headers.id,
