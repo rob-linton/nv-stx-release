@@ -1063,6 +1063,14 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
             body.data.advise(a);
         }
     }
+    // SEAM-12 INV-NET-32: (CT-NET-37) a wall clock behind the card's own management credential is untrusted; the
+    // management listeners are not ready, and the reason is `clock_untrusted` (SEAM-19 §3.11 `ReasonCode` 5), carried
+    // like the reasons above (`data.ready` stays the data stack's verdict, the one HELLO key 20.2 reports)
+    if host.console.as_ref().is_some_and(|c| c.clock_untrusted()) {
+        body.management.ready = false;
+        let reason = nv_stx_config::readiness::ReasonCode::ClockUntrusted.name();
+        body.data.reasons.push(reason.to_owned());
+    }
     Some(body)
 }
 
