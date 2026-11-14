@@ -885,6 +885,13 @@ fn schema_ids_match_the_generated_registry() {
             nv_stx_metadata::records::multipart::MULTIPART_PART_SCHEMA_ID,
             "MultipartPart",
         ),
+        // S4.7 S1 (SEAM-03 owner's ruling of 14 November 2026, item 1): the NamespaceRoleBinding body
+        // (role-binding.v1.proto), from its code constant
+        ns(
+            0x43,
+            nv_stx_metadata::records::role_binding::NAMESPACE_ROLE_BINDING_SCHEMA_ID,
+            "NamespaceRoleBinding",
+        ),
         // the DestinationGrant body (the document's row since #1803/#1832; the registry regenerated with it)
         ns(
             0x44,
@@ -915,6 +922,14 @@ fn schema_ids_match_the_generated_registry() {
             "JobIdempotencyEntry",
         ),
         ns(0x90, 0x1201, "AuditBatch"),
+        // S4.7 S1: the administrative RoleBinding body (role-binding.v1.proto), from its code constant
+        (
+            "administrative".to_string(),
+            0x06,
+            nv_stx_metadata::records::role_binding::ROLE_BINDING_SCHEMA_ID,
+            1u16,
+            "RoleBinding".to_string(),
+        ),
         // #1284: the deployment-domain GC coordination bodies (deployment-gc.v1.proto)
         dep(0x02, 0x0314, "SafePoint"),
         dep(0x03, 0x0315, "RegistrationEpoch"),
@@ -927,11 +942,13 @@ fn schema_ids_match_the_generated_registry() {
     ids.dedup();
     assert_eq!(ids.len(), listed.len(), "duplicate schema_id");
     // §3.5: an MD body's high byte is 0x03; only the verbatim SEAM-04 bodies (0x20, 0x25) carry 0x04, and only the
-    // verbatim SEAM-18 AuditBatch (0x90) carries 0x12
+    // verbatim SEAM-18 AuditBatch (0x90) carries 0x12, and only the SEAM-14 role bindings (0x06, 0x43) carry 0x0E (the
+    // seam owning the body's logical schema; the SEAM-03 owner nv-stx5's allocation of 14 November 2026)
     for r in &listed {
         let ok = r.2 >> 8 == 0x03
             || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25))
-            || (r.2 >> 8 == 0x12 && r.1 == 0x90);
+            || (r.2 >> 8 == 0x12 && r.1 == 0x90)
+            || (r.2 >> 8 == 0x0E && matches!(r.1, 0x06 | 0x43));
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
 }

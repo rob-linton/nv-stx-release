@@ -2053,6 +2053,58 @@
       }
     },
     {
+      "operation": "namespaces.role_bindings.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/role-bindings",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.role_bindings.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 95,
+      "request_schema": "RoleBindingCreate",
+      "response_schema": "RoleBindingView",
+      "openapi": {
+        "summary": "Grant a principal of the tenant a built-in namespace role on this namespace (S4.7 slice 5; SEAM-14 §3.9 roles namespace.admin and namespace.key-admin; SEAM-03 NamespaceRoleBinding 0x43; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only. The tenant's root alone may call it (403 otherwise); the principal must be Active and homed in the tenant (404 otherwise); a namespace holds at most 255 bindings in its lifetime, revoked ones included (409 MD_BOUND_EXCEEDED). Every grant advances the namespace policy generation. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The binding as recorded: its ID, state active and revision 1" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.role_bindings.revoke",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/role-binding-revocations",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.role_bindings.revoke" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 96,
+      "request_schema": "RoleBindingRevoke",
+      "response_schema": "RoleBindingView",
+      "openapi": {
+        "summary": "Revoke a role binding of this namespace, named in the body (S4.7 slice 5; SEAM-03 NamespaceRoleBinding 0x43). Cluster authority only; the tenant's root alone may call it (403 otherwise); a binding the namespace does not hold is 404. The binding is kept, Revoked, never deleted; revoking a revoked binding changes nothing. Every revoke advances the namespace policy generation. Idempotency-Key is required",
+        "success": { "status": 200, "description": "The binding as recorded: its ID, state revoked and its revision" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
       "operation": "namespaces.backup_policies.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
@@ -2069,7 +2121,7 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 95,
+      "audit_code": 98,
       "request_schema": "BackupPolicyCreate",
       "response_schema": "BackupPolicyCreated",
       "openapi": {
