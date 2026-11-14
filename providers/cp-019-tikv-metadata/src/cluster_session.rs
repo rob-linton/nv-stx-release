@@ -41,7 +41,7 @@ use nv_stx_metadata::records::cluster_session::{
 };
 use nv_stx_types::generation::PrincipalStateGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, TenantId};
-use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::principal::{AuthorityScope, PrincipalHome};
 
 /// What one lookup found: the session, its principal, the principal's home scope (taken from the session row; `None`
 /// is the system scope) and the cluster the caller's verified catalog names.
@@ -271,8 +271,17 @@ pub fn to_cluster_view(r: &ResolvedClusterSession) -> Option<(ResolvedSession, C
         return None;
     };
     let standing = if r.principal.state == PRINCIPAL_ACTIVE {
+        // SEAM-14 INV-AUZ-15: kind and home from this same 0x04 read, never defaulted (nv-stx7's ruling); the row
+        // checks (kind 1..=6, home empty or a 16-byte non-zero tenant) make a miss here unreachable for a decoded row
+        let home = if r.principal.home_tenant_id.is_empty() {
+            PrincipalHome::System
+        } else {
+            PrincipalHome::Tenant(TenantId::from_bytes(id16(&r.principal.home_tenant_id)?).ok()?)
+        };
         Some(ClusterStanding {
             state_generation: PrincipalStateGeneration::new(r.principal.state_generation)?,
+            kind: nv_stx_auth::cluster_session::wire::kind_of(r.principal.kind)?,
+            home,
         })
     } else {
         None

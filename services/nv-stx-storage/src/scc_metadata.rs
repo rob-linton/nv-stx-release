@@ -628,11 +628,14 @@ struct Caller {
     /// SEAM-17 field 9.3, the agent's SEAM-18 `idempotency_digest`: copied into the audit event only, never a
     /// deduplication key or an authority input (nv-stx3's and nv-stx's rulings of 13 November 2026).
     actor_key_digest: Option<[u8; 32]>,
+    /// SEAM-17 field 14: the Principal `0x04` state generation the agent verified the cluster session at; CP-019's
+    /// owner check requires the row to be at exactly this generation (KMS 2e (ii-a2), nv-stx5's ruling D).
+    principal_state_generation: u64,
 }
 
-/// The request's [`Caller`], or `None` when field 4 or 9 is absent or breaks a rule (a principal that is not a SEAM-02
-/// `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
-/// `actor_key_digest` present but not 32 bytes).
+/// The request's [`Caller`], or `None` when field 4, 9 or 14 is absent or breaks a rule (a principal that is not a
+/// SEAM-02 `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
+/// `actor_key_digest` present but not 32 bytes, a principal state generation of 0).
 fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     let principal = request.principal.as_ref()?.to_domain()?.principal;
     let binding = request.idempotency.as_ref()?;
@@ -641,11 +644,16 @@ fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     if !binding.actor_key_digest_ok() {
         return None;
     }
+    // SEAM-14 INV-AUZ-62: 0 is "absent"; without the session's generation the owner check cannot run (ruling D)
+    if request.principal_state_generation == 0 {
+        return None;
+    }
     Some(Caller {
         principal,
         fingerprint,
         digest,
         actor_key_digest: binding.actor_key_digest(),
+        principal_state_generation: request.principal_state_generation,
     })
 }
 
@@ -1077,6 +1085,7 @@ impl ProductHandler {
             committed_unix_ms: crate::exec::audit_s1::wall_ns()
                 .div_euclid(1_000_000)
                 .max(1),
+            principal_state_generation: caller.principal_state_generation,
         };
         let result = self.rt.block_on(
             nv_stx_cp_019_tikv_metadata::namespace_profile::update_namespace_profile(
