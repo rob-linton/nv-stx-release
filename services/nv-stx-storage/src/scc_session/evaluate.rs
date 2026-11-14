@@ -18,8 +18,9 @@
 //! - **Decision.** On what storage read, never on what the agent asserts: no NsPolicy stripe 0 (no such namespace under
 //!   the tenant) or no subject row under the tenant or the system home is `CONCEALED`; a subject not `Active` at the
 //!   request's `state_generation` is `STALE`; otherwise SEAM-14's
-//!   [`effective_permission`](nv_stx_auth::rbac::effective_permission) over the subject's own `Active` bindings on
-//!   `[tenant, namespace]`, using the registered role table as it is. A time-limited binding counts only on
+//!   [`evaluate_permits`](nv_stx_auth::rbac::evaluate_permits) (`effective_permission` at assurance 1; a step-up is
+//!   never an allow) over the subject's own `Active` bindings on `[tenant, namespace]`, using the registered role table
+//!   as it is. A time-limited binding counts only on
 //!   storage's qualified time, and only when it grants at both ends of the reading; with no qualified time and no
 //!   timeless grant, a time-limited binding makes the answer `UNAVAILABLE`. `Allow` is `ALLOW` at the stripe's
 //!   generation; anything else is `CONCEALED`, its reason in the trace only.
@@ -29,10 +30,7 @@ use std::time::Duration;
 
 use nv_stx_auth::authz_evaluate::{self, Answer, EvaluateRequest, Unavailable};
 use nv_stx_auth::cluster_session::wire;
-use nv_stx_auth::rbac::{
-    AuthzTarget, Condition, HeldBinding, Permission, PrincipalView, ResourceScope,
-    effective_permission,
-};
+use nv_stx_auth::rbac::{AuthzTarget, Condition, HeldBinding, ResourceScope, evaluate_permits};
 use nv_stx_cp_019_tikv_metadata::namespace_authz::{NamespaceAuthzFacts, read_namespace_authz};
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::MetadataScope;
@@ -229,14 +227,6 @@ fn decide_on(
         tracing::debug!(outcome = "stale", "SCC evaluate");
         return Answer::Stale;
     }
-    let view = PrincipalView {
-        id: rq.principal,
-        home: *home,
-        active: true,
-        // the evaluate request carries no assurance: the floor, so an action above it is never allowed here
-        assurance: 1,
-        active_tenant_root_of: None,
-    };
     let target = AuthzTarget {
         action: rq.action.clone(),
         tenant: rq.tenant,
@@ -250,11 +240,10 @@ fn decide_on(
         .collect();
     let (timeless, timed): (Vec<HeldBinding>, Vec<HeldBinding>) =
         held.into_iter().partition(|h| !time_limited(h));
+    // the evaluate request carries no assurance: rbac decides at EVALUATE_ASSURANCE (1), so an action above it is never
+    // allowed here, and only its Allow counts (nv-stx7's condition 3)
     let allows = |bindings: &[HeldBinding], at_ns: u64| {
-        matches!(
-            effective_permission(&view, &target, bindings, at_ns),
-            Permission::Allow(_)
-        )
+        evaluate_permits(rq.principal, *home, &target, bindings, at_ns)
     };
     // SEAM-14 OD-AUZ-05: a timeless grant needs no clock
     let granted = if allows(&timeless, 0) {
