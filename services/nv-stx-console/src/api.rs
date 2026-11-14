@@ -963,6 +963,7 @@ async fn route<S: AsyncRead + Unpin>(
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
+    let dev_deployment = dev::deployment_path(&head.target);
     let grant_rest = head
         .target
         .strip_prefix(grants::ENROLLMENT_GRANTS_PATH)
@@ -1218,6 +1219,17 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", _) if dev_card_read.is_some() => match dev_card_read {
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/deployments routes (SEAM-17 §3.18.5; S2.6): a core deployment is an ordinary deployment job, so its
+        // create takes the request's one Idempotency-Key as S/deployment-jobs does
+        (method, _) if dev_deployment.is_some() => match (method, dev_deployment) {
+            ("POST", Some(dev::DeploymentPath::Collection(ds))) => match packages::one_key(&head) {
+                Ok(key) => dev::create_deployment(ds, key, &body, &session, console).await,
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", Some(dev::DeploymentPath::Collection(ds))) => dev::deployments(ds, console),
+            ("GET", Some(dev::DeploymentPath::Item(ds, dj))) => dev::deployment(ds, dj, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         // the D/core-bootstraps routes (SEAM-23 §3.20 "Bootstrap record")
         (method, _) if dev_core_bootstrap.is_some() => match (method, dev_core_bootstrap) {

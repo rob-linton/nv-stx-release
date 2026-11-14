@@ -461,6 +461,7 @@ mod channel;
 mod custody;
 mod desired;
 mod dev;
+mod dev_deployments;
 mod dev_openapi;
 mod enroll;
 mod grants;

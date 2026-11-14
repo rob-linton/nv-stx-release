@@ -1109,6 +1109,12 @@ pub(crate) struct DeploymentJob {
     /// The same for `target_warnings`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) target_warnings_total: u64,
+    /// The PDK development session (`ds_…`) whose `D/deployments` created the job (S2.6, WP-D1-06 task 6), or absent
+    /// for a job created through `S/deployment-jobs` or a profile deployment. Only that session's `D/deployments` list
+    /// and item show the job. Left out of the JSON while absent, so a record written before the field decodes and
+    /// re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dev_session: Option<String>,
 }
 
 /// One eligible target a deployment job could not check for role eligibility at create, and why (RE-3).

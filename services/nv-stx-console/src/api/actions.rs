@@ -256,6 +256,16 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("GET", "/dev/v1/sessions/*/artifacts", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/artifacts", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/artifacts/*", DEV_SESSION, false),
+    // S2.6: D/deployments; the list is a read, the create and the item are not (the create also needs
+    // `console:jobs.run`, checked in its handler as S/deployment-jobs checks it)
+    row("GET", "/dev/v1/sessions/*/deployments", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions/*/deployments", DEV_SESSION, false),
+    row(
+        "GET",
+        "/dev/v1/sessions/*/deployments/*",
+        DEV_SESSION,
+        false,
+    ),
     row("*", "/dev/v1/sessions/*/bundles", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/bundles/*", DEV_SESSION, false),
     row(
@@ -521,6 +531,24 @@ mod tests {
         (
             "GET",
             "/dev/v1/sessions/ds_x/artifacts/sha256:00",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/deployments",
+            DEV_SESSION,
+            true,
+        ),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/deployments",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/deployments/dj_x",
             DEV_SESSION,
             false,
         ),
