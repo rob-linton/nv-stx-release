@@ -1686,3 +1686,440 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
         reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
     }
 }
+
+// ---- EC-PLAIN-CASE: local measurements of the PUTs written plain under `ec_layout` (no assertion on the outcome) ----
+
+/// EC-PLAIN-CASE (local measurement): a pseudo-random body of `len` bytes (xorshift64 from `seed`), so no 16-byte window
+/// of it repeats and a window's count on disk is its copies.
+pub(in crate::exec) fn ec_plain_body(len: usize, seed: u64) -> Vec<u8> {
+    let mut x: u64 = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// EC-PLAIN-CASE (local measurement): a pool of `bed` whose namespace allocation no placement ran for
+/// (`WriteGate::not_placed`), so `write_scopes` leaves it out while it stays open and readable, as a pool at high-water or
+/// not placed for this namespace does. The node still has `bed.pools.len()` pool roots (the start's `parse_layout` bound).
+pub(in crate::exec) fn not_placed_for_writes(bed: &mut Bed, i: usize) {
+    for a in &mut bed.pools[i].allocations {
+        a.gate = Arc::new(placement::WriteGate::not_placed(std::time::Instant::now()));
+    }
+}
+
+/// EC-PLAIN-CASE (local measurement): [`route_wiring`] without its six-pool assertion, the EC plan as the PUT arm builds it
+/// (`exec::ec::plan`, `None` when fewer pools than k + m take the namespace's writes), and the scopes' count.
+pub(in crate::exec) fn route_wiring_any<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    placement: u64,
+) -> (
+    &'a DriveSet<XfsStore>,
+    StoreScope,
+    Option<nv_stx_object_io::pipeline::ec::EcPlan<'a>>,
+    nv_stx_object_io::pipeline::put::StripePlan<'a>,
+    usize,
+) {
+    let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
+    let n = scopes.len();
+    let h = 0;
+    let home = scopes[h].1.clone();
+    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
+        .unwrap()
+        .unwrap();
+    let plan = crate::exec::ec::plan(&setup, &*bed.set, &scopes, h, placement);
+    let stripe = drive_plan(&*bed.set, scopes, h, DEFAULT_STRIPE);
+    (&*bed.set, home, plan, stripe, n)
+}
+
+/// Every byte of every file under `dir`, concatenated.
+fn ec_plain_bytes(dir: &std::path::Path, out: &mut Vec<u8>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            ec_plain_bytes(&p, out);
+        } else {
+            out.extend_from_slice(&std::fs::read(&p).unwrap());
+        }
+    }
+}
+
+/// How often `needle` occurs in `hay`.
+fn ec_plain_count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// A GET's result in one word: `ok`, `mismatch(<n> bytes)` or `err(<code> <variant>, <n> bytes out)`.
+fn ec_plain_get(got: &[u8], e: Option<GetError>, body: &[u8]) -> String {
+    match e {
+        None if got == body => "ok".to_owned(),
+        None => format!("mismatch({} bytes)", got.len()),
+        Some(e) => {
+            let variant = format!("{e:?}");
+            let variant: String = variant.chars().take(60).collect();
+            format!(
+                "err({} {variant}, {} bytes out)",
+                e.into_error().code(),
+                got.len()
+            )
+        }
+    }
+}
+
+/// EC-PLAIN-CASE (local measurement): what the object `key` (`body`) published into `md` is on `bed`, as one line's
+/// fields: coded (a StripeDescriptor 0x25 row and a directory entry naming a stripe), its data and parity records (from
+/// the RecordDirectory rows), the records on each pool (CP-014's own segment scan), the copies of its bytes on disk (the
+/// most occurrences of any of five 16-byte windows of the body, at offsets 0, len/3, len/2, 2len/3 and len-16, in every
+/// file under the pools' roots, each window's count listed: a window that spans a record boundary is not contiguous on
+/// disk and counts 0; a systematic stripe's data members hold the body verbatim too, so 1 is "one copy", with or
+/// without parity), a GET with every pool open, and a GET with the pool holding its first data record lost (left out of
+/// the GET's scopes and open pools, as the S4.12 tests lose a pool).
+pub(in crate::exec) async fn ec_plain_measure(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+) -> String {
+    ec_plain_measure_with(bed, md, key, body, None).await
+}
+
+/// [`ec_plain_measure`]; with `xor`, the records were sealed by [`EcPlainXorSealer`]: the windows are searched as sealed
+/// (each byte XOR `xor`) and the GETs run with [`EcPlainXorOpener`] injected.
+async fn ec_plain_measure_with(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    xor: Option<u8>,
+) -> String {
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    let k = descriptors
+        .first()
+        .map(|d| u32::from(decode_stripe_descriptor(d.as_bytes()).unwrap().k));
+    let coded = !descriptors.is_empty() && entries.iter().any(|e| e.stripe.is_some());
+    let is_parity = |e: &RecordDirectoryEntry| {
+        e.stripe
+            .as_ref()
+            .is_some_and(|s| k.is_some_and(|k| s.member_index >= k))
+    };
+    let parity = entries.iter().filter(|e| is_parity(e)).count();
+    let data = entries.len() - parity;
+    let pool_of = |e: &RecordDirectoryEntry| {
+        e.placements
+            .first()
+            .and_then(|p| bed.pools.iter().position(|d| d.id.as_slice() == p.pool_id))
+    };
+    let data_on: Vec<usize> = entries
+        .iter()
+        .filter(|e| !is_parity(e))
+        .filter_map(pool_of)
+        .collect();
+    let parity_on: Vec<usize> = entries
+        .iter()
+        .filter(|e| is_parity(e))
+        .filter_map(pool_of)
+        .collect();
+    let scanned: Vec<usize> = on_pools(bed).await.iter().map(Vec::len).collect();
+    let mut disk = Vec::new();
+    for r in &bed.roots {
+        ec_plain_bytes(&r.0, &mut disk);
+    }
+    let len = body.len();
+    let windows: Vec<usize> = if len >= 32 {
+        vec![0, len / 3, len / 2, 2 * len / 3, len - 16]
+    } else {
+        vec![0]
+    };
+    let by_window: Vec<usize> = windows
+        .iter()
+        .map(|&o| {
+            let w: Vec<u8> = body[o..(o + 16).min(len)]
+                .iter()
+                .map(|b| b ^ xor.unwrap_or(0))
+                .collect();
+            ec_plain_count(&disk, &w)
+        })
+        .collect();
+    let copies = by_window.iter().copied().max().unwrap_or(0);
+    let rows = || {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let get_of = |lost: Vec<usize>| {
+        let engine = engine(bed, rows());
+        if xor.is_some() {
+            assert!(engine.set_record_opener(Arc::new(EcPlainXorOpener)));
+        }
+        async move {
+            read(
+                &engine,
+                &put_req(len as u64, key),
+                None,
+                scopes_without(&bed.pools, &lost),
+            )
+            .await
+        }
+    };
+    let (got, e) = get_of(Vec::new()).await;
+    let get = ec_plain_get(&got, e, body);
+    // the pool of the first data record: member 0, or the plain object's first record
+    let first = entries
+        .iter()
+        .filter(|e| !is_parity(e))
+        .min_by_key(|e| e.stripe.as_ref().map_or(0, |s| s.member_index))
+        .and_then(pool_of);
+    let lost = match first {
+        Some(i) => {
+            let (got, e) = get_of(vec![i]).await;
+            format!("{}(pool {i} lost)", ec_plain_get(&got, e, body))
+        }
+        None => "n/a(no data record)".to_owned(),
+    };
+    format!(
+        "coded={coded} data_records={data} parity_records={parity} pools={scanned:?} copies={copies} get={get} \
+         get_with_pool_lost={lost} copies_by_window={by_window:?} data_on={data_on:?} parity_on={parity_on:?} \
+         descriptors={}",
+        descriptors.len()
+    )
+}
+
+/// EC-PLAIN-CASE (a), at the product's own record size, on the object-io session layer as `route_put` drives it: a
+/// whole-object PUT of 16 MiB + 1 byte (one byte past k x the 4 MiB record size) under `ec_layout = "4+2"` on six
+/// pools. `route_put.rs` asks `exec::ec::limits`, which asks `ec_limits`; on `Err(MultiStripe)` the plan is dropped and
+/// the server's limits kept (`exec/ec.rs:65-69`), then the stripe plan is offered (`route_put.rs:1021`). The route
+/// itself is driven at a scaled record size by `put_tests`' `ec_plain_case_a_route_*` (the admission vectors' stage
+/// token binds [0, 1024), so a 16 MiB body cannot go through the route harness). Measures; asserts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::print_stderr,
+    reason = "the EC-PLAIN-CASE measurement line is this test's output"
+)]
+async fn ec_plain_case_a_full_size_session_multistripe() {
+    const BIG: usize = (16 << 20) + 1;
+    let bed = bed("ecp-a-full");
+    let ctx = ctx();
+    let body = body_of(BIG);
+    let key = b"ecp-a-full";
+    let req = put_req(BIG as u64, key);
+    let why = ec_limits(BIG as u64, 4, &EngineLimits::DEFAULT).map(|_| ());
+    let limits = EngineLimits::DEFAULT;
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
+        .unwrap()
+        .unwrap();
+    let plan_built = crate::exec::ec::plan(&setup, &*bed.set, &scopes, 0, 1).is_some();
+    let mut s = PutSession::begin(
+        &ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+    )
+    .unwrap();
+    // the plan was dropped by `ec::limits`, so `set_ec` is never called; the stripe plan is
+    let striped = s
+        .set_stripe(&ctx, drive_plan(&*bed.set, scopes, 0, DEFAULT_STRIPE))
+        .unwrap();
+    let mut rids = EcIds(Ids(0xA1, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&ctx, &req, &ready).await;
+    let m = ec_plain_measure(&bed, &md, key, &body).await;
+    eprintln!(
+        "EC-PLAIN-CASE (a-full): acked=yes {m} len={BIG} ec_limits={why:?} plan_built={plan_built} \
+         erasure_coded={} striped={striped} layer=object-io-session(as route_put)",
+        ready.ec().is_some()
+    );
+}
+
+/// The XOR key of [`EcPlainXorSealer`].
+const EC_PLAIN_XOR: u8 = 0x5A;
+
+/// A stand-in for CP-011's sealer (object-io's own `XorSealer` test double): XORs the record with [`EC_PLAIN_XOR`] and
+/// writes the suite 0x0202 and the three key TLVs `check_sealed` requires, so the measurement needs no KMS. The decision
+/// under test (`PutSession::set_ec` refuses any session with a sealer, `put_ec.rs:105`) reads only that a sealer is set.
+struct EcPlainXorSealer;
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for EcPlainXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        use nv_stx_format::record::{
+            TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, Tlv,
+        };
+        buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: vec![0x4B; 40],
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            // nonce and tag (28 bytes), reserved bytes zero (SEAM-04 §3.10)
+            value: [vec![0x33; 28], vec![0; 4]].concat(),
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+/// The pools' representation registry for [`EcPlainXorSealer`]'s records: CP-014's raw baseline and encryption 0x0202
+/// v1, as `cp011::Cp011Repr` registers AES-256-GCM v1 in a `provider-cp-011` build's pool stores.
+struct EcPlainSealedRepr;
+
+impl nv_stx_format::record::ReprRegistry for EcPlainSealedRepr {
+    fn accepts(&self, field: nv_stx_format::record::ReprField, code: u16, version: u16) -> bool {
+        BaselineRepr.accepts(field, code, version)
+            || (field == nv_stx_format::record::ReprField::Encryption
+                && code == 0x0202
+                && version == 1)
+    }
+}
+
+/// [`bed`] whose six stores take [`EcPlainSealedRepr`] (a `provider-cp-011` build's pools take sealed records).
+fn ec_plain_sealed_bed(tag: &str) -> Bed {
+    let Bed { roots, set, pools } = bed(tag);
+    drop(set);
+    let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
+    let stores = roots
+        .iter()
+        .zip(&pools)
+        .map(|(r, p)| {
+            let root = std::os::fd::OwnedFd::from(std::fs::File::open(&r.0).unwrap());
+            XfsStore::new(
+                root,
+                XfsStoreConfig {
+                    node: NodeId::from_bytes([8; 16]).unwrap(),
+                    pool_id: p.id,
+                    flush_profile: FlushProfile::XfsBufferedFdatasync,
+                    qualification: Qualification::DevelopmentOnly,
+                    provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+                    record_alignment: 4096,
+                    check_block_size: 4096,
+                    target_size_bytes: 1 << 26,
+                    first_segment_generation: 1,
+                },
+                Arc::clone(&ids) as Arc<dyn SegmentIdSource>,
+                Arc::new(EcPlainSealedRepr),
+            )
+        })
+        .collect();
+    let set = Arc::new(DriveSet::new(stores, DriveConfig::GENERIC).unwrap());
+    for p in &pools {
+        for a in &p.allocations {
+            set.bind_allocation(a.id, p.id).unwrap();
+        }
+    }
+    Bed { roots, set, pools }
+}
+
+/// [`EcPlainXorSealer`]'s opener, injected into the GET engine as storage injects CP-011's.
+struct EcPlainXorOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for EcPlainXorOpener {
+    fn open(
+        &self,
+        _ctx: &nv_stx_types::context::RequestContext,
+        _header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
+        Ok(())
+    }
+}
+
+/// EC-PLAIN-CASE (c), sealed session, on the object-io session layer in `route_put`'s order (`route_put.rs:940-1024` in
+/// a `provider-cp-011` build): the encrypted bucket's sealer is built first, then `ec::limits` cuts the one-stripe body
+/// (10 MiB + 12345 bytes) into k records, the session is begun sealed, `set_ec` is offered the 4+2 plan and
+/// `set_stripe` the stripe plan. The real sealer (`Cp011Sealer`) needs a live KMS (`cp011_e2e`'s nested nv-stx-kms
+/// build), so an XOR sealer and opener stand in ([`EcPlainXorSealer`]). In a build
+/// without `provider-cp-011` (default, generic, dev-gate) the route refuses the PUT before any byte
+/// (`route_put.rs:933-935`, `ERR_FEATURE_NOT_INSTALLED`; `put_tests`' `deny_absent_key_provider_refuses_an_encrypted_bucket_put`).
+/// Measures; asserts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::print_stderr,
+    reason = "the EC-PLAIN-CASE measurement line is this test's output"
+)]
+async fn ec_plain_case_c_sealed_session() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ecp-c-sealed");
+    let enc = ctx_for(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+    );
+    let body = body();
+    let key = b"ecp-c-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
+        .unwrap()
+        .unwrap();
+    let plan = crate::exec::ec::plan(&setup, &*bed.set, &scopes, 0, 1).unwrap();
+    let mut s = match PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+        Box::new(EcPlainXorSealer),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "EC-PLAIN-CASE (c-session): acked=no begin_sealed refused {}",
+                e.code()
+            );
+            return;
+        }
+    };
+    let set_ec = s.set_ec(&enc, plan).map_err(|e| e.code().to_string());
+    let striped = s
+        .set_stripe(&enc, drive_plan(&*bed.set, scopes, 0, DEFAULT_STRIPE))
+        .map_err(|e| e.code().to_string());
+    let mut rids = EcIds(Ids(0xC1, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&enc, &req, &ready).await;
+    let m = ec_plain_measure_with(&bed, &md, key, &body, Some(EC_PLAIN_XOR)).await;
+    eprintln!(
+        "EC-PLAIN-CASE (c-session): acked=yes {m} len={LEN} set_ec={set_ec:?} set_stripe={striped:?} \
+         erasure_coded={} layer=object-io-session(as route_put, XOR stand-in sealer+opener)",
+        ready.ec().is_some()
+    );
+}

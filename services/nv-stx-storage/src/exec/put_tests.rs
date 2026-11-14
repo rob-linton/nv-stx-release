@@ -6705,6 +6705,521 @@ mod bed_rerun {
                 );
             }
 
+            /// EC-PLAIN-CASE (local measurement): [`captured_log`] at DEBUG, keeping only the PUT arm's "written plain
+            /// under the EC layout" lines (`exec/ec.rs`, `put_ec.rs`'s `plain`), the product's own record of its decision.
+            fn ec_plain_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+                #[derive(Clone, Default)]
+                struct Log(Arc<Mutex<Vec<u8>>>);
+                impl std::io::Write for Log {
+                    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().unwrap().extend_from_slice(b);
+                        Ok(b.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let log = Log::default();
+                let w = log.clone();
+                let sub = tracing_subscriber::fmt()
+                    .with_writer(move || w.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish();
+                let out = tracing::subscriber::with_default(sub, f);
+                let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+                let plain: Vec<String> = text
+                    .lines()
+                    .filter(|l| l.contains("written plain") || l.contains("EC plan"))
+                    .map(|l| {
+                        l.split_once("exec::")
+                            .or_else(|| l.split_once("nv_stx_object_io::"))
+                            .map_or(l, |(_, r)| r)
+                            .to_owned()
+                    })
+                    .collect();
+                (out, plain.join(" | "))
+            }
+
+            /// EC-PLAIN-CASE (local measurement): a 1000-byte PutObject (the admission vectors' stage token binds
+            /// [0, 1024)) through the REAL `route_put_with` at the default one-sync start, set up as
+            /// `s412_m1_a_coded_put_under_the_default_one_sync_start_is_stored_as_k_plus_m` sets it up (bucket
+            /// unversioned and Active, REAL publication `Outbox`), with `limits`, wired by `wire`. Its background
+            /// publication, if any, is waited for. The answer, the metadata store, the plain-decision log lines and the
+            /// answer path.
+            #[allow(
+                clippy::type_complexity,
+                reason = "the measurement's outputs, one each"
+            )]
+            fn ec_plain_route_put<'w, St: EncodedStore>(
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                limits: EngineLimits,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+            ) -> (
+                Result<px::Completed, PutFailure>,
+                Arc<Outbox>,
+                String,
+                String,
+            ) {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::tests::bed_view;
+
+                let len = body.len();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body)
+                    .as_ref()
+                    .to_vec();
+                let bucket: BucketId = tid(BUCKET);
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                {
+                    let key = bucket_key.encode_in(&ns(A)).unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    policy.insert(key, value);
+                }
+                let md = Arc::new(Outbox::default());
+                {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let mut p = permit(len as u64, sha, vec![0x3D; 16], Vec::new());
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(body, crc32c(body)),
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: len as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let (r, log) = ec_plain_log(|| {
+                    serve_bench_wired(
+                        &mut s,
+                        &*md,
+                        Some(b),
+                        rt,
+                        limits,
+                        policy,
+                        |t| t.declared_len = Some(len as u64),
+                        wire,
+                    )
+                });
+                let waited = r.is_ok() && ack.wait_bucket(bucket, READ_BARRIER);
+                let path = format!(
+                    "published={} background(published,failed)={:?} early_fallbacks={} barrier_waited={waited}",
+                    md.outcomes.lock().unwrap().len(),
+                    ack.counts(),
+                    ack.fallbacks()
+                );
+                (r, md, log, path)
+            }
+
+            /// `acked=yes` or `acked=no(<status> <code>)`.
+            fn ec_plain_acked(r: &Result<px::Completed, PutFailure>) -> String {
+                match r {
+                    Ok(_) => "yes".to_owned(),
+                    Err(f) => format!("no({:?} {})", f.status, f.error.code()),
+                }
+            }
+
+            /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`route_put.rs:960`, `exec::ec::limits`
+            /// -> `ec_limits`) on six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, EC plan built),
+            /// at a scaled record size: a 1000-byte body with `record_size = 200`, so `ceil(1000 / 4) = 250 > 200`, the
+            /// same `MultiStripe` test as 16 MiB + 1 at the 4 MiB default (the full-size shape is `ec_tests`'
+            /// `ec_plain_case_a_full_size_session_multistripe`). Measures; asserts nothing about plain or coded.
+            #[test]
+            #[allow(
+                clippy::print_stderr,
+                reason = "the EC-PLAIN-CASE measurement line is this test's output"
+            )]
+            fn ec_plain_case_a_route_multistripe() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
+                let bed = six_pools("ecp-a-route");
+                let mut plan_built = false;
+                let (r, md, log, path) = ec_plain_route_put(
+                    &rt,
+                    &body,
+                    EngineLimits {
+                        record_size: 200,
+                        ..RECORD_PATH
+                    },
+                    |a| {
+                        let (store, scope, ec, stripe) =
+                            route_wiring(&bed, &a.ctx, a.placement, true);
+                        plan_built = ec.is_some();
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    },
+                );
+                let acked = ec_plain_acked(&r);
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                eprintln!(
+                    "EC-PLAIN-CASE (a): acked={acked} {m} len=1000 record_size=200 plan_built={plan_built} {path} \
+                     layer=storage-route_put_with log=[{log}]"
+                );
+            }
+
+            /// EC-PLAIN-CASE control (the measurement's own oracle check): the same route, wiring and measurement as
+            /// (a) and (d) on six pools that all take the writes, at the record path, with the 1000-byte body
+            /// `s412_m1` asserts is coded 4+2. The line must read coded with 4 data and 2 parity records, one per pool,
+            /// and a GET with a pool lost that succeeds; if it does not, the measurement is wrong, not the cases.
+            #[test]
+            #[allow(
+                clippy::print_stderr,
+                reason = "the EC-PLAIN-CASE measurement line is this test's output"
+            )]
+            fn ec_plain_case_control_route_coded() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00C0);
+                let bed = six_pools("ecp-control");
+                let (r, md, log, path) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe) = route_wiring(&bed, &a.ctx, a.placement, true);
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                let acked = ec_plain_acked(&r);
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                eprintln!(
+                    "EC-PLAIN-CASE (control): acked={acked} {m} len=1000 {path} layer=storage-route_put_with log=[{log}]"
+                );
+            }
+
+            /// EC-PLAIN-CASE (d) plan None, through the REAL `route_put_with` on six real CP-014 pools (so the start's
+            /// `parse_layout` accepts 4+2: six pool roots) of which pool 5's allocation of the namespace has no valid
+            /// placement (`WriteGate::not_placed`, as a pool at high-water or not placed for it): `write_scopes` gives
+            /// five, and `exec::ec::plan` (`exec/ec.rs:24-31`) answers `None`. A 1000-byte body at the record path, the
+            /// same body `s412_m1` codes 4+2 on six. Measures; asserts nothing about plain or coded.
+            #[test]
+            #[allow(
+                clippy::print_stderr,
+                reason = "the EC-PLAIN-CASE measurement line is this test's output"
+            )]
+            fn ec_plain_case_d_route_five_write_pools() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, not_placed_for_writes,
+                    route_wiring_any,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00D1);
+                let mut bed = six_pools("ecp-d-route");
+                not_placed_for_writes(&mut bed, 5);
+                let mut wiring = String::new();
+                let (r, md, log, path) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe, n) = route_wiring_any(&bed, &a.ctx, a.placement);
+                    wiring = format!(
+                        "write_pools={n} placement={} plan_built={}",
+                        a.placement,
+                        ec.is_some()
+                    );
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                let acked = ec_plain_acked(&r);
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                eprintln!(
+                    "EC-PLAIN-CASE (d): acked={acked} {m} len=1000 {wiring} {path} layer=storage-route_put_with \
+                     log=[{log}]"
+                );
+            }
+
+            /// EC-PLAIN-CASE (b) NotWholeObject, through the REAL `route_put_with` (`exec/ec.rs:62`): an UploadPart of
+            /// 1000 bytes (the body `s412_m1` codes 4+2 as a PutObject) at the record path, on six real CP-014 pools
+            /// with the PUT arm's own wiring (`route_wiring`, EC plan and stripe plan built, as serve.rs builds them for
+            /// PUT and UploadPart alike), set up and committed two-sync as `c7_*` drives a part (REAL `MdPublisher` over
+            /// the in-memory store); then CompleteMultipartUpload over that one part (`complete_upload`) and the object
+            /// measured. Measures; asserts nothing about plain or coded.
+            #[test]
+            #[allow(
+                clippy::print_stderr,
+                reason = "the EC-PLAIN-CASE measurement line is this test's output"
+            )]
+            fn ec_plain_case_b_route_upload_part() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::multipart::UploadState;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::multipart::{
+                    CompleteAudit, CompleteRequest, ListedPart, UploadRequest, complete_upload,
+                    create_upload,
+                };
+
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 1000;
+                let body = ec_plain_body(LEN, 0xA11C_E5ED_0000_00B1);
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                {
+                    let k = bucket_key.encode_in(&ns(A)).unwrap();
+                    let v = encode_owned(&ns(A), &k, &record).unwrap();
+                    policy.insert(k, v);
+                }
+                bed_view::with_upload(&mut policy, UploadState::Initiated, 0);
+                let mem = Mem::default();
+                let c = ctx();
+                {
+                    let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                rt.block_on(create_upload(
+                    &mem,
+                    &UploadRequest {
+                        ctx: &c,
+                        bucket,
+                        key: &key,
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                        generation: InternalGenerationId::from_bytes(raw(0x71)).unwrap(),
+                        commit_id: tid(0x72),
+                        now_ns: 1,
+                        placement_generation: 1,
+                        checksum_alg: 0,
+                        handoff_event_id: tid(0x74),
+                        versioning: None,
+                        retention_time: None,
+                    },
+                ))
+                .expect("harness: the upload is Initiated");
+                let bed = six_pools("ecp-b-part");
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(policy, &stand_ins);
+                let mut fx = Fx::from(spec());
+                let g = reserve_write(&mut fx, A, 1);
+                let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
+                let a = admitted(fx.admit(&env, fx.at(1)));
+                let placement = a.placement;
+                let (set, home, ec, stripe) = route_wiring(&bed, &a.ctx, placement, true);
+                let plan_built = ec.is_some();
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(&body, crc32c(&body)),
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: LEN as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = crate::exec::route_put::MdPublisher(
+                    &mem,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    nv_stx_kernel::resources::metering::Metering::Disabled,
+                );
+                let meters = PutMeters::default();
+                let (done, log) = ec_plain_log(|| {
+                    route_put_with(
+                        PutArgs {
+                            session: &fx.s,
+                            admitted: a,
+                            lb: lb_peer(),
+                            lb_admission: lb_service().admission,
+                            reads: &reads,
+                            store: set,
+                            scope: home,
+                            reclaim: None,
+                            stripe: Some(stripe),
+                            ec,
+                            publisher: &publisher,
+                            rt: rt.handle(),
+                            keys: &KeyProviderHandle::Absent,
+                            meters: &meters,
+                            live: None,
+                            limits: RECORD_PATH,
+                            quota_ceilings: &QuotaCeilingCache::default(),
+                            bench: None,
+                            stamp: crate::stamp::tests::ANY,
+                            early_windows: 0,
+                            pre_publish: None,
+                            put_inspect: None,
+                            part_ready: None,
+                            put_zero_copy: false,
+                        },
+                        &mut s,
+                        Seq(0xC1),
+                    )
+                });
+                let acked = ec_plain_acked(&done);
+                let staged = done
+                    .ok()
+                    .and_then(|d| match d.outcome.and_then(|o| o.kind) {
+                        Some(px::outcome::Kind::PartStaged(staged)) => Some(staged),
+                        _ => None,
+                    });
+                let Some(staged) = staged else {
+                    eprintln!(
+                        "EC-PLAIN-CASE (b): acked={acked} (no PartStaged) plan_built={plan_built} log=[{log}]"
+                    );
+                    return;
+                };
+                let parts = [ListedPart {
+                    part_number: 2,
+                    etag: &staged.etag,
+                    checksum_alg: 0,
+                    checksum: &[],
+                }];
+                let completed = rt.block_on(complete_upload(
+                    &mem,
+                    &CompleteRequest {
+                        ctx: &c,
+                        bucket,
+                        key: &key,
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                        generation: InternalGenerationId::from_bytes(raw(0x75)).unwrap(),
+                        commit_id: tid(0x76),
+                        manifest_id: tid(0x77),
+                        parts: &parts,
+                        committed_at_ns: 2,
+                        placement_generation: 1,
+                        handoff_event_id: tid(0x78),
+                        committed_event_id: None,
+                        audit: CompleteAudit {
+                            audit_event_id: tid(0x79),
+                            outbox_event_id: tid(0x7A),
+                        },
+                        metadata: None,
+                        gated: None,
+                        gate: None,
+                        release: None,
+                        versioning: None,
+                        retention_time: None,
+                    },
+                ));
+                let completed = completed
+                    .map(|o| o.logical_length)
+                    .map_err(|e| format!("{e:?}"));
+                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
+                eprintln!(
+                    "EC-PLAIN-CASE (b): acked={acked}(PartStaged) {m} len={LEN} placement={placement} \
+                     plan_built={plan_built} complete={completed:?} layer=storage-route_put_with(UploadPart)+complete_upload \
+                     log=[{log}]"
+                );
+            }
+
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
             /// of 40 records (16-byte records, a 640-byte body in the admission vectors' range) through the REAL
             /// `route_put_with` and the REAL publication port (`MdPublisher` over the in-memory store) is held as a
