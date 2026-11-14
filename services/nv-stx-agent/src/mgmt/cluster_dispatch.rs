@@ -105,7 +105,7 @@ pub(crate) trait RouteHandler: Send + Sync {
 /// `0x0101` alone for every other dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing
 /// is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
-    // SEAM-16 INV-EXT-80 (the B3a plan item 2): the repository read exists only for CP-005's open verify
+    // SEAM-16 INV-EXT-80: the repository read exists only for CP-005's open verify (the B3a plan item 2)
     if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
         &[
             dispatch::METHOD_METADATA_DISPATCH,
@@ -328,7 +328,7 @@ impl ClusterDispatch {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         };
         let instance = instance_of(role).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
-        // SEAM-14 §3.8 check 6 (nv-stx7's R6): a restricted session's restriction never admits a product dispatch (the
+        // nv-stx7's R6 (SEAM-14 §3.8 check 6): a restricted session's restriction never admits a product dispatch (the
         // session check already refuses a restricted cluster row; this holds it on the dispatch path too)
         if session.restriction != Restriction::None {
             tracing::info!("cluster dispatch: a restricted session on a product route; refused");

@@ -131,7 +131,7 @@ fn get_input(request: &DispatchRequest) -> Result<GetInput, ErrorCode> {
     let body: GetBody = serde_json::from_slice(&request.body).map_err(|_| bad)?;
     let dest_id = hex16(&body.dest_id).ok_or(bad)?;
     let repository = RepositoryId::parse_text(&body.repository_id).map_err(|_| bad)?;
-    // SEAM-24 §3.10.1: only a key of the repository table, never a path the caller composes
+    // (SEAM-24 §3.10.1) only a key of the repository table, never a path the caller composes
     // and never a segment a path would read as navigation (the S3 key is opaque, but no such key is the table's)
     if body.key.len() > dispatch::REPOSITORY_GET_MAX_KEY_BYTES
         || !body.key.bytes().all(|c| c.is_ascii_graphic() && c != b'\\')
@@ -226,7 +226,7 @@ fn loopback_target(
     key: &str,
 ) -> Option<(BucketName, ObjectKey, String)> {
     let profile = nv_stx_backup::destination_codec::decode(&dest.backup_profile).ok()?;
-    // SEAM-24 §3.9.1: a loopback only (this route runs only in development)
+    // a loopback only, this route runs only in development (SEAM-24 §3.9.1)
     if profile.kind != DestinationKind::DevelopmentLoopback || profile.check(true).is_err() {
         return None;
     }

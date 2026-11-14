@@ -40,9 +40,9 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
-// SEAM-16 §3.8, §3.24: an outbound connector destination, Destination 0x0E (S4.18 B3a; pilot schema 0x0336).
+// An outbound connector destination, Destination 0x0E (SEAM-16 §3.8, §3.24; S4.18 B3a; pilot schema 0x0336).
 pub mod destination;
-// SEAM-24 §3.5.1: a namespace's backup policy, BackupRecord 0xB0 kind 0x01 (S4.18 B4; pilot schema 0x0338).
+// A namespace's backup policy, BackupRecord 0xB0 kind 0x01 (SEAM-24 §3.5.1; S4.18 B4; pilot schema 0x0338).
 pub mod backup_policy;
 // S3.5 slice 2 (SEAM-16 §3.17): a derived output's lineage record, DerivedArtifact 0x17 (pilot schema 0x0335).
 pub mod derived_artifact;

@@ -358,7 +358,7 @@ pub fn accept_owner_read_decision(
     {
         return Err(AcceptRefusal::GuardNotRead);
     }
-    // SEAM-14 R4: NsPolicy{stripe} (exactly one read), PrincipalMirror(p), TenantMirror, BucketPolicy(b)
+    // nv-stx7's R4 (SEAM-14): NsPolicy{stripe} (exactly one read), PrincipalMirror(p), TenantMirror, BucketPolicy(b)
     let mut ns: Vec<(PolicyGuardKey, NonZeroU64)> = snapshot_guards
         .pairs()
         .filter(|(k, _)| matches!(k, PolicyGuardKey::NsPolicy { .. }))

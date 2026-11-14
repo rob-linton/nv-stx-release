@@ -119,7 +119,7 @@ fn input_of(body: &[u8], development_epoch: u64) -> Result<Input, ErrorCode> {
     if b.destination.kind != KIND_LOOPBACK {
         return Err(bak::BAK_DESTINATION_NOT_QUALIFIED);
     }
-    // SEAM-24 §3.9.1: a development loopback only on a node in development (the agent's own mode, field 13)
+    // a development loopback only on a node in development, the agent's own mode, field 13 (SEAM-24 §3.9.1)
     if development_epoch == 0 {
         return Err(bak::BAK_DESTINATION_NOT_QUALIFIED);
     }

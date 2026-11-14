@@ -1090,7 +1090,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::BakPolicyCreated(m) => {
             common_ok(m.common.as_ref())?;
-            // SEAM-24 §3.19: identifiers only; never a path, secret or credential
+            // SEAM-24 INV-BAK-10: identifiers only (§3.19); never a path, secret or credential
             ensure(id16(&m.policy_id), "details.policy_id")?;
             ensure(m.generation >= 1, "details.generation")?;
             ensure(id16(&m.repository_id), "details.repository_id")?;
@@ -1099,7 +1099,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::BakDestinationGranted(m) => {
             common_ok(m.common.as_ref())?;
-            // SEAM-24 §3.19: the egress grant by its 16-byte id, never grant material
+            // SEAM-24 INV-BAK-10: the egress grant by its 16-byte id (§3.19), never grant material
             ensure(id16(&m.dest_id), "details.dest_id")?;
             ensure(id16(&m.egress_grant), "details.egress_grant")?;
             ensure(

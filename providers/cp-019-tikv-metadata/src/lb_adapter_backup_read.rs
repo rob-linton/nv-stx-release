@@ -209,7 +209,7 @@ where
     F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
 {
     let scope = &ask.scope;
-    // SEAM-03 OD-MD-36 (D2): without the namespace's stand-in nothing is read; never a default view
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
     let Some(stand_in) = stand_ins.namespace_authority(scope) else {
         tracing::warn!("md.broker: backup read: no namespace authority here; refused");
         return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
@@ -223,7 +223,7 @@ where
     let Some(dest) = read_record::<Destination, _>(&mut snap, dest_key).await? else {
         return Ok(None);
     };
-    // SEAM-24 §3.9: the cp-005 provider's E-11 grant only
+    // the cp-005 provider's E-11 grant only (SEAM-24 §3.9)
     if dest.owner_kind != OWNER_PROVIDER
         || dest.owner_provider != BACKUP_PROVIDER
         || dest.purpose != PURPOSE_E11_BACKUP
@@ -280,7 +280,7 @@ where
     }) else {
         return Ok(None);
     };
-    // SEAM-14 R3: a guard the decision needs that cannot be read fails closed, never a guess
+    // nv-stx7's R3 (SEAM-14): a guard the decision needs that cannot be read fails closed, never a guess
     let Some(tenant_mirror) = stand_ins.tenant_mirror(scope) else {
         tracing::warn!("md.broker: backup read: no tenant mirror; refused");
         return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
@@ -323,7 +323,7 @@ where
         guards: guards.clone(),
     };
     let action = ActionId::from_str(ACTION_GET_OBJECT).map_err(|_| code(err::ERR_INTERNAL))?;
-    // SEAM-14 R2: the owner's GetObject on the exact bucket and key, through the namespace's evaluator
+    // nv-stx7's R2 (SEAM-14): the owner's GetObject on the exact bucket and key, through the namespace's evaluator
     let decision = evaluator
         .evaluate(
             &AuthzRequest {
@@ -390,7 +390,7 @@ where
     G: GuardStandIns,
 {
     let scope = &ask.scope;
-    // SEAM-03 OD-MD-36 (D2): without the namespace's stand-in nothing is read; never a default view
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
     if stand_ins.namespace_authority(scope).is_none() {
         tracing::warn!("md.broker: backup policy get: no namespace authority here; refused");
         return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
