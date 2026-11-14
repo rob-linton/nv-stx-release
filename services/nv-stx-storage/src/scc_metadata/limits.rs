@@ -697,7 +697,7 @@ pub(crate) fn sum_tenant(
                 tracing::info!("SCC tenant usage: a namespace is not active; counted unreadable");
                 t.unreadable_namespaces = t.unreadable_namespaces.saturating_add(1);
             }
-            // SEAM-14 INV-AUZ-62 / SEAM-21 condition 3: an owner refusal, and a deadline, dependency or store failure,
+            // SEAM-14 INV-AUZ-62: (and SEAM-21 condition 3) an owner refusal, and a deadline, dependency or store failure,
             // refuse the whole read with that namespace's error, never a partial answer
             Err(code) => return Err(code),
         }
