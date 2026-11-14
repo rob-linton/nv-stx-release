@@ -2,11 +2,13 @@
 //! example target, built off card with the `local-launch` feature, never packaged (SEAM-01 INV-WS-50).
 //!
 //! `gate_overhead m4 --worker EXE [--falsify-worker FIX] [--cpus auto|B,W] [--invocations N] [--warmup W]
-//! [--deadline-ms D] [--scratch DIR] [--context builder|card] [--out FILE]`: starts the worker executable `EXE` (on
+//! [--deadline-ms D] [--scratch DIR] [--context builder|card] [--out FILE] [--out-falsify FILE]`: starts the worker
+//! executable `EXE` (on
 //! the card, the package-API-delivered `m0-sample-validator` from its installed release; off card, its build or the
 //! `seccomp_worker` fixture, which has the same gate) under tier U, and times `W + N` round trips of one `put.admit`
 //! returning `Continue`, each measured around the broker session's `invoke` (the dispatcher's call). A JSON summary
-//! goes to stdout; the raw per-invocation nanoseconds of the measured arm, one per line, to `FILE`.
+//! goes to stdout; the raw per-invocation nanoseconds of the measured arm, one per line, to `FILE`; the falsification
+//! pairs in run order, `base,delayed` per line, to the `--out-falsify` file.
 //!
 //! - **Tier U** (design note §3.2) is `SpawnPlan::local_dev` through `sandbox::local_dev::launch`: the production
 //!   seccomp program, Landlock, rlimits, no-new-privs, fd hygiene and parent death, as the unprivileged development
@@ -23,7 +25,8 @@
 //!   `sched_setaffinity` (the worker inherits the spawning thread's mask, so the thread is on `W` for the launch and
 //!   moves to `B` after it); `auto` takes the first two cores of the allowed set. Both masks are read back from the
 //!   kernel (`sched_getaffinity` of the worker's pid) after the run, and the pinned cores' cpufreq governor,
-//!   `scaling_max_freq` and `scaling_cur_freq` are recorded read-only before and after, never changed.
+//!   `scaling_max_freq` and `scaling_cur_freq` are recorded read-only before and after, never changed, as are their
+//!   cpuidle counters before the run and after each arm.
 //! - **Health and falsification (§5.3):** the no-op-loop self-test runs before and after (±10 %). The falsification
 //!   arm is a second launch, of `FIX` (the `seccomp_worker` fixture: the sample's gate plus a test-only busy-wait of
 //!   `m4-spin-us` microseconds), alternating a 0 µs and a 100 µs request on the same worker; the p50 shift must be
@@ -73,7 +76,8 @@ fn main() -> ExitCode {
 fn usage(e: &str) -> ExitCode {
     eprintln!(
         "gate_overhead: {e}\nusage: gate_overhead m4 --worker EXE [--falsify-worker FIX] [--cpus auto|B,W] \
-         [--invocations N] [--warmup W] [--deadline-ms D] [--scratch DIR] [--context builder|card] [--out FILE]"
+         [--invocations N] [--warmup W] [--deadline-ms D] [--scratch DIR] [--context builder|card] [--out FILE] \
+         [--out-falsify FILE]"
     );
     ExitCode::from(2)
 }
@@ -94,6 +98,7 @@ struct Options {
     scratch: Option<PathBuf>,
     card: bool,
     out: Option<String>,
+    out_falsify: Option<String>,
 }
 
 impl Options {
@@ -110,6 +115,7 @@ impl Options {
             scratch: None,
             card: false,
             out: None,
+            out_falsify: None,
         };
         let mut it = a.iter();
         while let Some(flag) = it.next() {
@@ -124,6 +130,7 @@ impl Options {
                 "--deadline-ms" => o.deadline = Duration::from_millis(n()? as u64),
                 "--scratch" => o.scratch = Some(PathBuf::from(v)),
                 "--out" => o.out = Some(v.clone()),
+                "--out-falsify" => o.out_falsify = Some(v.clone()),
                 "--context" => {
                     o.card = match v.as_str() {
                         "card" => true,
@@ -281,6 +288,51 @@ fn cpufreq(core: usize) -> String {
         read("scaling_max_freq"),
         read("scaling_cur_freq")
     )
+}
+
+/// The core's cpuidle states with their exit latency, entry counts and residency, read-only; `[]` when the host
+/// exposes none (fsp01's card has none). Read before and after each arm, it shows how deep a core idled while an arm
+/// ran: on an x86 builder with C6, the falsification arm's 100 µs waits send both pinned cores into C6, whose wake-up
+/// adds to the shift, so that arm fails the ±20 % test there while the method still separates the arms.
+fn cpuidle(core: usize) -> String {
+    let base = format!("/sys/devices/system/cpu/cpu{core}/cpuidle");
+    let read = |p: String| std::fs::read_to_string(p).map(|s| s.trim().replace(['"', '\\'], ""));
+    let mut states = Vec::new();
+    for i in 0..16 {
+        let Ok(name) = read(format!("{base}/state{i}/name")) else {
+            break;
+        };
+        let num = |f: &str| {
+            read(format!("{base}/state{i}/{f}"))
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map_or("null".to_owned(), |n| n.to_string())
+        };
+        states.push(format!(
+            "{{\"name\":\"{name}\",\"exit_latency_us\":{},\"usage\":{},\"time_us\":{}}}",
+            num("latency"),
+            num("usage"),
+            num("time")
+        ));
+    }
+    format!("{{\"core\":{core},\"states\":[{}]}}", states.join(","))
+}
+
+/// The cpuidle driver and both pinned cores' idle counters, at one point of the run.
+fn idle_snapshot(pin: Option<(usize, usize)>) -> String {
+    match pin {
+        Some((b, w)) => {
+            let driver = std::fs::read_to_string("/sys/devices/system/cpu/cpuidle/current_driver")
+                .map(|s| format!("\"{}\"", s.trim().replace(['"', '\\'], "")))
+                .unwrap_or_else(|_| "null".to_owned());
+            format!(
+                "{{\"driver\":{driver},\"broker\":{},\"worker\":{}}}",
+                cpuidle(b),
+                cpuidle(w)
+            )
+        }
+        None => "null".to_owned(),
+    }
 }
 
 /// Launches `exe` with the worker on `pin.1` and this thread back on `pin.0` afterwards.
@@ -452,6 +504,7 @@ fn run(
         .unwrap_or_default();
     let (pre_ok, pre_a, pre_b) = self_test();
     let clock = clock_pair_ns();
+    let idle_pre = idle_snapshot(pin);
 
     // the worker's parent-death signal follows this thread, which also finishes it
     let mut w = match launch(&o.worker, scratch, pin) {
@@ -484,11 +537,13 @@ fn run(
     let deny_ok = matches!(deny_probe, Ok(GateOutcome::Deny { .. }));
     let worker_cores = affinity(Some(w.pid()));
     let exit = w.finish(Duration::from_secs(2));
+    let idle_mid = idle_snapshot(pin);
 
     let fals = match &o.falsify_worker {
         Some(fix) if failures.is_empty() => Some(falsify(fix, scratch, pin, put_admit, o, clock)),
         _ => None,
     };
+    let idle_post = idle_snapshot(pin);
     let broker_cores = affinity(None);
     let (post_ok, post_a, post_b) = self_test();
     let freq_post: Vec<String> = pin
@@ -560,7 +615,8 @@ fn run(
     let placement = match pin {
         Some((b, w)) => format!(
             "{{\"broker_core\":{b},\"worker_core\":{w},\"broker_mask_read\":[{}],\"worker_mask_read\":[{}],\
-             \"confirmed\":{pinned_ok},\"cpufreq_pre\":[{}],\"cpufreq_post\":[{}]}}",
+             \"confirmed\":{pinned_ok},\"cpufreq_pre\":[{}],\"cpufreq_post\":[{}],\
+             \"cpuidle\":{{\"pre\":{idle_pre},\"after_m4\":{idle_mid},\"after_falsification\":{idle_post}}}}}",
             list(&broker_cores),
             list(&worker_cores),
             freq_pre.join(","),
@@ -597,6 +653,17 @@ fn run(
             .join(","),
     );
     println!("{j}");
+    // the falsification pairs in run order, `base,delayed` ns per line
+    if let (Some(path), Some(Ok(f))) = (&o.out_falsify, &fals) {
+        let mut text = String::new();
+        for (x, y) in f.base.samples.iter().zip(&f.delayed.samples) {
+            let _ = writeln!(text, "{x:.0},{y:.0}");
+        }
+        if let Err(e) = std::fs::write(path, text) {
+            eprintln!("gate_overhead: cannot write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(path) = &o.out {
         let mut text = String::new();
         for v in &arm.samples {
