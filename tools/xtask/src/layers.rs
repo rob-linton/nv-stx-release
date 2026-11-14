@@ -8934,9 +8934,12 @@ mod tests {
         );
     }
 
-    /// S1.7 PR-2 (nv-stx ruling of 10 November 2026, condition 4): `InstallationId` 0x0042 is the agent's alone.
-    /// DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and the
-    /// verifier. ALLOW: the agent's row holds it and the agent's generate call passes.
+    /// S1.7 PR-2, as amended (nv-stx amended ruling of 14 November 2026): `InstallationId` 0x0042 for a SYSTEM
+    /// installation (host journal 0x8032) is minted by nv-stx-agent alone, through `[mint.kinds]`; for a TENANT
+    /// installation (MD 0x07) by the nv-stx-storage kernel alone, through `ids::mint` (`STORAGE_PILOT_ISSUED`); no other
+    /// crate mints it. DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and
+    /// the verifier. ALLOW: the agent's row holds it, the agent's generate call passes, and the storage kernel's pilot
+    /// list names it.
     #[test]
     fn ct_ws_23_only_the_agent_mints_installation_ids() {
         let l = layers();
@@ -8967,6 +8970,17 @@ mod tests {
             }
             assert!(mint_call_violations("nv-stx-agent", src, &l).is_empty());
         }
+        // the amended ruling's storage half: the kernel's STORAGE_PILOT_ISSUED list names InstallationKind (0x0042)
+        let ids = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let pilot = ids
+            .split_once("pub const STORAGE_PILOT_ISSUED: &[u16] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .unwrap_or_default();
+        assert!(
+            pilot.contains("<nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE"),
+            "STORAGE_PILOT_ISSUED: {pilot}"
+        );
     }
 
     /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,

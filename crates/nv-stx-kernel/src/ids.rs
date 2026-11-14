@@ -385,6 +385,16 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// SecurityDescriptor `0x41` record's key, which nv-stx-storage mints for a PutFolderSecurity that creates a folder
 /// record (never taken from the request); its §3.2 cell names SEAM-14 without a kernel, and the row naming storage is
 /// owed in the same docs PR.
+///
+/// (S2.7 task 3 slice 1, pilot allocation) And 0x0043 `BindingId`, which nv-stx-storage mints for a plugin-binding
+/// create, inside the CP-019 transaction that writes the `0x80` binding (never taken from the request; a replay answers
+/// the stored ID); its §3.2 cell says EXT, and the row naming the storage kernel is owed in the same docs PR.
+///
+/// (S2.7 task 3 slice 1, nv-stx amended ruling of 14 November 2026) And 0x0042 `InstallationId` for a TENANT installation
+/// (MD `0x07`), which nv-stx-storage alone mints for a tenant plugin-installation create, inside the CP-019 transaction
+/// that writes it (never taken from the request; a replay answers the stored ID). A SYSTEM installation's (host journal
+/// `0x8032`) is nv-stx-agent's alone, through `[mint.kinds]`; nothing infers the class from the ID. The §3.2 row is
+/// owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -394,6 +404,8 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::ReceiptKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::EcGroupKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DescriptorKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::BindingKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -428,6 +440,14 @@ impl IssuedBy<Storage> for nv_stx_types::id::EcGroupKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::DescriptorKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::DescriptorKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::BindingKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::BindingKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -702,7 +722,7 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot) and exactly the eight pilot kinds beyond them
+        // pilot; S2.7 task 3) and exactly the ten pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -712,13 +732,15 @@ mod tests {
             admits::<nv_stx_types::id::ReceiptKind>(),
             admits::<nv_stx_types::id::EcGroupKind>(),
             admits::<nv_stx_types::id::DescriptorKind>(),
+            admits::<nv_stx_types::id::BindingKind>(),
+            admits::<nv_stx_types::id::InstallationKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
         assert_eq!(
             pilot,
             [
-                0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7
+                0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0043, 0x0042
             ]
             .into()
         );
@@ -793,10 +815,18 @@ mod tests {
         let sx = mint::<Storage, nv_stx_types::id::DescriptorKind>(&mut e).unwrap();
         assert_ne!(sx.as_bytes(), &[0u8; 16]);
         assert!(sx.to_text().starts_with("sx_"), "{}", sx.to_text());
+        // S2.7 task 3: a plugin-binding create's BindingId
+        let bd = mint::<Storage, nv_stx_types::id::BindingKind>(&mut e).unwrap();
+        assert_ne!(bd.as_bytes(), &[0u8; 16]);
+        assert!(bd.to_text().starts_with("bd_"), "{}", bd.to_text());
+        // S2.7 task 3: a tenant plugin-installation create's InstallationId (nv-stx amended ruling, 14 November 2026)
+        let inst = mint::<Storage, nv_stx_types::id::InstallationKind>(&mut e).unwrap();
+        assert_ne!(inst.as_bytes(), &[0u8; 16]);
+        assert!(inst.to_text().starts_with("in_"), "{}", inst.to_text());
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
-                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7
+                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7, 0x0043, 0x0042
             ]
         );
     }
