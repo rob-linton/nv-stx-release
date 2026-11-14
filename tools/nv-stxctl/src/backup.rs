@@ -11,12 +11,17 @@
 //! - Any failure is `BAK_REPOSITORY_INTEGRITY` (SEAM-24 §6.1), exit 14 (SEAM-20 §3.26, `integrity_failure`). An anchor
 //!   that is not one ECDSA P-256 SubjectPublicKeyInfo PEM is a usage error, never a pass.
 //!
-//! CP-005's repository verify job (`POST N/backups/{id}/verify`) calls the same [`verify_object`] when it lands.
+//! The checks are `nv_stx_backup::verify::verify_object`, which CP-005's repository verify job calls too.
 
 use std::io::Write;
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
-use nv_stx_backup::container::{self, Container, ContainerError, ObjectKind};
+use nv_stx_backup::container::ObjectKind;
+#[cfg(test)]
+use nv_stx_backup::container::{self, Container, ContainerError};
+#[cfg(test)]
+use nv_stx_backup::verify::P256_SPKI_PREFIX;
+use nv_stx_backup::verify::{Refused, TrailerCrypto, TrustAnchor, Verified};
 use nv_stx_errors::{Effect, NvStxError, bak};
 use rustls::pki_types::SubjectPublicKeyInfoDer;
 use rustls::pki_types::pem::PemObject;
@@ -25,13 +30,6 @@ use crate::remote::{EXIT_INTERNAL, EXIT_USAGE};
 
 pub(crate) const USAGE: &str =
     "usage: nv-stxctl backup verify-object <file> --trust-anchor <spki.pem> [--output json]";
-
-/// The DER prefix of an ECDSA P-256 SubjectPublicKeyInfo (id-ecPublicKey, prime256v1, a 66-byte BIT STRING): the
-/// uncompressed point follows it.
-const P256_SPKI_PREFIX: [u8; 26] = [
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-];
 
 /// Whether `argv` is `backup verify-object …`.
 pub(crate) fn is_backup_verify(argv: &[&str]) -> bool {
@@ -70,6 +68,20 @@ fn parse<'a>(argv: &[&'a str]) -> Result<Args<'a>, String> {
     })
 }
 
+/// The workspace crypto provider (aws-lc-rs) behind [`nv_stx_backup::verify`].
+struct AwsLc;
+
+impl TrailerCrypto for AwsLc {
+    fn sha256(&self, b: &[u8]) -> [u8; 32] {
+        sha256(b)
+    }
+    fn verify_es256(&self, point: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(msg, sig)
+            .is_ok()
+    }
+}
+
 fn sha256(b: &[u8]) -> [u8; 32] {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
     let mut out = [0u8; 32];
@@ -77,11 +89,9 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The operator's trust anchor: one ECDSA P-256 SubjectPublicKeyInfo, as DER and its uncompressed point.
+/// The operator's trust anchor, read from a `PUBLIC KEY` PEM.
 #[derive(Debug)]
-pub(crate) struct Anchor {
-    der: Vec<u8>,
-}
+pub(crate) struct Anchor(TrustAnchor);
 
 impl Anchor {
     /// The anchor from a `PUBLIC KEY` PEM.
@@ -91,84 +101,19 @@ impl Anchor {
     pub(crate) fn from_pem(pem: &[u8]) -> Result<Self, String> {
         let spki = SubjectPublicKeyInfoDer::from_pem_slice(pem)
             .map_err(|_| "the trust anchor is not a PEM PUBLIC KEY".to_owned())?;
-        let der = spki.as_ref().to_vec();
-        if der.len() != P256_SPKI_PREFIX.len() + 65
-            || der[..P256_SPKI_PREFIX.len()] != P256_SPKI_PREFIX
-            || der[P256_SPKI_PREFIX.len()] != 0x04
-        {
-            return Err("the trust anchor is not an ECDSA P-256 public key".to_owned());
-        }
-        Ok(Self { der })
-    }
-
-    fn point(&self) -> &[u8] {
-        &self.der[P256_SPKI_PREFIX.len()..]
+        TrustAnchor::from_spki_der(spki.as_ref())
+            .map(Self)
+            .map_err(|_| "the trust anchor is not an ECDSA P-256 public key".to_owned())
     }
 }
 
-/// What a verified object is.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Verified {
-    kind: ObjectKind,
-    checkpoint_seq: u64,
-    encryption_code: u16,
-    signed: bool,
-    body_len: usize,
-}
-
-/// Why an object did not verify (each is `BAK_REPOSITORY_INTEGRITY`).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Refused {
-    /// The container's digest, CRC or a field rule.
-    Container(ContainerError),
-    /// The trailer names a signer other than the trust anchor.
-    NotTheAnchor,
-    /// The signature does not verify under the trust anchor.
-    BadSignature,
-}
-
-impl core::fmt::Display for Refused {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Container(e) => write!(f, "the object does not decode: {e:?}"),
-            Self::NotTheAnchor => {
-                f.write_str("the object is signed by a key other than the trust anchor")
-            }
-            Self::BadSignature => {
-                f.write_str("the object's signature does not verify under the trust anchor")
-            }
-        }
-    }
-}
-
-/// Verifies one stored repository object against `anchor` (module doc).
+/// Verifies one stored repository object against `anchor`: [`nv_stx_backup::verify::verify_object`], the function
+/// CP-005's verify job calls too.
 ///
 /// # Errors
 /// [`Refused`], the first check that failed.
 pub(crate) fn verify_object(bytes: &[u8], anchor: &Anchor) -> Result<Verified, Refused> {
-    // SEAM-24 INV-BAK-22: digest, CRC and every field rule; a manifest or seal must be signed
-    let c: Container = container::decode(bytes, &sha256).map_err(Refused::Container)?;
-    let signed = match &c.trailer {
-        None => false,
-        Some(t) => {
-            // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted, never a key the object names (§3.14.1)
-            if sha256(&anchor.der) != t.signer_spki_sha256 {
-                return Err(Refused::NotTheAnchor);
-            }
-            let input = container::signing_input(&c.header, &c.body).map_err(Refused::Container)?;
-            UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, anchor.point())
-                .verify(&input, &t.signature)
-                .map_err(|_| Refused::BadSignature)?;
-            true
-        }
-    };
-    Ok(Verified {
-        kind: c.header.kind,
-        checkpoint_seq: c.header.checkpoint_seq,
-        encryption_code: c.header.encryption_code,
-        signed,
-        body_len: c.body.len(),
-    })
+    nv_stx_backup::verify::verify_object(bytes, &anchor.0, &AwsLc)
 }
 
 fn kind_name(k: ObjectKind) -> &'static str {
