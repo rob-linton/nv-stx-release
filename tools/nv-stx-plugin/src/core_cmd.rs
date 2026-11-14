@@ -231,12 +231,6 @@ fn read(path: &Path) -> Result<Vec<u8>, Failure> {
 /// Verifies a core `.nvx`: `Production` with the trust policy (a signed core) or `Development` (any core, for the
 /// channel path, whose card verifies again under its own mode).
 fn verify_core(bytes: &[u8], trust: Option<&TrustPolicy>) -> Result<Verified, Failure> {
-    let mode = match trust {
-        Some(_) => AdmissionMode::Production,
-        None => AdmissionMode::Development {
-            epoch: NonZeroU64::MIN,
-        },
-    };
     // the workstation's wall clock bounds the trust policy's validity window, as the console's precheck uses its own:
     // no SEAM-06 trusted time exists on the PDK host before the card has a core, and nothing here fences or orders
     #[allow(clippy::disallowed_methods)]
@@ -244,6 +238,21 @@ fn verify_core(bytes: &[u8], trust: Option<&TrustPolicy>) -> Result<Verified, Fa
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    verify_core_at(bytes, trust, now)
+}
+
+/// [`verify_core`] at `now` (seconds since the Unix epoch).
+fn verify_core_at(
+    bytes: &[u8],
+    trust: Option<&TrustPolicy>,
+    now: u64,
+) -> Result<Verified, Failure> {
+    let mode = match trust {
+        Some(_) => AdmissionMode::Production,
+        None => AdmissionMode::Development {
+            epoch: NonZeroU64::MIN,
+        },
+    };
     // the console's own target-independent precheck reads the manifest (and refuses a bad signature or layout) before
     // the full check, which needs the declared platform
     let pre = PrecheckPolicy {
@@ -411,9 +420,12 @@ fn install_script(deb: &CheckedCoreDeb, sha_hex: &str) -> String {
     script.replace("@SHA@", sha_hex).replace("@NAME@", name)
 }
 
-/// `nv-stxctl <console flags> --output json <args>`.
+/// `nv-stxctl --authority console <console flags> --output json <args>`. `--authority console` always: without it an
+/// explicit `--endpoint`/`--pin` falls back to node authority and the console verbs are unknown there (a console
+/// profile agrees with it; a node profile is refused by nv-stxctl).
 fn ctl(t: &Tools, args: &[&str]) -> Result<(bool, String, String), Failure> {
-    let mut v = t.console.clone();
+    let mut v = vec!["--authority".to_owned(), "console".to_owned()];
+    v.extend(t.console.iter().cloned());
     v.extend(["--output".to_owned(), "json".to_owned()]);
     v.extend(args.iter().map(|s| (*s).to_owned()));
     run(&t.nv_stxctl, &v, None)

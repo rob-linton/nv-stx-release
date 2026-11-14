@@ -256,16 +256,20 @@ fn update_drives_the_core_upgrade_job_and_reads_the_loaded_digest() {
     let argv = std::fs::read_to_string(d.join("ctl.argv")).unwrap();
     let lines: Vec<&str> = argv.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert!(lines[0].starts_with("--profile pdk --output json console packages upload "));
+    assert!(
+        lines[0].starts_with(
+            "--authority console --profile pdk --output json console packages upload "
+        )
+    );
     assert_eq!(
         lines[1],
         format!(
-            "--profile pdk --output json console deploy {digest} --targets nd_1 --action core_upgrade --wait=60"
+            "--authority console --profile pdk --output json console deploy {digest} --targets nd_1 --action core_upgrade --wait=60"
         )
     );
     assert_eq!(
         lines[2],
-        "--profile pdk --output json console jobs devices dj_7"
+        "--authority console --profile pdk --output json console jobs devices dj_7"
     );
 }
 
@@ -301,4 +305,49 @@ fn the_install_script_carries_only_checked_words() {
     assert!(word("nv-stx-core_0.1.0_arm64.deb", 128, b"._+~-"));
     assert!(!word("a.deb; rm -rf /", 128, b"._+~-"));
     assert!(!word("-x.deb", 128, b"._+~-"));
+}
+
+#[test]
+fn bootstrap_trusts_only_a_core_the_policy_signs() {
+    let policy =
+        TrustPolicy::from_json(&std::fs::read(fixture("policy-fixture.json")).unwrap()).unwrap();
+    // ALLOW: the fixture publisher's signed core verifies under the fixture trust policy, with its signer named
+    // at the fixtures' reference time (2026-11-01T00:00:00Z, tools/fixture-ref/nvx.py), inside the trust timestamp's
+    // validity window
+    let v = verify_core_at(
+        &std::fs::read(fixture("valid-signed-fixture.nvx")).unwrap(),
+        Some(&policy),
+        1_793_491_200,
+    )
+    .unwrap();
+    assert!(!v.signers.is_empty());
+    // DENY: the unsigned development core is refused in production mode, before any SSH or console call
+    let d = scratch("trust");
+    let (ssh, ctl) = (stub(&d, "ssh", "exit 0"), stub(&d, "ctl", "exit 0"));
+    std::fs::write(
+        d.join("tp.json"),
+        std::fs::read(fixture("policy-fixture.json")).unwrap(),
+    )
+    .unwrap();
+    let a = BootstrapArgs {
+        package: fixture("valid-unsigned-development.nvx"),
+        deb: Some(d.join("none.deb")),
+        trust_policy: d.join("tp.json"),
+        host: "card".into(),
+        account: "ubuntu".into(),
+        known_hosts: d.join("known_hosts"),
+        session: "ds_1".into(),
+        tools: Tools {
+            console: Vec::new(),
+            nv_stxctl: ctl,
+            ssh,
+            ssh_keygen: stub(&d, "keygen", "exit 1"),
+        },
+    };
+    let f = run_bootstrap(&a).unwrap_err();
+    assert_eq!(f.effect, Effect::None, "{f}");
+    assert!(
+        !d.join("ssh.argv").exists() && !d.join("ctl.argv").exists(),
+        "nothing reached the card or console"
+    );
 }
