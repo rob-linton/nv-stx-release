@@ -1199,7 +1199,11 @@ impl DevMode {
             .last_mode_batch_key_epoch()
             .map_err(floors_code)?;
         let disabled_at = self.disabled_at_ms();
-        let no_root = std::fs::symlink_metadata(&self.dev_identity).is_err();
+        // L3 of the 1a+1b review: only a root that is not there counts as removed; an unreadable path fails closed
+        let no_root = matches!(
+            std::fs::symlink_metadata(&self.dev_identity),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
         let key_epoch = floors.key_epoch;
         // SEAM-13 INV-ID-19: the admission is the verifier's, for this card at its rotated MK epoch, production
         let fresh_admission = decision
