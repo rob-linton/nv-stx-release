@@ -2374,6 +2374,60 @@ impl Record for crate::records::tenant_record::TenantRecord {
     }
 }
 
+/// (S2.7 task 3) The administrative TenantInstallation family tag (§3.4.6 row `0x07`, tuple `install_id`, tenant scope).
+pub const FAMILY_TENANT_INSTALLATION: u8 = 0x07;
+
+/// (S2.7 task 3; nv-stx5's SEAM-03 ruling of 14 November 2026, item 3) TenantInstallation `0x07` key:
+/// `01 20 01 ‖ tenant ‖ 07 ‖ install_id`. It names no tenant: the tenant is always the verified scope's own (a
+/// `BindingAdmin` scope's, from its grant's chain), never a request's, so another tenant's installation cannot be named
+/// (INV-MD-02). Every other purpose is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantInstallationKey {
+    pub install: nv_stx_types::id::InstallationId,
+}
+
+impl RecordKey for TenantInstallationKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: the tenant comes from the verified scope only, and only the purposes that read or write an
+        // installation build the key
+        let Some(tenant) = scope
+            .tenant
+            .filter(|_| scope.purpose == ScopePurpose::BindingAdmin)
+        else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
+            FAMILY_TENANT_INSTALLATION,
+        )?;
+        k.id(self.install.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::tenant_installation::TenantInstallation {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_TENANT_INSTALLATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::tenant_installation::TENANT_INSTALLATION_SCHEMA_VERSION;
+    type Key = TenantInstallationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-38: (nv-stx5's ruling, item 1) the body names its own install_id, equal to the key's
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let install = nv_stx_types::id::InstallationId::from_bytes(body_id16(&self.install_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("install_id"))?;
+        Ok(Some(TenantInstallationKey { install }))
+    }
+}
+
 /// Only the `ClusterSessionRead` scope (administrative, no tenant or namespace) builds a cluster session key. The
 /// cluster session issuer's own purpose widens this when it lands.
 fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {

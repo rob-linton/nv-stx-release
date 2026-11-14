@@ -224,6 +224,49 @@ fn s27_binding_admin_refuses_every_call_past_its_deadline() {
         .unwrap();
 }
 
+/// nv-stx5's item 3. ALLOW: a point get of an installation of the scope's own tenant, its key built by the codec from
+/// the scope. DENY: another tenant's installation key (written out by hand: `01 20 01 ‖ tenant ‖ 07 ‖ id`), a key with
+/// a trailing byte, a write and a range read of `0x07`, and the key codec under any other purpose.
+#[test]
+fn s27_binding_admin_reads_one_installation_of_its_own_tenant() {
+    use crate::authority::TenantInstallationKey;
+    use crate::records::tenant_installation::TenantInstallation;
+    let s = binding_scope();
+    let mut g = ScopeGate::new(&s).unwrap();
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x42; 16]).unwrap();
+    let own = TenantInstallationKey { install }.encode(&s).unwrap();
+    g.get::<TenantInstallation>(&own).unwrap();
+    let hand = |tenant: [u8; 16]| {
+        let mut k = vec![0x01, 0x20, 0x01];
+        k.extend_from_slice(&tenant);
+        k.push(0x07);
+        k.extend_from_slice(&[0x42; 16]);
+        k
+    };
+    // harness: the hand-written form of the own key is the codec's
+    assert_eq!(hand(*tenant().as_bytes()), own);
+    scope_violation(
+        g.get::<TenantInstallation>(&hand([9; 16])),
+        "another tenant's installation",
+    );
+    let mut longer = own.clone();
+    longer.push(0);
+    scope_violation(g.get::<TenantInstallation>(&longer), "a trailing byte");
+    scope_violation(
+        g.put(&own, &TenantInstallation::default(), Some(None)),
+        "an installation write",
+    );
+    scope_violation(g.scan_of::<TenantInstallation>(), "an installation range");
+    let other = scope(ScopePurpose::BucketAdmin, 2);
+    assert_eq!(
+        TenantInstallationKey { install }
+            .encode(&other)
+            .unwrap_err()
+            .code(),
+        md::MD_SCOPE_VIOLATION
+    );
+}
+
 /// DENY other families: an object version, a job, a namespace profile, and a BindingAdmin scope with no bucket (the
 /// table's grant-test form) names no binding row at all.
 #[test]

@@ -1,0 +1,34 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.6 / SEAM-16 §3.8: the TenantInstallation `0x07` body v1 (S2.7 task 3, the minimal binding path; XO
+// ruling (a) of 14 November 2026; SEAM-16 text by lane nv-stx6, the SEAM-16 owner; S3.6 owner nv-stx3's and SEAM-03
+// owner nv-stx5's rulings of 14 November 2026). Administrative domain, AdminScope Tenant (the tenant is the key header's,
+// never a body field, INV-MD-05), keyed `(install_id:id128)`. `schema_id` 0x0337, `schema_version` 1. Field numbers are
+// never reused; a reserved field present in a stored body is refused, never dropped (R4, canonical form).
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// One tenant installation: an approved software identity and its ceilings only, never a tenant-wide object catalog,
+// processing identity or namespace secret (MVP §6 L490). v1 carries what a binding pins and checks; every other
+// SEAM-16 §3.8 field has a reserved number and arrives append-only (S3.6, WP-D2-06, extends it).
+message TenantInstallation {
+  bytes install_id = 1;              // InstallationId (0x0042), 16 non-zero bytes, equal to the key's (self_key)
+  uint64 generation = 2;             // >= 1
+  bytes release_digest = 3;          // exactly 32 bytes: the pinned admitted release (SEAM-19 artifact digest)
+  bytes schema_digest = 4;           // exactly 32 bytes: the release's configuration schema; all-zero only for a
+                                     // release with no configuration schema (a configless release)
+  repeated uint32 allowed_hooks = 5; // 1..=26 hook codes, strictly increasing, each subscribable in SEAM-16's
+                                     // ext-hook-catalogue.v1.json (never 0x0007)
+  uint32 desired_state = 6;          // 1 Enabled, 2 Disabled
+  uint32 effective_state = 7;        // the CLUSTER summary: 1 Pending, 2 Active (only when every serving node has the
+                                     // release staged; DEV-1 has one node), 6 Disabled; codes as R22's, others refused.
+                                     // S3.6 adds per-node state in its own record and never reinterprets this field
+  uint64 revocation_floor = 8;       // v1 create writes 0; a reader that sees non-zero treats the installation as
+                                     // unusable (binding create refused) until S3.6 defines the check
+  reserved 9 to 16;                  // capability_ceiling, allowed_execution_profiles, allowed_destination_profiles,
+                                     // resource_ceiling, egress_ceiling, namespace_coverage, entitlement_ref,
+                                     // template_config_ref (SEAM-16 §3.8), each a later append
+  // automatic_bucket_activation is never stored: it is the constant false (SEAM-16 §3.8), refused at the route
+}

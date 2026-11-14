@@ -91,6 +91,9 @@ const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x80, Put),
     (0x80, Delete),
 ];
+/// BindingAdmin in the administrative domain (nv-stx5's item 3): TenantInstallation 0x07 point get only (pinned to the
+/// scope tenant's prefix and one install_id by `ScopeGate`).
+const BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x07, Get)];
 
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
@@ -176,9 +179,16 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                     ),
                     (ScopePurpose::BindingAdmin, BINDING_ADMIN_ALLOWS),
                 ] {
-                    let admin_reads = purpose == ScopePurpose::NamespaceProfileAdmin
-                        && domain == DomainClass::Administrative
-                        && NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op));
+                    let admin_reads = domain == DomainClass::Administrative
+                        && match purpose {
+                            ScopePurpose::NamespaceProfileAdmin => {
+                                NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
+                            }
+                            ScopePurpose::BindingAdmin => {
+                                BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
+                            }
+                            _ => false,
+                        };
                     let want = (domain == DomainClass::Namespace && allows.contains(&(family, op)))
                         || admin_reads;
                     assert_eq!(
@@ -206,6 +216,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + NAMESPACE_PROFILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + BINDING_ADMIN_ALLOWS.len()
+            + BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
