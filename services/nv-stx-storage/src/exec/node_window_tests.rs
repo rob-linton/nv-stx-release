@@ -359,17 +359,20 @@ fn s623_a_bucket_the_restart_replay_left_unpublished_stays_listed_with_its_mark_
     assert_eq!(row.mark, HELD_FLOOR);
     assert!(row.holds(&[7; 16], row.s - 1), "every reader of 7 waits");
     assert!(!row.holds(&[8; 16], row.s - 1));
-    // a new listing keeps the held mark
+    // S6.23 (review M1): another bucket's new write is not listed under the held mark (it takes two-sync), and the
+    // row is not rewritten for it
     places.take(bucket(5), 300);
-    assert!(w.ensure_listed(&ns(1), bucket(5), &places));
-    let (row, _) = port.row(&ns(1)).unwrap();
-    assert_eq!((listed(&row), row.mark), (vec![5, 7], HELD_FLOOR));
-    // the heartbeat after 5 published: 5 dropped, 7 and the mark kept
+    assert!(!w.ensure_listed(&ns(1), bucket(5), &places));
     places.finish(bucket(5), 300);
+    assert_eq!(port.row(&ns(1)).unwrap().1, 10, "no row write");
+    // the heartbeat: 7 and the mark kept
     w.finished();
     w.tick(&places, Instant::now() + ROW_HEARTBEAT);
     let (row, _) = port.row(&ns(1)).unwrap();
     assert_eq!((listed(&row), row.mark), (vec![7], HELD_FLOOR));
+    // the held bucket's own writes are still listed (one-sync)
+    places.take(bucket(7), 310);
+    assert!(w.ensure_listed(&ns(1), bucket(7), &places));
     // PRESERVE: nothing held
     let port = crashed();
     let w = NodeWindows::new(node(), std::sync::Arc::clone(&port) as _);
@@ -379,6 +382,66 @@ fn s623_a_bucket_the_restart_replay_left_unpublished_stays_listed_with_its_mark_
     let (row, _) = port.row(&ns(1)).unwrap();
     assert!(row.buckets.is_empty());
     assert!(row.mark > stale.mark);
+}
+
+/// S6.23 (review M1, availability): a held bucket keeps its row's one mark at `HELD_FLOOR`, which holds every bucket the
+/// row lists, so before this slice another bucket of the namespace under steady ingest (always a pending write) stayed
+/// listed and every other node refused it until a restart. Now, once the row holds bucket 7 (a live writer-lock
+/// refusal), a new write of bucket 5 is not listed (it takes two-sync, its place released); 5's earlier write
+/// publishes, the next rewrite drops 5, and node Y serves 5 again while it still refuses 7. The held bucket's own writes
+/// stay one-sync, and another namespace is untouched.
+#[test]
+fn s623_m1_another_bucket_of_a_held_namespace_settles_while_the_held_one_stays_held() {
+    use super::node_window::HELD_FLOOR;
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(7), 200);
+    assert!(w.ensure_listed(&ns(1), bucket(7), &places));
+    places.take(bucket(5), 210);
+    assert!(w.ensure_listed(&ns(1), bucket(5), &places));
+    places.take(bucket(9), 220);
+    assert!(w.ensure_listed(&ns(2), bucket(9), &places));
+    // a writer lock refuses 7's publication: held, then its place released
+    w.hold_refused(bucket(7));
+    places.finish(bucket(7), 200);
+    w.finished();
+    w.tick(&places, Instant::now() + ROW_HEARTBEAT);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![5, 7], HELD_FLOOR));
+    // steady ingest on 5: a new write while 5's earlier one is still pending
+    places.take(bucket(5), 300);
+    let listed_5 = w.ensure_listed(&ns(1), bucket(5), &places);
+    if !listed_5 {
+        // two-sync: `BenchPut::start` releases the place
+        places.finish(bucket(5), 300);
+    }
+    // 5's earlier write publishes; the next rewrite
+    places.finish(bucket(5), 210);
+    w.finished();
+    w.tick(&places, Instant::now() + 2 * ROW_HEARTBEAT);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    let y = NodeWindows::new(
+        NodeId::from_bytes([0x6B; 16]).unwrap(),
+        std::sync::Arc::clone(&port) as _,
+    );
+    y.ready();
+    assert!(
+        y.hold_for(&ns(1), bucket(5), Duration::ZERO, &|_| {}),
+        "Y serves bucket 5 again (row lists {:?}, mark {})",
+        listed(&row),
+        row.mark
+    );
+    assert!(!y.hold_for(&ns(1), bucket(7), Duration::ZERO, &|_| {}));
+    assert!(!listed_5, "5's new write took two-sync");
+    assert_eq!((listed(&row), row.mark), (vec![7], HELD_FLOOR));
+    assert!(w.two_sync_count() >= 1);
+    // the held bucket's own writes stay one-sync
+    places.take(bucket(7), 320);
+    assert!(w.ensure_listed(&ns(1), bucket(7), &places));
+    // another namespace is untouched
+    places.take(bucket(8), 330);
+    assert!(w.ensure_listed(&ns(2), bucket(8), &places));
 }
 
 /// DENY: another process wrote this node's row (a second claimant of the node id): the CAS refuses the write, nothing is
