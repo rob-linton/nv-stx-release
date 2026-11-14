@@ -1940,6 +1940,12 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         if let Some(ec) = &self.ec {
             engine.set_parity_coder(Arc::clone(&ec.coder));
         }
+        // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
+        // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
+        #[cfg(feature = "provider-cp-011")]
+        if matches!(self.keys, KeyProviderHandle::Present(_)) {
+            engine.set_record_opener(Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone())));
+        }
         let _ = self.data.set(DataPath {
             engine,
             drives,

@@ -52,6 +52,7 @@ use nv_stx_object_io::pipeline::publication::{
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
+use nv_stx_object_io::pipeline::seal::RecordSealer;
 use nv_stx_rpc::exec::server::{
     AbandonReason, PermitFailure, PutState, PutStep, Timeouts, WorkerPut,
 };
@@ -770,8 +771,32 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         peer: proto::InstanceRef,
         timeouts: Timeouts,
         limits: &EngineLimits,
+        entropy: E,
+        at: Instant,
+    ) -> Result<Self, PutRefused> {
+        Self::accept_with(
+            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None,
+        )
+    }
+
+    /// [`Self::accept`] with the PUT's record sealer (WP-M0-20 4c slice 2b): `Some` exactly for a whole PUT into an
+    /// encrypted bucket of a `provider-cp-011` build, whose session then seals every record
+    /// (`PutSession::begin_sealed`, never inline); `None` is [`Self::accept`].
+    ///
+    /// # Errors
+    /// As [`Self::accept`]; a sealer for an UploadPart is refused (`ERR_UNSUPPORTED`) before anything is written.
+    #[allow(clippy::too_many_arguments, reason = "the stream's inputs, one each")]
+    pub(crate) fn accept_with(
+        session: &ExecSession,
+        admitted: Admitted,
+        store: &'s St,
+        scope: StoreScope,
+        peer: proto::InstanceRef,
+        timeouts: Timeouts,
+        limits: &EngineLimits,
         mut entropy: E,
         at: Instant,
+        sealer: Option<Box<dyn RecordSealer + 's>>,
     ) -> Result<Self, PutRefused> {
         let (generation, declared_len, part, metadata) = match &admitted.target {
             AdmittedTarget::Put {
@@ -856,10 +881,15 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
         // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
         // it is durable with the publication's commit); a part is always written as records
-        let ingest = if part.is_some() {
-            PutSession::begin(&ctx, store, scope, &req, limits, lease)
-        } else {
-            PutSession::begin_object(&ctx, store, scope, &req, limits, lease)
+        let ingest = match sealer {
+            // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
+            Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+            // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
+            Some(sealer) => {
+                PutSession::begin_sealed(&ctx, store, scope, &req, limits, lease, sealer)
+            }
+            None if part.is_some() => PutSession::begin(&ctx, store, scope, &req, limits, lease),
+            None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
         }
         .map_err(engine)?;
         let local = session.local;
