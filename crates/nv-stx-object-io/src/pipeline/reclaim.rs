@@ -16,6 +16,12 @@
 //! - [`apply_sweep`] (MT5-MT7): for one proposal, locks every row of the segment in one transaction, rechecks each is
 //!   still `Retiring` past the delay, and only then, with the rows locked, asks CP-014 to unlink the segment (CP-014
 //!   ends any lane still writing it and refuses unless the segment holds exactly the named records).
+//! - S4.3 slice 2 (WP-D3-03 task 2, SEAM-04 §3.18): [`plan_pass`] also proposes a mostly-dead segment (more records dead
+//!   than live, every live one relocatable, within byte and row bounds), and [`apply_compaction`] copies its live
+//!   records out and switches their rows in one transaction. The source's copies are then *moved* (their rows name the
+//!   copy), and the sweep reclaims the source once each has been seen moved for the grace. Residuals: a segment whose
+//!   first live record is not relocatable (an erasure-coded member, or more than one placement) is not compacted; nor
+//!   is one under a placement that refuses writes (the relocate scope needs the allocation's write verdict).
 //!
 //! Residuals (WP-D0-13 task 6 PR-1): a crash between a commit and its marking leaves the old version `Protected`
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
@@ -30,8 +36,12 @@
 use super::gc_handoff::Handoff;
 use super::manifest_walk::{Descent, Next};
 use aws_lc_rs::digest::SHA256;
-use nv_stx_encoded_store::store::{EncodedStore, ScannedSegment, StoreScope};
+use nv_stx_encoded_store::store::{
+    EncodedStore, RelocateRecord, RelocationPlan, ScannedSegment, SegmentRef, StoreOps, StoreScope,
+};
 use nv_stx_errors::{NvStxError, err};
+use nv_stx_format::desc::MediaClass;
+use nv_stx_format::locator::{decode_locator, encode_locator};
 use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
@@ -263,15 +273,44 @@ impl Drop for LeaseHold<'_> {
     }
 }
 
+/// A record's copy in one segment: (record ID, segment ID).
+type MovedAt = ([u8; 16], [u8; 16]);
+
 /// (PR-2; the XO's safety condition 2) When each row-less record was first seen absent, in this process's memory only.
 /// A record's first sighting is always the sweep's own `now`, never a persisted or earlier time, so a restart starts every
 /// grace again. Only records seen absent in the latest pass are kept.
 #[derive(Debug, Default)]
 pub struct OrphanClock {
     first_absent: Mutex<HashMap<[u8; 16], u64>>,
+    /// S4.3 slice 2: when each (record, segment) was first seen moved: the record's row names a copy elsewhere (a
+    /// compaction switched it), so the bytes in this segment are a stale copy. Keyed by the segment too, so a copy left
+    /// by a failed switch and the source of a later successful one never share a sighting.
+    first_moved: Mutex<HashMap<MovedAt, u64>>,
 }
 
 impl OrphanClock {
+    /// The time `record`'s copy in `segment` was first seen moved, recording `now_ms` on its first sighting. `None` on
+    /// a poisoned clock.
+    fn observe_moved(&self, record: RecordId, segment: [u8; 16], now_ms: u64) -> Option<u64> {
+        let mut m = self.first_moved.lock().ok()?;
+        Some(*m.entry((*record.as_bytes(), segment)).or_insert(now_ms))
+    }
+
+    /// The recorded first moved sighting of `record` in `segment`, without recording one.
+    fn first_moved(&self, record: RecordId, segment: [u8; 16]) -> Option<u64> {
+        self.first_moved
+            .lock()
+            .ok()?
+            .get(&(*record.as_bytes(), segment))
+            .copied()
+    }
+
+    fn keep_moved(&self, seen: &HashSet<MovedAt>) {
+        if let Ok(mut m) = self.first_moved.lock() {
+            m.retain(|k, _| seen.contains(k));
+        }
+    }
+
     /// The time `record` was first seen absent, recording `now_ms` on its first sighting. `None` on a poisoned clock.
     fn observe(&self, record: RecordId, now_ms: u64) -> Option<u64> {
         let mut m = self.first_absent.lock().ok()?;
@@ -307,12 +346,30 @@ pub struct Orphans<'a> {
 impl Orphans<'_> {
     /// SEAM-05 INV-IO-23 (the XO's safety condition 1): a row-less record on a live request's lease is never an orphan.
     fn taken(&self, lease: StagingLeaseId, since: Option<u64>, now_ms: u64) -> bool {
-        !self.live.is_live(lease)
-            && since.is_some_and(|s| {
-                s.checked_add(self.grace_ms)
-                    .is_some_and(|due| due <= now_ms)
-            })
+        !self.live.is_live(lease) && self.due(since, now_ms)
     }
+
+    /// A sighting at least `grace_ms` old at `now_ms`.
+    fn due(&self, since: Option<u64>, now_ms: u64) -> bool {
+        since.is_some_and(|s| {
+            s.checked_add(self.grace_ms)
+                .is_some_and(|due| due <= now_ms)
+        })
+    }
+}
+
+/// S4.3 slice 2: the row names its record somewhere other than `segment` of `allocation` (a compaction switched it to a
+/// copy), so the bytes in `segment` are a stale copy no read reaches through this row. Every placement must decode and
+/// none may name the segment; a row with no placement, or one that does not decode, is never moved.
+fn moved(row: &RecordDirectoryEntry, allocation: [u8; 16], segment: SegmentRef) -> bool {
+    !row.placements.is_empty()
+        && row.placements.iter().all(|p| {
+            decode_locator(&p.locator).is_ok_and(|l| {
+                l.allocation_id != allocation
+                    || l.segment_id != segment.segment_id
+                    || l.segment_generation != segment.segment_generation
+            })
+        })
 }
 
 /// The object whose group holds a manifest's pages and directory entries (D37 key layout K2): a version's own object,
@@ -355,6 +412,15 @@ async fn owned_entry<T: GuardedTxn>(
     record: RecordId,
     lock: bool,
 ) -> Result<Option<Versioned<RecordDirectoryEntry>>, NvStxError> {
+    Ok(owned_entry_keyed(txn, record, lock).await?.map(|(_, e)| e))
+}
+
+/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it).
+async fn owned_entry_keyed<T: GuardedTxn>(
+    txn: &mut T,
+    record: RecordId,
+    lock: bool,
+) -> Result<Option<(RecordDirectoryKey, Versioned<RecordDirectoryEntry>)>, NvStxError> {
     let owner = RecordOwnerKey { record };
     let intent = if lock {
         txn.get_for_update::<RecordOwner>(&owner).await?
@@ -372,11 +438,12 @@ async fn owned_entry<T: GuardedTxn>(
     let key =
         ObjectKey::from_wire_bytes(&intent.record.key).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let entry = Obj { bucket, key: &key }.directory(record);
-    Ok(if lock {
+    let row = if lock {
         txn.get_for_update::<RecordDirectoryEntry>(&entry).await?
     } else {
         txn.get::<RecordDirectoryEntry>(&entry).await?
-    })
+    };
+    Ok(row.map(|r| (entry, r)))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -1810,10 +1877,76 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
     Ok(None)
 }
 
+/// S4.3 slice 2 (WP-D3-03 task 2, CP-017 compaction, SEAM-04 §3.18): a clean segment [`plan_pass`] found mostly dead.
+/// More of its records are dead than live, and every live one is relocatable: a `Protected` row with one placement in
+/// this segment and no stripe. [`apply_compaction`] copies the live ones out and switches their rows; the sweep then
+/// reclaims the source once its copies there have been seen moved for the delay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactSegment {
+    pub segment: SegmentRef,
+    /// The live records, each with the locator its row names, in file order.
+    pub live: Vec<RelocateRecord>,
+    /// The segment's dead records at planning.
+    pub dead: usize,
+}
+
+/// What [`plan_pass`] proposes: segments to unlink, and (with compaction on) segments to compact.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepPlan {
+    pub dead: Vec<DeadSegment>,
+    pub compact: Vec<CompactSegment>,
+}
+
+/// S4.3 slice 2: the most live records one compaction moves (their rows are switched in one transaction).
+pub const COMPACT_MAX_LIVE: usize = ROWS_PER_TXN;
+/// S4.3 slice 2: the most live bytes one compaction moves. Relocation holds every payload at once and appends them in
+/// one batch (slice 1 review M1, L2), so a plan is bounded by bytes as well as records.
+pub const COMPACT_MAX_BYTES: u64 = 64 << 20;
+/// S4.3 slice 2: the most segments one pass proposes for compaction per allocation.
+pub const COMPACT_SEGMENTS_PER_PASS: usize = 4;
+/// S4.3 slice 2: the most live rows one pass reads past the point where the sweep alone would stop reading a segment.
+pub const COMPACT_READS_PER_PASS: usize = 4096;
+/// S4.3 slice 2: the store ops the reclaimer needs to compact: RECLAIM to unlink, and RELOCATE with READ and WRITE to
+/// copy live records into the same allocation.
+pub const COMPACTION_OPS: StoreOps = StoreOps::RECLAIM
+    .union(StoreOps::RELOCATE)
+    .union(StoreOps::READ)
+    .union(StoreOps::WRITE);
+
+/// A live record's relocation entry: a `Protected` row with exactly one placement, in `segment` of `allocation`, and no
+/// stripe (an erasure-coded member's stripe descriptor names it; it is never moved here). `None` otherwise.
+fn relocatable(
+    row: &RecordDirectoryEntry,
+    record: RecordId,
+    allocation: [u8; 16],
+    segment: SegmentRef,
+) -> Option<RelocateRecord> {
+    if row.protection_state != ProtectionState::Protected as i32
+        || row.stripe.is_some()
+        || row.placements.len() != 1
+    {
+        return None;
+    }
+    let locator = decode_locator(&row.placements.first()?.locator).ok()?;
+    if locator.allocation_id != allocation
+        || locator.segment_id != segment.segment_id
+        || locator.segment_generation != segment.segment_generation
+    {
+        return None;
+    }
+    let domain = <[u8; 16]>::try_from(row.security_domain.as_slice()).ok()?;
+    Some(RelocateRecord {
+        record_id: record,
+        security_domain: nv_stx_types::id::SecurityDomainId::from_bytes(domain).ok()?,
+        locator,
+    })
+}
+
 /// Proposes every clean segment of `read`'s allocation whose every record is dead at `now_ms` (module doc): its row
-/// `Retiring` past the delay, or, with `orphans`, no row at all and taken as an orphan. Reads only (one transaction,
-/// rolled back). Without `orphans` it stops reading a segment at its first record that is not dead; with them it reads
-/// every record, so each orphan's clock starts on its first pass.
+/// `Retiring` past the delay, or, with `orphans`, no row at all and taken as an orphan, or (S4.3 slice 2, with `orphans`)
+/// its row moved to a copy elsewhere, seen so for the grace. Reads only (one transaction, rolled back). Without `orphans`
+/// it stops reading a segment at its first record that is not dead; with them it reads every record, so each orphan's
+/// clock starts on its first pass.
 ///
 /// # Errors
 /// The store's scan errors; metadata store errors.
@@ -1826,17 +1959,45 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
 ) -> Result<Vec<DeadSegment>, NvStxError> {
+    Ok(
+        plan_pass(md, store, scope, read, now_ms, delay_ms, orphans, false)
+            .await?
+            .dead,
+    )
+}
+
+/// [`plan_sweep`], and with `compact` (S4.3 slice 2) the mostly-dead segments ([`CompactSegment`]): at most
+/// [`COMPACT_SEGMENTS_PER_PASS`], each within [`COMPACT_MAX_LIVE`] and [`COMPACT_MAX_BYTES`], reading at most
+/// [`COMPACT_READS_PER_PASS`] live rows past where the sweep alone stops.
+///
+/// # Errors
+/// The store's scan errors; metadata store errors.
+#[allow(clippy::too_many_arguments)] // plan_sweep's inputs plus the compaction switch
+pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    now_ms: u64,
+    delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
+    compact: bool,
+) -> Result<SweepPlan, NvStxError> {
     // S6.28 P3 measurement (XO GO of 13 November 2026): the scan's cost per pass, logged below
     let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
     let scan_ms = scan_started.elapsed().as_millis();
     let records_scanned: usize = segments.iter().map(|s| s.records.len()).sum();
     let floor = reclaim_floor(scope);
+    let allocation = *read.allocation.as_bytes();
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let mut out = Vec::new();
+    let mut compacts = Vec::new();
+    let mut budget = COMPACT_READS_PER_PASS;
     let mut absent = HashSet::new();
+    let mut seen_moved = HashSet::new();
     let scanned = segments.len();
     for seg in segments {
         if !seg.clean {
@@ -1854,6 +2015,9 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
             continue;
         }
         let mut all_dead = true;
+        // S4.3 slice 2: (live records, dead count, live bytes) while every record read is dead or relocatable
+        let mut cand = (compact && compacts.len() < COMPACT_SEGMENTS_PER_PASS)
+            .then(|| (Vec::<RelocateRecord>::new(), 0usize, 0u64));
         for r in &seg.records {
             // D37 K2: the grouped entry is found through the record's intent row
             let row = match owned_entry(&mut txn, r.record_id, false).await {
@@ -1864,7 +2028,22 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                 }
             };
             let is_dead = match (&row, orphans) {
-                (Some(row), _) => dead(&row.record, floor, now_ms, delay_ms),
+                (Some(row), o) => {
+                    dead(&row.record, floor, now_ms, delay_ms)
+                        // S4.3 slice 2: a copy whose row a compaction switched away is dead once seen moved for the
+                        // grace, which also outlasts a GET that read the old locator before the switch
+                        || o.is_some_and(|o| {
+                            moved(&row.record, allocation, seg.segment) && {
+                                let at = (*r.record_id.as_bytes(), seg.segment.segment_id);
+                                seen_moved.insert(at);
+                                o.due(
+                                    o.clock
+                                        .observe_moved(r.record_id, at.1, now_ms),
+                                    now_ms,
+                                )
+                            }
+                        })
+                }
                 (None, Some(o)) => {
                     absent.insert(*r.record_id.as_bytes());
                     let since = o.clock.observe(r.record_id, now_ms);
@@ -1872,7 +2051,37 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                 }
                 (None, None) => false,
             };
-            if !is_dead {
+            if is_dead {
+                if let Some(c) = cand.as_mut() {
+                    c.1 += 1;
+                }
+                continue;
+            }
+            // S4.3 slice 2: a relocatable live record keeps the segment a compaction candidate within the bounds, and
+            // only while it can still be mostly dead (fewer than half its records live)
+            let fits = cand.as_ref().and_then(|c| {
+                row.as_ref()
+                    .and_then(|row| relocatable(&row.record, r.record_id, allocation, seg.segment))
+                    .filter(|rr| {
+                        budget > 0
+                            && c.0.len() < COMPACT_MAX_LIVE
+                            && c.2
+                                .checked_add(u64::from(rr.locator.span_len))
+                                .is_some_and(|b| b <= COMPACT_MAX_BYTES)
+                            && (c.0.len() + 1).saturating_mul(2) < seg.records.len()
+                    })
+            });
+            match (fits, cand.as_mut()) {
+                (Some(rr), Some(c)) => {
+                    budget -= 1;
+                    all_dead = false;
+                    c.2 += u64::from(rr.locator.span_len);
+                    c.0.push(rr);
+                    continue;
+                }
+                _ => cand = None,
+            }
+            {
                 // normal for a segment holding a live record (the pin residual): debug, never a WARN per tick
                 tracing::debug!(
                     present = row.is_some(),
@@ -1886,8 +2095,14 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                 all_dead = false;
                 // a record with a row that is not dead pins the segment whatever the rest are: stop reading it (review
                 // MED: reading on would put every row of a busy namespace in one 30 s plan); only an orphan not yet due
-                // reads on, so its row-less neighbours' clocks start on this pass too
-                if orphans.is_none() || row.is_some() {
+                // reads on, so its row-less neighbours' clocks start on this pass too. S4.3 slice 2 (XO-promoted review
+                // M1): so does a moved copy not yet due, so every copy in a compacted source is sighted on the same
+                // pass and the source frees after one grace, not one grace per copy
+                let moved_wait = orphans.is_some()
+                    && row
+                        .as_ref()
+                        .is_some_and(|row| moved(&row.record, allocation, seg.segment));
+                if orphans.is_none() || (row.is_some() && !moved_wait) {
                     break;
                 }
             }
@@ -1898,12 +2113,22 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                 records: seg.records.iter().map(|r| r.record_id).collect(),
                 leases: seg.records.iter().map(|r| r.staging_lease).collect(),
             });
+        } else if let Some((live, dead_n, _)) = cand
+            && !live.is_empty()
+            && dead_n > live.len()
+        {
+            compacts.push(CompactSegment {
+                segment: seg.segment,
+                live,
+                dead: dead_n,
+            });
         }
     }
     let _ = txn.rollback().await;
     if let Some(o) = orphans {
         // a record seen present (it committed) or gone (unlinked) leaves the clock; the rest keep their first sighting
         o.clock.keep_only(&absent);
+        o.clock.keep_moved(&seen_moved);
     }
     // S6.28 P3: INFO, so a bench reads every pass's scan size and time (one line per allocation per pass)
     tracing::info!(
@@ -1911,10 +2136,14 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         records_scanned,
         scan_ms,
         proposed = out.len(),
+        compact = compacts.len(),
         origin = ORIGIN,
         "io.reclaim: sweep planned"
     );
-    Ok(out)
+    Ok(SweepPlan {
+        dead: out,
+        compact: compacts,
+    })
 }
 
 /// Reclaims one proposed segment (module doc). Returns whether it was unlinked. A row no longer `Retiring` past the
@@ -1956,7 +2185,21 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
             }
         };
         let still_dead = match (row, orphans) {
-            (Some(row), _) => dead(&row.record, floor, now_ms, delay_ms),
+            (Some(row), o) => {
+                dead(&row.record, floor, now_ms, delay_ms)
+                    // S4.3 slice 2: a moved copy, rechecked moved under the lock against its recorded sighting
+                    || o.is_some_and(|o| {
+                        moved(
+                            &row.record,
+                            *reclaim.allocation.as_bytes(),
+                            dead_segment.segment,
+                        ) && o.due(
+                            o.clock
+                                .first_moved(*r, dead_segment.segment.segment_id),
+                            now_ms,
+                        )
+                    })
+            }
             (None, Some(o)) => o.taken(*lease, o.clock.first(*r), now_ms),
             (None, None) => false,
         };
@@ -1991,6 +2234,149 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
             Ok(false)
         }
     }
+}
+
+/// S4.3 slice 2 (WP-D3-03 task 2, SEAM-04 §3.18): compacts one proposed segment. CP-014 copies its live records,
+/// verified, into the allocation's compaction lane (slice 1's [`EncodedStore::relocate`]; receipts only after the
+/// copy's `fdatasync`); then ONE transaction locks every live row, rechecks it still names exactly the source locator
+/// (`Protected`, one placement, no stripe), and switches each row's placement to its copy. Returns the rows switched.
+///
+/// The source is not unlinked here: its copies are now moved, and [`apply_sweep`] reclaims the segment once every one
+/// has been seen moved for the grace (so a GET that read an old locator before the switch finishes first) and its dead
+/// records are still dead. A refused copy or a row that changed switches nothing (0): copies already written are then
+/// moved from their own segment's view and are reclaimed the same way.
+///
+/// # Errors
+/// Metadata store errors; a commit identity `mint` refuses.
+pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    relocate: &StoreScope,
+    c: &CompactSegment,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
+    if c.live.is_empty() || c.live.len() > COMPACT_MAX_LIVE {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let plan = RelocationPlan {
+        source: c.segment,
+        records: c.live.clone(),
+        media: MediaClass::Nvme,
+    };
+    let copies = match store.relocate(relocate, &plan).await {
+        Ok(copies) => copies,
+        Err(e) => {
+            tracing::info!(
+                code = %e.code(),
+                origin = ORIGIN,
+                "io.reclaim: the store did not relocate a compaction's records"
+            );
+            return Ok(0);
+        }
+    };
+    // the store answers one receipt per planned record, in plan order (slice 1); anything else switches nothing
+    if copies.len() != c.live.len()
+        || copies
+            .iter()
+            .zip(&c.live)
+            .any(|(copy, live)| copy.record_id != live.record_id || copy.from != live.locator)
+    {
+        tracing::warn!(
+            origin = ORIGIN,
+            "io.reclaim: a relocation's receipts do not match its plan; no row is switched"
+        );
+        return Ok(0);
+    }
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut marker_bucket = None;
+    for (live, copy) in c.live.iter().zip(&copies) {
+        let switched = async {
+            // SEAM-05 INV-IO-33: each row is locked and rechecked in the transaction that switches it
+            let Some((key, row)) = owned_entry_keyed(&mut txn, live.record_id, true).await? else {
+                return Ok::<_, NvStxError>(false);
+            };
+            let Some(still) = relocatable(
+                &row.record,
+                live.record_id,
+                *relocate.allocation.as_bytes(),
+                c.segment,
+            ) else {
+                return Ok(false);
+            };
+            if still.locator != live.locator || still.security_domain != live.security_domain {
+                return Ok(false);
+            }
+            let locator =
+                encode_locator(&copy.copy.locator).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let mut placements = row.record.placements.clone();
+            let Some(p) = placements.first_mut() else {
+                return Ok(false);
+            };
+            // SEAM-04 INV-PF-19: the copy keeps the record's identity, representation and lengths; only where it
+            // lives (and the receipt's physical facts) change
+            p.node_id = copy.copy.node.as_bytes().to_vec();
+            p.pool_id = copy.copy.locator.pool_id.to_vec();
+            p.locator = locator.to_vec();
+            p.allocation_generation = copy.copy.allocation_generation;
+            p.flush_profile = u32::from(copy.copy.flush_profile.code());
+            p.qualification = u32::from(copy.copy.qualification.code());
+            p.writer_epoch = copy.copy.writer_epoch;
+            let switched = RecordDirectoryEntry {
+                placements,
+                ..row.record
+            };
+            txn.put_if_revision(&key, &switched, Some(row.revision))?;
+            marker_bucket.get_or_insert(key.bucket);
+            Ok(true)
+        }
+        .await;
+        match switched {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    origin = ORIGIN,
+                    "io.reclaim: a compaction's row changed since the plan; no row is switched"
+                );
+                let _ = txn.rollback().await;
+                return Ok(0);
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        }
+    }
+    let Some(bucket) = marker_bucket else {
+        let _ = txn.rollback().await;
+        return Ok(0);
+    };
+    let id = match mint() {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let marker = PublicationMarker {
+        commit_id: id.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: Vec::new(),
+        generation: id.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
+    // D37 K1: a compaction publishes no object (its rows span objects); its marker stays at `0x16 commit_id`
+    commit_placed(txn, MarkerPut::standalone, marker).await?;
+    tracing::info!(
+        records = c.live.len(),
+        dead = c.dead,
+        origin = ORIGIN,
+        "io.reclaim: a mostly-dead segment's live records were relocated and their rows switched"
+    );
+    Ok(c.live.len())
 }
 
 /// (PR-2) The chunks a chunked PUT staged under `lease`, as its [`Handoff::StagedChunks`] names them.

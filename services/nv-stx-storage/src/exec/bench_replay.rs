@@ -72,25 +72,15 @@ impl AdmittedNow for crate::acceptor::OwnAdmission {
 /// kept off the replay floor, and the data path still opens).
 ///
 /// # Errors
-/// A failed start attempt naming no record (`ERR_DEPENDENCY_UNAVAILABLE`, so `replay_until_done` retries it with its
-/// backoff and never quarantines) when the configured revocation feed is not installed yet or is stale, logged once.
+/// None since WP-D3-17 L2b: a revocation feed not installed yet or stale no longer fails the attempt (it was
+/// `ERR_DEPENDENCY_UNAVAILABLE`, retried); the `Result` stays the shape `replay_until_done`'s attempts return.
 pub(crate) fn recovery_admission(
     admitted: &dyn AdmittedNow,
 ) -> Result<Option<AdmissionRef>, ReplayFailure> {
     match admitted.admitted_now() {
+        // WP-D3-17 L2b (operator ruling q122): a feed not read yet or stale is an alert, never a refusal, so the start
+        // replay runs on storage's unexpired, unrevoked admission and publishes the acked PUTs
         Ok(a) => Ok(Some(a)),
-        // SEAM-13 INV-ID-10: a feed not installed yet (the start can run before its first snapshot) fails the whole
-        // attempt, fail closed: refusing each entry and opening the data path would read an acked PUT as 404 until a
-        // later start (read-your-writes on the writing node); nothing is minted or served until a later attempt
-        Err(NotAdmitted::FeedStale) => {
-            tracing::warn!(
-                reason = NotAdmitted::FeedStale.reason(),
-                "BENCH REPLAY: revocation feed not yet installed; start replay retried"
-            );
-            Err(NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE)
-                .build()
-                .into())
-        }
         // SEAM-13 INV-ID-09: expired, revoked or invalid refuses every entry of the view; the attempt itself succeeds
         Err(NotAdmitted::Expired | NotAdmitted::Revoked | NotAdmitted::Invalid) => Ok(None),
     }

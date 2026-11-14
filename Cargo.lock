@@ -2099,6 +2099,8 @@ dependencies = [
 name = "nv-stx-backup"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-format",
  "nv-stx-types",
 ]
 
