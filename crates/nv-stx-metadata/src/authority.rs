@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant, OperationCode,
-    OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceAdminOp, NamespaceProfileGrant,
+    OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -302,6 +302,13 @@ pub enum ScopePurpose {
     /// reads of its own AuditEvent `0x20` rows and get and insert-if-absent of its own AuditBatch `0x22` rows; it never
     /// writes the AuditHead `0x21` ([`crate::scope_gate`]).
     AdminAuditSeal = 21,
+    /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
+    /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
+    /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
+    /// `Active` → `Revoked` at `generation + 1`), the namespace `NsPolicy` stripes, its actor's Idempotency `0x0B` rows,
+    /// outbox partition 0, and exact point gets of its tenant's `0x01`, its actor's `0x04` and its subject's `0x04`;
+    /// every delete, overwrite and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    RoleBindingAdmin = 26,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -431,6 +438,9 @@ pub struct MetadataScope {
     /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert (`None`: no `0x0B` row at all). `None` for every other scope.
     profile_actor: Option<PrincipalId>,
+    /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject: the one other Principal `0x04` row (under the
+    /// scope's tenant) it may point-get. `None` for every other scope, and for a revoke.
+    binding_subject: Option<PrincipalId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -748,6 +758,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -844,6 +855,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -883,6 +895,7 @@ impl MetadataScope {
             operation: None,
             self_marked: None,
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -907,6 +920,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(grant.commit()),
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -919,12 +933,25 @@ impl MetadataScope {
     /// insert-if-absent) and the outbox partition 0 an `emit` writes ([`crate::scope_gate`]). `actor` is the
     /// dispatch's principal, which the agent derived from the authenticated session (SEAM-17 §3.2.1 field 4); it only
     /// narrows which `0x0B` rows the scope reaches, never what the grant admits.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (S4.7 slice 5: a role-binding grant).
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_namespace_profile(
         grant: NamespaceProfileGrant,
         commit: CommitId,
         actor: PrincipalId,
-    ) -> Self {
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3), 14 November 2026) a grant authorises its own operation only
+        if grant.op() != NamespaceAdminOp::SecurityProfileUpdate {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::namespace_admin(grant, commit, actor))
+    }
+
+    /// The scope both namespace-admin purposes start from: the grant's tenant, namespace, epoch and deadline,
+    /// self-marked with `commit`, acting as `actor`, purpose `NamespaceProfileAdmin`.
+    fn namespace_admin(grant: NamespaceProfileGrant, commit: CommitId, actor: PrincipalId) -> Self {
         let s = grant.scope();
         let mut scope = Self::build(
             ScopeParts {
@@ -941,6 +968,51 @@ impl MetadataScope {
         scope.self_marked = Some(commit);
         scope.profile_actor = Some(actor);
         scope
+    }
+
+    /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026) The `RoleBindingAdmin` scope (purpose 26) of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
+    /// [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch and deadline,
+    /// `commit` as its reconcile identity (self-marked), `actor` the dispatch's principal. `subject` is a create's
+    /// subject, the one other Principal `0x04` row the scope may point-get (`None` for a revoke). What the store admits
+    /// under it is [`crate::scope_gate`]'s (purpose 26).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (a security-profile update's).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field; the
+    // subject only narrows which 0x04 row is reachable
+    pub fn for_role_binding_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+        subject: Option<PrincipalId>,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3)) a profile grant never writes a role binding
+        if grant.op() != NamespaceAdminOp::RoleBindingWrite {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::RoleBindingAdmin;
+        scope.binding_subject = subject;
+        Ok(scope)
+    }
+
+    /// (S4.7 slice 5) A test `RoleBindingAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_role_binding_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_role_binding_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+        subject: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::RoleBindingAdmin;
+        s.binding_subject = subject;
+        s
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -966,6 +1038,7 @@ impl MetadataScope {
             operation,
             self_marked: None,
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -991,6 +1064,11 @@ impl MetadataScope {
     /// for every other scope.
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
+    }
+    /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject (the one other `0x04` row it reaches); `None` for
+    /// every other scope.
+    pub fn binding_subject(&self) -> Option<&PrincipalId> {
+        self.binding_subject.as_ref()
     }
 
     /// The `(tenant, namespace)` header of a namespace scope.
@@ -2304,9 +2382,13 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 
 /// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
 /// November 2026): the one scope that reads its own tenant's TenantRecord `0x01` and its own actor's Principal `0x04`.
+/// (S4.7 slice 5) A `RoleBindingAdmin` scope is the same kind of namespace-admin scope and reads the same rows, plus
+/// its subject's `0x04`.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
-    scope.purpose == ScopePurpose::NamespaceProfileAdmin
-        && scope.domain == DomainClass::Namespace
+    matches!(
+        scope.purpose,
+        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
+    ) && scope.domain == DomainClass::Namespace
         && scope.tenant.as_ref() == Some(tenant)
         && scope.namespace.is_some()
 }
@@ -2425,7 +2507,11 @@ impl RecordKey for PrincipalKey {
             .home
             .as_ref()
             .is_some_and(|t| profile_admin_of(scope, t))
-            && scope.profile_actor() == Some(&self.principal);
+            && (scope.profile_actor() == Some(&self.principal)
+                // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling) a RoleBindingAdmin create also names its
+                // subject's row, under the same tenant: one exact key, never a range
+                || (scope.purpose == ScopePurpose::RoleBindingAdmin
+                    && scope.binding_subject() == Some(&self.principal)));
         if !own_actor {
             cluster_session_scope(scope)?;
         }
@@ -5939,6 +6025,11 @@ pub trait ReadSnapshot: Send {
         }
     }
 }
+
+// S4.7 (WP-D3-07): the NamespaceRoleBinding 0x43 key and its Record impl
+#[path = "authority_authz.rs"]
+mod authz;
+pub use authz::NamespaceRoleBindingKey;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]
