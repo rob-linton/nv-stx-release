@@ -31,8 +31,9 @@ use std::sync::{Arc, Mutex};
 
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, Representation, ScannedRecord,
-    ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch, WriteIo,
+    EncodedRecord, EncodedStore, GatherBatch, MAX_RELOCATE_RECORDS, PfError, ReadRequest,
+    RelocatedRecord, RelocationPlan, Representation, ScannedRecord, ScannedSegment, SegmentRef,
+    StoreOps, StoreScope, StoredRange, WriteBatch, WriteIo,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
@@ -1017,6 +1018,8 @@ impl XfsStore {
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
         let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        // q121 `data_read_advice`: the pool's file advice, once per reader at open (no-op for `none` and `direct`)
+        self.io.advise_reader(reader.fd());
         // S6.29: a buffered pool keeps the plain reader (no second descriptor, ever)
         Ok(if self.io.cfg.read_mode == ReadMode::Buffered {
             reader
@@ -1747,6 +1750,154 @@ impl XfsStore {
             segment.segment_generation,
         )
     }
+
+    /// (S4.3, WP-D3-03 task 2) [`EncodedStore::relocate`], synchronously.
+    ///
+    /// Before any write: the scope must grant RELOCATE (and READ and WRITE, which the read and write paths check), the
+    /// plan must hold 1..=`MAX_RELOCATE_RECORDS` distinct records whose locators all name the source at its planned
+    /// generation, the source must not be a segment an unreleased stream owns, and its on-disk header must still carry
+    /// that generation and the scope's tenant and namespace. Every lane still writing the source is ended first (as in
+    /// [`Self::reclaim_dead_blocking`]), so no copy lands in the segment it leaves. Each record is then read whole and
+    /// verified (prefix CRC, block table, trailer, owner and domain) and written to a `CompactionOutput` lane of the
+    /// scope's allocation with the source's record ID, kind, domain, representation, logical length, staging lease and
+    /// TLVs (the lane sets SEGMENT_BINDING itself, a physical field). The receipts come from the write path, after its
+    /// `fdatasync`.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH`, writing nothing, for a scope without RELOCATE, an empty, oversized or duplicated plan, a
+    /// locator naming another segment or generation, a stream's segment, or a source header of another generation or
+    /// owner; the read path's errors for a record that does not verify (nothing is written then either: every source
+    /// is read before the first write); the write path's errors.
+    pub fn relocate_blocking(
+        &self,
+        scope: &StoreScope,
+        plan: &RelocationPlan,
+    ) -> Result<Vec<RelocatedRecord>, PfError> {
+        // SEAM-04 INV-PF-19: relocation runs only under the kernel's RELOCATE scope, inside its own allocation
+        scope.ops.check(StoreOps::RELOCATE)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let src = plan.source;
+        let mut ids: Vec<[u8; 16]> = plan
+            .records
+            .iter()
+            .map(|r| *r.record_id.as_bytes())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // SEAM-04 INV-PF-21: the kernel names exact segments and generations; a record of another one is refused
+        if plan.records.is_empty()
+            || plan.records.len() > MAX_RELOCATE_RECORDS
+            || ids.len() != plan.records.len()
+            || plan.records.iter().any(|r| {
+                r.locator.segment_id != src.segment_id
+                    || r.locator.segment_generation != src.segment_generation
+                    || r.locator.allocation_id != alloc
+            })
+        {
+            return Err(mismatch());
+        }
+        {
+            let streams = self.streams.lock().map_err(|_| poisoned_lock())?;
+            // an unreleased stream's segment is the writer's until its release; it is never relocated
+            if streams
+                .values()
+                .flatten()
+                .any(|x| x.allocation == alloc && x.segment_id == src.segment_id)
+            {
+                return Err(mismatch());
+            }
+        }
+        {
+            let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            let mut ended = Vec::new();
+            for (k, l) in map.iter() {
+                if k.allocation != alloc {
+                    continue;
+                }
+                let mut lane = l.lock().map_err(|_| poisoned_lock())?;
+                if lane.header().segment_id == src.segment_id {
+                    lane.close();
+                    ended.push(k.clone());
+                }
+            }
+            for k in ended {
+                map.remove(&k);
+            }
+        }
+        let scan = scan_segment(
+            self.root.as_fd(),
+            &alloc,
+            &src.segment_id,
+            self.reg.as_ref(),
+        )?;
+        if scan.header.segment_generation != src.segment_generation
+            || scan.header.tenant_id != *scope.tenant.as_bytes()
+            || scan.header.namespace_id != *scope.namespace.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        // every source verified before the first write (§3.18: verify the source span before writing)
+        let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
+        let mut read = Vec::with_capacity(plan.records.len());
+        for r in &plan.records {
+            let mut buf = vec![0u8; usize::try_from(r.locator.span_len).map_err(|_| overflow())?];
+            let rec = self.read_blocking(
+                scope,
+                ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )?;
+            let (header, len) = (rec.header, rec.verified.len);
+            buf.truncate(usize::try_from(len).map_err(|_| overflow())?);
+            // a verified header never carries a zero ID (INV-PF-34); refused all the same, never defaulted
+            let lease =
+                StagingLeaseId::from_bytes(header.staging_lease_id).map_err(|_| mismatch())?;
+            read.push((header, lease, buf));
+        }
+        let writes: Vec<nv_stx_encoded_store::store::RecordWrite<'_>> = plan
+            .records
+            .iter()
+            .zip(&read)
+            .map(
+                |(r, (h, lease, payload))| nv_stx_encoded_store::store::RecordWrite {
+                    record_id: r.record_id,
+                    kind: h.kind,
+                    security_domain: r.security_domain,
+                    representation: Representation::of(h),
+                    logical_length: h.logical_length,
+                    payload,
+                    tlvs: &h.tlvs,
+                    staging_lease: *lease,
+                },
+            )
+            .collect();
+        let receipts = self.write_blocking(
+            scope,
+            WriteBatch {
+                lane: LaneClass::CompactionOutput,
+                media: plan.media,
+                records: &writes,
+                stream: None,
+                // an internal writer: the pool's own setting (S6.29 WriteIo)
+                io: WriteIo::Pool,
+            },
+        )?;
+        Ok(plan
+            .records
+            .iter()
+            .zip(receipts)
+            .map(|(r, copy)| RelocatedRecord {
+                record_id: r.record_id,
+                from: r.locator,
+                copy,
+            })
+            .collect())
+    }
 }
 
 impl EncodedStore for XfsStore {
@@ -1761,6 +1912,14 @@ impl EncodedStore for XfsStore {
         dead: &[RecordId],
     ) -> Result<(), PfError> {
         self.reclaim_dead_blocking(scope, segment, dead)
+    }
+
+    async fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &RelocationPlan,
+    ) -> Result<Vec<RelocatedRecord>, PfError> {
+        self.relocate_blocking(scope, plan)
     }
 
     async fn release_stream(

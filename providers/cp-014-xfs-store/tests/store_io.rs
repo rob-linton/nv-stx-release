@@ -40,8 +40,8 @@ use common::*;
 use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir, segment_path};
 use nv_stx_cp_014_xfs_store::store::{BaselineRepr, SegmentIdSource, XfsStore, XfsStoreConfig};
 use nv_stx_encoded_store::store::{
-    EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, Representation,
-    SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
+    EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, RelocateRecord,
+    RelocationPlan, Representation, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, pf};
 use nv_stx_format::crc32c::crc32c_table;
@@ -430,10 +430,10 @@ fn t2_the_scope_both_halves() {
             scope(&other(|o| o.allocation_generation = 2), rw()),
         ),
         ("read-only ops", scope(&OWNER, StoreOps::READ)),
-        // bit 8 is reserved (bit 4 is RECLAIM since SEAM-04 0.14)
+        // bit 16 is reserved (bit 4 is RECLAIM since SEAM-04 0.14, bit 8 RELOCATE since S4.3)
         (
             "reserved op bit",
-            scope(&OWNER, StoreOps::from_bits(0b1011)),
+            scope(&OWNER, StoreOps::from_bits(0b1_0011)),
         ),
     ];
     let mut no_epoch = scope(&OWNER, rw());
@@ -2283,7 +2283,7 @@ mod recycling {
 /// every read is the bytes the test wrote; the store's stats only show which path ran.
 mod data_io_modes {
     use super::*;
-    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice, ReadMode};
 
     const MIN: u64 = 4096;
     const MARK: u8 = 0xEE;
@@ -2295,6 +2295,50 @@ mod data_io_modes {
             direct_min_bytes: MIN,
             write_direct: false,
             zero_ahead: true,
+            read_advice: ReadAdvice::None,
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
+    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
+    /// The oracle of each count is the number of reads the test made (one reader per read).
+    #[test]
+    fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
+        for advice in ReadAdvice::ALL {
+            for mode in ReadMode::ALL {
+                let pool = pool_with(AllocationState::Active);
+                let st = store_io(
+                    &pool,
+                    ALIGN,
+                    DataIo {
+                        read_advice: advice,
+                        ..io(mode, false)
+                    },
+                );
+                let sc = scope(&OWNER, rw());
+                let d = OWNER.security_domain_id;
+                let small = pattern(1, 3000);
+                let big = pattern(2, (1 << 20) + 77);
+                let rs = block_on(st.write_records(
+                    &sc,
+                    batch(&[
+                        record(1, d, &small, &[profile_context()]),
+                        record(2, d, &big, &[profile_context()]),
+                    ]),
+                ))
+                .unwrap();
+                assert_eq!(read_all(&st, &sc, &rs[0]), small, "{advice:?} {mode:?}");
+                assert_eq!(read_all(&st, &sc, &rs[1]), big, "{advice:?} {mode:?}");
+                check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+                sealed(&st, &sc, &rs[1], &big);
+                let s = st.data_io_stats();
+                let want = match (advice, mode) {
+                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
+                    _ => 0,
+                };
+                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
+            }
         }
     }
 
@@ -2664,6 +2708,7 @@ mod data_io_modes {
                 direct_min_bytes: DIRECT_MIN,
                 write_direct,
                 zero_ahead: true,
+                read_advice: ReadAdvice::None,
             }
         }
 
@@ -3199,4 +3244,97 @@ fn s627_a_gathered_record_is_the_joined_record_on_disk() {
         );
     }
     assert_eq!(segments(&gather_pool), 1);
+}
+
+/// S4.3 (WP-D3-03 task 2; SEAM-04 §3.18 relocation, INV-PF-19, INV-PF-21, INV-PF-08). Three records share one segment.
+/// - DENY, nothing written (the pool's segment files are the oracle): a scope without RELOCATE; an empty plan; a
+///   duplicated record; a locator naming another generation; another allocation's scope.
+/// - ALLOW: records 1 and 2 relocated under RELOCATE|READ|WRITE answer, in plan order, a receipt each for a copy in a
+///   NEW segment with the same record ID, domain, representation, logical length and non-physical TLVs, whose bytes
+///   read back equal the source's; the source is untouched and still reads.
+/// - DENY: a source record that does not verify (one payload byte flipped on disk) is refused before any write.
+#[test]
+fn relocation_copies_verified_records_into_a_new_segment_keeping_their_identity() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+    let tlvs = [profile_context()];
+    let (a, b, c) = (pattern(51, 70_000), pattern(52, 9_000), pattern(53, 20_000));
+    let w = [
+        record(1, OWNER.security_domain_id, &a, &tlvs),
+        record(2, OWNER.security_domain_id, &b, &tlvs),
+        record(3, OWNER.security_domain_id, &c, &tlvs),
+    ];
+    let receipts = block_on(st.write_records(&sc, batch(&w))).unwrap();
+    assert_eq!(segments(&pool), 1);
+    let source = SegmentRef::of(&receipts[0]);
+    let entry = |r: &nv_stx_encoded_store::receipt::DurabilityReceipt| RelocateRecord {
+        record_id: r.record_id,
+        security_domain: r.security_domain,
+        locator: r.locator,
+    };
+    let plan = |records: Vec<RelocateRecord>| RelocationPlan {
+        source,
+        records,
+        media: MediaClass::Nvme,
+    };
+
+    let refused = |scope: &StoreScope, p: &RelocationPlan| {
+        let e = block_on(st.relocate(scope, p)).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 1, "nothing written");
+    };
+    let both = plan(vec![entry(&receipts[0]), entry(&receipts[1])]);
+    refused(&sc, &both);
+    refused(&mv, &plan(Vec::new()));
+    refused(&mv, &plan(vec![entry(&receipts[0]), entry(&receipts[0])]));
+    let mut stale = entry(&receipts[1]);
+    stale.locator.segment_generation += 1;
+    refused(&mv, &plan(vec![entry(&receipts[0]), stale]));
+    let mut other = mv.clone();
+    other.allocation = AllocationId::from_bytes([0x5E; 16]).unwrap();
+    refused(&other, &both);
+
+    let moved = block_on(st.relocate(&mv, &both)).unwrap();
+    assert_eq!(segments(&pool), 2, "the copies are in a new segment");
+    assert_eq!(moved.len(), 2);
+    for (m, (src, body)) in moved.iter().zip([(&receipts[0], &a), (&receipts[1], &b)]) {
+        assert_eq!(m.record_id, src.record_id);
+        assert_eq!(m.from, src.locator);
+        assert_eq!(m.copy.record_id, src.record_id);
+        assert_ne!(m.copy.locator.segment_id, source.segment_id);
+        assert_eq!(m.copy.security_domain, src.security_domain);
+        assert_eq!(m.copy.representation, src.representation);
+        assert_eq!(m.copy.logical_length, src.logical_length);
+        assert_eq!(m.copy.payload_crc32c, src.payload_crc32c);
+        assert_eq!(&read_all(&st, &sc, &m.copy), body);
+        // the source is untouched until the kernel reclaims it
+        assert_eq!(&read_all(&st, &sc, src), body);
+        let header = |r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+            let mut buf = vec![0u8; r.stored_length as usize];
+            let req = ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            };
+            block_on(st.read_record(&sc, req, &mut buf)).unwrap().header
+        };
+        let (old, new) = (header(src), header(&m.copy));
+        assert_eq!(
+            (old.kind, old.staging_lease_id, old.tlvs.clone()),
+            (new.kind, new.staging_lease_id, new.tlvs.clone()),
+            "only physical fields change"
+        );
+    }
+
+    flip_payload(&pool, &receipts[2], 7);
+    let e = block_on(st.relocate(&mv, &plan(vec![entry(&receipts[2])]))).unwrap_err();
+    assert_eq!(code(&e), pf::PF_CHECKSUM_MISMATCH);
+    assert_eq!(
+        segments(&pool),
+        2,
+        "a source that does not verify is never copied"
+    );
 }

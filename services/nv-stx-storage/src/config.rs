@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 use nv_stx_net::registry::{ListenerId, ListenerTransport, ServiceKind};
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_types::id::NodeId;
 use serde::Deserialize;
 
@@ -88,7 +87,8 @@ pub(crate) struct Values {
     transport: Option<TransportValues>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
-    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    /// P3a: a product build's `[identity]` holds `[identity.store]` ([`StoreValues`]) and (WP-D3-17 L2b) `[identity.feed]`
+    /// with `identity.max_clock_skew_s`, never `identity.files`; absent, as before.
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
@@ -198,6 +198,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_zero_ahead_off: bool,
+    /// q121 ([`DATA_READ_ADVICE_KEY`]; XO order of 13 November 2026): the file advice every GET segment reader takes at
+    /// open, `none` or `sequential`. Absent: CP-014's architecture default (`sequential` on aarch64, `none` elsewhere).
+    /// `data-path` builds only (every other build: unknown key, exit 78); any other word refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_advice: Option<String>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -423,6 +429,11 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 
+/// q121: the key of the GET segment readers' file advice (`none` or `sequential`; the architecture default when
+/// absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_ADVICE_KEY: &str = "data_read_advice";
+
 /// S6.29 q121: the key of the PUT size gate (0 off, else 4 MiB to 5 GiB; the engine default when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_OBJECT_BYTES_KEY: &str = "data_direct_min_object_bytes";
@@ -455,9 +466,10 @@ fn data_io(
     direct_min_bytes: Option<u64>,
     write_direct: Option<bool>,
     zero_ahead_off: bool,
+    read_advice: Option<&str>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
-        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
+        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -465,6 +477,10 @@ fn data_io(
         Some(w) => {
             ReadMode::parse(w).ok_or(field(DATA_READ_MODE_KEY, "buffered, dontneed or direct"))?
         }
+    };
+    let read_advice = match read_advice {
+        None => d.read_advice,
+        Some(w) => ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none or sequential"))?,
     };
     let direct_min_bytes = match direct_min_bytes {
         None => d.direct_min_bytes,
@@ -482,6 +498,7 @@ fn data_io(
         direct_min_bytes,
         write_direct: write_direct.unwrap_or(d.write_direct),
         zero_ahead: !zero_ahead_off,
+        read_advice,
     })
 }
 
@@ -1185,14 +1202,13 @@ struct Identity {
     /// build. With `identity.files` it refuses (78).
     #[serde(default)]
     store: Option<StoreValues>,
-    /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]); absent, storage's HELLO gate
-    /// consults no feed (as before).
-    #[cfg(feature = "bed-file-identity")]
+    /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]). WP-D3-17 L2b (the XO's HIGH 2):
+    /// in every build, nv-stx-config's one shape (it holds no bed-only key). Absent: a `dev-*` trust domain starts with
+    /// the advisory `revocation_feed_unconfigured`, any other refuses the start (`acceptor::Identity::configure_feed`).
     #[serde(default)]
     feed: Option<FeedValues>,
     /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300): a feed message dated later than now plus this is refused
     /// (§3.16 rule 3). Read only with `[identity.feed]`.
-    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     max_clock_skew_s: Option<u64>,
 }
@@ -1369,33 +1385,16 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
     })
 }
 
-/// `[identity.feed]` as written.
-#[cfg(feature = "bed-file-identity")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeedValues {
-    voters: Vec<VoterValues>,
-    cluster_id: String,
-    #[serde(default)]
-    max_staleness_s: Option<u64>,
-}
-
-/// One `[[identity.feed.voters]]` entry as written.
-#[cfg(feature = "bed-file-identity")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VoterValues {
-    member_id: String,
-    node: String,
-    addr: String,
-}
+/// `[identity.feed]` as written: nv-stx-config's one shape (WP-D3-17 L2b, the SEAM-19 key owner's condition 1: storage,
+/// the lb and the agent share its type and its validation).
+use nv_stx_config::bootstrap::FeedValues;
 
 /// One verifier member storage reads the feed from (SEAM-13 §3.3 item 8, r11; XO ruling D2 of 9 Nov 2026: a
 /// configured list until SEAM-12 names the member-endpoint source).
-#[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedVoterConfig {
-    /// `member_id` (32 hex digits): the member, whose feed key comes from the admission-signers file.
+    /// `member_id` (32 hex digits): the member, whose feed key comes from the admission-signers file (bed) or the
+    /// verified trust bundle's feed-sign members (product), never from configuration.
     pub(crate) member_id: [u8; 16],
     /// `node` (a `NodeId` in its text form): the node the member's `verifier` leaf names.
     pub(crate) node: NodeId,
@@ -1403,16 +1402,17 @@ pub(crate) struct FeedVoterConfig {
     pub(crate) addr: SocketAddr,
 }
 
-/// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
-/// and refuses, at its HELLO gate, an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) and any new session while
-/// the feed is stale (`ID_REVOCATION_FEED_STALE`, SEAM-13 §3.16 rule 3). Keys `identity.feed.*` and
-/// `identity.max_clock_skew_s` (SEAM-19 rows owed in the docs PR).
-#[cfg(feature = "bed-file-identity")]
+/// S4.17 (a1); WP-D3-17 L2b (the XO's HIGH 2), every build: storage reads the verifier's revocation feed over
+/// `verifier.api` with its own `svc` leaf and refuses an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) at its
+/// HELLO gate and on every Dispatch, META call and `BindRelayPool` of an established session. `max_staleness_s` is the
+/// stale alert's threshold (L2b, operator ruling q122): a stale feed raises the alert and refuses nothing. Keys
+/// `identity.feed.*` and `identity.max_clock_skew_s` (SEAM-19 rows owed in the docs PR).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedConfig {
     /// `identity.feed.voters`: every verifier member (1-16, each `member_id` once), read by the restart read.
     pub(crate) voters: Vec<FeedVoterConfig>,
-    /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id`, the verifier's (development) cluster.
+    /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id` (a product identity's must be its verified
+    /// bundle's cluster; the bed's is the verifier's development cluster).
     pub(crate) cluster_id: [u8; 16],
     /// `identity.feed.max_staleness_s` (default 120, 1-3600), in milliseconds.
     pub(crate) max_staleness_ms: u64,
@@ -1420,27 +1420,7 @@ pub(crate) struct FeedConfig {
     pub(crate) max_skew_ms: u64,
 }
 
-/// SEAM-13 §3.25 defaults.
-#[cfg(feature = "bed-file-identity")]
-const FEED_MAX_STALENESS_S: u64 = 120;
-#[cfg(feature = "bed-file-identity")]
-const MAX_CLOCK_SKEW_S: u64 = 300;
-
-/// Exactly 32 hex digits.
-#[cfg(feature = "bed-file-identity")]
-fn hex16(s: &str) -> Option<[u8; 16]> {
-    let b = s.as_bytes();
-    if b.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (o, pair) in out.iter_mut().zip(b.as_chunks::<2>().0) {
-        *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
-}
-
-#[cfg(feature = "bed-file-identity")]
+/// `[identity.feed]` through nv-stx-config's one validation ([`FeedValues::validate`]); `None` when absent.
 fn feed_config(
     f: Option<&FeedValues>,
     skew: Option<u64>,
@@ -1448,53 +1428,22 @@ fn feed_config(
     let Some(f) = f else {
         return Ok(None);
     };
-    if f.voters.is_empty() || f.voters.len() > nv_stx_identity::revocation::MAX_MEMBER_KEYS {
-        return Err(field(
-            "identity.feed.voters",
-            "must name 1 to 16 verifier members",
-        ));
-    }
-    let mut voters: Vec<FeedVoterConfig> = Vec::with_capacity(f.voters.len());
-    for v in &f.voters {
-        let addr: SocketAddr = v
-            .addr
-            .parse()
-            .map_err(|_| field("identity.feed.voters.addr", "must be an IP:port literal"))?;
-        // SEAM-12 INV-NET-01: a named destination only
-        if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
-            return Err(field(
-                "identity.feed.voters.addr",
-                "must name a unicast address and a port 1-65535",
-            ));
-        }
-        let member_id = hex16(&v.member_id)
-            .ok_or_else(|| field("identity.feed.voters.member_id", "must be 32 hex digits"))?;
-        let node = NodeId::parse_text(&v.node)
-            .map_err(|_| field("identity.feed.voters.node", "must be a NodeId"))?;
-        if voters.iter().any(|w| w.member_id == member_id) {
-            return Err(field("identity.feed.voters", "a member named twice"));
-        }
-        voters.push(FeedVoterConfig {
-            member_id,
-            node,
-            addr,
-        });
-    }
-    let cluster_id = hex16(&f.cluster_id)
-        .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
-    let staleness = f.max_staleness_s.unwrap_or(FEED_MAX_STALENESS_S);
-    if !(1..=3600).contains(&staleness) {
-        return Err(field("identity.feed.max_staleness_s", "1 to 3600"));
-    }
-    let skew = skew.unwrap_or(MAX_CLOCK_SKEW_S);
-    if skew > 3600 {
-        return Err(field("identity.max_clock_skew_s", "0 to 3600"));
-    }
+    // SEAM-13 INV-ID-10: (WP-D3-17 L2b, the SEAM-19 key owner's conditions 1 and 3) one parser, and a threshold at or
+    // past TTL_MAX refused here
+    let v = f.validate(skew).map_err(|r| field(r.path, r.reason))?;
     Ok(Some(FeedConfig {
-        voters,
-        cluster_id,
-        max_staleness_ms: staleness * 1000,
-        max_skew_ms: skew * 1000,
+        voters: v
+            .voters
+            .into_iter()
+            .map(|w| FeedVoterConfig {
+                member_id: w.member_id,
+                node: w.node,
+                addr: w.addr,
+            })
+            .collect(),
+        cluster_id: v.cluster_id,
+        max_staleness_ms: v.max_staleness_s.saturating_mul(1000),
+        max_skew_ms: v.max_clock_skew_s.saturating_mul(1000),
     }))
 }
 
@@ -1574,8 +1523,8 @@ pub(crate) struct StorageConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
-    /// S4.17 (a1): the revocation feed storage's HELLO gate reads; `None` reads none.
-    #[cfg(feature = "bed-file-identity")]
+    /// S4.17 (a1): the revocation feed storage's HELLO gate, Dispatch, META and `BindRelayPool` checks read (WP-D3-17
+    /// L2b: every build); `None` reads none (a `dev-*` trust domain only, `acceptor::Identity::configure_feed`).
     pub(crate) identity_feed: Option<FeedConfig>,
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
@@ -2051,8 +2000,14 @@ fn parse_inner(
             ));
         }
     }
+    // WP-D3-17 L2b (the XO's HIGH 2): one parser in every build (the SEAM-19 key owner's condition 1)
     #[cfg(feature = "bed-file-identity")]
     let identity_feed = feed_config(v.identity.feed.as_ref(), v.identity.max_clock_skew_s)?;
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_feed = match &v.identity {
+        Some(i) => feed_config(i.feed.as_ref(), i.max_clock_skew_s)?,
+        None => None,
+    };
     // P3a: one identity source; a bed build's `identity.files` is required, so a store beside it is two
     #[cfg(feature = "bed-file-identity")]
     let identity_store = match &v.identity.store {
@@ -2223,7 +2178,6 @@ fn parse_inner(
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
-        #[cfg(feature = "bed-file-identity")]
         identity_feed,
         topology,
         #[cfg(feature = "bed-config-source")]
@@ -2273,6 +2227,7 @@ fn parse_inner(
             v.data_direct_min_bytes,
             v.data_write_direct,
             v.data_zero_ahead_off,
+            v.data_read_advice.as_deref(),
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,

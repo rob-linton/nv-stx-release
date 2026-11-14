@@ -270,7 +270,7 @@ fn run(b: &Bed, r: &mut Rec) -> Result<Done, Refusal> {
     drain_queue(&b.host, r, &mut Epoch(EPOCH))
 }
 
-fn argvs(r: &Rec) -> Vec<Vec<&'static str>> {
+fn argvs(r: &Rec) -> Vec<Vec<String>> {
     r.calls.iter().map(|c| c.argv()).collect()
 }
 
