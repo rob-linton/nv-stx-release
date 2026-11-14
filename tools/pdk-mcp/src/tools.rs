@@ -1,8 +1,9 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly fourteen tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
-//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
-//! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
+//! Exactly fifteen tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
+//! `dev_sessions_create`, `dev_sessions_start` and `dev_sessions_stop` create, start and stop a development session
+//! (start pins each card's development epoch from its live channel and sends the cards nothing);
+//! `dev_os_actions_report`, `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
 //! console never reaches a card for them, and none builds, captures, bootstraps, runs or performs anything on a card.
@@ -239,6 +240,9 @@ enum Effect {
     /// Replaces the session's workspace on each card it pinned, through the console, dropping every fault the session
     /// armed there; a repeat replaces it again at the next generation (`dev_sessions_reset`, `dev_sessions_reseed`).
     Replace,
+    /// Activates something and destroys nothing; a repeat answers it unchanged (`dev_sessions_start`: the console pins
+    /// each card's development epoch and sends the cards nothing).
+    Activate,
 }
 
 /// One tool: its MCP name, its fixed description, the `nv-stxctl` words it runs and the arguments it takes.
@@ -661,6 +665,20 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         words: &["console", "dev", "sessions", "reseed"],
         args: Args::Session,
         effect: Effect::Replace,
+    },
+    ToolSpec {
+        name: "dev_sessions_start",
+        description: "WRITES. Runs `nv-stxctl console dev sessions start <session_id> --output json` (POST \
+                      /dev/v1/sessions/{session_id}/start on the PDK console): makes a created development session of \
+                      the caller's active, pinning each of its cards' development epoch from the card's live channel; \
+                      nothing is sent to the cards. Every card must be connected, in development mode and delegate \
+                      dev, or the whole start is refused (channel disconnected, mode epoch stale, action not \
+                      delegated). A repeat on an active session answers it unchanged; another administrator's \
+                      session, or none, is not_found (exit 5). Needs a console-authority profile. A lost answer is an \
+                      error with kind outcome_unknown (exit 12): run dev_sessions_show to see.",
+        words: &["console", "dev", "sessions", "start"],
+        args: Args::Session,
+        effect: Effect::Activate,
     },
 ];
 
@@ -1179,7 +1197,7 @@ impl ToolSpec {
         let (read_only, destructive, idempotent) = match self.effect {
             Effect::Read => (true, false, true),
             Effect::Create | Effect::Record => (false, false, false),
-            Effect::RecordOnce => (false, false, true),
+            Effect::RecordOnce | Effect::Activate => (false, false, true),
             Effect::Stop => (false, true, true),
             Effect::Arm | Effect::Replace => (false, true, false),
         };

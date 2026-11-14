@@ -180,6 +180,12 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
             VIEW,
         ),
         (
+            vec!["console", "dev", "sessions", "start", DS],
+            format!("POST /dev/v1/sessions/{DS}/start HTTP/1.1"),
+            "{}",
+            VIEW,
+        ),
+        (
             vec!["console", "dev", "sessions", "stop", DS],
             format!("POST /dev/v1/sessions/{DS}/stop HTTP/1.1"),
             "{}",
@@ -229,8 +235,18 @@ fn dev_session_refusals_exit_by_their_problem() {
     let stop = ["console", "dev", "sessions", "stop", DS];
     let show = ["console", "dev", "sessions", "show", DS];
     let list = ["console", "dev", "sessions", "list"];
+    let start = ["console", "dev", "sessions", "start", DS];
     for (verb, status, problem, exit, needle) in [
         (&stop[..], 404, CONCEALED, 5, "not_found"),
+        // a start whose card no longer delegates `dev` refuses the whole start
+        (
+            &start[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (&start[..], 404, CONCEALED, 5, "not_found"),
         (&show[..], 404, CONCEALED, 5, "not_found"),
         (
             &CREATE[..],
@@ -259,6 +275,11 @@ fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
     let f = Fixture::new("ds-lost");
     for (verb, exit, what) in [
         (&CREATE[..], 12, Some("may have created the session")),
+        (
+            &["console", "dev", "sessions", "start", DS][..],
+            12,
+            Some("may have started the session"),
+        ),
         (
             &["console", "dev", "sessions", "stop", DS][..],
             12,

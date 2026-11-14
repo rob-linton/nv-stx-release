@@ -129,6 +129,13 @@ fn each_dev_session_tool_builds_its_exact_argv() {
             ],
         ),
         (
+            "dev_sessions_start",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "start", DS,
+            ],
+        ),
+        (
             "dev_sessions_reseed",
             json!({"session_id": DS, "profile": "pdk"}),
             &[
@@ -334,13 +341,14 @@ fn injected_or_malformed_arguments_are_refused() {
 }
 
 /// DENY: a session ID that is an option, reshapes the path, is another kind, upper case, the wrong length, all zeros,
-/// missing or not a string, for show, readiness, stop, reset and reseed alike. Paired with the ALLOW of the same tools
-/// above.
+/// missing or not a string, for show, readiness, start, stop, reset and reseed alike. Paired with the ALLOW of the same
+/// tools above.
 #[test]
 fn bad_session_ids_are_refused() {
     for name in [
         "dev_sessions_show",
         "dev_sessions_readiness",
+        "dev_sessions_start",
         "dev_sessions_stop",
         "dev_sessions_reset",
         "dev_sessions_reseed",
@@ -706,8 +714,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 35 tool names, in `tools/list` order.
-const NAMES: [&str; 35] = [
+/// The 36 tool names, in `tools/list` order.
+const NAMES: [&str; 36] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -743,10 +751,11 @@ const NAMES: [&str; 35] = [
     "dev_sessions_readiness",
     "dev_sessions_reset",
     "dev_sessions_reseed",
+    "dev_sessions_start",
 ];
 
-/// The fourteen writing tools, in `tools/list` order.
-const WRITERS: [&str; 14] = [
+/// The fifteen writing tools, in `tools/list` order.
+const WRITERS: [&str; 15] = [
     "dev_sessions_create",
     "dev_sessions_stop",
     "dev_os_actions_report",
@@ -761,13 +770,14 @@ const WRITERS: [&str; 14] = [
     "dev_faults_remove",
     "dev_sessions_reset",
     "dev_sessions_reseed",
+    "dev_sessions_start",
 ];
 
-/// The listing is exactly 35 tools with closed schemas: 21 read-only and the fourteen dev writes, which are the only
+/// The listing is exactly 36 tools with closed schemas: 21 read-only and the fifteen dev writes, which are the only
 /// ones not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
-fn listing_is_closed_and_only_the_fourteen_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (35, 14));
+fn listing_is_closed_and_only_the_fifteen_dev_tools_write() {
+    assert_eq!((TOOLS.len(), WRITERS.len()), (36, 15));
     assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 21);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
@@ -822,6 +832,15 @@ fn listing_is_closed_and_only_the_fourteen_dev_tools_write() {
     let stop = find("dev_sessions_stop").unwrap().listing();
     assert_eq!(stop["annotations"]["idempotentHint"], json!(true));
     assert_eq!(stop["annotations"]["destructiveHint"], json!(true));
+    // a start pins the cards' epochs in the console and sends the cards nothing; a repeat answers the active session
+    // unchanged: a write, not destructive, idempotent, and it never claims to reach a card
+    let start = find("dev_sessions_start").unwrap().listing();
+    assert_eq!(start["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(start["annotations"]["destructiveHint"], json!(false));
+    assert_eq!(start["annotations"]["idempotentHint"], json!(true));
+    let text = start["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES. Runs"), "{text}");
+    assert!(text.contains("nothing is sent to the cards"), "{text}");
     // a reset or reseed replaces the session's workspace on its cards and drops the session's faults there
     // (console reset_workspace relays dev.workspace.*; the card's workspace() clears the session's faults):
     // destructive, and each call is another generation

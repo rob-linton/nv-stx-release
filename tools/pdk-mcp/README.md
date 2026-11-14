@@ -20,6 +20,7 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_sessions_reset` | `nv-stxctl --output json [--profile <p>] console dev sessions reset <session_id>` | yes: resets the session's workspace on each card it pinned and drops the session's faults there |
 | `dev_sessions_reseed` | `nv-stxctl --output json [--profile <p>] console dev sessions reseed <session_id>` | yes: reseeds the session's workspace on each card it pinned and drops the session's faults there |
 | `dev_sessions_create` | `nv-stxctl --output json [--profile <p>] console dev sessions create --card <nd_…> [--card …] --workspace <ws> --operations <a,b,…> [--endpoint-allow <e>]… [--ttl <ttl_s>]` | yes: creates a development session |
+| `dev_sessions_start` | `nv-stxctl --output json [--profile <p>] console dev sessions start <session_id>` | yes: makes a created session active, pinning each card's development epoch in the console (no card is reached) |
 | `dev_sessions_stop` | `nv-stxctl --output json [--profile <p>] console dev sessions stop <session_id>` | yes: stops a development session |
 | `dev_os_actions_list` | `nv-stxctl --output json [--profile <p>] console dev os-actions list <session_id>` | no |
 | `dev_os_actions_report` | `nv-stxctl --output json [--profile <p>] console dev os-actions report <session_id> --card <nd_…> --action inspect\|restart --unit <unit>` | yes: appends an OS-action record to a session (it performs nothing on the card) |
@@ -51,7 +52,7 @@ JSON-RPC error -32602 before anything runs. The child's argv is built only from 
 become an option.
 
 - `operations_show` takes `op_id` (the canonical `op_…` text form) and an optional `wait_s` from 1 to 3600.
-- `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_stop`, `dev_sessions_reset`,
+- `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_start`, `dev_sessions_stop`, `dev_sessions_reset`,
   `dev_sessions_reseed` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
   form. Every other `dev_*` tool except `dev_sessions_create` takes it too.
 - `dev_os_actions_report` takes four arguments, all required:
@@ -122,10 +123,14 @@ become an option.
   As for sessions, the adapter is stricter than the CLI: a target, an ABI, a label, a trust anchor or a fault instance
   may not start with `-`.
 
-**Writes.** Exactly fourteen tools write, all on the PDK console's `/dev/v1`:
+**Writes.** Exactly fifteen tools write, all on the PDK console's `/dev/v1`:
 
 - `dev_sessions_create` and `dev_sessions_stop` create and stop a development session
   (`POST /dev/v1/sessions` and `POST /dev/v1/sessions/{ds}/stop`);
+- `dev_sessions_start` makes a created session active (`POST /dev/v1/sessions/{ds}/start`): the console pins each
+  card's development epoch from its live channel and sends the cards nothing. A card that is not connected, not in
+  development mode or no longer delegates `dev` refuses the whole start; a repeat on an active session answers it
+  unchanged (idempotent, not destructive). The card-reaching tools act on an active session's cards only;
 - `dev_sessions_reset` and `dev_sessions_reseed` replace the session's disposable workspace on its cards
   (`POST /dev/v1/sessions/{ds}/reset` and `…/reseed`): the console records the next workspace generation and, for an
   active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which resets or reseeds the
@@ -167,11 +172,11 @@ records an SSH/OS action that the tooling has already performed by other means: 
 for it. Run the action first, then report it. A card the session did not pin is refused (`permission_denied`, exit 4),
 and a session that is not the caller's, or is stopped or expired, is `not_found` (exit 5).
 
-**Console authority.** The 30 `dev_*` tools run at console authority. The profile
+**Console authority.** The 31 `dev_*` tools run at console authority. The profile
 they use (`profile`, or the file's `default_profile`) must be a profile of authority `console` for a PDK console. Any
 other profile gets the CLI's own refusal.
 
-**A lost answer.** When the answer to any of the fourteen writes is lost, the CLI exits 12. The result is then an error
+**A lost answer.** When the answer to any of the fifteen writes is lost, the CLI exits 12. The result is then an error
 (`isError` true) with kind `outcome_unknown`, never a success. The same holds when the adapter kills a write tool at
 its deadline, or a write tool's child ends on a signal. The session may or may not have been created or stopped, the
 record may or may not have been written, and the build or run may or may not have been cancelled: check with the

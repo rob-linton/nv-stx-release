@@ -245,15 +245,16 @@ fn tools_list_is_exactly_the_35_tools_with_closed_schemas() {
             "dev_sessions_readiness",
             "dev_sessions_reset",
             "dev_sessions_reseed",
+            "dev_sessions_start",
         ]
     );
-    assert_eq!(tools.len(), 35);
-    // 21 read-only and fourteen writes
+    assert_eq!(tools.len(), 36);
+    // 21 read-only and fifteen writes
     let read_only = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == json!(true))
         .count();
-    assert_eq!((read_only, tools.len() - read_only), (21, 14));
+    assert_eq!((read_only, tools.len() - read_only), (21, 15));
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -682,14 +683,16 @@ fn tools_list_is_exactly_the_35_tools_with_closed_schemas() {
     }
 }
 
-/// The initialize instructions name the fourteen writing tools and the four that reach a card, say the record tools only record (none builds, captures,
+/// The initialize instructions name the fifteen writing tools and the four that reach a card, say the record tools only record (none builds, captures,
 /// bootstraps, runs or touches a card), that the core-bootstrap record takes no credential, and what no tool does.
 #[test]
-fn initialize_instructions_name_the_fourteen_writes_and_that_records_only_record() {
+fn initialize_instructions_name_the_fifteen_writes_and_that_records_only_record() {
     let r = drive(&no_child(), req(1, "initialize", json!({})).as_bytes(), 1);
     let text = r[0]["result"]["instructions"].as_str().unwrap();
     for needle in [
-        "except fourteen",
+        "except fifteen",
+        "dev_sessions_start",
+        "start reaches no card",
         "Four reach a card. dev_faults_create and dev_faults_remove",
         "ARM and DISARM a failpoint fault",
         "dev_sessions_create",
@@ -753,6 +756,13 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
                 "sessions",
                 "readiness",
                 DS,
+            ],
+        ),
+        (
+            "dev_sessions_start",
+            json!({"session_id": DS}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "start", DS,
             ],
         ),
         (
@@ -835,7 +845,7 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
 }
 
 /// DENY: a lost answer to a write (the CLI's exit 12) is an error with kind outcome_unknown, never a success, for
-/// every one of the fourteen writes, the cancels and `dev_faults_remove` included; the CLI's stderr line stays inside the untrusted
+/// every one of the fifteen writes, the cancels and `dev_faults_remove` included; the CLI's stderr line stays inside the untrusted
 /// wrapper. Paired with the exit-0 ALLOWs.
 #[test]
 fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
@@ -846,6 +856,8 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
             json!({"cards": [ND], "workspace": "ws", "operations": ["a"]}),
         ),
         ("dev_sessions_stop", json!({"session_id": DS})),
+        // a lost answer to a start may have made the session active
+        ("dev_sessions_start", json!({"session_id": DS})),
         // a lost answer to a reset or reseed may have recorded the next workspace generation
         ("dev_sessions_reset", json!({"session_id": DS})),
         ("dev_sessions_reseed", json!({"session_id": DS})),

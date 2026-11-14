@@ -504,9 +504,10 @@ fn classify(msg: Value) -> Action {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "nv-stx-pdk-mcp", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "nv-stx tools; each runs one nv-stxctl verb. All are read-only except fourteen: \
-                                     dev_sessions_create and dev_sessions_stop, which create and stop a PDK console \
-                                     development session; dev_os_actions_report, dev_artifacts_record, \
+                    "instructions": "nv-stx tools; each runs one nv-stxctl verb. All are read-only except fifteen: \
+                                     dev_sessions_create, dev_sessions_start and dev_sessions_stop, which create, \
+                                     start and stop a PDK console development session (start reaches no card: it \
+                                     pins each card's epoch in the console); dev_os_actions_report, dev_artifacts_record, \
                                      dev_bundles_create, dev_core_bootstraps_record, dev_builds_request and \
                                      dev_runs_submit, which add a record to a session; and dev_builds_cancel and \
                                      dev_runs_cancel, which mark a build or run record cancelled. The record tools \

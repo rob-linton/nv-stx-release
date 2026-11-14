@@ -7,6 +7,10 @@
 //!   session view is printed.
 //! - `console dev sessions list`: `GET /dev/v1/sessions`, the caller's own sessions.
 //! - `console dev sessions show <ds>`: `GET /dev/v1/sessions/{ds}`.
+//! - `console dev sessions start <ds>`: `POST /dev/v1/sessions/{ds}/start` `{}`. The console pins each session card's
+//!   development epoch from its live channel and makes the session active; a card that is not connected, not in
+//!   development mode or does not delegate `dev` refuses the whole start. A repeat on an active session answers it
+//!   unchanged. Only the session's creator may start it.
 //! - `console dev sessions stop <ds>`: `POST /dev/v1/sessions/{ds}/stop` `{}`. Only the session's creator may stop it;
 //!   a repeat (or an already stopped session) answers the session unchanged.
 //! - `console dev sessions readiness <ds>`: `GET /dev/v1/sessions/{ds}/readiness`, each session card's five readiness
@@ -24,8 +28,8 @@
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
 //! card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED` (4); another administrator's session, or
-//! none, is the concealed 404 (5) on show, stop, reset and reseed alike. A lost answer to create, stop, reset or reseed
-//! is `outcome_unknown` (12), with a stderr line saying what the console may have done.
+//! none, is the concealed 404 (5) on show, start, stop, reset and reseed alike. A lost answer to create, start, stop,
+//! reset or reseed is `outcome_unknown` (12), with a stderr line saying what the console may have done.
 
 use std::io::Write;
 use std::ops::RangeInclusive;
@@ -38,7 +42,8 @@ use crate::remote::EXIT_USAGE;
 
 /// The session collection (`D/sessions`, per SEAM-17 §3.18.5).
 const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
-/// The `D/stop` suffix.
+/// The `D/start` and `D/stop` suffixes.
+const START_SUFFIX: &str = "/start";
 const STOP_SUFFIX: &str = "/stop";
 /// The `D/reset` and `D/reseed` suffixes.
 const RESET_SUFFIX: &str = "/reset";
@@ -62,8 +67,8 @@ pub(crate) const FLAGS: [&str; 5] = [
 ];
 
 const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
-                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `readiness <ds>`, `stop <ds>`, \
-                     `reset <ds>` and `reseed <ds>`";
+                     <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `readiness <ds>`, \
+                     `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +79,8 @@ pub(crate) enum DevSessionsCommand {
     List,
     /// `show <ds>`.
     Show(String),
+    /// `start <ds>`.
+    Start(String),
     /// `stop <ds>`.
     Stop(String),
     /// `reset <ds>`.
@@ -204,6 +211,7 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["create"] => DevSessionsCommand::Create(create(flags)?),
         ["list"] => DevSessionsCommand::List,
         ["show", ds] => DevSessionsCommand::Show(session_id(ds)?),
+        ["start", ds] => DevSessionsCommand::Start(session_id(ds)?),
         ["stop", ds] => DevSessionsCommand::Stop(session_id(ds)?),
         ["reset", ds] => DevSessionsCommand::Reset(session_id(ds)?),
         ["reseed", ds] => DevSessionsCommand::Reseed(session_id(ds)?),
@@ -248,6 +256,13 @@ pub(crate) fn run(
                 ),
             )
         }
+        DevSessionsCommand::Start(ds) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{START_SUFFIX}"),
+            Some("{}".to_owned()),
+            Some(
+                "the console may have started the session: run `console dev sessions show` to see",
+            ),
+        ),
         DevSessionsCommand::Stop(ds) => (
             format!("{DEV_SESSIONS_PATH}/{ds}{STOP_SUFFIX}"),
             Some("{}".to_owned()),
