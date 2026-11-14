@@ -42,8 +42,9 @@
 //! - **Then** (a worker thread): `InstallRelease` is queued and its result awaited; on `executed`,
 //!   `ActivateGeneration{n}` is queued and awaited. One batch then journals `active{n + 1}` (or `failed{n + 1}` with
 //!   the helper's code), the operation's terminal rev and its audit record. A result that never arrives leaves the
-//!   `activating` record standing and the operation `awaiting_reconciliation`: the outcome is unknown (SEAM-19 §3.17's
-//!   restart reconciliation of an `activating` record is owed).
+//!   `activating` record standing and the operation `awaiting_reconciliation`: the outcome is unknown until the next
+//!   agent start, whose restart reconciliation ([`reconcile`]; SEAM-19 §3.17 "Crash recovery") decides it from the
+//!   journal and the disk: `active` when `ActivateGeneration`'s effect is on disk, else `failed`, never an activation.
 //! - **The staged tree** stays: the agent removes a served staged tree only when its record is not durable, so the
 //!   tree the helper copies is in place until, and after, `active` is journalled.
 //! - **The update** (S2.2 task 5b): `PATCH …/{installation_id}` with `{desired_state: enabled|disabled}`, its
@@ -154,6 +155,9 @@ use super::operations::{self as ops, Entry, OPERATIONS_PATH};
 use super::package::{InstallTxn, PackageHost, eligible, idempotency_key};
 use super::session::{Answer, Head, read_body};
 use crate::journal::store::{AUDIT_RECORD, PersistPhase};
+
+pub(crate) mod reconcile;
+pub(crate) use reconcile::reconcile_at_start;
 
 /// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`): 73, moved from
 /// 25, which the console's `administrators.role_change` already held (SEAM-17 owner ruling, 10 November 2026).
