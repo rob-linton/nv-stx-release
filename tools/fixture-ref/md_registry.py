@@ -46,6 +46,15 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # (10 Nov 2026); the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2B, name="ClusterBootstrap",
                 tuple=[], alt=[], shape="plain", optional=False)]
+# Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
+# document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
+# (domain, tag) -> [(schema_id, schema_version, message, file)].
+PENDING_BODIES = {
+    # S4.7 S1 (WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 1): SEAM-14 §3.9 role bindings, both
+    # messages in one file; never 0x032E-0x0332
+    ("administrative", 0x06): [(0x0E02, 1, "RoleBinding", "role-binding.v1.proto")],
+    ("namespace", 0x43): [(0x0E01, 1, "NamespaceRoleBinding", "role-binding.v1.proto")],
+}
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -178,6 +187,22 @@ def body_schemas(fams):
             seen.add(sid)
             out.setdefault((dom, tag), []).append((sid, ver, msg, src))
     assert out, "§3.6.11 lists no body schema"
+    for (dom, tag), entries in PENDING_BODIES.items():
+        if (dom, tag) in out:
+            continue  # the document lists the body now: its row applies, this entry no longer does
+        assert (dom, tag) in tags, f"pending body for unregistered {dom} family 0x{tag:02X}"
+        for sid, ver, msg, src in entries:
+            # §3.5: 0x03, or the owning seam's number for a body another seam owns: SEAM-14's role bindings carry 0x0E
+            # (the SEAM-03 owner nv-stx5's allocation of 14 November 2026), and nothing else may
+            if sid >> 8 == 0x0E:
+                assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
+                    f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            else:
+                assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
+            assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
+            seen.add(sid)
+            out.setdefault((dom, tag), []).append((sid, ver, msg, src))
     return out
 
 
