@@ -123,10 +123,20 @@ pub const BATCH_RECORDS: usize = 4;
 /// takes up to `(BATCH_RECORDS - 1) × record_size` of it at `begin`, or writes record by record when none is left.
 pub const GATHER_BUDGET_BYTES: u64 = 384 << 20;
 
-/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends.
+/// The longest an erasure-coded PUT waits for gather budget before it is refused `IO_ADMISSION_REJECTED` (S3 `503
+/// SlowDown`), never written plain ([`PutSession::set_ec`]); the request's own deadline, when sooner, bounds it too. A
+/// hold returns its bytes when its session ends, which for a 16 MiB stripe is well under this bound.
+pub const EC_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends, and wakes the
+/// sessions waiting for budget ([`Self::take_within`]).
 #[derive(Debug)]
 pub struct GatherBudget {
     left: core::sync::atomic::AtomicU64,
+    /// The sessions inside [`Self::take_within`]'s wait; a returned hold notifies only when there is one.
+    waiters: core::sync::atomic::AtomicUsize,
+    lock: std::sync::Mutex<()>,
+    freed: std::sync::Condvar,
 }
 
 impl GatherBudget {
@@ -134,21 +144,56 @@ impl GatherBudget {
     pub const fn new(bytes: u64) -> Self {
         Self {
             left: core::sync::atomic::AtomicU64::new(bytes),
+            waiters: core::sync::atomic::AtomicUsize::new(0),
+            lock: std::sync::Mutex::new(()),
+            freed: std::sync::Condvar::new(),
         }
     }
 
     /// Takes `bytes`, or nothing when fewer are left.
     fn take(&'static self, bytes: u64) -> Option<GatherHold> {
-        use core::sync::atomic::Ordering::AcqRel;
+        // SeqCst with `GatherHold::drop`: a waiter that misses the bytes a hold returns is seen by that hold's notify
+        use core::sync::atomic::Ordering::SeqCst;
         self.left
-            .fetch_update(AcqRel, core::sync::atomic::Ordering::Acquire, |l| {
-                l.checked_sub(bytes)
-            })
+            .fetch_update(SeqCst, SeqCst, |l| l.checked_sub(bytes))
             .ok()
             .map(|_| GatherHold {
                 budget: self,
                 bytes,
             })
+    }
+
+    /// [`Self::take`], waiting up to `wait` for holds to return enough bytes (blocks the calling thread; the PUT
+    /// session's thread, never an async worker). Nothing when `wait` passes first.
+    #[cfg(feature = "ec-provisional")]
+    fn take_within(&'static self, bytes: u64, wait: std::time::Duration) -> Option<GatherHold> {
+        use core::sync::atomic::Ordering::SeqCst;
+        if let Some(h) = self.take(bytes) {
+            return Some(h);
+        }
+        let until = std::time::Instant::now().checked_add(wait)?;
+        let mut g = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiters.fetch_add(1, SeqCst);
+        let got = loop {
+            if let Some(h) = self.take(bytes) {
+                break Some(h);
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            g = self
+                .freed
+                .wait_timeout(g, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        };
+        self.waiters.fetch_sub(1, SeqCst);
+        drop(g);
+        got
     }
 }
 
@@ -172,9 +217,17 @@ struct GatherHold {
 
 impl Drop for GatherHold {
     fn drop(&mut self) {
-        self.budget
-            .left
-            .fetch_add(self.bytes, core::sync::atomic::Ordering::AcqRel);
+        use core::sync::atomic::Ordering::SeqCst;
+        let b = self.budget;
+        b.left.fetch_add(self.bytes, SeqCst);
+        // a waiter holds the lock from its count to its wait, so this notify, taken under it, is never lost
+        if b.waiters.load(SeqCst) > 0 {
+            let _g = b
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            b.freed.notify_all();
+        }
     }
 }
 
@@ -226,6 +279,9 @@ pub struct PutReady {
     inline: Option<InlineBody>,
     /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity records); `None` for every other body.
     ec: Option<super::ec::EcRows>,
+    /// Rob q125: a copied PUT's copies beyond its receipts (`m + 1` copies under an EC layout); `None` for every other
+    /// body.
+    copies: Option<super::ec::CopyRows>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
@@ -338,6 +394,11 @@ impl PutReady {
     /// writes beside the data records' rows ([`super::publication::PublishRequest::ec`]); `None` for every other body.
     pub fn ec(&self) -> Option<&super::ec::EcRows> {
         self.ec.as_ref()
+    }
+    /// Rob q125: a copied PUT's copies beyond its receipts, which its publication writes as more placements of each
+    /// record's RecordDirectory entry ([`super::publication::PublishRequest::copies`]); `None` for every other body.
+    pub fn copies(&self) -> Option<&super::ec::CopyRows> {
+        self.copies.as_ref()
     }
     /// B4: the body when it is carried inline (then there are no receipts).
     pub fn inline(&self) -> Option<&InlineBody> {
@@ -674,6 +735,10 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// S4.12 slice 1: the stripe of an erasure-coded PUT, when [`Self::set_ec`] made one.
     #[cfg(feature = "ec-provisional")]
     ec: Option<ec_session::EcState<'s>>,
+    /// Rob q125: the copy pools of a PUT written as `m + 1` full copies under an EC layout, when [`Self::set_copies`]
+    /// made them, and the copies written so far.
+    #[cfg(feature = "ec-provisional")]
+    copies: Option<copy_session::CopyState<'s>>,
     /// WP-M0-20 4c slice 2b: the sealer of an encrypted bucket's PUT ([`Self::begin_sealed`]); `None` for every raw PUT.
     /// A sealed session writes each record from its own buffer through `store`, sealed in place: never inline, never
     /// held, striped, erasure-coded or gathered from shared windows.
@@ -684,6 +749,12 @@ pub struct PutSession<'s, St: EncodedStore> {
 #[cfg(feature = "ec-provisional")]
 #[path = "put_ec.rs"]
 mod ec_session;
+
+/// Rob q125: the session half of a body written as `m + 1` full copies under an EC layout (`set_copies`, the copies'
+/// writes, their rows).
+#[cfg(feature = "ec-provisional")]
+#[path = "put_copies.rs"]
+mod copy_session;
 
 impl<St: EncodedStore> core::fmt::Debug for PutSession<'_, St> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -801,8 +872,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(s)
     }
 
-    /// [`Self::begin`] against `budget` (tests give a budget of their own).
-    pub(crate) fn begin_with(
+    /// [`Self::begin`] against `budget`, which then serves both the base batch and a stripe's extra buffers (tests,
+    /// here and in nv-stx-storage, give a budget of their own).
+    ///
+    /// # Errors
+    /// As [`Self::begin`].
+    pub fn begin_with(
         ctx: &RequestContext,
         store: &'s St,
         scope: StoreScope,
@@ -895,6 +970,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             chain: None,
             #[cfg(feature = "ec-provisional")]
             ec: None,
+            #[cfg(feature = "ec-provisional")]
+            copies: None,
             sealer: None,
         })
     }
@@ -1041,6 +1118,20 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             }
         }
         Ok(())
+    }
+
+    /// Rob q125: whether this session writes its records as `m + 1` copies ([`Self::set_copies`]).
+    pub fn copied(&self) -> bool {
+        #[cfg(feature = "ec-provisional")]
+        return self.copies.is_some();
+        #[cfg(not(feature = "ec-provisional"))]
+        false
+    }
+
+    /// Rob q125: whether this session writes any record: not an inline body (B4) and not empty. Only such a session
+    /// needs copies under an EC layout.
+    pub fn writes_records(&self) -> bool {
+        self.inline.is_none() && self.planned > 0
     }
 
     /// Whether the body's record is held for the caller (BENCH ARM (A) 1-sync only; always `false` otherwise).
@@ -1290,6 +1381,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.ec.is_some() {
             return self.write_ec(ids).await;
         }
+        // Rob q125: every copy of the batch on its own pool, sealed once when the session seals
+        #[cfg(feature = "ec-provisional")]
+        if self.copies.is_some() {
+            return self.write_copies(ids).await;
+        }
         if self.sealer.is_some() {
             return self.write_sealed(ids).await;
         }
@@ -1344,6 +1440,62 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(())
     }
 
+    /// WP-M0-20 4c slice 2b: seals one record's buffer in place with the session's sealer: its representation, the
+    /// sealed bytes and its TLVs (the PROFILE_CONTEXT and the key TLVs the sealer added). Rob q125: a copied sealed PUT
+    /// seals each record once and writes the same sealed bytes to every copy pool.
+    ///
+    /// # Errors
+    /// The sealer's refusal, or `check_sealed`'s (SEAM-05 INV-IO-09: never written raw).
+    fn seal_record(
+        &mut self,
+        record_id: RecordId,
+        mut buf: Vec<u8>,
+    ) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
+        let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let before = nv_stx_format::record::RecordHeaderV1 {
+            required_features: 0,
+            optional_features: 0,
+            kind: RecordKind::DataChunk,
+            representation_version: RAW.representation_version,
+            chunking_code: RAW.chunking.code,
+            chunking_version: RAW.chunking.version,
+            checksum_code: RAW.checksum_code,
+            compression_code: RAW.compression.code,
+            compression_version: RAW.compression.version,
+            encryption_code: RAW.encryption.code,
+            encryption_version: RAW.encryption.version,
+            tenant: *self.scope.tenant.as_bytes(),
+            namespace: *self.scope.namespace.as_bytes(),
+            security_domain: *self.security_domain.as_bytes(),
+            record_id: *record_id.as_bytes(),
+            allocation_id: [0; 16],
+            allocation_generation: 0,
+            segment_generation: 0,
+            logical_length: len,
+            stored_length: len,
+            check_block_size: 0,
+            record_sequence: 0,
+            staging_lease_id: [0; 16],
+            tlvs: vec![self.profile_context.clone()],
+        };
+        let mut header = before.clone();
+        let sealer = self
+            .sealer
+            .as_mut()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
+        sealer.seal(&mut header, &mut buf)?;
+        check_sealed(&before, &header)?;
+        let representation = Representation {
+            encryption: ReprTag {
+                code: header.encryption_code,
+                version: header.encryption_version,
+            },
+            ..RAW
+        };
+        Ok((representation, buf, header.tlvs))
+    }
+
     /// WP-M0-20 4c slice 2b: [`Self::write_pending`] for a sealed session. Each gathered record is sealed in its own
     /// buffer by the session's sealer, then the batch is written in one `write_records` call (one `fdatasync`), each
     /// record under the suite the sealer applied and with its key TLVs. A failure of any seal fails the session before
@@ -1354,53 +1506,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             Vec::with_capacity(payloads.len());
         for payload in payloads {
             // a sealed session is fed by `write` only (`write_shared` delegates), so each record is one owned buffer
-            let Payload::Flat(mut buf) = payload else {
+            let Payload::Flat(buf) = payload else {
                 return Err(refuse(err::ERR_INTERNAL));
             };
             let record_id = ids.record_id()?;
-            let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-            let before = nv_stx_format::record::RecordHeaderV1 {
-                required_features: 0,
-                optional_features: 0,
-                kind: RecordKind::DataChunk,
-                representation_version: RAW.representation_version,
-                chunking_code: RAW.chunking.code,
-                chunking_version: RAW.chunking.version,
-                checksum_code: RAW.checksum_code,
-                compression_code: RAW.compression.code,
-                compression_version: RAW.compression.version,
-                encryption_code: RAW.encryption.code,
-                encryption_version: RAW.encryption.version,
-                tenant: *self.scope.tenant.as_bytes(),
-                namespace: *self.scope.namespace.as_bytes(),
-                security_domain: *self.security_domain.as_bytes(),
-                record_id: *record_id.as_bytes(),
-                allocation_id: [0; 16],
-                allocation_generation: 0,
-                segment_generation: 0,
-                logical_length: len,
-                stored_length: len,
-                check_block_size: 0,
-                record_sequence: 0,
-                staging_lease_id: [0; 16],
-                tlvs: vec![self.profile_context.clone()],
-            };
-            let mut header = before.clone();
-            let sealer = self
-                .sealer
-                .as_mut()
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-            // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
-            sealer.seal(&mut header, &mut buf)?;
-            check_sealed(&before, &header)?;
-            let representation = Representation {
-                encryption: ReprTag {
-                    code: header.encryption_code,
-                    version: header.encryption_version,
-                },
-                ..RAW
-            };
-            sealed.push((record_id, representation, buf, header.tlvs));
+            let (representation, buf, tlvs) = self.seal_record(record_id, buf)?;
+            sealed.push((record_id, representation, buf, tlvs));
         }
         let records: Vec<RecordWrite<'_>> = sealed
             .iter()
@@ -1530,6 +1641,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 receipts: Vec::new(),
                 inline: Some(InlineBody { bytes, sha256 }),
                 ec: None,
+                copies: None,
             });
         }
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
@@ -1551,12 +1663,18 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         )?;
         #[cfg(not(feature = "ec-provisional"))]
         let ec = None;
+        // Rob q125: a copied PUT's copies, one set per record receipt (SEAM-05 INV-IO-01: every copy is durable)
+        #[cfg(feature = "ec-provisional")]
+        let copies = copy_session::rows(self.copies, self.receipts.len())?;
+        #[cfg(not(feature = "ec-provisional"))]
+        let copies = None;
         Ok(PutReady {
             logical_length,
             sha256,
             receipts: self.receipts,
             inline: None,
             ec,
+            copies,
         })
     }
 }
@@ -1611,6 +1729,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.stream.is_none()
             // the held record is written raw after the verdict; a sealed PUT never holds one
             && self.sealer.is_none()
+            // Rob q125: a copied PUT is never held (its held record would be written on one pool only)
+            && !self.copied()
             && self.planned == 1
             && self.receipts.is_empty()
             && self.pending.is_empty()
@@ -1637,6 +1757,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let max = nv_stx_format::object_meta::MAX_EARLIER_RECORDS.saturating_add(1);
         if !self.defer
             && !coded
+            && !self.copied()
             && self.stream.is_none()
             && self.inline.is_none()
             && (2..=max).contains(&self.planned)
@@ -1740,6 +1861,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         sha256,
                     }),
                     ec: None,
+                    copies: None,
                 },
                 Some(DeferredRecord {
                     lane,
@@ -1767,6 +1889,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 receipts: Vec::new(),
                 inline: None,
                 ec: None,
+                copies: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -1804,6 +1927,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if !self.defer
             && !self.defer_last
             && !coded
+            && !self.copied()
             && self.stream.is_some()
             && self.inline.is_none()
             && n >= 2
@@ -2009,6 +2133,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 receipts: self.receipts,
                 inline: None,
                 ec: None,
+                copies: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2226,6 +2351,7 @@ impl PutReady {
                 receipts,
                 inline: None,
                 ec: None,
+                copies: None,
             },
             PermitVerdict {
                 commit_id,
