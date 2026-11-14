@@ -459,28 +459,54 @@ impl RoleConfig {
             .keys()
             .map(|k| (k.clone(), PROVENANCE_DESIRED.to_owned()))
             .collect();
-        let bytes = nv_stx_config::effective::render(
-            role,
-            applied.generation,
-            release,
-            &self.preset,
-            serde_json::Value::Object(values.clone()),
-            &provenance,
-        )
-        .map_err(|e| format!("the {role} configuration does not render: {e}"))?;
+        let render = |generation: u64| {
+            nv_stx_config::effective::render(
+                role,
+                generation,
+                release,
+                &self.preset,
+                serde_json::Value::Object(values.clone()),
+                &provenance,
+            )
+            .map_err(|e| format!("the {role} configuration does not render: {e}"))
+        };
         let dir = self.services_root.join(role);
+        // SEAM-19 §3.10 ("+1 per rendered change"): the effective generation is the role directory's own,
+        // never the desired document's: the same rendering keeps the current generation, any change (a new document,
+        // a new release, a new preset) is the next one, so a release activated without a new apply still launches
+        let current = nv_stx_runtime::effective_file::current_generation(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (generation, bytes) = match current {
+            Some(c) => {
+                let same = render(c)?;
+                let on_disk =
+                    std::fs::read(dir.join(nv_stx_runtime::effective_file::generation_file(c)))
+                        .map_err(|e| {
+                            format!("{}: generation {c} unreadable: {e}", dir.display())
+                        })?;
+                if same == on_disk {
+                    (c, same)
+                } else {
+                    let next = c
+                        .checked_add(1)
+                        .ok_or_else(|| format!("{}: generation {c} is the last", dir.display()))?;
+                    (next, render(next)?)
+                }
+            }
+            None => (1, render(1)?),
+        };
         // 0440, the directory's setgid group (the role's); never a chown here (SEAM-19 §3.5)
-        nv_stx_runtime::effective_file::install(&dir, applied.generation, &bytes, 0o440, None)
-            .map_err(|e| {
+        nv_stx_runtime::effective_file::install(&dir, generation, &bytes, 0o440, None).map_err(
+            |e| {
                 format!(
-                    "{}: generation {} was not installed: {e}",
-                    dir.display(),
-                    applied.generation
+                    "{}: generation {generation} was not installed: {e}",
+                    dir.display()
                 )
-            })?;
-        tracing::info!(role, f.generation = applied.generation, release = %artifact,
-            "the role's effective configuration is installed");
-        Ok(Installed::Generation(applied.generation))
+            },
+        )?;
+        tracing::info!(role, f.generation = generation, f.desired_generation = applied.generation,
+            release = %artifact, "the role's effective configuration is installed");
+        Ok(Installed::Generation(generation))
     }
 }
 

@@ -815,6 +815,45 @@ fn s16_applied_kms_document_is_installed_before_the_launch() {
     assert_eq!(mode & 0o7777, 0o440);
 }
 
+/// S1.6 part 3 (SEAM-19 §3.10 "+1 per rendered change"): the effective generation is the role directory's own. A
+/// relaunch with nothing changed keeps it; a new release under the same applied document (an activation without a new
+/// apply) installs the next one, so the role still launches; it never goes back.
+#[test]
+fn s16_a_new_release_without_a_new_apply_installs_the_next_effective_generation() {
+    use crate::mgmt::desired_config::Installed;
+    let d = tmp("s16-gen");
+    let body = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/s16-kms-desired.json"
+    ));
+    let cfg = applied_config(&d.0, Some(body));
+    let dir = cfg.services_root.join("kms");
+    assert_eq!(cfg.install("kms", &A), Ok(Installed::Generation(1)));
+    assert_eq!(
+        cfg.install("kms", &A),
+        Ok(Installed::Generation(1)),
+        "unchanged"
+    );
+    assert_eq!(
+        cfg.install("kms", &B),
+        Ok(Installed::Generation(2)),
+        "new release"
+    );
+    assert_eq!(
+        std::fs::read_link(dir.join(nv_stx_runtime::effective_file::CURRENT)).unwrap(),
+        PathBuf::from("effective-2.json")
+    );
+    let two = std::fs::read(dir.join("effective-2.json")).unwrap();
+    let release =
+        nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&two, "kms")
+            .unwrap()
+            .release;
+    assert_eq!(release, "b2".repeat(32));
+    assert_eq!(cfg.install("kms", &B), Ok(Installed::Generation(2)));
+    // back to release A is a new rendered change too: generation 3, never a return to 1
+    assert_eq!(cfg.install("kms", &A), Ok(Installed::Generation(3)));
+}
+
 /// S1.6 part 3. DENY: the role directory is missing (packaging did not create it), so the configuration cannot be
 /// installed: nothing is queued and no token is held. PRESERVE: a document with no kms entry writes nothing and
 /// launches kms as before.
