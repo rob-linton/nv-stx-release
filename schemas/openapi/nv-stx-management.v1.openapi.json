@@ -250,7 +250,15 @@
           "verified": { "type": "boolean" },
           "verified_against": { "enum": ["caller_supplied_trust_anchor"], "type": "string" }
         },
-        "required": ["policy_id", "seq", "verified", "objects", "refused", "trust_anchor_sha256", "verified_against"],
+        "required": [
+          "policy_id",
+          "seq",
+          "verified",
+          "objects",
+          "refused",
+          "trust_anchor_sha256",
+          "verified_against"
+        ],
         "type": "object"
       },
       "ByteRange": {

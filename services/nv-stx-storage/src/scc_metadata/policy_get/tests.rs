@@ -113,19 +113,18 @@ fn allow_the_root_gets_exactly_the_ids_and_the_public_profile() {
     assert_eq!(r.etag_revision, None);
     assert!(r.audit_ref.is_empty());
     let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    let top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    let mut want = PUBLIC_FIELDS.to_vec();
-    want.sort_unstable();
-    assert_eq!(top, want);
-    let dest: Vec<&str> = v["destination"]
+    // the ruling's list, spelled out here (never read back from the handler)
+    let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    top.sort_unstable();
+    assert_eq!(top, ["dest_id", "destination", "repository_id"]);
+    let mut dest: Vec<&str> = v["destination"]
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
-    let mut want = PUBLIC_DESTINATION_FIELDS.to_vec();
-    want.sort_unstable();
-    assert_eq!(dest, want);
+    dest.sort_unstable();
+    assert_eq!(dest, ["bucket", "kind", "prefix"]);
     let hex: String = DEST.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(v["dest_id"], hex.as_str());
     assert_eq!(v["repository_id"], repository().to_text().as_str());

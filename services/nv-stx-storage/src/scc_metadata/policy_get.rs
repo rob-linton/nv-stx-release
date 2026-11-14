@@ -14,7 +14,7 @@
 //!    stale session are one concealed `ERR_CONCEALED_NOT_FOUND`, the same code and body (condition 2). A store failure
 //!    is `AUZ_DEPENDENCY_UNAVAILABLE`, quorum loss `MD_QUORUM_UNAVAILABLE`; never not-found or empty.
 //! 4. **Answer.** `200` with exactly `{"dest_id", "repository_id", "destination": {"kind", "bucket", "prefix"}}`: the
-//!    IDs and the public profile, decoded here from the Destination's SEAM-24 profile bytes ([`PUBLIC_FIELDS`]). No
+//!    IDs and the public profile, decoded here from the Destination's SEAM-24 profile bytes ([`public_body`]). No
 //!    credential, account, endpoint, egress grant or key material is ever named (condition 1). No ETag, no audit
 //!    reference: nothing is written.
 //!
@@ -36,10 +36,6 @@ use super::{ProductHandler, chain_scope, deadline_of};
 /// The forwarding provider admitted to name it.
 pub(crate) const CP_005: &str = super::backup_policy::CP_005;
 
-/// The answer's members, and the destination's, in this order; nothing else is ever rendered (ruling condition 1).
-pub(crate) const PUBLIC_FIELDS: [&str; 3] = ["dest_id", "repository_id", "destination"];
-/// The `destination` member's members.
-pub(crate) const PUBLIC_DESTINATION_FIELDS: [&str; 3] = ["kind", "bucket", "prefix"];
 /// The one destination kind v1 stores.
 const KIND_LOOPBACK: &str = "development_loopback";
 

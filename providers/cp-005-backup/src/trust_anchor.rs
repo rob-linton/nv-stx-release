@@ -105,7 +105,7 @@ pub fn encode(b: &[u8]) -> String {
 /// re-encode).
 fn decode(text: &str) -> Option<Vec<u8>> {
     let t = text.as_bytes();
-    if t.is_empty() || t.len() % 4 != 0 {
+    if t.is_empty() || !t.len().is_multiple_of(4) {
         return None;
     }
     let pad = t.iter().rev().take_while(|c| **c == b'=').count();
