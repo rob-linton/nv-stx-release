@@ -220,6 +220,7 @@ struct Cp023(Mutex<HostSession>);
 impl crate::mgmt::cluster_dispatch::RouteHandler for Cp023 {
     fn dispatch(
         &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
         request: &DispatchRequest,
         relay: &mut dyn FnMut(
             &[u8; 32],
