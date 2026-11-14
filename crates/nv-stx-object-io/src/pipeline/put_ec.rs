@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
+use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope, WriteIo};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::desc::MediaClass;
@@ -75,6 +75,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             || self.inline.is_some()
             || self.holds_record()
             || self.stream.is_some()
+            // WP-M0-20 4c slice 2b: a sealed PUT is written record by record through its own store
+            || self.sealer.is_some()
             || self.cutter.received() > 0
         {
             return plain(EcPlain::Session);
@@ -249,6 +251,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     media: MediaClass::Nvme,
                     records: vec![r],
                     stream: None,
+                    // EC data and parity fragments keep the pool's path (SEAM-04 owner's condition 3)
+                    io: WriteIo::Pool,
                 },
             ));
         }

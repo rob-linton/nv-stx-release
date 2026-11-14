@@ -54,6 +54,11 @@ const CAP: [u8; 16] = [0x5C; 16];
 #[cfg(test)]
 pub(in crate::exec) mod ec_tests;
 
+// WP-M0-20 4c slice 2b: CP-011 sealed PUT and GET against a real KMS serve, on this module's real pools
+#[cfg(feature = "provider-cp-011")]
+#[cfg(test)]
+mod cp011_e2e;
+
 /// Record IDs `[tag, n, ...]`, distinct per session.
 struct Ids(u8, u8);
 
@@ -206,6 +211,7 @@ const SMALL: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: 0,
+    direct_min_object_bytes: 0,
 };
 
 /// Two PUT sessions of three records each over ONE pool, written concurrently on one current-thread task; through the

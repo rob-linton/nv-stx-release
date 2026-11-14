@@ -181,6 +181,10 @@ impl DataReady {
     }
 }
 
+/// WP-D3-17 L2b (the SEAM-19 key owner's condition (a)): readiness's closed advisory set (`data.advisories`, never
+/// `data.reasons`), declared in [`crate::advisory`].
+pub use crate::advisory::AdvisoryCode;
+
 /// The five footprint states of MVP §18 L1358, as SEAM-17 §3.11.1 `Footprint.state` names them, in snake_case JSON.
 ///
 /// `Absent` and `Dormant` describe a node where no nv-stx process runs, so only an observer outside the agent (an
@@ -273,7 +277,7 @@ pub struct NodeReadiness {
 }
 
 /// A role's display name (the SEAM-18 `svc` spellings); exhaustive, so a new role must be named here.
-const fn role_name(role: nv_stx_types::topology::ServiceRole) -> &'static str {
+pub(crate) const fn role_name(role: nv_stx_types::topology::ServiceRole) -> &'static str {
     use nv_stx_types::topology::ServiceRole as R;
     match role {
         R::Agent => "agent",

@@ -52,7 +52,8 @@ pub(crate) struct Values {
     placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
-    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    /// P3a: a product build's `[identity]` holds `[identity.store]` ([`StoreValues`]) and (WP-D3-17 L2b) `[identity.feed]`
+    /// with `identity.max_clock_skew_s`, never `identity.files`; absent, as before.
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
@@ -102,9 +103,10 @@ pub(crate) struct Values {
     /// storage target needs `compat-only`: its payload rides inline in nvrpc frames, declared, never a silent fallback.
     #[serde(default)]
     transport: Option<TransportValues>,
-    /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
-    /// answers to. Absent: no provider is admitted, and a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    /// WP-D0-17 task 1 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace
+    /// authorization selection this lb's linked CP-018 answers to. Absent: no provider is admitted, and a namespace that
+    /// selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<Authz>,
     /// RDMA R2 (bed only, with the cuObject provider linked; DEVELOPMENT-ONLY): the RDMA device the lb answers a GET
@@ -230,9 +232,9 @@ struct CuObject {
 }
 
 /// WP-D0-17 task 1: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits,
-/// as the bed source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide. A
-/// stand-in for SEAM-16 package admission, which replaces it.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+/// as the bed source and the signed metadata catalog spell a namespace's `authz_selection`) that a namespace must select
+/// for CP-018 to decide. A stand-in for SEAM-16 package admission, which replaces it.
+#[cfg(feature = "provider-cp-018")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authz {
@@ -565,6 +567,15 @@ struct Identity {
     /// build. With `identity.files` it refuses (78).
     #[serde(default)]
     store: Option<StoreValues>,
+    /// WP-D3-17 L2b (as storage's; the XO's HIGH 2: every build): `[identity.feed]`, the verifier's revocation feed, in
+    /// nv-stx-config's one shape and validation (the SEAM-19 key owner's condition 1; it holds no bed-only key). Absent:
+    /// a `dev-*` trust domain starts with the advisory `revocation_feed_unconfigured`, any other refuses the start
+    /// (`session::configure_feed`).
+    #[serde(default)]
+    feed: Option<nv_stx_config::bootstrap::FeedValues>,
+    /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300), read only with `[identity.feed]`.
+    #[serde(default)]
+    max_clock_skew_s: Option<u64>,
 }
 
 /// `[identity.store]` as written.
@@ -825,6 +836,9 @@ pub(crate) struct LbConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
+    /// WP-D3-17 L2b (every build): `[identity.feed]` validated by nv-stx-config
+    /// ([`nv_stx_config::bootstrap::FeedValues`]); `None` when absent.
+    pub(crate) identity_feed: Option<nv_stx_config::bootstrap::IdentityFeed>,
     /// S1.23 P11: the signed metadata catalog of the endpoint directory (`[metadata]`); `None`: an empty directory.
     #[cfg(not(feature = "bed-file-identity"))]
     #[cfg_attr(
@@ -853,7 +867,7 @@ pub(crate) struct LbConfig {
     /// S5.6-3a: `transport.fallback_profile = "compat-only"` is declared (required by a `tcp://` target).
     pub(crate) compat_profile: bool,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
@@ -1131,6 +1145,23 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
         None => None,
     };
+    // WP-D3-17 L2b: one parser (the SEAM-19 key owner's condition 1); a threshold at or past TTL_MAX is refused here (3)
+    #[cfg(feature = "bed-file-identity")]
+    let identity_feed = v
+        .identity
+        .feed
+        .as_ref()
+        .map(|f| f.validate(v.identity.max_clock_skew_s))
+        .transpose()
+        .map_err(|r| field(r.path, r.reason))?;
+    // WP-D3-17 L2b (the XO's HIGH 2): the same parser in a product build
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_feed = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.feed.as_ref().map(|f| f.validate(i.max_clock_skew_s)))
+        .transpose()
+        .map_err(|r| field(r.path, r.reason))?;
     #[cfg(not(feature = "bed-file-identity"))]
     let identity_store = v
         .identity
@@ -1257,7 +1288,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
         Some(_) => return Err(field("md5_workers", "must be 1-16")),
     };
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    // SEAM-14 INV-AUZ-62: refused at load when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match v.authz {
         None => None,
         Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
@@ -1324,6 +1356,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
+        identity_feed,
         #[cfg(not(feature = "bed-file-identity"))]
         catalog,
         topology,
@@ -1333,7 +1366,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         md5_workers,
         storage_targets,
         compat_profile,
-        #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+        #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
@@ -1382,7 +1415,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// 128 lowercase hex digits as a DM-CBE `ProviderRef` (two 16-byte IDs, never all-zero, then a 32-byte digest).
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     use nv_stx_types::canon::{Cbe as _, Reader};
     let (a, b) = (s.get(..64)?, s.get(64..)?);
@@ -1409,5 +1442,6 @@ pub(crate) fn load(path: &Path) -> Result<LbConfig, LbConfigError> {
     parse(&bytes)
 }
 
+// WP-D3-17 L2b: the session's product tests parse their `[identity.feed]` here
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

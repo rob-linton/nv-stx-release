@@ -6,10 +6,13 @@
 //! 1. the epoch (in `unit_control.rs`, before this module runs);
 //! 2. `packages/staged/<artifact>.manifest.json`, opened beneath `/` with no symlink in any component, a regular
 //!    `nvstx-agent` file with one link, then [`PinnedManifest::open`]: bytes that do not hash to `artifact` are
-//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7) and `native-dependency` (the SEAM-19 joint ruling
-//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026) are installed; `core`
-//!    stays with the updater;
-//! 3. the destination: `releases/<hex>` for a provider or plugin; `releases/native-deps/<name>/<release_id>` for a
+//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7), `native-dependency` (the SEAM-19 joint ruling
+//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026) and `kms-service` (the
+//!    co-owners' ruling 3, 13 November 2026) are installed; `core` stays with the updater. Installing a kms-service
+//!    release is inert: it starts and enables no unit and writes nothing under `roles/` (only the role activation
+//!    below does);
+//! 3. the destination: `releases/<hex>` for a provider, plugin or kms-service;
+//!    `releases/native-deps/<name>/<release_id>` for a
 //!    native-dependency, where `<name>` and `<release_id>` come only from the verified manifest and each must be one
 //!    plain path component (non-empty, at most 128 bytes, no `/` or NUL, no leading `.`, so never `.`, `..` or a
 //!    `.tmp-` name), and `native-deps/` and `native-deps/<name>/` are created root 0755 when absent and opened with no
@@ -28,6 +31,14 @@
 //!    then the parent `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree;
 //!    `native-deps` is not 64 hex digits either, so the reader never takes it for a release (it opens only the name
 //!    an `active` link gives, and refuses any name that is not a digest).
+//! 7. a release whose manifest lists `core_layout::RELEASE_SYSUSERS` (SEAM-19 §3.4: the release brings its own
+//!    account) must be a provider release listing it 0444, whose entrypoints name exactly one instance of the compiled
+//!    `INTERIM_PROVIDER_ENTRYPOINTS`, and that instance must have a §3.2 account (user = group) and a group ceiling in
+//!    the compiled tables; this is checked from the manifest before step 3, so a refusal writes nothing. After step 6
+//!    (or a verified existing tree) the installed fragment is read beneath the release, with no symlink, and held to
+//!    `parse_release_sysusers` for that account and ceiling. A fragment refused there leaves the inert tree in place
+//!    (a re-run refuses it the same way, and no account means no start). The caller (`unit_control.rs`) then runs
+//!    `systemd-sysusers` on the installed file.
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
@@ -67,6 +78,27 @@
 //! 9. then `generation` written `n + 1` through `write_atomic` (0444). Link first, generation second: a crash between
 //!    leaves the link at `n + 1` and the generation at `n`, and a re-run with the expected `n` finishes the job.
 //!
+//! **ActivateGeneration of a role** `{target: {role: "kms"}, artifact, generation}` (the SEAM-19 co-owners' Q2 lift
+//! and ruling 2 of 13 November 2026; KMS launch token slice (b0)). The caller (`unit_control.rs`) has checked the epoch
+//! and found, at the request's `journal_seq`, the role's latest `RoleActivation` record, `activating` with this
+//! `artifact` and a generation `g`; then [`activate_role`]:
+//! 0. this node must be eligible for the role ([`role_eligible`]: the role unit's account is in `/etc/passwd`, an
+//!    interim signal until slice (b2)'s `RoleDesiredState` reader; ruling 3: eligibility is checked here, never at
+//!    install), else refused before anything changes;
+//! 1. `g` must be greater than the request's expected `generation` `n`, else `DEP_GENERATION_CONFLICT` (a rollback);
+//! 2. the staged manifest as for an installation, which must be the role row's kind (`kms-service`), list the row's
+//!    unit (`nv-stx-kms.service`) in `units[]` (Q-b: the manifest is checked at activation, not at each start), list
+//!    `bin/<entrypoint>` as a 0555 entrypoint, and pin no native-dependency (a role has no bind location);
+//! 3. `releases/<hex>` must pass InstallRelease's step 3;
+//! 4. `roles/` and `roles/<role>/` created root 0755 when absent and opened with no symlink; `generation` and
+//!    `active` read as an installation's step 6 reads them: a state already at (`g`, `<hex>`) is Executed, a link with
+//!    no generation file is refused except a crashed first activation's, a generation file with no link is refused,
+//!    and the current generation (absent = 0) must equal `n`, else `DEP_GENERATION_CONFLICT`;
+//! 5. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, the directory
+//!    `fsync`ed, renamed over `active`, the directory `fsync`ed;
+//! 6. then `generation` written `g` through `write_atomic` (0444): ruling 2, C3, two files in one order. A crash
+//!    between leaves the link at `<hex>` and the generation at `n`; a re-run with the expected `n` finishes the job.
+//!
 //! Every path below `/` is opened beneath its parent's descriptor: no symlink is followed in any component (owner
 //! ruling, "writer rules"). [`InstallPorts`] carries the test-only failpoints; production uses [`NoFailpoints`].
 
@@ -76,7 +108,11 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 
-use nv_stx_config::bootstrap::interim_provider_entrypoint;
+use nv_stx_config::bootstrap::{
+    INTERIM_PROVIDER_ENTRYPOINTS, interim_provider_account_groups, interim_provider_entrypoint,
+    interim_provider_service_account,
+};
+use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_release_sysusers};
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
@@ -93,6 +129,7 @@ use rustix::io::Errno;
 use crate::fsview;
 use crate::queue::{self, Refusal, errno};
 use crate::release::CARD_STATE;
+use crate::unit_control::RoleUnit;
 
 /// The agent's staged trees, relative to `/` (SEAM-19 §3.9).
 const STAGED_REL: &str = "var/lib/nv-stx/packages/staged";
@@ -123,6 +160,9 @@ const MAX_COMPONENT_BYTES: usize = 128;
 const ACTIVE: &str = "active";
 const ACTIVE_TMP: &str = "active.tmp";
 const GENERATION: &str = "generation";
+
+/// The roles directory beneath the state directory (SEAM-19 §3.9 `roles/<role>/`).
+const ROLES: &str = "roles";
 
 /// The largest generation file: 16 digits and a newline, with room to see an oversize one.
 const MAX_GENERATION_BYTES: u64 = 32;
@@ -345,8 +385,10 @@ pub(crate) fn pinned(
     Ok(m)
 }
 
-/// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7) or native-dependency
-/// (joint ruling, 12 November 2026).
+/// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7), native-dependency
+/// (joint ruling, 12 November 2026) or kms-service (the SEAM-19 co-owners' ruling 3, 13 November 2026). A kms-service
+/// release takes the same walk to `releases/<hex>` as a provider's and stays inert there: only [`activate_role`]
+/// writes `roles/kms/`, and nothing here starts or enables a unit.
 fn installable(
     root: &OwnedFd,
     artifact: &ArtifactDigest,
@@ -356,10 +398,13 @@ fn installable(
     // SEAM-19 INV-DEP-20: core goes only through the core updater
     if !matches!(
         m.kind(),
-        ArtifactKind::Provider | ArtifactKind::Plugin | ArtifactKind::NativeDependency
+        ArtifactKind::Provider
+            | ArtifactKind::Plugin
+            | ArtifactKind::NativeDependency
+            | ArtifactKind::KmsService
     ) {
         return Err(Refusal::refused(format!(
-            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency)",
+            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency and kms-service)",
             m.kind()
         )));
     }
@@ -734,15 +779,86 @@ struct Dest<'a> {
     shown: String,
 }
 
+/// What InstallRelease did: its detail, and whether the installed release carries a checked `sysusers.d` fragment
+/// that the caller applies next (module doc, step 7).
+#[derive(Debug)]
+pub(crate) struct Installed {
+    pub(crate) detail: String,
+    pub(crate) sysusers: bool,
+}
+
+/// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
+struct Account {
+    instance: &'static str,
+    user: &'static str,
+    groups: &'static [&'static str],
+}
+
+/// Step 7's manifest half: `None` when the manifest lists no fragment.
+fn fragment_account(m: &PinnedManifest) -> Result<Option<Account>, Refusal> {
+    let Some(f) = m.files().iter().find(|f| f.path == RELEASE_SYSUSERS) else {
+        return Ok(None);
+    };
+    // §3.4 and the §3.2 account rule: only a provider release brings an account, and only its own instance's
+    if m.kind() != ArtifactKind::Provider || f.mode != FileMode::ReadOnly {
+        return Err(Refusal::refused(format!(
+            "{RELEASE_SYSUSERS} is admitted only as a 0444 file of a provider release"
+        )));
+    }
+    let named: Vec<&'static str> = INTERIM_PROVIDER_ENTRYPOINTS
+        .iter()
+        .filter(|(_, e)| {
+            let bin = format!("bin/{e}");
+            m.entrypoints().iter().any(|x| x.path == bin)
+        })
+        .map(|&(i, _)| i)
+        .collect();
+    let [instance] = named[..] else {
+        return Err(Refusal::refused(format!(
+            "a release with {RELEASE_SYSUSERS} names {} provider instances by its entrypoints, not exactly one",
+            named.len()
+        )));
+    };
+    match (
+        interim_provider_service_account(instance),
+        interim_provider_account_groups(instance),
+    ) {
+        (Some((user, group)), Some(groups)) if user == group => Ok(Some(Account {
+            instance,
+            user,
+            groups,
+        })),
+        _ => Err(Refusal::refused(format!(
+            "{instance} has no service account its release may create"
+        ))),
+    }
+}
+
+/// Step 7's fragment half: the installed `releases/<leaf>/`[`RELEASE_SYSUSERS`] declares exactly `a`'s account.
+fn check_fragment(releases: &OwnedFd, leaf: &str, a: &Account) -> Result<(), Refusal> {
+    let what = format!("releases/{leaf}/{RELEASE_SYSUSERS}");
+    let tree = openat(releases, leaf, dir_flags(), Mode::empty()).map_err(|e| errno(&what, e))?;
+    let fd = fsview::open_file(&tree, RELEASE_SYSUSERS).map_err(|e| errno(&what, e))?;
+    let bytes = fsview::read_bounded(fd, MAX_FRAGMENT_BYTES).map_err(|e| errno(&what, e))?;
+    parse_release_sysusers(&bytes, a.user, a.groups).map_err(|e| {
+        Refusal::refused(format!(
+            "{what} is not {}'s account {} ({e})",
+            a.instance, a.user
+        ))
+    })?;
+    Ok(())
+}
+
 /// InstallRelease (module doc).
 pub(crate) fn install_release(
     root: &OwnedFd,
     o: &Owners,
     artifact: &ArtifactDigest,
     ports: &mut dyn InstallPorts,
-) -> Result<String, Refusal> {
+) -> Result<Installed, Refusal> {
     let m = installable(root, artifact, o)?;
     let exp = expect(&m)?;
+    let account = fragment_account(&m)?;
     let state = state_dir(root, o)?;
     let releases = dir_at(&state, "releases", o.root_uid)?;
     if m.kind() == ArtifactKind::NativeDependency {
@@ -755,7 +871,12 @@ pub(crate) fn install_release(
             leaf: rid,
             shown: format!("releases/{NATIVE_DEPS}/{name}/{rid}"),
         };
-        return install_tree(root, &m, &exp, &dest, o, ports);
+        // a native-dependency is never a provider, so `fragment_account` has refused a fragment already
+        let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
+        return Ok(Installed {
+            detail,
+            sysusers: false,
+        });
     }
     let name = hex(&artifact.0);
     let dest = Dest {
@@ -763,7 +884,14 @@ pub(crate) fn install_release(
         leaf: &name,
         shown: format!("releases/{name}"),
     };
-    install_tree(root, &m, &exp, &dest, o, ports)
+    let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
+    if let Some(a) = &account {
+        check_fragment(&releases, &name, a)?;
+    }
+    Ok(Installed {
+        detail,
+        sysusers: account.is_some(),
+    })
 }
 
 /// InstallRelease's steps 3 to 6 (module doc) into `dest`.
@@ -1263,6 +1391,191 @@ pub(crate) fn activate_generation(
     Ok(format!("{inst} generation {next} active at release {name}"))
 }
 
+/// The directory `roles/<role>/` beneath the state directory, `roles/` and `<role>/` created root 0755 when absent,
+/// each opened with no symlink.
+fn role_dir(state: &OwnedFd, role: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
+    let roles = ensure_dir(state, ROLES, o)?;
+    ensure_dir(&roles, role, o)
+}
+
+/// The role's `roles/<role>/generation` (absent = `None`), read by the activation's own reader: a role start compares
+/// it with the `active` record its `journal_seq` names (ruling 2, C3). A missing `roles/` or `roles/<role>/` is
+/// refused: the role was never activated.
+pub(crate) fn role_generation(
+    root: &OwnedFd,
+    o: &Owners,
+    role: &str,
+) -> Result<Option<u64>, Refusal> {
+    let state = state_dir(root, o)?;
+    let roles = dir_at(&state, ROLES, o.root_uid)?;
+    let dir = dir_at(&roles, role, o.root_uid)?;
+    read_generation(&dir, o)
+}
+
+/// Whether this node may run the role of `row`: its unit's account (`row.account`, `nvstx-kms` for kms) is an entry of
+/// `/etc/passwd`, read beneath `root` (the helper's root descriptor, which tests point at a temporary root) with the
+/// trust checks of the agent's own account read. An untrusted, unreadable or malformed file refuses: fail closed.
+///
+/// This is the same signal the agent's `service_admission.rs` uses to bind its socket (`UnitSource::any_installed`
+/// over `UnitSource::Passwd(PASSWD)`: a supervised unit's account is installed), the only role signal on main.
+/// **Interim:** it says the role's package (its sysusers fragment) is installed, not that an operator designated this
+/// node a KMS card. The `0x8080` `RoleDesiredState` record has no reader yet; slice (b2) replaces this check with it.
+pub(crate) fn role_eligible(root: &OwnedFd, o: &Owners, row: &RoleUnit) -> Result<(), Refusal> {
+    let entries = crate::unit_control::passwd_entries(root, o.root_uid)?;
+    if !entries.iter().any(|e| e.name == row.account) {
+        return Err(Refusal::refused(format!(
+            "this node is not a {} card: the {} account of {} is not in /etc/passwd, so role {} is not activated here",
+            row.role, row.account, row.unit, row.role
+        )));
+    }
+    Ok(())
+}
+
+/// `ActivateGeneration` of a role (module doc, "ActivateGeneration of a role"): `row` is the compiled role-unit row,
+/// `expected` the request's expected current generation and `next` the generation of the `activating` record the
+/// caller found at the request's `journal_seq`.
+pub(crate) fn activate_role(
+    root: &OwnedFd,
+    o: &Owners,
+    row: &RoleUnit,
+    artifact: &ArtifactDigest,
+    expected: u64,
+    next: u64,
+    ports: &mut dyn InstallPorts,
+) -> Result<String, Refusal> {
+    let role = row.role;
+    // ruling 3: role eligibility is checked at activation, never at install; an ineligible node changes nothing
+    role_eligible(root, o, row)?;
+    // the co-owners' Q2 lift: a generation not greater than the current one is a rollback, refused before anything
+    if next <= expected || next > MAX_GENERATION {
+        return Err(Refusal::coded(
+            GENERATION_CONFLICT,
+            format!(
+                "generation {next} is not greater than the expected current generation {expected} of role {role}: a rollback is refused"
+            ),
+        ));
+    }
+    let m = pinned_any(root, artifact, o)?;
+    // SEAM-19 INV-DEP-20: a role's release is its own kind and class (kms-service for kms), never core or a provider
+    if m.kind() != row.kind || m.manifest().execution_class != row.class {
+        return Err(Refusal::refused(format!(
+            "a {:?} {:?} release is not activated as role {role} ({:?} {:?} only)",
+            m.kind(),
+            m.manifest().execution_class,
+            row.kind,
+            row.class
+        )));
+    }
+    // Q-b: the manifest is checked at activation, not at each start: it must list the role's unit
+    if !m.manifest().units.iter().any(|u| u.unit == row.unit) {
+        return Err(Refusal::refused(format!(
+            "the release manifest lists no unit {}, so it is not activated as role {role}",
+            row.unit
+        )));
+    }
+    let bin = format!("bin/{}", row.entrypoint);
+    // the role reader admits only releases/<d>/bin/<entrypoint> as a regular file: the manifest must carry it as code
+    if !m
+        .files()
+        .iter()
+        .any(|f| f.path == bin && f.mode == FileMode::Executable)
+        || !m.entrypoints().iter().any(|e| e.path == bin)
+    {
+        return Err(Refusal::refused(format!(
+            "the release has no 0555 entrypoint {bin} for role {role}"
+        )));
+    }
+    // a role has no native-dependency bind location (SEAM-19 §3.9): a release pinning one is refused, never half-bound
+    if let Some(dep) = m
+        .manifest()
+        .dependencies
+        .iter()
+        .find(|d| d.artifact_kind == ArtifactKind::NativeDependency)
+    {
+        return Err(Refusal::refused(format!(
+            "the release pins the native dependency {}, which a role cannot bind",
+            dep.name
+        )));
+    }
+    let exp = expect(&m)?;
+    let name = hex(&artifact.0);
+    let state = state_dir(root, o)?;
+    let releases = dir_at(&state, "releases", o.root_uid)?;
+    let rel =
+        openat(&releases, name.as_str(), dir_flags(), Mode::empty()).map_err(|e| match e {
+            Errno::NOENT => Refusal::refused(format!("releases/{name} is not installed")),
+            e => Refusal::refused(format!("releases/{name} is not a directory ({e})")),
+        })?;
+    verify_release(&rel, &exp, o).map_err(|e| {
+        Refusal::refused(format!("releases/{name} is not the verified release ({e})"))
+    })?;
+    let dir = role_dir(&state, role, o)?;
+    let current = read_generation(&dir, o)?;
+    let link = read_link(&dir, o)?;
+    let target = format!("../../releases/{name}");
+    match (current, link.as_deref()) {
+        (Some(g), Some(t)) if g == next && t == target => {
+            return Ok(format!(
+                "role {role} generation {next} is already active at release {name}"
+            ));
+        }
+        // as an installation's Q3: a link with no generation file is refused, except a crashed first activation's
+        (None, Some(t)) if !(expected == 0 && t == target) => {
+            return Err(Refusal::refused(format!(
+                "roles/{role}/active exists without its generation file"
+            )));
+        }
+        (Some(_), None) => {
+            return Err(Refusal::refused(format!(
+                "roles/{role}/generation exists without its active link"
+            )));
+        }
+        _ => {}
+    }
+    let cur = current.unwrap_or(0);
+    // SEAM-19 INV-DEP-42: the expected generation is compared before anything changes
+    if cur != expected {
+        return Err(Refusal::coded(
+            GENERATION_CONFLICT,
+            format!("expected generation {expected}, but role {role} is at generation {cur}"),
+        ));
+    }
+    // ruling 2, C3: the link first, through a temporary name, the directory synced before and after the rename (a
+    // symlink has no data of its own to sync)
+    match unlinkat(&dir, ACTIVE_TMP, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => {
+            return Err(Refusal::refused(format!(
+                "a planted {ACTIVE_TMP} could not be removed ({e})"
+            )));
+        }
+    }
+    symlinkat(target.as_str(), &dir, ACTIVE_TMP).map_err(|e| errno(ACTIVE_TMP, e))?;
+    fsync(&dir).map_err(|e| errno("the role directory", e))?;
+    ports.failpoint(Failpoint::AfterTmpLink);
+    renameat(&dir, ACTIVE_TMP, &dir, ACTIVE).map_err(|e| errno("the active rename", e))?;
+    ports.failpoint(Failpoint::AfterLinkRename);
+    fsync(&dir).map_err(|e| errno("the role directory", e))?;
+    ports.failpoint(Failpoint::BeforeGeneration);
+    // SEAM-19 INV-DEP-42: then the generation (temporary file, fsync, rename, directory fsync); a crash between leaves
+    // the link at the new release and the generation at `expected`, which a re-run finishes and the agent's start
+    // reconciles fail-closed until then (ruling 2, C2)
+    queue::write_atomic(
+        &dir,
+        GENERATION,
+        format!("{next}\n").as_bytes(),
+        0o444,
+        None,
+    )?;
+    Ok(format!(
+        "role {role} generation {next} active at release {name}"
+    ))
+}
+
 #[cfg(test)]
 #[path = "install_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "install_role_tests.rs"]
+mod role_tests;

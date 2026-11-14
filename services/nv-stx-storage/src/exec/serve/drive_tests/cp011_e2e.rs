@@ -1,0 +1,822 @@
+//! WP-M0-20 task 4c slice 2b, end to end (`provider-cp-011` builds): storage's CP-011 sealer and opener against the
+//! real `nv-stx-kms serve` (development genesis with a pool BEP, `local-software` custody), over a real CP-014 pool,
+//! the real PUT session, publication and GET engine. The KMS bed is the KMS package's own test tooling
+//! (`services/nv-stx-kms/examples/kms_pool_bed.rs`, the bed of its `tests/client_e2e.rs`), built here with the
+//! `nv-stx-kms` binary by a nested `cargo build` and run as a process; this test reads the client materials it writes
+//! and connects storage's real `KmsProvider` with storage's `HELLO` (`ProviderHello::storage`).
+//!
+//! Oracles: the body is the test's own bytes; "not stored as plaintext" is a byte search of every file under the pool
+//! root for windows of the body; the tamper cases change one input of the open (an AAD field, KEY_CONTEXT, WRAPPED_DEK,
+//! a ciphertext byte) of a record read back from the store, and each must fail with no byte.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::io::{BufRead, BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+
+use nv_stx_cp_014_xfs_store::store::{XfsStore, XfsStoreConfig};
+use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
+use nv_stx_errors::{err, io};
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::record::{TLV_AEAD_PARAMS, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK};
+use nv_stx_identity::decision::DecisionMode;
+use nv_stx_kms_client::KeyProviderHandle;
+use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
+use nv_stx_kms_client::session::{ClientKey, LocalKmsConfig};
+use nv_stx_object_io::pipeline::engine::{EngineLimits, GetRequest, VersionSelector};
+use nv_stx_object_io::pipeline::get::{GetEngine, GetError, Integrity, Unsupported};
+use nv_stx_object_io::pipeline::publication::{PublishRequest, publish};
+use nv_stx_object_io::pipeline::put::PutSession;
+use nv_stx_object_io::pipeline::read::ReadConfig;
+use nv_stx_object_io::pipeline::seal::{OpenError, RecordOpener, RecordSealer};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary, RequestContext};
+use nv_stx_types::generation::ExecutionGeneration;
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{
+    AuditEventId, BucketEncryptionProfileId, CommitId, InstanceId, ManifestId, NodeId,
+    OutboxEventId, SecurityDomainId, StagingLeaseId,
+};
+use nv_stx_types::scope::NamespaceScope;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::Value;
+
+use super::{CAP, Ids, PoolData, Root, SegIds, Snaps, put_req, read_scopes, walk, write_scopes};
+use crate::cp011::{Cp011Opener, Cp011Repr, Cp011Sealer};
+use crate::drives::{DriveConfig, DriveSet};
+use crate::exec::audit_sealer::run_tests::{Mem, ctx_for};
+use crate::exec::serve::{Allocation, placement};
+
+/// The nested build's bound (a cold build of nv-stx-kms and its dev graph); past it the run is NO DATA, never a pass.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
+/// Bound on the bed's start (genesis, PKI, serve's `READY=1`).
+const BED_WITHIN: Duration = Duration::from_secs(60);
+
+/// The nested build's own target directory, beside this test binary's (`<target>/<profile>/deps/<bin>`).
+fn nested_target_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("harness: no current_exe");
+    exe.ancestors()
+        .nth(3)
+        .expect("harness: test binary is not under <target>/<profile>/deps")
+        .join("nvstx-nested-kms-pool-bed")
+}
+
+/// Builds `nv-stx-kms` (bin) and its `kms_pool_bed` example with `dev-admission-signers`; their executables.
+fn build_kms() -> (PathBuf, PathBuf) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let started = Instant::now();
+    let mut child = Command::new(&cargo)
+        .current_dir(&root)
+        .args([
+            "build",
+            "--offline",
+            "--locked",
+            "-p",
+            "nv-stx-kms",
+            "--bin",
+            "nv-stx-kms",
+            "--example",
+            "kms_pool_bed",
+            "--features",
+            "dev-admission-signers",
+            "--message-format=json-render-diagnostics",
+        ])
+        .arg("--target-dir")
+        .arg(nested_target_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("harness: cannot run {cargo:?} build: {e}"));
+    let mut out = child.stdout.take().unwrap();
+    let mut errs = child.stderr.take().unwrap();
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = errs.read_to_string(&mut s);
+        s
+    });
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if started.elapsed() > BUILD_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("harness: the nested KMS build passed {BUILD_TIMEOUT:?} (NO DATA)");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = out_t.join().unwrap();
+    let stderr = err_t.join().unwrap();
+    assert!(
+        status.success(),
+        "harness: the nested KMS build failed ({status}) (NO DATA):\n{stderr}"
+    );
+    let exe = |name: &str, kind: &str| {
+        stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == name)
+            .filter(|m| {
+                m["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|k| k.iter().any(|x| x == kind))
+            })
+            .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .unwrap_or_else(|| panic!("harness: cargo named no {name} executable"))
+    };
+    (exe("nv-stx-kms", "bin"), exe("kms_pool_bed", "example"))
+}
+
+/// The running bed: serve stops when its stdin closes (dropped here), and the process is reaped.
+struct Bed {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    /// The bed's output directory, removed on drop.
+    _out: Root,
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn id16(v: &[u8]) -> [u8; 16] {
+    v.try_into().unwrap()
+}
+
+/// What storage needs of the bed: its namespace, BEPs and security domain, and storage's provider for it.
+struct Fixture {
+    scope: NamespaceScope,
+    bep: BucketEncryptionProfileId,
+    other_bep: BucketEncryptionProfileId,
+    security_domain: SecurityDomainId,
+    keys: KeyProviderHandle,
+}
+
+fn start_bed() -> (Bed, Fixture) {
+    let (serve, example) = build_kms();
+    let out = std::env::temp_dir().join(format!("nvstx-cp011-bed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut child = Command::new(&example)
+        .arg(&serve)
+        .arg(&out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let bed = Bed {
+        child,
+        stdin,
+        _out: Root(out.clone()),
+    };
+    let line = rx
+        .recv_timeout(BED_WITHIN)
+        .expect("harness: the KMS bed did not report READY (NO DATA)");
+    assert_eq!(
+        line.trim(),
+        "READY",
+        "harness: the KMS bed failed to start (NO DATA)"
+    );
+    let text = std::fs::read_to_string(out.join("bed.txt")).unwrap();
+    let get = |k: &str| {
+        unhex(
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                .unwrap_or_else(|| panic!("harness: bed.txt has no {k}")),
+        )
+    };
+    let read = |name: &str| std::fs::read(out.join(name)).unwrap();
+    let scope = NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes(id16(&get("tenant"))).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes(id16(&get("namespace"))).unwrap(),
+    };
+    let local = LocalKmsConfig {
+        socket: PathBuf::from(String::from_utf8(get("socket")).unwrap()),
+        pinned_root: CertificateDer::from(read("root.der")),
+        expected_kms_uri: String::from_utf8(get("kms_uri")).unwrap(),
+        chain: vec![CertificateDer::from(read("client.der"))],
+        key: ClientKey::Der(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read(
+            "client.key",
+        )))),
+        io_timeout: Duration::from_secs(10),
+        call_deadline_ms: 5_000,
+    };
+    // storage's HELLO builder on the bed decision: development, epoch 1 (the fixture decision's key 38)
+    let hello = ProviderHello::storage(
+        NodeId::from_bytes(id16(&get("node"))).unwrap(),
+        InstanceId::from_bytes(id16(&get("instance"))).unwrap(),
+        1,
+        read("admission.cose"),
+        DecisionMode::Development,
+        1,
+    )
+    .unwrap();
+    let keys = KeyProviderHandle::Present(Arc::new(KmsProvider::new(local, hello)));
+    let fixture = Fixture {
+        scope,
+        bep: BucketEncryptionProfileId::from_bytes(id16(&get("bep"))).unwrap(),
+        other_bep: BucketEncryptionProfileId::from_bytes(id16(&get("other_bep"))).unwrap(),
+        security_domain: SecurityDomainId::from_bytes(id16(&get("security_domain"))).unwrap(),
+        keys,
+    };
+    (bed, fixture)
+}
+
+/// An encrypted bucket (AES-256-GCM v1) of the bed's namespace under `bep`.
+fn encrypted_ctx(f: &Fixture, bep: BucketEncryptionProfileId) -> Arc<RequestContext> {
+    ctx_for(
+        f.scope,
+        BucketEncryptionSummary {
+            id: bep,
+            mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+            security_domain: f.security_domain,
+        },
+    )
+}
+
+/// A real CP-014 store over a fresh plain directory holding allocation `alloc` of `scope`, writing and reading with
+/// the `provider-cp-011` registry (raw and AES-256-GCM v1), as `pools::store_repr` builds it.
+fn sealed_pool(
+    scope: &NamespaceScope,
+    pool_id: [u8; 16],
+    alloc: [u8; 16],
+    ids: &Arc<SegIds>,
+) -> (Root, XfsStore, Allocation) {
+    use nv_stx_cp_014_xfs_store::lane::allocation_dir;
+    use nv_stx_format::desc::{
+        AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
+    };
+    let path = std::env::temp_dir().join(format!("nvstx-cp011-pool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(path.join(allocation_dir(&alloc))).unwrap();
+    let a = Allocation {
+        tenant: *scope.tenant.as_bytes(),
+        namespace: *scope.namespace.as_bytes(),
+        id: alloc,
+        generation: 1,
+        gate: Arc::new(placement::WriteGate::new(Ok(()), Instant::now())),
+    };
+    let image = encode_allocation_descriptor(&AllocationDescriptorV1 {
+        optional_features: 0,
+        xfs_project_id: 0,
+        allocation_id: alloc,
+        pool_id,
+        tenant_id: a.tenant,
+        namespace_id: a.namespace,
+        allocation_generation: 1,
+        segment_generation_reserved_to: 1024,
+        state: AllocationState::Active,
+        granted_by_capability: CAP,
+        descriptor_seq: 1,
+        tlvs: Vec::new(),
+    })
+    .unwrap();
+    std::fs::write(
+        path.join(format!("{}/ALLOC.desc", allocation_dir(&alloc))),
+        image,
+    )
+    .unwrap();
+    std::fs::create_dir(path.join("t")).unwrap();
+    let root = std::os::fd::OwnedFd::from(std::fs::File::open(&path).unwrap());
+    let store = XfsStore::new(
+        root,
+        XfsStoreConfig {
+            node: NodeId::from_bytes([8; 16]).unwrap(),
+            pool_id,
+            flush_profile: FlushProfile::XfsBufferedFdatasync,
+            qualification: Qualification::DevelopmentOnly,
+            provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+            record_alignment: 4096,
+            check_block_size: 4096,
+            target_size_bytes: 1 << 26,
+            first_segment_generation: 1,
+        },
+        Arc::clone(ids) as Arc<dyn nv_stx_cp_014_xfs_store::store::SegmentIdSource>,
+        Arc::new(Cp011Repr),
+    );
+    (Root(path), store, a)
+}
+
+/// Every file's bytes under `dir`.
+fn all_bytes(dir: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let m = e.metadata().unwrap();
+        if m.is_dir() {
+            out.extend(all_bytes(&e.path()));
+        } else {
+            out.extend(std::fs::read(e.path()).unwrap());
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn engine(md: Mem, set: &Arc<DriveSet<XfsStore>>) -> GetEngine<Snaps> {
+    let slots = nv_stx_kernel::resources::buffers::HostPool::new(
+        nv_stx_kernel::resources::buffers::PoolConfig {
+            slots: 8,
+            slot_bytes: crate::pools::GET_SLOT_BYTES,
+            align: 64,
+        },
+    )
+    .unwrap();
+    GetEngine::start(
+        Snaps(md),
+        Arc::clone(set),
+        slots,
+        ReadConfig {
+            read_workers: 2,
+            verify_workers: 2,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    )
+}
+
+/// How a [`TamperingSealer`] alters a record after the real sealer sealed it, before the store writes it (so the
+/// store's own CRCs cover the altered bytes, as for an attacker who rewrites a record and its checksums).
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+    Ciphertext,
+    WrappedDek,
+    Tag,
+}
+
+/// The real [`Cp011Sealer`], then one [`Tamper`]: the record reaches the GET's opener through the engine with valid
+/// CRCs and a tag that does not verify (or an envelope the KMS refuses).
+struct TamperingSealer {
+    inner: Cp011Sealer,
+    tamper: Tamper,
+}
+
+impl RecordSealer for TamperingSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_errors::NvStxError> {
+        self.inner.seal(header, buf)?;
+        let mut flip = |typ: u16, at: usize| {
+            header.tlvs.iter_mut().find(|t| t.typ == typ).unwrap().value[at] ^= 0x01;
+        };
+        match self.tamper {
+            Tamper::Ciphertext => buf[100] ^= 0x01,
+            Tamper::WrappedDek => flip(TLV_WRAPPED_DEK, 20),
+            Tamper::Tag => flip(TLV_AEAD_PARAMS, 12),
+        }
+        Ok(())
+    }
+}
+
+/// Flips one byte of the only place `window` occurs in the pool's segment files, in place (no CRC rewritten).
+fn flip_on_disk(dir: &Path, window: &[u8]) {
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.metadata().unwrap().is_dir() {
+                files(&e.path(), out);
+            } else {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut all = Vec::new();
+    files(dir, &mut all);
+    let hits: Vec<(PathBuf, usize)> = all
+        .into_iter()
+        .filter_map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            bytes
+                .windows(window.len())
+                .position(|w| w == window)
+                .map(|at| (p, at))
+        })
+        .collect();
+    assert_eq!(hits.len(), 1, "harness: the window is in exactly one file");
+    let (path, at) = &hits[0];
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[*at + 10] ^= 0x01;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Writes `body` as object `key` through a sealed PUT session with `sealer`, and publishes it into `md` under
+/// generation, commit and manifest IDs drawn from `n`; the receipts.
+#[allow(clippy::too_many_arguments, reason = "one PUT's inputs")]
+async fn put_publish(
+    set: &Arc<DriveSet<XfsStore>>,
+    home: nv_stx_encoded_store::store::StoreScope,
+    ctx: &Arc<RequestContext>,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    limits: &EngineLimits,
+    sealer: Box<dyn RecordSealer>,
+    n: u8,
+) -> Vec<nv_stx_encoded_store::receipt::DurabilityReceipt> {
+    let mut req = put_req(body.len() as u64, key);
+    req.generation = nv_stx_types::id::InternalGenerationId::from_bytes([0x11 + n; 16]).unwrap();
+    let mut s = PutSession::begin_sealed(
+        ctx,
+        &**set,
+        home,
+        &req,
+        limits,
+        StagingLeaseId::from_bytes([0x41 + n; 16]).unwrap(),
+        sealer,
+    )
+    .unwrap();
+    let mut rids = Ids(0xC5 + n, 0);
+    for w in body.chunks(100_000) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let sha = *ready.sha256();
+    let commit = CommitId::from_bytes([0x61 + n; 16]).unwrap();
+    let verdict = ready
+        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
+        .unwrap();
+    publish(
+        md,
+        &PublishRequest {
+            retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
+                None,
+            ),
+            tso_ordered: false,
+            ctx,
+            put: &req,
+            verdict: &verdict,
+            commit_id: commit,
+            manifest_id: ManifestId::from_bytes([0x71 + n; 16]).unwrap(),
+            receipts: ready.receipts(),
+            inline: ready.inline(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: 1,
+            placement_generation: 1,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3 + n; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22 + 4 * n; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23 + 4 * n; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24 + 4 * n; 16]).unwrap()),
+            // an answered-at-ack publication and a kernel release decision are other slices' paths; this one is neither
+            answered: false,
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            writer: None,
+            quota: None,
+            ec: None,
+            release: None,
+        },
+    )
+    .await
+    .unwrap();
+    ready.receipts().to_vec()
+}
+
+/// What a GET delivered before it ended: its bytes, and the failure that ended it (at open or mid-stream).
+async fn drain(
+    engine: &GetEngine<Snaps>,
+    ctx: &Arc<RequestContext>,
+    req: &GetRequest,
+    scopes: nv_stx_object_io::pipeline::get::ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
+    let exec = ExecutionGeneration::new(1).unwrap();
+    let mut g = match engine.get(Arc::clone(ctx), req, scopes, exec).await {
+        Ok(g) => g,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let (mut bytes, mut failure) = (Vec::new(), None);
+    while let Some(item) = g.next().await {
+        match item {
+            Ok(v) => bytes.extend_from_slice(v.view()),
+            Err(e) => {
+                assert!(failure.is_none(), "nothing follows a failure");
+                failure = Some(e);
+            }
+        }
+    }
+    (bytes, failure)
+}
+
+/// ALLOW (WP-M0-20 4c slice 2b; SEAM-15 §3.8, SEAM-04 §3.10-§3.11): a PUT of three records to an encrypted bucket,
+/// sealed with DEKs from the real KMS, is stored with the suite's code and its key TLVs and never as plaintext (no
+/// window of the body is in any pool file); published, its GET through the engine with storage's opener returns the
+/// body whole and by a range across a record boundary. DENY, through the GET engine (the XO's ask: a tampered sealed
+/// record is an error, never zero-filled bytes): objects whose record was altered after sealing and written with valid
+/// CRCs (a ciphertext byte, the tag, WRAPPED_DEK) reach the real opener and end the GET with `IO_INTEGRITY_FAILURE` and
+/// zero bytes delivered; a ciphertext byte flipped on disk (CRCs not rewritten) ends it at the CRC check, zero bytes. The
+/// same object's GET with no opener is refused as an unsupported representation before any read. And a record read
+/// back from the store does not open, leaving zeros, when one input of its open changes: a namespace AAD field,
+/// KEY_CONTEXT, WRAPPED_DEK, the tag, a ciphertext byte, or a bucket naming another BEP. PRESERVE: the untouched record
+/// opens to its plaintext.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
+    const RECORD: u64 = 256 << 10;
+    let (bed, f) = start_bed();
+    let ctx = encrypted_ctx(&f, f.bep);
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (pool_id, alloc) = ([0x93; 16], [0xA3; 16]);
+    let (root, store, allocation) = sealed_pool(&f.scope, pool_id, alloc, &ids);
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: pool_id,
+        allocations: vec![allocation],
+        placement: None,
+    }];
+    set.bind_allocation(alloc, pool_id).unwrap();
+    let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+    let home = scopes[0].1.clone();
+    let len = (2 * RECORD + 4099) as usize;
+    let body: Vec<u8> = (0..len)
+        .map(|i| (i % 251) as u8 ^ (i >> 12) as u8)
+        .collect();
+    let req = put_req(len as u64, b"sealed-object");
+    let limits = EngineLimits {
+        record_size: RECORD,
+        ..EngineLimits::DEFAULT
+    };
+    let md = Mem::default();
+    let sealer = Cp011Sealer::new(f.keys.clone(), &ctx, 3).unwrap();
+    let receipts = put_publish(
+        &set,
+        home.clone(),
+        &ctx,
+        &md,
+        b"sealed-object",
+        &body,
+        &limits,
+        Box::new(sealer),
+        0,
+    )
+    .await;
+    assert_eq!(receipts.len(), 3);
+    for r in &receipts {
+        assert_eq!(r.representation.encryption, crate::cp011::SUITE);
+    }
+    // not stored as plaintext: no 64-byte window of any record is in any pool file
+    let disk = all_bytes(&root.0);
+    assert!(walk(&root.0) >= len as u64, "the records are on disk");
+    for at in [0, 4096, RECORD as usize + 17, 2 * RECORD as usize + 4000] {
+        assert!(
+            !contains(&disk, &body[at..at + 64]),
+            "plaintext at {at} is on disk"
+        );
+    }
+    // the tampered objects (one record each, altered after sealing, CRCs valid) and one for the on-disk flip
+    let small = &body[..RECORD as usize];
+    let tampers = [
+        (Tamper::Ciphertext, b"t-ciphertext".as_slice()),
+        (Tamper::Tag, b"t-tag".as_slice()),
+        (Tamper::WrappedDek, b"t-wrapped-dek".as_slice()),
+    ];
+    for (n, (tamper, key)) in (1u8..).zip(tampers) {
+        let inner = Cp011Sealer::new(f.keys.clone(), &ctx, 1).unwrap();
+        put_publish(
+            &set,
+            home.clone(),
+            &ctx,
+            &md,
+            key,
+            small,
+            &limits,
+            Box::new(TamperingSealer { inner, tamper }),
+            n,
+        )
+        .await;
+    }
+    let flipped = put_publish(
+        &set,
+        home.clone(),
+        &ctx,
+        &md,
+        b"t-disk-flip",
+        small,
+        &limits,
+        Box::new(Cp011Sealer::new(f.keys.clone(), &ctx, 1).unwrap()),
+        4,
+    )
+    .await;
+    let rows = md.rows.lock().unwrap().clone();
+    let opener = Arc::new(Cp011Opener::new(f.keys.clone()));
+    let with_opener = engine(md, &set);
+    assert!(with_opener.set_record_opener(Arc::clone(&opener) as Arc<dyn RecordOpener>));
+    let get = |range: Option<ByteRange>| GetRequest {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version: VersionSelector::Current,
+        range: range.into(),
+    };
+    let exec = ExecutionGeneration::new(1).unwrap();
+    let (lo, hi) = (RECORD as usize - 3000, RECORD as usize + 5000);
+    for (r, want) in [
+        (None, &body[..]),
+        (
+            Some(ByteRange::new(lo as u64, hi as u64).unwrap()),
+            &body[lo..hi],
+        ),
+    ] {
+        let scopes = read_scopes(&pools, &ctx, CAP).unwrap();
+        let mut g = with_opener
+            .get(Arc::clone(&ctx), &get(r), scopes, exec)
+            .await
+            .unwrap();
+        let mut got = Vec::with_capacity(want.len());
+        while let Some(item) = g.next().await {
+            got.extend_from_slice(item.unwrap().view());
+        }
+        assert!(got == want, "{r:?}: {} bytes back", got.len());
+    }
+    // DENY, through the engine: each tampered record reaches the real opener and the GET fails, no byte delivered
+    let get_key = |key: &[u8]| GetRequest {
+        bucket: req.bucket,
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(key).unwrap(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    for (tamper, key) in tampers {
+        let scopes = read_scopes(&pools, &ctx, CAP).unwrap();
+        let (bytes, failure) = drain(&with_opener, &ctx, &get_key(key), scopes).await;
+        assert!(
+            bytes.is_empty(),
+            "{tamper:?}: {} bytes delivered",
+            bytes.len()
+        );
+        let e = failure.unwrap_or_else(|| panic!("{tamper:?}: the GET did not fail"));
+        assert!(
+            matches!(e, GetError::Integrity(Integrity::Sealed)),
+            "{tamper:?}: {e:?}"
+        );
+        assert_eq!(
+            e.into_error().code(),
+            io::IO_INTEGRITY_FAILURE,
+            "{tamper:?}"
+        );
+    }
+    // DENY, the CRC path: a ciphertext byte flipped in the segment file (no CRC rewritten) fails before the opener
+    let rc = &flipped[0];
+    let rscope = super::store_scope_only(&pools[0], &ctx);
+    let mut raw = vec![0u8; rc.stored_length as usize];
+    let ciphertext = set
+        .read_record(
+            &rscope,
+            ReadRequest {
+                record_id: rc.record_id,
+                security_domain: rc.security_domain,
+                locator: rc.locator,
+                range: None,
+            },
+            &mut raw,
+        )
+        .await
+        .unwrap()
+        .payload
+        .to_vec();
+    flip_on_disk(&root.0, &ciphertext[5000..5064]);
+    let scopes = read_scopes(&pools, &ctx, CAP).unwrap();
+    let (bytes, failure) = drain(&with_opener, &ctx, &get_key(b"t-disk-flip"), scopes).await;
+    assert!(
+        bytes.is_empty(),
+        "disk flip: {} bytes delivered",
+        bytes.len()
+    );
+    let e = failure.expect("disk flip: the GET did not fail");
+    assert!(
+        !matches!(e, GetError::Integrity(Integrity::Sealed)),
+        "disk flip: caught before the opener, got {e:?}"
+    );
+    // the store's block CRCs catch it on the whole read (SEAM-04 §3.17), before the directory CRC and the opener
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::pf::PF_CHECKSUM_MISMATCH,
+        "disk flip"
+    );
+    // DENY: no opener, no read (the representation is refused before any byte)
+    let without = Mem::default();
+    *without.rows.lock().unwrap() = rows;
+    let no_opener = engine(without, &set);
+    let scopes = read_scopes(&pools, &ctx, CAP).unwrap();
+    let e = no_opener
+        .get(Arc::clone(&ctx), &get(None), scopes, exec)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::Representation)),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
+    // DENY: one record read back, then opened with one input changed at a time
+    let rc = &receipts[1];
+    let mut raw = vec![0u8; rc.stored_length as usize];
+    let rec = set
+        .read_record(
+            &rscope,
+            ReadRequest {
+                record_id: rc.record_id,
+                security_domain: rc.security_domain,
+                locator: rc.locator,
+                range: None,
+            },
+            &mut raw,
+        )
+        .await
+        .unwrap();
+    let header = rec.header.clone();
+    let stored = rec.payload.to_vec();
+    let plain = &body[RECORD as usize..2 * RECORD as usize];
+    assert!(stored != plain, "the stored record is not its plaintext");
+    let flip_tlv = |typ: u16, at: usize| {
+        let mut h = header.clone();
+        let t = h.tlvs.iter_mut().find(|t| t.typ == typ).unwrap();
+        t.value[at] ^= 0x01;
+        h
+    };
+    let mut other_ns = header.clone();
+    other_ns.namespace[0] ^= 0x01;
+    let other_bep_ctx = encrypted_ctx(&f, f.other_bep);
+    let cases: Vec<(
+        &str,
+        nv_stx_format::record::RecordHeaderV1,
+        bool,
+        &Arc<RequestContext>,
+    )> = vec![
+        ("namespace AAD field", other_ns, false, &ctx),
+        ("KEY_CONTEXT", flip_tlv(TLV_KEY_CONTEXT, 39), false, &ctx),
+        ("WRAPPED_DEK", flip_tlv(TLV_WRAPPED_DEK, 20), false, &ctx),
+        ("AEAD tag", flip_tlv(TLV_AEAD_PARAMS, 12), false, &ctx),
+        ("ciphertext byte", header.clone(), true, &ctx),
+        (
+            "another BEP's bucket",
+            header.clone(),
+            false,
+            &other_bep_ctx,
+        ),
+    ];
+    for (name, h, flip_payload, c) in cases {
+        let mut buf = stored.clone();
+        if flip_payload {
+            buf[1000] ^= 0x01;
+        }
+        let r = opener.open(c, &h, &mut buf);
+        assert!(matches!(r, Err(OpenError::Authentication)), "{name}: {r:?}");
+        assert!(
+            buf.iter().all(|b| *b == 0),
+            "{name}: bytes survived a failed open"
+        );
+    }
+    // PRESERVE: the untouched record opens to its plaintext
+    let mut buf = stored.clone();
+    opener.open(&ctx, &header, &mut buf).unwrap();
+    assert!(buf == plain, "the record opens to its plaintext");
+    drop(bed);
+}

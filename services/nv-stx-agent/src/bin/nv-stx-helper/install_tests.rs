@@ -46,7 +46,7 @@ fn op(n: u32) -> String {
     format!("op_01h{n:0>23}")
 }
 
-fn mode(p: &Path, m: u32) {
+pub(crate) fn mode(p: &Path, m: u32) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
 }
 
@@ -54,12 +54,12 @@ fn perm(p: &Path) -> u32 {
     std::fs::symlink_metadata(p).unwrap().mode() & 0o7777
 }
 
-struct Bed {
-    dir: PathBuf,
-    state: PathBuf,
-    host: Host,
-    uid: u32,
-    gid: u32,
+pub(crate) struct Bed {
+    pub(crate) dir: PathBuf,
+    pub(crate) state: PathBuf,
+    pub(crate) host: Host,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
 }
 
 impl Drop for Bed {
@@ -69,7 +69,7 @@ impl Drop for Bed {
 }
 
 /// `/run/nv-stx/helper/{queue,results}`, `/var/lib/nv-stx/{releases,installations,packages/staged}`.
-fn bed() -> Bed {
+pub(crate) fn bed() -> Bed {
     let dir = std::env::temp_dir().join(format!(
         "inst-{}-{}",
         std::process::id(),
@@ -232,7 +232,7 @@ fn put(b: &Bed, id: &str, action: &Value) {
 }
 
 /// A systemctl that must never run: these verbs call none.
-struct NoSystemctl;
+pub(crate) struct NoSystemctl;
 
 impl Systemctl for NoSystemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
@@ -251,10 +251,20 @@ impl JournalSource for Epoch {
     fn installations(&mut self) -> Result<nv_stx_config::provider_run::Fold, Refusal> {
         panic!("InstallRelease or ActivateGeneration read the 0x8032 records");
     }
+
+    /// An installation's verbs never read the role records; a call fails the test.
+    fn role_activations(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<u16, nv_stx_config::role_activation::RoleFold>, Refusal>
+    {
+        panic!(
+            "InstallRelease or an installation's ActivateGeneration read the RoleActivation records"
+        );
+    }
 }
 
 /// Panics, as a crash would stop the writer, at exactly one failpoint.
-struct CrashAt(Failpoint);
+pub(crate) struct CrashAt(pub(crate) Failpoint);
 
 impl InstallPorts for CrashAt {
     fn failpoint(&mut self, at: Failpoint) {
@@ -296,7 +306,7 @@ fn crash(b: &Bed, id: &str, action: &Value, fp: Failpoint) {
     assert!(r.is_err(), "failpoint {fp:?} was never reached");
 }
 
-fn result(b: &Bed, id: &str) -> Value {
+pub(crate) fn result(b: &Bed, id: &str) -> Value {
     let p = b.dir.join(format!("run/nv-stx/helper/results/{id}.json"));
     serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap()
 }
@@ -1216,3 +1226,7 @@ fn ct_dep_40_a_release_not_owned_by_root_is_refused() {
 /// 2026), on this module's bed.
 #[path = "native_dep_tests.rs"]
 mod native_dep;
+
+/// A provider release's own `sysusers.d` fragment at InstallRelease (F1; SEAM-19 §3.4), on this module's bed.
+#[path = "release_sysusers_tests.rs"]
+mod release_sysusers;
