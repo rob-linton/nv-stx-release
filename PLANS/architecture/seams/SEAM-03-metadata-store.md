@@ -395,7 +395,7 @@ Key = `01 30 tenant_id namespace_id family` followed by the tuple below. "Semant
 | `0x0C` | LockPolicy | `scope_kind:u8`, `scope_id:id128`, `prefix:esc` | LK | [ARCH] (MVP §7 L566) |
 | `0x0D` | SecretReference | `ref_id:id128` | KEY, MGT (metadata only; never secret values) | [ARCH] `N/secret-references` with metadata-only readback (ADMIN §9.2 L284); [PROPOSED] stored here |
 | `0x0E` | Destination | `dest_id:id128` | EXT, BAK | [ARCH] `N/destinations`, `N/delivery-policies` (ADMIN §9.2 L285); [PROPOSED] stored here |
-| `0x0F` | NamespaceFence | (none) | LK | [ARCH] restore/DR promotion advance the namespace fencing epoch before writes (MVP §14 L1013; §7 L572); [PROPOSED] value = SEAM-06 `schemas/records/lk/namespace-fence.v1` (SEAM-06 §3.17), bytes only |
+| `0x0F` | NamespaceFence | (none) | LK | [ARCH] restore/DR promotion advance the namespace fencing epoch before writes (MVP §14 L1013; §7 L572); [PROPOSED] value = SEAM-06 `schemas/records/lk/namespace-fence.v1` (SEAM-06 §3.17), bytes only. As built on main (WP-D0-13 task 5): the body is `schema_id` `0x0601` v1, a pilot allocation in SEAM-06's `0x06xx` body range (`nv-stx-metadata` `records::namespace_fence`, `NAMESPACE_FENCE_SCHEMA_ID`); its §3.6.11 row and `key-layout.v1.toml` entry wait for the registry tooling to accept a `0x06xx` body, so until then the `.proto` and that file define the bytes |
 | `0x10` | ObjectHead | `bucket_id`, `key:esc` | MD | [ARCH] (MVP §6 L473) |
 | `0x11` | ObjectVersion | `bucket_id`, `key:esc`, `generation:id128` | MD, LK | [ARCH] key `(…, bucket-id, object-key, internal-generation-id)` (MVP §6 L474) |
 | `0x12` | WriterLock | `bucket_id`, `key:esc` | LK | [ARCH] distinct family from head (MVP §6 L475; §7 L562) |
@@ -407,15 +407,16 @@ Key = `01 30 tenant_id namespace_id family` followed by the tuple below. "Semant
 | `0x18` | WriterLockStateIndex | `state:u8`, `bucket_id`, `key:esc` | LK | [PROPOSED]: written in the same transaction as every WriterLock state change so the SEAM-06 orphan sweeper pages active locks without scanning heads; never a lock authority itself |
 | `0x19` | ObjectVersionOrder | `bucket_id`, `key:esc`, `inv_u64(version_seq)` | MD | [PROPOSED] MD-owned ordering index per SEAM-02 OD-DM-15 (a); value `{generation: InternalGenerationId, kind: Object \| DeleteMarker}`; written in the publication transaction together with `0x11`; never an authority (the `0x11` record is) |
 | `0x1A` | ReadLease | the leased record's family byte, then that record's key remainder (key = the leased record's namespace header ‖ `0x1A` ‖ its family byte and key remainder) | MD (CP-019) | [PROPOSED] (#1140; q40 B; family confirmed free by nv-stx5) storage's read lease on one mutable record (R20). Leased families: `0x03`, `0x05`, `0x06`, `0x08`, `0x10`, `0x11`, `0x15`, `0x20`, `0x22`, `0x45`, `0x81`. A populate holds one token per node per row. Every writer rewrites the row in its commit with all holders kept and marked revoked, and removes only the holders it waited out (INV-MD-62). Lease rows count against INV-MD-08's bound (key + 512 B each, `ROW_VALUE_MAX`); a write set that exceeds it fails closed with `MD_BOUND_EXCEEDED`. The row is CP-019-private: it is never read through the registry's `decode_value` path, and nothing scans `0x1A`. Ephemeral: excluded from backup (SEAM-24 §3.7.4); namespace delete, OD-MD-38 |
-| `0x20` | ManifestPage | `manifest_id`, `page:u32` | MD, PF | [ARCH] (MVP §6 L476) |
+| `0x20` | ManifestPage | `manifest_id`, `page:u32` | MD, PF | [ARCH] (MVP §6 L476); [PROPOSED] as built on main (D37 K2): written and read only grouped under the owning object's `0xE7` key, `0xE7` ‖ `bucket_id` ‖ `esc(key)` ‖ `0x20` ‖ `manifest_id` ‖ `page` (`authority.rs` `ManifestPageKey`); the object is the one the manifest belongs to (a version's root and chunk pages, a multipart part's pages under the upload's object). No flat `0x20` key is built |
 | `0x21` | FingerprintIndex (optional, CP-009) | `security_domain:id128`, `digest`, `encoding_version:u16` | MD | [ARCH] MVP §6 L477 fingerprint-index part (row updated by operator decision, 31 October 2026 (D15)): optional, only when CP-009 deduplication is selected, mapping to candidate record IDs (MVP §23 L1764; OD-MD-20 closed) |
-| `0x22` | RecordDirectory (mandatory) | `record_id` | MD, PF, IO | [ARCH] immutable namespace-owned record IDs for location, protection, pins and generation (MVP §23 L1764); [ARCH] MVP §6 L477 record directory (updated by operator decision, 31 October 2026 (D15); OD-MD-20 closed) |
+| `0x22` | RecordDirectory (mandatory) | `record_id` | MD, PF, IO | [ARCH] immutable namespace-owned record IDs for location, protection, pins and generation (MVP §23 L1764); [ARCH] MVP §6 L477 record directory (updated by operator decision, 31 October 2026 (D15); OD-MD-20 closed); [PROPOSED] as built on main (D37 K2): written and read only grouped under the record's object's `0xE7` key, `0xE7` ‖ `bucket_id` ‖ `esc(key)` ‖ `0x22` ‖ `record_id` (`authority.rs` `RecordDirectoryKey`). A reader holding only the record ID (the segment sweep) finds the object through the record's RecordOwner `0x2B` row. No flat `0x22` key is built |
 | `0x23` | RecordPin | `record_id`, `pin_kind:u8`, `holder:id128` | IO | [PROPOSED] (MVP §10 L748-L750) |
 | `0x24` | StagingLease | `staging_id:id128` (SEAM-02 `StagingLeaseId`) | IO | [ARCH] staged under upload leases (MVP §6 L496); [PROPOSED] value schema §3.6.3 |
 | `0x25` | StripeDescriptor (M2) | `stripe_id:id128` (SEAM-02 `EcGroupId`) | PF, IO | [ARCH] EC layouts persist coding matrix/version, fragment order, lengths, checksums and encryption descriptors (MVP §11 L772); [PROPOSED] value = SEAM-04 §3.12 stripe descriptor bytes verbatim; written from M2 |
 | `0x26` | SupersedingEnvelope | `record_id`, `key_id:id128` (SEAM-15 `KeyId`), `inv_u64(key_version)` | PF, KEY | [ARCH] same-provider rotation may rewrap DEKs without rewriting object data (MVP §10 L643); [PROPOSED] SEAM-04 OD-PF-18 (b); newest key version first |
 | `0x27` | Allocation | `allocation_id` | PF, TOP | [ARCH] namespace-owned allocation descriptors carry immutable tenant/namespace, allocation ID and generation (MVP §5 L357); [PROPOSED] authoritative allocation state per SEAM-04 OD-PF-17 (`ALLOC.desc` holds identity) |
 | `0x28` | SegmentInventory | `allocation_id`, `segment_id` | PF | [PROPOSED] (SEAM-04 §11): authoritative segment inventory used by CP-017 and recovery |
+| `0x2B` | RecordOwner | `record_id` | MD, IO | [PROPOSED] (D37 key layout K2, #1376; as built on main) a record's intent row, flat (not grouped): value `{record_id, bucket_id, key, generation, staging_lease}` (§3.6.11 `0x031B`), written in its own transaction before the record's grouped RecordDirectory `0x22` entry, so a reader holding only the record ID finds the object group that entry lives in. It outlives every directory entry of its record: retire and flip never delete it. Every parity record of an erasure-coded stripe has one, like a data record |
 | `0x30` | MultipartUpload | `bucket_id`, `upload_id` | MD, S3 | [PROPOSED] header for (MVP §6 L478) |
 | `0x31` | MultipartPart | `bucket_id`, `upload_id`, `part:u16` (SEAM-02 `PartNumber`) | MD, S3 | [ARCH] (MVP §6 L478) |
 | `0x32` | UploadByKey | `bucket_id`, `key:esc`, `initiated_ns:u64`, `upload_id` | MD | [PROPOSED] |
@@ -990,6 +991,20 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x82` | Job (WP-D2-04 task 2 slice 1, #1632; `job.v1.proto`; semantics SEAM-16 §3.18.1) | `0x031E` | 1 | `Job` |
 | `0x83` | JobQueueIndex entry (#1632; `job.v1.proto`; key `state:u8, due_ns:u64, job_id:id128`) | `0x031F` | 1 | `JobQueueEntry` |
 | `0x44` | DestinationGrant (WP-D2-05 task 2 PR-1, #1669; pilot allocation; `destination-grant.v1.proto`; semantics SEAM-14 §3.16) | `0x0321` | 1 | `DestinationGrant` |
+| `0x0B` | Idempotency (KMS slice 2e (ii-a2), #2250; pilot allocation; `idempotency.v1.proto`, Rust `nv-stx-metadata::records::idempotency`; semantics SEAM-17 §3.6, SEAM-20 §3.16) | `0x032E` | 1 | `IdempotencyRecord` |
+| `0x2B` | RecordOwner (D37 key layout K2, #1376; `record-directory.v1.proto`, Rust `nv-stx-metadata::records::record_directory`) | `0x031B` | 1 | `RecordOwner` |
+
+[PROPOSED] (#2250, KMS slice 2e (ii-a2); as built on main) The Idempotency `0x0B` body (`0x032E` v1) records one
+committed cluster-authority management mutation, written in the same transaction as the mutation and its T1 audit row
+(SEAM-17 §3.6 "Storage"): `actor_id` (1, a 16-byte non-zero PrincipalId equal to the key's), `key_fingerprint` (2, the
+8-byte SEAM-20 key fingerprint; the key's `idem_key` is its 16 lowercase hex characters, so storage never holds the
+`Idempotency-Key`), `binding_digest` (3, 32 bytes, non-zero), `operation` (4, 1..=128 bytes), `status` (5, 200..=299:
+only a committed success is recorded, SEAM-20 INV-ERR-24), `etag_revision` (6, optional, ≥ 1 when present), `commit_id`
+(7) and `audit_event_id` (8) (16 bytes each, non-zero), `audit_partition` (9, below 256) and `audit_commit_order` (10,
+≥ 1), and `committed_unix_ms` (11, > 0). A replay with the same `binding_digest` answers the stored outcome; a
+different one is `ERR_IDEMPOTENCY_KEY_REUSED`. Decode rules R1, R2 and R4; every refusal is `MD_VALUE_MALFORMED`.
+The `key-layout.v1.toml` `schemas` entries of `0x0B` and `0x2B` follow with the registry's next code change (the
+generated-registry tests pin the committed list).
 
 [PROPOSED] (#1632, WP-D2-04 task 2 slice 1, lane nv-stx6) The Job body (`0x031E` v1, package `nvstx.md.v1`, Rust
 `nv-stx-metadata::records::job`) holds `job_id` (1, a SEAM-02 `JobId`, 16 bytes, never all-zero, equal to the key's
