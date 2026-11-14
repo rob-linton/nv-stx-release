@@ -491,7 +491,8 @@ impl ScopeGate {
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set, or for an unbounded, empty or foreign-prefix range.
-    // SEAM-03 INV-MD-02 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 1) a scan's prefix is checked against the gate's scope, never the caller's
+    // SEAM-03 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
     pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
         if !is_admin_audit(self.purpose) {
