@@ -496,6 +496,9 @@ fn a_row_back_to_protected_or_a_store_refusal_keeps_the_segment() {
 
 const GRACE: u64 = 700;
 
+/// The segment every publication fixture's receipt locator names (`publication::tests`' receipts).
+const ROW_SEGMENT: u8 = 0x33;
+
 // ---- D37 K2: the sweep finds a record's grouped entry through its RecordOwner intent -----------------------------
 
 /// D37 K2 DENY: the current version's record is `Protected` in its object's group with its intent; the sweep, its
@@ -511,7 +514,8 @@ fn k2_a_live_grouped_entry_with_its_intent_is_kept() {
     assert!(intent(&md, &ctx, live_record).is_some());
     assert_eq!(state(&md, &ctx, live_record), ProtectionState::Protected);
     let store = FakeStore {
-        segments: vec![segment(9, &[live_record], true)],
+        // in the segment its row names (S4.3 slice 2: a copy elsewhere would be a moved, stale copy)
+        segments: vec![segment(ROW_SEGMENT, &[live_record], true)],
         ..FakeStore::default()
     };
     let (live, clock) = (LiveLeases::default(), OrphanClock::default());
@@ -536,7 +540,7 @@ fn k2_a_live_grouped_entry_with_its_intent_is_kept() {
     }
     let forged = DeadSegment {
         segment: SegmentRef {
-            segment_id: [9; 16],
+            segment_id: [ROW_SEGMENT; 16],
             segment_generation: 1,
         },
         records: vec![live_record],
@@ -621,7 +625,8 @@ fn k2_a_retiring_entry_inside_the_delay_is_kept_and_keeps_its_intent() {
         )
     );
     let store = FakeStore {
-        segments: vec![segment(10, &[r], true)],
+        // in the segment its row names (S4.3 slice 2: a copy elsewhere would be a moved, stale copy)
+        segments: vec![segment(ROW_SEGMENT, &[r], true)],
         ..FakeStore::default()
     };
     let (live, clock) = (LiveLeases::default(), OrphanClock::default());
@@ -650,7 +655,7 @@ fn k2_a_retiring_entry_inside_the_delay_is_kept_and_keeps_its_intent() {
     }
     let forged = DeadSegment {
         segment: SegmentRef {
-            segment_id: [10; 16],
+            segment_id: [ROW_SEGMENT; 16],
             segment_generation: 1,
         },
         records: vec![r],
@@ -2965,6 +2970,180 @@ fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
         state(&md, &ctx, record_of(0x43)),
         ProtectionState::Protected
     );
+}
+
+/// S4.3 slice 2, the moved rule: the current version's record also sits in segment 9, but its `Protected` row names
+/// segment [`ROW_SEGMENT`] (a compaction switched it there), so the copy in segment 9 is stale. KEPT: before the grace
+/// from its first moved sighting, and always without the orphan arm (no clock). TAKEN: at the grace, proposed and
+/// unlinked under the locked recheck; the row is untouched. Falsifier: without `moved` the copy pins segment 9 forever.
+#[test]
+fn s43_a_copy_whose_row_names_another_segment_is_reclaimed_after_the_grace() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let live_record = record_of(0x43);
+    let store = FakeStore {
+        segments: vec![segment(9, &[live_record], true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let first = RETIRED_AT + DELAY;
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            first + 100 * GRACE,
+            DELAY,
+            None
+        ))
+        .unwrap()
+        .is_empty(),
+        "no orphan arm, no clock: a moved copy is kept"
+    );
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            first,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .is_empty(),
+        "first moved sighting: kept"
+    );
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            first + GRACE - 1,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .is_empty(),
+        "inside the grace: kept"
+    );
+    let plan = block_on(plan_sweep(
+        &md,
+        &store,
+        &scope,
+        &read,
+        first + GRACE,
+        DELAY,
+        Some(o),
+    ))
+    .unwrap();
+    assert_eq!(plan.len(), 1, "at the grace: proposed");
+    assert!(
+        block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &plan[0],
+            first + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap(),
+        "the stale copy's segment is unlinked"
+    );
+    assert_eq!(
+        state(&md, &ctx, live_record),
+        ProtectionState::Protected,
+        "the row, which names the live copy, is untouched"
+    );
+}
+
+/// S4.3 slice 2, XO-promoted review M1: a compacted source holding k = 3 moved copies (each `Protected` row names its
+/// copy in segment [`ROW_SEGMENT`]) frees after ONE grace from the pass that first sees it, not one grace per copy. The
+/// first pass sights every copy (the sweep reads on past a moved copy not yet due); inside the grace the source is kept;
+/// at the grace it is proposed and unlinked under the locked recheck. Falsifier: with the sweep stopping at the first
+/// moved copy not yet due, only that copy is sighted, the second and third start their grace a pass later each, and the
+/// source is not proposed at `first + GRACE`.
+#[test]
+fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let copies: Vec<RecordId> = [0x44, 0x45, 0x46]
+        .into_iter()
+        .map(|g| {
+            put(&md, &ctx, g);
+            record_of(g)
+        })
+        .collect();
+    for r in &copies {
+        assert_eq!(
+            state(&md, &ctx, *r),
+            ProtectionState::Protected,
+            "harness: a live row"
+        );
+    }
+    let store = FakeStore {
+        segments: vec![segment(9, &copies, true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let first = 10_000;
+    let plan = |t| block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o))).unwrap();
+    assert!(plan(first).is_empty(), "first sighting: kept");
+    assert!(plan(first + GRACE - 1).is_empty(), "inside the grace: kept");
+    let due = plan(first + GRACE);
+    assert_eq!(
+        due.len(),
+        1,
+        "one grace after the first pass: the source is proposed"
+    );
+    assert_eq!(due[0].records, copies);
+    assert!(
+        block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &due[0],
+            first + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap(),
+        "the source is unlinked"
+    );
+    for r in &copies {
+        assert_eq!(
+            state(&md, &ctx, *r),
+            ProtectionState::Protected,
+            "every row is untouched"
+        );
+    }
 }
 
 /// q79 C8c (nv-stx's SEAM-05 rulings (a)-(c) and the direct-retire rules of 13 November 2026): an Aborted upload holding
