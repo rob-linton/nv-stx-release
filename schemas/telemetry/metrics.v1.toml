@@ -1350,6 +1350,17 @@ owner_seam = "SEAM-18"
 source_service = "verifier, agent"
 basis = "Admission telemetry (MVP §16 L1095)"
 
+[[metric]]
+name = "nvstx_id_revocation_feed_age_seconds"
+type = "gauge"
+unit = "seconds"
+labels = []
+scope = ["sys"]
+owner_seam = "SEAM-18"
+source_service = "storage, lb, agent"
+basis = "SEAM-13 §3.15 revocation feed; operator ruling q122 (stale feed alerts, never closes)"
+note = "time since the last applied voter-signed snapshot or watch entry, on the process's monotonic clock; not exported until the first apply (never applied shows only as the readiness reason revocation_feed_stale, never a fake 0 or a huge value); the alert threshold identity.feed.max_staleness_s stays in config and the alert rule"
+
 # KMS (MVP §16 L1097), never key IDs
 
 [[metric]]

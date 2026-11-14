@@ -976,6 +976,8 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
             ready: true,
             state: "ready".to_owned(),
             reasons: Vec::new(),
+            // WP-D3-17 L2b: the advisories below are added after this verdict
+            advisories: Vec::new(),
         };
     }
     // S4.17, the SEAM-19 owner's rule 1: a KMS card whose relay is closed says why
@@ -986,6 +988,11 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     {
         body.data.reasons.push(reason.to_owned());
     }
+    // WP-D3-17 L2b (operator ruling q122): a stale revocation feed is an alert, shown here while the relay keeps relaying;
+    // an advisory, never a reason (the SEAM-19 key owner's condition (a): a reason means "not ready")
+    if let Some(advisory) = host.kms_relay.as_ref().and_then(|r| r.alert_advisory()) {
+        body.data.advise(advisory);
+    }
     // WP-D3-17 L1, the same rule: a card holding no device decision says why (attestation never stops the agent)
     if let Some(reason) = host.attester.as_ref().and_then(|a| a.closed_reason()) {
         body.data.reasons.push(reason.to_owned());
@@ -995,6 +1002,10 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         body.data
             .reasons
             .extend(d.reasons().into_iter().map(str::to_owned));
+        // WP-D3-17 L2b, the SEAM-19 key owner's condition (a): the lifetime check is an advisory, never a reason
+        for a in d.advisories() {
+            body.data.advise(a);
+        }
     }
     Some(body)
 }
@@ -1731,17 +1742,33 @@ async fn cluster<S: AsyncRead + Unpin>(
         }
         Err(code) => return Answer::Unauthenticated(code),
     };
-    cluster_route(s, head, &session).await
+    cluster_route(s, head, host, &session, request).await
+}
+
+/// The one value of header `name`: `Ok(None)` when absent, `Err` when sent more than once.
+fn one_header(headers: &Headers, name: &str) -> Result<Option<String>, ()> {
+    match headers.all(name).as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some((*one).to_owned())),
+        _ => Err(()),
+    }
 }
 
 /// The route of a verified cluster session: a compiled registry row served at cluster authority only (SEAM-17
-/// INV-MGT-03, -05). Today's only one, the ProductDispatch `namespaces.security_profile.update`, answers planned (501)
-/// until the agent's dispatch to CP-023 fills dispatch fields 3, 4 and 9 from `_session` (pieces 4/5, after #2224).
+/// INV-MGT-03, -05). A ProductDispatch row goes to its product handler with the session's caller
+/// ([`super::cluster_dispatch`], KMS 2e (ii-a2) pieces 4 and 5); any other row has no cluster handler on this host
+/// and answers planned (501).
 async fn cluster_route<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
-    _session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    host: &Arc<ClaimHost>,
+    session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    request: &nv_stx_types::id::RequestId,
 ) -> Answer {
+    let (if_match, idempotency_key) = (
+        one_header(&head.headers, "if-match"),
+        one_header(&head.headers, "idempotency-key"),
+    );
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -1752,7 +1779,7 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         .map_or(rq.target.as_str(), |(p, _)| p);
     // SEAM-17 INV-MGT-05: only a compiled registry row is served; SEAM-20 INV-ERR-06: none is the concealed not_found,
     // for a verified caller only
-    let Some((row, _)) = route::resolve(&rq.method, path) else {
+    let Some((row, params)) = route::resolve(&rq.method, path) else {
         return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
     };
     // SEAM-17 INV-MGT-03: a row not served at cluster authority is misdirected, before any handler
@@ -1765,8 +1792,69 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     if !row.roles.is_empty() {
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
-    // SEAM-17 INV-MGT-34: no cluster handler on this host yet, so planned (501), never a silent no-op
-    Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED))
+    // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
+    if !matches!(
+        row.class,
+        route::RouteClass::ProductDispatch {
+            role: nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
+        }
+    ) {
+        return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
+    }
+    let Some(dispatcher) = host.cluster_dispatch.clone() else {
+        return Answer::Refused(Refusal::problem(
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+        ));
+    };
+    let (session, request, path) = (*session, *request, path.to_owned());
+    let params: Vec<(&'static str, String)> =
+        params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+    // the handler's session and storage's SCC are blocking; the pool logs to this request's subscriber
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let routed = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || {
+            let params: Vec<(&'static str, &str)> =
+                params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let input = super::cluster_dispatch::RouteInput {
+                row,
+                path: &path,
+                params: &params,
+                if_match: if_match.as_ref().map(Option::as_deref).map_err(|_| ()),
+                idempotency_key: idempotency_key
+                    .as_ref()
+                    .map(Option::as_deref)
+                    .map_err(|_| ()),
+                body: &rq.body,
+            };
+            dispatcher.run(&session, &input, &request)
+        })
+    })
+    .await;
+    use super::cluster_dispatch::{Refused, Routed};
+    match routed {
+        Ok(Ok(Routed::Ok(status, body, Some(revision)))) => {
+            match std::num::NonZeroU64::new(revision) {
+                Some(r) => {
+                    Answer::Tagged(status, body, nv_stx_mgmt_api::meta::Revision::new(r).etag())
+                }
+                None => Answer::Json(status, body),
+            }
+        }
+        Ok(Ok(Routed::Ok(status, body, None))) => Answer::Json(status, body),
+        Ok(Ok(Routed::Problem(status, body))) => {
+            Answer::Text(status, "application/problem+json", body)
+        }
+        Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
+        Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
+        Ok(Err(Refused::Unknown(fingerprint))) => Answer::Refused(Refusal::Problem {
+            code: err::ERR_OUTCOME_UNKNOWN,
+            status: None,
+            field: None,
+            reconcile: Some(Refused::reconcile(&fingerprint)),
+        }),
+        // the blocking task panicked: the dispatch may have left, so its effect is unknown
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_OUTCOME_UNKNOWN)),
+    }
 }
 
 /// The verified session of the request's one `Authorization: Bearer` header (also re-run by an event stream before

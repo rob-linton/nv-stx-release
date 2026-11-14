@@ -41,19 +41,26 @@ pub const WINDOW_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
 /// response kind stays at [`FRAME_BODY_MAX`]. Only a session that agreed `max_frame_body` this large carries one (the
 /// lb's META offer; `crate::meta::MAX_POLICY_STATE_ANSWER` is the body's carriage bound inside it).
 pub const POLICY_STATE_BODY_MAX: u32 = 128 * 1024;
+/// The fourth exception (S3.5 slice 3b-i, SEAM-16 INV-EXT-27): the `RESPONSE` on a stream whose `REQUEST` was META
+/// `ResolveRead`, the `LbReadPlan`, may reach 128 KiB too, so a derived version's plan carrying its lineage's 64 sources
+/// (each a key of up to 1,024 bytes; 102,503 bytes in the worst case, CT-MD-65) fits one frame. The same rules as
+/// [`POLICY_STATE_BODY_MAX`]: the stream's allowance from the REQUEST's kind ([`response_body_max`]), checked from the
+/// header, only on a session that agreed `max_frame_body` this large (`crate::meta::MAX_LB_READ_PLAN` is the body's
+/// carriage bound inside it). An ordinary plan stays well under 64 KiB. The §3.3 row is owed in the daily docs PR.
+pub const RESOLVE_READ_BODY_MAX: u32 = 128 * 1024;
 /// `StreamEvent.window_posted`'s key: field 3, length-delimited.
 const WINDOW_POSTED_KEY: u8 = 3 << 3 | 2;
 
 /// The largest `RESPONSE` body a stream whose `REQUEST` named `service` and `method` may carry: [`POLICY_STATE_BODY_MAX`]
-/// for META `ReadPolicyState`, [`FRAME_BODY_MAX`] for every other kind. The sender checks its response against it and
-/// the receiver checks the response's header against it, per kind.
+/// for META `ReadPolicyState`, [`RESOLVE_READ_BODY_MAX`] for META `ResolveRead`, [`FRAME_BODY_MAX`] for every other
+/// kind. The sender checks its response against it and the receiver checks the response's header against it, per kind.
 #[must_use]
 pub fn response_body_max(service: u32, method: u32) -> u32 {
-    // SEAM-08 INV-RPC-28: (S4.7) the one response exception, by request kind, never by body content
-    if service == service::META && method == crate::meta::method::READ_POLICY_STATE {
-        POLICY_STATE_BODY_MAX
-    } else {
-        FRAME_BODY_MAX
+    // SEAM-08 INV-RPC-28: (S4.7, S3.5 slice 3b-i) the response exceptions, by request kind, never by body content
+    match (service, method) {
+        (service::META, crate::meta::method::READ_POLICY_STATE) => POLICY_STATE_BODY_MAX,
+        (service::META, crate::meta::method::RESOLVE_READ) => RESOLVE_READ_BODY_MAX,
+        _ => FRAME_BODY_MAX,
     }
 }
 

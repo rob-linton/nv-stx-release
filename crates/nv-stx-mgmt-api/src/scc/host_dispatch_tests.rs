@@ -37,6 +37,8 @@ struct Role1 {
     sent: Vec<ScBody>,
     out: VecDeque<Vec<u8>>,
     parts: Vec<u8>,
+    /// The last reassembled request's encoded bytes, as they arrived.
+    last_encoded: Vec<u8>,
 }
 
 fn ack(role: Role, tok: u8, caps: &[&str]) -> HelloAck {
@@ -63,6 +65,7 @@ impl Role1 {
             sent: Vec::new(),
             out: VecDeque::new(),
             parts: Vec::new(),
+            last_encoded: Vec::new(),
         }
     }
 
@@ -86,6 +89,7 @@ impl SccTransport for Role1 {
                 self.parts.extend_from_slice(&d.fragment);
                 if d.last {
                     let req = crate::dispatch::decode_request(&self.parts).unwrap();
+                    self.last_encoded = std::mem::take(&mut self.parts);
                     for b in (self.answer)(&req, &d) {
                         self.out.push_back(encode_packet(b).unwrap());
                     }
@@ -214,4 +218,89 @@ fn a_foreign_endless_or_broken_answer_is_unavailable() {
             "answer {n}"
         );
     }
+}
+
+/// KMS 2e (ii-a2) (verifier review M1): one session serves several dispatches after one `Hello`, in order; a
+/// provider's encoded request is forwarded byte for byte with its provider origin; a session whose exchange failed
+/// after sending is broken and sends nothing more.
+#[test]
+fn kms2e_ii_a2_one_session_serves_dispatches_and_forwards_byte_for_byte() {
+    let mut role = Role1::new(
+        ack(
+            Role::Storage,
+            9,
+            &["mgmt-handler.v1:authorization", "mgmt-handler.v1:metadata"],
+        ),
+        ok_answer,
+    );
+    let mut s = SccSession::open(&mut role, &token(9), Role::Storage).unwrap();
+    for _ in 0..3 {
+        let r = s.dispatch(HandlerRole::Authorization, &request()).unwrap();
+        assert_eq!(r.status, 200);
+    }
+    // the provider's own encoding, with an unknown field 15 the agent never re-encodes away
+    let mut encoded = request().encode_to_vec();
+    encoded.extend([0x78, 0x01]);
+    let origin = ProviderOrigin {
+        provider_code: crate::scc::HOST_METHOD_METADATA_DISPATCH,
+        provider: "cp-023".to_owned(),
+        release_digest: vec![5; 32],
+    };
+    let r = s
+        .forward(HandlerRole::Metadata, &ID, &encoded, origin.clone())
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(!s.broken());
+    let hellos = role
+        .sent
+        .iter()
+        .filter(|b| matches!(b, ScBody::Hello(_)))
+        .count();
+    assert_eq!(hellos, 1);
+    assert_eq!(role.last_encoded, encoded, "forwarded byte for byte");
+    let last = role
+        .sent
+        .iter()
+        .rev()
+        .find_map(|b| match b {
+            ScBody::ProductDispatch(d) => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last.role, "metadata");
+    assert_eq!(
+        crate::scc::check_origin(last.origin.as_ref()).unwrap(),
+        crate::scc::Origin::Provider {
+            code: 0x0101,
+            provider: "cp-023".to_owned(),
+            release_digest: [5; 32],
+        }
+    );
+    // DENY: an all-zero request_id is forwarded nowhere
+    let mut role = Role1::new(
+        ack(Role::Storage, 9, &["mgmt-handler.v1:metadata"]),
+        ok_answer,
+    );
+    let mut s = SccSession::open(&mut role, &token(9), Role::Storage).unwrap();
+    assert_eq!(
+        s.forward(HandlerRole::Metadata, &[0; 16], &encoded, origin),
+        Err(ProductDispatchError::Malformed(DispatchRefusal::RequestId))
+    );
+    assert_eq!(role.dispatches(), 0);
+    // DENY: after a failed exchange the session is broken and sends nothing more
+    let mut role = Role1::new(
+        ack(Role::Storage, 9, &["mgmt-handler.v1:authorization"]),
+        |_: &DispatchRequest, _: &crate::scc::ProductDispatch| Vec::new(),
+    );
+    let mut s = SccSession::open(&mut role, &token(9), Role::Storage).unwrap();
+    assert_eq!(
+        s.dispatch(HandlerRole::Authorization, &request()),
+        Err(ProductDispatchError::Unavailable)
+    );
+    assert!(s.broken());
+    assert_eq!(
+        s.dispatch(HandlerRole::Authorization, &request()),
+        Err(ProductDispatchError::Unavailable)
+    );
+    assert_eq!(role.dispatches(), 1);
 }
