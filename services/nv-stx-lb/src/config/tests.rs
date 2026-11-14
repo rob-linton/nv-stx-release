@@ -2103,3 +2103,65 @@ fn q114_only_a_big_generic_host_defaults_to_48_exec_sessions() {
         assert_eq!(default_exec_sessions(), 32);
     }
 }
+
+/// S1.17 (WP-D0-17), ALLOW and PRESERVE, in every build with CP-018 linked (a product build's `default` and `generic`
+/// feature sets as well as the bed's): `authz.cp018_provider` is the same key, parser and meaning as the bed's. The
+/// oracle is the bed tool's `BED_CP018` text and SEAM-02's `ProviderRef` layout (package 16, release 16, digest 32
+/// bytes, no header). Absent admits no provider (`None`). DENY: a short value, uppercase hex, an all-zero package ID
+/// and a trailing byte are refused at load (exit 78), never read as "no provider"; an unknown key in the table too.
+#[cfg(feature = "provider-cp-018")]
+#[test]
+fn s117_every_cp018_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_mapped(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_mapped(&file(values("cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                LbConfigError::Field {
+                    key: "authz.cp018_provider",
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S1.17, DENY at the parser: a build without CP-018 linked has nothing to admit and refuses `[authz]` as an unknown key
+/// (exit 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "provider-cp-018"))]
+#[test]
+fn s117_authz_is_refused_without_cp018_linked() {
+    let mut v = values("no-authz");
+    v["authz"] = json!({ "cp018_provider": "18".repeat(64) });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_mapped(&file(values("no-authz-ok"), ROLE)).is_ok());
+}
