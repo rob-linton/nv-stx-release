@@ -14,10 +14,11 @@
 //!   state machine to put in development), over the real route function.
 //!
 //! ALLOW: the node is in the verifier's `--associations` and nothing else: no challenge, no evidence, no device
-//! decision. Association alone opens the feed, and the relay goes to 200. RESTART: the relay is at 200, the verifier
-//! process is killed; once the feed is older than the relay's staleness bound the route is 503
-//! `ID_REVOCATION_FEED_STALE` and nothing is relayed; the verifier restarts on the same address with the same member
-//! key, the feed client reconnects within its retry interval ([`BACKOFF_MAX`]) and the relay is back to 200.
+//! decision. Association alone opens the feed, and the relay goes to 200. RESTART (WP-D3-17 L2b, operator ruling
+//! q122): the relay is at 200, the verifier process is killed; once the feed is older than the relay's staleness bound
+//! the alert `revocation_feed_stale` is raised and the route keeps relaying (200), through an outage of several bounds;
+//! the verifier restarts on the same address with the same member key, the feed client reconnects within its retry
+//! interval ([`BACKOFF_MAX`]) and the alert clears, with no manual step.
 
 use std::io::Read as _;
 use std::net::SocketAddr;
@@ -37,7 +38,7 @@ use nv_stx_identity::trust::{
 use nv_stx_types::id::NodeId;
 use rustls::sign::CertifiedKey;
 
-use super::super::{ADMIN_REQUESTS_PATH, KmsRelay, reason, route, source};
+use super::super::{ADMIN_REQUESTS_PATH, KmsRelay, route, source};
 use super::{Bed, CP023_NODE, Recorder, TmpDir, bed, now_s, opaque, rt, tmp};
 use crate::mgmt::local::{Headers, Refusal};
 use crate::mgmt::session::{Answer, Head};
@@ -409,6 +410,24 @@ fn wait_for(
     start.elapsed()
 }
 
+/// WP-D3-17 L2b: waits until `relay`'s alert advisory is `want`, at most `within` (the verifier is down meanwhile).
+fn wait_alert(
+    relay: &KmsRelay,
+    want: Option<nv_stx_config::readiness::AdvisoryCode>,
+    within: Duration,
+    v: &Verifier,
+) {
+    let start = Instant::now();
+    while relay.alert_advisory() != want {
+        assert!(
+            start.elapsed() < within,
+            "the relay's alert never became {want:?} within {within:?}\n{}",
+            v.log_text()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn assert_relayed(relay: &Arc<KmsRelay>, leaf: &Arc<CertifiedKey>, body: &[u8]) {
     match post(relay, leaf, body) {
         Answer::Text(200, _, got) => assert_eq!(got, b"relayed"),
@@ -446,37 +465,47 @@ fn s4_17_e2e_a_verifier_restart_reopens_the_relay_within_the_retry_interval() {
     wait_for(&relay, None, OPEN_WITHIN, &v, Some(&mut verifier));
     assert_relayed(&relay, &leaf, &opaque(10));
 
-    // the verifier process goes away: once the feed is older than the bound, the relay closes and relays nothing
+    // WP-D3-17 L2b, a ruled behaviour change (operator ruling q122): this half asserted 503 while stale. The verifier
+    // process goes away: once the feed is older than the bound, the alert is raised (readiness advisory) and the relay
+    // keeps relaying, never closed
     drop(verifier);
-    wait_for(
+    const STALE: nv_stx_config::readiness::AdvisoryCode =
+        nv_stx_identity::revocation::watch::FEED_STALE_ADVISORY;
+    wait_alert(
         &relay,
-        Some(reason::FEED_STALE),
+        Some(STALE),
         Duration::from_millis(STALE_MS) + Duration::from_secs(5),
         &v,
-        None,
     );
-    let a = post(&relay, &leaf, &opaque(11));
-    assert!(
-        refused(&a) == Some(nv_stx_errors::id::ID_REVOCATION_FEED_STALE),
-        "{:?}",
-        refused(&a).map(nv_stx_errors::ErrorCode::get)
+    assert_eq!(relay.closed_reason(true), None, "a stale feed never closes");
+    assert_relayed(&relay, &leaf, &opaque(11));
+    // ALLOW: an outage of several bounds (scaled: 4 x the 1.5 s bound stands in for more than 15 minutes against the
+    // 120 s default) keeps the relay serving, the alert still raised
+    std::thread::sleep(Duration::from_millis(STALE_MS * 4));
+    assert_eq!(relay.alert_advisory(), Some(STALE));
+    assert_relayed(&relay, &leaf, &opaque(12));
+    assert_eq!(
+        rec.seen(),
+        vec![opaque(10), opaque(11), opaque(12)],
+        "relayed while stale"
     );
-    assert_eq!(rec.seen(), vec![opaque(10)], "nothing relayed while stale");
 
-    // the same verifier restarts on the same address with the same member key: the bundle still names it
+    // RECOVERY: the same verifier restarts on the same address with the same member key: the bundle still names it
     let (mut again, run2) = v.spawn(&run.addr.to_string());
     assert_eq!(
         (run2.addr, run2.member_id, &run2.member_public),
         (run.addr, run.member_id, &run.member_public)
     );
-    // the feed client reconnects on its own within its retry interval (BACKOFF_MAX), and the relay is back
+    // the feed client reconnects on its own within its retry interval (BACKOFF_MAX), and the alert clears with no
+    // manual step
     let bound = BACKOFF_MAX + Duration::from_secs(2);
     let took = wait_for(&relay, None, bound, &v, Some(&mut again));
-    assert_relayed(&relay, &leaf, &opaque(12));
+    wait_alert(&relay, None, bound, &v);
+    assert_relayed(&relay, &leaf, &opaque(13));
     assert_eq!(
         rec.seen(),
-        vec![opaque(10), opaque(12)],
-        "back at 200 after {took:?}"
+        vec![opaque(10), opaque(11), opaque(12), opaque(13)],
+        "still at 200 after {took:?}"
     );
 }
 

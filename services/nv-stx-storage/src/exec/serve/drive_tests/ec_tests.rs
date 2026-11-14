@@ -1558,3 +1558,131 @@ async fn ec_concurrent_puts_beyond_the_gather_budget_are_coded_or_refused_never_
         reads_back(&bed, &engine(&bed, md), req, body, "an acknowledged PUT").await;
     }
 }
+
+/// S4.3 slice 2 (WP-D3-03 task 2, XO 13 November 2026): after DELETEs, the space of a mostly-dead segment comes back and
+/// every surviving object still reads byte-identical. Five plain PUTs land in one segment of pool 0; three are deleted
+/// through the exec DELETE arm's commit (`serve::delete_commit`). The product reclaimer's passes, under the scopes the
+/// reclaimer thread builds (`serve::reclaim_scope`, which carries the compaction ops): one pass retires the three and
+/// compacts the segment (its two live records copied out by CP-014's relocation, their rows switched in one
+/// transaction), and a later pass reclaims the source through the dead-segment sweep once its copies are moved.
+/// Oracles independent of the reclaimer's own counters: CP-014's segment scan (the deleted records are on no pool, the
+/// survivors are), the source segment's file is gone from the pool directory, the pool's bytes on disk shrink, and the
+/// GET engine reads both survivors back exact. Falsification: without the row switch the source keeps live rows and is
+/// never unlinked; without the moved rule the sweep never takes the source's stale copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_read_back() {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed("s43-compact");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(300_000)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x3B))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s43-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC0 + i, 0x30 + i).await);
+    }
+    let ctx = ctx();
+    let pool0 = store_scope_only(&bed.pools[0], &ctx);
+    let before = bed.set.scan_segments(&pool0).await.unwrap();
+    let all: Vec<RecordId> = objects.iter().flat_map(|(_, r)| r.clone()).collect();
+    let source: Vec<_> = before
+        .iter()
+        .filter(|s| s.records.iter().any(|r| all.contains(&r.record_id)))
+        .collect();
+    assert_eq!(source.len(), 1, "harness: the five PUTs share one segment");
+    let source = source[0].segment;
+    let alloc = bed.pools[0].allocations[0].id;
+    let source_file = bed.roots[0]
+        .0
+        .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+            &alloc,
+            &source.segment_id,
+        ));
+    assert!(source_file.exists(), "harness: the source segment's file");
+    let bytes_before = walk(&bed.roots[0].0);
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD0 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                &reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x65, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x66, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    let (mut relocated, mut unlinked) = (0, 0);
+    for _ in 0..4 {
+        let run = reclaim
+            .run_once(&md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .await;
+        relocated += run.relocated_records;
+        unlinked += run.unlinked_segments;
+    }
+    assert_eq!(
+        relocated, 2,
+        "the segment's two live records were relocated"
+    );
+    assert_eq!(
+        unlinked, 1,
+        "the source segment, and no other, was reclaimed"
+    );
+    let after = on_pools(&bed).await;
+    for (i, (_, records)) in objects.iter().enumerate() {
+        if i < 3 {
+            gone(&after, records, "a deleted object");
+        } else {
+            kept(&after, records, "a surviving object");
+        }
+    }
+    assert!(!source_file.exists(), "the source segment's file is gone");
+    let bytes_after = walk(&bed.roots[0].0);
+    assert!(
+        bytes_after < bytes_before,
+        "the pool's bytes on disk shrink: {bytes_before} -> {bytes_after}"
+    );
+    let engine = engine(&bed, md);
+    for (i, (req, _)) in objects.iter().enumerate().skip(3) {
+        reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
+    }
+}
