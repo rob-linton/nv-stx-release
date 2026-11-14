@@ -296,8 +296,19 @@ pub enum ScopePurpose {
     /// range reads inside that bucket's prefix, writes and deletes), a point get of exactly that bucket's BucketRecord
     /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent) and outbox partition 0 (append only).
     /// Every other family, bucket, actor or partition, and any call past the deadline, is `MD_SCOPE_VIOLATION`
-    /// ([`crate::scope_gate`]). 20 and 21 are reserved (SEAM-03 owner, AdminAudit and AdminAuditSeal).
+    /// ([`crate::scope_gate`]).
     BindingAdmin = 19,
+    /// (S1.18 (C) slice 1; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot) The T2
+    /// administrative audit append in a mutator's transaction ([`MetadataScope::for_test_admin_audit`]; the product
+    /// constructor arrives with the first wired mutator): an Administrative scope, a tenant's or the system's, that
+    /// reaches only its own AuditEvent `0x20` (insert-if-absent), AuditHead `0x21` (get, get for update, put) and the
+    /// newest AuditBatch `0x22` (reverse range read only); every other family and domain is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]).
+    AdminAudit = 20,
+    /// (S1.18 (C) slice 1; nv-stx5's yes) The T2 sealer's scope ([`MetadataScope::for_test_admin_audit_seal`]): range
+    /// reads of its own AuditEvent `0x20` rows and get and insert-if-absent of its own AuditBatch `0x22` rows; it never
+    /// writes the AuditHead `0x21` ([`crate::scope_gate`]).
+    AdminAuditSeal = 21,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -794,6 +805,59 @@ impl MetadataScope {
         let mut s = Self::for_test_namespace_profile(tenant, namespace, commit, deadline);
         s.profile_actor = Some(actor);
         s
+    }
+
+    /// (S1.18 (C) slice 1) A test `AdminAudit` scope that no kernel minted: Administrative, `tenant`'s scope (`None`:
+    /// the system scope), no namespace or principal, `commit` its reconcile identity (self-marked: an Administrative
+    /// scope has no namespace to hold a PublicationMarker row). `test-doubles` only, like
+    /// [`MetadataScope::for_test`]; the product constructor arrives with the first mutator wired through the T2 append.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_admin_audit(
+        tenant: Option<TenantId>,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::admin_audit(ScopePurpose::AdminAudit, tenant, commit, deadline)
+    }
+
+    /// (S1.18 (C) slice 1) A test `AdminAuditSeal` scope, as [`MetadataScope::for_test_admin_audit`] builds an
+    /// `AdminAudit` one. `test-doubles` only; the product constructor arrives with the T2 sealer.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_admin_audit_seal(
+        tenant: Option<TenantId>,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::admin_audit(ScopePurpose::AdminAuditSeal, tenant, commit, deadline)
+    }
+
+    // SEAM-03 INV-MD-02: an Administrative scope of one tenant (or the system), never a namespace's
+    #[cfg(any(test, feature = "test-doubles"))]
+    fn admin_audit(
+        purpose: ScopePurpose,
+        tenant: Option<TenantId>,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant,
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: Some(commit),
+            profile_actor: None,
+            binding_bucket: None,
+        }
     }
 
     /// (S1.18 verifier step 3) A test `ClusterSessionRead` scope that no kernel minted, as
@@ -1748,7 +1812,7 @@ pub trait Record: Sized + Send + Sync {
     }
 }
 
-fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
+pub(crate) fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
     if found > known {
         return Err(NvStxError::builder(md::MD_SCHEMA_TOO_NEW).build());
     }
@@ -5423,6 +5487,55 @@ pub trait GuardedTxn: Send {
         partition: u16,
     ) -> impl Future<Output = Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError>> + Send {
         let _ = (stream_kind, partition);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (S1.18 (C) slice 1) T2: the newest Administrative AuditBatch `0x22` of `partition` in this transaction's own
+    /// Administrative scope: one reverse read of limit 1 over [`crate::admin_audit::admin_audit_batch_range`], at the
+    /// transaction's read timestamp (a snapshot read, never locked), so the T2 append learns `sealed_through`. A stale
+    /// snapshot under-reports what is sealed, so the append's lag bound fails closed. `None`: no batch yet. Every row
+    /// passes the §3.5 owner check and its key's parse under the scope. Implementors without a range read refuse.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_SCOPE_VIOLATION` outside an Administrative audit scope; the store's
+    /// failure class; `MD_VALUE_MALFORMED`, `MD_KEY_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn last_admin_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> impl Future<
+        Output = Result<
+            Option<(
+                crate::admin_audit::AdminAuditBatchKey,
+                crate::records::admin_audit::AdminAuditBatch,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        let _ = partition;
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (S1.18 (C) slice 1) T2 sealer: at most `limit` (≤ [`MAX_OUTBOX_READ`]) Administrative AuditEvent `0x20` rows of
+    /// `partition` with `seq > after`, in order, read (not locked) at the transaction's read timestamp, over
+    /// [`crate::admin_audit::admin_audit_event_range`] only. Implementors without a range read refuse.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_OUTBOX_READ`] or
+    /// `after` = `u64::MAX`; `MD_SCOPE_VIOLATION` outside the sealer's scope; the store's failure class; a row that
+    /// fails decode.
+    fn admin_audit_events_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                crate::admin_audit::AdminAuditEventKey,
+                crate::records::admin_audit::AdminAuditEvent,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        let _ = (partition, after, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60), at the placement the caller
