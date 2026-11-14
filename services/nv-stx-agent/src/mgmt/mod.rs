@@ -13,6 +13,10 @@ pub(crate) mod claim_audit;
 // KMS 2e (ii-a2) pieces 4 and 5: a verified cluster session's ProductDispatch route to CP-023, and the relay of its
 // 0x0101 metadata.dispatch to storage
 pub(crate) mod cluster_dispatch;
+// S1.18 issuer (P4): agent.mgmt.cluster's password login, verified here and issued by storage over the SCC. Built
+// only by the tests until serve.rs has the cluster's product realm ID (the 9b-3 root realm seed)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod cluster_login;
 // S1.18 step 5: agent.mgmt.cluster's cluster bearer check over storage's internal.auz.session_resolve (SCC)
 pub(crate) mod cluster_session;
 pub(crate) mod console;

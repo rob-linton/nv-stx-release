@@ -30,6 +30,9 @@ use crate::mgmt::cluster_session::{
     ClusterVerifier, Monotonic, OP_SESSION_RESOLVE, SupervisorStorageScc,
 };
 
+// S1.18 issuer (P4): the cluster realm's login, end to end on this module's stand-in storage
+mod login;
+
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
 const T0: u64 = 1_800_000_000_000;

@@ -105,6 +105,9 @@ pub(crate) struct NodeTopologySource {
     pub(crate) tags: nv_stx_config::bootstrap::Topology,
 }
 
+/// A refused login's fold key: the listener it arrived on and the throttle's source key.
+pub(crate) type LoginFoldKey = (super::session_audit::LoginListener, Vec<u8>);
+
 /// What the claim route needs: the node realm's claim and accounts over the host journal, and the in-memory sessions.
 pub(crate) struct ClaimHost {
     bootstrap: Bootstrap<JournalBootstrapStore>,
@@ -115,8 +118,9 @@ pub(crate) struct ClaimHost {
     policy: PasswordPolicy,
     /// The node realm's local login (S1.5 PR-3): the authenticator over the same store, and its attempt throttle.
     pub(crate) node_login: super::session::NodeLogin,
-    /// The product realm's login, reached only through CP-023 (S1.17 task 4). It is `None` until that dispatch exists,
-    /// so a `Cluster` login fails closed (SEAM-14 INV-AUZ-04). Tests inject a double.
+    /// The product realm's login on `agent.mgmt.cluster` (S1.17 task 4; S1.18 issuer: `cluster_login::ProductLogin`,
+    /// over storage's SCC). `None` in production until the agent has the cluster's product realm ID (the 9b-3 root
+    /// realm seed), so a `Cluster` login fails closed (SEAM-14 INV-AUZ-04). Tests attach one.
     pub(crate) product_login: Option<Arc<dyn super::session::LocalLogin>>,
     /// The packages store behind the upload routes (S1.7 PR-1); `None` when it could not be opened at start.
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
@@ -203,11 +207,12 @@ pub(crate) struct ClaimHost {
     recovery_refusals: Mutex<super::claim_audit::RefusalFold>,
     /// The recovery policy behind `POST|GET /local/v1/recovery/policy` (WP-D1-18 slice 1a), over the same journal.
     pub(crate) recovery: Arc<crate::recovery::policy::RecoveryHost>,
-    /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
-    login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
-    login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// The refused logins' folds, one per kind, keyed by the listener (S1.18: the authority is part of the key) and the
+    /// throttle's source key (SEAM-18 §3.7).
+    login_failed: Mutex<super::claim_audit::RefusalFold<LoginFoldKey>>,
+    login_throttled: Mutex<super::claim_audit::RefusalFold<LoginFoldKey>>,
     /// A `complete` refused because the authentication provider was unavailable (WP-D3-07 slice 4b).
-    login_unavailable: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    login_unavailable: Mutex<super::claim_audit::RefusalFold<LoginFoldKey>>,
     /// The development-route attempts' fold on this socket, keyed by (uid, action) (WP-D1-04 task 6).
     dev_refusals: Mutex<super::claim_audit::RefusalFold<(u32, u32)>>,
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
@@ -561,6 +566,15 @@ impl ClaimHost {
         self
     }
 
+    /// The product realm's login of `agent.mgmt.cluster` (S1.18 issuer: [`super::cluster_login::ProductLogin`]).
+    pub(crate) fn with_product_login(
+        mut self,
+        login: Option<Arc<dyn super::session::LocalLogin>>,
+    ) -> Self {
+        self.product_login = login;
+        self
+    }
+
     /// The dispatch of `agent.mgmt.cluster`'s ProductDispatch routes (KMS 2e (ii-a2)).
     pub(crate) fn with_cluster_dispatch(
         mut self,
@@ -722,8 +736,8 @@ impl ClaimHost {
                 .lock()
                 .map(|mut f| f.drain())
                 .unwrap_or_default();
-            for (source, suppressed) in held {
-                match self.write_login_refused(r, &source, suppressed) {
+            for ((listener, source), suppressed) in held {
+                match self.write_login_refused(r, listener, &source, suppressed) {
                     Ok(()) => written = written.saturating_add(1),
                     Err(e) => tracing::warn!(
                         f.refusal = ?r,
@@ -741,7 +755,7 @@ impl ClaimHost {
     fn login_fold(
         &self,
         r: super::session_audit::LoginRefusal,
-    ) -> &Mutex<super::claim_audit::RefusalFold<Vec<u8>>> {
+    ) -> &Mutex<super::claim_audit::RefusalFold<LoginFoldKey>> {
         match r {
             super::session_audit::LoginRefusal::Failed => &self.login_failed,
             super::session_audit::LoginRefusal::Throttled => &self.login_throttled,
@@ -749,38 +763,47 @@ impl ClaimHost {
         }
     }
 
-    /// Writes one refused-login record `r` of `source` carrying `suppressed`, through the audit-only door.
+    /// Writes one refused-login record `r` of `source` on `listener` carrying `suppressed`, through the audit-only door.
     fn write_login_refused(
         &self,
         r: super::session_audit::LoginRefusal,
+        listener: super::session_audit::LoginListener,
         source: &[u8],
         suppressed: u32,
     ) -> Result<(), StoreError> {
         let at = self.store.now_unix_ns().ok_or(StoreError::Unavailable)?;
-        let (_, _, bytes) =
-            super::session_audit::refused_record(*self.node.as_bytes(), at, r, source, suppressed)
-                .map_err(|_| StoreError::Unavailable)?;
+        let (_, _, bytes) = super::session_audit::refused_record(
+            *self.node.as_bytes(),
+            at,
+            r,
+            listener,
+            source,
+            suppressed,
+        )
+        .map_err(|_| StoreError::Unavailable)?;
         self.store.append_audit_bytes(&bytes)
     }
 
-    /// Folds a refused login from `source` and writes its J1 record when it opens the source's window (SEAM-18 §3.7):
-    /// at most one record per source and kind per window, and `FOLD_KEYS + 1` per kind, so a guesser buys at most one
-    /// `fdatasync` per source per window. Called after the answer was written, so a refused login's answer and timing
-    /// never wait on the journal. Blocking: at most one `fdatasync`.
-    pub(crate) fn login_refused(&self, r: super::session_audit::LoginRefusal, source: &[u8]) {
+    /// Folds a refused login from `source` on `listener` and writes its J1 record when it opens the (listener,
+    /// source) window (SEAM-18 §3.7): at most one record per listener, source and kind per window, and `FOLD_KEYS + 1`
+    /// per kind, so a guesser buys at most one `fdatasync` per source per window. Called after the answer was written,
+    /// so a refused login's answer and timing never wait on the journal. Blocking: at most one `fdatasync`.
+    pub(crate) fn login_refused(
+        &self,
+        r: super::session_audit::LoginRefusal,
+        listener: super::session_audit::LoginListener,
+        source: &[u8],
+    ) {
         let now = self.now_ms();
         let fold = self.login_fold(r);
-        let Some(suppressed) = fold
-            .lock()
-            .ok()
-            .and_then(|mut f| f.note(source.to_vec(), now))
-        else {
+        let key: LoginFoldKey = (listener, source.to_vec());
+        let Some(suppressed) = fold.lock().ok().and_then(|mut f| f.note(key.clone(), now)) else {
             return;
         };
-        if let Err(e) = self.write_login_refused(r, source, suppressed) {
+        if let Err(e) = self.write_login_refused(r, listener, source, suppressed) {
             // its count is carried into the source's next record, never dropped uncounted
             if let Ok(mut f) = fold.lock() {
-                f.unwritten(&source.to_vec(), suppressed);
+                f.unwritten(&key, suppressed);
             }
             tracing::warn!(
                 f.refusal = ?r,
@@ -980,7 +1003,7 @@ impl ClaimHost {
         let l = NodeLifetimes::DEFAULT;
         Ok(LoginResponse {
             access_token: Secret::new(issued.access.text()),
-            refresh_token: Secret::new(refresh.text()),
+            refresh_token: Some(Secret::new(refresh.text())),
             session: self.session_view(
                 sid,
                 principal,
