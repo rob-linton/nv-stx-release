@@ -214,8 +214,8 @@ impl DesiredConfigHost {
             Some(t) if t != format!("\"{from}\"") => return refuse(err::ERR_REVISION_CONFLICT),
             Some(_) => {}
         }
-        // SEAM-17 §3.22 interim (owner ruling nv-stx3, 14 November 2026): the `services` section only; every other
-        // §3.22 section is ERR_FEATURE_PLANNED naming it, never accepted and ignored
+        // SEAM-17 INV-MGT-34: SEAM-17 §3.22 interim (owner ruling nv-stx3, 14 November 2026): the `services` section
+        // only; every other §3.22 section is ERR_FEATURE_PLANNED naming it, never accepted and ignored
         let document = match rec::check_document(body) {
             Ok(d) => d,
             Err(e) => return refused_document(e),
@@ -469,7 +469,7 @@ impl RoleConfig {
         )
         .map_err(|e| format!("the {role} configuration does not render: {e}"))?;
         let dir = self.services_root.join(role);
-        // SEAM-19 §3.5: 0440, the directory's setgid group (the role's); never a chown here
+        // 0440, the directory's setgid group (the role's); never a chown here (SEAM-19 §3.5)
         nv_stx_runtime::effective_file::install(&dir, applied.generation, &bytes, 0o440, None)
             .map_err(|e| {
                 format!(

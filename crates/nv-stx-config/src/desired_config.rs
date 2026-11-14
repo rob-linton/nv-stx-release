@@ -216,7 +216,7 @@ fn check_value(v: &Value, path: &str) -> Result<(), DocumentError> {
     match v {
         Value::Null | Value::Bool(_) => Ok(()),
         Value::Number(n) if n.is_i64() || n.is_u64() => Ok(()),
-        // SEAM-19 §3.10: limits are integers, never floats
+        // limits are integers, never floats (SEAM-19 §3.10)
         Value::Number(_) => Err(DocumentError::Field(FIELD_VALUES)),
         Value::String(s) => {
             if !s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
