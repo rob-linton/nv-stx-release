@@ -75,6 +75,11 @@
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
 //!   is `MD_SNAPSHOT_TOO_OLD` and a fresh one reads; a lost coordinator epoch writes nothing; a lapsed broker lease is
 //!   fenced and its broker refuses every new transaction (DENY).
+//! - S42-S45 (S1.18 (C) slice 1, the T2 administrative audit append; `scenarios_t2.rs`): the reverse scan answers the
+//!   newest `0x22` batch of the scope's own partition and never a neighbour's (S42); concurrent appends serialise on
+//!   the `0x21` head lock with seqs 1..=n (S43); an append refused at the mutation floor leaves no `0x20`/`0x21` change
+//!   after rollback (S44); insert-if-absent onto an existing `0x20` row is `MD_CONFLICT` at commit, never an overwrite
+//!   (S45).
 
 use std::time::{Duration, Instant};
 
@@ -108,6 +113,10 @@ use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
 };
 use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
+
+// S42-S45 (S1.18 (C) slice 1): the T2 administrative audit append on real TiKV
+#[path = "scenarios_t2.rs"]
+mod t2;
 
 // The LB adapter scenarios S9, S10 and S11 serve stand-in guard values through `GuardStandIns`, which is sealed to
 // CP-019; their stand-ins go through the `test_doubles::GuardStandInsSeal` door, so they exist only in a
@@ -2770,6 +2779,11 @@ pub(crate) async fn run(
         ));
         return out;
     }
+    // S42-S45 (S1.18 (C) slice 1): `NV_STX_FIT_ONLY=t2` runs them alone after S0; the full run also runs them
+    if std::env::var("NV_STX_FIT_ONLY").as_deref() == Ok("t2") {
+        out.extend(t2::run(auth, raw).await);
+        return out;
+    }
 
     // S1: publication, then resolve
     let s1 = async {
@@ -3132,6 +3146,8 @@ pub(crate) async fn run(
         s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
     out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
+    // S42-S45 (S1.18 (C) slice 1): the T2 append, each on tenants drawn for the run
+    out.extend(t2::run(auth, raw).await);
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         out.push((
