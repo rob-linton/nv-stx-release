@@ -392,6 +392,128 @@ fn bad_session_ids_are_refused() {
     assert!(list.argv(Some(&json!({"session_id": DS}))).is_err());
 }
 
+/// ALLOW: the two card-read tools build exactly `console dev sessions capabilities|state <ds> <nd>`, `--output json`
+/// and `--profile` before the console words; they are read-only (read-only, not destructive, idempotent), their
+/// schema requires exactly `session_id` and `card`, and they are the last two tools served.
+#[test]
+fn each_card_read_tool_builds_its_exact_argv() {
+    let cases: &[(&str, Value, &[&str])] = &[
+        (
+            "dev_cards_capabilities_show",
+            json!({"session_id": DS, "card": ND1}),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "sessions",
+                "capabilities",
+                DS,
+                ND1,
+            ],
+        ),
+        (
+            "dev_cards_state_show",
+            json!({"session_id": DS, "card": ND2, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "state",
+                DS,
+                ND2,
+            ],
+        ),
+    ];
+    for (name, args, want) in cases {
+        let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv, *want, "{name}");
+        assert_eq!(wait, None, "{name}");
+    }
+    for name in ["dev_cards_capabilities_show", "dev_cards_state_show"] {
+        let t = find(name).unwrap();
+        assert!(!t.writes(), "{name}");
+        let l = t.listing();
+        assert_eq!(
+            l["annotations"],
+            json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+            "{name}"
+        );
+        assert_eq!(l["inputSchema"]["required"], json!(["session_id", "card"]));
+        assert_eq!(
+            l["inputSchema"]["properties"]["card"]["pattern"],
+            json!(format!("^nd_{ID_DIGITS_PATTERN}"))
+        );
+        let d = l["description"].as_str().unwrap();
+        assert!(d.contains("Read-only."), "{name}");
+        assert!(d.contains("over its channel"), "{name}");
+    }
+    assert_eq!(
+        NAMES[36..],
+        ["dev_cards_capabilities_show", "dev_cards_state_show"]
+    );
+}
+
+/// DENY: a session ID or a card that is an option, reshapes the path, is the other or another kind, upper case, the
+/// wrong length, all zeros, missing or not a string, and any extra property, for both card-read tools. Paired with
+/// the ALLOW above.
+#[test]
+fn bad_card_read_arguments_are_refused() {
+    let bad_ids = |id: &str| {
+        [
+            json!(format!("-{id}")),
+            json!("--profile"),
+            json!(format!("{id}/state")),
+            json!(format!("../{id}")),
+            json!(format!("{id}?x=1")),
+            json!(format!("{id}\n")),
+            json!(id.to_uppercase()),
+            json!(&id[..id.len() - 1]),
+            json!(format!("{id}0")),
+            json!(format!("{}_00000000000000000000000000", &id[..2])),
+            json!(1),
+            json!(null),
+        ]
+    };
+    for name in ["dev_cards_capabilities_show", "dev_cards_state_show"] {
+        let t = find(name).unwrap();
+        for v in bad_ids(DS) {
+            assert!(
+                t.argv(Some(&json!({"session_id": v, "card": ND1})))
+                    .is_err(),
+                "{name} {v}"
+            );
+        }
+        for v in bad_ids(ND1) {
+            assert!(
+                t.argv(Some(&json!({"session_id": DS, "card": v}))).is_err(),
+                "{name} {v}"
+            );
+        }
+        // the kinds swapped, one missing, an extra property, no arguments
+        for args in [
+            json!({"session_id": ND1, "card": DS}),
+            json!({"session_id": DS}),
+            json!({"card": ND1}),
+            json!({"session_id": DS, "card": ND1, "seq": 1}),
+            json!({"session_id": DS, "card": ND1, "cards": [ND1]}),
+            json!({}),
+        ] {
+            assert!(t.argv(Some(&args)).is_err(), "{name} {args}");
+        }
+        assert!(t.argv(None).is_err(), "{name}");
+        assert!(
+            t.argv(Some(&json!({"session_id": DS, "card": ND1})))
+                .is_ok(),
+            "{name}"
+        );
+    }
+}
+
 /// DENY: every create bound of the CLI, each case one change to a request that passes. Paired with `create_ok`.
 #[test]
 fn bad_create_arguments_are_refused() {
@@ -714,8 +836,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 36 tool names, in `tools/list` order.
-const NAMES: [&str; 36] = [
+/// The 38 tool names, in `tools/list` order.
+const NAMES: [&str; 38] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -752,6 +874,8 @@ const NAMES: [&str; 36] = [
     "dev_sessions_reset",
     "dev_sessions_reseed",
     "dev_sessions_start",
+    "dev_cards_capabilities_show",
+    "dev_cards_state_show",
 ];
 
 /// The fifteen writing tools, in `tools/list` order.
@@ -773,12 +897,12 @@ const WRITERS: [&str; 15] = [
     "dev_sessions_start",
 ];
 
-/// The listing is exactly 36 tools with closed schemas: 21 read-only and the fifteen dev writes, which are the only
+/// The listing is exactly 38 tools with closed schemas: 23 read-only and the fifteen dev writes, which are the only
 /// ones not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
 fn listing_is_closed_and_only_the_fifteen_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (36, 15));
-    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 21);
+    assert_eq!((TOOLS.len(), WRITERS.len()), (38, 15));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 23);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS

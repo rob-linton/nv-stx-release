@@ -13,7 +13,8 @@
 //! for an active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which replaces the
 //! session's disposable workspace there and drops every fault the session armed.
 //! `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool is
-//! read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
+//! read-only; `dev_cards_capabilities_show` and `dev_cards_state_show` read one card of the caller's active session,
+//! which the console asks over its channel (`dev.capabilities.get`, `dev.state.snapshot`). No tool may log in, log out, change mode, deliver or reach anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
 //! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
 //! the adapter passes can start with `-`.
@@ -145,6 +146,8 @@ enum Args {
     /// `session_id`, `card`, `action` and `unit` (all required): `console dev os-actions report <ds> --card <nd>
     /// --action <a> --unit <u>`.
     OsReport,
+    /// `session_id` and `card` (required): `console dev sessions capabilities|state <ds> <nd>`.
+    SessionCard,
 }
 
 impl Args {
@@ -163,6 +166,7 @@ impl Args {
                 "ttl_s",
             ],
             Self::OsReport => &["profile", "session_id", "card", "action", "unit"],
+            Self::SessionCard => &["profile", "session_id", "card"],
             Self::SessionSeq => &["profile", "session_id", "seq"],
             Self::SessionDigest => &["profile", "session_id", "artifact_digest"],
             Self::ArtifactRecord => &[
@@ -680,6 +684,33 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         args: Args::Session,
         effect: Effect::Activate,
     },
+    ToolSpec {
+        name: "dev_cards_capabilities_show",
+        description: "Runs `nv-stxctl console dev sessions capabilities <session_id> <card> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/cards/{card}/capabilities on the PDK console): the console asks \
+                      the card, over its channel, for its development capabilities (dev.capabilities.get) and answers \
+                      the card's ops, debug levels and fault points. The session must be the caller's, active, and \
+                      pin the card, else not_found (exit 5); a card refusal passes through with the card's code, and \
+                      a card that does not answer in time is CON_REQUEST_EXPIRED. Needs a console-authority profile. \
+                      Read-only.",
+        words: &["console", "dev", "sessions", "capabilities"],
+        args: Args::SessionCard,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_cards_state_show",
+        description: "Runs `nv-stxctl console dev sessions state <session_id> <card> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/cards/{card}/state on the PDK console): the console asks the \
+                      card, over its channel, for its state snapshot (dev.state.snapshot) and answers its binding, \
+                      credential and delegation generations, key epoch, mode, development epoch, journal high \
+                      sequence and loaded core (each number a decimal string). The session must be the caller's, \
+                      active, and pin the card, else not_found (exit 5); a card refusal passes through with the \
+                      card's code, and a card that does not answer in time is CON_REQUEST_EXPIRED. Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "sessions", "state"],
+        args: Args::SessionCard,
+        effect: Effect::Read,
+    },
 ];
 
 /// The `profile` property every tool takes: an `nv-stxctl` profile name.
@@ -842,6 +873,17 @@ impl ToolSpec {
                     }),
                 );
                 &["session_id", "card", "action", "unit"]
+            }
+            Args::SessionCard => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "card".to_owned(),
+                    id_schema("nd_", "node ID of a card the session pinned"),
+                );
+                &["session_id", "card"]
             }
             Args::SessionSeq => {
                 props.insert(
@@ -1299,6 +1341,11 @@ impl ToolSpec {
             }
             Args::Create => create_argv(args, &mut argv)?,
             Args::OsReport => os_report_argv(args, &mut argv)?,
+            Args::SessionCard => {
+                let ds = session_arg(args)?;
+                let card = card_arg(args)?;
+                argv.extend([ds.to_owned(), card.to_owned()]);
+            }
             Args::ArtifactRecord => artifact_record_argv(args, &mut argv)?,
             Args::BundleCreate => bundle_create_argv(args, &mut argv)?,
             Args::CoreBootstrapRecord => core_bootstrap_record_argv(args, &mut argv)?,
@@ -1923,17 +1970,20 @@ fn valid_trigger(w: &str) -> bool {
     }
 }
 
+/// The required `card`: the canonical `nd_` text form, which can neither reshape a path nor be an option.
+fn card_arg(args: &Map<String, Value>) -> Result<&str, &'static str> {
+    match args.get("card") {
+        Some(Value::String(id)) if valid_id("nd_", id) => Ok(id.as_str()),
+        Some(_) => Err("card must be the canonical nd_ text form (nd_ and 26 base32 digits)"),
+        None => Err("card is required"),
+    }
+}
+
 /// Checks `console dev os-actions report`'s arguments to the CLI's forms (the unit narrowed so it never starts with
 /// `-`) and appends `<ds> --card <nd> --action <a> --unit <u>`, each option's value as the one word after it.
 fn os_report_argv(args: &Map<String, Value>, argv: &mut Vec<String>) -> Result<(), &'static str> {
     let ds = session_arg(args)?;
-    let card = match args.get("card") {
-        Some(Value::String(id)) if valid_id("nd_", id) => id.as_str(),
-        Some(_) => {
-            return Err("card must be the canonical nd_ text form (nd_ and 26 base32 digits)");
-        }
-        None => return Err("card is required"),
-    };
+    let card = card_arg(args)?;
     let action = match args.get("action") {
         Some(Value::String(a)) => OS_ACTIONS
             .into_iter()
