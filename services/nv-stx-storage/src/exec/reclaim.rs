@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_017_gc::compaction::{Candidate, CompactionPlanner, CompactionPolicy};
 use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
@@ -213,6 +214,10 @@ pub(crate) struct ReclaimRun {
     pub(crate) unlinked_segments: usize,
     /// S4.3 slice 2: live records compaction relocated (their rows switched to the copies).
     pub(crate) relocated_records: usize,
+    /// S4.4 slice 1: mostly-dead segments the sweep proposed for compaction.
+    pub(crate) compact_candidates: usize,
+    /// S4.4 slice 1: candidates the CP-017 planner held back for the pass's segment budget or its byte rate.
+    pub(crate) compact_deferred: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
 }
@@ -240,6 +245,9 @@ pub(crate) struct Reclaimer {
     /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
     /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
     clock: crate::stamp::TickStamp,
+    /// S4.4 slice 1 (WP-D3-04 task 3): CP-017's compaction planner, which picks which proposed segments each pass
+    /// compacts (most dead first, a per-pass segment budget, a byte rate). Never held across an await.
+    compaction: Mutex<CompactionPlanner>,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -264,7 +272,17 @@ impl Reclaimer {
             trim_held: core::sync::atomic::AtomicU64::new(0),
             held_warned: Mutex::new(HashMap::new()),
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
+            compaction: Mutex::new(CompactionPlanner::new(CompactionPolicy::default())),
         }
+    }
+
+    /// Puts the planner under compaction policy `policy`, its bucket full (tests).
+    #[cfg(test)]
+    pub(crate) fn set_compaction(&self, policy: CompactionPolicy) {
+        *self
+            .compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CompactionPlanner::new(policy);
     }
 
     /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
@@ -385,6 +403,11 @@ impl Reclaimer {
             Err(_) => return ReclaimRun::default(),
         };
         let mut run = ReclaimRun::default();
+        // S4.4 slice 1: one planner pass per reclaimer pass (the byte bucket refills for the time since the last)
+        self.compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_pass(now);
         let deadline = || Deadline::after(Instant::now(), STEP_DEADLINE);
         for space in &spaces {
             // the cursor advance's marker names a bucket of the namespace: the latest request's
@@ -464,11 +487,31 @@ impl Reclaimer {
                         continue;
                     }
                 };
-                for c in &plan.compact {
-                    // Option (A): a segment the start's replay holds keeps its bytes where they are
-                    if self.is_held(&c.segment.segment_id) {
-                        continue;
-                    }
+                // Option (A): a segment the start's replay holds keeps its bytes where they are (never a candidate)
+                let proposed: Vec<_> = plan
+                    .compact
+                    .iter()
+                    .filter(|c| !self.is_held(&c.segment.segment_id))
+                    .collect();
+                // S4.4 slice 1 (WP-D3-04 task 3): CP-017 chooses which proposals this pass compacts; it proposes only,
+                // and each chosen one is rechecked row by row under lock in apply_compaction (SEAM-05 INV-IO-33)
+                let selection = {
+                    let candidates: Vec<Candidate> = proposed
+                        .iter()
+                        .map(|c| Candidate {
+                            live_records: c.live.len(),
+                            dead_records: c.dead,
+                            live_bytes: c.live_bytes,
+                        })
+                        .collect();
+                    self.compaction
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .select(&candidates)
+                };
+                run.compact_candidates += proposed.len();
+                run.compact_deferred += selection.deferred;
+                for c in selection.chosen.iter().filter_map(|&i| proposed.get(i)) {
                     let scope = MetadataScope::for_maintenance(&ctx, deadline());
                     match apply_compaction(md, store, &scope, &rc, c, &mut mint).await {
                         Ok(n) => run.relocated_records += n,
@@ -503,6 +546,8 @@ impl Reclaimer {
                 retired_rows = run.retired_rows,
                 unlinked_segments = run.unlinked_segments,
                 relocated_records = run.relocated_records,
+                compact_candidates = run.compact_candidates,
+                compact_deferred = run.compact_deferred,
                 "exec: reclaim pass"
             );
         }
