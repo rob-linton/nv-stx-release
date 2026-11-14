@@ -1360,6 +1360,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     marker_generation: None,
                     withdraw: &[],
                     withdraw_ids: &[],
+                    withdraw_chunks: &[],
                 },
             )
         })

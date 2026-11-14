@@ -1873,6 +1873,8 @@ impl XfsStore {
                 media: plan.media,
                 records: &writes,
                 stream: None,
+                // an internal writer: the pool's own setting (S6.29 WriteIo)
+                io: WriteIo::Pool,
             },
         )?;
         Ok(plan
