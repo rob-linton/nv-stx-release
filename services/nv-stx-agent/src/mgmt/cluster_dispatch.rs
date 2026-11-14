@@ -33,7 +33,7 @@ use nv_stx_mgmt_api::dispatch::{
     self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind,
     ScopeRef,
 };
-use nv_stx_mgmt_api::route::{BodyKind, RouteSpec};
+use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::sha256;
 use nv_stx_types::generation::CredentialGeneration;
@@ -311,13 +311,19 @@ pub(crate) fn outer_request(
     {
         return Err(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413));
     }
-    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
-    let if_match_text = match input.if_match {
-        Ok(Some(t)) => t,
-        Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
-        Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; (S4.7 slice 5) a row
+    // with no revision rule carries none, whatever the request sent
+    let if_match_text = match (row.revision, input.if_match) {
+        (_, Err(())) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+        (RevisionRule::IfMatchRequired, Ok(Some(t))) => Some(t),
+        (RevisionRule::IfMatchRequired, Ok(None)) => {
+            return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED));
+        }
+        (RevisionRule::None, Ok(_)) => None,
     };
-    let if_match = revision_of(if_match_text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
+    let if_match = if_match_text
+        .map(|t| revision_of(t).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT)))
+        .transpose()?;
     // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16)
     let key = match input.idempotency_key {
         Ok(Some(k)) => k,
@@ -375,7 +381,7 @@ pub(crate) fn outer_request(
         actor: *session.principal_id.as_bytes(),
         operation_id: row.operation.0,
         target: input.path,
-        if_match: Some(if_match_text.as_bytes()),
+        if_match: if_match_text.map(str::as_bytes),
         schema_digest: None,
         body_digest: super::idempotency::body_digest(input.body),
     }
@@ -387,7 +393,7 @@ pub(crate) fn outer_request(
         target_chain,
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
-        if_match: Some(if_match),
+        if_match,
         idempotency: Some(IdempotencyBinding {
             key_fingerprint: key_fingerprint.to_vec(),
             binding_digest: sha256(&binding).to_vec(),

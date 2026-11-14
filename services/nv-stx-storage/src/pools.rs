@@ -1008,6 +1008,22 @@ fn with_lanes(
     }
 }
 
+/// `[metadata] large_record_lanes` (every build; default 4): every pool's large-record batches spread over `n` lanes
+/// per key, the effective count from the config. One INFO line at each opening names it in a field the log encoder
+/// keeps (`large_record_lanes`; a field named `key` would be written `[redacted]`).
+#[cfg(feature = "provider-cp-014")]
+fn with_large_lanes(
+    lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
+    n: u8,
+) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    tracing::info!(
+        large_record_lanes = n,
+        "storage large-record lanes: large-record batches spread over this many CP-014 lanes per pool key (each lane \
+         keeps its own fdatasync before any receipt)"
+    );
+    lc.with_large_record_lanes(n)
+}
+
 /// S6.29: storage's `data_read_mode`, `data_write_dontneed` and `data_direct_min_bytes` (and S6.27 c)'s
 /// `data_write_direct`), one INFO line naming them (the A/B kits match it), and the lifecycle that gives them to every
 /// pool's store.
@@ -1046,6 +1062,7 @@ pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
     small_record_lanes: Option<u8>,
+    large_record_lanes: u8,
     data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     drive_writers: bool,
     bed: &crate::meta_host::BedMeta,
@@ -1080,7 +1097,10 @@ pub(crate) fn bed_opening(
     } else {
         (XfsLifecycle::new(lcc), None)
     };
-    let lc = with_data_io(with_lanes(lc, small_record_lanes), data_io);
+    let lc = with_data_io(
+        with_large_lanes(with_lanes(lc, small_record_lanes), large_record_lanes),
+        data_io,
+    );
     Opening {
         opener: Opener::start(
             lc,
@@ -1125,12 +1145,17 @@ pub(crate) type ProductHost =
 /// Called after `READY=1`: the pass is spawned on `rt` here; without a catalog it refuses every mount before the host
 /// is read, so the start is not refused and the role reads `pools_not_open`.
 #[cfg(not(feature = "bed-config-source"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the product's opening inputs, each a separate storage config or start value (large_record_lanes adds one)"
+)]
 pub(crate) fn product_opening(
     mounts: &[PathBuf],
     rt: Handle,
     rows: CatalogPoolRows,
     own_node: Option<[u8; 16]>,
     small_record_lanes: Option<u8>,
+    large_record_lanes: u8,
     data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     host: ProductHost,
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, ProductHost> {
@@ -1151,7 +1176,10 @@ pub(crate) fn product_opening(
     Opening {
         opener: Opener::start(
             with_data_io(
-                with_lanes(XfsLifecycle::new(lcc), small_record_lanes),
+                with_large_lanes(
+                    with_lanes(XfsLifecycle::new(lcc), small_record_lanes),
+                    large_record_lanes,
+                ),
                 data_io,
             ),
             HostDiscovery { cluster },

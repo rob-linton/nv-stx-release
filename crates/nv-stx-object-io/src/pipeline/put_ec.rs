@@ -52,11 +52,12 @@ struct Written {
     parity: Vec<DurabilityReceipt>,
 }
 
-/// A PUT written plain under the EC layout: logged at debug with its reason, never an error.
+/// A PUT not erasure-coded under the EC layout: logged at debug with its reason, never an error. Rob q125: its caller
+/// then writes it as `m + 1` copies ([`PutSession::set_copies`]).
 fn plain(reason: EcPlain) -> Result<bool, NvStxError> {
     tracing::debug!(
         ec.plain = ?reason,
-        "io.put: written plain under the EC layout (not one whole stripe of this slice)"
+        "io.put: not erasure-coded under the EC layout (not one whole stripe of this slice)"
     );
     Ok(false)
 }
