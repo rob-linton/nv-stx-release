@@ -913,12 +913,8 @@ impl<
         // object-io's precondition: the engine starts inside the runtime reserved for the read path
         let engine = {
             let _rt = self.read.enter();
-            Arc::new(GetEngine::start(
-                meta,
-                Arc::clone(&store),
-                slots,
-                get_read(),
-            ))
+            let read = get_read();
+            Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, read))
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
         #[cfg(feature = "data-path")]
