@@ -2302,9 +2302,9 @@ mod data_io_modes {
         }
     }
 
-    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
-    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
-    /// The oracle of each count is the number of reads the test made (one reader per read).
+    /// q121 `data_read_advice`: `sequential` (and S6.18 L2's `random`) advises each segment reader once at open in
+    /// `buffered` and `dontneed` (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every
+    /// read stays byte-exact. The oracle of each count is the number of reads the test made (one reader per read).
     #[test]
     fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
         for advice in ReadAdvice::ALL {
@@ -2335,11 +2335,18 @@ mod data_io_modes {
                 check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
                 sealed(&st, &sc, &rs[1], &big);
                 let s = st.data_io_stats();
-                let want = match (advice, mode) {
-                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
-                    _ => 0,
-                };
-                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                let page_cache = matches!(mode, ReadMode::Buffered | ReadMode::DontNeed);
+                let want = |a| if advice == a && page_cache { 4 } else { 0 };
+                assert_eq!(
+                    s.sequential_readers,
+                    want(ReadAdvice::Sequential),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
+                assert_eq!(
+                    s.random_readers,
+                    want(ReadAdvice::Random),
+                    "{advice:?} {mode:?}: {s:?}"
+                );
                 assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
             }
         }

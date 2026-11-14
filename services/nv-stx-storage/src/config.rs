@@ -480,7 +480,9 @@ fn data_io(
     };
     let read_advice = match read_advice {
         None => d.read_advice,
-        Some(w) => ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none or sequential"))?,
+        Some(w) => {
+            ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none, sequential or random"))?
+        }
     };
     let direct_min_bytes = match direct_min_bytes {
         None => d.direct_min_bytes,

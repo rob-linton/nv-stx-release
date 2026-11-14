@@ -17,8 +17,9 @@
 //! - `data_write_dontneed` (on by default): after a batch's covering `fdatasync` returned OK, and before its receipts,
 //!   the batch's span is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
 //! - `data_read_advice` ([`ReadAdvice`]; q121, XO order of 13 November 2026): `sequential` advises every segment reader
-//!   `SEQUENTIAL` at open in the page-cache read modes; `none` gives no advice. Absent, the build's architecture decides
-//!   ([`ReadAdvice::platform_default`]: `sequential` on aarch64, `none` elsewhere).
+//!   `SEQUENTIAL` at open in the page-cache read modes; `random` advises it `RANDOM` (no readahead through that
+//!   descriptor: S6.18 L2, the A/B lever for small GETs larger than memory); `none` gives no advice. Absent, the build's
+//!   architecture decides ([`ReadAdvice::platform_default`]: `sequential` on aarch64, `none` elsewhere).
 //!
 //! - `data_write_direct` (S6.27 c); on by default since Rob's correction of 13 November 2026, "bypass page cache"
 //!   meaning PUTs): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
@@ -101,11 +102,14 @@ pub enum ReadAdvice {
     None,
     /// `POSIX_FADV_SEQUENTIAL` on every segment reader.
     Sequential,
+    /// `POSIX_FADV_RANDOM` on every segment reader: Linux reads only the pages a read asks for through that descriptor
+    /// (S6.18 L2: small random GETs larger than memory read about two bytes from the disk per byte served without it).
+    Random,
 }
 
 impl ReadAdvice {
     /// Every advice, in config-word order.
-    pub const ALL: [ReadAdvice; 2] = [ReadAdvice::None, ReadAdvice::Sequential];
+    pub const ALL: [ReadAdvice; 3] = [ReadAdvice::None, ReadAdvice::Sequential, ReadAdvice::Random];
 
     /// The config word.
     #[must_use]
@@ -113,6 +117,7 @@ impl ReadAdvice {
         match self {
             ReadAdvice::None => "none",
             ReadAdvice::Sequential => "sequential",
+            ReadAdvice::Random => "random",
         }
     }
 
@@ -192,6 +197,8 @@ pub struct DataIoStats {
     pub fadvise_errors: u64,
     /// Segment readers advised `SEQUENTIAL` at open (`data_read_advice`).
     pub sequential_readers: u64,
+    /// Segment readers advised `RANDOM` at open (`data_read_advice`).
+    pub random_readers: u64,
     /// The pool is latched to buffered reads.
     pub direct_refused: bool,
     /// The direct I/O alignment in use (0 until the first direct open).
@@ -243,6 +250,7 @@ pub(crate) struct PoolIo {
     write_batches: AtomicU64,
     fadvise_errors: AtomicU64,
     sequential_readers: AtomicU64,
+    random_readers: AtomicU64,
     /// S6.27 c): the write side's own latch, set for the pool's life on the first refused direct open or write.
     write_refused: AtomicBool,
     /// Test hook ([`crate::store::XfsStore::refuse_direct_writes_for_tests`]): the next direct write is refused.
@@ -286,6 +294,7 @@ impl PoolIo {
             write_batches: AtomicU64::new(0),
             fadvise_errors: AtomicU64::new(0),
             sequential_readers: AtomicU64::new(0),
+            random_readers: AtomicU64::new(0),
             write_refused: AtomicBool::new(false),
             inject_write_refusal: AtomicBool::new(false),
             direct_write_opens: AtomicU64::new(0),
@@ -376,14 +385,16 @@ impl PoolIo {
     }
 
     /// `data_read_advice`: advises a segment reader just opened on `fd`, whole file, when the pool's advice is
-    /// `sequential` and its read mode goes through the page cache; an error is ignored and counted.
+    /// `sequential` or `random` and its read mode goes through the page cache; an error is ignored and counted.
     pub(crate) fn advise_reader(&self, fd: BorrowedFd<'_>) {
-        if self.cfg.read_advice != ReadAdvice::Sequential || self.cfg.read_mode == ReadMode::Direct
-        {
-            return;
-        }
-        match fadvise(fd, 0, None, Advice::Sequential) {
-            Ok(()) => self.sequential_readers.fetch_add(1, Ordering::Relaxed),
+        let (advice, count) = match self.cfg.read_advice {
+            _ if self.cfg.read_mode == ReadMode::Direct => return,
+            ReadAdvice::None => return,
+            ReadAdvice::Sequential => (Advice::Sequential, &self.sequential_readers),
+            ReadAdvice::Random => (Advice::Random, &self.random_readers),
+        };
+        match fadvise(fd, 0, None, advice) {
+            Ok(()) => count.fetch_add(1, Ordering::Relaxed),
             Err(_) => self.fadvise_errors.fetch_add(1, Ordering::Relaxed),
         };
     }
@@ -405,6 +416,7 @@ impl PoolIo {
             write_dontneed_batches: self.write_batches.load(Ordering::Relaxed),
             fadvise_errors: self.fadvise_errors.load(Ordering::Relaxed),
             sequential_readers: self.sequential_readers.load(Ordering::Relaxed),
+            random_readers: self.random_readers.load(Ordering::Relaxed),
             direct_refused: self.refused.load(Ordering::Acquire),
             dio_align: self.align.load(Ordering::Acquire),
             dio_align_reported: self.align_reported.load(Ordering::Acquire),
@@ -875,7 +887,8 @@ mod tests {
             Some(ReadAdvice::Sequential)
         );
         assert_eq!(ReadAdvice::parse("none"), Some(ReadAdvice::None));
-        for w in ["", "Sequential", "SEQUENTIAL", "random", "noreuse", "seq"] {
+        assert_eq!(ReadAdvice::parse("random"), Some(ReadAdvice::Random));
+        for w in ["", "Sequential", "SEQUENTIAL", "Random", "noreuse", "seq"] {
             assert_eq!(ReadAdvice::parse(w), None, "{w}");
         }
     }
