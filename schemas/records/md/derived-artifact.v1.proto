@@ -1,0 +1,35 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body for SEAM-16 §3.17 `LineageRecord` (M1 subset; S3.5 slice 2, WP-D2-05): DerivedArtifact
+// `0x17` (`schema_id` 0x0335, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by
+// `(bucket_id:id128, key:esc, generation:id128, artifact_id:id128)`: the derived output version's own object and
+// generation, and the DerivedArtifactId its ObjectVersion field 24 `lineage_ref` names. The row is written in the
+// output's publication transaction and removed in every transaction that removes that version (versioned DELETE,
+// reclaim). Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership (tenant, namespace)
+// is in the §3.5 value header, never in the body (INV-MD-05): a source names no namespace, its bucket is one of the
+// row's own namespace (INV-EXT-28). Field numbers are never reused; extensions are not admitted (INV-EXT-75).
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// One source: an exact version of an object in the row's own namespace.
+message SourceDependency {
+  bytes bucket_id = 1;            // BucketId, 16 B, never all-zero
+  bytes key = 2;                  // the exact SEAM-02 ObjectKey, 1..=1,024 bytes of UTF-8
+  bytes generation = 3;           // InternalGenerationId, 16 B, never all-zero
+}
+
+// 0x0335, family 0x17.
+message DerivedArtifact {
+  bytes artifact_id = 1;          // DerivedArtifactId (SEAM-02 0x0047), 16 B, never all-zero; equal to the key's
+  repeated SourceDependency sources = 2; // 1..=64, strictly ascending by (bucket_id, key, generation) bytes (sorted
+                                  // and unique); at most 60 KiB of key bytes in all
+  bytes binding_id = 3;           // BindingId (SEAM-02 0x0043), 16 B, never all-zero
+  uint64 binding_generation = 4;  // >= 1
+  bytes release_digest = 5;       // the extension release, 32 B, never all-zero
+  bytes config_digest = 6;        // the binding configuration digest, 32 B
+  uint32 hop_count = 7;           // 1..=255; a first-hop output is 1 (INV-EXT-35)
+  uint32 policy = 8;              // DependencyPolicy: 1 Dependent (the only stored code); 2 IndependentlyReleased is
+                                  // refused until the audited release exists (SEAM-16 §3.17); anything else refused
+}

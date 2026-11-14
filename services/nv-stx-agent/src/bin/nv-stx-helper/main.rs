@@ -3,7 +3,8 @@
 //!
 //! The linked artifact may use only runtime, config, package, types, errors and, since SEAM-01 0.48, journal (SEAM-01
 //! §3.6, INV-WS-09, INV-WS-61). Since SEAM-01 0.60 it also uses `rustix` `fs`, for `prepare`'s read-only walker only
-//! (§3.14), and `nv-stx-net`'s `proc_ids` for `prepare`'s effective uid (SEAM-13 INV-ID-58). It takes no free-form
+//! (§3.14; since q121 also `pool-readahead`'s mountinfo and sysfs reads and its one `read_ahead_kb` write per pool
+//! disk), and `nv-stx-net`'s `proc_ids` for `prepare`'s effective uid (SEAM-13 INV-ID-58). It takes no free-form
 //! argument; the argv is matched before any file is read:
 //!
 //! | argv | action | exit |
@@ -11,8 +12,9 @@
 //! | `--version` | the build report `xtask dist` relies on | 0 |
 //! | `prepare` | SEAM-19 §3.6 "`prepare` rules" | 0, 70 (transient) or 78 (refused) |
 //! | `core-update --queue /run/nv-stx/updater/queue` | the core updater's install step ([`core_update`]); that queue only | 0, 70 (transient) or 78 (refused) |
-//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verbs `unit_control` (`unit_control.rs`), `install_release` and `activate_generation` (`install.rs`, S1.7) | 0, 70 (transient) or 78 (refused) |
-//! | anything else, including no argument, `prepare <anything>`, either verb with another queue path or any extra word | usage | 64 |
+//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verbs `unit_control` (`unit_control.rs`), `install_release` and `activate_generation` (`install.rs`, S1.7), `install_unit` (`preset_dropin.rs`, S1.4 (a)) | 0, 70 (transient) or 78 (refused) |
+//! | `pool-readahead` | the storage unit's `ExecStartPre=-+`: the pool disks' `read_ahead_kb` (`pool_readahead.rs`, q121) | 0, 70 (failed) or 78 (refused) |
+//! | anything else, including no argument, `prepare <anything>`, `pool-readahead <anything>`, either queue verb with another queue path or any extra word | usage | 64 |
 #![forbid(unsafe_code)]
 
 mod accounts;
@@ -20,7 +22,9 @@ mod core_update;
 mod exec_start;
 mod fsview;
 mod install;
+mod pool_readahead;
 mod prepare;
+mod preset_dropin;
 mod queue;
 mod release;
 #[cfg(test)]
@@ -49,6 +53,7 @@ pub(crate) enum Verb {
     Prepare,
     CoreUpdate,
     DrainQueue,
+    PoolReadahead,
     Usage,
 }
 
@@ -68,6 +73,8 @@ pub(crate) fn parse_argv(args: &[OsString]) -> Verb {
         [v, q, p] if is(v, "drain-queue") && is(q, "--queue") && is(p, HELPER_QUEUE_DIR) => {
             Verb::DrainQueue
         }
+        // q121: no argument, so no path or value reaches a root process; the disks come from storage's config only
+        [v] if is(v, "pool-readahead") => Verb::PoolReadahead,
         _ => Verb::Usage,
     }
 }
@@ -90,26 +97,35 @@ fn print_version() {
 )]
 fn print_usage() {
     eprintln!(
-        "usage: nv-stx-helper --version | prepare | core-update --queue {UPDATER_QUEUE_DIR} | drain-queue --queue {HELPER_QUEUE_DIR}"
+        "usage: nv-stx-helper --version | prepare | core-update --queue {UPDATER_QUEUE_DIR} | drain-queue --queue {HELPER_QUEUE_DIR} | pool-readahead"
     );
 }
 
-/// Runs the verb; `prepare`, `core_update` and `drain` are the actions for their verbs (the real ones in production,
-/// counters in tests).
-pub(crate) fn dispatch(
-    args: &[OsString],
-    prepare: impl FnOnce() -> u8,
-    core_update: impl FnOnce() -> u8,
-    drain: impl FnOnce() -> u8,
-) -> u8 {
+/// The real actions of the verbs that run one.
+pub(crate) struct Actions<P, C, D, R> {
+    pub(crate) prepare: P,
+    pub(crate) core_update: C,
+    pub(crate) drain: D,
+    pub(crate) readahead: R,
+}
+
+/// Runs the verb; the [`Actions`] are the actions for their verbs (the real ones in production, counters in tests).
+pub(crate) fn dispatch<P, C, D, R>(args: &[OsString], a: Actions<P, C, D, R>) -> u8
+where
+    P: FnOnce() -> u8,
+    C: FnOnce() -> u8,
+    D: FnOnce() -> u8,
+    R: FnOnce() -> u8,
+{
     match parse_argv(args) {
         Verb::Version => {
             print_version();
             0
         }
-        Verb::Prepare => prepare(),
-        Verb::CoreUpdate => core_update(),
-        Verb::DrainQueue => drain(),
+        Verb::Prepare => (a.prepare)(),
+        Verb::CoreUpdate => (a.core_update)(),
+        Verb::DrainQueue => (a.drain)(),
+        Verb::PoolReadahead => (a.readahead)(),
         Verb::Usage => {
             print_usage();
             EX_USAGE
@@ -121,8 +137,11 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     ExitCode::from(dispatch(
         &args,
-        prepare::run_system,
-        core_update::run_system,
-        unit_control::run_system,
+        Actions {
+            prepare: prepare::run_system,
+            core_update: core_update::run_system,
+            drain: unit_control::run_system,
+            readahead: pool_readahead::run_system,
+        },
     ))
 }

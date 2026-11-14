@@ -67,6 +67,20 @@ preauth = "s3"
 enabled_when = "provider-installed:cp-021"
 
 [[listener]]
+id = 0x0020
+name = "storage.rpc"
+service = "storage"
+plane = "control"
+transport = "tcp-tls"
+alpn = ["nvrpc/1"]
+default_port = 7450
+# svc-mtls-v1 (§3.6): TLS 1.3 only, mutual, SEAM-13 identities; the peers are admitted lb and storage leaves only
+tls_policy = "tls.service"
+preauth = "service-mtls"
+# §3.3 also needs "remote transport admitted": the storage config's declared TCP listener (S5.6-3a slice 1a)
+enabled_when = "role-assigned:storage"
+
+[[listener]]
 id = 0x0021
 name = "storage.rpc.local"
 service = "storage"

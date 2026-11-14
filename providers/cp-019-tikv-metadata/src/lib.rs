@@ -36,6 +36,9 @@ pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
+/// S1.18 cluster session verifier, step 3: the read-only `0x29` → `0x28` → `0x04` lookup of one access-token hash and
+/// its conversion to nv-stx-auth's cluster types.
+pub mod cluster_session;
 /// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
 /// OD-MD-26).
 pub mod count_versions;

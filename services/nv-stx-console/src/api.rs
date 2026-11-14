@@ -959,6 +959,7 @@ async fn route<S: AsyncRead + Unpin>(
     let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_run = dev::run_path(&head.target);
+    let dev_fault = dev::fault_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
@@ -1263,6 +1264,18 @@ async fn route<S: AsyncRead + Unpin>(
             }
             ("GET", Some(dev::RunPath::Collection(ds))) => dev::runs(ds, console),
             ("GET", Some(dev::RunPath::Item(ds, n))) => dev::run(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/faults routes (SEAM-17 §3.18.5, §3.18.6; S2.13 WP-D1-13): relayed to the card, which decides
+        (method, _) if dev_fault.is_some() => match (method, dev_fault) {
+            ("POST", Some(dev::FaultPath::Collection(ds))) => {
+                dev::create_fault(ds, &body, &session, console).await
+            }
+            ("GET", Some(dev::FaultPath::Collection(ds))) => dev::faults(ds, console),
+            ("GET", Some(dev::FaultPath::Item(ds, n))) => dev::fault(ds, n, console),
+            ("DELETE", Some(dev::FaultPath::Item(ds, n))) => {
+                dev::remove_fault(ds, n, &body, &session, console).await
+            }
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         ("POST", _) if dev_os_actions.is_some() => {

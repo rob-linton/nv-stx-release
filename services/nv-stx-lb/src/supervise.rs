@@ -12,13 +12,21 @@
 //!
 //! q81 is unchanged: retries never end and the lb never exits for a storage that stays away; past `degraded_after` the
 //! lb reports itself degraded, and serving again once every lost session is back. A stop ends supervision.
+//!
+//! WP-D3-17 L2: the identity the sessions are formed on is refreshed while they run (`refreshed`, the agent's next
+//! service decision). Every session formed on an older identity is re-formed on the current one, make-before-break:
+//! the new session is installed in its place (new dispatches go to it at once) while the old one still serves, and
+//! `install` drains the old one. One re-form is in flight at a time (as L2a re-formed them in turn: storage's session
+//! cap leaves room for one more), beside any re-establish loops; a re-form never marks a place and never counts toward
+//! degraded (the old session still serves), unless the old session ends meanwhile, when its re-form is its
+//! re-establish.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::session::{Held, SessionError};
@@ -47,54 +55,86 @@ pub(crate) trait Places {
     fn live(&self, i: usize);
 }
 
+/// WP-D3-17 L2: the identity sessions are formed on (`cur`) and its refreshes (`next`; `None`: never refreshed).
+pub(crate) struct Identities<I> {
+    pub(crate) cur: I,
+    pub(crate) next: Option<mpsc::Receiver<I>>,
+}
+
+/// A formed session: the identity generation and identity it was formed on, and the session.
+type Formed<I, R> = (u64, I, R);
+
 /// What woke the supervisor.
-enum Woke<R> {
+enum Woke<I, R> {
     /// Session `.0`'s task ended.
     Ended(usize, Held),
-    /// The re-establish loop at index `.0` of the forming list (session `.1`) finished: `None` on a stop.
-    Formed(usize, usize, Option<R>),
+    /// The loop at index `.0` of the forming list (session `.1`) finished: `None` on a stop.
+    Formed(usize, usize, Option<Formed<I, R>>),
+    /// WP-D3-17 L2: the identity was refreshed (`None`: no refresh comes any more).
+    Refreshed(Option<I>),
     /// The degraded check.
     Tick,
 }
 
-/// One re-establish loop in flight: its session, when the session was lost, and the loop (`None`: a stop).
-type Forming<'a, R> = (
+/// One (re-)establish loop in flight: its session, when the session was lost (`None`: a re-form while the old session
+/// still serves), and the loop (`None`: a stop).
+type Forming<'a, I, R> = (
     usize,
-    tokio::time::Instant,
-    Pin<Box<dyn Future<Output = Option<R>> + 'a>>,
+    Option<tokio::time::Instant>,
+    Pin<Box<dyn Future<Output = Option<Formed<I, R>>> + 'a>>,
 );
 
-/// Supervises `tasks` (session `i`'s task, on storage target `targets[i]`) until a stop: an ended session is
-/// re-established with `attempt(i)` (one attempt, cut at the budget, retried with backoff) and put back with
-/// `install(i, ready)`, which fills its places and returns its new task. `degraded(true)` once a session has been down
-/// for `degraded_after`, `degraded(false)` once none is down. Returns `Held::Stopped` on a stop (a session task that
-/// stopped, or a stop during a re-establish), or the loss that ended a session after the stop was signalled.
+/// Supervises `tasks` (session `i`'s task, on storage target `targets[i]`, formed on `ids.cur`) until a stop: an ended
+/// session is re-established with `attempt(i, identity)` (one attempt on the current identity, cut at the budget,
+/// retried with backoff) and put back with `install(i, identity, ready)`, which fills its places, drains the session it
+/// replaces (if that one still runs) and returns its new task. WP-D3-17 L2: on each refresh from `ids.next`, every
+/// session formed on an older identity is re-formed the same way, in turn, while the old one serves. `degraded(true)`
+/// once a session has been down for `degraded_after`, `degraded(false)` once none is down. Returns `Held::Stopped` on a
+/// stop (a session task that stopped, or a stop during a re-establish), or the loss that ended a session after the stop
+/// was signalled.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the sessions, their nodes, the places, the two session operations, the degraded report, the stop and the \
-              timing are each one input"
+    reason = "the sessions, their nodes, the places, the identities, the two session operations, the degraded report, \
+              the stop and the timing are each one input"
 )]
-pub(crate) async fn supervise<R, F>(
+#[allow(
+    clippy::too_many_lines,
+    reason = "one select loop over the supervisor's four events, each arm a few lines"
+)]
+pub(crate) async fn supervise<I, R, F>(
     mut tasks: Vec<JoinHandle<Held>>,
     targets: &[usize],
     places: &impl Places,
-    attempt: impl Fn(usize) -> F,
-    mut install: impl FnMut(usize, R) -> JoinHandle<Held>,
+    ids: Identities<I>,
+    attempt: impl Fn(usize, I) -> F,
+    mut install: impl FnMut(usize, &I, R) -> JoinHandle<Held>,
     mut degraded: impl FnMut(bool),
     stop: &watch::Receiver<bool>,
     timing: Timing,
 ) -> Held
 where
+    I: Clone,
     F: Future<Output = Result<R, SessionError>>,
 {
     // a task that ended is never polled again until its replacement is installed
     let mut ended = vec![false; tasks.len()];
-    // the re-establish loops in flight: (session, when it was lost, the loop), each polled on its own
-    let mut forming: Vec<Forming<'_, R>> = Vec::new();
+    // the (re-)establish loops in flight: (session, when it was lost, the loop), each polled on its own
+    let mut forming: Vec<Forming<'_, I, R>> = Vec::new();
     let mut degraded_on = false;
     let mut tick = tokio::time::interval(timing.retry);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // WP-D3-17 L2: the current identity and its generation (every attempt reads it), each session's generation, and
+    // the refreshes
+    let (cur_tx, cur) = watch::channel((0u64, ids.cur));
+    let mut formed_gen = vec![0u64; tasks.len()];
+    let mut next = ids.next;
     loop {
+        let refreshed = async {
+            match next.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         let woke = tokio::select! {
             w = std::future::poll_fn(|cx| {
                 for (i, t) in tasks.iter_mut().enumerate() {
@@ -119,6 +159,7 @@ where
                 }
                 Poll::Pending
             }) => w,
+            n = refreshed => Woke::Refreshed(n),
             _ = tick.tick() => Woke::Tick,
         };
         match woke {
@@ -150,23 +191,41 @@ where
                     "storage session lost after READY: lb.s3 keeps serving, every session of its node is passed over \
                      while another node has a live one, and the session is re-established on its own"
                 );
-                forming.push((
-                    i,
-                    tokio::time::Instant::now(),
-                    Box::pin(reestablish(i, &attempt, stop.clone(), timing)),
-                ));
+                // WP-D3-17 L2: a session lost while its re-form is in flight is re-established by that loop (now
+                // counted as down)
+                if let Some(f) = forming.iter_mut().find(|f| f.0 == i) {
+                    f.1.get_or_insert_with(tokio::time::Instant::now);
+                } else {
+                    forming.push((
+                        i,
+                        Some(tokio::time::Instant::now()),
+                        Box::pin(reestablish(
+                            i,
+                            &attempt,
+                            cur.clone(),
+                            stop.clone(),
+                            timing,
+                            false,
+                        )),
+                    ));
+                }
             }
             Woke::Formed(k, i, r) => {
                 let (_, lost_at, _) = forming.swap_remove(k);
-                let Some(r) = r else {
+                let Some((generation, id, r)) = r else {
                     return Held::Stopped;
                 };
-                let task = install(i, r);
+                let task = install(i, &id, r);
                 if let Some(slot) = tasks.get_mut(i) {
+                    // WP-D3-17 L2: a re-formed session's predecessor is detached here, draining (`install`)
                     *slot = task;
                 }
                 if let Some(x) = ended.get_mut(i) {
                     *x = false;
+                }
+                // WP-D3-17 L2: an attempt begun before a refresh formed on the older identity: re-formed in turn
+                if let Some(g) = formed_gen.get_mut(i) {
+                    *g = generation;
                 }
                 // its node answered a full handshake: the node's running sessions are live again
                 let node = targets.get(i).copied();
@@ -175,13 +234,22 @@ where
                         places.live(j);
                     }
                 }
-                tracing::info!(
-                    session = i,
-                    target.index = node.unwrap_or(usize::MAX),
-                    down_ms = u64::try_from(lost_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    "storage session re-established"
-                );
-                if degraded_on && forming.is_empty() {
+                if let Some(lost_at) = lost_at {
+                    tracing::info!(
+                        session = i,
+                        target.index = node.unwrap_or(usize::MAX),
+                        down_ms = u64::try_from(lost_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "storage session re-established"
+                    );
+                } else {
+                    tracing::info!(
+                        session = i,
+                        target.index = node.unwrap_or(usize::MAX),
+                        identity_generation = generation,
+                        "storage session re-formed on the refreshed identity (make-before-break)"
+                    );
+                }
+                if degraded_on && forming.iter().all(|f| f.1.is_none()) {
                     degraded_on = false;
                     tracing::info!(
                         session = i,
@@ -190,11 +258,17 @@ where
                     degraded(false);
                 }
             }
+            Woke::Refreshed(Some(id)) => {
+                // WP-D3-17 L2: every session now runs on an older identity; each attempt from here forms on this one
+                let generation = cur.borrow().0.saturating_add(1);
+                cur_tx.send_replace((generation, id));
+            }
+            Woke::Refreshed(None) => next = None,
             Woke::Tick => {
                 if !degraded_on
-                    && let Some((i, _, _)) = forming
-                        .iter()
-                        .find(|(_, at, _)| at.elapsed() >= timing.degraded_after)
+                    && let Some((i, _, _)) = forming.iter().find(|(_, at, _)| {
+                        at.is_some_and(|at| at.elapsed() >= timing.degraded_after)
+                    })
                 {
                     degraded_on = true;
                     tracing::error!(
@@ -207,26 +281,61 @@ where
                 }
             }
         }
+        // WP-D3-17 L2: the next session on an older identity is re-formed, one at a time, while the old one serves
+        if !forming.iter().any(|f| f.1.is_none()) {
+            let now = cur.borrow().0;
+            let stale = (0..tasks.len()).find(|&j| {
+                formed_gen.get(j).is_some_and(|g| *g != now)
+                    && !ended.get(j).copied().unwrap_or(true)
+                    && !forming.iter().any(|f| f.0 == j)
+            });
+            if let Some(j) = stale {
+                forming.push((
+                    j,
+                    None,
+                    Box::pin(reestablish(
+                        j,
+                        &attempt,
+                        cur.clone(),
+                        stop.clone(),
+                        timing,
+                        true,
+                    )),
+                ));
+            }
+        }
     }
 }
 
-/// Session `i` re-established: attempts cut at the budget, with backoff between them, until one forms (`Some`) or a stop
-/// arrives (`None`). Never given up (q81).
-async fn reestablish<R, F>(
+/// Session `i` (re-)established on the current identity (`cur`, read at each attempt): attempts cut at the budget, with
+/// backoff between them, until one forms (`Some`, with the identity it formed on) or a stop arrives (`None`). Never
+/// given up (q81). `reform`: a WP-D3-17 L2 re-form (the old session still serves), as the logs name it.
+async fn reestablish<I, R, F>(
     i: usize,
-    attempt: &impl Fn(usize) -> F,
+    attempt: &impl Fn(usize, I) -> F,
+    cur: watch::Receiver<(u64, I)>,
     mut stop: watch::Receiver<bool>,
     timing: Timing,
-) -> Option<R>
+    reform: bool,
+) -> Option<Formed<I, R>>
 where
+    I: Clone,
     F: Future<Output = Result<R, SessionError>>,
 {
+    let what = if reform { "re-form" } else { "re-establish" };
     let mut wait = timing.retry;
     loop {
+        let (generation, id) = cur.borrow().clone();
         tokio::select! {
-            r = tokio::time::timeout(timing.attempt_budget, attempt(i)) => match r {
-                Ok(Ok(r)) => return Some(r),
-                Ok(Err(e)) => e.log("re-establish"),
+            r = tokio::time::timeout(timing.attempt_budget, attempt(i, id.clone())) => match r {
+                Ok(Ok(r)) => return Some((generation, id, r)),
+                Ok(Err(e)) => e.log(what),
+                Err(_) if reform => tracing::warn!(
+                    session = i,
+                    budget_s = timing.attempt_budget.as_secs(),
+                    "a storage session re-form attempt timed out; the old session serves until its decision's \
+                     not_after"
+                ),
                 Err(_) => tracing::warn!(
                     session = i,
                     budget_s = timing.attempt_budget.as_secs(),
@@ -321,7 +430,11 @@ mod tests {
                 tasks,
                 &targets,
                 &m,
-                |i| {
+                Identities {
+                    cur: (),
+                    next: None,
+                },
+                |i, ()| {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     async move {
                         if i == 2 {
@@ -331,7 +444,7 @@ mod tests {
                         Ok::<usize, SessionError>(i)
                     }
                 },
-                |i, r| {
+                |i, (), r| {
                     assert_eq!(i, r);
                     installed.lock().unwrap().push(i);
                     tokio::spawn(std::future::pending::<Held>())
@@ -408,14 +521,18 @@ mod tests {
                 tasks,
                 &targets,
                 &m,
-                |i| {
+                Identities {
+                    cur: (),
+                    next: None,
+                },
+                |i, ()| {
                     let gate = &gate;
                     async move {
                         gate.notified().await;
                         Ok::<usize, SessionError>(i)
                     }
                 },
-                |i, _| {
+                |i, (), _| {
                     m.0.lock().unwrap()[i] = 'L';
                     running(stop_rx.clone())
                 },
@@ -433,6 +550,239 @@ mod tests {
                 assert!(soon(|| marks(&m) == "ESS").await, "{}", marks(&m));
                 gate.notify_one();
                 assert!(soon(|| marks(&m) == "LLL").await, "{}", marks(&m));
+                let _ = stop_tx.send(true);
+            };
+            let (held, ()) = tokio::join!(sup, check);
+            assert_eq!(held, Held::Stopped);
+        });
+    }
+
+    /// The test timing: fast retries, the product's attempt budget, degraded after `degraded_ms`.
+    fn quick(degraded_ms: u64) -> Timing {
+        Timing {
+            retry: Duration::from_millis(10),
+            retry_max: Duration::from_millis(80),
+            attempt_budget: Duration::from_secs(10),
+            degraded_after: Duration::from_millis(degraded_ms),
+        }
+    }
+
+    /// A running session: it ends `Stopped` on the stop, as the product's do.
+    fn running(mut rx: watch::Receiver<bool>) -> JoinHandle<Held> {
+        tokio::spawn(async move {
+            let _ = rx.wait_for(|s| *s).await;
+            Held::Stopped
+        })
+    }
+
+    /// WP-D3-17 L2 (make-before-break). ALLOW: a refreshed identity re-forms every session on it, each installed in its
+    /// place while the old one still runs (no place is ever marked, nothing is degraded), one re-form at a time.
+    /// DENY: without a refresh nothing is re-formed (no attempt at all).
+    #[test]
+    fn a_refreshed_identity_re_forms_every_session_in_turn_without_marking_a_place() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let tasks = vec![
+                running(stop_rx.clone()),
+                running(stop_rx.clone()),
+                running(stop_rx.clone()),
+            ];
+            let targets = [0, 0, 1];
+            let m = Marks(Mutex::new(vec!['L'; 3]));
+            let (next_tx, next_rx) = mpsc::channel::<u32>(1);
+            let (attempts, inflight, peak) = (
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            );
+            let installed = Mutex::new(Vec::new());
+            let reports = Mutex::new(Vec::new());
+            let sup = supervise(
+                tasks,
+                &targets,
+                &m,
+                Identities {
+                    cur: 0u32,
+                    next: Some(next_rx),
+                },
+                |i, id: u32| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let (inflight, peak) = (&inflight, &peak);
+                    async move {
+                        let n = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        inflight.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<(usize, u32), SessionError>((i, id))
+                    }
+                },
+                |i, id: &u32, r| {
+                    assert_eq!(r, (i, *id), "installed with the identity it formed on");
+                    installed.lock().unwrap().push((i, *id));
+                    running(stop_rx.clone())
+                },
+                |on| reports.lock().unwrap().push(on),
+                &stop_rx,
+                quick(30),
+            );
+            let check = async {
+                // DENY: no refresh, no re-form
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    attempts.load(Ordering::SeqCst),
+                    0,
+                    "no re-form without a refresh"
+                );
+                // ALLOW: a refresh re-forms all three, in turn
+                next_tx.send(7).await.unwrap();
+                assert!(
+                    soon(|| installed.lock().unwrap().len() == 3).await,
+                    "{:?}",
+                    installed.lock().unwrap()
+                );
+                assert_eq!(
+                    installed.lock().unwrap().as_slice(),
+                    [(0, 7), (1, 7), (2, 7)]
+                );
+                assert_eq!(peak.load(Ordering::SeqCst), 1, "one re-form at a time");
+                assert_eq!(marks(&m), "LLL", "a re-form marks no place");
+                // nothing more to re-form until the next refresh
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(attempts.load(Ordering::SeqCst), 3);
+                assert!(
+                    reports.lock().unwrap().is_empty(),
+                    "a re-form is never degraded"
+                );
+                let _ = stop_tx.send(true);
+            };
+            let (held, ()) = tokio::join!(sup, check);
+            assert_eq!(held, Held::Stopped);
+        });
+    }
+
+    /// WP-D3-17 L2 with D503: a session lost before a refresh, whose re-establish attempt began on the older identity,
+    /// is re-formed again on the refreshed one once installed; a session lost while its own re-form is in flight is
+    /// re-established by that loop (no second loop), passed over with its node and counted down (degraded) until it
+    /// forms, and the lb is serving again once it has.
+    #[test]
+    fn a_session_formed_on_an_older_identity_or_lost_mid_re_form_ends_on_the_current_one() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (end0, end0_rx) = tokio::sync::oneshot::channel::<()>();
+            let (end1, end1_rx) = tokio::sync::oneshot::channel::<()>();
+            let tasks = vec![
+                tokio::spawn(async move {
+                    let _ = end0_rx.await;
+                    Held::Lost(SessionError::Closed)
+                }),
+                tokio::spawn(async move {
+                    let _ = end1_rx.await;
+                    Held::Lost(SessionError::Closed)
+                }),
+            ];
+            let targets = [0, 0];
+            let m = Marks(Mutex::new(vec!['L'; 2]));
+            let (next_tx, next_rx) = mpsc::channel::<u32>(1);
+            let attempts = [AtomicUsize::new(0), AtomicUsize::new(0)];
+            // each session's attempts form only when its gate is opened
+            let gates = [
+                tokio::sync::Semaphore::new(0),
+                tokio::sync::Semaphore::new(0),
+            ];
+            let installed = Mutex::new(Vec::new());
+            let reports = Mutex::new(Vec::new());
+            let sup = supervise(
+                tasks,
+                &targets,
+                &m,
+                Identities {
+                    cur: 0u32,
+                    next: Some(next_rx),
+                },
+                |i, id: u32| {
+                    attempts[i].fetch_add(1, Ordering::SeqCst);
+                    let gate = &gates[i];
+                    async move {
+                        gate.acquire().await.unwrap().forget();
+                        Ok::<(usize, u32), SessionError>((i, id))
+                    }
+                },
+                |i, id: &u32, r| {
+                    assert_eq!(r, (i, *id));
+                    installed.lock().unwrap().push((i, *id));
+                    m.0.lock().unwrap()[i] = 'L';
+                    running(stop_rx.clone())
+                },
+                |on| reports.lock().unwrap().push(on),
+                &stop_rx,
+                quick(30),
+            );
+            let check = async {
+                // session 0 lost on identity 0: its re-establish attempt begins on 0
+                end0.send(()).unwrap();
+                assert!(soon(|| marks(&m) == "ES").await, "{}", marks(&m));
+                assert!(soon(|| attempts[0].load(Ordering::SeqCst) == 1).await);
+                // identity 1: the running session 1 is re-formed on it (attempt 2), session 0's attempt is on 0
+                next_tx.send(1).await.unwrap();
+                assert!(soon(|| attempts[1].load(Ordering::SeqCst) == 1).await);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    *reports.lock().unwrap(),
+                    [true],
+                    "session 0 down past degraded_after"
+                );
+                gates[0].add_permits(1);
+                assert!(soon(|| installed.lock().unwrap().as_slice() == [(0, 0)]).await);
+                assert_eq!(
+                    marks(&m),
+                    "LL",
+                    "its node formed a session: session 1 is live again"
+                );
+                assert_eq!(
+                    *reports.lock().unwrap(),
+                    [true, false],
+                    "serving once it formed (a re-form is not down)"
+                );
+                // session 1 is lost while its re-form is in flight: passed over, re-established by that loop
+                end1.send(()).unwrap();
+                assert!(soon(|| marks(&m) == "SE").await, "{}", marks(&m));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    attempts[1].load(Ordering::SeqCst),
+                    1,
+                    "no second loop for session 1"
+                );
+                // no re-form is in flight any more: session 0 (formed on identity 0) is re-formed on 1, while it serves
+                assert_eq!(attempts[0].load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    *reports.lock().unwrap(),
+                    [true, false, true],
+                    "a lost re-form is down"
+                );
+                gates[1].add_permits(1);
+                assert!(
+                    soon(|| installed.lock().unwrap().as_slice() == [(0, 0), (1, 1)]).await,
+                    "{:?}",
+                    installed.lock().unwrap()
+                );
+                assert_eq!(marks(&m), "LL");
+                assert_eq!(*reports.lock().unwrap(), [true, false, true, false]);
+                gates[0].add_permits(1);
+                assert!(
+                    soon(|| installed.lock().unwrap().as_slice() == [(0, 0), (1, 1), (0, 1)]).await,
+                    "{:?}",
+                    installed.lock().unwrap()
+                );
+                assert_eq!(marks(&m), "LL", "a re-form marks no place");
+                assert_eq!(*reports.lock().unwrap(), [true, false, true, false]);
                 let _ = stop_tx.send(true);
             };
             let (held, ()) = tokio::join!(sup, check);

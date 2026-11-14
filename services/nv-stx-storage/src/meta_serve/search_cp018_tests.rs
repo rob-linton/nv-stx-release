@@ -1,10 +1,14 @@
 //! S4.2 (WP-D3-02): the broker's search in a namespace that selects CP-018, through storage's own wiring
-//! ([`MetaHost::with_cp018`], [`cp018_providers`]) and [`crate::broker::BrokerServe::serve_broker`], over CP-019's real
-//! `LbAdapter` with the sealed skeleton fixture (SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in `cfg(test)` code
-//! only), an in-memory store of real encoded records, and the REAL CP-018 `ProductPolicyEvaluator` reading a
-//! `nv-stx-bucket-policy/1` document. Both halves (SEAM-14 INV-AUZ-62, SEAM-03 INV-MD-29): a reader the policy denies
-//! `s3:GetObject` under `secret/` sees no hit, count or facet value from there, the owner sees everything, and a
-//! storage that admitted no release, or another one, keeps CP-019's fail-closed 503.
+//! ([`MetaHost::with_cp018`], [`cp018_providers`]) and, in a `bed-config-source` build,
+//! `crate::broker::BrokerServe::serve_broker` (a build without the bed's broker socket calls the host's adapter
+//! directly), over CP-019's real `LbAdapter` with the sealed skeleton fixture (SEAM-01 INV-WS-40:
+//! `LbAdapterFixture::for_test` in `cfg(test)` code only), an in-memory store of real encoded records, and the REAL
+//! CP-018 `ProductPolicyEvaluator` reading a `nv-stx-bucket-policy/1` document. Both halves (SEAM-14 INV-AUZ-62,
+//! SEAM-03 INV-MD-29): a reader the policy denies `s3:GetObject` under `secret/` sees no hit, count or facet value from
+//! there, the owner sees everything, and a storage that admitted no release, or another one, keeps CP-019's fail-closed
+//! 503. S1.17: moved here from `meta_host` so it runs in every build with CP-018 linked (a product build's `default` and
+//! `generic` too), and the start's own step ([`MetaHost::with_configured_cp018`], which both starts call) is tested
+//! over a parsed configuration.
 #![cfg(feature = "provider-cp-018")]
 #![allow(
     clippy::unwrap_used,
@@ -53,6 +57,7 @@ use nv_stx_types::{
     NamespaceScope, ServiceRole,
 };
 
+#[cfg(feature = "bed-config-source")]
 use crate::broker::BrokerServe as _;
 
 /// The owner of `photos`, an Active member.
@@ -354,6 +359,18 @@ type FxHost = MetaHost<
 
 /// The host as `build` makes it: CP-019's adapter, then storage's `with_cp018` with the configured release.
 fn host(admitted: Option<ProviderRef>, rt: &tokio::runtime::Runtime) -> FxHost {
+    unadmitted(rt).with_cp018(admitted)
+}
+
+/// S1.17: the host as either start makes it from a parsed configuration whose `authz.cp018_provider` is `text` (`None`:
+/// the key absent): the start's own step, [`MetaHost::with_configured_cp018`].
+fn configured_host(text: Option<&str>, rt: &tokio::runtime::Runtime) -> FxHost {
+    let cfg = crate::config::tests::config_with_cp018("s117-search", text);
+    unadmitted(rt).with_configured_cp018(&cfg)
+}
+
+/// CP-019's adapter over the fixture and [`store`], before any admission.
+fn unadmitted(rt: &tokio::runtime::Runtime) -> FxHost {
     let fx = fixture();
     MetaHost::new(
         AdapterPorts {
@@ -369,7 +386,6 @@ fn host(admitted: Option<ProviderRef>, rt: &tokio::runtime::Runtime) -> FxHost {
         },
         rt.handle().clone(),
     )
-    .with_cp018(admitted)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -397,7 +413,20 @@ fn search(h: &FxHost, who: u8, prefix: &str) -> BrokerAnswer {
         }),
     })
     .unwrap();
-    md_broker::decode_answer(&h.serve_broker(ServiceRole::Agent, &body)).unwrap()
+    md_broker::decode_answer(&serve_broker(h, &body)).unwrap()
+}
+
+/// The broker call: storage's `BrokerServe` (the bed's broker socket) in a `bed-config-source` build.
+#[cfg(feature = "bed-config-source")]
+fn serve_broker(h: &FxHost, body: &[u8]) -> Vec<u8> {
+    h.serve_broker(ServiceRole::Agent, body)
+}
+
+/// The broker call: the host's CP-019 adapter, on the host's runtime, in a build with no broker socket (a product build
+/// serves no agent search yet, so this is the admission the host would decide it with).
+#[cfg(not(feature = "bed-config-source"))]
+fn serve_broker(h: &FxHost, body: &[u8]) -> Vec<u8> {
+    h.rt.block_on(h.adapter.serve_broker(ServiceRole::Agent, body))
 }
 
 fn page(a: BrokerAnswer) -> SearchPage {
@@ -541,4 +570,41 @@ fn the_resolver_answers_the_configured_release_alone() {
         .is_none(),
         "the same release under another package is another provider"
     );
+}
+
+/// S1.17: the start's admission step over a parsed configuration, the one both the bed's and the product's start run
+/// (`meta_host::build`, `product_meta::serve`). ALLOW: `authz.cp018_provider` naming the namespace's selected release
+/// lets CP-018 decide: the owner sees every hit, the reader only what the policy lets it read. DENY: the key absent, or
+/// naming another release, keeps the fail-closed 503 for everyone, the owner included.
+#[test]
+fn s117_the_start_step_admits_the_configured_release_alone() {
+    let rt = runtime();
+    let text = |r: &ProviderRef| {
+        r.to_cbe_vec()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    // ALLOW: the namespace's release, spelled as the key takes it
+    let admitted = configured_host(Some(&text(&release())), &rt);
+    assert_eq!(
+        seen(&page(search(&admitted, OWNER, ""))).0,
+        strings(&["a.txt", "photos/1.jpg", "secret/1", "secret/2"])
+    );
+    // DENY: the reader the policy denies under `secret/` sees none of it
+    assert_eq!(
+        seen(&page(search(&admitted, READER, ""))).0,
+        strings(&["a.txt", "photos/1.jpg"])
+    );
+    // DENY: no key, or another release, admits nothing the namespace selects
+    for cfg in [None, Some(text(&other_release()))] {
+        let h = configured_host(cfg.as_deref(), &rt);
+        for who in [OWNER, READER] {
+            assert_eq!(
+                refused(search(&h, who, "")),
+                auz::AUZ_EVALUATOR_UNAVAILABLE,
+                "{cfg:?}"
+            );
+        }
+    }
 }

@@ -304,3 +304,231 @@ fn refusal_codes_are_registered() {
     assert_eq!(RefusalCode::from_name("ID_TRUST_DOMAIN_MISMATCH"), None);
     assert_eq!(RefusalCode::from_name(""), None);
 }
+
+// WP-D3-17 L2: the service-admission frames (hand-encoded vectors, never produced by `encode_frame`).
+const GOLD_PARAMS_REQUEST: &str = "4e56534101050000";
+const GOLD_PARAMS: &str = "4e565341010600470a146465762d30313233343536373839616263646566121d6e645f3031323334353637\
+                           38393061626364656667686a6b6d6e7071721a1044444444444444444444444444444444";
+const GOLD_DECISION: &str = "4e565341010800050a03646563";
+
+fn gold_pop() -> Vec<u8> {
+    // header (kind 0x07, 81 bytes), key 1 (65 bytes: 0x04 then 64 x 0x22), key 2 (8 bytes), key 3 = 4, key 4 = 1
+    gold(&format!(
+        "4e565341010700510a4104{}12083006020101020102 1804 2001",
+        "22".repeat(64)
+    ))
+}
+
+fn service_pop() -> ServicePop {
+    let i = issue_request();
+    ServicePop {
+        public_key: i.public_key,
+        pop: i.pop,
+        role: 4,
+        config_generation: 1,
+    }
+}
+
+/// L2 golden bytes: the parameters request and reply, the proof and the decision reply encode to exactly the vectors
+/// and decode back strictly.
+#[test]
+fn l2_golden_bytes_for_the_service_admission_frames() {
+    let params = AdmissionParams::new(TD, &node(), &[0x44; 16]);
+    let cases: [(Vec<u8>, Vec<u8>, Kind); 3] = [
+        (
+            encode_frame(Kind::AdmissionParamsRequest, &AdmissionParamsRequest {}).unwrap(),
+            gold(GOLD_PARAMS_REQUEST),
+            Kind::AdmissionParamsRequest,
+        ),
+        (
+            encode_frame(Kind::AdmissionParams, &params).unwrap(),
+            gold(GOLD_PARAMS),
+            Kind::AdmissionParams,
+        ),
+        (
+            encode_frame(Kind::ServicePop, &service_pop()).unwrap(),
+            gold_pop(),
+            Kind::ServicePop,
+        ),
+    ];
+    for (encoded, vector, kind) in cases {
+        assert_eq!(encoded, vector, "{kind:?}");
+        let (k, body) = read_frame(&mut vector.as_slice(), &[kind], MAX_REPLY_BODY).unwrap();
+        assert_eq!(k, kind);
+        assert_eq!(body.as_slice(), &vector[HEADER_LEN..]);
+    }
+    let decision = ServiceDecisionReply {
+        decision: b"dec".to_vec(),
+    };
+    assert_eq!(
+        encode_frame(Kind::ServiceDecision, &decision).unwrap(),
+        gold(GOLD_DECISION)
+    );
+    let (_, body) = read_frame(
+        &mut gold(GOLD_PARAMS).as_slice(),
+        &[Kind::AdmissionParams],
+        MAX_REPLY_BODY,
+    )
+    .unwrap();
+    let back: AdmissionParams = decode_canonical(&body).unwrap();
+    assert_eq!(
+        back.grant().unwrap(),
+        ParamsGrant {
+            trust_domain: TD.into(),
+            node: node(),
+            device_admission: [0x44; 16]
+        }
+    );
+    let (_, body) = read_frame(
+        &mut gold_pop().as_slice(),
+        &[Kind::ServicePop],
+        MAX_REQUEST_BODY,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_canonical::<ServicePop>(&body).unwrap(),
+        service_pop()
+    );
+}
+
+/// L2: parameters grant only when well formed (a `prod` domain included: the codec is not development-only), and a
+/// proof's shape needs a 65-byte key, an 8..=72-byte proof and a non-zero configuration generation.
+#[test]
+fn l2_params_grant_and_pop_shape() {
+    assert!(
+        AdmissionParams::new("prod", &node(), &[1; 16])
+            .grant()
+            .is_some()
+    );
+    let mut p = AdmissionParams::new(TD, &node(), &[1; 16]);
+    p.trust_domain = "Dev-x".into();
+    assert!(p.grant().is_none(), "bad trust domain");
+    let mut p = AdmissionParams::new(TD, &node(), &[1; 16]);
+    p.node = "nd_x".into();
+    assert!(p.grant().is_none(), "bad node");
+    let mut p = AdmissionParams::new(TD, &node(), &[1; 16]);
+    p.device_admission.pop();
+    assert!(p.grant().is_none(), "15-byte lineage");
+    assert!(service_pop().shape_ok());
+    let mut s = service_pop();
+    s.config_generation = 0;
+    assert!(!s.shape_ok(), "generation 0");
+    let mut s = service_pop();
+    s.public_key.pop();
+    assert!(!s.shape_ok(), "64-byte key");
+    let mut s = service_pop();
+    s.pop = vec![0; MAX_POP_LEN + 1];
+    assert!(!s.shape_ok(), "73-byte proof");
+}
+
+/// L2, the XO's skew ruling: a served decision may be at most TTL_MAX + 5 s ahead of local time (at the bound: held;
+/// one millisecond past it: refused); the poll interval is min(lifetime / 6, 60 s), jittered into its upper half
+/// (the lead's L2a ruling), with a 100 ms floor.
+#[test]
+fn l2_the_served_not_after_cap_and_the_poll_interval() {
+    let now = 1_900_000_000_000;
+    let bound = now + SERVICE_TTL_MAX_MS + SERVICE_TTL_SKEW_SLACK_MS;
+    assert!(served_not_after_ok(bound, now));
+    assert!(!served_not_after_ok(bound + 1, now));
+    assert!(
+        served_not_after_ok(now, now),
+        "an expired one is not this check's refusal"
+    );
+    assert!(!served_not_after_ok(u64::MAX, now));
+    // (lifetime, base): 72 h is capped at 60 s; 1.2 s is a sixth; nothing and a backwards lifetime are the floor
+    for (life, base) in [(SERVICE_TTL_MAX_MS, POLL_MAX_MS), (1_200, 200), (0, 100)] {
+        for _ in 0..64 {
+            let p = poll_interval_ms(now, now + life);
+            assert!(p >= base / 2 && p <= base, "{life}: {p}");
+        }
+    }
+    let p = poll_interval_ms(now + 5, now);
+    assert!(
+        (50..=100).contains(&p),
+        "a lifetime that runs backwards: {p}"
+    );
+}
+
+/// The agent side of one fetch over `s`, answering `reply` to the proof after checking it verifies over the message
+/// its parameters imply.
+fn agent_side(
+    s: &mut std::os::unix::net::UnixStream,
+    lineage: [u8; 16],
+    reply: Result<Vec<u8>, RefusalCode>,
+) {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+    let (k, _) = read_frame(s, &[Kind::AdmissionParamsRequest], MAX_REQUEST_BODY).unwrap();
+    assert_eq!(k, Kind::AdmissionParamsRequest);
+    let f = encode_frame(
+        Kind::AdmissionParams,
+        &AdmissionParams::new(TD, &node(), &lineage),
+    )
+    .unwrap();
+    write_frame(s, &f).unwrap();
+    let (_, body) = read_frame(s, &[Kind::ServicePop], MAX_REQUEST_BODY).unwrap();
+    let p: ServicePop = decode_canonical(&body).unwrap();
+    let role = ServiceRole::from_code(u16::try_from(p.role).unwrap()).unwrap();
+    let msg = svc_pop_message(TD, &node(), role, &lineage, p.config_generation);
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &p.public_key)
+        .verify(&msg, &p.pop)
+        .expect("the proof verifies over the parameters' message");
+    let f = match reply {
+        Ok(d) => {
+            encode_frame(Kind::ServiceDecision, &ServiceDecisionReply { decision: d }).unwrap()
+        }
+        Err(c) => c.frame().unwrap(),
+    };
+    write_frame(s, &f).unwrap();
+}
+
+/// L2, the role side end to end over a socket pair. ALLOW: the decision bytes come back, and a second fetch with the
+/// same parameters reuses the cached proof (the key signs once); new parameters sign again. DENY: the agent's
+/// `ID_ADMISSION_MISSING` and `ID_ADMISSION_REVOKED` are the refusal, never bytes; an empty decision is malformed.
+#[test]
+fn l2_fetch_service_decision_round_trip() {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref()).unwrap();
+    let point = key.public_key().as_ref().to_vec();
+    let mut signed = 0;
+    let mut cache = None;
+    let run = |lineage: [u8; 16],
+               reply: Result<Vec<u8>, RefusalCode>,
+               cache: &mut Option<PopCache>,
+               signed: &mut u32| {
+        let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || agent_side(&mut b, lineage, reply));
+        let r = fetch_service_decision(&mut a, ServiceRole::Storage, &point, 1, cache, &mut |m| {
+            *signed += 1;
+            Some(key.sign(&rng, m).ok()?.as_ref().to_vec())
+        });
+        t.join().unwrap();
+        r
+    };
+    assert_eq!(
+        run([7; 16], Ok(b"decision".to_vec()), &mut cache, &mut signed),
+        Ok(b"decision".to_vec())
+    );
+    assert_eq!(
+        run([7; 16], Ok(b"again".to_vec()), &mut cache, &mut signed),
+        Ok(b"again".to_vec())
+    );
+    assert_eq!(signed, 1, "the same parameters reuse the proof");
+    assert_eq!(
+        run([8; 16], Ok(b"new".to_vec()), &mut cache, &mut signed),
+        Ok(b"new".to_vec())
+    );
+    assert_eq!(signed, 2, "a new lineage signs again");
+    for c in [RefusalCode::AdmissionMissing, RefusalCode::AdmissionRevoked] {
+        assert_eq!(
+            run([8; 16], Err(c), &mut cache, &mut signed),
+            Err(FetchError::Refused(c))
+        );
+    }
+    assert_eq!(
+        run([8; 16], Ok(Vec::new()), &mut cache, &mut signed),
+        Err(FetchError::Malformed)
+    );
+}

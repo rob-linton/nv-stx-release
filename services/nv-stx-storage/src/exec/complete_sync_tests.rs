@@ -168,6 +168,7 @@ fn run(fake: &Fake) -> EarlyComplete {
         metadata: None,
         gated: None,
         gate: None,
+        release: None,
     };
     complete_early(fake, &req, ids())
 }
@@ -349,34 +350,44 @@ fn c8a_the_complete_hold_precedes_the_plan_and_the_reclaimer_follows_the_replay(
     );
 }
 
-/// q120 (operator ruling, 13 November 2026; nv-stx's SEAM-05 GATE), the interim until q79 C8d: a Complete answers
-/// one-sync only on a start naming exactly ONE storage node. DENY: two (or more) holders, none, or an unknown count take
-/// two-sync and are counted (the two-sync Complete records its completion before its answer, `multipart::complete_upload`).
-/// ALLOW: one holder keeps one-sync.
+/// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d condition 3): a Complete answers one-sync on a start
+/// naming exactly one storage node, or several with CP-017's cross-node barrier installed. DENY: several holders without
+/// the barrier, no window (`None`) or a zero count take two-sync and are counted (the two-sync Complete records its
+/// completion before its answer, `multipart::complete_upload`), barrier or not. ALLOW: one holder (barrier or not), and
+/// two or five holders under the barrier, keep one-sync.
 #[test]
-fn q120_a_complete_answers_one_sync_only_on_exactly_one_storage_node() {
-    use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_single_holder};
+fn c10_a_complete_answers_one_sync_only_where_its_membership_is_covered() {
+    use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_membership};
     use std::sync::atomic::Ordering;
-    for (holders, one_sync) in [
-        (Some(2), false),
-        (Some(5), false),
-        (None, false),
-        (Some(0), false),
-        (Some(1), true),
+    for (holders, cross_node, one_sync) in [
+        (Some(2), false, false),
+        (Some(5), false, false),
+        (None, false, false),
+        (None, true, false),
+        (Some(0), true, false),
+        (Some(1), false, true),
+        (Some(1), true, true),
+        (Some(2), true, true),
+        (Some(5), true, true),
     ] {
         let before = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed);
-        assert_eq!(one_sync_single_holder(holders), one_sync, "{holders:?}");
+        assert_eq!(
+            one_sync_membership(holders, cross_node),
+            one_sync,
+            "{holders:?}, barrier {cross_node}"
+        );
         let counted = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > before;
         assert_eq!(counted, !one_sync, "{holders:?}: a fallback is counted");
     }
 }
 
-/// q120: the bed Complete arm (`SessionExec::complete_one_sync`) consults [`one_sync_single_holder`] with the source's
-/// holder count, and does so before the key's place, the carrier and the ceiling probe: a multi-node bed's Complete
-/// writes nothing one-sync. (The arm has no in-process serve harness; this pins its order in the source, as the
-/// metering publisher guard does.)
+/// q79 C10: the bed Complete arm (`SessionExec::complete_one_sync`) consults [`one_sync_membership`] with the source's
+/// holder count and whether the barrier is installed, before the key's place, the carrier and the ceiling probe, so a
+/// multi-node bed's Complete without the barrier writes nothing one-sync. And the start installs the barrier before it
+/// publishes its data path, which the arm needs, so a served Complete never sees a barrier still to come. (The arm has
+/// no in-process serve harness; this pins the order in the source, as the metering publisher guard does.)
 #[test]
-fn q120_the_bed_complete_arm_checks_the_holder_count_before_anything_else() {
+fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
     let src = include_str!("serve.rs");
     let arm = src
         .split("fn complete_one_sync(")
@@ -387,10 +398,22 @@ fn q120_the_bed_complete_arm_checks_the_holder_count_before_anything_else() {
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
     let gate = at(
-        "one_sync_single_holder(\n            self.host.source.window_source().map(|(holders, _)| holders),",
+        "one_sync_membership(\n            holders,\n            self.host.reclaim.live().has_remote()\n                && holders.is_some_and(|n| {\n                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)",
+    );
+    assert!(
+        at("self.host.data.get()?") < gate,
+        "the arm needs the data path"
     );
     assert!(gate < at("one_sync_unlimited("), "before the ceiling probe");
     assert!(gate < at("complete_gate("), "before the audit reserve");
     assert!(gate < at("bench.start("), "before the key's place");
     assert!(gate < at("complete_early("), "before the carrier");
+    let start = |needle: &str| {
+        src.find(needle)
+            .unwrap_or_else(|| panic!("{needle} not in serve.rs"))
+    };
+    assert!(
+        start("self.reclaim.live().set_remote(remote)") < start("let _ = self.data.set(DataPath {"),
+        "the barrier is installed before the data path is published"
+    );
 }

@@ -25,6 +25,8 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+/// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
+mod cluster;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
 mod g1;
 /// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
@@ -859,6 +861,8 @@ const FAST_EVENTS: super::super::events::StreamTiming = super::super::events::St
 /// which still dispatches by hand (S6a): a registry row the agent does not serve fails here, whatever the registry or
 /// `coverage-manifest.json` says. The three discovery rows and the two Reserved rows have no handler until S1.6 S6b
 /// (discovery bodies; `ERR_FEATURE_PLANNED` for Reserved, INV-MGT-34), so they must still give the concealed 404.
+/// A ProductDispatch row has no handler on this host yet (KMS 2e (ii-a2)): like a Recovery row it is routed by the
+/// router's own answer, at each authority a status the document lists (421 off its authority, 501 planned at it).
 /// PRESERVE: a path no row names is the concealed 404 for the same verified caller, so the check can tell routed from
 /// unrouted.
 #[test]
@@ -889,6 +893,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .filter_map(|op| op["operationId"].as_str())
         .collect();
     let mut recovery: Vec<(String, String)> = Vec::new();
+    let mut dispatch: Vec<(String, String, nv_stx_mgmt_api::route::AuthoritySet)> = Vec::new();
     let mut kms_card_only: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
@@ -953,6 +958,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         }
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. }) {
             reserved.push((method.to_owned(), path.to_owned()));
+        } else if matches!(
+            r.class,
+            nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+        ) {
+            // KMS 2e (ii-a2): no handler on this host yet; checked below at both authorities
+            dispatch.push((method.to_owned(), path.to_owned(), r.authorities));
         } else {
             ops.push((method.to_owned(), path.to_owned()));
         }
@@ -1015,6 +1026,37 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             "MGT_AUTHORITY_MISMATCH",
             "{body}"
         );
+    }
+    // 1 ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile. It is in the network
+    // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
+    // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
+    // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
+    // before authentication)
+    assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
+    for (method, path, authorities) in &dispatch {
+        assert!(
+            authorities.cluster && !authorities.node,
+            "{method} {path}: a node-authority ProductDispatch row needs its own expectation here"
+        );
+        let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        for (authority, want) in [
+            (Authority::Node, (421, "MGT_AUTHORITY_MISMATCH")),
+            (Authority::Cluster, (503, "AUZ_DEPENDENCY_UNAVAILABLE")),
+        ] {
+            let (status, _, body) = ask_on(&h, authority, req.as_bytes());
+            assert_eq!(
+                (status, detail(&body).as_str()),
+                want,
+                "{method} {path} {authority:?}: {body}"
+            );
+            assert!(
+                documented.get(status.to_string()).is_some(),
+                "{method} {path} answered {status}, which the document does not list"
+            );
+        }
     }
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -3785,7 +3827,7 @@ fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
 }
 
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
-/// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
+/// Reserved or (while the agent has no dispatch) ProductDispatch row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
 /// neither its operation nor any `/local/v1` path is in the network document.
 #[test]
 fn openapi_json_serves_only_the_non_planned_operations() {
@@ -3801,6 +3843,15 @@ fn openapi_json_serves_only_the_non_planned_operations() {
         let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
+            assert!(!body.contains(r.operation.0), "{}", r.operation.0);
+        } else if matches!(r.class, RouteClass::ProductDispatch { .. }) {
+            // KMS 2e (ii-a2): not served on this host until the agent's dispatch exists (planned, INV-MGT-34; the first
+            // row is cluster authority only, 421 here), so it is left out like a Reserved row
+            assert!(
+                op.is_null(),
+                "{} is ProductDispatch but served",
+                r.operation.0
+            );
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
         } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
             local_only += 1;
@@ -4152,6 +4203,102 @@ fn development_routes_do_not_exist_on_the_tcp_listeners() {
                 "{method} {target} {authority:?}: {resp}"
             );
         }
+    }
+}
+
+/// KMS 2e (ii-a2): the first ProductDispatch row, `PATCH /v1/namespaces/{namespace_id}/security-profile` (cluster
+/// authority only, CP-023's `product_admin`), as a well-formed request: If-Match, Idempotency-Key and a JSON body.
+fn security_profile_patch(target: &str, authorization: Option<&str>) -> Vec<u8> {
+    let body = r#"{"encryption_default":{"kind":"none"}}"#;
+    let auth = authorization.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!(
+        "PATCH {target} HTTP/1.1\r\nhost: node\r\n{auth}if-match: \"r1\"\r\n\
+         idempotency-key: ik_0123456789ABCDEFGHJKMNPQRV\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+const SECURITY_PROFILE: &str = "/v1/namespaces/ns_01h00000000000000000000035/security-profile";
+
+/// KMS 2e (ii-a2) DENY (SEAM-17 INV-MGT-03): the cluster-only ProductDispatch row reached on `agent.mgmt` is
+/// misdirected, 421 `MGT_AUTHORITY_MISMATCH`, before any handler: for the node administrator's full session and the
+/// claim's restricted one alike, with or without a query string, and the host journal is unchanged. A request with no
+/// session is still the 401 every node route gives (the session comes first).
+#[test]
+fn a_cluster_product_dispatch_row_on_agent_mgmt_is_misdirected_before_any_handler() {
+    let d = tmp("pd-node");
+    let h = host(&d.0, 16);
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let (row, _) = nv_stx_mgmt_api::route::resolve("PATCH", SECURITY_PROFILE).unwrap();
+    assert!(matches!(
+        row.class,
+        nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+    ));
+    assert!(row.authorities.cluster && !row.authorities.node);
+    let journal = journal_bytes(&d.0);
+    for (who, bearer) in [("admin", &admin), ("restricted", &restricted)] {
+        for target in [
+            SECURITY_PROFILE.to_owned(),
+            format!("{SECURITY_PROFILE}?x=1"),
+        ] {
+            let (status, _, body) = ask(&h, &security_profile_patch(&target, Some(bearer)));
+            assert_eq!(
+                (status, detail(&body).as_str()),
+                (421, "MGT_AUTHORITY_MISMATCH"),
+                "{who} {target}: {body}"
+            );
+        }
+    }
+    assert_eq!(journal_bytes(&d.0), journal, "nothing was journalled");
+    let (status, _, body) = ask(&h, &security_profile_patch(SECURITY_PROFILE, None));
+    assert_eq!(status, 401, "{body}");
+}
+
+/// KMS 2e (ii-a2) DENY (SEAM-17 OD-MGT-27, SEAM-14 INV-AUZ-04): on `agent.mgmt.cluster`, which has no session verifier
+/// on this host yet, the cluster-only ProductDispatch row fails closed with the realm's 503 `AUZ_DEPENDENCY_UNAVAILABLE`
+/// before any routing, whatever the credential (the node token, which is no cluster credential, or none): the route's
+/// existence is told to no unauthenticated caller, and nothing is journalled. Its planned answer (501) comes after
+/// authentication once a cluster verifier exists. PRESERVE: the same refusal for a node route (`GET /v1/me`) and the
+/// row's path under a method no row serves, so the row is not singled out.
+#[test]
+fn a_cluster_product_dispatch_row_on_the_cluster_listener_fails_closed() {
+    let d = tmp("pd-cluster");
+    let h = host(&d.0, 17);
+    claim(&h, "admin");
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let journal = journal_bytes(&d.0);
+    for auth in [Some(admin.as_str()), None] {
+        for target in [
+            SECURITY_PROFILE.to_owned(),
+            format!("{SECURITY_PROFILE}?x=1"),
+        ] {
+            let (status, _, body) = ask_on(
+                &h,
+                Authority::Cluster,
+                &security_profile_patch(&target, auth),
+            );
+            assert_eq!(
+                (status, detail(&body).as_str()),
+                (503, "AUZ_DEPENDENCY_UNAVAILABLE"),
+                "{auth:?} {target}: {body}"
+            );
+        }
+    }
+    assert_eq!(journal_bytes(&d.0), journal, "nothing was journalled");
+    // PRESERVE: the cluster realm still refuses everything else
+    for req in [
+        with_auth("GET", ME_PATH, Some(&admin)),
+        with_auth("GET", SECURITY_PROFILE, Some(&admin)),
+    ] {
+        let (status, _, body) = ask_on(&h, Authority::Cluster, &req);
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (503, "AUZ_DEPENDENCY_UNAVAILABLE"),
+            "{body}"
+        );
     }
 }
 

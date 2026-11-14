@@ -1100,6 +1100,149 @@ fn e4b_storage_targets_name_each_nodes_socket() {
     }
 }
 
+/// S5.6-3a slice 1a, ALLOW: `storage_targets` takes `unix:/abs/path`, the bare absolute path (as before) and, with the
+/// compat profile declared, `tcp://host:port` (IPv4, bracketed IPv6, a DNS name lowercased); a `tcp://` target carries
+/// the address only, and its label is the URL.
+#[test]
+fn s56_storage_targets_take_unix_and_tcp_with_the_declared_profile() {
+    use crate::config::{StorageTarget, TcpHost};
+    let mut v = values("targets-tcp-ok");
+    v["storage_targets"] = json!([
+        "unix:/run/a/storage/rpc.sock",
+        "/run/b/storage/rpc.sock",
+        "tcp://10.0.0.5:7450",
+        "tcp://[fd00::5]:7450"
+    ]);
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    assert!(c.compat_profile);
+    assert_eq!(
+        c.storage_targets,
+        vec![
+            StorageTarget::Unix("/run/a/storage/rpc.sock".into()),
+            StorageTarget::Unix("/run/b/storage/rpc.sock".into()),
+            StorageTarget::Tcp {
+                host: TcpHost::Ip("10.0.0.5".parse().expect("ip")),
+                port: 7450
+            },
+            StorageTarget::Tcp {
+                host: TcpHost::Ip("fd00::5".parse().expect("ip")),
+                port: 7450
+            },
+        ]
+    );
+    assert_eq!(
+        c.storage_rpc_sockets()[2],
+        std::path::PathBuf::from("tcp://10.0.0.5:7450")
+    );
+    assert_eq!(
+        StorageTarget::parse("tcp://Storage-1.Example:17450"),
+        Ok(StorageTarget::Tcp {
+            host: TcpHost::Name("storage-1.example".into()),
+            port: 17450
+        })
+    );
+}
+
+/// S5.6-3a slice 1a, DENY: a `tcp://` target without the declared profile (XO ruling Q1), another profile name, a bad
+/// host (a wildcard, a host with a path, an underscore, an unbracketed IPv6), a bad port (absent, 0, over 65535,
+/// 7451 `storage.xfer.compat`), and mixed duplicates (`unix:/x` beside `/x`, one host in two cases).
+#[test]
+fn s56_storage_targets_refuse_bad_tcp_and_mixed_duplicates() {
+    let declared = json!({ "fallback_profile": "compat-only" });
+    let cases: Vec<(&str, Value, Option<Value>, &str)> = vec![
+        (
+            "undeclared",
+            json!(["tcp://10.0.0.5:7450"]),
+            None,
+            "transport.fallback_profile",
+        ),
+        (
+            "profile",
+            json!(["tcp://10.0.0.5:7450"]),
+            Some(json!({ "fallback_profile": "generic" })),
+            "transport.fallback_profile",
+        ),
+        (
+            "wildcard",
+            json!(["tcp://0.0.0.0:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "path",
+            json!(["tcp://10.0.0.5:7450/x"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "underscore",
+            json!(["tcp://st_1:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "v6-bare",
+            json!(["tcp://fd00::5:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "no-port",
+            json!(["tcp://10.0.0.5"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-0",
+            json!(["tcp://10.0.0.5:0"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-big",
+            json!(["tcp://10.0.0.5:65536"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "port-7451",
+            json!(["tcp://10.0.0.5:7451"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "dup-unix",
+            json!(["unix:/run/a/rpc.sock", "/run/a/rpc.sock"]),
+            None,
+            "storage_targets",
+        ),
+        (
+            "dup-tcp",
+            json!(["tcp://st.example:7450", "tcp://ST.example:7450"]),
+            Some(declared.clone()),
+            "storage_targets",
+        ),
+        (
+            "scheme",
+            json!(["http://10.0.0.5:7450"]),
+            Some(declared),
+            "storage_targets",
+        ),
+    ];
+    for (tag, targets, transport, want) in cases {
+        let mut v = values(&format!("targets-tcp-{tag}"));
+        v["storage_targets"] = targets;
+        if let Some(t) = transport {
+            v["transport"] = t;
+        }
+        match refused(v) {
+            LbConfigError::Field { key, .. } => assert_eq!(key, want, "{tag}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+    }
+}
+
 /// S2.7 `[dev_worker]` (dev-worker builds): ALLOW absolute paths and a 64-digit lower-case hex digest, which reach the
 /// config as given; absent is no worker (the zero-plugin gate). DENY a relative path, an upper-case, short or non-hex
 /// digest, and an unknown key.
@@ -1337,6 +1480,65 @@ fn product_config(
     (cfg, held, w)
 }
 
+/// WP-D3-17 L2: a fake agent on `cfg`'s runtime directory serving the world's production Lb decision for `cfg`'s
+/// store (the start's agent fetch, in place of the provisioned file a `prod` bundle no longer accepts).
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2_agent_for(
+    cfg: &LbConfig,
+    w: &crate::admission::product_tests::World,
+) -> crate::agent_admission::tests::FakeAgent {
+    use crate::agent_admission::tests::{FakeAgent, Reply};
+    let s = cfg.identity_store.as_ref().expect("harness: a store");
+    let served = w.served_with(s, None, |_| {});
+    FakeAgent::spawn(&cfg.runtime_dir, move |_| Reply::Decision(served.clone()))
+}
+
+/// WP-D3-17 L2 DENY (the XO's condition: a provisioned `admission_result` bypasses the agent's revocation-checked
+/// renewal, so it is never a production source), through the real product start: a `prod` bundle with a provisioned production
+/// decision that verifies on its own (the file path loads it), and no agent: exit 75, one WARN naming the readiness
+/// reason `service_admission_lb_missing`, no storage session, no bind, never READY. ALLOW pairs: the two product starts
+/// above with a fake agent (a `prod` agent-served decision reaches the bind), and the bed starts (`lb_ready`, the
+/// `od_lk_25_*` PRESERVE half), whose `dev-*` provisioned file is still accepted.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2_a_prod_bundle_with_a_provisioned_file_and_no_agent_does_not_serve_storage_rpc() {
+    use crate::admission::product_tests::at_now;
+    let (cfg, _held, _w) = product_config("l2-no-agent");
+    let store = cfg.identity_store.as_ref().expect("harness: a store");
+    assert!(
+        crate::admission::load_product(store, at_now, "test").is_ok(),
+        "harness: the provisioned production file verifies on its own"
+    );
+    let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
+    assert!(
+        lines.iter().any(
+            |l| l.contains("no service decision from the agent at start")
+                && l.contains("outcome=\"no_agent\"")
+        ),
+        "harness: NO DATA, the capture missed the start's agent fetch; {lines:#?}"
+    );
+    assert_eq!(
+        code, 75,
+        "DENY: restartable, before any session; {lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("WARN ")
+                && l.contains("reason=\"service_admission_lb_missing\"")
+                && l.contains("trust_domain=\"prod\""))
+            .count(),
+        1,
+        "DENY: one WARN naming the reason; {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("storage session")
+            || l.contains("lb.s3 bound")
+            || l.contains("READY=1")),
+        "DENY: no session, no bind, never READY; {lines:#?}"
+    );
+}
+
 /// The body of the item that starts at `marker` in `src`, up to the first line that is `end` (its closing brace).
 #[cfg(not(feature = "bed-file-identity"))]
 fn item<'a>(src: &'a str, marker: &str, end: &str) -> &'a str {
@@ -1365,6 +1567,8 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
     use crate::admission::product_tests::at_now;
     use crate::session::product_tests::{acceptor, product_storage};
     let (cfg, _held, w) = product_config("allow");
+    // WP-D3-17 L2 (the XO's condition): a `prod` bundle takes its decision from the agent, never the provisioned file
+    let agent = l2_agent_for(&cfg, &w);
     let storage = product_storage(&w);
     let mut script = acceptor::Script::conformant(&storage);
     // the world's bundle generation, which both sides send and sign with
@@ -1372,7 +1576,12 @@ fn s1_23_a_product_start_loads_its_identity_endpoint_and_clock_and_reaches_the_l
     let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
     let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
     let r = h.join().expect("harness: the acceptor thread");
+    agent.stop();
     let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    assert!(
+        has("the lb's service decision is the agent's"),
+        "L2 ALLOW: a prod agent-served decision; {lines:#?}"
+    );
     assert!(
         has("configuration") || has("product identity"),
         "harness: NO DATA, the capture missed the start path; {lines:#?}"
@@ -1749,12 +1958,15 @@ fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
             min_generation: core::num::NonZeroU64::MIN,
             floor: floor.clone(),
         });
+        // WP-D3-17 L2 (the XO's condition): a `prod` bundle takes its decision from the agent
+        let agent = l2_agent_for(&cfg, &w);
         let storage = product_storage(&w);
         let mut script = acceptor::Script::conformant(&storage);
         script.trust_bundle_generation = 3;
         let h = acceptor::spawn(&cfg.storage_rpc_socket(), storage, script);
         let (code, lines) = captured_start(&cfg, &product_start(own_uid, synced_at_now, at_now));
         let _ = h.join().expect("harness: the acceptor thread");
+        agent.stop();
         let has = |what: &str| lines.iter().any(|l| l.contains(what));
         assert!(
             has("product identity"),
@@ -1890,4 +2102,66 @@ fn q114_only_a_big_generic_host_defaults_to_48_exec_sessions() {
     if !GENERIC_HOST {
         assert_eq!(default_exec_sessions(), 32);
     }
+}
+
+/// S1.17 (WP-D0-17), ALLOW and PRESERVE, in every build with CP-018 linked (a product build's `default` and `generic`
+/// feature sets as well as the bed's): `authz.cp018_provider` is the same key, parser and meaning as the bed's. The
+/// oracle is the bed tool's `BED_CP018` text and SEAM-02's `ProviderRef` layout (package 16, release 16, digest 32
+/// bytes, no header). Absent admits no provider (`None`). DENY: a short value, uppercase hex, an all-zero package ID
+/// and a trailing byte are refused at load (exit 78), never read as "no provider"; an unknown key in the table too.
+#[cfg(feature = "provider-cp-018")]
+#[test]
+fn s117_every_cp018_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_mapped(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_mapped(&file(values("cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                LbConfigError::Field {
+                    key: "authz.cp018_provider",
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S1.17, DENY at the parser: a build without CP-018 linked has nothing to admit and refuses `[authz]` as an unknown key
+/// (exit 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "provider-cp-018"))]
+#[test]
+fn s117_authz_is_refused_without_cp018_linked() {
+    let mut v = values("no-authz");
+    v["authz"] = json!({ "cp018_provider": "18".repeat(64) });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_mapped(&file(values("no-authz-ok"), ROLE)).is_ok());
 }
