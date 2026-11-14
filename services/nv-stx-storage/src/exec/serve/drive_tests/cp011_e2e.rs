@@ -506,6 +506,8 @@ async fn put_publish(
             outbox_event_id: OutboxEventId::from_bytes([0x22 + 4 * n; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23 + 4 * n; 16]).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes([0x24 + 4 * n; 16]).unwrap()),
+            // an answered-at-ack publication and a kernel release decision are other slices' paths; this one is neither
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -514,6 +516,7 @@ async fn put_publish(
             writer: None,
             quota: None,
             ec: None,
+            release: None,
         },
     )
     .await
