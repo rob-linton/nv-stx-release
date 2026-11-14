@@ -1016,15 +1016,22 @@ fn with_data_io(
     lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
     io: nv_stx_cp_014_xfs_store::data_io::DataIo,
 ) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    log_data_io(&io);
+    lc.with_data_io(io)
+}
+
+/// The one INFO line naming every data I/O value the pools take (q121 adds `read_advice`, the config readback).
+#[cfg(feature = "provider-cp-014")]
+fn log_data_io(io: &nv_stx_cp_014_xfs_store::data_io::DataIo) {
     tracing::info!(
         read_mode = io.read_mode.as_str(),
         write_dontneed = io.write_dontneed,
         direct_min_bytes = io.direct_min_bytes,
         write_direct = io.write_direct,
         zero_ahead = io.zero_ahead,
+        read_advice = io.read_advice.as_str(),
         "storage data I/O mode"
     );
-    lc.with_data_io(io)
 }
 
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
