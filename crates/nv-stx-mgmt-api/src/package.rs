@@ -469,6 +469,34 @@ impl UploadClient<'_> {
         ]);
         self.head("PUT", crate::observability::CONFIG_PATH, &headers)
     }
+
+    /// The head of `POST /v1/system/config/apply` (S1.6 part 3) with a JSON body of `len` bytes, under
+    /// `Idempotency-Key` and `If-Match: "<generation>"`; the desired-config document follows it. The route always needs
+    /// `If-Match`: the current desired generation, `"0"` before the first apply (428 without one, 412 when stale).
+    ///
+    /// # Errors
+    /// [`RequestError::IdempotencyKey`] for a key the SEAM-20 §3.14 validator refuses; a [`RequestError`] when the host
+    /// or the bearer cannot be put in a request head.
+    pub fn config_apply_head(
+        &self,
+        generation: u64,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        let tag = format!("\"{generation}\"");
+        self.head(
+            "POST",
+            crate::config::APPLY_PATH,
+            &[
+                ("If-Match", tag.as_str()),
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", len.as_str()),
+            ],
+        )
+    }
 }
 
 /// `UPLOADS_PATH/{upload_id}`, for the canonical SEAM-02 text of a `PackageUploadId` only (nothing else reaches a
