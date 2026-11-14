@@ -20,18 +20,19 @@ use nv_stx_plugin_sdk::prelude::*;
 /// The user metadata key the probe requires.
 const PROBE_KEY: &str = "probe-id";
 
-/// The probe's bucket-binding settings (WP-D1-08 task 2): one enum, one bounded integer and one optional string, in
-/// the subset the agent admits today. A stepped integer and a dynamic-choice callback wait for that subset to widen
-/// (SEAM-17). Slice C1 declared and packed them; since slice C2 (S2.7) the `put.admit` gate reads the bound binding's
-/// values from [`MetadataContext::config_json`] ([`Settings::from_json`]).
+/// The probe's bucket-binding settings (WP-D1-08 task 2): one enum, one bounded integer with a step and one optional
+/// string, in the subset the agent admits today. The dynamic-choice callback waits for that subset to widen (the
+/// agent's descriptor lint admits `callbacks: []` only; SEAM-17). Slice C1 declared and packed them; since slice C2
+/// (S2.7) the `put.admit` gate reads the bound binding's values from [`MetadataContext::config_json`]
+/// ([`Settings::from_json`]).
 #[config]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Settings {
     /// `enforce` vetoes a PUT without the key; `observe` only reports it.
     #[config(one_of = ["enforce", "observe"])]
     pub mode: String,
-    /// The longest admitted `probe-id` value, in bytes.
-    #[config(min = 1, max = 256)]
+    /// The longest admitted `probe-id` value, in bytes: 4 to 256, in steps of 4.
+    #[config(min = 4, max = 256, step = 4)]
     pub max_id_len: u32,
     /// The user metadata key to require instead of `probe-id`.
     #[config(max_len = 64)]
@@ -79,7 +80,8 @@ impl Settings {
     }
 
     /// Reads the binding's settings, canonical JSON (RFC 8785) of the `#[config]` schema: a flat object of `mode`
-    /// (`enforce` | `observe`), `max_id_len` (an integer 1..=256) and `probe_key` (a string of at most 64 bytes),
+    /// (`enforce` | `observe`), `max_id_len` (an integer 4..=256 on the step grid 4, 8, .., 256) and `probe_key` (a
+    /// string of at most 64 bytes),
     /// each at most once. An absent key keeps its [`Settings::defaults`] value; an unknown or repeated key, a value
     /// outside the schema, whitespace or trailing bytes are refused, so settings the agent did not validate never
     /// widen what the gate admits.
@@ -107,7 +109,12 @@ impl Settings {
                         &mut mode
                     }
                     "max_id_len" => {
-                        s.max_id_len = r.integer(1, 256)?;
+                        let v = r.integer(4, 256)?;
+                        // the schema's x-nv-stx-step {base 4, size 4}: a value off the grid is outside the schema
+                        if (v - 4) % 4 != 0 {
+                            return Err(());
+                        }
+                        s.max_id_len = v;
                         &mut max
                     }
                     "probe_key" => {
@@ -349,7 +356,8 @@ mod author_unit_tests {
             <Settings as Config>::SCHEMA,
             concat!(
                 r#"{"additionalProperties":false,"properties":{"#,
-                r#""max_id_len":{"maximum":256,"minimum":1,"type":"integer"},"#,
+                r#""max_id_len":{"maximum":256,"minimum":4,"type":"integer","#,
+                r#""x-nv-stx-step":{"base":"4","size":"4"}},"#,
                 r#""mode":{"enum":["enforce","observe"],"maxLength":7,"type":"string"},"#,
                 r#""probe_key":{"maxLength":64,"type":"string"}},"#,
                 r#""required":["max_id_len","mode"],"type":"object"}"#
@@ -400,6 +408,13 @@ mod author_unit_tests {
                 probe_key: Some("team".to_owned()),
             })
         );
+        // ALLOW: every point of the step grid, both ends included
+        for v in [4u32, 8, 128, 252, 256] {
+            assert_eq!(
+                Settings::from_json(&format!(r#"{{"max_id_len":{v}}}"#)).map(|s| s.max_id_len),
+                Ok(v)
+            );
+        }
     }
 
     /// ALLOW: the configured key within its bound; observe mode never vetoes.
@@ -447,7 +462,11 @@ mod author_unit_tests {
             "[]",
             r#"{"mode":"strict"}"#,
             r#"{"max_id_len":0}"#,
+            r#"{"max_id_len":2}"#,
+            r#"{"max_id_len":5}"#,
+            r#"{"max_id_len":255}"#,
             r#"{"max_id_len":257}"#,
+            r#"{"max_id_len":260}"#,
             r#"{"max_id_len":04}"#,
             r#"{"max_id_len":-1}"#,
             r#"{"max_id_len":1.5}"#,
