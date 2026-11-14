@@ -18,8 +18,10 @@
 //!
 //! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` with the ETag (the
 //! agent renders it quoted) and CP-019's `audit_ref` unchanged; a 200 without this namespace's T1 audit reference
-//! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; any other answer (a stale `If-Match`, `ERR_REVISION_CONFLICT`; a concealed namespace; an
-//! ambiguous commit) is passed through. A forward that was never sent is
+//! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; so is
+//! CP-019's ambiguous commit (`MD_AMBIGUOUS_COMMIT`, whose `commit` reconcile is operator-only), reconciled by the key
+//! fingerprint (#2250 review M1); any other answer (a stale `If-Match`, `ERR_REVISION_CONFLICT`; a concealed
+//! namespace) is passed through. A forward that was never sent is
 //! `ERR_DEPENDENCY_UNAVAILABLE` (nothing committed, retry); one whose outcome is unknown is `ERR_OUTCOME_UNKNOWN`
 //! (effect unknown; the caller retries with the same `If-Match`, and a stale answer then shows the first one landed).
 
@@ -145,11 +147,20 @@ fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
     .unwrap_or_else(|| refuse(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN, id))
 }
 
+/// Whether CP-019's problem leaves the write's outcome unknown: SEAM-20 effect `unknown`, which `MD_AMBIGUOUS_COMMIT`
+/// has. Such a problem carries CP-019's own `reconcile` (a `commit` identity, operator audience only), so it is never
+/// shown to this route's caller as it is.
+fn outcome_unknown(r: &DispatchResponse) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&r.body)
+        .is_ok_and(|p| p.get("effect").and_then(serde_json::Value::as_str) == Some("unknown"))
+}
+
 /// The public answer to CP-019's (SEAM-17 §3.4, nv-stx's ruling of 13 November 2026): a 200 becomes
-/// `{"namespace_id", "encryption_default", "revision"}` with the revision as a JSON decimal string and the ETag; any
-/// other status (a stale `If-Match`, a concealed namespace, an ambiguous commit) is CP-019's problem document, passed
-/// through. A 200 with no revision cannot be answered as a success: `ERR_OUTCOME_UNKNOWN` (it committed, at a version
-/// CP-023 cannot name).
+/// `{"namespace_id", "encryption_default", "revision"}` with the revision as a JSON decimal string and the ETag. A
+/// refusal whose outcome is unknown (`MD_AMBIGUOUS_COMMIT`) becomes `ERR_OUTCOME_UNKNOWN` reconciled by the key
+/// fingerprint, as an unanswered forward does (#2250 review M1); any other status (a stale `If-Match`, a concealed
+/// namespace) is CP-019's problem document, passed through. A 200 with no revision cannot be answered as a success:
+/// `ERR_OUTCOME_UNKNOWN` (it committed, at a version CP-023 cannot name).
 fn answer(
     r: DispatchResponse,
     target: &ProfileTarget,
@@ -157,6 +168,14 @@ fn answer(
     key_fingerprint: &[u8; 8],
 ) -> DispatchResponse {
     if r.status != 200 {
+        // SEAM-20 INV-ERR-13: an unknown effect names what the caller reconciles by: its own idempotency record (the
+        // key fingerprint), never CP-019's operator-only commit identity
+        if outcome_unknown(&r) {
+            tracing::warn!(
+                "cp-023: CP-019's commit outcome is unknown; answered as outcome unknown"
+            );
+            return unknown(id, key_fingerprint);
+        }
         return r;
     }
     let (Some(revision), Ok(ns)) = (
