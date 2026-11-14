@@ -51,6 +51,7 @@ use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::proto::exec::stream_event::Event;
 use nv_stx_rpc::status::RpcStatus;
+use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr};
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
 use nv_stx_types::id::{BucketId, CommitId, IdEntropy};
@@ -930,13 +931,34 @@ where
         .bucket()
         .is_some_and(|b| !matches!(b.encryption.mode, EncryptionSummary::None));
     // fail closed: any refusal of the key path, whatever its variant, refuses the PUT
+    #[cfg(not(feature = "provider-cp-011"))]
     if a.keys.admit(selected).is_err() {
         return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
     }
+    // WP-M0-20 4c slice 2b: with CP-011 linked, an encrypted bucket's PUT is sealed record by record; the raw path
+    // (`selected` false) builds nothing and makes no key call
+    #[cfg(feature = "provider-cp-011")]
+    let sealer = if selected {
+        let (part, declared_len) = match &a.admitted.target {
+            super::AdmittedTarget::Put { declared_len, .. } => (false, *declared_len),
+            super::AdmittedTarget::Part { declared_len, .. } => (true, *declared_len),
+            _ => return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL)),
+        };
+        crate::cp011::sealer_for(
+            a.keys,
+            &a.admitted.ctx,
+            part,
+            declared_len,
+            a.limits.record_size,
+        )
+        .map_err(|e| failure(RpcStatus::Failed, e.code()))?
+    } else {
+        None
+    };
     let write_scope = a.scope.clone();
     // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`)
     let (ec_plan, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
-    let mut put = PutExec::accept(
+    let mut put = PutExec::accept_with(
         a.session,
         a.admitted,
         a.store,
@@ -946,9 +968,14 @@ where
         &limits,
         entropy,
         Instant::now(),
+        #[cfg(feature = "provider-cp-011")]
+        sealer.map(|s| Box::new(s) as Box<dyn nv_stx_object_io::pipeline::seal::RecordSealer + '_>),
+        #[cfg(not(feature = "provider-cp-011"))]
+        None,
     )?;
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
-    // FAILED with nothing written
+    // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
+    let w1_timer = super::spans::Timer::start();
     let w1 = quota_w1(
         &mut put,
         a.publisher,
@@ -957,6 +984,11 @@ where
         Instant::now(),
         #[cfg(feature = "data-path")]
         a.bench.as_ref(),
+    );
+    w1_timer.end_with(
+        "kernel.quota.reserve",
+        w1.is_ok(),
+        Some(SpanAttr::Quota(quota_outcome(w1.is_ok(), put.quota()))),
     );
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
     // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet). R6: a PUT holding
@@ -1034,6 +1066,30 @@ where
         a.rt,
     );
     out
+}
+
+/// The `kernel.quota.reserve` span's outcome (S2.10 c) from W1's result and the decision it left on the PUT: refused,
+/// none (an unlimited bucket, or a reserve that answered `None`), a durable reservation, or the one-sync in-process
+/// admission.
+pub(crate) fn quota_outcome(ok: bool, q: Option<QuotaCommit>) -> QuotaOutcome {
+    match (ok, q) {
+        (false, _) => QuotaOutcome::Refused,
+        (true, None) => QuotaOutcome::Unlimited,
+        (
+            true,
+            Some(QuotaCommit {
+                mode: QuotaMode::Reserved { .. },
+                ..
+            }),
+        ) => QuotaOutcome::Reserved,
+        (
+            true,
+            Some(QuotaCommit {
+                mode: QuotaMode::AdmittedLocal,
+                ..
+            }),
+        ) => QuotaOutcome::AdmittedLocal,
+    }
 }
 
 /// SEAM-21 slice 2 W1 (R3, R6) for an accepted PUT. Under an active bench start every W1 of a bucket runs holding the

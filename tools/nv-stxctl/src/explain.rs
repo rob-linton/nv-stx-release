@@ -152,6 +152,8 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
         calls: n(&v, "calls"),
         failed: n(&v, "failed"),
         hook: ext,
+        policy_generation: n(&v, "policy_generation"),
+        quota: s(&v, "quota"),
         inline,
     }))
 }
@@ -617,6 +619,77 @@ mod tests {
             String::from_utf8(err).unwrap().is_empty(),
             "a marker is not a malformed line"
         );
+        let _ = std::fs::remove_dir_all(&m);
+    }
+
+    /// S2.10 c: the attributes the writers append (`SpanAttr::push_json`, the one form both services use) reach the
+    /// explanation, and a Dispatch answered `OUTCOME_UNKNOWN` makes the PUT `ambiguous`.
+    #[test]
+    fn authz_generation_quota_and_an_outcome_unknown_dispatch() {
+        use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr};
+        let with = |line: String, a: SpanAttr| {
+            let mut l = line;
+            l.pop();
+            a.push_json(&mut l);
+            l.push('}');
+            l
+        };
+        let m = mount("attrs");
+        write(
+            &m,
+            "lb",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n",
+                lb_root("PutObject", "500"),
+                with(lb_child("lb.authz", 120), SpanAttr::PolicyGeneration(42)),
+                lb_child("exec.dispatch", 150)
+            ),
+        );
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n",
+                storage_dispatch().replace("\"status\":\"OK\"", "\"status\":\"OUTCOME_UNKNOWN\""),
+                with(
+                    storage_child("exec.admit", 210, 0),
+                    SpanAttr::PolicyGeneration(42)
+                ),
+                with(
+                    storage_child("kernel.quota.reserve", 220, 0),
+                    SpanAttr::Quota(QuotaOutcome::Unlimited)
+                )
+            ),
+        );
+        let e = parse_argv(&[
+            "development",
+            "explain",
+            "--request",
+            RQ,
+            "--mount",
+            m.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&e, &mut out, &mut err), 0);
+        assert!(String::from_utf8(err).unwrap().is_empty());
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let step = |op: &str| {
+            v["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["op"] == op)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(step("lb.authz")["policy_generation"], 42);
+        assert_eq!(step("exec.admit")["policy_generation"], 42);
+        assert_eq!(step("kernel.quota.reserve")["quota"], "unlimited");
+        assert_eq!(step("kernel.quota.reserve")["kind"], "quota");
+        assert_eq!(v["publication"], "ambiguous", "{v}");
         let _ = std::fs::remove_dir_all(&m);
     }
 }

@@ -204,6 +204,7 @@ fn batch<'a>(records: &'a [RecordWrite<'a>]) -> WriteBatch<'a> {
         media: MediaClass::Nvme,
         records,
         stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
     }
 }
 
@@ -1198,6 +1199,112 @@ fn baseline_repr_accepts_exactly_the_raw_baseline() {
     .unwrap()
     .remove(0);
     assert_eq!(read_all(&st, &sc, &r), p);
+}
+
+/// A registry that also reads the SEAM-02 `aes-256-gcm` record suite (as nv-stx-storage's `provider-cp-011` build does).
+struct RawAndGcm;
+
+impl ReprRegistry for RawAndGcm {
+    fn accepts(&self, field: ReprField, code: u16, version: u16) -> bool {
+        RawCodes.accepts(field, code, version)
+            || (field == ReprField::Encryption
+                && code == repr::ENCRYPTION_AES_256_GCM
+                && version == 1)
+    }
+}
+
+/// SEAM-04 INV-PF-25 (§3.10 flag/content agreement), WP-M0-20 4c slice 2b: a record written with an encryption code
+/// carries the required ENCRYPTED bit the store derives from that code, with its three key TLVs, and reads back with
+/// them; a raw record carries no required bit (PRESERVE). DENY: the same encrypted record under a reader that does not
+/// know the suite (the raw baseline) is refused with no record written, never written as raw. (The lane's segment is
+/// opened before the batch is encoded, so the refusal leaves at most that segment's header block: no record byte.)
+#[test]
+fn an_encrypted_code_sets_the_required_encrypted_bit_and_a_raw_baseline_refuses_it() {
+    use nv_stx_format::record::{
+        REQ_ENCRYPTED, TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK,
+    };
+    let key_tlvs = [
+        profile_context(),
+        Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: vec![0x11; 40],
+        },
+        Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: [vec![0x22; 28], vec![0; 4]].concat(),
+        },
+        Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x33; 72],
+        },
+    ];
+    let mut gcm = raw_rep();
+    gcm.encryption = ReprTag {
+        code: repr::ENCRYPTION_AES_256_GCM,
+        version: 1,
+    };
+    let p = pattern(9, 5000);
+    let sc = scope(&OWNER, rw());
+    let read_header = |st: &XfsStore, r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator: r.locator,
+            range: None,
+        };
+        let rec = block_on(st.read_record(&sc, req, &mut buf)).unwrap();
+        assert_eq!(rec.payload, &p[..]);
+        rec.header
+    };
+    // ALLOW: the suite's reader writes and reads it, flag and code in agreement, the key TLVs in order
+    let pool = pool_with(AllocationState::Active);
+    let st = store_with(
+        &pool,
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(RawAndGcm),
+    );
+    let mut w = record(50, OWNER.security_domain_id, &p, &key_tlvs);
+    w.representation = gcm;
+    let r = block_on(st.write_records(&sc, batch(&[w])))
+        .unwrap()
+        .remove(0);
+    assert_eq!(r.representation, gcm);
+    let h = read_header(&st, &r);
+    assert_eq!(h.required_features, REQ_ENCRYPTED);
+    assert_eq!(h.encryption_code, repr::ENCRYPTION_AES_256_GCM);
+    assert_eq!(h.tlvs, key_tlvs.to_vec());
+    // PRESERVE: a raw record on the same store carries no required bit
+    let raw_tlvs = [profile_context()];
+    let raw = block_on(st.write_records(
+        &sc,
+        batch(&[record(51, OWNER.security_domain_id, &p, &raw_tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    assert_eq!(read_header(&st, &raw).required_features, 0);
+    // DENY: the raw baseline refuses the encrypted record before any segment, never stores it as raw
+    let pool = pool_with(AllocationState::Active);
+    let st = store_with(
+        &pool,
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(BaselineRepr),
+    );
+    let mut w = record(52, OWNER.security_domain_id, &p, &key_tlvs);
+    w.representation = gcm;
+    let e = block_on(st.write_records(&sc, batch(&[w]))).unwrap_err();
+    assert_eq!(code(&e), pf::PF_FORMAT_UNSUPPORTED);
+    // no record byte: every segment the refused batch left holds at most its header block
+    let header_blocks = segments(&pool) as u64 * nv_stx_format::segment::first_record_offset(ALIGN);
+    assert!(
+        segments(&pool) <= 1 && pool_bytes(&pool) <= header_blocks,
+        "{} segments, {} bytes",
+        segments(&pool),
+        pool_bytes(&pool)
+    );
 }
 
 /// D36 lane fan-out (`with_small_record_lanes(2)`):
@@ -2545,6 +2652,7 @@ mod data_io_modes {
         use super::*;
         use nv_stx_cp_014_xfs_store::data_io::DataIoStats;
         use nv_stx_encoded_store::receipt::DurabilityReceipt;
+        use nv_stx_encoded_store::store::WriteIo;
 
         /// The direct-write threshold of these tests.
         const DIRECT_MIN: u64 = 65_536;
@@ -2805,6 +2913,199 @@ mod data_io_modes {
                 assert_eq!(&read_all(&rd, &sc, r), p, "direct read");
             }
         }
+
+        /// S6.29 q121: [`written`] with a write hint per batch.
+        fn hinted(
+            pool: &Pool,
+            align: u32,
+            on: bool,
+            refuse_first: bool,
+            batches: &[(WriteIo, &[&[u8]])],
+        ) -> (XfsStore, StoreScope, Vec<DurabilityReceipt>) {
+            let st = store_io(pool, align, wio(on));
+            if refuse_first {
+                st.refuse_direct_writes_for_tests();
+            }
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let mut out = Vec::new();
+            let mut id = 0u64;
+            for (hint, b) in batches {
+                let recs: Vec<_> = b
+                    .iter()
+                    .map(|p| {
+                        id += 1;
+                        record(id, d, p, &tlvs)
+                    })
+                    .collect();
+                let wb = WriteBatch {
+                    io: *hint,
+                    ..batch(&recs)
+                };
+                out.extend(block_on(st.write_records(&sc, wb)).unwrap());
+            }
+            (st, sc, out)
+        }
+
+        /// S6.29 q121, the PUT size gate's per-batch hint (SEAM-04 owner's conditions 1 and 2). ALLOW: on a pool whose
+        /// `data_write_direct` is off, a `Direct` batch writes its large records `O_DIRECT`; on a pool whose key is on,
+        /// a `Buffered` batch writes them buffered; `Pool` follows the key. Batches of different hints alternate on
+        /// one lane and each is written under its own hint only: the direct count is exactly the large records of
+        /// the batches that resolve to direct. The bytes on disk are the buffered pool's every time: the hint changes
+        /// how the bytes reach the file, never which bytes or where.
+        #[test]
+        fn s629_a_batch_hint_overrides_the_pool_key_for_its_own_records_only() {
+            let (a, b, c, e) = (
+                pattern(13, 200_000),
+                pattern(14, (1 << 20) + 7),
+                pattern(15, 90_000),
+                pattern(16, 300_000),
+            );
+            let payloads: [&[u8]; 5] = [&a, &b, &c, &e, &a];
+            let reference: [(WriteIo, &[&[u8]]); 4] = [
+                (WriteIo::Pool, &[&a, &b]),
+                (WriteIo::Pool, &[&c]),
+                (WriteIo::Pool, &[&e]),
+                (WriteIo::Pool, &[&a]),
+            ];
+            // (key, the hints of the four batches, the records that must go direct)
+            let cases: [(bool, [WriteIo; 4], u64); 2] = [
+                (
+                    false,
+                    [
+                        WriteIo::Direct,
+                        WriteIo::Pool,
+                        WriteIo::Direct,
+                        WriteIo::Buffered,
+                    ],
+                    3,
+                ),
+                (
+                    true,
+                    [
+                        WriteIo::Buffered,
+                        WriteIo::Pool,
+                        WriteIo::Buffered,
+                        WriteIo::Direct,
+                    ],
+                    2,
+                ),
+            ];
+            for (on, hints, direct) in cases {
+                let mut batches = reference;
+                for (bt, h) in batches.iter_mut().zip(hints) {
+                    bt.0 = h;
+                }
+                let (dp, bp) = (
+                    pool_with(AllocationState::Active),
+                    pool_with(AllocationState::Active),
+                );
+                let (dst, dsc, dr) = hinted(&dp, 4096, on, false, &batches);
+                let (_, _, br) = hinted(&bp, 4096, false, false, &reference);
+                same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &payloads);
+                let s = dst.data_io_stats();
+                ran_direct(&s);
+                assert_eq!(
+                    (s.direct_writes, s.direct_write_unaligned),
+                    (direct, 0),
+                    "key {on}, hints {hints:?}: each batch under its own hint only: {s:?}"
+                );
+            }
+        }
+
+        /// S6.29 q121, DENY (SEAM-04 owner's condition 4): a `Direct` hint never forces `O_DIRECT` onto a record the
+        /// pool would not write that way. A record below `data_direct_min_bytes`, and a large record whose span starts
+        /// inside a page (512-byte alignment, after a small record), are written buffered at their own offsets (the
+        /// unaligned one counted), with the key off and on; the bytes are the buffered pool's.
+        #[test]
+        fn s629_a_direct_hint_writes_a_small_or_unaligned_record_buffered() {
+            let (small, below, big) = (
+                pattern(17, 3000),
+                pattern(18, DIRECT_MIN as usize - 1),
+                pattern(19, 300_001),
+            );
+            for on in [false, true] {
+                // below the threshold, at a 4096-byte alignment
+                let (dp, bp) = (
+                    pool_with(AllocationState::Active),
+                    pool_with(AllocationState::Active),
+                );
+                let batches: [(WriteIo, &[&[u8]]); 1] = [(WriteIo::Direct, &[&small, &below])];
+                let reference: [(WriteIo, &[&[u8]]); 1] = [(WriteIo::Pool, &[&small, &below])];
+                let (dst, dsc, dr) = hinted(&dp, 4096, on, false, &batches);
+                let (_, _, br) = hinted(&bp, 4096, false, false, &reference);
+                same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&small, &below]);
+                let s = dst.data_io_stats();
+                assert_eq!(
+                    (
+                        s.direct_writes,
+                        s.direct_write_unaligned,
+                        s.direct_write_opens
+                    ),
+                    (0, 0, 0),
+                    "key {on}: below the threshold stays buffered: {s:?}"
+                );
+                // a large record starting inside a page, at a 512-byte alignment
+                let (dp, bp) = (
+                    pool_with(AllocationState::Active),
+                    pool_with(AllocationState::Active),
+                );
+                let batches: [(WriteIo, &[&[u8]]); 1] = [(WriteIo::Direct, &[&small, &big])];
+                let reference: [(WriteIo, &[&[u8]]); 1] = [(WriteIo::Pool, &[&small, &big])];
+                let (dst, dsc, dr) = hinted(&dp, 512, on, false, &batches);
+                let (_, _, br) = hinted(&bp, 512, false, false, &reference);
+                assert_ne!(
+                    dr[1].locator.offset % 4096,
+                    0,
+                    "harness: the large record starts inside a page"
+                );
+                same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&small, &big]);
+                let s = dst.data_io_stats();
+                assert_eq!(
+                    (
+                        s.direct_writes,
+                        s.direct_write_unaligned,
+                        s.direct_write_opens
+                    ),
+                    (0, 1, 0),
+                    "key {on}: the unaligned record went buffered and opened nothing: {s:?}"
+                );
+            }
+        }
+
+        /// S6.29 q121 (SEAM-04 owner's condition 1): `Direct` batches on a pool latched to buffered writes are written
+        /// buffered under the pool's one WARN; none fails and none retries `O_DIRECT`. The key is off, so only the
+        /// hint led to the refused direct write.
+        #[test]
+        fn s629_a_direct_hint_on_a_latched_pool_writes_buffered_and_never_fails() {
+            let (a, c) = (pattern(20, 200_000), pattern(21, (1 << 20) + 3));
+            let batches: [(WriteIo, &[&[u8]]); 3] = [
+                (WriteIo::Direct, &[&a]),
+                (WriteIo::Direct, &[&c]),
+                (WriteIo::Direct, &[&a]),
+            ];
+            let reference: [(WriteIo, &[&[u8]]); 3] = [
+                (WriteIo::Pool, &[&a]),
+                (WriteIo::Pool, &[&c]),
+                (WriteIo::Pool, &[&a]),
+            ];
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let (dst, dsc, dr) = hinted(&dp, 4096, false, true, &batches);
+            let (_, _, br) = hinted(&bp, 4096, false, false, &reference);
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&a, &c, &a]);
+            let s = dst.data_io_stats();
+            assert!(s.direct_write_refused, "{s:?}");
+            assert_eq!(s.direct_write_refusal_warns, 1, "one WARN: {s:?}");
+            assert_eq!(
+                (s.direct_writes, s.direct_write_opens),
+                (0, 1),
+                "latched at the first direct write, never retried: {s:?}"
+            );
+        }
     }
 }
 
@@ -2874,6 +3175,7 @@ fn s627_a_gathered_record_is_the_joined_record_on_disk() {
             media: MediaClass::Nvme,
             records: &gathered,
             stream: None,
+            io: nv_stx_encoded_store::store::WriteIo::Pool,
         },
     ))
     .unwrap();

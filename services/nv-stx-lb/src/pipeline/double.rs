@@ -152,6 +152,16 @@ pub(crate) struct Double {
     pub(crate) plan_holderless: bool,
     /// With `serves_plan` (S4.6 slice 2): every `ResolveRead` answers the golden delete-marker plan.
     pub(crate) serves_marker: bool,
+    /// (S3.5 slice 3a) With `serves_plan`: the version is a derived one (the plan carries `lineage_ref`); a request that
+    /// is not `lineage_aware` is refused `EXT_LINEAGE_DENIED`, as CP-019 refuses it.
+    pub(crate) plan_lineage: bool,
+    /// (S3.5 slice 3a) With `serves_plan`: the version holds zero bytes.
+    pub(crate) plan_empty: bool,
+    /// (S3.5 slice 3b-i) With `plan_lineage`: the sources a lineage-aware plan carries (LbReadPlan field 18), as CP-019
+    /// fills them once the version's lineage holds; empty, the golden lineage plan's none.
+    pub(crate) plan_sources: Vec<nv_stx_metadata::lb_adapter::LineageSource>,
+    /// (S3.5 slice 3a) With `serves_plan`: every `ResolveRead`'s `lineage_aware`, in order.
+    pub(crate) lineage_aware: Mutex<Vec<bool>>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
     /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
@@ -177,6 +187,9 @@ pub(crate) struct Double {
     pub(crate) no_list_versions: bool,
     /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
     pub(crate) not_after_ms: Option<u64>,
+    /// (WP-M0-20 4c slice 2b) The names of the buckets answered with an encrypted profile (AES-256-GCM v1) instead of
+    /// the golden answer's `none`.
+    pub(crate) encrypted: Vec<Vec<u8>>,
     /// (S4.7) The FolderSecurity rows `ReadPolicyState` answers from, as CP-019's 0x40/0x41 records.
     pub(crate) folders: Vec<FolderRow>,
     /// (S4.7) The buckets whose `BucketRecord.folders_ever` is set: (namespace, name).
@@ -358,11 +371,31 @@ pub(crate) const PLAN_TAGS: [(&str, &str); 2] = [("env", "prod"), ("note", "a<b"
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
-fn resolved_plan(body: &[u8], metadata: Option<bool>, holderless: bool) -> Vec<u8> {
+/// S3.5 slice 3a: with `lineage`, the version carries SEAM-03's golden `lb-read-plan-lineage` link (field 17) and
+/// (slice 3b-i) the sources it names (field 18); with `empty`, it holds zero bytes.
+fn resolved_plan(
+    body: &[u8],
+    metadata: Option<bool>,
+    holderless: bool,
+    lineage: Option<&[nv_stx_metadata::lb_adapter::LineageSource]>,
+    empty: bool,
+) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+    let golden = if lineage.is_some() {
+        "lb-read-plan-lineage"
+    } else {
+        "lb-read-plan"
+    };
     let mut plan =
-        wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
+        wire::decode_lb_read_plan(&md_golden(golden), 4).expect("harness: the golden plan");
+    plan.lineage_sources = lineage.unwrap_or_default().to_vec();
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    if empty {
+        plan.logical_length = 0;
+        for p in &mut plan.pages {
+            p.logical_len = 0;
+        }
+    }
     if holderless {
         for p in &mut plan.pages {
             p.candidates.clear();
@@ -509,6 +542,10 @@ impl Double {
             namespace_owner: None,
             serves_plan: false,
             serves_marker: false,
+            plan_lineage: false,
+            plan_empty: false,
+            plan_sources: Vec::new(),
+            lineage_aware: Mutex::new(Vec::new()),
             plan_metadata: None,
             plan_holderless: false,
             resolve_refusals: Vec::new(),
@@ -523,6 +560,7 @@ impl Double {
             list_versions_mode: Mutex::new(Vec::new()),
             no_list_versions: false,
             not_after_ms: None,
+            encrypted: Vec::new(),
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
@@ -547,6 +585,33 @@ impl Double {
     pub(crate) fn serving_delete_marker(mut self) -> Self {
         self.serves_plan = true;
         self.serves_marker = true;
+        self
+    }
+
+    /// (S3.5 slice 3a) [`Double::serving_plan`], the version a derived one (its plan carries `lineage_ref`), holding
+    /// zero bytes when `empty`.
+    pub(crate) fn serving_lineage_plan(mut self, empty: bool) -> Self {
+        self.serves_plan = true;
+        self.plan_lineage = true;
+        self.plan_empty = empty;
+        self
+    }
+
+    /// (S3.5 slice 3b-i) [`Double::serving_lineage_plan`] (5 bytes), the plan carrying `sources` (field 18).
+    pub(crate) fn serving_lineage_sources(
+        mut self,
+        sources: Vec<nv_stx_metadata::lb_adapter::LineageSource>,
+    ) -> Self {
+        self.serves_plan = true;
+        self.plan_lineage = true;
+        self.plan_sources = sources;
+        self
+    }
+
+    /// (S3.5 slice 3a) [`Double::serving_plan`], an ordinary version holding zero bytes.
+    pub(crate) fn serving_empty_plan(mut self) -> Self {
+        self.serves_plan = true;
+        self.plan_empty = true;
         self
     }
 
@@ -644,6 +709,7 @@ impl Double {
             RESOLVE_READ if self.serves_plan => {
                 let asked = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
                 self.resolved_versions.lock().unwrap().push(asked.version);
+                self.lineage_aware.lock().unwrap().push(asked.lineage_aware);
                 let n = self
                     .seen
                     .lock()
@@ -675,7 +741,17 @@ impl Double {
                             .expect("harness: a plan");
                         ok(proto::response_envelope::Body::LbReadPlan(bytes))
                     }
-                    None => resolved_plan(body, self.plan_metadata, self.plan_holderless),
+                    // S3.5 slice 3a: CP-019 plans a lineage version only for a lineage-aware request
+                    None if self.plan_lineage && !asked.lineage_aware => {
+                        refusal(RESOLVE_READ, nv_stx_errors::ext::EXT_LINEAGE_DENIED)
+                    }
+                    None => resolved_plan(
+                        body,
+                        self.plan_metadata,
+                        self.plan_holderless,
+                        self.plan_lineage.then_some(&self.plan_sources[..]),
+                        self.plan_empty,
+                    ),
                 }
             }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
@@ -913,6 +989,17 @@ impl Double {
                 }
                 if let Some(v) = self.versioning {
                     a.bucket_versioning = Some(v);
+                }
+                if let (Some(ctx), Some(name)) = (a.bucket.as_mut(), req.bucket.as_ref())
+                    && self.encrypted.contains(name)
+                {
+                    ctx.encryption.mode = nv_stx_types::context::EncryptionSummary::encrypted(
+                        nv_stx_types::ReprTag {
+                            code: 0x0202,
+                            version: 1,
+                        },
+                    )
+                    .expect("a payload suite");
                 }
             }
             None => {

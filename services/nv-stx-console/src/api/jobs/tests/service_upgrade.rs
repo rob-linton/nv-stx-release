@@ -64,6 +64,8 @@ pub(super) struct SvcCard {
     pub(super) fails_with: Option<&'static str>,
     /// The plan's answer carries the plugin-change warning (the card's does not today).
     pub(super) warns: bool,
+    /// The plan's answer carries exactly these `warnings` instead (a card whose text differs from this console's).
+    pub(super) warnings_as: Option<serde_json::Value>,
     /// The next start is answered `CON_CHANNEL_BUSY` (backoff), nothing applied.
     pub(super) busy_start: bool,
 }
@@ -154,6 +156,9 @@ impl Card {
                 let mut v = svc.view(node, &u);
                 if svc.warns {
                     v["warnings"] = serde_json::to_value(vec![plugin_change_warning()]).unwrap();
+                }
+                if let Some(w) = &svc.warnings_as {
+                    v["warnings"] = w.clone();
                 }
                 svc.upgrades.push(u);
                 svc.replies.insert(k, (body_sha, 201, v.clone()));
@@ -533,6 +538,44 @@ fn rights_and_delegation_are_revalidated_before_the_plan_and_before_the_start() 
     );
     drop(svc);
     c.store().set_role(p, ConsoleRole::Admin).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INV-CON-50 with SEAM-17 INV-MGT-21 (owner ruling of 13 November 2026: the card owns the warning text). A card whose
+/// plan answer carries a reworded plugin-change warning and a second warning of another code is still read: both codes
+/// are copied into the rollout's `warnings` as received, in order, nothing acknowledges them, and the rollout runs on to
+/// `active`. Before, the console judged the text with the card's rule and the answer was unreadable (a stalled rollout).
+#[test]
+fn a_card_warning_the_console_does_not_know_is_copied_and_never_stalls_the_rollout() {
+    let (d, c, admin) = served("svc-warn-other");
+    let nd = svc_device(&c, 0xD8, &SVC_GROUPS);
+    let e = native_cache(&c, 71);
+    let card = Card::default();
+    let w = serde_json::to_value(plugin_change_warning()).unwrap();
+    card.svc.lock().unwrap().warnings_as = Some(serde_json::json!([
+        {"code": w["code"], "text": "A reworded plugin-change warning."},
+        {"code": "another_card_warning", "text": "Something else the card says."}
+    ]));
+    let dj = svc_job(&c, &admin, &e.artifact, &nd, "ik_svc_warn_other_00001");
+    pass(&c, &card);
+    assert_eq!(
+        rollout(&c, &dj).warnings,
+        vec![
+            PLUGIN_CHANGE_WARNING_CODE.to_owned(),
+            "another_card_warning".to_owned()
+        ],
+        "copied as received, in order"
+    );
+    pass(&c, &card);
+    assert_eq!(where_is(&c, &dj), st("active", None, None));
+    assert_eq!(job_state(&c, &dj), "completed");
+    let svc = card.svc.lock().unwrap();
+    assert_eq!(
+        (svc.plans.len(), svc.start_keys.len()),
+        (1, 1),
+        "nothing acknowledged or re-sent"
+    );
+    drop(svc);
     let _ = std::fs::remove_dir_all(&d);
 }
 
