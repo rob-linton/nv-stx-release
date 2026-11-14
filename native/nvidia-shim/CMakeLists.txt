@@ -43,15 +43,11 @@ if(NVSTX_DOCA_BACKEND)
 endif()
 
 # S0.9 task 3: the cuObject server engine (CUOBJ_SERVER, kind 7) over libcuobjserver.so.2 (vendor-pins.toml
-# cuobject_server 2.0.0.109). Part of the real (DOCA) library only, and on by default there when the pinned cuobj
-# headers are in the sysroot (make-sysroot.sh puts them in usr/include); the null build and x86 developer builds never
-# include or link it (their CUOBJ_SERVER is the null backend's SIMULATED engine).
-set(nvstx_cuobj_default OFF)
-if(NVSTX_DOCA_BACKEND AND EXISTS "${NVSTX_VENDOR_SYSROOT}/usr/include/cuobjserver.h")
-  set(nvstx_cuobj_default ON)
-endif()
-option(NVSTX_CUOBJ_BACKEND "Build the cuObject server engine into the DOCA library (needs the pinned cuobj headers)"
-       ${nvstx_cuobj_default})
+# cuobject_server 2.0.0.109). Part of the real (DOCA) library only, and OPT-IN (-DNVSTX_CUOBJ_BACKEND=ON): it makes
+# libcuobjserver.so.2 a DT_NEEDED of the library, and a card without that package (installed only after the operator's
+# licence answer, NOSTROMO-q130) must still load the default DOCA build for its EC and decompression engines. The null
+# build and x86 developer builds never include or link it (their CUOBJ_SERVER is the null backend's SIMULATED engine).
+option(NVSTX_CUOBJ_BACKEND "Build the cuObject server engine into the DOCA library (needs the pinned cuobj headers)" OFF)
 if(NVSTX_CUOBJ_BACKEND)
   if(NOT NVSTX_DOCA_BACKEND)
     message(FATAL_ERROR "nvstx: NVSTX_CUOBJ_BACKEND is part of the real library: it needs -DNVSTX_DOCA_BACKEND=ON")

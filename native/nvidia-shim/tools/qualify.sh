@@ -228,7 +228,8 @@ expect_fail cmake -S "$SHIM" -B "$WORK/build-f13" -DNVSTX_CUOBJ_BACKEND=ON -DNVS
 if [ "$on_builder" = 1 ]; then
   section "build doca (task 2a: DOCA discovery backend against the pinned sysroot)"
   DB="$WORK/build-doca"
-  expect_ok cmake -S "$SHIM" -B "$DB" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON -DNVSTX_VENDOR_SYSROOT="$SR"
+  expect_ok cmake -S "$SHIM" -B "$DB" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON -DNVSTX_CUOBJ_BACKEND=ON \
+    -DNVSTX_VENDOR_SYSROOT="$SR"
   expect_ok bash -c "set -o pipefail; cmake --build '$DB' -j '$JOBS' 2>&1 | tee '$WORK/build-doca-build.log'"
   run sh -c "grep 'Symbol is defined as experimental' '$WORK/build-doca-build.log' | grep -oE 'doca_[a-z_0-9]+' | sort -u"
   expect_ok ctest --test-dir "$DB" --output-on-failure
@@ -236,7 +237,7 @@ if [ "$on_builder" = 1 ]; then
   DLIB="$DB/libnvstx_nvidia_shim.so.1"
   run sh -c "readelf -dW '$DLIB' | grep -E 'NEEDED|SONAME|RUNPATH|RPATH'"
   run sh -c "objdump -T '$DLIB' | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -uV"
-  # S0.9 task 3: the DOCA library carries the cuObject server engine (on by default with the pinned cuobj headers):
+  # S0.9 task 3: the DOCA library built with -DNVSTX_CUOBJ_BACKEND=ON (opt-in) carries the cuObject server engine:
   # libcuobjserver.so.2 is NEEDED and the cuObjServer members it calls are undefined imports. Paired: the plain
   # "doca" rule (no libcuobjserver allowed) now fails on it.
   expect_ok sh -c "grep -qx 'NVSTX_CUOBJ_BACKEND:BOOL=ON' '$DB/CMakeCache.txt'"
