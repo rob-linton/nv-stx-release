@@ -509,7 +509,7 @@ pub(crate) fn owner_guards(
                 PolicyGuardKey::NsPolicy { .. }
                 | PolicyGuardKey::BucketPolicy { .. }
                 | PolicyGuardKey::PrincipalMirror { .. } => {}
-                // SEAM-03 OD-MD-29 (3): a stand-in with no stored record; nothing in the store moves it
+                // SEAM-03 OD-MD-29: item (3), a stand-in with no stored record; nothing in the store moves it
                 PolicyGuardKey::TenantMirror => continue,
                 // key-on L1: a kind the commit does not re-check is refused here, never silently dropped
                 PolicyGuardKey::Folder { .. }
