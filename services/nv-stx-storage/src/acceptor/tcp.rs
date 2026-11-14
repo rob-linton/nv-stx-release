@@ -749,7 +749,7 @@ fn accept_loop(
         let Some(slot) = SessionSlot::claim(&ctx.active) else {
             drop(tcp);
             tracing::warn!(
-                limit = super::MAX_SESSIONS,
+                limit = super::max_sessions(),
                 "storage.rpc connection closed: session limit"
             );
             continue;
