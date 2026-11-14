@@ -621,7 +621,8 @@ impl core::fmt::Debug for OwnAdmission {
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 impl OwnAdmission {
     /// Storage's admission if its own decision verifies now, `Err` (logged at warn with the generation and the
-    /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
+    /// reason) when it expired, the running feed's applied entries revoke it, or it no longer verifies. A stale feed is
+    /// the watch's alert, never a refusal (q122, WP-D3-17 L2b).
     /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
     pub(crate) fn admitted_now(
         &self,
