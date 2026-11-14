@@ -11,7 +11,7 @@
 //!
 //! 1. `SO_PEERCRED` ([`admit_peer`], by the process's [`PeerRule`]): on the bed the peer runs as storage's own uid; in
 //!    a product build it runs as the `nvstx-lb` account's uid, never storage's own (SEAM-09 OD-TR-05); else close with
-//!    no bytes; at most [`MAX_SESSIONS`] sessions, a further connection closed at once;
+//!    no bytes; at most [`max_sessions`] sessions, a further connection closed at once;
 //! 2. HELLO within the 5 s handshake deadline (`SessionConfig::hello_timeout_ms`, enforced by `Session::poll`);
 //! 3. the lb's chain to storage's `trust_bundle` (clientAuth), its decision bound to that leaf, role `Lb`, the
 //!    `admission_ref` naming it, then `negotiate_hello` with storage's own offer;
@@ -98,9 +98,6 @@ use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedVoter};
 pub(crate) const fn max_sessions_for(big_generic: bool) -> usize {
     if big_generic { 56 } else { 40 }
 }
-
-/// The session limit on a small host and on the card; [`max_sessions`] is the one this process enforces.
-pub(crate) const MAX_SESSIONS: usize = max_sessions_for(false);
 
 /// This process's session limit: [`max_sessions_for`] this host (`pools::big_generic_host`, read once).
 pub(crate) fn max_sessions() -> usize {
@@ -1458,7 +1455,7 @@ pub(crate) struct ProcessCtx {
     agent: Option<std::path::PathBuf>,
 }
 
-/// One of the [`MAX_SESSIONS`] session slots. It is released on drop, so a session thread that unwinds from a panic,
+/// One of the [`max_sessions`] session slots. It is released on drop, so a session thread that unwinds from a panic,
 /// or a thread that never starts, still gives its slot back.
 struct SessionSlot(Arc<AtomicUsize>);
 

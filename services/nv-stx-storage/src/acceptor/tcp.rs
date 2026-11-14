@@ -4,7 +4,7 @@
 //!
 //! 1. admitted by the `service-mtls` pre-auth row of SEAM-12 §3.7 as written (4,096 connections, 256 per source,
 //!    128 handshakes in flight, 16 per source, 5 s to the first byte, 10 s to the end of the handshake; a source is
-//!    an IPv4 address or an IPv6 /64), and by [`super::MAX_SESSIONS`] like `rpc.sock`;
+//!    an IPv4 address or an IPv6 /64), and by [`super::max_sessions`] like `rpc.sock`;
 //! 2. a TLS 1.3 server handshake under nv-stx-identity's `service_peer_server_config`: the client's svc leaf chains to
 //!    storage's service anchors with clientAuth, names storage's trust domain and cluster, carries one admission URI,
 //!    and is role `lb` or `storage` (SEAM-12 §3.3 row 0x0020); no 0-RTT, no resumption. A refused peer is closed with
@@ -671,7 +671,7 @@ pub(crate) struct TcpAcceptor {
 
 impl TcpAcceptor {
     /// Starts accepting on `listener` (made non-blocking, so the thread can watch `stop`), serving each admitted
-    /// connection with `ctx` (shared with `rpc.sock`, so both count toward [`super::MAX_SESSIONS`]) under `cfg`.
+    /// connection with `ctx` (shared with `rpc.sock`, so both count toward [`super::max_sessions`]) under `cfg`.
     /// `profile_declared`: whether this storage declared [`COMPAT_PROFILE`]; without it every session is refused.
     ///
     /// # Errors

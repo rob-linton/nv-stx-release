@@ -1412,7 +1412,7 @@ fn deny_a_small_generic_host_or_the_card_never_gets_the_48_stream_pool() {
     assert_eq!(GET_POOL.slots, 192);
     assert_eq!(GET_POOL_BYTES, 768 << 20);
     assert_eq!(get_pool_for(false).slots, GET_POOL.slots);
-    assert_eq!(crate::acceptor::MAX_SESSIONS, 40);
+    assert_eq!(crate::acceptor::max_sessions_for(false), 40);
     let big = big_generic_host();
     assert_eq!(get_read().max_streams, if big { 48 } else { 32 });
     assert_eq!(get_pool().slots, if big { 288 } else { 192 });
