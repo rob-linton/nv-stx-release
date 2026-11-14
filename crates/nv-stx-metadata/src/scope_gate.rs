@@ -62,7 +62,9 @@
 //!   get, get for update and put, and AuditBatch `0x22` range read only (the reverse read of the newest batch). No
 //!   `0x22` write, no delete.
 //! - [`ScopePurpose::AdminAuditSeal`] (the sealer): AuditEvent `0x20` range read, AuditBatch `0x22` get, get for update
-//!   and insert-if-absent. No `0x21` access at all, no delete.
+//!   and insert-if-absent, and (S1.18 (C) slice 2; SEAM-03 owner nv-stx5's ruling of 14 November 2026) the `0x22`
+//!   range read, the reverse read of limit 1 that finds the newest batch (the same partition-prefix bound as
+//!   `AdminAudit`'s, each scanned key's header proven before its tuple is parsed). No `0x21` access at all, no delete.
 //!
 //! Every point key must be exactly one row of the family under the scope's header (the tuple and nothing after it), and
 //! every range read must lie inside one partition of the family under that header ([`ScopeGate::scan_range`]): an
@@ -159,11 +161,12 @@ pub fn family_admitted(
     }
     if purpose == ScopePurpose::AdminAuditSeal {
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the sealer reads events by range and inserts batches; it never
-        // touches the head
+        // touches the head. (Slice 2, nv-stx5's ruling of 14 November 2026) It also reads the newest batch by the
+        // reverse range read of limit 1, bounded by `scan_range` to its own partition prefix
         return domain == DomainClass::Administrative
             && matches!(
                 (family, op),
-                (FAMILY_ADMIN_AUDIT_EVENT, Scan) | (FAMILY_ADMIN_AUDIT_BATCH, Get | Put)
+                (FAMILY_ADMIN_AUDIT_EVENT, Scan) | (FAMILY_ADMIN_AUDIT_BATCH, Get | Put | Scan)
             );
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only

@@ -28,7 +28,7 @@ use nv_stx_metadata::records::admin_audit::{
     AdminAuditEvent, AdminAuditHead, MAX_ADMIN_AUDIT_EVENT_BODY,
 };
 use nv_stx_telemetry::audit::MAX_EVENT_BYTES;
-use nv_stx_telemetry::audit::batch::{decode_batch, source_range};
+use nv_stx_telemetry::audit::batch::{AuditBatch, decode_batch, source_range};
 use nv_stx_telemetry::audit::proto::{ReserveTier, ScopeKind, StreamKind};
 use nv_stx_telemetry::audit::reserve::tier_of;
 
@@ -97,21 +97,34 @@ pub struct AdminAuditPosition {
     pub tier: ReserveTier,
 }
 
-fn corruption(why: &'static str) -> MdError {
+pub(crate) fn corruption(why: &'static str) -> MdError {
     MdCodecError::ValueMalformed(why).into()
 }
 
-/// The `last_audit_seq` of the newest T2 batch `bytes`, stored at `key` under `scope`: decoded by SEAM-18's batch
-/// decoder (only a canonical, valid batch decodes) and held to its row: stream kind T2, the scope's own Administrative
-/// stream (a tenant's, or the system's), the row's partition and `batch_seq`, and a head range.
+/// The `last_audit_seq` of the newest T2 batch `bytes`, stored at `key` under `scope` ([`own_batch`]).
 ///
 /// # Errors
-/// `MD_VALUE_MALFORMED` for a batch that does not decode or does not belong to its row.
+/// As [`own_batch`].
 fn sealed_through_of(
     scope: &MetadataScope,
     key: &AdminAuditBatchKey,
     bytes: &[u8],
 ) -> Result<u64, MdError> {
+    Ok(own_batch(scope, key, bytes)?.last_audit_seq)
+}
+
+/// The T2 batch `bytes`, stored at `key` under `scope`: decoded by SEAM-18's batch decoder (only a canonical, valid
+/// batch decodes) and held to its row: stream kind T2, the scope's own Administrative stream (a tenant's, or the
+/// system's), the row's partition and `batch_seq`, and a head range. The append reads its `last_audit_seq`; the sealer
+/// (slice 2, [`crate::audit_t2_seal`]) chains the next batch onto it.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a batch that does not decode or does not belong to its row.
+pub(crate) fn own_batch(
+    scope: &MetadataScope,
+    key: &AdminAuditBatchKey,
+    bytes: &[u8],
+) -> Result<AuditBatch, MdError> {
     // SEAM-18 INV-TEL-05: the stored bytes are read through the one batch decoder, never re-encoded
     let b = decode_batch(bytes).map_err(|_| corruption("admin audit batch does not decode"))?;
     let stream = b
@@ -137,7 +150,7 @@ fn sealed_through_of(
     {
         return Err(corruption("admin audit batch does not belong to its row"));
     }
-    Ok(b.last_audit_seq)
+    Ok(b)
 }
 
 /// Appends `draft` to the T2 administrative audit stream of `scope` inside the caller's open transaction `txn`
@@ -232,4 +245,4 @@ pub async fn append_admin_audit<T: GuardedTxn>(
 
 #[cfg(test)]
 #[path = "audit_t2_tests.rs"]
-mod tests;
+pub(crate) mod tests;

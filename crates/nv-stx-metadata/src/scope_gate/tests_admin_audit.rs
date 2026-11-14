@@ -22,8 +22,10 @@ const TB: [u8; 16] = [0xB2; 16];
 /// else in any domain.
 const ADMIN_AUDIT_ALLOWS: &[(u8, FamilyOp)] =
     &[(0x20, Put), (0x21, Get), (0x21, Put), (0x22, Scan)];
-/// AdminAuditSeal: AuditEvent 0x20 range read, AuditBatch 0x22 get and put (insert-if-absent). No 0x21 at all.
-const ADMIN_AUDIT_SEAL_ALLOWS: &[(u8, FamilyOp)] = &[(0x20, Scan), (0x22, Get), (0x22, Put)];
+/// AdminAuditSeal: AuditEvent 0x20 range read, AuditBatch 0x22 get, put (insert-if-absent) and (slice 2, nv-stx5's
+/// ruling of 14 November 2026) range read (the reverse read of the newest batch). No 0x21 at all.
+const ADMIN_AUDIT_SEAL_ALLOWS: &[(u8, FamilyOp)] =
+    &[(0x20, Scan), (0x22, Get), (0x22, Put), (0x22, Scan)];
 
 fn commit() -> CommitId {
     CommitId::from_bytes([0xC7; 16]).unwrap()
@@ -136,6 +138,98 @@ fn t2_admin_audit_allows_each_ruled_right() {
             .unwrap();
         g.get::<AdminAuditBatch>(&batch_key(&s, 3)).unwrap();
         g.put(&batch_key(&s, 4), &batch(), Some(None)).unwrap();
+        // (slice 2) the sealer's reverse read of its newest batch, over its own partition
+        g.scan_range::<AdminAuditBatch>(&admin_audit_batch_range(&s, 0).unwrap())
+            .unwrap();
+    }
+}
+
+/// (Slice 2, nv-stx5's ruling of 14 November 2026) The sealer's `0x22` range read is bounded exactly as the append's:
+/// DENY a range outside its own partition prefix (two partitions, the whole family, to the family's end, an empty
+/// range, the event family's range typed as a batch range, the bare Administrative header), another tenant's prefix
+/// and the system's (and the system sealer on a tenant's). ALLOW pair: its own partitions 0 and 1.
+#[test]
+fn t2_seal_batch_range_read_is_bounded_to_its_own_partition_prefix() {
+    let s = sealer(Some(TA));
+    let g = ScopeGate::new(&s).unwrap();
+    let own = admin_audit_batch_range(&s, 0).unwrap();
+    g.scan_range::<AdminAuditBatch>(&own).unwrap();
+    g.scan_range::<AdminAuditBatch>(&admin_audit_batch_range(&s, 1).unwrap())
+        .unwrap();
+    let fam = own.start[..own.start.len() - 2].to_vec();
+    let header = fam[..fam.len() - 1].to_vec();
+    let range = |start: Vec<u8>, end: Vec<u8>| crate::key::KeyRange { start, end };
+    let mut end1 = fam.clone();
+    end1.extend_from_slice(&[0x00, 0x02]);
+    let outside = [
+        (range(own.start.clone(), end1), "two partitions"),
+        (
+            range(fam.clone(), crate::key::strinc(&fam).unwrap()),
+            "the family, no partition",
+        ),
+        (
+            range(own.start.clone(), crate::key::strinc(&fam).unwrap()),
+            "to the end of the family",
+        ),
+        (range(own.start.clone(), own.start.clone()), "empty"),
+        (
+            admin_audit_event_range(&s, 0, 0).unwrap(),
+            "0x20 range as 0x22",
+        ),
+        (
+            range(header.clone(), crate::key::strinc(&header).unwrap()),
+            "the whole Administrative scope",
+        ),
+    ];
+    for (r, what) in outside {
+        scope_violation(g.scan_range::<AdminAuditBatch>(&r), what);
+    }
+    for (own, other) in [(Some(TA), Some(TB)), (Some(TA), None), (None, Some(TA))] {
+        let g = ScopeGate::new(&sealer(own)).unwrap();
+        for p in [0, 1] {
+            scope_violation(
+                g.scan_range::<AdminAuditBatch>(
+                    &admin_audit_batch_range(&sealer(other), p).unwrap(),
+                ),
+                &format!("AdminAuditSeal {own:?} on {other:?}'s 0x22 partition {p}"),
+            );
+        }
+    }
+}
+
+/// (Slice 2) DENY: the new range read gives the sealer nothing on the head: no `0x21` get, get for update, put of any
+/// kind, range read or delete, under a tenant's scope or the system's.
+#[test]
+fn t2_seal_has_no_head_access_at_all() {
+    for t in [Some(TA), None] {
+        let s = sealer(t);
+        let mut g = ScopeGate::new(&s).unwrap();
+        let what = format!("AdminAuditSeal {t:?} 0x21");
+        scope_violation(g.get::<AdminAuditHead>(&head_key(&s)), &what);
+        for exp in [None, Some(None), Some(Some(1))] {
+            scope_violation(g.put(&head_key(&s), &head(2), exp), &what);
+        }
+        scope_violation(g.delete::<AdminAuditHead>(&head_key(&s)), &what);
+        let mut p = crate::key::KeyBuf::administrative(
+            t.map_or(AdminScope::System, AdminScope::Tenant),
+            0x21,
+        )
+        .unwrap();
+        p.u16(0);
+        let start = p.finish().unwrap();
+        let end = crate::key::strinc(&start).unwrap();
+        scope_violation(
+            g.scan_range::<AdminAuditHead>(&crate::key::KeyRange { start, end }),
+            &what,
+        );
+        for op in OPS {
+            assert!(!family_admitted(
+                ScopePurpose::AdminAuditSeal,
+                DomainClass::Administrative,
+                0x21,
+                op
+            ));
+        }
     }
 }
 

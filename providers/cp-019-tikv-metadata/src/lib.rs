@@ -23,6 +23,9 @@
 /// S1.18 (C) slice 1: the T2 administrative audit append in the caller's transaction, with the SEAM-18 §3.9 head-lag
 /// bound.
 pub mod audit_t2;
+/// S1.18 (C) slice 2: one seal of the T2 administrative audit stream (the newest batch, the unsealed events, the next
+/// batch inserted if absent), in one transaction under an `AdminAuditSeal` scope.
+pub mod audit_t2_seal;
 pub mod authority;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;

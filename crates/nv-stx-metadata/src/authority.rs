@@ -299,8 +299,9 @@ pub enum ScopePurpose {
     // 19 is reserved for nv-stx6's BindingAdmin (nv-stx5's numbering note, 14 November 2026)
     AdminAudit = 20,
     /// (S1.18 (C) slice 1; nv-stx5's yes) The T2 sealer's scope ([`MetadataScope::for_test_admin_audit_seal`]): range
-    /// reads of its own AuditEvent `0x20` rows and get and insert-if-absent of its own AuditBatch `0x22` rows; it never
-    /// writes the AuditHead `0x21` ([`crate::scope_gate`]).
+    /// reads of its own AuditEvent `0x20` rows, get and insert-if-absent of its own AuditBatch `0x22` rows and (slice 2,
+    /// nv-stx5's ruling of 14 November 2026) the reverse read of limit 1 of its newest `0x22` row; it never reads or
+    /// writes the AuditHead `0x21` and deletes nothing ([`crate::scope_gate`]).
     AdminAuditSeal = 21,
 }
 
@@ -5292,6 +5293,7 @@ pub trait GuardedTxn: Send {
     /// transaction's read timestamp (a snapshot read, never locked), so the T2 append learns `sealed_through`. A stale
     /// snapshot under-reports what is sealed, so the append's lag bound fails closed. `None`: no batch yet. Every row
     /// passes the §3.5 owner check and its key's parse under the scope. Implementors without a range read refuse.
+    /// (Slice 2) The T2 sealer (`AdminAuditSeal`) reads its chain's newest batch the same way, then locks that row.
     ///
     /// # Errors
     /// `ERR_FEATURE_DISABLED` (the default); `MD_SCOPE_VIOLATION` outside an Administrative audit scope; the store's

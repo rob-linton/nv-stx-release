@@ -19,7 +19,7 @@
 use super::*;
 use crate::authority::{Expect, decode_record, header_of, next_revision};
 use crate::bucket_admin::tests::block_on;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nv_stx_errors::{Deadline, ErrorCode, err};
 use nv_stx_metadata::admin_audit::{admin_audit_batch_range, admin_audit_event_range};
 use nv_stx_metadata::authority::{CommitOutcome, Guard, MarkerPut, Record, RecordKey, Versioned};
@@ -41,35 +41,62 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const TA: [u8; 16] = [0xA1; 16];
-const TB: [u8; 16] = [0xB2; 16];
+pub(crate) const TA: [u8; 16] = [0xA1; 16];
+pub(crate) const TB: [u8; 16] = [0xB2; 16];
 
 /// The in-memory store: encoded values by key.
 #[derive(Default)]
-struct Store {
+pub(crate) struct Store {
     rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// When set, the `0x22` reverse read sees these rows instead of the live ones: a read snapshot older than the
     /// store (the stale-read case).
     stale: Mutex<Option<BTreeMap<Vec<u8>, Vec<u8>>>>,
     /// Point reads and range reads through a transaction.
     reads: AtomicUsize,
+    /// (Slice 2, the kill test) When set, every read and the commit are pending once before they finish, and the
+    /// commit once more after it applied, so a dropped future can stop between any two store steps (#2319's `Pace`).
+    yields: AtomicBool,
 }
 
-struct Write {
-    key: Vec<u8>,
+pub(crate) struct Write {
+    pub(crate) key: Vec<u8>,
     value: Option<(ValueHeader, Vec<u8>)>,
     expect: Expect,
 }
 
-struct StoreTxn<'a> {
+pub(crate) struct StoreTxn<'a> {
     store: &'a Store,
     scope: MetadataScope,
     gate: ScopeGate,
-    writes: Vec<Write>,
+    pub(crate) writes: Vec<Write>,
+}
+
+/// Pending once (waking itself), then ready.
+async fn yield_once() {
+    let mut done = false;
+    core::future::poll_fn(|cx| {
+        if done {
+            core::task::Poll::Ready(())
+        } else {
+            done = true;
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 impl Store {
-    fn txn(&self, scope: &MetadataScope) -> StoreTxn<'_> {
+    /// Sets the store's pacing ([`Store::yields`]).
+    pub(crate) fn set_yields(&self, on: bool) {
+        self.yields.store(on, Ordering::SeqCst);
+    }
+    async fn pace(&self) {
+        if self.yields.load(Ordering::SeqCst) {
+            yield_once().await;
+        }
+    }
+    pub(crate) fn txn(&self, scope: &MetadataScope) -> StoreTxn<'_> {
         StoreTxn {
             store: self,
             scope: scope.clone(),
@@ -77,14 +104,14 @@ impl Store {
             writes: Vec::new(),
         }
     }
-    fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    pub(crate) fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         self.rows.lock().unwrap().clone()
     }
-    fn reads(&self) -> usize {
+    pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
     }
     /// Every stored row of `family` (an Administrative family byte after the header) under `scope`.
-    fn family_rows(&self, scope: &MetadataScope, family: u8) -> Vec<Vec<u8>> {
+    pub(crate) fn family_rows(&self, scope: &MetadataScope, family: u8) -> Vec<Vec<u8>> {
         let probe = AdminAuditHeadKey { partition: 0 }.encode(scope).unwrap();
         let header = &probe[..probe.len() - 3];
         self.snapshot()
@@ -92,7 +119,7 @@ impl Store {
             .filter(|k| k.starts_with(header) && k.get(header.len()) == Some(&family))
             .collect()
     }
-    fn head(&self, scope: &MetadataScope) -> Option<u64> {
+    pub(crate) fn head(&self, scope: &MetadataScope) -> Option<u64> {
         let key = AdminAuditHeadKey { partition: 0 }.encode(scope).unwrap();
         let bytes = self.snapshot().get(&key).cloned()?;
         Some(
@@ -177,12 +204,14 @@ impl GuardedTxn for StoreTxn<'_> {
         1
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        self.store.pace().await;
         self.read(k)
     }
     async fn get_for_update<R: Record>(
         &mut self,
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
+        self.store.pace().await;
         self.read(k)
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
@@ -222,6 +251,7 @@ impl GuardedTxn for StoreTxn<'_> {
     ) -> Result<Option<(AdminAuditBatchKey, AdminAuditBatch)>, MdError> {
         let r = admin_audit_batch_range(&self.scope, partition)?;
         self.gate.scan_range::<AdminAuditBatch>(&r)?;
+        self.store.pace().await;
         let Some((k, v)) = self.range_rows(&r, true).pop() else {
             return Ok(None);
         };
@@ -239,6 +269,7 @@ impl GuardedTxn for StoreTxn<'_> {
     ) -> Result<Vec<(AdminAuditEventKey, AdminAuditEvent)>, MdError> {
         let r = admin_audit_event_range(&self.scope, partition, after)?;
         self.gate.scan_range::<AdminAuditEvent>(&r)?;
+        self.store.pace().await;
         self.range_rows(&r, false)
             .into_iter()
             .take(limit as usize)
@@ -259,27 +290,33 @@ impl GuardedTxn for StoreTxn<'_> {
         {
             return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
         }
+        let store = self.store;
+        store.pace().await;
         // every expectation against the stored state before anything is applied (all or nothing)
-        let mut rows = self.store.rows.lock().unwrap();
-        let mut staged = rows.clone();
-        for w in self.writes {
-            let (kh, _) = validate_key(&w.key)?;
-            let current = staged
-                .get(&w.key)
-                .map(|b| decode_value(&kh, b, &[]).map(|v| v.header.record_revision))
-                .transpose()?;
-            let next = next_revision(current, w.expect)?;
-            match w.value {
-                Some((mut h, body)) => {
-                    h.record_revision = next;
-                    staged.insert(w.key, encode_value(&kh, &h, &body)?);
-                }
-                None => {
-                    staged.remove(&w.key);
+        {
+            let mut rows = store.rows.lock().unwrap();
+            let mut staged = rows.clone();
+            for w in self.writes {
+                let (kh, _) = validate_key(&w.key)?;
+                let current = staged
+                    .get(&w.key)
+                    .map(|b| decode_value(&kh, b, &[]).map(|v| v.header.record_revision))
+                    .transpose()?;
+                let next = next_revision(current, w.expect)?;
+                match w.value {
+                    Some((mut h, body)) => {
+                        h.record_revision = next;
+                        staged.insert(w.key, encode_value(&kh, &h, &body)?);
+                    }
+                    None => {
+                        staged.remove(&w.key);
+                    }
                 }
             }
+            *rows = staged;
         }
-        *rows = staged;
+        // applied, and not yet seen by the caller: a dropped future can stop here
+        store.pace().await;
         Ok(CommitOutcome::Committed { commit_ts: 2 })
     }
     async fn rollback(self) -> Result<(), MdError> {
@@ -287,35 +324,35 @@ impl GuardedTxn for StoreTxn<'_> {
     }
 }
 
-fn deadline() -> Deadline {
+pub(crate) fn deadline() -> Deadline {
     Deadline::after(Instant::now(), Duration::from_secs(30))
 }
 fn commit_id() -> CommitId {
     CommitId::from_bytes([0xC7; 16]).unwrap()
 }
-fn tid(t: [u8; 16]) -> TenantId {
+pub(crate) fn tid(t: [u8; 16]) -> TenantId {
     TenantId::from_bytes(t).unwrap()
 }
-fn audit(t: Option<[u8; 16]>) -> MetadataScope {
+pub(crate) fn audit(t: Option<[u8; 16]>) -> MetadataScope {
     MetadataScope::for_test_admin_audit(t.map(tid), commit_id(), deadline())
 }
-fn sealer(t: Option<[u8; 16]>) -> MetadataScope {
+pub(crate) fn sealer(t: Option<[u8; 16]>) -> MetadataScope {
     MetadataScope::for_test_admin_audit_seal(t.map(tid), commit_id(), deadline())
 }
-fn code<T: core::fmt::Debug>(r: Result<T, MdError>) -> ErrorCode {
+pub(crate) fn code<T: core::fmt::Debug>(r: Result<T, MdError>) -> ErrorCode {
     r.unwrap_err().code()
 }
-fn sha(b: &[u8]) -> [u8; 32] {
+pub(crate) fn sha(b: &[u8]) -> [u8; 32] {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
     d.as_ref().try_into().unwrap()
 }
-fn draft(n: usize) -> AdminAuditDraft {
+pub(crate) fn draft(n: usize) -> AdminAuditDraft {
     AdminAuditDraft::new(vec![0x5E; n])
 }
 
 /// A sealed T2 batch of `tenant`'s stream (the system's for `None`): batch `batch_seq`, one event at head seq `last`, so
 /// its `last_audit_seq` (the reader's `sealed_through`) is `last`.
-fn t2_batch(tenant: Option<[u8; 16]>, batch_seq: u64, last: u64) -> AdminAuditBatch {
+pub(crate) fn t2_batch(tenant: Option<[u8; 16]>, batch_seq: u64, last: u64) -> AdminAuditBatch {
     let scope = match tenant {
         Some(t) => TelemetryScope {
             kind: ScopeKind::Tenant as i32,
@@ -361,7 +398,7 @@ fn t2_batch(tenant: Option<[u8; 16]>, batch_seq: u64, last: u64) -> AdminAuditBa
 }
 
 /// Writes `tenant`'s head as `next_seq`, through an AdminAudit transaction (get for update, then put).
-fn plant_head(store: &Store, tenant: Option<[u8; 16]>, next_seq: u64) {
+pub(crate) fn plant_head(store: &Store, tenant: Option<[u8; 16]>, next_seq: u64) {
     let s = audit(tenant);
     let mut t = store.txn(&s);
     let k = AdminAuditHeadKey { partition: 0 };
@@ -372,7 +409,12 @@ fn plant_head(store: &Store, tenant: Option<[u8; 16]>, next_seq: u64) {
 }
 
 /// Inserts `batch` as `tenant`'s batch `batch_seq`, through an AdminAuditSeal transaction (insert-if-absent).
-fn plant_batch(store: &Store, tenant: Option<[u8; 16]>, batch_seq: u64, batch: &AdminAuditBatch) {
+pub(crate) fn plant_batch(
+    store: &Store,
+    tenant: Option<[u8; 16]>,
+    batch_seq: u64,
+    batch: &AdminAuditBatch,
+) {
     let s = sealer(tenant);
     let mut t = store.txn(&s);
     t.put_if_revision(
@@ -398,7 +440,7 @@ fn store_with_lag(tenant: Option<[u8; 16]>, next_seq: u64, sealed_through: u64) 
 }
 
 /// One append in its own transaction, committed when it succeeds and rolled back when it fails.
-fn append_and_commit(
+pub(crate) fn append_and_commit(
     store: &Store,
     s: &MetadataScope,
     d: AdminAuditDraft,
