@@ -362,6 +362,13 @@ mod tests {
             "{s3}"
         );
 
+        // S3.13 (WP-D2-13 task 1): a host-side hook or receipt contract reaches the hosted CP-007 run (the plugin
+        // crate itself never depends on the host).
+        for symbol in ["HookDispatcher", "ProcessingReceipt"] {
+            let host = find(&ws, &root, &reg, symbol).expect("find");
+            assert!(ids(&host).contains(&"cp-007-hosted".to_owned()), "{host}");
+        }
+
         // A symbol only xtask defines and uses reaches no registered consumer.
         let own = find(&ws, &root, &reg, "RegressionConsumer").expect("find");
         assert!(ids(&own).is_empty(), "{own}");
@@ -450,9 +457,15 @@ mod tests {
             pkgs.is_empty() && unowned == ["Cargo.lock"],
             "{pkgs:?} {unowned:?}"
         );
+        // S3.13: the hosted CP-007 run is a root-workspace consumer (nv-stx-storage's closure), so the root lockfile
+        // reaches it too.
         assert_eq!(
             ids,
-            ["s3-put-get-head-delete", "s3-two-namespace-isolation"]
+            [
+                "cp-007-hosted",
+                "s3-put-get-head-delete",
+                "s3-two-namespace-isolation"
+            ]
         );
         let (_, _, ids) = pick(&["plugins/Cargo.lock"]);
         assert_eq!(

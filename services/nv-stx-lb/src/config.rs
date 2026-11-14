@@ -102,9 +102,10 @@ pub(crate) struct Values {
     /// storage target needs `compat-only`: its payload rides inline in nvrpc frames, declared, never a silent fallback.
     #[serde(default)]
     transport: Option<TransportValues>,
-    /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
-    /// answers to. Absent: no provider is admitted, and a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    /// WP-D0-17 task 1 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace
+    /// authorization selection this lb's linked CP-018 answers to. Absent: no provider is admitted, and a namespace that
+    /// selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<Authz>,
     /// RDMA R2 (bed only, with the cuObject provider linked; DEVELOPMENT-ONLY): the RDMA device the lb answers a GET
@@ -230,9 +231,9 @@ struct CuObject {
 }
 
 /// WP-D0-17 task 1: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits,
-/// as the bed source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide. A
-/// stand-in for SEAM-16 package admission, which replaces it.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+/// as the bed source and the signed metadata catalog spell a namespace's `authz_selection`) that a namespace must select
+/// for CP-018 to decide. A stand-in for SEAM-16 package admission, which replaces it.
+#[cfg(feature = "provider-cp-018")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authz {
@@ -853,7 +854,7 @@ pub(crate) struct LbConfig {
     /// S5.6-3a: `transport.fallback_profile = "compat-only"` is declared (required by a `tcp://` target).
     pub(crate) compat_profile: bool,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
@@ -1257,7 +1258,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
         Some(_) => return Err(field("md5_workers", "must be 1-16")),
     };
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    // SEAM-14 INV-AUZ-62: refused at load when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match v.authz {
         None => None,
         Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
@@ -1333,7 +1335,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         md5_workers,
         storage_targets,
         compat_profile,
-        #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+        #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
@@ -1382,7 +1384,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// 128 lowercase hex digits as a DM-CBE `ProviderRef` (two 16-byte IDs, never all-zero, then a 32-byte digest).
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     use nv_stx_types::canon::{Cbe as _, Reader};
     let (a, b) = (s.get(..64)?, s.get(64..)?);
