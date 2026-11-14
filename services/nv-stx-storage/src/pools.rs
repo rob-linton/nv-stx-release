@@ -1030,6 +1030,7 @@ fn log_data_io(io: &nv_stx_cp_014_xfs_store::data_io::DataIo) {
         write_direct = io.write_direct,
         zero_ahead = io.zero_ahead,
         read_advice = io.read_advice.as_str(),
+        random_below_bytes = io.random_below_bytes,
         "storage data I/O mode"
     );
 }

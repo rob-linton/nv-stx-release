@@ -1192,8 +1192,10 @@ impl XfsStore {
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
         let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
-        // q121 `data_read_advice`: the pool's file advice, once per reader at open (no-op for `none` and `direct`)
-        self.io.advise_reader(reader.fd());
+        // q121 `data_read_advice`, S6.18 L2 `data_random_below_bytes`: the file advice, once per reader at open, by the
+        // record's span on disk (a large object's record keeps the pool's advice even when read in windows)
+        let span = u64::from(req.locator.span_len);
+        self.io.advise_reader(reader.fd(), span);
         // S6.29: a buffered pool keeps the plain reader (no second descriptor, ever)
         Ok(if self.io.cfg.read_mode == ReadMode::Buffered {
             reader
