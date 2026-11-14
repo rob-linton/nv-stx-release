@@ -858,6 +858,46 @@ fn kms2e_namespace_profile_admin_appends_only_its_own_0xc0() {
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
 
+/// S4.7 (nv-stx5's SEAM-03 conditions of 14 November 2026): a NamespaceProfileAdmin scope reads its own namespace's
+/// NamespaceRoleBinding 0x43 rows, by key and by range, for a member's `namespace.key-admin` grant. ALLOW: its own
+/// namespace's point get and range read. DENY: another namespace's 0x43 key; any 0x43 write (insert, overwrite or
+/// compare-and-set) or delete.
+#[test]
+fn s47_namespace_profile_admin_reads_only_its_own_0x43() {
+    use crate::authority::NamespaceRoleBindingKey;
+    use crate::records::role_binding::NamespaceRoleBinding;
+    use nv_stx_types::id::RoleBindingId;
+    let s = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let k = |scope: &MetadataScope| {
+        NamespaceRoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB1; 16]).unwrap(),
+        }
+        .encode(scope)
+        .unwrap()
+    };
+    let own = k(&s);
+    // ALLOW: its own namespace's 0x43, by key and by range
+    g.get::<NamespaceRoleBinding>(&own).unwrap();
+    g.scan_of::<NamespaceRoleBinding>().unwrap();
+    g.scan(0x43).unwrap();
+    // DENY: another namespace's 0x43
+    let foreign = k(&scope(ScopePurpose::NamespaceProfileAdmin, 3));
+    scope_violation(
+        g.get::<NamespaceRoleBinding>(&foreign),
+        "another namespace's 0x43 get",
+    );
+    // DENY: every write and delete, own namespace or not
+    let row = NamespaceRoleBinding::default();
+    for expected in [None, Some(None), Some(Some(7))] {
+        scope_violation(
+            g.put::<NamespaceRoleBinding>(&own, &row, expected),
+            "0x43 write",
+        );
+    }
+    scope_violation(g.delete::<NamespaceRoleBinding>(&own), "0x43 delete");
+}
+
 /// KMS 2e (ii-a2), XO ruling of 13 November 2026 (SEAM-17 §3.6 "Storage"): the profile scope also reaches the
 /// mutation's own idempotency record and its outbox emit, nothing more. ALLOW: its actor's 0x0B get and insert;
 /// partition 0's head get and compare-and-set (absent or at a revision) and an event insert there. DENY: another
