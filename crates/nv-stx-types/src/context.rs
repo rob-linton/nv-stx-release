@@ -1691,3 +1691,104 @@ impl core::fmt::Debug for ClusterSessionReadGrant {
             .finish_non_exhaustive()
     }
 }
+
+/// (S1.18 (C) slice 2b) The Administrative scope whose T2 audit stream one [`AdminAuditSealGrant`] seals: the system's,
+/// or one tenant's. The sealer takes it from its own sweep list or kick (SEAM-03 owner nv-stx5's ruling of
+/// 14 November 2026), never from a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdminAuditSealScope {
+    /// The system's administrative stream.
+    System,
+    /// One tenant's administrative stream.
+    Tenant(crate::id::TenantId),
+}
+
+/// (S1.18 (C) slice 2b; nv-stx's SEAM-01/SEAM-02 rulings and SEAM-03 owner nv-stx5's ruling of 14 November 2026) A
+/// storage instance's authority to seal ONE commit of one Administrative scope's T2 audit stream: the
+/// `AdminAuditSeal` scope (purpose 21) is built from it (`MetadataScope::for_admin_audit_seal`, consuming it: one
+/// grant, one scope), and that scope's transaction commits under [`AdminAuditSealGrant::commit`], so one grant seals
+/// one commit. It is NOT a [`RequestContext`] and names no principal: the actor is [`AdminAuditSealGrant::minted_by`],
+/// the storage instance. The fields are private and the one constructor takes the kernel's [`crate::MintToken`] behind
+/// `mint-context`; the kernel mints it only for an admitted storage instance
+/// (`nv_stx_kernel::admin_audit_seal::mint_admin_audit_seal_grant`, kernel feature `admin-audit-seal-mint`), with a
+/// deadline of at most 10 s.
+///
+/// It is neither `Clone` nor `Copy` and has no `Default`, serde, DM-CBE or prost form. Its `Debug` prints the scope
+/// only.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{AdminAuditSealGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &AdminAuditSealGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::AdminAuditSealGrant;
+/// let _ = AdminAuditSealGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::AdminAuditSealGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::AdminAuditSealGrant>();
+/// use nv_stx_types::context::{AdminAuditSealGrant, AdminAuditSealScope};
+/// fn of(g: &AdminAuditSealGrant) -> AdminAuditSealScope { g.scope() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct AdminAuditSealGrant {
+    scope: AdminAuditSealScope,
+    commit: crate::id::CommitId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl AdminAuditSealGrant {
+    /// The kernel's constructor. Its caller checked that `minted_by` is an admitted storage instance and capped
+    /// `deadline`; it names no principal.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: AdminAuditSealScope,
+        commit: crate::id::CommitId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            scope,
+            commit,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The Administrative scope whose stream the grant seals.
+    pub fn scope(&self) -> AdminAuditSealScope {
+        self.scope
+    }
+    /// The CommitId the seal's transaction commits under (the scope's reconcile identity, never a caller's value).
+    pub fn commit(&self) -> crate::id::CommitId {
+        self.commit
+    }
+    /// The storage instance that minted it: the actor of the seal (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline: no later than the caller's, and at most 10 s after the mint.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for AdminAuditSealGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AdminAuditSealGrant")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}

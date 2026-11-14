@@ -11,6 +11,9 @@
 //! [`publication`]: the required-receipt aggregation and release decision (SEAM-05 §3.13; WP-D2-03 task 2).
 #![forbid(unsafe_code)]
 
+// S1.18 (C) slice 2b: the T2 administrative audit sealer's grant, minted only for an admitted storage instance
+#[cfg(feature = "admin-audit-seal-mint")]
+pub mod admin_audit_seal;
 pub mod authority;
 // P9 9b-2: the first-tenant bootstrap funnel, the one draw site of the first TenantId and NamespaceId
 #[cfg(feature = "bootstrap-mint")]

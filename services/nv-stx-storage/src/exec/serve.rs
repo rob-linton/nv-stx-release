@@ -85,6 +85,7 @@ use nv_stx_types::version::VersionToken;
 use tokio::runtime::Handle;
 
 use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
+use super::audit_t2_sealer::AdminAuditSealer;
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
@@ -913,7 +914,22 @@ impl<S: ExecSource> ExecHost<S> {
             knobs.seal,
             stamp,
         ));
-        spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
+        // S1.18 (C) slice 2b: the T2 administrative sealer, on the same thread, signing with the same leaf
+        let t2 = Arc::new(AdminAuditSealer::new(
+            *service.issuer.node.as_bytes(),
+            sealer.signer(),
+            stamp,
+        ));
+        spawn_sealer(
+            sealer.clone(),
+            T2Sealing {
+                sealer: t2,
+                local: service,
+                admitted: admitted.clone(),
+            },
+            meta.clone(),
+            rt.clone(),
+        );
         Self {
             reads: Arc::new(ExecReads::new(meta.clone(), source.stand_ins())),
             meta,
@@ -2075,7 +2091,15 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
     }
 }
 
-fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
+/// S1.18 (C) slice 2b: what the sealer thread's T2 pass needs: the T2 sealer, this storage instance, and its own
+/// admitted-now probe (SEAM-13 INV-ID-09), asked once per pass that has a stream due.
+struct T2Sealing {
+    sealer: Arc<AdminAuditSealer>,
+    local: LocalService,
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
+}
+
+fn spawn_sealer(sealer: Arc<AuditSealer>, t2: T2Sealing, meta: SharedAuthority, rt: Handle) {
     // measurement-only: the reserve drain profile names this sealer's readings (when on)
     super::reserve_prof::register(&sealer);
     let spawned = std::thread::Builder::new()
@@ -2086,6 +2110,19 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
                 std::thread::sleep(SEAL_TICK);
                 super::reserve_prof::slept(slept);
                 rt.block_on(sealer.run_once(meta.authority()));
+                // S1.18 (C) slice 2b: the T2 streams due (the system's on its sweep, kicked tenants'), after T1's pass
+                let run = rt.block_on(t2.sealer.run_once(meta.authority(), &t2.local, || {
+                    t2.admitted.admitted_now().ok()
+                }));
+                if run != super::audit_t2_sealer::T2Run::default() {
+                    tracing::debug!(
+                        batches = run.batches,
+                        events = run.events,
+                        refused = run.refused,
+                        failed = run.failed,
+                        "T2 audit sealer: pass"
+                    );
+                }
             }
         });
     if spawned.is_err() {

@@ -21,11 +21,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
+use nv_stx_metadata::admin_audit::{
+    AdminAuditBatchKey, AdminAuditEventKey, admin_audit_batch_range, admin_audit_event_range,
+};
 use nv_stx_metadata::authority::{
     CommitOutcome, Guard, MdError, ObjectSelector, OutboxEventKey, ReadSnapshot, ReadTs, Record,
     RecordKey, ScanKey, ScanRows, ScopedRange, SnapshotRecord, VersionRecordView, Versioned,
     ambiguous_commit, check_scan_limit, conflict,
 };
+use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
 use nv_stx_metadata::scope_gate::ScopeGate;
 use nv_stx_telemetry::audit::batch::source_range::Range;
@@ -325,6 +329,35 @@ impl Mem {
         let mut rows = self.rows.lock().unwrap();
         let rev = rows.get(&key).map_or(1, |(r, _)| r + 1);
         rows.insert(key, (rev, body));
+    }
+    /// (S1.18 (C) slice 2b) A committed T2 AuditEvent `0x20` row at `seq` of `s`'s administrative stream, partition 0,
+    /// as CP-019's `append_admin_audit` commit writes it (its AdminAudit scope keys the row under the same header).
+    pub(crate) fn plant_admin_event(&self, s: &MetadataScope, seq: u64, bytes: Vec<u8>) {
+        let key = AdminAuditEventKey { partition: 0, seq }.encode(s).unwrap();
+        let mut body = Vec::new();
+        AdminAuditEvent::new(bytes)
+            .unwrap()
+            .encode_body(&mut body)
+            .unwrap();
+        self.rows.lock().unwrap().insert(key, (1, body));
+    }
+    /// (S1.18 (C) slice 2b) `s`'s committed T2 AuditBatch `0x22` rows of partition 0, `(batch_seq, bytes)` in key order.
+    pub(crate) fn admin_batches(&self, s: &MetadataScope) -> Vec<(u64, Vec<u8>)> {
+        let r = admin_audit_batch_range(s, 0).unwrap();
+        self.rows
+            .lock()
+            .unwrap()
+            .range(r.start..r.end)
+            .map(|(k, (_, b))| {
+                (
+                    AdminAuditBatchKey::decode_under(s, k).unwrap().batch_seq,
+                    AdminAuditBatch::decode_body(b, AdminAuditBatch::SCHEMA_VERSION)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec(),
+                )
+            })
+            .collect()
     }
     pub(crate) fn get<R: Record>(&self, s: &MetadataScope, k: &R::Key) -> Option<R> {
         let key = k.encode(s).unwrap();
@@ -821,6 +854,52 @@ impl GuardedTxn for MemTxn<'_> {
                 })
             });
         async move { gate.map(|()| r) }
+    }
+    /// (S1.18 (C) slice 2b) As CP-019's: the scope's own `0x22` partition range through the purpose's gate, the newest
+    /// committed row (a snapshot read, never locked), its key parsed under the scope.
+    fn last_admin_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> impl Future<Output = Result<Option<(AdminAuditBatchKey, AdminAuditBatch)>, MdError>> + Send
+    {
+        let got = admin_audit_batch_range(&self.scope, partition).and_then(|r| {
+            self.gate.scan_range::<AdminAuditBatch>(&r)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(r.start..r.end)
+                .next_back()
+                .map(|(k, (_, b))| {
+                    Ok((
+                        AdminAuditBatchKey::decode_under(&self.scope, k)?,
+                        AdminAuditBatch::decode_body(b, AdminAuditBatch::SCHEMA_VERSION)?,
+                    ))
+                })
+                .transpose()
+        });
+        async move { got }
+    }
+    /// (S1.18 (C) slice 2b) As CP-019's: the scope's own `0x20` rows of `partition` after `after`, through the gate,
+    /// at most `limit`, in seq order.
+    fn admin_audit_events_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(AdminAuditEventKey, AdminAuditEvent)>, MdError>> + Send
+    {
+        let got = admin_audit_event_range(&self.scope, partition, after).and_then(|r| {
+            self.gate.scan_range::<AdminAuditEvent>(&r)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(r.start..r.end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, (_, b))| {
+                    Ok((
+                        AdminAuditEventKey::decode_under(&self.scope, k)?,
+                        AdminAuditEvent::decode_body(b, AdminAuditEvent::SCHEMA_VERSION)?,
+                    ))
+                })
+                .collect()
+        });
+        async move { got }
     }
     fn commit(
         self,

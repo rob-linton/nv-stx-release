@@ -40,7 +40,10 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # XO ruling TT-A1 (14 November 2026): it also enables nv-stx-net's `nts`, so the product start runs the same T2 time
 # sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# S1.18 (C) slice 2b (nv-stx's ruling of 14 November 2026, item 3): it also enables the kernel's `admin-audit-seal-mint`,
+# the grant the T2 administrative audit sealer (`exec::audit_t2_sealer`, its only caller) seals each commit under;
+# granted to this crate alone in SEAM-01 `[kernel-features]`.
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/admin-audit-seal-mint","nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]

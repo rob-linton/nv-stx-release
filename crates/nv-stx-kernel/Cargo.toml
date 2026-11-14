@@ -56,6 +56,11 @@ cluster-session-mint = []
 # feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and
 # any other draw site of the pair
 bootstrap-mint = ["object"]
+# S1.18 (C) slice 2b (nv-stx's SEAM-01/SEAM-02 rulings and nv-stx5's AdminAuditSeal = 21 ruling, 14 November 2026): the
+# T2 administrative audit sealer's grant [`admin_audit_seal`], one `AdminAuditSealGrant` per seal commit, minted only
+# for an admitted storage instance and capped at 10 s. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`;
+# check-layers refuses any other enabler and any caller outside storage's T2 sealer module
+admin-audit-seal-mint = []
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }

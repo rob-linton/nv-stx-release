@@ -79,6 +79,10 @@ pub(crate) mod audit_s1;
 // WP-D0-11 (e) slice 2c-2: the T1 audit sealer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod audit_sealer;
+// S1.18 (C) slice 2b: the T2 administrative audit sealer, on the T1 sealer's thread (the kernel's
+// `admin-audit-seal-mint`, which `data-path` enables, has its only caller here)
+#[cfg(feature = "data-path")]
+pub(crate) mod audit_t2_sealer;
 #[cfg(feature = "data-path")]
 pub(crate) mod bed_authority;
 // Option (A)'s early answers and read barrier; the BENCH CEILING (NOT CRASH-SAFE) inside it compiles only with

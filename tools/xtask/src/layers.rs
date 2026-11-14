@@ -362,6 +362,19 @@ const BOOTSTRAP_FUNNEL_FNS: [&str; 2] = ["draw_first_tenant_ids", "mint_cluster_
 const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
 /// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
 const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[("nv-stx-storage", "src/first_tenant.rs")];
+/// S1.18 (C) slice 2b (nv-stx's SEAM-01/SEAM-02 ruling of 14 November 2026, item 3): the storage-only kernel feature
+/// that compiles the T2 administrative audit sealer's grant mint.
+const ADMIN_AUDIT_SEAL_MINT: &str = "admin-audit-seal-mint";
+/// The one package that may enable [`ADMIN_AUDIT_SEAL_MINT`], whatever `[kernel-features]` says.
+const ADMIN_AUDIT_SEAL_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The kernel file that defines the mint.
+const ADMIN_AUDIT_SEAL_FUNNEL: &str = "src/admin_audit_seal.rs";
+/// The mint: the only door to an `AdminAuditSealGrant`.
+const ADMIN_AUDIT_SEAL_FN: &str = "mint_admin_audit_seal_grant";
+/// `(package, file)` of the mint's product callers: storage's T2 sealer module, and nothing else (the module path the
+/// layers.toml `admin-audit-seal-mint` row names).
+const ADMIN_AUDIT_SEAL_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/exec/audit_t2_sealer.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -2286,14 +2299,33 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S1.18 (C) slice 2b (nv-stx's ruling, item 3): `admin-audit-seal-mint` is storage's alone, whether or not
+            // the enabler has a [kernel-features] row, and whatever a row grants
+            if dep == KERNEL
+                && feat == ADMIN_AUDIT_SEAL_MINT
+                && p.name != ADMIN_AUDIT_SEAL_MINT_GRANTEE
+            {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{ADMIN_AUDIT_SEAL_MINT}, granted to \
+                     {ADMIN_AUDIT_SEAL_MINT_GRANTEE} alone (S1.18 (C) slice 2b)",
+                    p.name
+                ));
+            }
         }
-        // nor may another kernel feature imply it
+        // nor may another kernel feature imply either
         if p.name == KERNEL {
             for (name, list) in &p.features {
                 if name != BOOTSTRAP_MINT && list.iter().any(|x| x == BOOTSTRAP_MINT) {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {BOOTSTRAP_MINT}, granted to \
                          {BOOTSTRAP_MINT_GRANTEE} alone (P9 9b-2)"
+                    ));
+                }
+                if name != ADMIN_AUDIT_SEAL_MINT && list.iter().any(|x| x == ADMIN_AUDIT_SEAL_MINT)
+                {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {ADMIN_AUDIT_SEAL_MINT}, granted to \
+                         {ADMIN_AUDIT_SEAL_MINT_GRANTEE} alone (S1.18 (C) slice 2b)"
                     ));
                 }
             }
@@ -4605,6 +4637,7 @@ pub fn kernel_funnel_violations(
 /// its own package.
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
     let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
+    v.extend(admin_audit_seal_caller_violations(pkg, rel, text, test));
     v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
@@ -4667,6 +4700,38 @@ fn bootstrap_pair_violations(
                         "{pkg} {rel} names {f} outside its listed callers (P9 9b-2)"
                     ));
                 }
+            }
+        }
+    }
+    v
+}
+
+/// S1.18 (C) slice 2b (nv-stx's ruling of 14 November 2026, item 3; the [`BOOTSTRAP_CALLERS`] mechanism): the T2
+/// sealer's grant mint, [`ADMIN_AUDIT_SEAL_FN`], is named in product code only by its kernel file
+/// [`ADMIN_AUDIT_SEAL_FUNNEL`] and by [`ADMIN_AUDIT_SEAL_CALLERS`]. A test target and a `#[cfg(test)]` item are not
+/// product code; comments and literals are not read ([`scan_code`]).
+fn admin_audit_seal_caller_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if (pkg == KERNEL && rel == ADMIN_AUDIT_SEAL_FUNNEL)
+        || test
+        || is_dev_target(rel)
+        || ADMIN_AUDIT_SEAL_CALLERS.contains(&(pkg, rel))
+    {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    if let Ok(re) = Regex::new(&format!(r"\b{ADMIN_AUDIT_SEAL_FN}\b")) {
+        for m in re.find_iter(&code) {
+            if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                v.push(format!(
+                    "{pkg} {rel} names {ADMIN_AUDIT_SEAL_FN} outside its listed caller {} (S1.18 (C) slice 2b)",
+                    ADMIN_AUDIT_SEAL_CALLERS
+                        .iter()
+                        .map(|(p, r)| format!("{p} {r}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
         }
     }
@@ -5468,6 +5533,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S1.18 (C) slice 2b (nv-stx's SEAM-02 ruling of 14 November 2026): the T2 sealer's grant, built only by the
+    // kernel's `mint_admin_audit_seal_grant` (kernel feature `admin-audit-seal-mint`)
+    ("AdminAuditSealGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -8175,6 +8243,188 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// S1.18 (C) slice 2b (nv-stx's SEAM-01/SEAM-02 ruling of 14 November 2026, item 3): `nv-stx-kernel/
+    /// admin-audit-seal-mint` is storage's alone (its [kernel-features] row lists it; no other package may enable it,
+    /// with or without a row, and no kernel feature may imply it), and `mint_admin_audit_seal_grant` is named in
+    /// product code only by the kernel's file and storage's T2 sealer module, the path the layers.toml row names.
+    #[test]
+    fn s118_admin_audit_seal_mint_is_storage_only_with_one_caller() {
+        let l = layers();
+        assert!(
+            l.kernel_features
+                .get(ADMIN_AUDIT_SEAL_MINT_GRANTEE)
+                .is_some_and(|v| v.iter().any(|x| x == ADMIN_AUDIT_SEAL_MINT))
+        );
+        // the layers.toml row names the caller module the scan admits (an independent copy of the path)
+        let toml = std::fs::read_to_string(crate::root().join("schemas/workspace/layers.toml"))
+            .expect("layers.toml reads (harness)");
+        for (pkg, rel) in ADMIN_AUDIT_SEAL_CALLERS {
+            let path = format!("services/{pkg}/{rel}");
+            assert!(
+                toml.lines().any(|line| line.starts_with('#')
+                    && line.contains(ADMIN_AUDIT_SEAL_MINT)
+                    && line.contains(&path)),
+                "layers.toml names {path} in the {ADMIN_AUDIT_SEAL_MINT} row"
+            );
+        }
+        let kernel = |implied_by: Option<&str>| {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            for feat in ["object", "keys", "buffers", ADMIN_AUDIT_SEAL_MINT] {
+                p.features.insert(feat.into(), vec![]);
+            }
+            if let Some(name) = implied_by {
+                p.features
+                    .insert(name.into(), vec![ADMIN_AUDIT_SEAL_MINT.into()]);
+            }
+            p
+        };
+        // ALLOW: storage enables it
+        let ok = ws(vec![
+            kernel(None),
+            test_pkg(
+                ADMIN_AUDIT_SEAL_MINT_GRANTEE,
+                json!({}),
+                &["nv-stx-kernel/object,admin-audit-seal-mint"],
+            ),
+        ]);
+        let f = check_feature_grants(&ok, &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: a library with no [kernel-features] row, a package whose row lacks it, a package whose row is made to
+        // list it (the rule does not read the row), and a kernel feature implying it
+        let mut widened = l.clone();
+        widened
+            .kernel_features
+            .entry("nv-stx-lb".into())
+            .or_default()
+            .push(ADMIN_AUDIT_SEAL_MINT.into());
+        for (name, w, lay) in [
+            (
+                "cp-019",
+                ws(vec![
+                    kernel(None),
+                    test_pkg(
+                        "nv-stx-cp-019-tikv-metadata",
+                        json!({}),
+                        &["nv-stx-kernel/admin-audit-seal-mint"],
+                    ),
+                ]),
+                &l,
+            ),
+            (
+                "lb",
+                ws(vec![
+                    kernel(None),
+                    test_pkg(
+                        "nv-stx-lb",
+                        json!({}),
+                        &["nv-stx-kernel/keys,admin-audit-seal-mint"],
+                    ),
+                ]),
+                &l,
+            ),
+            (
+                "lb with a widened row",
+                ws(vec![
+                    kernel(None),
+                    test_pkg(
+                        "nv-stx-lb",
+                        json!({}),
+                        &["nv-stx-kernel/keys,admin-audit-seal-mint"],
+                    ),
+                ]),
+                &widened,
+            ),
+            ("kernel feature", ws(vec![kernel(Some("object-plus"))]), &l),
+        ] {
+            let f = check_feature_grants(&w, lay);
+            assert!(
+                f.has("INV-WS-40") && f.has(ADMIN_AUDIT_SEAL_MINT),
+                "{name}: {f:?}"
+            );
+        }
+        // callers: the kernel's file and storage's T2 sealer module; any other product file is refused
+        let call = "fn g() { let _ = nv_stx_kernel::admin_audit_seal::mint_admin_audit_seal_grant(a, b, c, d, e); }";
+        for (pkg, rel) in [
+            (KERNEL, ADMIN_AUDIT_SEAL_FUNNEL),
+            ADMIN_AUDIT_SEAL_CALLERS[0],
+        ] {
+            assert!(
+                admin_audit_seal_caller_violations(pkg, rel, call, false).is_empty(),
+                "{pkg} {rel}"
+            );
+        }
+        for (pkg, rel) in [
+            (ADMIN_AUDIT_SEAL_MINT_GRANTEE, "src/exec/audit_sealer.rs"),
+            (ADMIN_AUDIT_SEAL_MINT_GRANTEE, "src/first_tenant.rs"),
+            (KERNEL, "src/authority.rs"),
+            ("nv-stx-cp-019-tikv-metadata", "src/audit_t2_seal.rs"),
+        ] {
+            assert_eq!(
+                admin_audit_seal_caller_violations(pkg, rel, call, false).len(),
+                1,
+                "{pkg} {rel}"
+            );
+        }
+        // a rename or a function pointer names it too
+        for src in [
+            "use nv_stx_kernel::admin_audit_seal::mint_admin_audit_seal_grant as m;",
+            "fn g() { let f = mint_admin_audit_seal_grant; }",
+        ] {
+            assert_eq!(
+                admin_audit_seal_caller_violations(
+                    ADMIN_AUDIT_SEAL_MINT_GRANTEE,
+                    "src/exec/serve.rs",
+                    src,
+                    false
+                )
+                .len(),
+                1,
+                "{src}"
+            );
+        }
+        // PRESERVE: a test target, a cfg(test) item, a comment and a string
+        assert!(
+            admin_audit_seal_caller_violations(
+                ADMIN_AUDIT_SEAL_MINT_GRANTEE,
+                "tests/t.rs",
+                call,
+                true
+            )
+            .is_empty()
+        );
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            admin_audit_seal_caller_violations(
+                ADMIN_AUDIT_SEAL_MINT_GRANTEE,
+                "src/exec/serve.rs",
+                &in_test,
+                false
+            )
+            .is_empty()
+        );
+        let quiet =
+            "// mint_admin_audit_seal_grant\nconst S: &str = \"mint_admin_audit_seal_grant\";";
+        assert!(
+            admin_audit_seal_caller_violations(
+                ADMIN_AUDIT_SEAL_MINT_GRANTEE,
+                "src/exec/serve.rs",
+                quiet,
+                false
+            )
+            .is_empty()
+        );
+        // the real tree passes both rules
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(
+            feature_closure(storage, "data-path")
+                .contains(&format!("{KERNEL}/{ADMIN_AUDIT_SEAL_MINT}")),
+            "storage's data path enables the seal grant mint"
+        );
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
     }
 
     /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal

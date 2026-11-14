@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant, OperationCode,
-    OutboxScanGrant, OutboxScanPass, RequestContext,
+    AdminAuditSealGrant, AdminAuditSealScope, ClusterBootstrapGrant, ClusterSessionReadGrant,
+    NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -298,10 +298,11 @@ pub enum ScopePurpose {
     /// ([`crate::scope_gate`]).
     // 19 is reserved for nv-stx6's BindingAdmin (nv-stx5's numbering note, 14 November 2026)
     AdminAudit = 20,
-    /// (S1.18 (C) slice 1; nv-stx5's yes) The T2 sealer's scope ([`MetadataScope::for_test_admin_audit_seal`]): range
-    /// reads of its own AuditEvent `0x20` rows, get and insert-if-absent of its own AuditBatch `0x22` rows and (slice 2,
-    /// nv-stx5's ruling of 14 November 2026) the reverse read of limit 1 of its newest `0x22` row; it never reads or
-    /// writes the AuditHead `0x21` and deletes nothing ([`crate::scope_gate`]).
+    /// (S1.18 (C) slice 1; nv-stx5's yes) The T2 sealer's scope ([`MetadataScope::for_admin_audit_seal`], from a
+    /// kernel-minted [`AdminAuditSealGrant`] since slice 2b; [`MetadataScope::for_test_admin_audit_seal`] in tests):
+    /// range reads of its own AuditEvent `0x20` rows, get and insert-if-absent of its own AuditBatch `0x22` rows and
+    /// (slice 2, nv-stx5's ruling of 14 November 2026) the reverse read of limit 1 of its newest `0x22` row; it never
+    /// reads or writes the AuditHead `0x21` and deletes nothing ([`crate::scope_gate`]).
     AdminAuditSeal = 21,
 }
 
@@ -810,8 +811,9 @@ impl MetadataScope {
         Self::admin_audit(ScopePurpose::AdminAudit, tenant, commit, deadline)
     }
 
-    /// (S1.18 (C) slice 1) A test `AdminAuditSeal` scope, as [`MetadataScope::for_test_admin_audit`] builds an
-    /// `AdminAudit` one. `test-doubles` only; the product constructor arrives with the T2 sealer.
+    /// (S1.18 (C) slice 1) A test `AdminAuditSeal` scope that no kernel minted, as
+    /// [`MetadataScope::for_test_admin_audit`] builds an `AdminAudit` one. `test-doubles` only; the product constructor
+    /// is [`MetadataScope::for_admin_audit_seal`] (slice 2b).
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
     #[cfg(any(test, feature = "test-doubles"))]
     pub fn for_test_admin_audit_seal(
@@ -822,8 +824,29 @@ impl MetadataScope {
         Self::admin_audit(ScopePurpose::AdminAuditSeal, tenant, commit, deadline)
     }
 
+    /// (S1.18 (C) slice 2b; SEAM-03 owner nv-stx5's ruling of 14 November 2026) The product `AdminAuditSeal` scope of a
+    /// kernel-minted [`AdminAuditSealGrant`] (consumed: one grant, one scope): Administrative, the grant's tenant (none
+    /// for the system's stream), no namespace or principal (the actor is the grant's storage instance), the grant's
+    /// deadline (at most 10 s, capped by the kernel) and the grant's CommitId as its reconcile identity, so the seal's
+    /// one commit is the grant's and never a caller's value. The store admits under it only the sealer's rights
+    /// ([`crate::scope_gate`]): its own AuditEvent `0x20` range read, the newest AuditBatch `0x22` reverse read of
+    /// limit 1, and get, get for update and insert-if-absent of its own `0x22` rows; never the AuditHead `0x21`, a
+    /// delete, a marker or an unchecked operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_admin_audit_seal(grant: AdminAuditSealGrant) -> Self {
+        let tenant = match grant.scope() {
+            AdminAuditSealScope::System => None,
+            AdminAuditSealScope::Tenant(t) => Some(t),
+        };
+        Self::admin_audit(
+            ScopePurpose::AdminAuditSeal,
+            tenant,
+            grant.commit(),
+            grant.deadline(),
+        )
+    }
+
     // SEAM-03 INV-MD-02: an Administrative scope of one tenant (or the system), never a namespace's
-    #[cfg(any(test, feature = "test-doubles"))]
     fn admin_audit(
         purpose: ScopePurpose,
         tenant: Option<TenantId>,

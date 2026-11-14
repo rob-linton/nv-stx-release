@@ -173,6 +173,14 @@ impl SealSigner {
     }
 }
 
+/// S1.18 (C) slice 2b: the T2 administrative sealer signs with the same `svc` leaf and the same `seal_input` signature
+/// as T1 (SEAM-13 §3.19.2 `audit-seal`; SEAM-18 INV-TEL-53: T2 is sealed by `storage`), a direct reuse.
+impl nv_stx_cp_019_tikv_metadata::audit_t2_seal::T2BatchSigner for SealSigner {
+    fn sign(&self, b: &mut AuditBatch) -> Result<(), NvStxError> {
+        SealSigner::sign(self, b)
+    }
+}
+
 /// A bed failpoint of the seal (module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SealFailpoint {
@@ -422,8 +430,12 @@ impl Drop for Claim<'_> {
 
 /// Runs the futures of `jobs` in the calling task, at most `cap` (at least 1) at once, starting the next as one ends;
 /// answers their outputs in the order they finished. Every running future is polled on each wake of the task (a
-/// spurious poll is harmless to a future), so no future of its own waits on a waker that is never woken.
-async fn bounded<F: Future>(cap: usize, mut jobs: impl Iterator<Item = F>) -> Vec<F::Output> {
+/// spurious poll is harmless to a future), so no future of its own waits on a waker that is never woken. The T2
+/// administrative sealer runs its streams through it too (S1.18 (C) slice 2b).
+pub(super) async fn bounded<F: Future>(
+    cap: usize,
+    mut jobs: impl Iterator<Item = F>,
+) -> Vec<F::Output> {
     let cap = cap.max(1);
     let mut running: Vec<Pin<Box<F>>> = Vec::with_capacity(cap);
     let mut out = Vec::new();
@@ -473,7 +485,8 @@ pub(crate) struct SealRun {
 /// E3b-3) the namespace T1 audit reserve its hooks and thread keep ([`super::audit_reserve`]).
 pub(crate) struct AuditSealer {
     node: [u8; 16],
-    signer: Option<SealSigner>,
+    /// Shared with the T2 administrative sealer (S1.18 (C) slice 2b), which signs with the same `svc` leaf.
+    signer: Option<Arc<SealSigner>>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
     /// The partitions a seal loop holds now (the in-process half of the per-partition exclusion; module doc).
@@ -506,7 +519,7 @@ impl AuditSealer {
         }
         Self {
             node,
-            signer,
+            signer: signer.map(Arc::new),
             failpoint,
             spaces: Mutex::new(HashMap::new()),
             sealing: Mutex::new(HashSet::new()),
@@ -542,6 +555,12 @@ impl AuditSealer {
             sealer: self,
             key: (ns, partition),
         })
+    }
+
+    /// S1.18 (C) slice 2b: the `svc` leaf signer this sealer signs with, for the T2 administrative sealer to sign with
+    /// too (`None`: both seal unsigned, SEAM-18 OD-TEL-22).
+    pub(crate) fn signer(&self) -> Option<Arc<SealSigner>> {
+        self.signer.clone()
     }
 
     /// S6.20 E3b-3: the namespace T1 audit reserve this sealer keeps.
@@ -957,7 +976,7 @@ impl AuditSealer {
             partition,
             self.node,
             now_ns,
-            self.signer.as_ref(),
+            self.signer.as_deref(),
         )?;
         let (batch_seq, n) = (b.batch_seq, b.events.len());
         let body = encode_batch(&b)
