@@ -1426,6 +1426,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                 self.probe
                     .authorities
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): multipart into an encrypted bucket is not served (its parts
+                // are not sealed), so its upload is refused at create, before any storage call, not only at its parts
+                if p.op() == S3OperationId::CreateMultipartUpload
+                    && !matches!(
+                        decided.bucket.encryption.mode,
+                        nv_stx_types::context::EncryptionSummary::None
+                    )
+                {
+                    return fail(S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay);
+                }
                 // 8a. ListObjectsV2: one C2 page, read-only, no capability (XO ruling R1); never relayed
                 if let Some(args) = list_args.as_ref() {
                     let l = list::List {

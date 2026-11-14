@@ -162,6 +162,13 @@ fn expected_request(name: &str) -> DispatchRequest {
             }),
             ..update()
         },
+        "req-principal-state-generation" => DispatchRequest {
+            authority: Some(cluster()),
+            principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
+            idempotency: Some(binding()),
+            principal_state_generation: 5,
+            ..update()
+        },
         "req-caller-inner-hop" => DispatchRequest {
             principal: Some(principal(PrincipalKind::ServiceAccount, vec![])),
             idempotency: Some(binding()),
@@ -261,7 +268,7 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 9);
+    assert_eq!(count("request", true), 10);
     assert_eq!(count("request", false), 33);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
@@ -551,4 +558,95 @@ fn ct_mgt_80_caller_fields_mirror_seam02() {
         id: vec![1; 16],
     };
     assert_eq!(w.to_domain(), None);
+}
+
+/// KMS 2e (ii-a2) inner hop (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 5, as ruled): `inner_hop_fields`
+/// reads fields 1, 3, 4, 9 and 14 of an encoded request without decoding the rest. PRESERVE: each read field is the
+/// exact encoding of its message (so the agent's byte comparison sees what the handler wrote), absent ones are empty
+/// or 0, unknown fields of every wire type are skipped. DENY (malformed): a read field repeated (protobuf's "last one
+/// wins" would let the compared bytes differ from the decoded ones), a read field of the wrong wire type, a group, and
+/// truncation anywhere.
+#[test]
+fn kms2e_ii_a2_inner_hop_fields_reads_exactly_the_compared_fields() {
+    use nv_stx_mgmt_api::dispatch::inner_hop_fields;
+    let r = DispatchRequest {
+        principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
+        idempotency: Some(binding()),
+        principal_state_generation: 9,
+        ..update()
+    };
+    let enc = r.encode_to_vec();
+    let f = inner_hop_fields(&enc).unwrap();
+    assert_eq!(f.request_id, rid().as_slice());
+    assert!(f.authority.is_empty());
+    assert_eq!(f.principal, r.principal.as_ref().unwrap().encode_to_vec());
+    assert_eq!(f.idempotency, binding().encode_to_vec());
+    assert_eq!(f.principal_state_generation, 9);
+    // the outer dispatch's authority (field 3) is read too
+    let with_authority = DispatchRequest {
+        authority: Some(cluster()),
+        ..r.clone()
+    }
+    .encode_to_vec();
+    assert_eq!(
+        inner_hop_fields(&with_authority).unwrap().authority,
+        cluster().encode_to_vec()
+    );
+    // absent fields
+    let bare_enc = minimal().encode_to_vec();
+    let bare = inner_hop_fields(&bare_enc).unwrap();
+    assert!(bare.principal.is_empty() && bare.idempotency.is_empty());
+    assert_eq!(bare.principal_state_generation, 0);
+    // unknown fields of each wire type are skipped: varint 12, bytes 6, fixed64 20, fixed32 21
+    let mut extra = enc.clone();
+    extra.extend([0x60, 0x05, 0x32, 0x01, 0xAA]);
+    extra.extend([0xA1, 0x01]);
+    extra.extend([0u8; 8]);
+    extra.extend([0xAD, 0x01]);
+    extra.extend([0u8; 4]);
+    assert_eq!(inner_hop_fields(&extra).unwrap(), f);
+    // DENY: a second field 4 (another principal appended)
+    let mut twice = enc.clone();
+    let other = PrincipalContext {
+        principal_id: vec![0xEE; 16],
+        ..r.principal.clone().unwrap()
+    }
+    .encode_to_vec();
+    twice.push(0x22);
+    twice.push(u8::try_from(other.len()).unwrap());
+    twice.extend(&other);
+    assert_eq!(inner_hop_fields(&twice), Err(DispatchRefusal::Malformed));
+    // DENY: a second field 14, field 14 length-delimited, field 9 as a varint
+    let mut psg_twice = enc.clone();
+    psg_twice.extend([0x70, 0x01]);
+    assert_eq!(
+        inner_hop_fields(&psg_twice),
+        Err(DispatchRefusal::Malformed)
+    );
+    let mut psg_bytes = minimal().encode_to_vec();
+    psg_bytes.extend([0x72, 0x01, 0x05]);
+    assert_eq!(
+        inner_hop_fields(&psg_bytes),
+        Err(DispatchRefusal::Malformed)
+    );
+    let mut idem_varint = minimal().encode_to_vec();
+    idem_varint.extend([0x48, 0x01]);
+    assert_eq!(
+        inner_hop_fields(&idem_varint),
+        Err(DispatchRefusal::Malformed)
+    );
+    // DENY: a group (wire type 3) and every truncation of a valid encoding that cuts a field
+    let mut group = minimal().encode_to_vec();
+    group.extend([0x63]);
+    assert_eq!(inner_hop_fields(&group), Err(DispatchRefusal::Malformed));
+    for cut in 1..enc.len() {
+        if let Ok(g) = inner_hop_fields(&enc[..cut]) {
+            // a cut exactly between fields decodes: it must then miss a later field, never invent one
+            assert!(g.principal_state_generation == 0 || cut == enc.len());
+        }
+    }
+    assert_eq!(
+        inner_hop_fields(&enc[..enc.len() - 1]),
+        Err(DispatchRefusal::Malformed)
+    );
 }

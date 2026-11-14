@@ -46,7 +46,7 @@ use core::fmt;
 
 use nv_stx_types::generation::PrincipalStateGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId};
-use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::principal::{AuthorityScope, PrincipalHome, PrincipalKind};
 
 use crate::AuthError;
 use crate::local::StoreError;
@@ -112,6 +112,10 @@ impl fmt::Debug for ClusterSessionView {
 pub struct ClusterStanding {
     /// The row's `state_generation` (the `Principal(p)` guard), bumped on every state change.
     pub state_generation: PrincipalStateGeneration,
+    /// The row's kind (KMS 2e (ii-a2), nv-stx7's SEAM-14 ruling: from the same `0x04` read, never defaulted).
+    pub kind: PrincipalKind,
+    /// The row's home: the system or one tenant (same read; never inferred from a request's target).
+    pub home: PrincipalHome,
 }
 
 /// What a cluster session lookup found for one access-token hash: the session and its principal's current standing
@@ -131,6 +135,10 @@ pub struct VerifiedClusterSession {
     pub session_id: CredentialId,
     /// Its principal.
     pub principal_id: PrincipalId,
+    /// The principal's kind, from the `0x04` row the standing check read ([`ClusterStanding::kind`]).
+    pub principal_kind: PrincipalKind,
+    /// The principal's home, from the same row ([`ClusterStanding::home`]).
+    pub principal_home: PrincipalHome,
     /// Its audience: `ClusterMgmt(cluster)`.
     pub audience: Audience,
     /// Its assurance.
@@ -222,13 +230,15 @@ pub fn verify_cluster_access(
     // SEAM-03 INV-MD-05: (SEAM-14 §3.7 L704, the principal's current state at every use; nv-stx5's ruling) an absent,
     // foreign, Suspended or Deleted principal, or one whose state generation moved since issue (nv-stx7's ruling),
     // answers exactly like an unknown token, so the answer never tells that the principal still exists
-    match found.standing {
-        Some(s) if s.state_generation == rec.principal_state_generation => {}
+    let standing = match found.standing {
+        Some(s) if s.state_generation == rec.principal_state_generation => s,
         _ => return Err(AuthError::TokenInvalid),
-    }
+    };
     Ok(VerifiedClusterSession {
         session_id: rec.session_id,
         principal_id: rec.principal_id,
+        principal_kind: standing.kind,
+        principal_home: standing.home,
         audience: rec.audience,
         assurance: rec.assurance,
         principal_state_generation: rec.principal_state_generation,

@@ -522,6 +522,25 @@ fn drive_plan<'a>(
     }
 }
 
+/// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
+/// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
+/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+fn reclaim_scope(
+    allocations: &[Allocation],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+) -> Option<StoreScope> {
+    let s = ctx.scope();
+    let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
+    // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
+    let ops = if a.gate.current().is_ok() {
+        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
+    } else {
+        StoreOps::RECLAIM
+    };
+    scope_of(a, ctx, capability, ops)
+}
+
 /// The kernel store scope of `ctx` over `allocations` for a read or reclaim: its own namespace's allocation, under
 /// `capability`. Never a WRITE scope: a write goes through [`DataPath::write_scope`] and its placement.
 fn store_scope(
@@ -1940,6 +1959,12 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         if let Some(ec) = &self.ec {
             engine.set_parity_coder(Arc::clone(&ec.coder));
         }
+        // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
+        // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
+        #[cfg(feature = "provider-cp-011")]
+        if matches!(self.keys, KeyProviderHandle::Present(_)) {
+            engine.set_record_opener(Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone())));
+        }
         let _ = self.data.set(DataPath {
             engine,
             drives,
@@ -2662,7 +2687,7 @@ fn spawn_reclaimer(
                         .filter_map(|allocations| {
                             Some((
                                 store_scope(allocations, ctx, cap, StoreOps::READ)?,
-                                store_scope(allocations, ctx, cap, StoreOps::RECLAIM)?,
+                                reclaim_scope(allocations, ctx, cap)?,
                             ))
                         })
                         .collect()
