@@ -2086,6 +2086,21 @@ fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
         super::feed_status(&dev.feed_state()),
         "; advisories: revocation_feed_unconfigured"
     );
+    // S4.17: the STATUS= line as serve.rs sends it (time part, feed part, then engines::status_text's "; data=..."
+    // verdict) reads back to the advisories in the agent, and a line without the part reads none
+    let line = format!(
+        "serving; t2 ok{}; data=ready",
+        super::feed_status(&dev.feed_state())
+    );
+    assert_eq!(
+        AdvisoryCode::from_status(&line),
+        vec![AdvisoryCode::RevocationFeedUnconfigured]
+    );
+    let line = format!(
+        "serving; t2 ok{}; data=not_ready (pools_not_open)",
+        super::feed_status(&prod.feed_state())
+    );
+    assert!(AdvisoryCode::from_status(&line).is_empty());
     let _ = fs::remove_dir_all(&w.dir);
 }
 
