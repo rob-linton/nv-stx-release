@@ -948,7 +948,7 @@ K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 # S4.7 slice 5: the tenant root's namespace role-binding create (action 95) and revoke (96); no details message
 K_RB_CREATED, ROLE_BINDINGS_CREATE = 0x00070012, 95
 K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
-K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070014, 6  # S2.13 PR-3: the card's storage-fault relay
+K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)

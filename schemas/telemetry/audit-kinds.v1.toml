@@ -699,9 +699,11 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # id, a disarm-all's removed count. Never the prefix's bytes, a principal or a payload. Action: the console route's
 # audit code for an arm or disarm (91, 92), 6 `local.development.disable` for the disable's disarm-all, 94
 # `dev.faults.disarm_all_at_start` (non-route, origin LOCAL) for the agent start's. 0x00070011 is nv-stx8's;
-# 0x00070012/13 are the role-binding kinds (#2293), so this is 0x00070014 (owner ruling, 15 November 2026).
+# 0x00070012/13 are the role-binding kinds (#2293), 0x00070014 is nv-stx3's (#2471, `mgt.config.applied`) and
+# 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026); 0x00070017
+# is the next free code.
 [[kind]]
-code           = 0x00070014
+code           = 0x00070016
 name           = "mgt.dev.fault"
 stream         = "node"
 requirement    = "A1"
