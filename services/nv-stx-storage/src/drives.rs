@@ -587,6 +587,23 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
             .reclaim_dead_segment(scope, segment, dead)
             .await
     }
+
+    // S4.3: forwarded to the allocation's pool, refused like a write once writes are stopped (a relocation writes)
+    async fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &nv_stx_encoded_store::store::RelocationPlan,
+    ) -> Result<Vec<nv_stx_encoded_store::store::RelocatedRecord>, PfError> {
+        let d = self.by_allocation(scope)?;
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let out = d.store.relocate(scope, plan).await;
+        if let Err(e) = &out {
+            self.note(d, e);
+        }
+        out
+    }
 }
 
 #[cfg(test)]

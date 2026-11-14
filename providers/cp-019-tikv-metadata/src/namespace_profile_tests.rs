@@ -20,14 +20,21 @@ use super::*;
 use crate::namespace_profile::{ProfileIdempotency, ProfileUpdated, update_namespace_profile};
 use nv_stx_metadata::authority::{
     IdempotencyRecordKey, NamespaceSecurityProfileKey, OutboxEventDraft, OutboxEventKey,
+    PrincipalKey, TenantRecordKey,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::cluster_session::{
+    PRINCIPAL_ACTIVE, PRINCIPAL_SUSPENDED, PrincipalRecord,
+};
 use nv_stx_metadata::records::idempotency::IdempotencyRecord;
 use nv_stx_metadata::records::namespace_security_profile::{
     ENCRYPTION_KIND_SELECTED, EncryptionDefaultBody, KeyAuthorityRefBody, NamespaceSecurityProfile,
     ProfileRefBody, ProviderRefBody,
 };
 use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_metadata::records::tenant_record::{
+    TENANT_ACTIVE, TENANT_DELETED, TENANT_SUSPENDED, TenantRecord,
+};
 use nv_stx_types::id::{OutboxEventId, PrincipalId};
 
 fn selected() -> EncryptionDefaultBody {
@@ -73,7 +80,7 @@ fn grant_scope(ns: u8) -> MetadataScope {
     )
 }
 
-/// The binding of key fingerprint `fp` with digest byte `d`.
+/// The binding of key fingerprint `fp` with digest byte `d`, for a session verified at [`GEN`].
 fn idem(fp: u64, d: u8) -> ProfileIdempotency {
     ProfileIdempotency {
         actor: actor(),
@@ -81,7 +88,112 @@ fn idem(fp: u64, d: u8) -> ProfileIdempotency {
         binding_digest: [d; 32],
         operation: "metadata.namespace_security_profile.update".into(),
         committed_unix_ms: 1_800_000_000_000,
+        principal_state_generation: GEN,
     }
+}
+
+/// The actor's Principal `0x04` state generation its session was verified at.
+const GEN: u64 = 3;
+/// The scopes' tenant.
+const TENANT: [u8; 16] = [1; 16];
+
+/// Stores `record` at `key` as CP-019 stores an administrative row: the value header owned by `owner` (the tenant, or
+/// zero for a system row; no namespace), read back through CP-019's own decoder.
+fn plant_admin<R: Record>(mem: &Mem, key: Vec<u8>, record: &R, owner: [u8; 16]) {
+    let mut body = Vec::new();
+    record.encode_body(&mut body).unwrap();
+    let header = ValueHeader {
+        domain: R::DOMAIN,
+        family: R::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: R::SCHEMA_ID,
+        schema_version: R::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: owner,
+        owner_namespace: [0; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    crate::authority::decode_record::<R>(&key, &bytes).unwrap();
+    mem.insert_value(key, bytes);
+}
+
+/// The profile grant scope of `tenant`'s namespace [`A`] acting as `actor`: the one scope that may name that tenant's
+/// `0x01` and that actor's `0x04` key.
+fn profile_scope(tenant: [u8; 16], actor: PrincipalId) -> MetadataScope {
+    MetadataScope::for_test_namespace_profile_as(
+        TenantId::from_bytes(tenant).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        commit(0x77),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor,
+    )
+}
+
+/// The key of `tenant`'s TenantRecord `0x01`.
+fn tenant_key(tenant: [u8; 16]) -> Vec<u8> {
+    TenantRecordKey {
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+    }
+    .encode(&profile_scope(tenant, actor()))
+    .unwrap()
+}
+
+/// `tenant`'s TenantRecord `0x01`: root `root`, in `state`.
+fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
+    let record = TenantRecord {
+        tenant_id: tenant.to_vec(),
+        root_principal: root.to_vec(),
+        state,
+        state_generation: 4,
+    };
+    plant_admin(mem, tenant_key(tenant), &record, tenant);
+}
+
+/// Principal `0x04` of `principal`, homed in `home` (`None`: the system home), in `state` at `generation`.
+fn principal_row(
+    mem: &Mem,
+    home: Option<[u8; 16]>,
+    principal: [u8; 16],
+    state: u32,
+    generation: u64,
+) {
+    let id = PrincipalId::from_bytes(principal).unwrap();
+    let key = PrincipalKey {
+        home: home.map(|t| TenantId::from_bytes(t).unwrap()),
+        principal: id,
+    };
+    let key = match home {
+        Some(t) => key.encode(&profile_scope(t, id)),
+        None => key.encode(&MetadataScope::for_test_cluster_session_read(
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )),
+    }
+    .unwrap();
+    let record = PrincipalRecord {
+        principal_id: principal.to_vec(),
+        kind: 1,
+        home_tenant_id: home.map(|t| t.to_vec()).unwrap_or_default(),
+        state,
+        state_generation: generation,
+    };
+    plant_admin(mem, key, &record, home.unwrap_or([0; 16]));
+}
+
+/// [`actor`]'s Principal `0x04` ([`principal_row`]).
+fn actor_row(mem: &Mem, home: Option<[u8; 16]>, state: u32, generation: u64) {
+    principal_row(mem, home, *actor().as_bytes(), state, generation);
+}
+
+/// A store whose tenant root is the actor, Active at [`GEN`]: every update below passes the owner check.
+fn owned() -> Mem {
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, *actor().as_bytes(), TENANT_ACTIVE);
+    actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    mem
 }
 
 /// The caller's audit event: an `audit.required` draft in partition 0 whose data names the version change.
@@ -146,7 +258,7 @@ fn rows_of(mem: &Mem, family: u8) -> usize {
 
 #[test]
 fn allow_the_next_version_is_appended_and_reads_back() {
-    let mem = Mem::default();
+    let mem = owned();
     // a namespace with no profile row (created before slice 2e) reads as version 0
     seed_v1(&mem, A);
     let s = grant_scope(A);
@@ -161,7 +273,7 @@ fn allow_the_next_version_is_appended_and_reads_back() {
 
 #[test]
 fn deny_a_stale_if_match_writes_nothing() {
-    let mem = Mem::default();
+    let mem = owned();
     seed_v1(&mem, A);
     let before = mem.snapshot();
     let s = grant_scope(A);
@@ -185,7 +297,7 @@ fn deny_a_stale_if_match_writes_nothing() {
 
 #[test]
 fn deny_any_scope_but_the_self_marked_grant_scope() {
-    let mem = Mem::default();
+    let mem = owned();
     seed_v1(&mem, A);
     let before = mem.snapshot();
     let begins = mem.begins();
@@ -237,7 +349,7 @@ fn deny_any_scope_but_the_self_marked_grant_scope() {
 
 #[test]
 fn deny_a_body_the_record_refuses() {
-    let mem = Mem::default();
+    let mem = owned();
     seed_v1(&mem, A);
     let before = mem.snapshot();
     let s = grant_scope(A);
@@ -263,7 +375,7 @@ fn deny_a_body_the_record_refuses() {
 
 #[test]
 fn another_namespace_is_neither_read_nor_written() {
-    let mem = Mem::default();
+    let mem = owned();
     seed_v1(&mem, A);
     // B has no profile: A's version 1 is not B's, so If-Match 1 is stale for B
     let b = grant_scope(B);
@@ -285,7 +397,7 @@ fn another_namespace_is_neither_read_nor_written() {
 /// digest answers the stored outcome and writes nothing, so there is still exactly one of each.
 #[test]
 fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
-    let mem = Mem::default();
+    let mem = owned();
     let s = grant_scope(A);
     let id = idem(0xA1B2_C3D4_0102_0304, 0xD1);
     let u = block_on(update_namespace_profile(
@@ -314,7 +426,8 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
     assert_eq!(rows_of(&mem, 0x70), 1);
     assert_eq!(rows_of(&mem, 0x71), 1);
     assert_eq!(rows_of(&mem, 0x0B), 1);
-    assert_eq!(mem.snapshot().len(), 4);
+    // ...and the two owner rows `owned()` seeded (0x01, 0x04), read but never written
+    assert_eq!(mem.snapshot().len(), 6);
     let ev = mem
         .get::<OutboxEvent>(
             &s,
@@ -378,7 +491,7 @@ fn kms2e_ii_a2_one_update_commits_one_version_one_audit_row_and_one_record() {
 /// executed; a stale If-Match commits no audit row and no record; a refused audit event commits nothing at all.
 #[test]
 fn kms2e_ii_a2_a_reused_key_a_stale_if_match_or_a_refused_audit_commits_nothing() {
-    let mem = Mem::default();
+    let mem = owned();
     let s = grant_scope(A);
     block_on(update_namespace_profile(
         &mem,
@@ -457,7 +570,7 @@ fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reus
         .try_into()
         .unwrap();
     let fp = key_fingerprint(&sha);
-    let mem = Mem::default();
+    let mem = owned();
     let s = grant_scope(A);
     let first = ProfileIdempotency {
         key_fingerprint: fp,
@@ -524,5 +637,165 @@ fn kms2e_ii_a2_the_record_key_is_seam20s_fingerprint_and_the_digest_decides_reus
             ..u
         }
     );
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// Another principal of the tenant, and another tenant's root.
+const OTHER: [u8; 16] = [0x6B; 16];
+const TENANT_2: [u8; 16] = [2; 16];
+
+/// One update of namespace [`A`] by [`actor`], verified at `generation`.
+fn upd_at(mem: &Mem, generation: u64) -> Result<ProfileUpdated, MdError> {
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    let id = ProfileIdempotency {
+        principal_state_generation: generation,
+        ..idem(fp, 0xD1)
+    };
+    block_on(update_namespace_profile(
+        mem,
+        &grant_scope(A),
+        0,
+        selected(),
+        &id,
+        audit_of,
+    ))
+}
+
+/// DENY: the store is refused with `AUZ_DENIED` (no MD code, no 5xx) and nothing is written.
+fn assert_denied(mem: &Mem, generation: u64, case: &str) {
+    let before = mem.snapshot();
+    assert_eq!(
+        code(upd_at(mem, generation)),
+        nv_stx_errors::auz::AUZ_DENIED,
+        "{case}"
+    );
+    assert_eq!(mem.snapshot(), before, "{case}: nothing written");
+}
+
+/// KMS 2e (ii-a2) nv-stx5's ruling C (SEAM-14 INV-AUZ-62, OD-AUZ-30): the profile update is the tenant root's alone, read
+/// locked in the update's own transaction. Each way it fails is the one concealed `AUZ_DENIED`, with nothing written.
+#[test]
+fn kms2e_ii_a2_deny_every_caller_but_the_active_tenant_root_at_its_generation() {
+    // another principal of the same tenant, Active at the session's generation
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, OTHER, TENANT_ACTIVE);
+    actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    assert_denied(&mem, GEN, "another principal of the tenant");
+
+    // a system-home principal named as the root: its 0x04 is not under the tenant, so it is never read
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, *actor().as_bytes(), TENANT_ACTIVE);
+    actor_row(&mem, None, PRINCIPAL_ACTIVE, GEN);
+    assert_denied(&mem, GEN, "a system-home principal");
+
+    // another tenant's root, Active in its own tenant
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, OTHER, TENANT_ACTIVE);
+    principal_row(&mem, Some(TENANT), OTHER, PRINCIPAL_ACTIVE, GEN);
+    tenant_row(&mem, TENANT_2, *actor().as_bytes(), TENANT_ACTIVE);
+    actor_row(&mem, Some(TENANT_2), PRINCIPAL_ACTIVE, GEN);
+    assert_denied(&mem, GEN, "another tenant's root");
+
+    // the root, Suspended
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, *actor().as_bytes(), TENANT_ACTIVE);
+    actor_row(&mem, Some(TENANT), PRINCIPAL_SUSPENDED, GEN);
+    assert_denied(&mem, GEN, "a Suspended root");
+
+    // the root of a tenant that is not Active
+    for state in [TENANT_SUSPENDED, TENANT_DELETED] {
+        let mem = Mem::default();
+        tenant_row(&mem, TENANT, *actor().as_bytes(), state);
+        actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+        assert_denied(&mem, GEN, &format!("tenant state {state}"));
+    }
+
+    // (nv-stx5) the root's 0x04 absent; the tenant's 0x01 absent; a 0x01 that does not decode
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, *actor().as_bytes(), TENANT_ACTIVE);
+    assert_denied(&mem, GEN, "no 0x04");
+    let mem = Mem::default();
+    actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    assert_denied(&mem, GEN, "no 0x01");
+    let mem = owned();
+    mem.insert_value(tenant_key(TENANT), vec![0xFF; 8]);
+    assert_denied(&mem, GEN, "an undecodable 0x01");
+}
+
+/// The session's generation must be the root's current one: a suspend then reactivate moves it, and the session
+/// verified before the move is refused; a session at the new generation is allowed.
+#[test]
+fn kms2e_ii_a2_deny_a_moved_generation_allow_the_root_at_an_equal_one() {
+    let mem = owned();
+    // non-vacuity: the session verified at GEN updates before the move
+    let before = mem.snapshot();
+    assert_eq!(upd_at(&mem, GEN).unwrap().version, 1);
+    assert_ne!(mem.snapshot(), before);
+    // suspend (GEN + 1), then reactivate (GEN + 2)
+    actor_row(&mem, Some(TENANT), PRINCIPAL_SUSPENDED, GEN + 1);
+    assert_denied(&mem, GEN, "suspended");
+    actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN + 2);
+    assert_denied(&mem, GEN, "the generation before the suspension");
+    assert_denied(&mem, GEN + 1, "the suspension's generation");
+    // ALLOW: the tenant root, Active, at an equal generation
+    let r = block_on(update_namespace_profile(
+        &mem,
+        &grant_scope(A),
+        1,
+        selected(),
+        &ProfileIdempotency {
+            principal_state_generation: GEN + 2,
+            ..idem(NEXT_FP.fetch_add(1, Ordering::SeqCst), 0xD1)
+        },
+        audit_of,
+    ))
+    .unwrap();
+    assert_eq!(r.version, 2);
+    assert!(stored(&mem, A, 2).is_some());
+}
+
+/// nv-stx7's SEAM-14 condition (KMS 2e (ii-a2)): a cluster session's dispatch carries its session ID as the field-4
+/// credential at the constant generation 1, so nothing may bind `Credential(c)` (the §3.12 `0x08` re-read) for it. The
+/// update binds `Principal(p)` instead: the actor's `0x04` read locked and compared at the field-14 generation (with
+/// the tenant's `0x01`, locked), and no `0x08` key is read and no guard is bound. A session at another generation is
+/// refused by that same binding.
+#[test]
+fn kms2e_ii_a2_a_cluster_dispatch_binds_principal_at_field_14_and_no_credential() {
+    let mem = owned();
+    upd_at(&mem, GEN).unwrap();
+    let principal_key = PrincipalKey {
+        home: Some(TenantId::from_bytes(TENANT).unwrap()),
+        principal: actor(),
+    }
+    .encode(&grant_scope(A))
+    .unwrap();
+    let log = mem.read_log();
+    assert!(log.contains(&(principal_key, true)), "0x04 read locked");
+    assert!(
+        log.contains(&(tenant_key(TENANT), true)),
+        "0x01 read locked"
+    );
+    let family = |k: &[u8]| {
+        nv_stx_metadata::key::read_header(k)
+            .map(|(h, _)| h.family)
+            .ok()
+    };
+    assert!(
+        log.iter().all(|(k, _)| family(k) != Some(0x08)),
+        "no 0x08 credential read: {log:?}"
+    );
+    assert_eq!(mem.guards(), 0, "no guard bound (no Credential(c))");
+    // the binding is field 14's generation: one generation off is refused
+    assert_denied(&mem, GEN + 1, "another generation than the 0x04 row's");
+}
+
+/// A generation of 0 is "absent" (SEAM-17 dispatch field 14): refused as malformed before any transaction or read.
+#[test]
+fn kms2e_ii_a2_deny_generation_zero_before_anything_is_read() {
+    let mem = owned();
+    let (before, begins, reads) = (mem.snapshot(), mem.begins(), mem.reads());
+    assert_eq!(code(upd_at(&mem, 0)), err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(mem.begins(), begins);
+    assert_eq!(mem.reads(), reads);
     assert_eq!(mem.snapshot(), before);
 }
