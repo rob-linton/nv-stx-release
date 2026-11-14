@@ -209,7 +209,7 @@ impl NodeIdentityRef {
             }
             (_, None) => Err(FloorError::Damaged("a rotation record carries no prior")),
             (_, Some(p)) => {
-                // SEAM-13 §3.5: a rotation is key epoch + 1 under a new MK, never a re-use
+                // (SEAM-13 §3.5) A rotation is key epoch + 1 under a new MK, never a re-use
                 if p.key_epoch.get().checked_add(1) != Some(self.key_epoch.get()) {
                     return Err(FloorError::Damaged("a rotation is not prior key epoch + 1"));
                 }

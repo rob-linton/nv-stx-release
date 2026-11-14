@@ -520,7 +520,7 @@ fn apply_associations(
     for _ in &subjects {
         ids.push(draw_id()?);
     }
-    // SEAM-13 §3.5: the old epoch's decisions are revoked before the new fingerprint is accepted
+    // (SEAM-13 §3.5) The old epoch's decisions are revoked before the new fingerprint is accepted
     for (subject, id) in subjects.into_iter().zip(ids) {
         let generation = feed.draw(now_ms);
         feed.append(RevocationEntry {

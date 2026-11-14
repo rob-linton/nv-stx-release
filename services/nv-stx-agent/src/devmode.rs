@@ -1351,7 +1351,7 @@ impl DevMode {
             Refused::Code(err::ERR_INTERNAL)
         })?;
         let issued_at_ms = self.now_ms();
-        // SEAM-13 §3.3 item 8: the 0x8010 record, the 0x8013 floors at key epoch + 1 and this audit record are one
+        // (SEAM-13 §3.3 item 8) The 0x8010 record, the 0x8013 floors at key epoch + 1 and this audit record are one
         // Recovery-class batch; the old MK is destroyed only after it is durable
         let floors = self
             .floors

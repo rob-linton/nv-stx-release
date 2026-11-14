@@ -1087,11 +1087,11 @@ impl JournalFloorStore {
         ));
         batch.push((RECORD_TYPE, PAYLOAD_VERSION, floors_bytes));
         batch.extend_from_slice(also);
-        // SEAM-13 §3.3 item 8: a recovery MK rotation is a Recovery-class batch, its 0x8010 beside its 0x8013
+        // (SEAM-13 §3.3 item 8) A recovery MK rotation is a Recovery-class batch, its 0x8010 beside its 0x8013
         match j.append_recovery_action(&batch) {
             Ok(_) => {
                 inner.seen = last_folded_seq(j.frames());
-                // SEAM-13 §3.5: the old MK is destroyed only after the batch is durable (replace is one rename)
+                // (SEAM-13 §3.5) The old MK is destroyed only after the batch is durable (replace is one rename)
                 if inner
                     .keys
                     .replace(MK_STAGING_KEY_NAME, MK_KEY_NAME)

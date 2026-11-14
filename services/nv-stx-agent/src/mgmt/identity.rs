@@ -257,7 +257,7 @@ pub(crate) fn start(
                 Store::open_agent(root, node).map_err(|e| journal_err(&e))?,
             ));
             let dyn_journal: Arc<Mutex<dyn Journal>> = journal.clone();
-            // SEAM-13 §3.5 (the co-owner's Q3 ruling): an MK recovery rotation a crash interrupted is settled before the
+            // (SEAM-13 §3.5, the co-owner's Q3 ruling) An MK recovery rotation a crash interrupted is settled before the
             // floors are folded: its durable batch promotes the staged key, otherwise the orphan is destroyed
             let settled = {
                 let j = journal
