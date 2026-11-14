@@ -293,7 +293,7 @@ void test_build_info() {
   CHECK(t.build_info(&b, &d) == NVSTX_E_ABI_MISMATCH && d.message_id == nvstx::msg::kUnknownRequiredFlag);
   b.hdr.required_flags = 0;
   CHECK(t.build_info(&b, &d) == NVSTX_OK);  // paired
-  CHECK(b.hdr.struct_size == sizeof b && b.abi_major == 1 && b.abi_minor == 0);
+  CHECK(b.hdr.struct_size == sizeof b && b.abi_major == 1 && b.abi_minor == 1);  // ABI 1.1 (S0.9 task 3)
   CHECK((b.build_flags & NVSTX_BUILD_NULL_BACKEND) != 0);
 #ifdef NVSTX_FAULT_INJECTION
   CHECK((b.build_flags & NVSTX_BUILD_FAULT_INJECTION) != 0);  // FI builds say so (production rejects them)
