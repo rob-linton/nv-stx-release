@@ -713,7 +713,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 18] = [
+const EVERY_PURPOSE: [ScopePurpose; 20] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -732,6 +732,8 @@ const EVERY_PURPOSE: [ScopePurpose; 18] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
+    ScopePurpose::AdminAudit,
+    ScopePurpose::AdminAuditSeal,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -752,7 +754,9 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::IdentityAdmin
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
-        | ScopePurpose::ClusterSessionRead => true,
+        | ScopePurpose::ClusterSessionRead
+        | ScopePurpose::AdminAudit
+        | ScopePurpose::AdminAuditSeal => true,
     }
 }
 
@@ -779,8 +783,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     }
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
-    // answer alike for it too (nv-stx5's rider 5)
-    assert_eq!(same, 17);
+    // answer alike for it too (nv-stx5's rider 5); 19 since S1.18 (C): AdminAudit and AdminAuditSeal refuse both too
+    assert_eq!(same, 19);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -960,3 +964,7 @@ fn kms2e_ii_a2_profile_scope_reaches_its_own_idempotency_record_and_outbox_parti
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S1.18 (C) slice 1) the AdminAudit and AdminAuditSeal tables, their exact-key and bounded-range rules
+#[path = "tests_admin_audit.rs"]
+mod admin_audit;

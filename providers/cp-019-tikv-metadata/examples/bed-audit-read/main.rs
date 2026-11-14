@@ -174,7 +174,11 @@ fn report(p: u16, s: &T1Stream) -> (serde_json::Value, bool) {
     let sealed_to = batches
         .last()
         .and_then(|b| b.source_range.as_ref().and_then(|r| r.range.as_ref()))
-        .map(|source_range::Range::Outbox(o)| o.last_order)
+        .map(|r| match r {
+            source_range::Range::Outbox(o) => o.last_order,
+            // a T2 head range never decodes in a T1 batch (`decode_batch` holds a member to its stream kind)
+            source_range::Range::Head(h) => h.last_seq,
+        })
         .unwrap_or(0);
     let pending = src.iter().filter(|e| e.commit_order > sealed_to).count();
     let mut out = json!({"partition": p, "batches": batches.len(), "outbox_events": s.events.len(),

@@ -53,9 +53,28 @@
 //! three reads (`0x29`, then the `0x28` it names, then the `0x04` that row names) and the `0x04` read's home scope are
 //! enforced by CP-019's `cluster_session::resolve`, which takes the home scope only from the `0x28` row, never from
 //! the caller.
+//!
+//! (S1.18 (C) slice 1; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot) The two T2
+//! purposes reach only the Administrative audit families of their own Administrative scope (a tenant's, or the
+//! system's; neither reaches the other's rows, because the gate's header is the scope's own):
+//! - [`ScopePurpose::AdminAudit`] (the append, in a mutator's transaction): AuditEvent `0x20` insert-if-absent only
+//!   (`put_if_revision` expecting absent; a present row is a refusal at commit, never an overwrite), AuditHead `0x21`
+//!   get, get for update and put, and AuditBatch `0x22` range read only (the reverse read of the newest batch). No
+//!   `0x22` write, no delete.
+//! - [`ScopePurpose::AdminAuditSeal`] (the sealer): AuditEvent `0x20` range read, AuditBatch `0x22` get, get for update
+//!   and insert-if-absent. No `0x21` access at all, no delete.
+//!
+//! Every point key must be exactly one row of the family under the scope's header (the tuple and nothing after it), and
+//! every range read must lie inside one partition of the family under that header ([`ScopeGate::scan_range`]): an
+//! unbounded or foreign-prefix range is refused before the store sees it. Every other family and domain, every marker
+//! (both scopes are self-marked) and the unchecked operations are refused.
 
 use nv_stx_errors::{NvStxError, md};
 
+use crate::admin_audit::{
+    FAMILY_ADMIN_AUDIT_BATCH, FAMILY_ADMIN_AUDIT_EVENT, FAMILY_ADMIN_AUDIT_HEAD, admin_scope_of,
+    is_admin_audit,
+};
 use crate::authority::{
     FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
     FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
@@ -65,7 +84,7 @@ use crate::authority::{
     MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
     Versioned,
 };
-use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
+use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
 use crate::records::outbox::OutboxConsumer;
 
@@ -94,6 +113,8 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::AdminAudit
+            | ScopePurpose::AdminAuditSeal
     )
 }
 
@@ -124,6 +145,26 @@ pub fn family_admitted(
                 FAMILY_CREDENTIAL_HASH_INDEX | FAMILY_SESSION | FAMILY_PRINCIPAL
             )
             && op == Get;
+    }
+    if purpose == ScopePurpose::AdminAudit {
+        // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the append's three families: the event inserted (narrowed to
+        // insert-if-absent by `ScopeGate::put`), the head read for update and put, the newest batch read by range only
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_ADMIN_AUDIT_EVENT, Put)
+                    | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
+                    | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
+            );
+    }
+    if purpose == ScopePurpose::AdminAuditSeal {
+        // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the sealer reads events by range and inserts batches; it never
+        // touches the head
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_ADMIN_AUDIT_EVENT, Scan) | (FAMILY_ADMIN_AUDIT_BATCH, Get | Put)
+            );
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -225,6 +266,18 @@ impl ScopeGate {
         };
         let (t, n) = (scope.tenant_id(), scope.namespace_id());
         let header = match (t, n) {
+            // (S1.18 (C)) the scope's own Administrative header, `01 20 00` (system) or `01 20 01 ‖ tenant`: the
+            // audit families' keys less their family byte; an audit scope that is not Administrative and
+            // namespace-free gets none, so every key and range it names is refused
+            _ if is_admin_audit(scope.purpose()) => match admin_scope_of(scope) {
+                Ok(a) => {
+                    let mut k = crate::key::KeyBuf::administrative(a, FAMILY_ADMIN_AUDIT_EVENT)?
+                        .finish()?;
+                    k.pop();
+                    k
+                }
+                Err(_) => Vec::new(),
+            },
             (Some(t), Some(n)) => ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?
                 .as_bytes()
                 .to_vec(),
@@ -292,6 +345,16 @@ impl ScopeGate {
         }
         if self.purpose == ScopePurpose::ClusterSessionRead {
             return if exact_session_key(family, key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
+        }
+        if is_admin_audit(self.purpose) {
+            // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's conditions) exactly one row of the family under the scope's own
+            // Administrative header; another tenant's or the system's row, a prefix or a widened key never reaches
+            // the store
+            return if exact_admin_audit_key(&self.header, family, key) {
                 Ok(())
             } else {
                 Err(violation())
@@ -372,6 +435,42 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)
     }
 
+    /// (S1.18 (C)) Before a range read of `R` over `range`: the family's range read must be admitted, and under an
+    /// Administrative audit purpose both bounds must lie inside ONE partition of `R`'s family under the scope's own
+    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set, or for an unbounded, empty or foreign-prefix range.
+    // SEAM-03 INV-MD-02 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
+    pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        if !is_admin_audit(self.purpose) {
+            return Ok(());
+        }
+        if self.header.is_empty() {
+            return Err(violation());
+        }
+        let fam_len = self.header.len().saturating_add(1);
+        let part_len = fam_len.saturating_add(2);
+        let within = |k: &[u8]| {
+            k.starts_with(self.header.as_slice()) && k.get(self.header.len()) == Some(&R::FAMILY)
+        };
+        let Some(prefix) = range.start.get(..part_len) else {
+            return Err(violation());
+        };
+        let Ok(limit) = crate::key::strinc(prefix) else {
+            return Err(violation());
+        };
+        if !within(&range.start)
+            || range.end.as_slice() > limit.as_slice()
+            || range.end.as_slice() < prefix
+            || range.start >= range.end
+        {
+            return Err(violation());
+        }
+        Ok(())
+    }
+
     /// Before a write of `v` (`R`) at `key`. `expected` is the compare-and-set revision of `put_if_revision`
     /// (`Some(None)`: expected absent) and `None` for a plain `put`.
     ///
@@ -400,6 +499,18 @@ impl ScopeGate {
             if !cas {
                 return Err(violation());
             }
+        }
+        // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's condition 3) an audit event and a sealed batch are inserted only if
+        // absent: an existing row is a refusal at commit, never an overwrite; the head (AdminAudit only) is a plain put
+        // or a compare-and-set after its locking read
+        if is_admin_audit(self.purpose)
+            && matches!(
+                R::FAMILY,
+                FAMILY_ADMIN_AUDIT_EVENT | FAMILY_ADMIN_AUDIT_BATCH
+            )
+            && expected != Some(None)
+        {
+            return Err(violation());
         }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
@@ -462,7 +573,10 @@ impl ScopeGate {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::ClusterSessionRead => Err(violation()),
+            | ScopePurpose::ClusterSessionRead
+            // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
+            | ScopePurpose::AdminAudit
+            | ScopePurpose::AdminAuditSeal => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -505,6 +619,31 @@ fn exact_session_key(family: u8, key: &[u8]) -> bool {
         }
         FAMILY_SESSION => system && r.id().is_ok(),
         FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
+        _ => false,
+    };
+    tuple && r.finish().is_ok()
+}
+
+/// Under an Administrative audit purpose: `key` is exactly one row of `family` under `header` (the scope's own
+/// Administrative header): an AuditEvent `0x20` `(partition, seq ≥ 1)`, an AuditHead `0x21` `(partition)` or an
+/// AuditBatch `0x22` `(partition, batch_seq ≥ 1)`, with nothing after the tuple.
+// SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's conditions 1-2) the header is proven to be the scope's before the tuple is
+// parsed, so a tenant scope never names the system's rows or another tenant's, and the reverse
+fn exact_admin_audit_key(header: &[u8], family: u8, key: &[u8]) -> bool {
+    if header.is_empty() || !key.starts_with(header) || key.get(header.len()) != Some(&family) {
+        return false;
+    }
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    if h.domain != DomainClass::Administrative || h.family != family || h.record_family != family {
+        return false;
+    }
+    let tuple = match family {
+        FAMILY_ADMIN_AUDIT_EVENT | FAMILY_ADMIN_AUDIT_BATCH => {
+            r.u16().is_ok() && r.u64().is_ok_and(|s| s != 0)
+        }
+        FAMILY_ADMIN_AUDIT_HEAD => r.u16().is_ok(),
         _ => false,
     };
     tuple && r.finish().is_ok()
