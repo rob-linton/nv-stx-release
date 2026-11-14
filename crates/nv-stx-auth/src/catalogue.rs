@@ -23,8 +23,10 @@ pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
 
 /// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) The namespace rack-telemetry snapshot read:
 /// `mgmt:` + SEAM-17 `namespaces.observability.racks.read`. Held by the built-in `namespace.admin` only (never
-/// `namespace.key-admin`, never a system role); a tenant reader gets it only through a custom role bound on the
-/// namespace.
+/// `namespace.key-admin`, never a system role), and today only a `namespace.admin` binding on the namespace grants it:
+/// the evaluator knows the built-in roles only (no custom-role record exists yet), so a binding to any other role ID
+/// grants nothing. A tenant reader holding it through a custom role bound on the namespace is OWED until custom-role
+/// records exist.
 pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.racks.read";
 
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
