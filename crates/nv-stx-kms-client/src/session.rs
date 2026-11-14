@@ -17,10 +17,14 @@
 //! the `HELLO` purposes before the socket is opened; [`KmsSession::acquire`] checks the request's purpose and
 //! operations before anything else, and a refused request writes no frame.
 //!
+//! 5. (WP-M0-20 task 4c slice 2a) [`KmsSession::issue_dek_batch`] and [`KmsSession::unwrap_deks`]: pool-mode DEKs
+//!    (SEAM-15 §3.6 mode 2), landed in the caller's [`DekArena`] ([`crate::pool`]).
+//!
 //! Frames go through `nv_stx_kms_proto::frame` (header checked before the body is read). A `SECRET_BODY` frame is
-//! refused before its body is read: this client has no locked arena yet (SEAM-15 OD-KEY-07), so it requests only
-//! modes whose grant carries no material. Any failure past the filter leaves the session unusable; the caller opens a
-//! new one.
+//! refused before its body is read except as the answer to `IssueDekBatch` or `UnwrapDeks`, whose body is read into a
+//! locked buffer and whose DEKs are copied into arena slots taken before the request was sent (SEAM-15 INV-KEY-12).
+//! `leased-working-key` is still not requested (a working key's consumer arrives later). Any failure past the filter
+//! and the local checks leaves the session unusable; the caller opens a new one.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -33,9 +37,11 @@ use nv_stx_identity::tls::{
     NegotiatedSecurity, TlsConfigError, TlsProfile, TlsProfileError, kms_client_config_pinned_uri,
     kms_client_config_pinned_uri_signed, verify_negotiated,
 };
+use nv_stx_kms_proto::envelope::KeyContext;
 use nv_stx_kms_proto::frame::{
     ALPN, DEFAULT_MAX_BODY, Flags, FrameError, FrameHeader, HEADER_LEN, decode_body, encode_frame,
 };
+use nv_stx_kms_proto::keyref::KeyDomain;
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector, TransportMismatch};
 use nv_stx_kms_proto::messages::{
     self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN,
@@ -44,7 +50,7 @@ use nv_stx_kms_proto::registry::{
     KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, TransportProfile,
 };
 use nv_stx_locks::MonotonicClock;
-use nv_stx_types::id::{InstanceId, NodeId};
+use nv_stx_types::id::{BucketEncryptionProfileId, InstanceId, KeyAuthorityId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::sign::{CertifiedKey, SigningKey};
@@ -53,6 +59,8 @@ use rustls::{ClientConnection, StreamOwned};
 use crate::KeyError;
 use crate::filter::{ClientRoleFilter, FilterError, LbKeyPath};
 use crate::lease::{GrantFacts, Lease, LeaseRequest, MonoInstant};
+use crate::pool::{DekBatch, UnwrapRequest, Unwrapped};
+use crate::secret::{Dek, DekArena, SecretArena};
 
 /// The name the colocated client dials (SEAM-12 `kms.local`). Never the KMS's identity: the pinned-URI verifier
 /// ignores it.
@@ -154,7 +162,8 @@ pub enum ClientError {
     Transport(TransportMismatch),
     /// A frame could not be encoded, or the KMS sent one the codec refuses.
     Frame(FrameError),
-    /// The KMS sent a frame carrying key material, which this client cannot hold (OD-KEY-07).
+    /// The KMS sent key material on a call that carries none (`HELLO_ACK`, an `AcquireLease` answer): refused before
+    /// the body is read (SEAM-15 INV-KEY-12).
     SecretBody,
     /// The KMS ended the session with `SESSION_ERROR` and this raw status.
     SessionClosed(u32),
@@ -501,15 +510,247 @@ impl KmsSession {
         let g = resp
             .lease_grant()
             .ok_or(ClientError::Unexpected("LeaseGrant"))?;
-        let facts = self.check_grant(req, g)?;
+        let facts = self.check_grant(req, g, false)?;
         Ok(Lease::from_grant(facts, req.requested_ttl_ms, anchor))
     }
 
-    /// The grant answers `req` on this session, and is not stale.
+    /// Sends one request on a new stream (the deadline anchor of `req`, when given, read just before the frame is
+    /// written) and reads its `RESPONSE`, a `SECRET_BODY` one included (only these calls carry material). Returns the
+    /// response if its status is OK, else the refusal.
+    fn call_secret(
+        &mut self,
+        method: Method,
+        request_id: Vec<u8>,
+        body: wire::request::Body,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        anchor: Option<(&mut LeaseRequest, &dyn MonotonicClock)>,
+    ) -> Result<(wire::Response, Option<MonoInstant>), ClientError> {
+        let stream = self.next_stream;
+        self.next_stream = stream
+            .checked_add(2)
+            .ok_or(ClientError::Unexpected("stream ids exhausted"))?;
+        let msg = Message::Request(wire::Request {
+            method: u32::from(method.code()),
+            request_id,
+            deadline_ms: self.call_deadline_ms,
+            trace_context: trace_context.to_vec(),
+            scope: Some(wire::SessionScope::namespace(&self.hello.scope)),
+            body: Some(body),
+        });
+        let frame = encode_frame(stream, &msg, self.max_body)?;
+        // SEAM-15 INV-KEY-30: t_send is read from the monotonic clock before the bytes leave, never at receipt
+        let anchor = anchor.map(|(req, clock)| req.mark_sent(MonoInstant::now(clock)));
+        self.tls.write_all(frame.wire())?;
+        self.tls.flush()?;
+        let resp = match self.recv_frame(true)? {
+            (h, Message::Response(r)) if h.stream_id == stream => r,
+            (_, Message::SessionError(e)) => return Err(ClientError::SessionClosed(e.status)),
+            _ => return Err(ClientError::Unexpected("RESPONSE")),
+        };
+        let status = u8::try_from(resp.status)
+            .ok()
+            .and_then(KeyStatus::from_code)
+            .ok_or(ClientError::Unexpected("status"))?;
+        if status != KeyStatus::Ok {
+            // SEAM-15 OD-KEY-20: the client acts on the ErrorStatus code and retry class, not on KeyStatus alone
+            let (error_code, retry) = resp.error.as_ref().map_or((0, 0), |e| (e.code, e.retry));
+            return Err(ClientError::Refused {
+                status,
+                error_code,
+                retry,
+            });
+        }
+        Ok((resp, anchor))
+    }
+
+    /// Runs `f` and leaves the session unusable if it fails (a failure past the filter and the local checks).
+    fn guarded<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        if !self.usable {
+            return Err(ClientError::Unusable);
+        }
+        let r = f(self);
+        if r.is_err() {
+            self.usable = false;
+            close(&mut self.tls);
+        }
+        r
+    }
+
+    /// `IssueDekBatch` (SEAM-15 §3.13, mode 2): `count` single-use DEKs for `bep` and record suite `suite` on
+    /// `domain`'s current key version, landed in `arena`. The slots are taken before the request is sent, so the
+    /// client never receives a DEK it cannot hold; each DEK is copied from the wiped `SECRET_BODY` frame buffer into
+    /// its slot. Not idempotent: a retry is a new call and a new batch.
+    ///
+    /// # Errors
+    /// Before any frame: the role filter's refusal; [`ClientError::Frame`] for a count or suite the codec refuses;
+    /// [`KeyError::SecretMemory`] when the arena has fewer than `count` free slots (the session stays usable). After:
+    /// a refusal ([`ClientError::Refused`]), a grant that does not answer the request (another domain, ops, mode,
+    /// recipient, count), a stale authority, or a failed session; each leaves the session unusable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_dek_batch(
+        &mut self,
+        domain: KeyDomain,
+        bep: BucketEncryptionProfileId,
+        suite: u16,
+        count: u16,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+        arena: &DekArena,
+    ) -> Result<DekBatch, ClientError> {
+        // SEAM-15 INV-KEY-09: the role filter first; a refused request never reaches the wire
+        self.filter
+            .check(domain.purpose(), KeyOps::WRAP)
+            .map_err(filter_refusal)?;
+        let body = wire::IssueDekBatch::new(&domain, bep, suite, count);
+        wire::Body::check(&body)?;
+        let authority = KeyAuthorityId::from_bytes(
+            <[u8; 16]>::try_from(self.authority_id.as_slice())
+                .map_err(|_| ClientError::Unexpected("authority"))?,
+        )
+        .map_err(|_| ClientError::Unexpected("authority"))?;
+        // SEAM-15 INV-KEY-12: every DEK of the answer has its locked slot before the request leaves
+        let slots = (0..count)
+            .map(|_| arena.alloc())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+        let mut req = LeaseRequest::new(
+            domain,
+            KeySelector::CurrentForWrite,
+            KeyOps::WRAP,
+            ReleaseMode::PrewrappedPool,
+            u32::MAX,
+        )
+        .map_err(ClientError::Key)?;
+        self.guarded(|s| {
+            let request_id = req.request_id.as_bytes().to_vec();
+            let (mut resp, anchor) = s.call_secret(
+                Method::IssueDekBatch,
+                request_id,
+                wire::request::Body::IssueDekBatch(body),
+                trace_context,
+                Some((&mut req, clock)),
+            )?;
+            let anchor = anchor.ok_or(ClientError::Unexpected("anchor"))?;
+            let g = resp
+                .dek_batch_grant_mut()
+                .ok_or(ClientError::Unexpected("DekBatch grant"))?;
+            let facts = s.check_grant(&req, g, true)?;
+            let items = g
+                .take_dek_batch()
+                .ok_or(ClientError::Unexpected("grant.material"))?;
+            if items.len() != usize::from(count) {
+                return Err(ClientError::Unexpected("grant.material.count"));
+            }
+            let mut landed = Vec::with_capacity(items.len());
+            for (slot, item) in slots.into_iter().zip(items) {
+                let slot = crate::secret::land(slot, &item.dek)
+                    .ok_or(ClientError::Key(KeyError::SecretMemory))?;
+                landed.push((slot, item.wrapped_dek_value));
+            }
+            let key_context = KeyContext {
+                purpose: domain.purpose(),
+                key_provider: authority,
+                bep,
+            }
+            .to_bytes();
+            // the pool lease's deadline: the first send plus the granted TTL, less the drift margin
+            Ok(DekBatch::new(
+                Lease::from_grant(facts, u32::MAX, anchor),
+                key_context,
+                landed,
+            ))
+        })
+    }
+
+    /// `UnwrapDeks` (SEAM-15 §3.13, mode 2 cold reads): one outcome per item, in order: the DEK landed in `arena`, or
+    /// the KMS's refusal status for that item. Slots for every item are taken before the request is sent.
+    ///
+    /// # Errors
+    /// As [`KmsSession::issue_dek_batch`] (the filter checks `UNWRAP`; 1..=64 items); an answer with another number
+    /// of outcomes is [`ClientError::Unexpected`].
+    pub fn unwrap_deks(
+        &mut self,
+        domain: KeyDomain,
+        items: &[UnwrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        arena: &DekArena,
+    ) -> Result<Vec<Unwrapped>, ClientError> {
+        self.filter
+            .check(domain.purpose(), KeyOps::UNWRAP)
+            .map_err(filter_refusal)?;
+        let body = wire::UnwrapDeks {
+            domain: {
+                let mut w = nv_stx_types::canon::Writer::new();
+                nv_stx_types::canon::Cbe::encode(&domain, &mut w);
+                w.into_bytes()
+            },
+            items: items
+                .iter()
+                .map(|i| wire::UnwrapItem {
+                    bep: i.bep.as_bytes().to_vec(),
+                    key_context: i.key_context.to_vec(),
+                    wrapped_dek_value: i.wrapped_dek_value.clone(),
+                    record_id: i.record_id.as_bytes().to_vec(),
+                })
+                .collect(),
+        };
+        wire::Body::check(&body)?;
+        let slots = (0..items.len())
+            .map(|_| arena.alloc())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+        // a fresh request ID from the OS generator (SEAM-15 INV-KEY-07); the call is safe to repeat
+        let request_id = LeaseRequest::new(
+            domain,
+            KeySelector::CurrentForWrite,
+            KeyOps::UNWRAP,
+            ReleaseMode::PrewrappedPool,
+            1,
+        )
+        .map_err(ClientError::Key)?
+        .request_id();
+        self.guarded(|s| {
+            let (mut resp, _) = s.call_secret(
+                Method::UnwrapDeks,
+                request_id.as_bytes().to_vec(),
+                wire::request::Body::UnwrapDeks(body),
+                trace_context,
+                None,
+            )?;
+            let result = resp
+                .unwrapped_deks_mut()
+                .ok_or(ClientError::Unexpected("UnwrapDeksResult"))?;
+            if result.items.len() != slots.len() {
+                return Err(ClientError::Unexpected("unwrapped.count"));
+            }
+            let mut out = Vec::with_capacity(slots.len());
+            for (slot, item) in slots.into_iter().zip(core::mem::take(&mut result.items)) {
+                out.push(match &item.outcome {
+                    Some(wire::unwrapped_dek::Outcome::Dek(d)) => Ok(Dek::from_slot(
+                        crate::secret::land(slot, d)
+                            .ok_or(ClientError::Key(KeyError::SecretMemory))?,
+                    )),
+                    Some(wire::unwrapped_dek::Outcome::Status(code)) => Err(u8::try_from(*code)
+                        .ok()
+                        .and_then(KeyStatus::from_code)
+                        .ok_or(ClientError::Unexpected("unwrapped.status"))?),
+                    None => return Err(ClientError::Unexpected("unwrapped.outcome")),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// The grant answers `req` on this session, and is not stale. Material is accepted only where the call carries it
+    /// (`material_ok`: the `IssueDekBatch` answer).
     fn check_grant(
         &mut self,
         req: &LeaseRequest,
         g: &wire::LeaseGrant,
+        material_ok: bool,
     ) -> Result<GrantFacts, ClientError> {
         let key = g.key_ref()?;
         if key.authority().as_bytes().as_slice() != self.authority_id.as_slice() {
@@ -534,8 +775,12 @@ impl KmsSession {
             .and_then(ReleaseMode::from_code)
             .filter(|m| *m == req.mode)
             .ok_or(ClientError::Unexpected("grant.mode"))?;
-        if g.material.is_some() {
-            return Err(ClientError::SecretBody);
+        if g.material.is_some() != material_ok {
+            return Err(if material_ok {
+                ClientError::Unexpected("grant.material")
+            } else {
+                ClientError::SecretBody
+            });
         }
         // SEAM-15 INV-KEY-05: the grant names this session's recipient and its mTLS key
         let h = &self.hello;
@@ -579,18 +824,40 @@ impl KmsSession {
         Ok(())
     }
 
-    /// Reads one frame: the header is checked before the body is read or allocated.
+    /// Reads one frame that may not carry key material (`HELLO_ACK`, the `AcquireLease` answer).
     fn recv(&mut self) -> Result<(FrameHeader, Message), ClientError> {
+        self.recv_frame(false)
+    }
+
+    /// Reads one frame: the header is checked before the body is read or allocated. A `SECRET_BODY` frame is refused
+    /// before its body is read unless `secret_ok` (the answer to `IssueDekBatch` or `UnwrapDeks`); then its body is
+    /// read into a locked, non-dumpable buffer, which is wiped when it drops. Decoding copies it into the codec's own
+    /// buffers (the decode copy and the canonical re-encode check): ordinary, unlocked heap, wiped on drop and live
+    /// only until the caller copies the DEKs into arena slots. The TLS stack's plaintext buffers are neither locked
+    /// nor wiped.
+    fn recv_frame(&mut self, secret_ok: bool) -> Result<(FrameHeader, Message), ClientError> {
         let mut head = [0u8; HEADER_LEN];
         self.tls.read_exact(&mut head)?;
         let header = FrameHeader::decode(&head, self.max_body)?;
-        // SEAM-15 INV-KEY-12: key material is decoded only into locked memory, which this client does not have yet
-        // (OD-KEY-07), so a SECRET_BODY frame is refused before its body is read
-        if header.flags.contains(Flags::SECRET_BODY) {
-            return Err(ClientError::SecretBody);
-        }
         let len =
             usize::try_from(header.body_len).map_err(|_| ClientError::Unexpected("body length"))?;
+        if header.flags.contains(Flags::SECRET_BODY) {
+            // SEAM-15 INV-KEY-12: key material is read only on the calls that carry it, into a locked buffer
+            if !secret_ok || len == 0 {
+                return Err(ClientError::SecretBody);
+            }
+            let arena =
+                SecretArena::new(len, len).map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+            let mut buf = arena
+                .alloc()
+                .map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+            buf.fill(|b| self.tls.read_exact(b))
+                .ok_or(ClientError::Key(KeyError::SecretMemory))??;
+            let msg = buf
+                .expose(|b| decode_body(&header, b))
+                .ok_or(ClientError::Key(KeyError::SecretMemory))??;
+            return Ok((header, msg));
+        }
         let mut body = vec![0u8; len];
         self.tls.read_exact(&mut body)?;
         let msg = decode_body(&header, &body)?;

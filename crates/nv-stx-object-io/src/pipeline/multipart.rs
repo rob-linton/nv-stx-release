@@ -72,7 +72,8 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
     MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    OutboxEventDraft, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions, Versioned,
+    OutboxEventDraft, PolicyStripeKey, RecordDirectoryKey, ScopePurpose, StripeScope, TxnOptions,
+    Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MAX_UPLOAD_COMPLETIONS, MultipartPart, MultipartUpload, UploadCompletion, UploadHold,
@@ -83,10 +84,13 @@ use nv_stx_metadata::records::publication::{
     Checksum, ChecksumScope, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     PolicyStripe, PublicationMarker,
 };
-use nv_stx_metadata::records::record_directory::ManifestPageBody;
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, ProtectionState, RecordDirectoryEntry,
+};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    AuditEventId, BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+    AuditEventId, BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId,
+    StagingLeaseId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 
@@ -94,7 +98,7 @@ use super::engine::{MAX_INLINE_RECORDS, PutMetadata};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
-    PublishRequest, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
+    PublishRequest, ReleaseRecord, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
     commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, part_leaf, part_root,
     precheck, precheck_part, sha256, staged_manifest, version_absent, version_rows,
 };
@@ -530,13 +534,13 @@ async fn commit_part_with<Md: MetadataAuthority>(
     let bucket = if req.leaves.is_empty() {
         precheck(staged)?.bucket
     } else {
-        // q79 C7: an answered (ordered) part over one page is C8's; each leaf has its own fresh commit identity
-        if by_order
-            || req
-                .leaves
-                .iter()
-                .enumerate()
-                .any(|(i, c)| *c == staged.commit_id || req.leaves[..i].contains(c))
+        // q79 C7: each leaf has its own commit identity, never the part's or another leaf's. q79 C8b: an answered
+        // (ordered) part over one page is a chained one-sync part, its leaf identities the chain's chunk commits
+        if req
+            .leaves
+            .iter()
+            .enumerate()
+            .any(|(i, c)| *c == staged.commit_id || req.leaves.iter().take(i).any(|d| d == c))
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
@@ -555,10 +559,10 @@ async fn commit_part_with<Md: MetadataAuthority>(
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     // q79 C7: a part over one page stages its leaf pages first (each its own transaction); its commit then writes the
     // Interior root over them, and their records' entries are already written
-    let leaves = if req.leaves.is_empty() {
-        Vec::new()
+    let (leaves, skipped) = if req.leaves.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        stage_part_leaves(md, req, bucket).await?
+        stage_part_leaves(md, req, bucket, by_order).await?
     };
     let StagedManifest {
         root: _,
@@ -613,7 +617,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
             // q87 MP1: an answered part whose upload closed before its publication is an orphan, never a failure
             Err(e) if by_order && e.code() == err::ERR_CONCEALED_NOT_FOUND => {
                 fate = PartFate::Orphaned;
-                return Ok(());
+                return settled_part_handoff(txn, req, bucket).await;
             }
             Err(e) => return Err(e),
         };
@@ -623,7 +627,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
         if req.checksum_alg != 0 && wanted != 0 && req.checksum_alg != wanted {
             if by_order {
                 fate = PartFate::Orphaned;
-                return Ok(());
+                return settled_part_handoff(txn, req, bucket).await;
             }
             return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
         }
@@ -637,7 +641,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
                 Ok(_) => {}
                 Err(e) if by_order && e.code() == err::ERR_CONCEALED_NOT_FOUND => {
                     fate = PartFate::Orphaned;
-                    return Ok(());
+                    return settled_part_handoff(txn, req, bucket).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -656,7 +660,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
                 if p.record.part_generation >= uploaded_ns {
                     fate = PartFate::Superseded;
                     part_generation = uploaded_ns;
-                    return Ok(());
+                    return settled_part_handoff(txn, req, bucket).await;
                 }
             }
         }
@@ -716,6 +720,8 @@ async fn commit_part_with<Md: MetadataAuthority>(
         if !leaves.is_empty() {
             check_leaves(txn, &page_key, &leaves).await?;
         }
+        // q79 C8b (as C3's backstop): a resumed part's skipped leaves must still be Protected, read locked here
+        check_skipped_leaves(txn, staged, &skipped).await?;
         // the staged manifest: fresh IDs, so every row is expected absent
         txn.put_if_revision(&page_key, &page, None)?;
         for (k, v) in &directory {
@@ -800,11 +806,18 @@ async fn replaced_handoff<T: GuardedTxn>(
 /// (leaf page keys are create-only), and the leaf's own marker under its commit identity. Returns the Interior root's
 /// entries over them. Each transaction's key count is bounded by the page width, never by the part's size (INV-IO-04).
 /// A leaf that is not staged abandons the part with nothing committed (`IO_CANDIDATE_ABANDONED`).
+///
+/// q79 C8b (resumable staging, as C3's chunks): a leaf whose own marker already reads Committed for this part's key
+/// and generation was staged under the same identity by an earlier attempt (a replay resuming an answered part); it is
+/// not staged again, its root entry is the same pure function of its receipts, and its RecordDirectory keys are
+/// returned so the part commit re-reads them locked ([`check_skipped_leaves`]). An Abandoned leaf marker, or one naming
+/// another object, is `IO_INTEGRITY_FAILURE`.
 async fn stage_part_leaves<Md: MetadataAuthority>(
     md: &Md,
     req: &PartCommitRequest<'_>,
     bucket: BucketId,
-) -> Result<Vec<InteriorEntry>, NvStxError> {
+    by_order: bool,
+) -> Result<(Vec<InteriorEntry>, Vec<RecordDirectoryKey>), NvStxError> {
     let staged = req.staged;
     let leaves = req.leaves;
     let scope = MetadataScope::from_verified(staged.ctx, ScopePurpose::ObjectIo)?;
@@ -817,16 +830,7 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
             .first()
             .map(|r| r.staging_lease_id)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let h = Handoff::PartStagedPages {
-            bucket,
-            key: staged.put.key.clone(),
-            generation: staged.put.generation,
-            upload: req.upload_id,
-            part_number: req.part_number,
-            manifest: staged.manifest_id,
-            lease,
-            leaves: u16::try_from(leaves.len()).map_err(|_| refuse(err::ERR_INTERNAL))?,
-        };
+        let h = part_pages_handoff(req, bucket, lease, by_order)?;
         let event_id = staged
             .staged_event_id
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
@@ -837,6 +841,7 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
         )
     };
     let mut entries = Vec::with_capacity(leaves.len());
+    let mut skipped = Vec::new();
     let mut start = 0u64;
     for (index, (commit, receipts)) in leaves
         .iter()
@@ -867,9 +872,51 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
                 .origin(ORIGIN)
                 .build()
         };
+        let end = start
+            .checked_add(receipts.iter().map(|r| r.logical_length).sum::<u64>())
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let child_sha256: [u8; 32] = leaf
+            .root
+            .root_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let entry = InteriorEntry {
+            child_page_number: page_number,
+            logical_start: start,
+            logical_end: end,
+            child_sha256,
+        };
+        start = end;
         let mut txn = md
             .begin(&scope, TxnOptions::publication(scope.deadline()))
             .await?;
+        // q79 C8b: a leaf already staged under its own identity is not staged again
+        match leaf_staged(
+            &mut txn,
+            bucket,
+            &staged.put.key,
+            staged.put.generation,
+            *commit,
+        )
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                let _ = txn.rollback().await;
+                // an unanswered part is never resumed, and its staged leaf 1 already carries kind 7
+                if index == 0 && !by_order {
+                    handoff = None;
+                }
+                skipped.extend(leaf.directory.iter().map(|(k, _)| k.clone()));
+                entries.push(entry);
+                continue;
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        }
         let mut wrote = txn.put_if_revision(&page_key, &leaf.page, None);
         for (k, v) in &leaf.directory {
             if wrote.is_ok() {
@@ -893,24 +940,140 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
         if let Err(e) = txn.commit(Some(marker)).await {
             return Err(failed(&e));
         }
-        let end = start
-            .checked_add(receipts.iter().map(|r| r.logical_length).sum::<u64>())
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let child_sha256: [u8; 32] = leaf
-            .root
-            .root_digest
-            .as_slice()
-            .try_into()
-            .map_err(|_| refuse(err::ERR_INTERNAL))?;
-        entries.push(InteriorEntry {
-            child_page_number: page_number,
-            logical_start: start,
-            logical_end: end,
-            child_sha256,
-        });
-        start = end;
+        entries.push(entry);
     }
-    Ok(entries)
+    Ok((entries, skipped))
+}
+
+/// q79 C7/C8b: the durable handoff of a part's staged leaf pages: kind 7 for a two-sync part (its leaves are
+/// unreferenced staging once nothing names its manifest and its lease is gone), kind 9 for an answered (ordered) part,
+/// which names the part's own commit so its leaves retire only once that marker is terminal (lane nv-stx's ruling).
+fn part_pages_handoff(
+    req: &PartCommitRequest<'_>,
+    bucket: BucketId,
+    lease: StagingLeaseId,
+    answered: bool,
+) -> Result<Handoff, NvStxError> {
+    let staged = req.staged;
+    let leaves = u16::try_from(req.leaves.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(if answered {
+        Handoff::AnsweredPartStagedPages {
+            bucket,
+            key: staged.put.key.clone(),
+            generation: staged.put.generation,
+            upload: req.upload_id,
+            part_number: req.part_number,
+            manifest: staged.manifest_id,
+            lease,
+            leaves,
+            commit: staged.commit_id,
+        }
+    } else {
+        Handoff::PartStagedPages {
+            bucket,
+            key: staged.put.key.clone(),
+            generation: staged.put.generation,
+            upload: req.upload_id,
+            part_number: req.part_number,
+            manifest: staged.manifest_id,
+            lease,
+            leaves,
+        }
+    })
+}
+
+/// q79 C8b (lane nv-stx's ruling: every writer of an answered part's terminal marker re-emits kind 9 in that marker's
+/// own transaction): an ordered part over one page that commits its marker alone (`Superseded` or `Orphaned`) hands its
+/// staged leaves to CP-017 in this transaction, under the part request's `handoff_event_id` (unused in these fates: no
+/// part row is replaced). A part with no leaves emits nothing.
+async fn settled_part_handoff<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PartCommitRequest<'_>,
+    bucket: BucketId,
+) -> Result<(), NvStxError> {
+    if req.leaves.is_empty() {
+        return Ok(());
+    }
+    let staged = req.staged;
+    let lease = staged
+        .receipts
+        .first()
+        .map(|r| r.staging_lease_id)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let h = part_pages_handoff(req, bucket, lease, true)?;
+    let ev = gc_handoff::draft(
+        staged.ctx,
+        staged.handoff_event_id,
+        staged.commit_id,
+        staged.committed_at_ns,
+        &h,
+    )
+    .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    txn.emit(ev).await?;
+    Ok(())
+}
+
+/// q79 C8b: whether the leaf committing as `commit` is already staged: its marker reads Committed for this part's
+/// bucket, key and generation. Absent is `false`; an Abandoned leaf marker, or one naming another object, is refused
+/// (SEAM-05 INV-IO-44: one CommitId names one candidate), never read as either.
+async fn leaf_staged<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+    commit: CommitId,
+) -> Result<bool, NvStxError> {
+    let m = txn
+        .get::<PublicationMarker>(&nv_stx_metadata::authority::PublicationMarkerKey::Object {
+            bucket,
+            key: key.clone(),
+            commit,
+        })
+        .await?;
+    match m {
+        None => Ok(false),
+        Some(m)
+            if m.record.outcome == MarkerOutcome::Committed as i32
+                && m.record.bucket_id.as_slice() == bucket.as_bytes()
+                && m.record.key.as_slice() == key.as_bytes()
+                && m.record.generation.as_slice() == generation.as_bytes() =>
+        {
+            Ok(true)
+        }
+        Some(_) => Err(refuse(io::IO_INTEGRITY_FAILURE)),
+    }
+}
+
+/// q79 C8b backstop (C3's, for a part): inside the part commit, every RecordDirectory row of a leaf
+/// [`stage_part_leaves`] skipped is re-read locked and must be Protected. A row that is Retiring or gone means CP-017
+/// reclaimed what this part would name: `IO_INTEGRITY_FAILURE` (the caller holds its carrier; never a part over
+/// retired rows), warned and counted.
+async fn check_skipped_leaves<T: GuardedTxn>(
+    txn: &mut T,
+    staged: &PublishRequest<'_>,
+    skipped: &[RecordDirectoryKey],
+) -> Result<(), NvStxError> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let rows = txn.get_many::<RecordDirectoryEntry>(skipped, true).await?;
+    let bad = rows
+        .iter()
+        .filter(|r| {
+            r.as_ref()
+                .is_none_or(|v| v.record.protection_state != ProtectionState::Protected as i32)
+        })
+        .count();
+    if bad > 0 {
+        tracing::error!(
+            request_id = %staged.ctx.request_id(),
+            origin = ORIGIN,
+            rows = bad,
+            "io.multipart: a resumed part's staged leaf rows are no longer Protected; the part is not committed"
+        );
+        return Err(refuse(io::IO_INTEGRITY_FAILURE));
+    }
+    Ok(())
 }
 
 /// q79 C7 (nv-stx's ruling, condition (ii)), inside the part commit: pages 1..=n of the part's manifest (`root_key`
@@ -1083,6 +1246,10 @@ pub struct CompleteRequest<'a> {
     /// BucketRecord and NsPolicy stripe 0 (read only when a gate is set), before any write: the recheck of a
     /// pre-publish answer's generations. A refusal ends the Complete with nothing written and is never retried.
     pub gate: Option<&'a dyn PublishGate>,
+    /// S3.5 (WP-D2-05 slice 1): the kernel's release decision on a gated Complete, written into the version release
+    /// row as a PUT's ([`PublishRequest`]'s `release`); `None` (every ungated Complete) writes `Released`, no receipts
+    /// and generation 0.
+    pub release: Option<&'a ReleaseRecord>,
     /// S4.6 slice 2b: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read, as
     /// a PUT publication asks it ([`super::versioning::publish_disposition`]); `None` serves only an unversioned bucket.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
@@ -1479,7 +1646,8 @@ pub async fn complete_candidate<Md: MetadataAuthority>(
 
 /// (WP-D2-02) A CompleteMultipartUpload through a required `object.pre-publish` gate (SEAM-16 §3.10.4 `deny` policy):
 /// the candidate is read ([`complete_candidate`]), `gate` is asked about it with no transaction open (SEAM-16
-/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26). A gate's `Err`
+/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26), with the
+/// release decision the gate's `Ok` carries in its version release row (S3.5; `None`, the ungated row). A gate's `Err`
 /// is returned with nothing committed and the upload still `Initiated`.
 ///
 /// # Errors
@@ -1492,15 +1660,17 @@ pub async fn complete_upload_gated<Md, G>(
 ) -> Result<CompleteOutcome, NvStxError>
 where
     Md: MetadataAuthority,
-    G: FnOnce(&CompleteCandidate) -> Result<PutMetadata, NvStxError>,
+    G: FnOnce(&CompleteCandidate) -> Result<(PutMetadata, Option<ReleaseRecord>), NvStxError>,
 {
     let candidate = complete_candidate(md, req).await?;
-    let metadata = gate(&candidate)?;
+    let (metadata, release) = gate(&candidate)?;
     complete_upload(
         md,
         &CompleteRequest {
             metadata: Some(&metadata),
             gated: Some(&candidate),
+            // SEAM-05 INV-IO-26: E5 records the decision that released this candidate
+            release: release.as_ref(),
             ..*req
         },
     )
@@ -1668,8 +1838,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 .unwrap_or_default(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
-            // S3.3: a Complete carries no release decision yet; the ungated row
-            release: None,
+            // S3.5 (SEAM-05 INV-IO-26): E5, a gated Complete's release decision; none, the ungated row
+            release: req.release,
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -2164,7 +2334,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // the null row
             version: super::versioning::PublicVersion::Null,
             prior_null: Vec::new(),
-            // S3.3: a Complete carries no release decision yet; the ungated row
+            // S3.5: an ordered (one-sync) Complete is never gated (storage takes it only with no object.pre-publish
+            // gate bound, WP-D2-02), so it writes the ungated row
             release: None,
         };
         let set = version_rows(
@@ -2283,6 +2454,19 @@ pub async fn hold_upload<Md: MetadataAuthority>(
         }
         let commit = held.as_bytes().to_vec();
         if upload.record.holds.iter().any(|h| h.commit_id == commit) {
+            return Ok(());
+        }
+        // q79 C8c (review MED): a commit already withdrawn (its marker `Abandoned`, the S6.23 DELETE) settled its hold,
+        // which the reclaim gate may have dropped; a restart's replay re-quarantining it never holds the upload again
+        let settled = txn
+            .get::<PublicationMarker>(&nv_stx_metadata::authority::PublicationMarkerKey::Object {
+                bucket,
+                key: key.clone(),
+                commit: held,
+            })
+            .await?
+            .is_some_and(|m| m.record.outcome == MarkerOutcome::Abandoned as i32);
+        if settled {
             return Ok(());
         }
         if upload.record.holds.len() >= MAX_UPLOAD_COMPLETIONS {

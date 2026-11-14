@@ -45,6 +45,12 @@ outbox-scan-mint = []
 # SEAM-01 `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers refuses every other enabler
 # (INV-WS-09)
 namespace-profile-mint = []
+# S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4):
+# `authority::mint_cluster_session_read_grant`, the sealed read-only grant one `internal.auz.session_resolve` dispatch
+# reads its CredentialHashIndex 0x29, Session 0x28 and Principal 0x04 rows under. Granted to nv-stx-storage alone in
+# SEAM-01 `[kernel-features]`; its enabler (storage's supervisor endpoint) arrives with step 4, and check-layers refuses
+# every other enabler (INV-WS-09)
+cluster-session-mint = []
 # P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026): the first-tenant bootstrap funnel [`bootstrap`], the
 # only place a TenantId 0x0001 and a NamespaceId 0x0002 are drawn (the storage marker admits the pair only under this
 # feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and

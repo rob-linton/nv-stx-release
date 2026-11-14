@@ -171,6 +171,7 @@ impl World {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: None,
             }),
         }
     }
@@ -281,6 +282,30 @@ impl World {
         (vec![leaf], self.sign(signer, &d))
     }
 
+    /// WP-D3-17 L2: a decision as the agent serves it for the lb store `s`'s leaf: by default the member's production
+    /// Lb decision for the lb's node, generation 2, issued a second before [`NOW_MS`] and valid ten minutes past it;
+    /// `f` changes it before it is signed by `signer` (the member when `None`).
+    pub(crate) fn served_with(
+        &self,
+        s: &IdentityStore,
+        signer: Option<&EcdsaKeyPair>,
+        f: impl FnOnce(&mut AdmissionDecision),
+    ) -> Vec<u8> {
+        let pem = fs::read(&s.service_cert_chain).unwrap();
+        let chain = nv_stx_identity::cert::pem_certificates(&pem).unwrap();
+        let mut d = self.decision(
+            ServiceRole::Lb,
+            leaf_spki_sha256(chain[0].as_ref()).unwrap(),
+            LB_NODE,
+            DecisionMode::Production,
+        );
+        d.common.generation = 2;
+        d.common.issued_at_ms = NOW_MS - 1000;
+        d.common.not_after_ms = NOW_MS + 600_000;
+        f(&mut d);
+        self.sign(signer.unwrap_or(&self.member), &d)
+    }
+
     /// S1.23: storage's identity for the in-process session acceptor (`session/acceptor.rs`): a leaf from the svc CA
     /// for the P-256 `point` (the acceptor's own key), and the member's production Storage decision bound to it, naming
     /// the acceptor's `node`, `admission_id` and `generation` (its HELLO_ACK `admission_ref`).
@@ -312,7 +337,63 @@ impl World {
         d.common.generation = generation;
         (leaf, self.sign(&self.member, &d))
     }
+
+    /// S5.6-3a: storage's `storage.rpc` identity for the in-process acceptor: a §3.12 `svc` leaf from `ca` for the P-256
+    /// `point`, its identity URI naming `leaf_node` and `role`, its admission URI naming `admission_id`; valid from
+    /// [`TLS_NB`] (rustls judges validity at the system clock, the session at [`NOW_S`]). Its production decision, signed
+    /// by `signer`, is bound to that leaf and names the acceptor's `node`, `admission_id` and `generation`, and (slice 1c)
+    /// carries key 39 `instance` when given.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture: one input each departs from the ALLOW"
+    )]
+    pub(crate) fn storage_rpc_session(
+        &self,
+        ca: &pki::Ca,
+        signer: &EcdsaKeyPair,
+        point: &[u8],
+        (leaf_node, role): ([u8; 16], &str),
+        node: [u8; 16],
+        admission_id: [u8; 16],
+        generation: u64,
+        instance: Option<[u8; 16]>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let admission = format!(
+            "nvstx://{TD}/{}/admission/{}",
+            ClusterId::from_bytes(CLUSTER).unwrap().to_text(),
+            nv_stx_types::id::AdmissionId::from_bytes(admission_id)
+                .unwrap()
+                .to_text()
+        );
+        let leaf = ca
+            .issue_leaf_with_uris(
+                point,
+                "storage",
+                &[&uri(leaf_node, role), &admission],
+                (TLS_NB, NOW_S + 86_400),
+            )
+            .unwrap();
+        let mut d = self.decision(
+            ServiceRole::Storage,
+            leaf_spki_sha256(&leaf).unwrap(),
+            node,
+            DecisionMode::Production,
+        );
+        d.common.admission_id = admission_id;
+        d.common.generation = generation;
+        if let Some(s) = d.service.as_mut() {
+            s.instance_id = instance;
+        }
+        (leaf, self.sign(signer, &d))
+    }
 }
+
+/// S5.6-3a: the start of a `storage.rpc` leaf's validity, in 2023: rustls judges certificate validity at the system
+/// clock during the TLS handshake, the nvrpc/1 handshake at the identity's injected [`NOW_S`]; these leaves are valid at
+/// both.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) const TLS_NB: u64 = 1_700_000_000;
 
 /// ALLOW: the lb's provisioned product identity loads at the injected time, takes the bundle's generation and
 /// production rule, and gives the svc anchors. DENY: the same store at a clock past its leaf and decision, and a
@@ -442,5 +523,117 @@ fn deny_a_wrong_endpoint_ca_pin_or_a_missing_endpoint_key() {
     assert!(
         e.to_string().contains("identity.store.endpoint_cert_chain"),
         "{e}"
+    );
+}
+
+/// WP-D3-17 L2, an agent-served refresh (`Identity::adopt`), unit level. ALLOW: a good decision becomes the identity
+/// (its bytes sent verbatim at the next HELLO, its generation, issued_at and not_after), the key and the chain shared;
+/// PRESERVE: a `not_after` exactly at TTL_MAX + 5 s ahead is taken. DENY, each one input off the ALLOW, never adopted
+/// and the current identity unchanged: a Storage role, another node, another key (SPKI), another signer, a development
+/// decision in the `prod` domain, an expired decision, and a `not_after` one millisecond past the XO's skew cap.
+#[test]
+fn l2_adopt_takes_a_good_refresh_and_never_a_wrong_role_node_spki_signer_or_cap() {
+    use nv_stx_identity::svcadmit::{SERVICE_TTL_MAX_MS, SERVICE_TTL_SKEW_SLACK_MS};
+    let w = World::new("l2-adopt");
+    let s = w.lb_store(&w.content(), ServiceRole::Lb);
+    let (id, _, _) = load_product(&s, at_now, "test").unwrap();
+    let good = w.served_with(&s, None, |_| {});
+    let next = id.adopt(&good, NOW_MS).expect("ALLOW: a good refresh");
+    assert_eq!(
+        next.admission_result, good,
+        "the HELLO bytes are the served decision"
+    );
+    assert_eq!(next.admission_ref.generation.get(), 2);
+    assert_eq!(next.not_after_ms, NOW_MS + 600_000);
+    assert_eq!(next.issued_at_ms, NOW_MS - 1000);
+    assert!(std::sync::Arc::ptr_eq(&next.service_key, &id.service_key));
+    assert_eq!(next.service_cert_chain, id.service_cert_chain);
+    assert_eq!(next.admission_ref.service, id.admission_ref.service);
+    let cap = NOW_MS + SERVICE_TTL_MAX_MS + SERVICE_TTL_SKEW_SLACK_MS;
+    let at_cap = w.served_with(&s, None, |d| d.common.not_after_ms = cap);
+    assert!(id.adopt(&at_cap, NOW_MS).is_ok(), "PRESERVE: at the cap");
+    let other = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let denies: [(&str, Vec<u8>); 7] = [
+        (
+            "Storage role",
+            w.served_with(&s, None, |d| {
+                d.service.as_mut().unwrap().role = u64::from(ServiceRole::Storage.code());
+            }),
+        ),
+        (
+            "another node",
+            w.served_with(&s, None, |d| d.common.node_id = [0x77; 16]),
+        ),
+        (
+            "another key",
+            w.served_with(&s, None, |d| {
+                d.service.as_mut().unwrap().service_key_spki_sha256 = [9; 32];
+            }),
+        ),
+        ("another signer", w.served_with(&s, Some(&other), |_| {})),
+        (
+            "development in prod",
+            w.served_with(&s, None, |d| d.common.mode = DecisionMode::Development),
+        ),
+        (
+            "expired",
+            w.served_with(&s, None, |d| d.common.not_after_ms = NOW_MS - 1),
+        ),
+        (
+            "past the skew cap",
+            w.served_with(&s, None, |d| d.common.not_after_ms = cap + 1),
+        ),
+    ];
+    for (what, bytes) in denies {
+        let e = id.adopt(&bytes, NOW_MS).err();
+        assert!(e.is_some(), "DENY {what}: adopted");
+    }
+    assert_eq!(
+        id.admission_ref.generation.get(),
+        1,
+        "the current identity is unchanged"
+    );
+}
+
+/// WP-D3-17 L2, a product start's agent path, unit level. ALLOW: with no decision file at all (the file path refuses),
+/// the identity apart from its decision loads (`load_product_base`: a `prod` bundle, so the file fallback is not
+/// allowed there) and a served production decision makes the lb's identity (production required, the bundle's
+/// generation). DENY: a served development decision, and a served Storage decision, make none.
+#[test]
+fn l2_the_product_base_takes_a_served_prod_decision_without_a_decision_file() {
+    use super::load_product_base;
+    let w = World::new("l2-base");
+    let s = w.lb_store(&w.content(), ServiceRole::Lb);
+    fs::remove_file(&s.admission_result).unwrap();
+    assert!(
+        load_product(&s, at_now, "test").is_err(),
+        "the file path needs its file"
+    );
+    let (base, anchors, bundle) = load_product_base(&s, at_now, "test").unwrap();
+    assert!(!base.is_dev(), "a prod bundle allows no file fallback");
+    assert_eq!(base.trust_domain(), TD);
+    assert!(
+        super::service_point(&*base.service_key()).is_some(),
+        "the agent proof's key is the store's P-256 key"
+    );
+    assert!(!anchors.is_empty());
+    assert_eq!(bundle.generation(), 3);
+    let id = base
+        .identity(&w.served_with(&s, None, |_| {}), NOW_MS)
+        .expect("ALLOW: a served production decision");
+    assert!(id.peers.require_production);
+    assert_eq!(id.bundle_generation, 3);
+    assert_eq!(id.admission_ref.service.role, ServiceRole::Lb);
+    let dev = w.served_with(&s, None, |d| d.common.mode = DecisionMode::Development);
+    assert!(
+        base.identity(&dev, NOW_MS).is_err(),
+        "DENY: development in prod"
+    );
+    let storage = w.served_with(&s, None, |d| {
+        d.service.as_mut().unwrap().role = u64::from(ServiceRole::Storage.code());
+    });
+    assert!(
+        base.identity(&storage, NOW_MS).is_err(),
+        "DENY: a Storage decision"
     );
 }

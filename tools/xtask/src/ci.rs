@@ -497,6 +497,34 @@ pub fn without(
     ))
 }
 
+/// Whether a change touches what check-layers reads beyond the source: a `Cargo.toml` (a crate's dependency edges),
+/// `Cargo.lock` or `schemas/workspace/layers.toml`. `--preflight` adds check-layers for such a change (XO ruling (b),
+/// 13 November 2026: #2255 added a first-party edge, passed the pre-flight and turned a union red on INV-WS-07; the
+/// step costs about 112 s, so a change that touches none of these files does not pay it).
+pub fn layers_touched(changed: &[String]) -> bool {
+    changed.iter().any(|p| {
+        p == "Cargo.toml"
+            || p.ends_with("/Cargo.toml")
+            || p == "Cargo.lock"
+            || p == "schemas/workspace/layers.toml"
+    })
+}
+
+/// `select` with check-layers added, in [`STEPS`] order, when `touched` ([`layers_touched`]); unchanged otherwise, and
+/// `None` (every step) stays `None`.
+pub fn with_layers(select: Option<Vec<&'static str>>, touched: bool) -> Option<Vec<&'static str>> {
+    match select {
+        Some(v) if touched && !v.contains(&"check-layers") => Some(
+            STEPS
+                .iter()
+                .copied()
+                .filter(|s| *s == "check-layers" || v.contains(s))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// The steps one `ci` run executes and their results.
 struct Runner<'a> {
     select: &'a Option<Vec<&'static str>>,
@@ -2218,6 +2246,41 @@ mod tests {
             .filter_map(|t| t.split('"').next())
             .collect();
         assert_eq!(used, STEPS, "run() calls the steps in STEPS order");
+    }
+
+    /// XO ruling (b), 13 November 2026: `--preflight` adds check-layers, in run order, for a change to a crate's or the
+    /// root's Cargo.toml, Cargo.lock or the layer table, and leaves the static set unchanged for any other change.
+    #[test]
+    fn preflight_adds_check_layers_only_for_a_manifest_lockfile_or_layer_table_change() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let pf = selection(&[], true).expect("preflight");
+        assert!(!pf.unwrap().contains(&"check-layers"));
+        for touched in [
+            s(&["tools/nv-stxctl/Cargo.toml", "tools/nv-stxctl/src/main.rs"]),
+            s(&["Cargo.toml"]),
+            s(&["Cargo.lock"]),
+            s(&["schemas/workspace/layers.toml"]),
+        ] {
+            assert!(layers_touched(&touched), "{touched:?}");
+            let got = with_layers(selection(&[], true).expect("preflight"), true).unwrap();
+            assert!(got.contains(&"check-layers"));
+            let order: Vec<&str> = STEPS.iter().copied().filter(|x| got.contains(x)).collect();
+            assert_eq!(got, order, "STEPS order");
+            assert_eq!(got.len(), PREFLIGHT_STEPS.len() + 1);
+        }
+        for untouched in [
+            s(&["crates/nv-stx-telemetry/src/explain.rs"]),
+            s(&[
+                "schemas/workspace/unsafe-allowlist.toml",
+                "docs/Cargo.toml.md",
+            ]),
+            s(&[]),
+        ] {
+            assert!(!layers_touched(&untouched), "{untouched:?}");
+        }
+        let pf = selection(&[], true).expect("preflight");
+        assert_eq!(with_layers(pf.clone(), false), pf);
+        assert_eq!(with_layers(None, true), None);
     }
 
     /// The exact static pre-flight set (XO GO, 10 November 2026: the pilot's eight static steps and the xtask unit

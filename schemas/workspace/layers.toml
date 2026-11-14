@@ -11,6 +11,7 @@ L0  = ["nv-stx-errors", "nv-stx-types",
        "nv-stx-peer-seal",   # SEAM-12 0.8: the sealed PeerCred; confined to nv-stx-net (dependency-policy, CT-WS-72)
        "nv-stx-buffer-seal"]   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
 L1  = ["nv-stx-kernel-clock",   # SEAM-06 OD-LK-25 widened: one read-only adjtimex(2) through libc ([library], so L1, not L0: INV-WS-38); nv-stx-lb and nv-stx-storage only, never a core-only graph (INV-WS-09)
+       "nv-stx-malloc-trim",   # S6.27 (operator decision q116, 13 Nov 2026): one malloc_trim(0) through libc ([library], so L1, not L0: INV-WS-38); nv-stx-storage only, never a core-only graph (INV-WS-09)
        "nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-md5x",   # S6.27 b1 (XO ruling, 12 Nov 2026): the MD5 block function with run-time AVX2/AVX-512 dispatch, std only; nv-stx-lb only
@@ -204,7 +205,7 @@ allowed-literals = [
                    "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
                    "nv-stx-cuobject-rdma"]      # only under the off-by-default feature provider-cuobject-rdma
-"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
+"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-malloc-trim", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
                    "nv-stx-rpc", "nv-stx-mgmt-api", "nv-stx-transport", "nv-stx-metadata", "nv-stx-encoded-store",
                    "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-auth", "nv-stx-identity", "nv-stx-net",
@@ -240,9 +241,10 @@ allowed-literals = [
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
 "nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint",
-                    "audit-spool", "namespace-profile-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
+                    "audit-spool", "namespace-profile-mint", "cluster-session-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
 # nv-stx-storage's other kernel features: recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
 # namespace-profile-mint (KMS slice 2e (ii-a1), SEAM-03 owner nv-stx5's ruling of 13 November 2026): the sealed NamespaceProfileGrant one CP-023-forwarded NamespaceSecurityProfile 0xC0 update writes under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
+# cluster-session-mint (S1.18 cluster session verifier step 3, SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4): the sealed read-only ClusterSessionReadGrant one agent-origin internal.auz.session_resolve dispatch reads 0x29, 0x28 and 0x04 under; granted here ahead of its one enabler, storage's supervisor endpoint (step 4)
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

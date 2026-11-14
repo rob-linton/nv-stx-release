@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nv_stx_object_io::pipeline::export::{StageLineExporter, StageSource};
+use nv_stx_telemetry::explain::{SpanLoss, SpanService};
 use nv_stx_telemetry::stage::RunLabel;
 
 use crate::log::{LineSink, Stderr};
@@ -308,6 +309,17 @@ fn sync_via(tx: &SyncSender<Msg>) {
     }
 }
 
+/// The bed system clock in nanoseconds (this module is a bed build's only): a loss marker's window.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a span loss marker's window is the producer's wall clock, informational like the span lines' start (exec::spans); SEAM-06 TrustedTime is not wired to the spool"
+)]
+fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
 /// The writer thread: one blocking receive, then whatever else is queued (up to [`BATCH_BYTES`]) in one write.
 fn drain<W: Write>(
     rx: Receiver<Msg>,
@@ -317,6 +329,8 @@ fn drain<W: Write>(
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(BATCH_BYTES);
     let mut reported = 0u64;
+    // S2.10 b1: the previous check's time, the start of the next loss marker's window
+    let mut since = unix_ns();
     while let Ok(first) = rx.recv() {
         #[cfg(test)]
         let mut synced = Vec::new();
@@ -349,10 +363,26 @@ fn drain<W: Write>(
             let _ = s.send(());
         }
         let total = dropped.load(Ordering::Relaxed);
+        let now = unix_ns();
         if total > reported {
+            if lines == Lines::Spans {
+                // S2.10 b1 (SEAM-18 §3.14): the loss is a line of the file itself, written here (never queued, so never
+                // dropped), so an explanation of a request in this window reports a `spans_dropped` gap
+                let mut m = SpanLoss {
+                    svc: SpanService::Storage,
+                    first_unix_ns: since,
+                    last_unix_ns: now,
+                    dropped: total - reported,
+                }
+                .line()
+                .into_bytes();
+                m.push(b'\n');
+                sink.write_all(&m)?;
+            }
             lines.gap(total - reported, total);
             reported = total;
         }
+        since = now;
         if !full {
             // only a flush unparks it early; a spurious wake just drains sooner
             std::thread::park_timeout(LINGER);
@@ -608,7 +638,41 @@ mod tests {
         drop(open);
         w.sync();
         let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
-        assert_eq!(text, "held\nline-0\nline-1\n");
+        // S2.10 b1: the four drops are a `span.loss` marker line, written after the batch that saw them and before
+        // the queued lines, so a reader finds the gap in the file itself
+        let got: Vec<&str> = text.lines().collect();
+        assert_eq!(got.len(), 4, "{text}");
+        assert_eq!((got[0], got[2], got[3]), ("held", "line-0", "line-1"));
+        let m: serde_json::Value = serde_json::from_str(got[1]).unwrap();
+        assert_eq!(m["schema"], "nv-stx.span.v1");
+        assert_eq!(m["svc"], "storage");
+        assert_eq!(m["op"], "span.loss");
+        assert_eq!(m["dropped"], 4);
+        assert!(m.get("request_id").is_none());
+    }
+
+    /// S2.10 b1: a log writer's drops stay a `log.gap` warning; no span marker enters a log file.
+    #[test]
+    fn a_log_writer_writes_no_span_marker() {
+        let (entered, inside) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = Gated {
+            entered,
+            gate,
+            out: Arc::clone(&out),
+        };
+        let w = LineWriter::start("nvstx-spool-test", sink, 1, Lines::Log).unwrap();
+        assert_eq!(w.send(b"held\n".to_vec()), Sent::Queued);
+        inside.recv_timeout(Duration::from_secs(10)).unwrap();
+        for _ in 0..3 {
+            let _ = w.send(b"x\n".to_vec());
+        }
+        assert!(w.dropped() > 0);
+        drop(open);
+        w.sync();
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("span.loss"), "{text}");
     }
 
     /// A sink that records the size of every `write` call.

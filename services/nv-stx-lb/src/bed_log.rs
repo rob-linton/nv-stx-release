@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use nv_stx_telemetry::explain::{SpanLoss, SpanService};
+
 use crate::log::{LineSink, Stderr};
 
 /// The `nvstx.log.v1` file in the spool directory.
@@ -257,6 +259,17 @@ fn sync_via(tx: &SyncSender<Msg>) {
     }
 }
 
+/// The bed system clock in nanoseconds (this module is a bed build's only): a loss marker's window.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a span loss marker's window is the producer's wall clock, informational like the span lines' start (bed_spans); SEAM-06 TrustedTime is not wired to the bed spool"
+)]
+fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
 /// The writer thread: one blocking receive, then whatever else is queued (up to [`BATCH_BYTES`]) in one write.
 fn drain<W: Write>(
     rx: &Receiver<Msg>,
@@ -266,6 +279,8 @@ fn drain<W: Write>(
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(BATCH_BYTES);
     let mut reported = 0u64;
+    // S2.10 b1: the previous check's time, the start of the next loss marker's window
+    let mut since = unix_ns();
     while let Ok(first) = rx.recv() {
         #[cfg(test)]
         let mut synced = Vec::new();
@@ -298,10 +313,26 @@ fn drain<W: Write>(
             let _ = s.send(());
         }
         let total = dropped.load(Ordering::Relaxed);
+        let now = unix_ns();
         if total > reported {
+            if lines == Lines::Spans {
+                // S2.10 b1 (SEAM-18 §3.14): the loss is a line of the file itself, written here (never queued, so never
+                // dropped), so an explanation of a request in this window reports a `spans_dropped` gap
+                let mut m = SpanLoss {
+                    svc: SpanService::Lb,
+                    first_unix_ns: since,
+                    last_unix_ns: now,
+                    dropped: total.saturating_sub(reported),
+                }
+                .line()
+                .into_bytes();
+                m.push(b'\n');
+                sink.write_all(&m)?;
+            }
             lines.gap(total.saturating_sub(reported), total);
             reported = total;
         }
+        since = now;
         if !full {
             // only a flush unparks it early; a spurious wake just drains sooner
             std::thread::park_timeout(LINGER);
