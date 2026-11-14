@@ -239,7 +239,9 @@ impl MemTxn<'_> {
                     owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
                     owner_namespace: owner(self.scope.namespace_id().map(|n| *n.as_bytes())),
                     record_revision: 0,
-                    required_caps: Vec::new(),
+                    // as CP-019's writer (record_value.rs): the body's own capabilities (a binding with settings
+                    // names md.binding-settings)
+                    required_caps: v.required_caps(),
                     ext: Vec::new(),
                 };
                 Some((header, body))

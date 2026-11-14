@@ -7,7 +7,10 @@
 //!    body is the route's JSON (`PluginBindingCreate`, unknown members refused), every subscription passes R22's rules
 //!    and names each hook once (`MGT_FIELD_INVALID`, 422);
 //! 2. a staged release on this node (`[dev_gate] release_digest`): none is `EXT_PROVIDER_MISSING` (503), so no binding
-//!    is ever created that this build cannot enforce (SEAM-16 INV-EXT-18);
+//!    is ever created that this build cannot enforce (SEAM-16 INV-EXT-18); then (slice 2) the body's `settings` against
+//!    the staged release's descriptor ([`super::descriptor::binding_settings`], `MGT_FIELD_INVALID` or
+//!    `MGT_FIELD_NOT_INTEGER`, 422), giving the canonical settings and the schema digest CP-019 checks against the
+//!    installation's;
 //! 3. this process's audit boot epoch, then the dispatch's deadline on the kernel clock and the live namespace view for
 //!    the kernel's `BucketBindingGrant` (unknown namespace or another tenant's: `ERR_CONCEALED_NOT_FOUND`);
 //! 4. `nv_stx_cp_019_tikv_metadata::plugin_binding::create_binding` under `MetadataScope::for_binding_admin`: the owner
@@ -37,6 +40,9 @@ struct CreateBody {
     installation_id: String,
     release_digest: String,
     subscriptions: Vec<SubscriptionBody>,
+    /// (slice 2) the binding's `bucket_binding` settings, checked against the staged release's descriptor.
+    #[serde(default)]
+    settings: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -51,7 +57,7 @@ struct SubscriptionBody {
 }
 
 /// A checked create request: nothing granted, read or written yet.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) struct CreateInput {
     pub(super) scope: nv_stx_types::NamespaceScope,
     pub(super) bucket: BucketId,
@@ -60,6 +66,9 @@ pub(super) struct CreateInput {
     pub(super) release_digest: [u8; 32],
     /// Strictly increasing by hook code, each passing R22.
     pub(super) subscriptions: Vec<Subscription>,
+    /// (slice 2) The sent settings, not yet checked: [`super::descriptor::binding_settings`] checks them once the
+    /// staged release is known.
+    pub(super) settings: Option<serde_json::Value>,
 }
 
 /// The `[tenant, namespace, bucket]` a request's `target_chain` names, or `None` for any other chain.
@@ -149,6 +158,7 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
         installation,
         release_digest,
         subscriptions,
+        settings: body.settings,
     })
 }
 
@@ -348,6 +358,14 @@ impl super::ProductHandler {
         let Some(staged) = self.staged_release else {
             return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id);
         };
+        // (slice 2) SEAM-17 §3.16.6 step 7: the settings against the staged release's descriptor, before any read
+        let (schema_digest, settings) = match super::descriptor::binding_settings(
+            self.staged_descriptor.as_deref(),
+            input.settings,
+        ) {
+            Ok(s) => s,
+            Err(code) => return refuse(code, id),
+        };
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
         };
@@ -427,7 +445,8 @@ impl super::ProductHandler {
             installation: input.installation,
             release_digest: input.release_digest,
             subscriptions: input.subscriptions,
-            settings: None,
+            settings,
+            schema_digest,
         };
         let idem = nv_stx_cp_019_tikv_metadata::plugin_binding::CreateIdempotency {
             actor: input.caller.principal,

@@ -79,6 +79,9 @@ pub struct BindingCreate {
     pub subscriptions: Vec<Subscription>,
     /// The binding's validated settings (canonical JSON, field 32), or `None` for a configless binding.
     pub settings: Option<Vec<u8>>,
+    /// The schema digest `settings` were validated against (S2.7 task 3 slice 2); must equal the installation's, so a
+    /// binding never stores values checked against another schema than the one it pins.
+    pub schema_digest: [u8; 32],
 }
 
 /// The route's idempotency binding as the agent filled it (SEAM-17 §3.2.1 fields 4 and 9): never the key itself.
@@ -265,6 +268,7 @@ where
     // schema, and every subscribed hook one it allows
     let pins = install.pinnable()
         && install.release() == Some(req.release_digest)
+        && install.schema_digest.as_slice() == req.schema_digest.as_slice()
         && !req.subscriptions.is_empty()
         && req
             .subscriptions

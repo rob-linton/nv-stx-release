@@ -2182,7 +2182,22 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
         binding_generation: None,
         receipt_reuse_ms: None,
         output_grant: grant.map(str::to_owned),
+        descriptor: None,
     };
+    // (S2.7 task 3 slice 2) the descriptor path: absent is configless, absolute is kept, relative is refused
+    assert_eq!(
+        super::dev_gate_descriptor(Some(&gate(None))).ok(),
+        Some(None)
+    );
+    let at = |p: &str| DevGateValues {
+        descriptor: Some(p.to_owned()),
+        ..gate(None)
+    };
+    assert_eq!(
+        super::dev_gate_descriptor(Some(&at("/srv/descriptor.json"))).ok(),
+        Some(Some(std::path::PathBuf::from("/srv/descriptor.json")))
+    );
+    assert!(super::dev_gate_descriptor(Some(&at("descriptor.json"))).is_err());
     let id = "000000000000000000000000000000d8";
     let g = super::output_grant(Some(&gate(Some(id))))
         .expect("valid")

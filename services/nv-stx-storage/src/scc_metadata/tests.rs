@@ -1233,6 +1233,14 @@ fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
     let hooks: Vec<u32> = i.subscriptions.iter().map(|s| s.hook).collect();
     assert_eq!(hooks, [1, 8]);
     assert!(i.subscriptions[0].required && i.subscriptions[0].deadline_ms == 500);
+    assert_eq!(i.settings, None);
+    // (slice 2) settings are carried as sent, checked later against the staged descriptor
+    let with = binding_body(subs).replace(
+        r#""subscriptions""#,
+        r#""settings":{"mode":"observe"},"subscriptions""#,
+    );
+    let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
+    assert_eq!(i.settings, Some(serde_json::json!({"mode": "observe"})));
 }
 
 /// S2.7 task 3 slice 1, DENY: a two-entry chain and a missing field 4 are malformed; an If-Match is 412; each body

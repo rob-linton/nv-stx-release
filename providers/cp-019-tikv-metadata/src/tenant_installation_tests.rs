@@ -122,6 +122,7 @@ fn req(install: [u8; 16]) -> InstallationCreate {
         install: InstallationId::from_bytes(install).unwrap(),
         release_digest: RELEASE,
         allowed_hooks: vec![1, 8],
+        schema_digest: [0; 32],
     }
 }
 
@@ -202,7 +203,12 @@ fn installation(
 fn s27_a_tenant_root_creates_one_installation_with_its_t2_event_and_record() {
     let mem = store();
     let s = iscope(TA, ROOT_A);
-    let c = run(&mem, &s, &req(INSTALL), &idem(ROOT_A, 7, 0xD7), true).unwrap();
+    // (slice 2) a release with a settings schema: the installation pins its descriptor's digest as given
+    let r = InstallationCreate {
+        schema_digest: [0x5D; 32],
+        ..req(INSTALL)
+    };
+    let c = run(&mem, &s, &r, &idem(ROOT_A, 7, 0xD7), true).unwrap();
     assert!(!c.replayed);
     assert_eq!(c.install.as_bytes(), &INSTALL);
     assert_eq!(
@@ -221,7 +227,7 @@ fn s27_a_tenant_root_creates_one_installation_with_its_t2_event_and_record() {
     );
     assert_eq!(
         (i.release_digest.as_slice(), i.schema_digest.as_slice()),
-        (&RELEASE[..], &[0u8; 32][..])
+        (&RELEASE[..], &[0x5Du8; 32][..])
     );
     assert_eq!(i.allowed_hooks, vec![1, 8]);
     let head = mem
