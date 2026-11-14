@@ -115,8 +115,8 @@ use crate::exec::audit_sealer::AuditSealer;
 use crate::exec::bed_authority::ExecReads;
 use crate::exec::derived::{DerivedSink, ExtensionRef, LineageBinding, bed_now_ms};
 use crate::exec::reclaim::Reclaimer;
-use crate::meta_serve::search_cp018_tests as fx;
 use crate::meta_serve::SharedAuthority;
+use crate::meta_serve::search_cp018_tests as fx;
 use crate::pools::Host as _;
 
 /// The source the DENY half names: `secret/`, where `photos`' policy denies `READER` `s3:GetObject`.
