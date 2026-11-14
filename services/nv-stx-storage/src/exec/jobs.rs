@@ -5,7 +5,8 @@
 //! - [`Jobs::claim`]: the leaderless conditional claim (OD-EXT-13 default (a)): a `queued` job, a `retryable` one that
 //!   is due, or a leased one whose lease ended more than [`SKEW_MS`] ago (takeover) becomes `leased` to this holder,
 //!   with `fence + 1`, one more attempt and a lease of [`LEASE_MS`]. A live lease held by anyone refuses the claim;
-//! - [`Jobs::heartbeat`] (the worker accepted the invocation: `leased` to `running`), [`Jobs::checkpoint`] (the
+//! - [`Jobs::heartbeat`] (the worker accepted the invocation: `leased` to `running`; slice 5: a running job's lease is
+//!   written at most once per [`RENEW_MIN_MS`], a sooner heartbeat is checked on a read only), [`Jobs::checkpoint`] (the
 //!   holder's progress, at most 4 KiB) and [`Jobs::finish`] (`succeeded`, or `retryable` and due again) each act only
 //!   under the lease they name: the same holder, the same fence, and a lease that has not expired. Anything else is a
 //!   resumed job whose lease is gone, refused explicitly and with nothing written (SEAM-16 §3.18.1, MVP §6 L405).
@@ -20,7 +21,7 @@
 //! #2109, 12 November 2026). SEAM-16 §6.1's `EXT_LEASE_FENCED` is the plugin-facing code, mapped where a refusal leaves
 //! storage for a worker or an extension publication (the committed feed's job port, the derived output's job check).
 use nv_stx_errors::backoff::EXT_JOB;
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{NvStxError, adm, err, md};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, JobIdempotencyKey, JobKey, JobQueueIndexKey, MAX_JOB_QUEUE_READ, MarkerPut,
@@ -40,6 +41,16 @@ use crate::stamp::StampClock;
 pub(crate) const LEASE_MS: u64 = 60_000;
 /// SEAM-16 §3.18.2: a lapsed lease is taken over only 5 s after it ended (clock skew allowance).
 pub(crate) const SKEW_MS: u64 = 5_000;
+/// S3.4 slice 5 (XO Q3: a hostile heartbeat flood stays bounded): a running job's lease is written again at most once
+/// per 5 s. A heartbeat sooner than that is checked on a read of the durable record and writes nothing; the worker's
+/// 15 s cadence (`HEARTBEAT_INTERVAL`) always renews. [DESIGN] interim value, well inside [`LEASE_MS`].
+pub(crate) const RENEW_MIN_MS: u64 = 5_000;
+/// S3.4 slice 5b (the checkpoint bound, 5a's review M1): a lease's checkpoint is written at most once per second. A
+/// sooner one is refused `ADM_RATE_LIMITED` (`overloaded`, retry `backoff`) with nothing written, never answered as
+/// written. [DESIGN] interim value.
+pub(crate) const CHECKPOINT_MIN_MS: u64 = 1_000;
+/// The rate counter's size past which entries older than a lease are dropped (bounded memory under many jobs).
+const CHECKPOINTED_PRUNE_AT: usize = 4_096;
 /// The PublicationMarker key of a job step's commit.
 const MARKER_KEY: &[u8] = b"ext-job";
 
@@ -114,6 +125,9 @@ pub(crate) enum Finish {
 pub(crate) struct Jobs {
     holder: [u8; 16],
     now_ms: JobClock,
+    /// Slice 5b (the checkpoint bound): `job -> (fence, ms)` of the last checkpoint this coordinator wrote for a lease.
+    /// A rate counter only: every lease refusal still comes from the durable record.
+    checkpointed: std::sync::Mutex<std::collections::HashMap<JobId, (u64, u64)>>,
     /// Every job this coordinator enqueued, in order (tests read the records through them).
     #[cfg(test)]
     pub(crate) enqueued: std::sync::Mutex<Vec<JobId>>,
@@ -152,6 +166,7 @@ impl Jobs {
         Self {
             holder,
             now_ms,
+            checkpointed: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             enqueued: std::sync::Mutex::new(Vec::new()),
         }
@@ -305,6 +320,11 @@ impl Jobs {
     }
 
     /// The holder is working under `lease`: the job is `running` and its lease runs [`LEASE_MS`] from now.
+    ///
+    /// Slice 5 (XO Q3): a running job renewed less than [`RENEW_MIN_MS`] ago is not written again. The heartbeat is
+    /// checked on a read of the durable record (holder, fence, expiry, state and binding generation, as on every
+    /// step), so a fenced worker is still refused, and a worker heartbeating in a tight loop costs reads only: at most
+    /// one write per job per [`RENEW_MIN_MS`].
     pub(crate) async fn heartbeat<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -313,6 +333,14 @@ impl Jobs {
         lease: &Lease,
     ) -> Result<(), NvStxError> {
         let holder = self.holder;
+        if let Some(b) = self.read(md, scope, lease.job).await? {
+            let now = self.now()?;
+            let renewed_recently =
+                b.lease_expires_ms.saturating_sub(now) > LEASE_MS.saturating_sub(RENEW_MIN_MS);
+            if b.job_state() == Some(JobState::Running) && renewed_recently {
+                return held(&b, &holder, lease, now);
+            }
+        }
         self.step(md, scope, bucket, lease.job, |b, now| {
             held(b, &holder, lease, now)?;
             b.state = u32::from(JobState::Running.code());
@@ -323,7 +351,9 @@ impl Jobs {
         .map(|_| ())
     }
 
-    /// Records `progress` (at most 4 KiB) as the job's checkpoint, under `lease`.
+    /// Records `progress` (at most 4 KiB) as the job's checkpoint, under `lease`: the coordinator's own write (the
+    /// feed records the observer's answer here, once per settle). A worker's checkpoint goes through
+    /// [`Self::worker_checkpoint`].
     pub(crate) async fn checkpoint<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -346,6 +376,50 @@ impl Jobs {
         })
         .await
         .map(|_| ())
+    }
+
+    /// A worker's checkpoint (host method 0x0008), slice 5b (a hostile checkpoint flood stays bounded): the lease is
+    /// checked first on a read of the durable record (a fenced worker is refused as fenced, with no lock taken), then a
+    /// lease's worker checkpoint is written at most once per [`CHECKPOINT_MIN_MS`]; a sooner one is refused
+    /// `ADM_RATE_LIMITED` with nothing written. The coordinator's own [`Self::checkpoint`] is not counted.
+    pub(crate) async fn worker_checkpoint<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        lease: &Lease,
+        progress: &[u8],
+    ) -> Result<(), NvStxError> {
+        if progress.len() > MAX_JOB_PROGRESS_LEN {
+            return Err(internal("a checkpoint exceeds 4 KiB"));
+        }
+        let holder = self.holder;
+        if let Some(b) = self.read(md, scope, lease.job).await? {
+            held(&b, &holder, lease, self.now()?)?;
+        }
+        let now = self.now()?;
+        let last = self
+            .checkpointed
+            .lock()
+            .map_err(|_| internal("the checkpoint rate counter is poisoned"))?
+            .get(&lease.job)
+            .copied();
+        if let Some((fence, at)) = last
+            && fence == lease.fence
+            && now.saturating_sub(at) < CHECKPOINT_MIN_MS
+        {
+            tracing::warn!(job = %lease.job.to_text(), fence, "ext.job: checkpoint refused, rate limited");
+            return Err(NvStxError::builder(adm::ADM_RATE_LIMITED).build());
+        }
+        self.checkpoint(md, scope, bucket, lease, progress).await?;
+        // written: never answer it as failed (a poisoned counter only skips the bookkeeping)
+        if let Ok(mut m) = self.checkpointed.lock() {
+            if m.len() >= CHECKPOINTED_PRUNE_AT {
+                m.retain(|_, (_, at)| now.saturating_sub(*at) < LEASE_MS);
+            }
+            m.insert(lease.job, (lease.fence, now));
+        }
+        Ok(())
     }
 
     /// Ends the attempt under `lease` with `how` (off the queue unless it is retried):
