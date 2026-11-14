@@ -1082,6 +1082,7 @@ mod start_order {
                 store,
                 at_now,
                 account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
             ))
     }
@@ -1241,7 +1242,14 @@ mod start_order {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(product_prestart(cfg, store, at_now, lb_account, agent))
+            .block_on(product_prestart(
+                cfg,
+                store,
+                at_now,
+                lb_account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
+                agent,
+            ))
     }
 
     /// WP-D3-17 L2, the XO's condition (a provisioned `admission_result` bypasses the agent's revocation-checked renewal,
@@ -1388,6 +1396,7 @@ mod start_order {
                 store,
                 at_now,
                 lb_account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
             ));
         // the agent counts an exchange just after its answer is written: give its thread a bounded moment

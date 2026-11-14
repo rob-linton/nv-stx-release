@@ -290,8 +290,8 @@ impl SupervisorScc {
     }
 }
 
-/// [`SccTransport`] over the dialled supervisor socket.
-struct Dialled(nv_stx_net::bind::UnixSeqpacketConn);
+/// [`SccTransport`] over the dialled supervisor socket (also the cluster session verifier's, `super::cluster_session`).
+pub(crate) struct Dialled(pub(crate) nv_stx_net::bind::UnixSeqpacketConn);
 
 impl SccTransport for Dialled {
     fn send(&mut self, packet: &[u8]) -> std::io::Result<()> {
