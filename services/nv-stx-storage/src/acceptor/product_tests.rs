@@ -624,7 +624,7 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
     assert_eq!(
         mem.rows.lock().unwrap().len(),
         P6_CLAIM_ROWS,
-        "the latch row and T1's three tenant rows (P9 9b-3)"
+        "the latch row, T1's three tenant rows (P9 9b-3) and the realm row (9b-3b)"
     );
     let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
@@ -666,9 +666,10 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
 }
 
 /// What a fresh bed's claim writes: the 0x2B latch and T1's three tenant rows, 0x01 TenantRecord, 0x02
-/// TenantNameIndex and the 0x04 root PrincipalRecord (P9 9b-3, `first_tenant::write_tenant_rows`).
+/// TenantNameIndex and the 0x04 root PrincipalRecord (P9 9b-3, `first_tenant::write_tenant_rows`), and (P9 9b-3b) the
+/// first ProductRealm 0x03.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
-const P6_CLAIM_ROWS: usize = 4;
+const P6_CLAIM_ROWS: usize = 5;
 
 /// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
 /// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
