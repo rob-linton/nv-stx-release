@@ -61,7 +61,8 @@ pub struct NodeWindow {
     /// q79 C10 (XO must-fix, 14 November 2026): what the writing node's build advertises, as bits; 0 (absent) for a
     /// row from an older build. Bit [`NODE_WINDOW_UPLOAD_BARRIER`]: the node's CP-017 waits on other nodes' windows
     /// before an upload-level retire (q79 C8d). An advertisement only: a reader acts on the bits it knows and grants
-    /// nothing for a bit it does not, so an unknown bit is not refused.
+    /// nothing for a bit it does not, so an unknown bit is not refused. Bit [`NODE_WINDOW_DEPARTED`] states the
+    /// writer's planned leave (S6.23); a reader that does not know it treats the row as any other.
     #[prost(uint32, tag = "7")]
     pub features: u32,
 }
@@ -69,6 +70,12 @@ pub struct NodeWindow {
 /// [`NodeWindow::features`] bit 0: the writing node's CP-017 holds an upload-level retire while another node's window
 /// lists the bucket (q79 C8d). A multi-node one-sync Complete needs it on every holder's row (q79 C10).
 pub const NODE_WINDOW_UPLOAD_BARRIER: u32 = 1 << 0;
+
+/// [`NodeWindow::features`] bit 1 (S6.23 planned leave): the writing process stopped cleanly. It lists no bucket (a
+/// body rule) and serves no read from its window cache any more, so a writer's listing handshake need not wait for its
+/// `seen`. Its next process rewrites the row without the bit before it serves cache reads again. A reader that does not
+/// know the bit waits on the row as before (it never grants anything by ignoring it).
+pub const NODE_WINDOW_DEPARTED: u32 = 1 << 1;
 
 impl Body for NodeWindow {
     const SCHEMA_ID: u16 = NODE_WINDOW_SCHEMA_ID;
@@ -86,6 +93,10 @@ impl Body for NodeWindow {
         }
         if self.seen > self.s {
             return Err(bad("seen above s"));
+        }
+        // SEAM-03 INV-MD-38: a departed row may be skipped by a writer's handshake only because it holds no bucket
+        if self.features & NODE_WINDOW_DEPARTED != 0 && !self.buckets.is_empty() {
+            return Err(bad("a departed row lists buckets"));
         }
         if self.buckets.len() > MAX_WINDOW_BUCKETS {
             return Err(bad("more than 256 pending buckets"));
@@ -187,6 +198,12 @@ mod tests {
         assert!(encode_body(&never).is_ok());
         let mut seen_ahead = ok.clone();
         seen_ahead.seen = seen_ahead.s + 1;
+        // S6.23: a departed row with no bucket is valid, with or without the barrier bit
+        let mut departed = row(&[]);
+        departed.features = NODE_WINDOW_DEPARTED | NODE_WINDOW_UPLOAD_BARRIER;
+        assert!(encode_body(&departed).is_ok());
+        let mut departed_listing = ok.clone();
+        departed_listing.features = NODE_WINDOW_DEPARTED;
         // DENY: each rule broken once
         let mut over = max.clone();
         over.buckets.push(vec![0xFF; 16]);
@@ -218,6 +235,7 @@ mod tests {
             zero_bucket,
             short_bucket,
             seen_ahead,
+            departed_listing,
             row(&[2, 1]),
             row(&[1, 1]),
         ] {
