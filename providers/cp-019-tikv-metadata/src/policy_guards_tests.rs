@@ -1,8 +1,8 @@
 //! (S3.5 key-on item 7) `check_policy_guards`, the commit's `Guard::PolicyGuards` re-check, over an in-memory snapshot
 //! of real encoded records. For each accepted kind (NsPolicy, BucketPolicy, PrincipalMirror): ALLOW at the bound
-//! generation, DENY when it moved or its record is absent. Also: a key of another namespace is `MD_SCOPE_VIOLATION`, a
-//! set holding a Folder, Credential or TenantMirror key is `ERR_FEATURE_DISABLED` before any read, and a digest that is
-//! not the pairs' is `ERR_INTERNAL`. The digest oracle is SEAM-14 §3.12's text (SHA-256 over the set's DM-CBE bytes,
+//! generation, DENY when it moved or its record is absent. Also: a key of another namespace reads nothing and refuses
+//! as a moved guard (`AUZ_POLICY_CHANGED`), a set holding a Folder, Credential or TenantMirror key is
+//! `ERR_FEATURE_DISABLED` before any read, and a digest that is not the pairs' is `ERR_INTERNAL`. The digest oracle is SEAM-14 §3.12's text (SHA-256 over the set's DM-CBE bytes,
 //! first 16 bytes), computed here with aws-lc-rs directly, not with the function the check calls.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -243,8 +243,9 @@ fn a_moved_generation_of_each_kind_refuses_policy_changed() {
     );
 }
 
-/// DENY per kind: an absent record refuses. A caller-named bucket or principal with no record in the namespace is
-/// outside the scope (`MD_SCOPE_VIOLATION`); an absent NsPolicy stripe is malformed state, as the lb answers it.
+/// DENY per kind: an absent record refuses. A caller-named bucket or principal with no record in the namespace is a
+/// moved guard (`AUZ_POLICY_CHANGED`, as the lb answers it, OD-MD-32; #2342 M1); an absent NsPolicy stripe is
+/// malformed state, as the lb answers it.
 #[test]
 fn an_absent_record_of_each_kind_refuses() {
     let mut m = seeded();
@@ -262,11 +263,11 @@ fn an_absent_record_of_each_kind_refuses() {
     );
     assert_eq!(
         check(&mut m, NS_A, vec![ns0(4), unknown_bucket]),
-        Err(md::MD_SCOPE_VIOLATION)
+        Err(auz::AUZ_POLICY_CHANGED)
     );
     assert_eq!(
         check(&mut m, NS_A, vec![ns0(4), unknown_principal]),
-        Err(md::MD_SCOPE_VIOLATION)
+        Err(auz::AUZ_POLICY_CHANGED)
     );
     let stripe3 = PolicyStripeKey {
         scope: StripeScope::Namespace,
@@ -299,10 +300,10 @@ fn an_absent_record_of_each_kind_refuses() {
 }
 
 /// INV-MD-02: keys are built under the commit's own namespace, so a set naming another namespace's bucket or mirror
-/// (B's records under A, A's under B) reads no record and is `MD_SCOPE_VIOLATION`; the same set under its own
-/// namespace commits.
+/// (B's records under A, A's under B) reaches nothing outside the scope, reads no record and refuses as a moved guard
+/// (`AUZ_POLICY_CHANGED`, #2342 M1); the same set under its own namespace commits.
 #[test]
-fn a_key_of_another_namespace_is_a_scope_violation() {
+fn a_key_of_another_namespace_reads_nothing_and_refuses() {
     let mut m = seeded();
     let other = |n| {
         (
@@ -326,19 +327,19 @@ fn a_key_of_another_namespace_is_a_scope_violation() {
     );
     assert_eq!(
         check(&mut m, NS_A, vec![ns0(4), other(3)]),
-        Err(md::MD_SCOPE_VIOLATION)
+        Err(auz::AUZ_POLICY_CHANGED)
     );
     assert_eq!(
         check(&mut m, NS_A, vec![ns0(4), stranger(2)]),
-        Err(md::MD_SCOPE_VIOLATION)
+        Err(auz::AUZ_POLICY_CHANGED)
     );
     assert_eq!(
         check(&mut m, NS_B, vec![ns0(6), photos(7)]),
-        Err(md::MD_SCOPE_VIOLATION)
+        Err(auz::AUZ_POLICY_CHANGED)
     );
     assert_eq!(
         check(&mut m, NS_B, vec![ns0(6), owner(9)]),
-        Err(md::MD_SCOPE_VIOLATION)
+        Err(auz::AUZ_POLICY_CHANGED)
     );
 }
 

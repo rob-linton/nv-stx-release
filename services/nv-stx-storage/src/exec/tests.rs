@@ -5798,8 +5798,9 @@ mod put_lock {
 /// `[dev_gate] lineage` key built (`None` unless the key is on: the unit half,
 /// `derived::tests::s35_tripwire_storage_jobs_lineage_is_none_unless_the_key_is_on`). This scans storage's non-test
 /// sources whatever the features and fails on a second `fn lineage(` anywhere, an override whose body is not the
-/// key-built field, a second `PublishJob` impl, a record built other than through the one keyed `lineage_of` call, or
-/// the key read anywhere but the sink's wiring.
+/// key-built field, a second `PublishJob` impl, a record built other than through the one keyed `lineage_of` call, the
+/// key read anywhere but the sink's wiring, or (pre-key item 3) any mention of `DerivedArtifactKey` or `lineage_ref`,
+/// which would be a direct write of the 0x17 row or field 24 past `PublishJob::lineage()`.
 #[test]
 fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -5827,6 +5828,7 @@ fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
     let mut overrides = Vec::new();
     let mut builders = Vec::new();
     let mut key_reads = Vec::new();
+    let mut direct_writes = Vec::new();
     for (name, src) in &files {
         for (at, _) in src.match_indices("fn lineage(") {
             overrides.push((name.clone(), at));
@@ -5845,6 +5847,13 @@ fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
         if src.contains(".dev_gate_lineage") {
             key_reads.push(name.clone());
         }
+        // (S3.5 pre-key item 3, #2314 review M1) storage never names the lineage record's key or field 24 itself: the
+        // 0x17 row and `lineage_ref` are written only by object-io's publication, from `PublishJob::lineage()`
+        for direct in ["DerivedArtifactKey", "lineage_ref"] {
+            if src.contains(direct) {
+                direct_writes.push(format!("{name}: {direct}"));
+            }
+        }
         for line in src.lines() {
             let l = line.trim_start();
             if l.starts_with("impl") && l.contains("PublishJob for ") {
@@ -5852,6 +5861,10 @@ fn s35_tripwire_the_only_lineage_writer_is_the_keyed_derived_job() {
             }
         }
     }
+    assert!(
+        direct_writes.is_empty(),
+        "storage names the lineage key or field directly: {direct_writes:?}"
+    );
     assert_eq!(impls.len(), 1, "storage's PublishJob impls: {impls:?}");
     assert!(impls[0].contains("PublishJob for StorageJob"), "{impls:?}");
     // exactly one `fn lineage(` in storage, StorageJob's in exec/derived.rs

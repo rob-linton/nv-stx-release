@@ -13,7 +13,9 @@
 //! - A moved generation (or, as for the lb, a stored NsPolicy stripe that disagrees with stripe 0, `MD_VALUE_MALFORMED`)
 //!   refuses: `AUZ_POLICY_CHANGED`, the code `ResolveRead`'s context check answers for a moved guard (OD-MD-32).
 //! - A caller-named key with no record in the transaction's namespace (a bucket or principal of another namespace,
-//!   deleted or invented: the scoped read sees none, INV-MD-02) is `MD_SCOPE_VIOLATION`.
+//!   deleted or invented) is read under this scope only (INV-MD-02), so nothing outside it is reached; it refuses as a
+//!   moved guard, `AUZ_POLICY_CHANGED`, as the lb answers a guard naming no record (OD-MD-32; the SEAM-03 co-owner's
+//!   ruling on #2342 M1). `MD_SCOPE_VIOLATION` stays for a read the scoped gate itself refuses (a scan, another family).
 //! - `expected_digest`: SEAM-03 §3.8 types it (`[u8; 16]`) without defining it, so it is taken as SEAM-14 §3.12's
 //!   `guard_digest` (the first 16 bytes of SHA-256 over the set's DM-CBE bytes, `nv_stx_auth::capability`), recomputed
 //!   here over the pairs as read, never the caller's copy; a mismatch is `ERR_INTERNAL` (the caller bound a digest of
@@ -23,7 +25,7 @@
 
 use core::num::NonZeroU64;
 
-use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_errors::{NvStxError, auz, err};
 use nv_stx_metadata::authority::MdError;
 use nv_stx_types::{NamespaceScope, PolicyGuardKey, PolicyGuardSet};
 
@@ -79,13 +81,15 @@ pub(crate) async fn check_policy_guards<P: PolicySnapshot>(
             );
             return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
         }
-        // SEAM-03 INV-MD-02: a key naming no record of this namespace is outside the transaction's scope
+        // SEAM-03 OD-MD-32: a guard naming no record of this namespace (a deleted mirror or bucket policy, or another
+        // namespace's id, read under this scope so nothing outside it was reached) is a moved guard, as the lb answers
+        // it: refused, retried, and the redelivery re-decides (SEAM-03 co-owner's ruling on #2342 M1)
         GuardsRead::Unknown => {
             tracing::warn!(
-                code = "MD_SCOPE_VIOLATION",
+                code = "AUZ_POLICY_CHANGED",
                 "cp-019: a publication's policy guard names no record of its namespace; refused, nothing committed"
             );
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+            return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
         }
     }
     let read =

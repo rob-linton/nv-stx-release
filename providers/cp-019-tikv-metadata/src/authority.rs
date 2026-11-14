@@ -31,8 +31,8 @@
 //!   locked in this transaction (`get_for_update`, so a concurrent bump conflicts), through the one guard read and
 //!   comparison the lb's re-checks use (`lb_adapter::exec_reads::read_guard_set`, `lb_adapter::compare_guards`), with no
 //!   stand-ins. A moved generation is `AUZ_POLICY_CHANGED` (the lb's `ResolveRead` code, OD-MD-32); a caller-named key
-//!   with no record in this namespace (a bucket or principal of another namespace, deleted or invented) is
-//!   `MD_SCOPE_VIOLATION`; `expected_digest` must equal the SEAM-14 §3.12 digest (`nv_stx_auth::capability::
+//!   with no record in this namespace (a bucket or principal of another namespace, deleted or invented) reaches
+//!   nothing outside the scope and is `AUZ_POLICY_CHANGED` too, as the lb answers it; `expected_digest` must equal the SEAM-14 §3.12 digest (`nv_stx_auth::capability::
 //!   guard_digest`) of the pairs as read, else `ERR_INTERNAL`. A set holding any other kind (`Folder`, `Credential`,
 //!   the tenant, system and administrative mirrors) is refused whole with `ERR_FEATURE_DISABLED`. Every refusal comes
 //!   before the commit, with nothing written.
