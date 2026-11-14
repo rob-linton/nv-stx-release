@@ -28,8 +28,8 @@ use std::collections::HashMap;
 
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
-    CON_DEV_SESSION_OPERATION, CON_STORE_RECOVERED, KindName, MGT_CREDENTIAL_ROTATED,
-    MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
+    CON_DEV_SESSION_FAULT, CON_DEV_SESSION_OPERATION, CON_STORE_RECOVERED, KindName,
+    MGT_CREDENTIAL_ROTATED, MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
     MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED, TEL_AUDIT_REFUSAL_CEILING_REACHED,
 };
 use nv_stx_telemetry::audit::proto::{
@@ -273,12 +273,17 @@ pub(crate) const ACTION_DEV_RUNS_CANCEL: u32 = 72;
 pub(crate) const ACTION_DEV_SESSIONS_RESET: u32 = 89;
 /// SEAM-17 audit code 90, `dev.sessions.reseed`: a session's workspace reseed recorded (as 89).
 pub(crate) const ACTION_DEV_SESSIONS_RESEED: u32 = 90;
+/// SEAM-17 audit code 91, `dev.sessions.faults.create`: a PDK fault arm relayed to the card (S2.13 WP-D1-13; the
+/// code's register row is owed to the daily docs PR).
+pub(crate) const ACTION_DEV_FAULTS_CREATE: u32 = 91;
+/// SEAM-17 audit code 92, `dev.sessions.faults.remove`: a PDK fault disarm relayed to the card (as 91).
+pub(crate) const ACTION_DEV_FAULTS_REMOVE: u32 = 92;
 
 /// Every console audit code with the operation it names (SEAM-17 §3.2: a code names one operation, so a code the
 /// card's route registry also holds must name the same operation there). Names from §3.2's register or the owner's
 /// rulings; 25, 28, 29, 34 and 36 carry the console's own names until §3.2 lists them (owed docs rows).
 #[cfg(test)]
-pub(crate) fn action_operations() -> [(u32, &'static str); 36] {
+pub(crate) fn action_operations() -> [(u32, &'static str); 38] {
     use super::{cache_evict, groups, sources, trust};
     [
         (ACTION_SESSION_CREATE, "auth.sessions.create"),
@@ -349,6 +354,8 @@ pub(crate) fn action_operations() -> [(u32, &'static str); 36] {
         (ACTION_DEV_RUNS_CANCEL, "dev.sessions.runs.cancel"),
         (ACTION_DEV_SESSIONS_RESET, "dev.sessions.reset"),
         (ACTION_DEV_SESSIONS_RESEED, "dev.sessions.reseed"),
+        (ACTION_DEV_FAULTS_CREATE, "dev.sessions.faults.create"),
+        (ACTION_DEV_FAULTS_REMOVE, "dev.sessions.faults.remove"),
         (
             trust::AUDIT_TRUST_CHANGED_ACTION.into(),
             "console.trust.update",
@@ -725,6 +732,37 @@ pub(crate) fn dev_operation(
                 digest: digest.map(|d| d.to_vec()).unwrap_or_default(),
             },
         )),
+    }
+}
+
+/// The `con.dev_session.fault` draft (S2.13 WP-D1-13, condition (4)) of development session `ds` by `who`: op 1 an arm
+/// relayed to the card (`action` 91), op 2 a disarm (92), the fault's `seq`, its failpoint name and the target card.
+/// Never the action, trigger or any payload. Written in the batch that records the request, before the relay.
+pub(crate) fn dev_fault(
+    who: Who,
+    ds: [u8; 16],
+    op: u32,
+    seq: u32,
+    failpoint: &str,
+    node: [u8; 16],
+) -> Draft {
+    Draft {
+        kind: CON_DEV_SESSION_FAULT,
+        action: if op == 1 {
+            ACTION_DEV_FAULTS_CREATE
+        } else {
+            ACTION_DEV_FAULTS_REMOVE
+        },
+        who,
+        what: What::DevSession(ds),
+        refused: None,
+        details: Some(Details::ConDevSessionFault(proto::ConDevSessionFault {
+            session_id: ds.to_vec(),
+            op,
+            seq: u64::from(seq),
+            failpoint: failpoint.to_owned(),
+            node_id: node.to_vec(),
+        })),
     }
 }
 

@@ -13,7 +13,9 @@ provider-cp-015 = ["dep:nv-stx-cp-015-nvidia-transport"]
 provider-cp-016 = ["dep:nv-stx-cp-016-repair"]
 provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
-provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint"]
+# (S1.18 verifier step 4) `cluster-session-mint`: the read-only grant one `internal.auz.session_resolve` dispatch reads
+# its 0x29, 0x28 and 0x04 rows under (`scc_session`); granted to this package in SEAM-01 [kernel-features]
+provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint"]
 default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
 generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
@@ -35,7 +37,15 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # loads CP-012's `nv-stx.ec.v1` library from `[ec_provider]` only when `ec_layout` is set. This feature of this crate is
 # the one artifact feature check-layers allows to enable the loader, for that one family (CT-EXT-95's allow-list); no
 # Cargo edge to CP-012 exists, of any kind.
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype"]
+# XO ruling TT-A1 (14 November 2026): it also enables nv-stx-net's `nts`, so the product start runs the same T2 time
+# sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
+# no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
+# bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
+# SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an
+# encrypted bucket with nothing written and reads no encrypted record, as before. No other crate names CP-011.
+provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -84,6 +94,11 @@ bench-ack-before-publish = ["bed-config-source"]
 # (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
 # (`nv_stx_build::graph::forbidden_feature`).
 dev-failpoints = []
+# q79 slice 5 (E2): CP-014's torn-tail and fdatasync fault points (its `failpoints` feature) for the storage tests that
+# crash a multi-record one-sync PUT at each record and fdatasync boundary (src/exec/serve/drive_tests.rs). Tests only:
+# the `failpoint` prefix makes a build development_only, and `xtask dist` refuses it in every release graph
+# (`nv_stx_build::graph::failpoint_feature`); no release set names it.
+failpoints-pf = ["nv-stx-cp-014-xfs-store?/failpoints"]
 # S4.6 slice 2: installs the reference version-lifecycle provider (SEAM-16 nv-stx.version-lifecycle.v1), so a bucket can
 # be versioned. In neither default nor generic nor any dist build (XO D2, 9 November 2026): without it every
 # PutBucketVersioning is 501 and every bucket stays unversioned.
@@ -117,9 +132,13 @@ nv-stx-identity = { workspace = true }
 # S1.23 P9: the product start's time, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened to storage's start-up
 # identity checks); its unsafe lives in that crate, so this one stays forbid(unsafe_code)
 nv-stx-kernel-clock = { workspace = true }
+# S6.27 (operator decision q116, 13 Nov 2026): the idle trim's one malloc_trim(0) (`idle_trim_after_s`, on at 60 s by default since q118, 0 = off);
+# its unsafe lives in that crate, so this one stays forbid(unsafe_code)
+nv-stx-malloc-trim = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
+nv-stx-cp-011-crypto-at-rest = { workspace = true, optional = true }
 nv-stx-cp-013-placement = { workspace = true, optional = true }
 nv-stx-cp-014-xfs-store = { workspace = true, optional = true }
 nv-stx-cp-015-nvidia-transport = { workspace = true, optional = true }
@@ -150,6 +169,9 @@ rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"
 prost = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
+# S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) serves nvrpc/1 over a rustls `tls.service`
+# (svc-mtls-v1) server connection; [library], already in the graph through nv-stx-identity and nv-stx-net
+rustls = { workspace = true }
 # The process log, every build (`src/log.rs`: the nvstx.log.v1 subscriber `main` installs first; the XO's S1.23 e2e
 # finding of 11 November 2026, as in nv-stx-lb; [library], confined to lb and storage)
 tracing-subscriber = { workspace = true }

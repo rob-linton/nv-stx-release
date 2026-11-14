@@ -479,3 +479,49 @@ fn s42_c1_only_the_holder_releases_its_own_namespace_lease() {
     };
     assert!(!releasable(&broker, &[1; 16], &[2; 16], &holder));
 }
+
+/// A drain of a policy change committed at 400 under a 300 ms deadline, after one writer that read at 300 ended with
+/// `held` undetermined.
+fn drain_after_undetermined(held: &[[u8; 16]]) -> Result<(), MdError> {
+    let l = lease();
+    current(&l);
+    let w = writer(&l, Some(300));
+    for c in held {
+        w.undetermined(*c);
+    }
+    drop(w);
+    rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(300)))
+}
+
+/// KMS 2e (ii-a2), pilot review M1 of #2231: red before the fix (MD_DEADLINE, XO 13 November 2026), green under
+/// nv-stx5's SEAM-03 ruling (a). A self-marked commit with no marker (the NamespaceProfileAdmin 0xC0 append; the
+/// ClusterBootstrap latch) writes no publication marker, so no reconcile ever settles it: the one `commit_settled`
+/// caller is object-io's publication reconcile, which reads markers. DENY: an undetermined self-marked commit does not
+/// hold a later policy change's drain. PRESERVE: a publication's undetermined commit still holds it (G2, OD-IO-05).
+#[test]
+fn kms2e_an_undetermined_self_marked_commit_does_not_hold_a_later_drain() {
+    use nv_stx_metadata::authority::MarkerPut;
+    use nv_stx_metadata::records::publication::PublicationMarker;
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x5C; 16]).unwrap();
+    let held = crate::authority::drain_held(&[], Some(&commit));
+    let r = drain_after_undetermined(&held);
+    assert!(
+        r.is_ok(),
+        "a later policy change's drain is held by an undetermined self-marked commit nothing settles: {:?}",
+        r.map_err(|e| e.code())
+    );
+    // PRESERVE: a publication, marker and all
+    let marker = MarkerPut::standalone(PublicationMarker {
+        commit_id: vec![0x44; 16],
+        outcome: 1,
+        bucket_id: vec![3; 16],
+        key: b"k".to_vec(),
+        generation: vec![0x45; 16],
+        expires_after_ns: 0,
+    })
+    .unwrap();
+    let held = crate::authority::drain_held(&[marker], None);
+    assert_eq!(held, vec![[0x44; 16]]);
+    let e = drain_after_undetermined(&held).unwrap_err();
+    assert_eq!(e.code(), md::MD_DEADLINE);
+}

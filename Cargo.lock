@@ -2366,10 +2366,17 @@ version = "0.1.0"
 dependencies = [
  "num-bigint",
  "nv-stx-billing",
+ "nv-stx-errors",
  "nv-stx-extension-api",
+ "nv-stx-metadata",
+ "nv-stx-mgmt-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
@@ -2704,6 +2711,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-malloc-trim"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nv-stx-md5x"
 version = "0.1.0"
 dependencies = [
@@ -2981,6 +2995,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
  "nv-stx-cp-014-xfs-store",
  "nv-stx-cp-015-nvidia-transport",
@@ -3000,6 +3015,7 @@ dependencies = [
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
+ "nv-stx-malloc-trim",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",
@@ -3123,6 +3139,7 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-mgmt-api",
  "nv-stx-package",
+ "nv-stx-telemetry",
  "nv-stx-testkit",
  "nv-stx-types",
  "rustix",

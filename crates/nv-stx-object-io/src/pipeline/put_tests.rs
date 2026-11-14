@@ -12,7 +12,9 @@ use super::*;
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks};
+use nv_stx_encoded_store::store::{
+    EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks, WriteIo,
+};
 use nv_stx_errors::io;
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
@@ -51,6 +53,8 @@ struct Written {
     write_calls: usize,
     gathered_calls: usize,
     parts: Vec<Vec<(usize, usize)>>,
+    /// S6.29 q121: the write hint of every stored batch, in order.
+    ios: Vec<WriteIo>,
 }
 
 impl Written {
@@ -81,6 +85,7 @@ impl EncodedStore for MemStore {
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
         w.batches.push(batch.records.len());
+        w.ios.push(batch.io);
         let mut out = Vec::new();
         for r in batch.records {
             let n = w.payloads.len() as u64;
@@ -156,6 +161,7 @@ impl EncodedStore for MemStore {
                 media: batch.media,
                 records: &records,
                 stream: batch.stream,
+                io: batch.io,
             },
         )
         .await
@@ -177,6 +183,15 @@ mod zero_copy_tests;
 #[cfg(feature = "object-meta")]
 #[path = "put_defer_last_tests.rs"]
 mod defer_last_tests;
+
+// q79 C2: chunked bodies held as a chain (CHUNK_LINK link records, the final record held with the chain's tail)
+#[cfg(feature = "object-meta")]
+#[path = "put_chain_tests.rs"]
+mod chain_tests;
+
+// q79 C3: a chunked publication resumed under the same identities (skipped chunks, the Protected backstop)
+#[path = "put_resume_tests.rs"]
+mod resume_tests;
 
 struct Counter(u8);
 impl RecordIds for Counter {
@@ -202,6 +217,7 @@ const LIMITS: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
+    direct_min_object_bytes: 0,
 };
 
 /// The FIPS 180-2 known answers.
@@ -548,6 +564,62 @@ fn preserve_a_put_without_gather_budget_writes_record_by_record() {
     assert_eq!(w.payloads.concat(), b);
 }
 
+/// S6.29 q121, the PUT size gate: every data batch a session writes carries the one hint its declared length selects
+/// ([`EngineLimits::write_io_for`]): `Pool` with the gate off, `Buffered` below the gate, `Direct` at it. This holds
+/// with gather budget (batches of four, four and two, through `write_records_gathered`) and without it (record by
+/// record), and [`PutSession::set_write_io`] replaces it for every later batch. The bytes and the batching are the
+/// ungated PUT's: the hint never changes what is written.
+#[test]
+fn s629_every_data_batch_of_a_put_carries_its_declared_lengths_hint() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let b = body(9 * 4096 + 7);
+    let n = b.len() as u64;
+    for (budget, batches) in [(&BUDGET, vec![4, 4, 2]), (&EMPTY, vec![1; 10])] {
+        for (gate, want) in [
+            (0, WriteIo::Pool),
+            (n + 1, WriteIo::Buffered),
+            (n, WriteIo::Direct),
+        ] {
+            let limits = EngineLimits {
+                direct_min_object_bytes: gate,
+                ..LIMITS
+            };
+            let st = MemStore::default();
+            let ctx = context();
+            let mut s =
+                PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), budget)
+                    .unwrap();
+            assert_eq!(s.write_io(), want, "gate {gate}");
+            let mut ids = Counter(0);
+            for w in b.chunks(5000) {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+            assert_eq!(s.finish().unwrap().receipts().len(), 10);
+            let w = st.0.lock().unwrap();
+            assert_eq!(w.batches, batches, "gate {gate}: the ungated batching");
+            assert_eq!(w.payloads.concat(), b, "gate {gate}");
+            assert!(
+                w.ios.iter().all(|io| *io == want),
+                "gate {gate}: every batch {want:?}: {:?}",
+                w.ios
+            );
+        }
+    }
+    // the caller's override (a part's own length) applies to every later batch
+    let st = MemStore::default();
+    let ctx = context();
+    let mut s =
+        PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &LIMITS, lease(), &EMPTY).unwrap();
+    s.set_write_io(WriteIo::Direct);
+    let mut ids = Counter(0);
+    for w in b.chunks(5000) {
+        block_on(s.write(w, &mut ids)).unwrap();
+    }
+    assert_eq!(s.finish().unwrap().receipts().len(), 10);
+    assert_eq!(st.0.lock().unwrap().ios, vec![WriteIo::Direct; 10]);
+}
+
 /// DENY (SEAM-05 INV-IO-01; SEAM-04 INV-PF-11): a failed batch, here failing on the second record it holds, fails
 /// the PUT: the window's write returns the store's error, and `finish` gives no `PutReady`, so there is no verdict and
 /// nothing to publish. Both the first batch (records 0-3) and the last, written inside the final window (records 8-9).
@@ -597,6 +669,7 @@ fn publish_req<'a>(
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -605,6 +678,7 @@ fn publish_req<'a>(
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     }
 }
 
@@ -1250,6 +1324,7 @@ async fn preserve_complete_then_get_round_trip() {
         record_size: MIB,
         max_inline_records: 16,
         inline_max: 0,
+        direct_min_object_bytes: 0,
     };
     let parts: [Vec<u8>; 2] = [
         body(MIN_PART_SIZE as usize),
@@ -1321,6 +1396,7 @@ async fn preserve_complete_then_get_round_trip() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1329,6 +1405,7 @@ async fn preserve_complete_then_get_round_trip() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         };
         commit_part(
             &md,
@@ -1376,6 +1453,7 @@ async fn preserve_complete_then_get_round_trip() {
             metadata: None,
             gated: None,
             gate: None,
+            release: None,
             versioning: None,
             retention_time: None,
         },
@@ -1562,6 +1640,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1570,6 +1649,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -1735,6 +1815,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -1743,6 +1824,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1861,6 +1943,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1869,6 +1952,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     ))
     .unwrap();
@@ -1932,6 +2016,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1980,6 +2065,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1988,6 +2074,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             retention: Default::default(),
             writer: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -2081,6 +2168,7 @@ fn deny_chunk_identities_that_do_not_fit() {
                 staged_event_id: Some(
                     nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap(),
                 ),
+                answered: false,
                 ..publish_req(&ctx, &put, &ready, &v)
             },
         ))
@@ -2099,6 +2187,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2125,6 +2214,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2233,6 +2323,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -2241,6 +2332,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         retention: Default::default(),
         writer: None,
         ec: None,
+        release: None,
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {
@@ -2368,6 +2460,7 @@ fn an_overwrite_frees_the_old_inline_value() {
             )
             .unwrap(),
             staged_event_id: None,
+            answered: false,
             ..publish_req(&ctx, put, &ready, &v)
         };
         block_on(publish(&md, &req)).unwrap();
@@ -2440,6 +2533,111 @@ fn an_overwrite_frees_the_old_inline_value() {
     ))
     .unwrap();
     assert_eq!(again.retired_rows, 0, "nothing is left to free");
+}
+
+/// S3.5 slice 2, condition 5 (SEAM-16 §3.17): the supersede and reclaim path of a derived (inline) version. An
+/// unversioned overwrite supersedes it: that commit removes neither its version row nor its DerivedArtifact 0x17 row
+/// (only the `gc.handoff`), so the two stay together; CP-017's consumer then deletes the version's rows and its lineage
+/// row in one transaction, leaving no orphan. PRESERVE: the current (ordinary) version is untouched and has no row.
+#[test]
+fn s35_a_superseded_derived_version_and_its_lineage_row_are_reclaimed_together() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::seed_bucket;
+    use crate::pipeline::publication::tests::{has_lineage_row, make_derived};
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use std::time::{Duration, Instant};
+
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let st = MemStore::default();
+    let first = put_req(4000);
+    let mut second = put_req(3000);
+    second.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    let version = |p: &PutRequest| {
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: p.bucket,
+                key: p.key.clone(),
+                generation: p.generation,
+            },
+        )
+        .map(|v| v.record)
+    };
+    for (put, n) in [(&first, 0x61u8), (&second, 0x62)] {
+        let b = body(put.len as usize);
+        let mut s = PutSession::begin_object(&ctx, &st, scope(2), put, &LIMITS, lease()).unwrap();
+        block_on(s.write(&b, &mut Counter(0))).unwrap();
+        let ready = s.finish().unwrap();
+        assert!(ready.inline().is_some(), "{n:#x} is inline");
+        let id = CommitId::from_bytes([n; 16]).unwrap();
+        let digest = *ready.sha256();
+        let v = ready.verdict(id, [0x5A; 16], put.len, &digest).unwrap();
+        let req = PublishRequest {
+            tso_ordered: false,
+            commit_id: id,
+            manifest_id: ManifestId::from_bytes([n.wrapping_add(0x10); 16]).unwrap(),
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([n.wrapping_add(0x20); 16])
+                .unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x30); 16],
+            )
+            .unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x40); 16],
+            )
+            .unwrap(),
+            staged_event_id: None,
+            ..publish_req(&ctx, put, &ready, &v)
+        };
+        block_on(publish(&md, &req)).unwrap();
+        if n == 0x61 {
+            // the first version is a derived one: field 24 and its 0x17 row, as its publication commits them
+            make_derived(&md, &ctx, 0x11);
+        }
+    }
+    // the supersede left the derived version and its row in place, together
+    assert!(version(&first).is_some_and(|v| v.lineage().is_some()));
+    assert!(has_lineage_row(&md, &ctx, 0x11));
+    let scope = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let mut next = 0u8;
+    let mut mint = || -> Result<CommitId, NvStxError> {
+        next += 1;
+        Ok(CommitId::from_bytes([0xE0, next, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap())
+    };
+    let commits = md.0.lock().unwrap().commits;
+    let c = block_on(consume_handoffs(
+        &md,
+        &scope,
+        partition(first.bucket, &first.key),
+        first.bucket,
+        &LiveLeases::default(),
+        u64::MAX,
+        1_000,
+        &mut mint,
+    ))
+    .unwrap();
+    assert!(!c.stopped);
+    assert!(
+        version(&first).is_none(),
+        "the derived version is reclaimed"
+    );
+    assert!(!has_lineage_row(&md, &ctx, 0x11), "with its lineage row");
+    assert!(
+        md.0.lock().unwrap().commits > commits,
+        "reclaim committed (the version and its row in its one drop transaction)"
+    );
+    let cur = version(&second).expect("the current version is untouched");
+    assert!(cur.lineage().is_none());
+    assert!(!has_lineage_row(&md, &ctx, 0x12));
 }
 
 /// A CompleteMultipartUpload that replaces an inline object frees the old inline value: the Complete commits the
@@ -3146,4 +3344,219 @@ fn stripe_refuses_a_plan_that_is_not_the_requests_own() {
         assert!(!s.striped(), "{name}");
     }
     assert!(drives.log().jobs.is_empty());
+}
+
+// WP-M0-20 4c slice 2b: sealed PUT sessions (`PutSession::begin_sealed`). The sealer here is a test double (XOR and
+// fixed key TLVs): what is proven is the session's contract with any sealer (every record sealed before it is written,
+// under the suite and TLVs the sealer set; a failed or no-op seal writes nothing), not the cipher, which storage's
+// CP-011 tests prove against a real KMS.
+
+const SEAL_KEY_CONTEXT: [u8; 40] = [0x4B; 40];
+
+#[derive(Default)]
+struct XorSealer {
+    calls: Arc<Mutex<usize>>,
+    /// Fails the seal of this record (1-based).
+    fail_at: Option<usize>,
+    /// Answers `Ok` without sealing anything.
+    noop: bool,
+}
+
+impl RecordSealer for XorSealer {
+    fn seal(&mut self, header: &mut RecordHeaderV1, buf: &mut [u8]) -> Result<(), NvStxError> {
+        let mut n = self.calls.lock().unwrap();
+        *n += 1;
+        if self.fail_at == Some(*n) {
+            return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        if self.noop {
+            return Ok(());
+        }
+        buf.iter_mut().for_each(|b| *b ^= 0x5A);
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: SEAL_KEY_CONTEXT.to_vec(),
+        });
+        header.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: vec![0x33; 32],
+        });
+        header.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+fn encrypted_ctx() -> Arc<RequestContext> {
+    let mut b = bucket_ctx();
+    b.encryption.mode = EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(tag(0x0202)).unwrap(),
+    };
+    context_with(b, TrustClass::TrustedInfrastructure)
+}
+
+/// PRESERVE: a sealed PUT writes every record sealed (its stored bytes are the sealer's, never the body's), under the
+/// suite the sealer applied, with the PROFILE_CONTEXT first and the three key TLVs after it; the digest is the
+/// plaintext body's (the Python `hashlib` literal), and windows fed shared are cut and sealed the same way, from the
+/// session's own buffers (no gathered write).
+#[test]
+fn preserve_sealed_put_writes_every_record_sealed_with_its_key_tlvs() {
+    let b = body(3 * 4096 + 7);
+    for shared in [false, true] {
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let sealer = XorSealer::default();
+        let calls = sealer.calls.clone();
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap();
+        assert!(s.sealed());
+        let mut ids = Counter(0);
+        for w in b.chunks(5000) {
+            if shared {
+                block_on(s.write_shared(bytes::Bytes::from(w.to_vec()), &mut ids)).unwrap();
+            } else {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+        }
+        let r = s.finish().unwrap();
+        assert_eq!(hex(r.sha256()), SHA256_BODY_12295, "shared={shared}");
+        assert_eq!(*calls.lock().unwrap(), 4, "shared={shared}");
+        let w = st.0.lock().unwrap();
+        assert_eq!(w.gathered_calls, 0, "shared={shared}");
+        let stored: Vec<u8> = w.payloads.concat();
+        assert_eq!(stored.len(), b.len());
+        assert_ne!(
+            stored, b,
+            "shared={shared}: the body was written as it came"
+        );
+        let opened: Vec<u8> = stored.iter().map(|x| x ^ 0x5A).collect();
+        assert_eq!(opened, b, "shared={shared}");
+        assert_eq!(r.receipts().len(), 4);
+        for (rc, tlvs) in r.receipts().iter().zip(&w.tlvs) {
+            assert_eq!(rc.representation.encryption, tag(0x0202));
+            assert_eq!(rc.representation.compression, RAW.compression);
+            let types: Vec<u16> = tlvs.iter().map(|t| t.typ).collect();
+            assert_eq!(
+                types,
+                [
+                    TLV_PROFILE_CONTEXT,
+                    nv_stx_format::record::TLV_KEY_CONTEXT,
+                    nv_stx_format::record::TLV_AEAD_PARAMS,
+                    nv_stx_format::record::TLV_WRAPPED_DEK
+                ],
+                "shared={shared}"
+            );
+            assert_eq!(tlvs[1].value, SEAL_KEY_CONTEXT);
+        }
+    }
+}
+
+/// DENY: a failed seal fails the PUT with nothing of its batch written, and the session accepts nothing after it; a
+/// sealer that answers `Ok` without sealing (no suite, no key TLVs) is refused before its buffer is written.
+#[test]
+fn deny_a_failed_or_noop_seal_writes_nothing() {
+    let b = body(2 * 4096);
+    for (name, sealer, code) in [
+        (
+            "failed",
+            XorSealer {
+                fail_at: Some(2),
+                ..XorSealer::default()
+            },
+            err::ERR_DEPENDENCY_UNAVAILABLE,
+        ),
+        (
+            "noop",
+            XorSealer {
+                noop: true,
+                ..XorSealer::default()
+            },
+            err::ERR_INTERNAL,
+        ),
+    ] {
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap();
+        let mut ids = Counter(0);
+        let e = block_on(s.write(&b, &mut ids)).unwrap_err();
+        assert_eq!(e.code(), code, "{name}");
+        {
+            let w = st.0.lock().unwrap();
+            assert!(w.payloads.is_empty(), "{name}: a record was written");
+            assert_eq!(w.write_calls, 0, "{name}");
+        }
+        let e = block_on(s.write(b"x", &mut ids)).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert!(s.finish().is_err(), "{name}");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+    }
+}
+
+/// DENY: a sealed session needs an encrypted bucket that selects nothing else: a raw bucket, an encrypted bucket that
+/// also compresses or deduplicates, and a confidential profile are refused with nothing written and no seal.
+#[test]
+fn deny_begin_sealed_outside_an_encrypted_only_bucket() {
+    let suite = || EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(tag(0x0202)).unwrap(),
+    };
+    let mut cases: Vec<(&str, BucketContext, TrustClass)> = Vec::new();
+    cases.push(("raw", bucket_ctx(), TrustClass::TrustedInfrastructure));
+    let mut b = bucket_ctx();
+    b.encryption.mode = suite();
+    b.compression = Selection::Selected(CodecSelection::new(provider(), tag(0x0102)).unwrap());
+    cases.push((
+        "encrypted+compression",
+        b,
+        TrustClass::TrustedInfrastructure,
+    ));
+    let mut b = bucket_ctx();
+    b.encryption.mode = suite();
+    b.deduplication = Selection::Selected(DedupSelection::new(provider(), tag(0x0302)).unwrap());
+    cases.push(("encrypted+dedup", b, TrustClass::TrustedInfrastructure));
+    let mut b = bucket_ctx();
+    b.encryption.mode = suite();
+    cases.push(("confidential", b, TrustClass::ConfidentialNamespace));
+    for (name, b, trust) in cases {
+        let ctx = context_with(b, trust);
+        let st = MemStore::default();
+        let sealer = XorSealer::default();
+        let calls = sealer.calls.clone();
+        let e = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(10),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name}");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+        assert_eq!(*calls.lock().unwrap(), 0, "{name}");
+    }
 }

@@ -31,6 +31,14 @@ NAMESPACE = bytes(range(0x81, 0x91))   # a namespace ID 0x81..0x90
 KIND_UNSPECIFIED, KIND_TENANT, KIND_NAMESPACE = 0, 1, 2
 OP = b"metadata.namespace_security_profile.update"
 DEADLINE = 1_800_000_000_000           # Unix ms, 2027-01-15
+CLUSTER = bytes(range(0x21, 0x31))     # a cluster ID 0x21..0x30 (KMS 2e (ii-a2): fields 3, 4, 9; response 6)
+PRINCIPAL = bytes(range(0xA1, 0xB1))   # a PrincipalId 0xA1..0xB0
+CREDENTIAL = bytes(range(0xC1, 0xD1))  # a CredentialId 0xC1..0xD0
+FP = bytes(range(0xE1, 0xE9))          # an 8-byte key fingerprint 0xE1..0xE8
+DIGEST = bytes(range(0x01, 0x21))      # a 32-byte binding digest 0x01..0x20
+AKD = bytes(range(0x31, 0x52))[:33]    # actor_key_digest bytes 0x31..0x51 (32 of them in the ok case)
+AUTH_NODE, AUTH_CLUSTER, AUTH_CONSOLE = 1, 2, 3
+P_LOCAL_USER, P_SERVICE_ACCOUNT = 1, 2
 
 
 def varint(v):
@@ -74,15 +82,50 @@ def scope(kind, sid):
     return f_msg(5, f_varint(1, kind) + f_bytes(2, sid))
 
 
+def authority_body(kind=AUTH_CLUSTER, aid=CLUSTER):
+    """An AuthorityScope's fields: 1 kind (enum), 2 id."""
+    return f_varint(1, kind) + f_bytes(2, aid)
+
+
+def principal_body(pid=PRINCIPAL, kind=P_LOCAL_USER, home=TENANT, cred=CREDENTIAL, gen=3,
+                   auth=authority_body()):
+    """A PrincipalContext's fields: 1 principal_id, 2 kind, 3 home_tenant_id (empty = system), 4 credential_id,
+    5 credential_generation, 6 authority (None = absent)."""
+    return (f_bytes(1, pid) + f_varint(2, kind) + f_bytes(3, home) + f_bytes(4, cred) + f_varint(5, gen)
+            + (b"" if auth is None else f_msg(6, auth)))
+
+
+def idem_body(fp=FP, digest=DIGEST, akd=b""):
+    """An IdempotencyBinding's fields: 1 key_fingerprint, 2 binding_digest, 3 actor_key_digest (empty = absent)."""
+    return f_bytes(1, fp) + f_bytes(2, digest) + f_bytes(3, akd)
+
+
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
-            body=b'{"x":1}', deadline=DEADLINE, extra=b""):
-    """`extra` is spliced in after field 2 (fields 3 and 4 sit there in tag order)."""
-    return (f_bytes(1, rid) + f_bytes(2, op) + extra + b"".join(scope(k, i) for k, i in chain)
-            + f_opt_varint(8, if_match) + f_bytes(10, body) + f_varint(11, deadline))
+            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0):
+    """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
+    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted)."""
+    return (f_bytes(1, rid) + f_bytes(2, op)
+            + (b"" if authority is None else f_msg(3, authority))
+            + (b"" if principal is None else f_msg(4, principal))
+            + extra + b"".join(scope(k, i) for k, i in chain)
+            + f_opt_varint(8, if_match)
+            + (b"" if idem is None else f_msg(9, idem))
+            + f_bytes(10, body) + f_varint(11, deadline)
+            + f_varint(14, psg))
 
 
-def response(status=200, body=b'{"a":1}', etag=3):
-    return f_varint(1, status) + f_bytes(2, body) + f_opt_varint(3, etag)
+CALLER = dict(authority=authority_body(), principal=principal_body(), idem=idem_body())
+
+
+def caller(**over):
+    """CALLER with one part replaced."""
+    d = dict(CALLER)
+    d.update(over)
+    return request(**d)
+
+
+def response(status=200, body=b'{"a":1}', etag=3, audit_ref=b""):
+    return f_varint(1, status) + f_bytes(2, body) + f_opt_varint(3, etag) + f_bytes(6, audit_ref)
 
 
 MIN = dict(op=b"a.b", chain=(), if_match=None, body=b"", deadline=1)
@@ -95,8 +138,14 @@ CASES = [
     ("req-if-match-zero", "request", "ok", "If-Match present and 0 (an optional field, written)",
      request(if_match=0)),
     ("req-unknown-fields", "request", "ok",
-     "req-minimal plus unknown fields 3 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
-     request(**MIN, extra=f_bytes(3, b"\x01\x02")) + f_varint(12, 5)),
+     "req-minimal plus unknown fields 6 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
+     request(**MIN, extra=f_bytes(6, b"\x01\x02")) + f_varint(12, 5)),
+    ("req-caller", "request", "ok",
+     "req-update plus cluster authority, a tenant user of that cluster (generation 3), fingerprint and digest",
+     request(**CALLER)),
+    ("req-caller-inner-hop", "request", "ok",
+     "req-update plus principal and binding but no authority (the inner hop): a system service account",
+     request(principal=principal_body(kind=P_SERVICE_ACCOUNT, home=b""), idem=idem_body())),
     ("req-op-128", "request", "ok", "a 128-byte operation (the limit)", request(op=b"a." + b"b" * 126)),
     ("req-chain-8", "request", "ok", "8 scopes (the limit)", request(chain=((KIND_TENANT, TENANT),) * 8)),
     ("req-no-request-id", "request", "reject", "request_id absent", request(rid=b"")),
@@ -116,6 +165,42 @@ CASES = [
     ("req-deadline-zero", "request", "reject", "deadline absent (0)", request(deadline=0)),
     ("req-op-not-utf8", "request", "reject", "operation bytes that are not UTF-8: malformed",
      request(op=b"a.\xff")),
+    ("req-authority-kind-0", "request", "reject", "authority kind 0",
+     caller(authority=authority_body(kind=0))),
+    ("req-authority-kind-4", "request", "reject", "authority of unknown kind 4",
+     caller(authority=authority_body(kind=4))),
+    ("req-authority-id-zero", "request", "reject", "authority ID all zero",
+     caller(authority=authority_body(aid=bytes(16)))),
+    ("req-principal-kind-0", "request", "reject", "principal kind 0", caller(principal=principal_body(kind=0))),
+    ("req-principal-kind-7", "request", "reject", "principal of unknown kind 7",
+     caller(principal=principal_body(kind=7))),
+    ("req-principal-no-authority", "request", "reject", "principal without its authority",
+     caller(principal=principal_body(auth=None))),
+    ("req-principal-other-cluster", "request", "reject", "principal of another cluster than the request's",
+     caller(principal=principal_body(auth=authority_body(aid=bytes(range(0x22, 0x32)))))),
+    ("req-principal-node", "request", "reject", "principal of the node with the same ID as the request's cluster",
+     caller(principal=principal_body(auth=authority_body(kind=AUTH_NODE)))),
+    ("req-principal-generation-0", "request", "reject", "credential generation 0",
+     caller(principal=principal_body(gen=0))),
+    ("req-principal-home-15", "request", "reject", "a home tenant ID of 15 bytes",
+     caller(principal=principal_body(home=TENANT[:15]))),
+    ("req-principal-id-zero", "request", "reject", "principal ID all zero",
+     caller(principal=principal_body(pid=bytes(16)))),
+    ("req-idem-fingerprint-7", "request", "reject", "a 7-byte key fingerprint", caller(idem=idem_body(fp=FP[:7]))),
+    ("req-idem-digest-31", "request", "reject", "a 31-byte binding digest",
+     caller(idem=idem_body(digest=DIGEST[:31]))),
+    ("req-idem-digest-zero", "request", "reject", "a binding digest all zero",
+     caller(idem=idem_body(digest=bytes(32)))),
+    ("req-idem-actor-key-digest", "request", "ok",
+     "req-caller plus a 32-byte actor_key_digest (SEAM-18 idempotency_digest, agent-filled)",
+     caller(idem=idem_body(akd=AKD[:32]))),
+    ("req-principal-state-generation", "request", "ok",
+     "req-caller plus principal_state_generation 5 (field 14, agent-filled from the verified cluster session)",
+     caller(psg=5)),
+    ("req-idem-actor-key-digest-31", "request", "reject", "a 31-byte actor_key_digest",
+     caller(idem=idem_body(akd=AKD[:31]))),
+    ("req-idem-actor-key-digest-33", "request", "reject", "a 33-byte actor_key_digest",
+     caller(idem=idem_body(akd=AKD[:33]))),
     ("req-truncated", "request", "reject", "operation's length prefix 42 with 3 bytes left: malformed",
      f_bytes(1, RID) + key(2, 2) + varint(42) + b"a.b"),
     ("resp-200", "response", "ok", "status 200, 7-byte body, revision 3", response()),
@@ -123,6 +208,10 @@ CASES = [
     ("resp-100", "response", "ok", "status 100 (the lowest)", response(status=100, etag=None)),
     ("resp-599", "response", "ok", "status 599 (the highest)", response(status=599, etag=None)),
     ("resp-etag-zero", "response", "ok", "revision present and 0", response(etag=0)),
+    ("resp-audit-ref", "response", "ok", "resp-200 plus a 20-byte audit_ref (opaque to the decoder)",
+     response(audit_ref=bytes(range(0x30, 0x44)))),
+    ("resp-audit-ref-128", "response", "ok", "a 128-byte audit_ref (the limit)", response(audit_ref=b"\x5a" * 128)),
+    ("resp-audit-ref-129", "response", "reject", "a 129-byte audit_ref", response(audit_ref=b"\x5a" * 129)),
     ("resp-no-status", "response", "reject", "status absent (0)", response(status=0)),
     ("resp-99", "response", "reject", "status 99", response(status=99)),
     ("resp-600", "response", "reject", "status 600", response(status=600)),

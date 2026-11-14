@@ -332,6 +332,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             resources,
             providers,
             inventory,
+            preset_dropins,
             identity,
         },
         platform,
@@ -447,6 +448,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             None
         }
     };
+    // Per SEAM-17 §3.18.6 (S2.13): a dev-failpoints build's host journal consults the development-mode state's armed
+    // failpoints at its two mgt.journal.* points; a build without the feature has no such points at all
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        match node.journal.lock() {
+            Ok(mut j) => j.set_failpoints(dm.faults_handle()),
+            Err(_) => {
+                tracing::warn!(
+                    "development mode: the journal lock is poisoned; no journal failpoint is wired"
+                );
+            }
+        }
+    }
     // the packages store behind the upload routes (S1.7 PR-1)
     #[cfg(feature = "bed-probe-root")]
     let bed_state = a.state_root.as_deref();
@@ -677,6 +691,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         node.journal.clone();
     provider_set.reconcile(&provider_journal);
     if let Some(p) = &packages {
+        // S1.4 (a): an installation's provider Start sends the service's preset drop-in first
+        p.set_preset_dropins(std::sync::Arc::clone(&preset_dropins));
         p.set_providers(std::sync::Arc::clone(&provider_set));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
@@ -698,8 +714,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // journal-decided instance the provider set supervises (cp-023, cp-020) is the provider set's; any other
     // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
-    mgmt::unit_requests::start(
-        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+    let unit_control = mgmt::unit_requests::start(
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id)
+            .with_dropins(preset_dropins),
         unit_plan,
         &*node.journal,
         devmode.as_deref(),
@@ -819,13 +836,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // WP-M0-20 task 4c slice 2d (SEAM-17 §3.21.3): on a KMS card (the KMS unit's account installed, as for
     // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. S4.17: its anchors come from node.toml's
     // [identity.store] (the signed bundle at or above the 0x8013 floor, read only) and its revocation knowledge from
-    // [identity.feed]; either missing or refused only closes the relay, never the start (kms_relay::source). No launch
-    // token is held until the role supervisor launches the KMS (503)
-    let kms_relay = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+    // [identity.feed]; either missing or refused only closes the relay, never the start (kms_relay::source). The launch
+    // token is the one the agent's KMS launch below holds on the shared SCC; none before that launch ran (503)
+    let kms_scc = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
     .role_installed(nv_stx_types::ServiceRole::Kms)
     .then(|| {
+        std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/kms/supervisor.sock"),
+        ))
+    });
+    let kms_relay = kms_scc.as_ref().map(|scc| {
         let floors = node.floors.clone();
         let relay = mgmt::kms_relay::source::open(
             mgmt::kms_relay::source::Inputs {
@@ -840,9 +862,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 keys: std::sync::Arc::clone(&node.keys),
                 mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
             },
-            std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
-                runtime_dir.join("supervisor/kms/supervisor.sock"),
-            )),
+            std::sync::Arc::clone(scc) as std::sync::Arc<dyn mgmt::kms_relay::KmsScc>,
         );
         tracing::info!(
             route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
@@ -855,15 +875,121 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
-    if kms_relay.is_none() {
-        mgmt::kms_relay::source::warn_unused(&identity);
+    // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write
+    let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
+        runtime_dir.join("supervisor/storage/supervisor.sock"),
+    ));
+    // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
+    // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
+    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
+    if let Some(scc) = &kms_scc {
+        let mode = devmode.clone();
+        let launcher = mgmt::kms_launch::KmsLauncher {
+            scc: std::sync::Arc::clone(scc),
+            journal: node.journal.clone(),
+            helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            node: node.node_id,
+            epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("kms-launch".into())
+            .spawn(move || {
+                if let Some(t) = unit_control {
+                    let _ = t.join();
+                }
+                drop(launcher.start());
+            });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "kms launch: the launch thread did not start; nothing launched");
+        }
+    } else {
+        drop(unit_control);
     }
+    // WP-D3-17 L1: on every card with an [identity] table, the device attestation loop dials the [identity.feed]
+    // members with MK and holds the card's device decision for L2. Like the relay it never fails the start: an unusable
+    // input closes it with a WARN and a readiness reason (crate::attest)
+    let attester = {
+        let floors = node.floors.clone();
+        let epochs = node.floors.clone();
+        let dev = devmode.clone();
+        crate::attest::open(crate::attest::Inputs {
+            identity: &identity,
+            floor: std::sync::Arc::new(move || {
+                use nv_stx_identity::floors::FloorStore as _;
+                floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            key_epoch: std::sync::Arc::new(move || {
+                use nv_stx_identity::floors::FloorStore as _;
+                epochs.load().ok().map(|f| f.key_epoch.get())
+            }),
+            keys: std::sync::Arc::clone(&node.keys),
+            mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
+            node: node.node_id,
+            development: std::sync::Arc::new(move || {
+                dev.as_deref().is_some_and(|d| {
+                    d.state().mode == nv_stx_config::devmode::NodeMode::Development
+                })
+            }),
+            timing: crate::attest::Timing::PRODUCTION,
+        })
+        .map(std::sync::Arc::new)
+    };
+    // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
+    // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
+    let service_decisions = attester.as_ref().and_then(|a| {
+        use nv_stx_identity::floors::FloorStore as _;
+        let a = std::sync::Arc::clone(a);
+        let floors = node.floors.clone();
+        let epochs = node.floors.clone();
+        let dev = devmode.clone();
+        crate::attest::service::open(
+            &identity,
+            std::sync::Arc::new(move || {
+                floors
+                    .load()
+                    .ok()
+                    .map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            }),
+            node.node_id,
+            std::sync::Arc::new(move || a.device_decision()),
+            std::sync::Arc::new(move || epochs.load().ok().map(|f| f.key_epoch.get())),
+            std::sync::Arc::new(move || {
+                let id = dev.as_deref()?.agent_identity().ok()?;
+                crate::attest::service::agent_certified(&id)
+            }),
+        )
+        .map(std::sync::Arc::new)
+    });
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
-            .with_kms_relay(kms_relay),
+            .with_kms_relay(kms_relay)
+            // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
+            // whose answer carries storage's qualified time (XO ruling TT-A1). Interim, fail closed: no storage launch
+            // token until the role supervisor launches storage (WP-D3-14 task 0), so every cluster request answers
+            // 503 (mgmt::cluster_session module docs)
+            .with_cluster_verifier(Some(std::sync::Arc::new(
+                mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::clone(&storage_scc)
+                    as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+            )))
+            // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
+            // nested metadata.dispatch relayed over the same storage SCC
+            .with_cluster_dispatch(Some(std::sync::Arc::new(
+                mgmt::cluster_dispatch::ClusterDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    storage_scc,
+                ),
+            )))
+            .with_attester(attester)
+            .with_service_decisions(service_decisions.clone()),
     );
     // agent.mgmt asks for an optional client certificate only where the relay can judge one (SEAM-13 §3.13.1)
     let node_tls = match claim_host
@@ -910,9 +1036,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // WP-D3-17 B3 (operator ruling q74 (c)): agent.svcadmit.local, a supervised unit's development leaf issued here from
     // the held root (refused outside Development). Bound only with the state machine open and a supervised unit's
     // account installed; a missing group or a refused bind leaves it absent, the safe side
-    let svcadmit_path = devmode
-        .clone()
-        .and_then(|dev| crate::service_admission::start(&runtime_dir, dev, node.node_id));
+    let svcadmit_path = devmode.clone().and_then(|dev| {
+        crate::service_admission::start(&runtime_dir, dev, node.node_id, service_decisions)
+    });
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
     // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)
@@ -1055,6 +1181,8 @@ pub(crate) fn preflight(
     let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
     // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
+    // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
+    let preset_dropins = std::sync::Arc::new(resolved.preset.dropins());
     // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
     // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
     // SEAM-11 INV-TOP-43: nothing is probed at request time
@@ -1085,6 +1213,7 @@ pub(crate) fn preflight(
             resources: loaded.config.resources,
             providers: loaded.config.providers,
             inventory,
+            preset_dropins,
             identity: loaded.config.identity,
         },
         platform,
@@ -1138,6 +1267,9 @@ pub(crate) struct Binds {
     pub(crate) providers: nv_stx_config::bootstrap::Providers,
     /// The inventory's startup facts; `None` when MemTotal or the interface names could not be read.
     pub(crate) inventory: Option<StartupInventory>,
+    /// S1.4 (a): the `50-nv-stx-preset.conf` drop-in of each `.service` unit the admitted preset budgets (empty for an
+    /// unbudgeted preset), sent to the helper before the agent starts that unit.
+    pub(crate) preset_dropins: crate::mgmt::unit_requests::PresetDropins,
     /// node.toml's `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused (never fatal).
     pub(crate) identity: nv_stx_config::bootstrap::Identity,
 }

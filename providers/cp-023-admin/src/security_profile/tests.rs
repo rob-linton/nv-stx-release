@@ -1,0 +1,634 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::cell::RefCell;
+
+use nv_stx_errors::ErrorCode;
+use nv_stx_metadata::records::namespace_security_profile::decode_encryption_default;
+
+use super::*;
+
+const RID: [u8; 16] = [0x41; 16];
+const TENANT: [u8; 16] = [0x61; 16];
+const NS: [u8; 16] = [0x81; 16];
+const CLUSTER: [u8; 16] = [0x0c; 16];
+const PRINCIPAL: [u8; 16] = [0x5a; 16];
+
+fn cluster() -> dispatch::AuthorityScope {
+    dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Cluster as i32,
+        id: CLUSTER.to_vec(),
+    }
+}
+
+/// The caller as the agent fills field 4: a tenant user of this cluster.
+fn principal() -> dispatch::PrincipalContext {
+    dispatch::PrincipalContext {
+        principal_id: PRINCIPAL.to_vec(),
+        kind: dispatch::PrincipalKind::LocalUser as i32,
+        home_tenant_id: TENANT.to_vec(),
+        credential_id: vec![0x6c; 16],
+        credential_generation: 3,
+        authority: Some(cluster()),
+    }
+}
+
+/// An encoded SEAM-18 `AuditRef` of tier `kind` in namespace `(tenant, ns)`, at outbox position (5, 9).
+fn audit_ref(
+    kind: nv_stx_telemetry::audit::proto::StreamKind,
+    tenant: [u8; 16],
+    ns: [u8; 16],
+) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, AuditStreamRef, OutboxPosition, ScopeKind as Tel, TelemetryScope,
+        audit_ref::Position,
+    };
+    prost::Message::encode_to_vec(&AuditRef {
+        stream: Some(AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: Tel::Namespace as i32,
+                node_id: Vec::new(),
+                tenant_id: tenant.to_vec(),
+                namespace_id: ns.to_vec(),
+            }),
+            stream_kind: kind as i32,
+            partition: vec![0, 5],
+        }),
+        event_id: vec![0xae; 16],
+        position: Some(Position::Outbox(OutboxPosition {
+            partition: 5,
+            commit_order: 9,
+        })),
+    })
+}
+
+fn t1() -> Vec<u8> {
+    audit_ref(nv_stx_telemetry::audit::proto::StreamKind::T1, TENANT, NS)
+}
+
+fn chain() -> Vec<ScopeRef> {
+    vec![
+        ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: TENANT.to_vec(),
+        },
+        ScopeRef {
+            kind: ScopeKind::Namespace as i32,
+            id: NS.to_vec(),
+        },
+    ]
+}
+
+fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
+    DispatchRequest {
+        request_id: RID.to_vec(),
+        operation: "namespaces.security_profile.update".into(),
+        target_chain: chain(),
+        if_match,
+        body: body.as_bytes().to_vec(),
+        deadline_unix_ms: 1_800_000_002_000,
+        authority: Some(cluster()),
+        principal: Some(principal()),
+        idempotency: Some(dispatch::IdempotencyBinding {
+            key_fingerprint: FP.to_vec(),
+            binding_digest: vec![0xd1; 32],
+            actor_key_digest: vec![0xa7; 32],
+        }),
+        principal_state_generation: PSG,
+    }
+}
+
+/// The principal state generation the agent verified the session at (field 14).
+const PSG: u64 = 7;
+
+/// A client's Idempotency-Key and its fingerprint as the agent hands it over (CP-023 never sees the key).
+const KEY: &str = "ik-test-key-0001-abcdef";
+const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+
+fn update_k(
+    req: &DispatchRequest,
+    authz: &dyn ProfileAuthorizer,
+    fwd: &dyn MetadataForward,
+) -> DispatchResponse {
+    update(req, authz, fwd)
+}
+
+const NONE: &str = r#"{"encryption_default":{"kind":"none"}}"#;
+
+/// Allows or refuses every target with one answer, and requires the principal the agent filled in.
+struct Authz(Result<(), ErrorCode>);
+impl ProfileAuthorizer for Authz {
+    fn may_update(&self, p: &PrincipalContext, t: &ProfileTarget) -> Result<(), ErrorCode> {
+        assert_eq!(
+            p,
+            &principal().to_domain().unwrap(),
+            "the dispatch's field 4 is the principal judged"
+        );
+        assert_eq!((t.tenant, t.namespace), (TENANT, NS));
+        self.0
+    }
+}
+
+/// A stand-in CP-019 behind the agent: the profile's highest version, the inner requests it saw, and how it answers
+/// (`None`: like CP-019, append v+1 when `If-Match` equals the highest version, else `ERR_REVISION_CONFLICT`).
+struct Fwd {
+    highest: RefCell<u64>,
+    seen: RefCell<Vec<DispatchRequest>>,
+    outcome: RefCell<Option<Forwarded>>,
+}
+
+impl Fwd {
+    fn new(highest: u64) -> Self {
+        Self {
+            highest: RefCell::new(highest),
+            seen: RefCell::new(Vec::new()),
+            outcome: RefCell::new(None),
+        }
+    }
+    fn failing(highest: u64, f: Forwarded) -> Self {
+        let s = Self::new(highest);
+        *s.outcome.borrow_mut() = Some(f);
+        s
+    }
+}
+
+impl MetadataForward for Fwd {
+    fn forward(&self, inner: &DispatchRequest) -> Forwarded {
+        self.seen.borrow_mut().push(inner.clone());
+        if let Some(f) = self.outcome.borrow_mut().take() {
+            return f;
+        }
+        let mut h = self.highest.borrow_mut();
+        if inner.if_match != Some(*h) {
+            return Forwarded::Answered(
+                dispatch::problem_response(nv_stx_errors::err::ERR_REVISION_CONFLICT, &RID)
+                    .unwrap(),
+            );
+        }
+        *h += 1;
+        Forwarded::Answered(DispatchResponse {
+            status: 200,
+            body: format!("{{\"profile_version\":\"{h}\"}}").into_bytes(),
+            etag_revision: Some(*h),
+            audit_ref: t1(),
+        })
+    }
+}
+
+#[track_caller]
+fn detail_code(r: &DispatchResponse) -> String {
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_else(|e| {
+        panic!(
+            "status {} etag {:?} body {:?}: {e}",
+            r.status,
+            r.etag_revision,
+            String::from_utf8_lossy(&r.body)
+        )
+    });
+    p["detail_code"].as_str().unwrap_or_default().to_owned()
+}
+
+/// ALLOW: a key admin sets explicit none at If-Match 1. CP-019 receives exactly the inner request: the same request ID,
+/// chain, If-Match and deadline, its one operation, and SEAM-03's own encoding of an explicit none (the codec CP-019
+/// decodes with accepts it). The answer is the public view with revision 2 and its ETag.
+#[test]
+fn allow_a_key_admin_sets_explicit_none_and_gets_the_new_revision() {
+    let f = Fwd::new(1);
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.etag_revision, Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["revision"], "2");
+    assert_eq!(v["encryption_default"]["kind"], "none");
+    assert_eq!(
+        v["namespace_id"],
+        nv_stx_types::id::NamespaceId::from_bytes(NS)
+            .unwrap()
+            .to_string()
+    );
+    assert_eq!(v.as_object().unwrap().len(), 3);
+    // CP-019's audit reference, passed through unchanged (INV-MGT-12)
+    assert_eq!(r.audit_ref, t1());
+    let seen = f.seen.borrow();
+    let [inner] = seen.as_slice() else {
+        panic!("{seen:?}")
+    };
+    assert_eq!(inner.operation, INNER_OPERATION);
+    assert_eq!(inner.request_id, RID.to_vec());
+    assert_eq!(inner.target_chain, chain());
+    assert_eq!(inner.if_match, Some(1));
+    assert_eq!(inner.deadline_unix_ms, 1_800_000_002_000);
+    // the provider adds no authority (field 3 unset); 4, 9 and 14 are the open dispatch's, unchanged, so their
+    // encodings are the bytes the agent compares with its own record of that dispatch (SEAM-16 §3.19.5 inner hop)
+    let outer = request(NONE, Some(1));
+    assert_eq!(inner.authority, None);
+    assert_eq!(
+        (
+            &inner.principal,
+            &inner.idempotency,
+            inner.principal_state_generation
+        ),
+        (&outer.principal, &outer.idempotency, PSG)
+    );
+    let inner_enc = prost::Message::encode_to_vec(inner);
+    let fields = dispatch::inner_hop_fields(&inner_enc).unwrap();
+    let outer_enc = prost::Message::encode_to_vec(&outer);
+    let want = dispatch::inner_hop_fields(&outer_enc).unwrap();
+    assert_eq!(
+        (
+            fields.principal,
+            fields.idempotency,
+            fields.principal_state_generation
+        ),
+        (
+            want.principal,
+            want.idempotency,
+            want.principal_state_generation
+        )
+    );
+    assert!(fields.authority.is_empty());
+    let d = decode_encryption_default(&inner.body).unwrap();
+    assert_eq!(d.kind, ENCRYPTION_KIND_NONE);
+}
+
+/// DENY: each refusal before the forward sends nothing to CP-019, so nothing is committed. A caller who is not a key
+/// admin of the namespace (AUZ_DENIED, 403), even with a valid body; a concealed refusal; a selected default
+/// (ERR_FEATURE_PLANNED, 501, never a write until (ii-b)); no If-Match (428); a malformed chain; and every malformed
+/// body (unknown field, unknown kind, missing default, not JSON).
+#[test]
+fn deny_refusals_forward_nothing() {
+    let cases: Vec<(DispatchRequest, Authz, ErrorCode, u32)> = vec![
+        (
+            request(NONE, Some(1)),
+            Authz(Err(nv_stx_errors::auz::AUZ_DENIED)),
+            nv_stx_errors::auz::AUZ_DENIED,
+            403,
+        ),
+        (
+            request(NONE, Some(1)),
+            Authz(Err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND)),
+            nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND,
+            404,
+        ),
+        (
+            request(r#"{"encryption_default":{"kind":"selected"}}"#, Some(1)),
+            Authz(Ok(())),
+            nv_stx_errors::err::ERR_FEATURE_PLANNED,
+            501,
+        ),
+        (
+            request(NONE, None),
+            Authz(Ok(())),
+            nv_stx_errors::err::ERR_PRECONDITION_REQUIRED,
+            428,
+        ),
+        (
+            request(r#"{"encryption_default":{"kind":"none"},"x":1}"#, Some(1)),
+            Authz(Ok(())),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            422,
+        ),
+        (
+            request(
+                r#"{"encryption_default":{"kind":"none","suite":1}}"#,
+                Some(1),
+            ),
+            Authz(Ok(())),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            422,
+        ),
+        (
+            request(r#"{"encryption_default":{"kind":"aes"}}"#, Some(1)),
+            Authz(Ok(())),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            422,
+        ),
+        (
+            request("{}", Some(1)),
+            Authz(Ok(())),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            422,
+        ),
+        (
+            request("none", Some(1)),
+            Authz(Ok(())),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            422,
+        ),
+    ];
+    for (req, authz, code, status) in cases {
+        let f = Fwd::new(1);
+        let r = update_k(&req, &authz, &f);
+        assert_eq!(r.status, status, "{code}");
+        if code != nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND {
+            assert_eq!(detail_code(&r), code.to_string(), "{code}");
+        }
+        assert!(f.seen.borrow().is_empty(), "{code}: forwarded");
+        assert_eq!(*f.highest.borrow(), 1, "{code}: committed");
+    }
+    // the chain: one scope, the wrong kinds, a zero ID
+    for bad in [
+        chain()[..1].to_vec(),
+        vec![chain()[1].clone(), chain()[0].clone()],
+        vec![
+            chain()[0].clone(),
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: vec![0; 16],
+            },
+        ],
+    ] {
+        let mut req = request(NONE, Some(1));
+        req.target_chain = bad;
+        let f = Fwd::new(1);
+        let r = update_k(&req, &Authz(Ok(())), &f);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+        assert!(f.seen.borrow().is_empty());
+    }
+    // PRESERVE on the same fixtures
+    let f = Fwd::new(1);
+    assert_eq!(
+        update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f).status,
+        200
+    );
+}
+
+/// DENY: authorization comes first: a refused caller learns nothing about the body or If-Match (a malformed body and
+/// no If-Match still answer 403).
+#[test]
+fn deny_authorization_is_judged_before_the_request() {
+    let f = Fwd::new(1);
+    let r = update_k(
+        &request("not json", None),
+        &Authz(Err(nv_stx_errors::auz::AUZ_DENIED)),
+        &f,
+    );
+    assert_eq!(r.status, 403);
+    assert!(f.seen.borrow().is_empty());
+}
+
+/// Two writers with the same If-Match: exactly one gets the new revision, the other a revision conflict (CP-019's
+/// answer passed through); a stale If-Match likewise.
+#[test]
+fn two_writers_at_one_if_match_commit_once() {
+    let f = Fwd::new(1);
+    let a = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    let b = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(a.status, 200);
+    assert_eq!(detail_code(&b), "ERR_REVISION_CONFLICT");
+    assert_eq!(*f.highest.borrow(), 2);
+}
+
+/// A failed forward commits nothing and says so (ERR_DEPENDENCY_UNAVAILABLE, retryable); a retry with the same
+/// If-Match then commits once. A forward with no answer is ERR_OUTCOME_UNKNOWN, never a success or a plain failure.
+/// A CP-019 200 that names no revision is never answered as a success.
+#[test]
+fn a_failed_forward_commits_nothing_and_an_unanswered_one_is_unknown() {
+    let f = Fwd::failing(1, Forwarded::NotSent);
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 503, "not sent");
+    assert_eq!(detail_code(&r), "ERR_DEPENDENCY_UNAVAILABLE");
+    assert_eq!(*f.highest.borrow(), 1);
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200);
+    assert_eq!(*f.highest.borrow(), 2);
+
+    let f = Fwd::failing(1, Forwarded::Unknown);
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 500, "unknown");
+    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["effect"], "unknown");
+    assert_eq!(p["reconcile"]["kind"], "idempotency");
+    assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304");
+    // the Idempotency-Key itself never appears in the document, only its fingerprint (SEAM-20 §3.16)
+    assert!(!String::from_utf8_lossy(&r.body).contains(KEY));
+
+    let f = Fwd::failing(
+        1,
+        Forwarded::Answered(DispatchResponse {
+            status: 200,
+            body: b"{}".to_vec(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        }),
+    );
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_ne!(r.status, 200);
+    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+}
+
+/// DENY (INV-MGT-12; nv-stx's and nv-stx3's rulings of 13 November 2026): a CP-019 200 is a success only with the T1
+/// audit reference of this namespace. No reference, a T2 or J1 one, another namespace's or tenant's, or bytes that are
+/// not an `AuditRef` each answer ERR_OUTCOME_UNKNOWN (it committed; the caller reconciles by the key fingerprint),
+/// never the 2xx. PRESERVE: this namespace's T1 reference is a 200 carrying it.
+#[test]
+fn deny_a_committed_200_without_this_namespaces_t1_audit_is_unknown() {
+    use nv_stx_telemetry::audit::proto::StreamKind;
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("missing", Vec::new()),
+        ("tier T2", audit_ref(StreamKind::T2, TENANT, NS)),
+        ("tier J1", audit_ref(StreamKind::J1, TENANT, NS)),
+        (
+            "another namespace",
+            audit_ref(StreamKind::T1, TENANT, [0x82; 16]),
+        ),
+        ("another tenant", audit_ref(StreamKind::T1, [0x62; 16], NS)),
+        ("not an AuditRef", vec![0xff; 12]),
+    ];
+    for (why, aref) in cases {
+        let f = Fwd::failing(
+            1,
+            Forwarded::Answered(DispatchResponse {
+                status: 200,
+                body: b"{}".to_vec(),
+                etag_revision: Some(2),
+                audit_ref: aref,
+            }),
+        );
+        let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+        assert_eq!(r.status, 500, "{why}");
+        assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN", "{why}");
+        let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304", "{why}");
+        assert!(
+            r.audit_ref.is_empty(),
+            "{why}: no reference rides on a non-success"
+        );
+    }
+    let f = Fwd::failing(
+        1,
+        Forwarded::Answered(DispatchResponse {
+            status: 200,
+            body: b"{}".to_vec(),
+            etag_revision: Some(2),
+            audit_ref: t1(),
+        }),
+    );
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.audit_ref, t1());
+}
+
+/// One change to a well-formed request.
+type Edit = Box<dyn Fn(&mut DispatchRequest)>;
+
+/// DENY: fields 3, 4 and 9 are the agent's; a dispatch without them, or with node authority, a principal of another
+/// cluster, or a malformed binding, is a host defect: refused as malformed before authorization, nothing forwarded.
+#[test]
+fn deny_a_dispatch_without_the_agents_caller_fields_forwards_nothing() {
+    let node = dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Node as i32,
+        id: CLUSTER.to_vec(),
+    };
+    let mut other = principal();
+    other.authority = Some(dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Cluster as i32,
+        id: vec![0x0d; 16],
+    });
+    let edits: [(&str, Edit); 7] = [
+        // (ruling D) field 14 absent: CP-019's owner check would have no generation to compare
+        (
+            "no principal state generation",
+            Box::new(|r| r.principal_state_generation = 0),
+        ),
+        ("no authority", Box::new(|r| r.authority = None)),
+        (
+            "node authority",
+            Box::new(move |r| {
+                r.authority = Some(node.clone());
+                r.principal.as_mut().unwrap().authority = Some(node.clone());
+            }),
+        ),
+        ("no principal", Box::new(|r| r.principal = None)),
+        (
+            "principal of another cluster",
+            Box::new(move |r| r.principal = Some(other.clone())),
+        ),
+        ("no idempotency", Box::new(|r| r.idempotency = None)),
+        (
+            "7-byte fingerprint",
+            Box::new(|r| r.idempotency.as_mut().unwrap().key_fingerprint = FP[..7].to_vec()),
+        ),
+    ];
+    for (why, edit) in edits {
+        let mut req = request(NONE, Some(1));
+        edit(&mut req);
+        let f = Fwd::new(1);
+        // an allow-all authorizer that would panic on a wrong principal: never asked
+        let r = update_k(&req, &Authz(Ok(())), &f);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE", "{why}");
+        assert!(f.seen.borrow().is_empty(), "{why}");
+    }
+}
+
+/// nv-stx5's rider (g) at CP-023: CP-019's concurrent loser (two first requests under one key, the second losing the
+/// idempotency record's insert) answers `MD_CONFLICT`; CP-023 passes it through unchanged, so the client gets the
+/// registry's retryable answer (`overloaded`, retry class `backoff`): never a 2xx, never `ERR_IDEMPOTENCY_KEY_REUSED`.
+#[test]
+fn kms2e_ii_a2_a_concurrent_losers_md_conflict_reaches_the_client_retryable() {
+    let lost = dispatch::problem_response(nv_stx_errors::md::MD_CONFLICT, &RID).unwrap();
+    let f = Fwd::failing(1, Forwarded::Answered(lost.clone()));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r, lost);
+    assert!(!(200..300).contains(&r.status), "{}", r.status);
+    assert_eq!(detail_code(&r), "MD_CONFLICT");
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["retry"]["class"], "backoff");
+    assert_eq!(p["code"], "overloaded");
+    // the forward happened once; nothing was retried behind the client's back
+    assert_eq!(f.seen.borrow().len(), 1);
+}
+
+/// DENY (#2250 review M1; SEAM-20 INV-ERR-13): CP-019's `MD_AMBIGUOUS_COMMIT`, rendered as storage renders it (effect
+/// unknown, `reconcile` kind `commit` with the commit identity, operator audience only), never reaches the route's
+/// caller as it is: CP-023 answers `ERR_OUTCOME_UNKNOWN` reconciled by the Idempotency-Key fingerprint, exactly the
+/// answer of an unanswered forward, with no commit kind, no commit identity and not the key itself in the document.
+/// PRESERVE: a refusal whose effect is known (a stale If-Match's `ERR_REVISION_CONFLICT`) still passes through byte
+/// for byte.
+#[test]
+fn deny_an_ambiguous_commit_is_rewritten_to_outcome_unknown_by_the_key_fingerprint() {
+    const COMMIT_ID: &str = "ci_01h00000000000000000000077";
+    let ambiguous = dispatch::problem_response_reconciled(
+        nv_stx_errors::md::MD_AMBIGUOUS_COMMIT,
+        &RID,
+        Some(nv_stx_errors::map::problem::ProblemReconcile {
+            kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+            id: COMMIT_ID.to_owned(),
+        }),
+    )
+    .unwrap();
+    let a: serde_json::Value = serde_json::from_slice(&ambiguous.body).unwrap();
+    assert_eq!(
+        (a["detail_code"].as_str(), a["reconcile"]["kind"].as_str()),
+        (Some("MD_AMBIGUOUS_COMMIT"), Some("commit")),
+        "the fixture is CP-019's operator-only rendering"
+    );
+    let f = Fwd::failing(1, Forwarded::Answered(ambiguous));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(p["effect"], "unknown");
+    assert_eq!(p["reconcile"]["kind"], "idempotency");
+    assert_eq!(p["reconcile"]["id"], "a1b2c3d401020304");
+    let text = String::from_utf8_lossy(&r.body);
+    assert!(!text.contains(COMMIT_ID), "{text}");
+    assert!(!text.contains("commit\""), "{text}");
+    assert!(!text.contains(KEY), "{text}");
+    // the same answer an unanswered forward gets
+    let u = update_k(
+        &request(NONE, Some(1)),
+        &Authz(Ok(())),
+        &Fwd::failing(1, Forwarded::Unknown),
+    );
+    assert_eq!((r.status, r.body), (u.status, u.body));
+    assert_eq!(f.seen.borrow().len(), 1);
+
+    let stale =
+        dispatch::problem_response(nv_stx_errors::err::ERR_REVISION_CONFLICT, &RID).unwrap();
+    let f = Fwd::failing(1, Forwarded::Answered(stale.clone()));
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r, stale);
+}
+
+/// KMS 2e (ii-a2) ruling C, CP-023's half: the production pre-check. DENY, nothing forwarded and the one concealed
+/// `AUZ_DENIED` CP-019's owner check also answers: a system principal, and a principal of another tenant (however
+/// valid its session). ALLOW: a principal of the target's own tenant goes on to the forward, where CP-019 decides.
+#[test]
+fn kms2e_ii_a2_the_precheck_refuses_system_and_other_tenant_principals() {
+    let other_tenant = {
+        let mut p = principal();
+        p.home_tenant_id = vec![0x62; 16];
+        p
+    };
+    let system = {
+        let mut p = principal();
+        p.home_tenant_id = vec![];
+        p.kind = dispatch::PrincipalKind::ServiceAccount as i32;
+        p
+    };
+    for (why, p) in [("another tenant's", other_tenant), ("a system", system)] {
+        let mut req = request(NONE, Some(1));
+        req.principal = Some(p);
+        let f = Fwd::new(1);
+        let r = update(&req, &TenantHomePrecheck, &f);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{why} principal"
+        );
+        assert!(
+            f.seen.borrow().is_empty(),
+            "{why} principal: nothing forwarded"
+        );
+    }
+    // ALLOW: the target tenant's principal reaches CP-019
+    let f = Fwd::new(1);
+    let r = update(&request(NONE, Some(1)), &TenantHomePrecheck, &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(f.seen.borrow().len(), 1);
+}

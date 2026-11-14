@@ -12,7 +12,8 @@
 //! `owner.provider` names a [`ProviderRole`]. It is `unavailable` when its role is not installed
 //! (`feature_not_installed`) or not available (`provider_unavailable`), or a served row needs a host dependency that
 //! is missing ([`row_dependency`], `dependency_unavailable`); otherwise `implemented-unqualified` when one of its rows
-//! is served (not `Reserved`), and `planned` when none is (INV-MGT-34). The served document is the committed generated
+//! is served (not `Reserved`, and not `ProductDispatch` while the agent has no dispatch), and `planned` when none is
+//! (INV-MGT-34). The served document is the committed generated
 //! one without the operations whose row is `Reserved` or whose feature is `planned` by its rows (§3.25 "Served
 //! document"); an `unavailable` feature's operations stay in it.
 
@@ -621,9 +622,16 @@ pub fn features_of(
         if rows.is_empty() && role.is_none() {
             continue;
         }
+        // SEAM-17 INV-MGT-34: a ProductDispatch row is not served until the agent's dispatch exists (KMS 2e (ii-a2): it
+        // answers ERR_FEATURE_PLANNED), so like a Reserved row it never makes its feature implemented
         let served: Vec<_> = rows
             .iter()
-            .filter(|r| !matches!(r.class, RouteClass::Reserved { .. }))
+            .filter(|r| {
+                !matches!(
+                    r.class,
+                    RouteClass::Reserved { .. } | RouteClass::ProductDispatch { .. }
+                )
+            })
             .collect();
         // S4-R5: the code is the first cause; `missing` lists every cause, roles first, then dependencies
         let mut code = None;
@@ -721,9 +729,11 @@ pub fn served_document_of(
             if !METHODS.contains(&k.as_str()) {
                 return true;
             }
-            let reserved = op.get("x-nv-stx-route-class").and_then(Value::as_str)
-                == Some("Reserved")
-                || op.get("x-nv-stx-stage").is_some();
+            // a ProductDispatch operation is planned on this host until the agent's dispatch exists (INV-MGT-34)
+            let reserved = matches!(
+                op.get("x-nv-stx-route-class").and_then(Value::as_str),
+                Some("Reserved" | "ProductDispatch")
+            ) || op.get("x-nv-stx-stage").is_some();
             let feature_planned = op
                 .get("x-nv-stx-feature")
                 .and_then(Value::as_str)
@@ -1033,6 +1043,9 @@ mod tests {
             let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
             if matches!(r.class, RouteClass::Reserved { .. }) {
                 assert!(op.is_null(), "{} is Reserved", r.operation.0);
+            } else if matches!(r.class, RouteClass::ProductDispatch { .. }) {
+                // KMS 2e (ii-a2): planned on this host until the agent's dispatch exists (INV-MGT-34)
+                assert!(op.is_null(), "{} is ProductDispatch", r.operation.0);
             } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
                 // served on agent.mgmt.local or agent.recovery.local only: the network document has no operation for
                 // it (its path may still carry a network row of another method, as the console-binding item's GET
@@ -1066,6 +1079,32 @@ mod tests {
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"
         );
+        // the first ProductDispatch row's path is gone with it, and the row never makes its feature implemented: API-B14
+        // with only its ProductDispatch row is planned; its served row (the KMS relay, #2233) makes it
+        // implemented-unqualified
+        assert!(
+            doc["paths"]
+                .get("/v1/namespaces/{namespace_id}/security-profile")
+                .is_none()
+        );
+        let b14 = |routes: &[crate::route::RouteSpec]| {
+            features_of(COVERAGE_MANIFEST, routes, &HostFacts::complete())
+                .unwrap()
+                .into_iter()
+                .find(|f| f.feature_id == "API-B14")
+                .expect("API-B14 has a registry row, so it is reported")
+                .state
+        };
+        let without_served_b14: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| {
+                r.feature != "API-B14" || matches!(r.class, RouteClass::ProductDispatch { .. })
+            })
+            .copied()
+            .collect();
+        assert!(without_served_b14.iter().any(|r| r.feature == "API-B14"));
+        assert_eq!(b14(&without_served_b14), FeatureState::Planned);
+        assert_eq!(b14(ROUTES), FeatureState::ImplementedUnqualified);
         assert_eq!(doc["openapi"], "3.1.0");
     }
 

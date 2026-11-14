@@ -24,8 +24,9 @@ use nv_stx_errors::{ErrorCode, NvStxError, ext};
 use nv_stx_extension_api::dispatch::{CandidateView, HookDispatcher, PrePublishOutcome};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::HookId;
+use nv_stx_kernel::publication::release::ReleaseDecision;
 use nv_stx_object_io::pipeline::engine::{PutMetadata, PutRequest};
-use nv_stx_object_io::pipeline::publication::{GateFacts, PublishGate};
+use nv_stx_object_io::pipeline::publication::{GateFacts, PublishGate, ReleaseRecord};
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, InternalGenerationId};
@@ -96,12 +97,36 @@ impl<'a> Candidate<'a> {
 /// SHA-256, or a Complete's ordered-parts digest (task 3 (b), `CompleteCandidate::parts_digest`).
 /// With both it and the gate's receipt book, each answer mints a receipt, and an allowing receipt that satisfies the
 /// whole §3.16.1 predicate answers in place of the gate (span outcome `reused`), when the bed turns reuse on.
+///
+/// S3.5: the product calls [`run_released`] on every path (a PUT's and a Complete's release row records the decision);
+/// this metadata-only form remains for the tests that check the answer alone.
+#[cfg(test)]
 pub(crate) fn run(
     g: &PrePublishGate,
     ctx: &RequestContext,
     c: &Candidate<'_>,
     content: Option<(InternalGenerationId, [u8; 32])>,
 ) -> Result<PutMetadata, (RpcStatus, ErrorCode)> {
+    run_released(g, ctx, c, content).map(|(md, _)| md)
+}
+
+/// S3.3 (WP-D2-03): the release row's record of the kernel's decision `d`.
+fn record(d: &ReleaseDecision) -> ReleaseRecord {
+    ReleaseRecord {
+        state: d.state,
+        receipts: d.refs.clone(),
+        binding_set_generation: d.binding_set_generation(),
+    }
+}
+
+/// [`run`], and the kernel's release decision that released the candidate, for its version release row (S3.3). `None`
+/// when no decision was taken: no receipt book or no content (the ungated row), or an optional gate skipped.
+pub(crate) fn run_released(
+    g: &PrePublishGate,
+    ctx: &RequestContext,
+    c: &Candidate<'_>,
+    content: Option<(InternalGenerationId, [u8; 32])>,
+) -> Result<(PutMetadata, Option<ReleaseRecord>), (RpcStatus, ErrorCode)> {
     let timer = super::spans::Timer::start();
     let facts = match (
         &g.receipts,
@@ -116,7 +141,8 @@ pub(crate) fn run(
     // a reused receipt still passes the kernel's release decision, at this candidate and now (task 2)
     if let Some((book, f)) = &facts
         && let Some((receipt, md)) = book.reuse(f)
-        && book.release(f, Some(&receipt), true).state == ReleaseState::Released
+        && let Some(d) = Some(book.release(f, Some(&receipt), true))
+            .filter(|d| d.state == ReleaseState::Released)
     {
         timer.end_hook(
             super::spans::HookSpan {
@@ -131,17 +157,22 @@ pub(crate) fn run(
             receipt = %receipt.receipt,
             "exec: object.pre-publish satisfied by a reused receipt; the gate was not asked"
         );
-        return Ok(md);
+        // S3.3: the release row records the decision that released the candidate
+        return Ok((md, Some(record(&d))));
     }
     let mut out = answer(&*g.gate, ctx, c);
+    let mut released = None;
     if let Some((book, f)) = &facts {
         let receipt = book.record(f, &out.clone().map_err(|(_, code)| code));
         // WP-D2-03 task 2 (SEAM-16 INV-EXT-18, SEAM-20 INV-ERR-30): an accepted answer publishes only when the kernel
         // releases the candidate on its receipt; a missing or not-clean required receipt refuses, never a pass
-        if out.is_ok()
-            && let Some(refusal) = unreleased(book.release(f, receipt.as_ref(), false).state)
-        {
-            out = Err(refusal);
+        if out.is_ok() {
+            let d = book.release(f, receipt.as_ref(), false);
+            match unreleased(d.state) {
+                Some(refusal) => out = Err(refusal),
+                // S3.3: the release row records the decision that released the candidate
+                None => released = Some(record(&d)),
+            }
         }
     }
     let skipped = super::put_admit::skips(g.optional, &out);
@@ -162,9 +193,9 @@ pub(crate) fn run(
     if skipped {
         // skip-on-timeout: the request's own metadata, exactly as with no gate bound
         super::put_admit::skipped_warn("object.pre-publish", &out);
-        return Ok(c.metadata.clone());
+        return Ok((c.metadata.clone(), None));
     }
-    out
+    out.map(|md| (md, released))
 }
 
 fn answer(

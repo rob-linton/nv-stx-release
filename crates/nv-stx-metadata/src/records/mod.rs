@@ -40,9 +40,24 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
+// S3.5 slice 2 (SEAM-16 §3.17): a derived output's lineage record, DerivedArtifact 0x17 (pilot schema 0x0335).
+pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
 // 0x032D).
 pub mod namespace_security_profile;
+// KMS slice 2e (ii-a2): a cluster-authority management mutation's idempotency record, Idempotency 0x0B (pilot schema
+// 0x032E), written in the mutation's own transaction (SEAM-17 §3.6).
+pub mod idempotency;
+// S1.18 sub-item (the agent.mgmt.cluster session verifier): the cluster Session 0x28, CredentialHashIndex 0x29 and a
+// minimal Principal 0x04 body (pilot schemas 0x032F-0x0331), read only; the issuer is a later slice.
+pub mod cluster_session;
+// KMS 2e (ii-a2): SEAM-14 §3.3 TenantRecord 0x01 (minimal subset; pilot schema 0x0332), read only by the namespace
+// security-profile update's owner check; no bed or product writer yet (owed).
+pub mod tenant_record;
+// Every body's schema_id is unique, SEAM-03 §3.6 (the central list and its completeness check).
+#[cfg(test)]
+#[path = "schema_ids_tests.rs"]
+mod schema_ids_tests;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
