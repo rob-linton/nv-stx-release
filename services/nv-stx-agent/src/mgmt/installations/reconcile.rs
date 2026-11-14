@@ -1,0 +1,320 @@
+//! The restart reconciliation of an installation left `activating` (SEAM-19 §3.17 "Crash recovery"; EX-D0-04 finding
+//! F2: a `kill -9` after a create's 202 left the record `activating` and its operation `awaiting_reconciliation`, so
+//! every later create was `ERR_FAILED_PREREQUISITE` and the DELETE `EXT_INSTALLATION_ACTIVE`).
+//!
+//! At agent start ([`reconcile_at_start`], one worker thread), each installation whose latest `0x8032` record is
+//! `activating{g, A}` and whose create operation is not terminal is decided from durable state only: that record, the
+//! instance's previous `active` record (generation `n = g - 1`, its release `P`; none when `n` is 0) and what
+//! `ActivateGeneration` leaves on disk, `installations/<instance>/active` and `generation`
+//! (`crate::release::activation_disk`). Nothing is activated and nothing on disk is changed or rolled back.
+//!
+//! 1. **Settle the helper first.** Under the queue's `flock` (`helper::submit`'s), every queued request bound to the
+//!    record's seq is withdrawn: the helper consumes a request by unlinking it before acting, so one withdrawn here is
+//!    never acted on. Then one `InstallRelease` of `A` is asked, bound to the same seq: the helper unit is a systemd
+//!    oneshot, so its answer (executed or refused) comes after any run the killed agent had started, and the disk no
+//!    longer moves. `InstallRelease` is idempotent, verifies an installed tree and never overwrites one; it is not an
+//!    activation (the precedent is `service_upgrades::resume`). No answer in time leaves everything as it is, for the
+//!    next start.
+//! 2. **Read the disk** and decide ([`decide`]; an unreadable or untrusted layout decides nothing):
+//!
+//! | `generation` | `active` | Outcome |
+//! |---|---|---|
+//! | `g` | `A` | `active{g}`, the operation `succeeded`, `ext.installation.activated`: step 4 completed, "activation reconciled"; the provider's Start follows, bound to that record |
+//! | `n` (absent for 0) | `P` (absent for 0) | `failed{g}` `DEP_UPGRADE_INTERRUPTED`, the operation `failed`: failed before the switch, the previous generation unchanged |
+//! | anything else | | `failed{g}` `DEP_ACTIVATION_UNCERTAIN`, the operation `failed`: the disk shows neither; nothing is reverted |
+//!
+//! The outcome is one batch (record, operation rev, audit record), journalled with its `fdatasync` before it is
+//! reported ([`super::finish`]). Either `failed` record ends the in-flight state, so later creates and the DELETE are
+//! served again.
+//!
+//! **Fail-closed choices** (SEAM-19 §3.17 names the two states, not their codes): the link alone cannot tell `n` from
+//! `g` when `A == P` (a reinstall of the same release), so completion needs the generation file, which
+//! `ActivateGeneration` writes last; a link switched with the generation still at `n` is not completion. The codes are
+//! the registered SEAM-19 ones whose §6 meaning matches: `DEP_UPGRADE_INTERRUPTED` (interrupted before the boundary,
+//! nothing changed, not retried) and `DEP_ACTIVATION_UNCERTAIN` (the activation state is not known; never repeated
+//! blindly).
+
+use std::os::fd::OwnedFd;
+
+use nv_stx_config::helper::{HelperAction, HelperRequest};
+use nv_stx_config::installation_record::{InstallationRecord, InstallationState};
+use nv_stx_errors::{dep, err};
+use nv_stx_mgmt_api::installation::installation_path;
+use nv_stx_mgmt_api::operation::{OperationKind, Origin};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::NodeId;
+
+use super::{
+    ACTION_PLUGIN_INSTALLATION, PackageHost, Started, Step, ask, batch_record, finish,
+    indexed_records, name, op_frames, origin_flags, start_unit,
+};
+use crate::release::{ActivationDisk, ReleaseRoot, activation_disk};
+
+/// What the disk shows for an installation left `activating` (module doc, the table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The generation file is at `g` and the link names the record's release: the activation completed.
+    Activated,
+    /// The generation and the link are the previous generation's: nothing switched.
+    BeforeSwitch,
+    /// Anything else.
+    Uncertain,
+}
+
+/// The decision of the module's table for the record `activating{generation, target}`, whose instance's previous
+/// `active` release is `previous` (`None` when `generation - 1` is 0), against `disk`.
+pub(crate) fn decide(
+    target: [u8; 32],
+    generation: u64,
+    previous: Option<[u8; 32]>,
+    disk: &ActivationDisk,
+) -> Verdict {
+    let link = disk.link.map(|d| d.0);
+    if disk.generation == Some(generation) && link == Some(target) {
+        return Verdict::Activated;
+    }
+    // the helper's generation file is absent for 0 (it never writes a 0)
+    let before = generation.checked_sub(1).filter(|n| *n > 0);
+    if disk.generation == before && link == previous {
+        Verdict::BeforeSwitch
+    } else {
+        Verdict::Uncertain
+    }
+}
+
+/// An installation left `activating`, with what its worker would have held.
+struct Pending {
+    started: Started,
+    previous: Option<[u8; 32]>,
+}
+
+/// At agent start: reconciles every installation left `activating` on its own thread (module doc).
+pub(crate) fn reconcile_at_start(p: &std::sync::Arc<PackageHost>) {
+    let host = std::sync::Arc::clone(p);
+    let spawned = std::thread::Builder::new()
+        .name("nv-stx-install-reconcile".to_owned())
+        .spawn(move || reconcile_pending(&host));
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "installations: no reconciliation thread; an activating installation stays in flight");
+    }
+}
+
+/// The module's reconciliation, blocking (the helper waits). Returns how many installations it settled.
+pub(crate) fn reconcile_pending(p: &PackageHost) -> usize {
+    let pending = match p.install_txn(|t| {
+        if t.ops.unreadable() {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        }
+        let frames = t.journal.frames();
+        let records = indexed_records(frames)?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        let mut latest: Vec<(usize, &InstallationRecord)> = Vec::new();
+        for (i, r) in &records {
+            latest.retain(|(_, l)| l.installation_id != r.installation_id);
+            latest.push((*i, r));
+        }
+        let mut out = Vec::new();
+        for (at, rec) in latest
+            .into_iter()
+            .filter(|(_, r)| r.state == InstallationState::Activating)
+        {
+            let path = installation_path(&rec.installation_id);
+            // the create's operation: its first record follows this record in one batch (`created_by`'s rule)
+            let op = op_frames(frames)
+                .find(|(i, o)| {
+                    o.rev == 1
+                        && o.kind == OperationKind::PluginInstallation
+                        && o.target == path
+                        && batch_record(frames, *i).is_some_and(|b| b == *rec)
+                })
+                .and_then(|(_, o)| t.ops.get(&o.operation_id).cloned());
+            let (Some(op), Some(seq), Some(from)) = (
+                op.filter(|o| !o.state.is_terminal()),
+                frames.get(at).map(|f| f.seq),
+                rec.generation.checked_sub(1),
+            ) else {
+                tracing::error!(f.installation_id = %rec.installation_id.to_text(),
+                    "installations: an activating installation has no unsettled create operation; not reconciled");
+                continue;
+            };
+            let previous = (from > 0)
+                .then(|| {
+                    records
+                        .iter()
+                        .rev()
+                        .find(|(_, r)| {
+                            r.instance == rec.instance
+                                && r.state == InstallationState::Active
+                                && r.generation == from
+                        })
+                        .map(|(_, r)| r.artifact)
+                })
+                .flatten();
+            let action = if op.origin == Origin::Recovery {
+                crate::recovery::providers::ACTION_RECOVERY_PROVIDERS
+            } else {
+                ACTION_PLUGIN_INSTALLATION
+            };
+            out.push(Pending {
+                started: Started {
+                    installation_id: rec.installation_id,
+                    operation_id: op.operation_id,
+                    owner: op.initiated_by,
+                    node,
+                    instance: rec.instance,
+                    artifact: ArtifactDigest(rec.artifact),
+                    from,
+                    epoch: t.mode.epoch,
+                    seq,
+                    action,
+                    origin_flags: origin_flags(op.origin),
+                },
+                previous,
+            });
+        }
+        Ok(out)
+    }) {
+        Ok(p) => p,
+        Err(code) => {
+            tracing::error!(
+                f.code = code.name().unwrap_or("?"),
+                "installations: the store could not be read at start; nothing reconciled"
+            );
+            return 0;
+        }
+    };
+    let mut settled = 0;
+    for job in pending {
+        if reconcile_one(p, &job) {
+            settled += 1;
+        }
+    }
+    settled
+}
+
+/// One installation (module doc, steps 1 and 2); true when its outcome was journalled.
+fn reconcile_one(p: &PackageHost, job: &Pending) -> bool {
+    let s = &job.started;
+    let id = s.installation_id.to_text();
+    match withdraw(p, s.seq) {
+        Ok(n) if n > 0 => {
+            tracing::warn!(f.installation_id = %id, f.journal_seq = s.seq, withdrawn = n,
+                "installations: queued helper requests of the interrupted installation withdrawn");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(f.installation_id = %id, error = %e,
+                "installations: the helper queue could not be read; not reconciled until the next start");
+            return false;
+        }
+    }
+    // the barrier: the helper answers this only after any run the killed agent had started
+    let barrier = ask(
+        p,
+        &s.bound(s.seq),
+        HelperAction::InstallRelease {
+            artifact: s.artifact,
+        },
+    );
+    if barrier == Step::Unknown {
+        tracing::warn!(f.installation_id = %id,
+            "installations: no helper answer at the reconciliation; not reconciled until the next start");
+        return false;
+    }
+    let disk = match read_disk(p, s) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!(f.installation_id = %id, f.instance = s.instance.as_str(), error = %e,
+                "installations: the activation state on disk could not be read; not reconciled until the next start");
+            return false;
+        }
+    };
+    let generation = s.from.saturating_add(1);
+    let verdict = decide(s.artifact.0, generation, job.previous, &disk);
+    tracing::warn!(
+        f.installation_id = %id,
+        f.operation_id = %s.operation_id.to_text(),
+        f.instance = s.instance.as_str(),
+        f.artifact = %s.artifact,
+        f.generation = generation,
+        f.journal_seq = s.seq,
+        disk.generation = ?disk.generation,
+        disk.link = ?disk.link.map(|d| d.to_string()),
+        previous = ?job.previous.map(|d| ArtifactDigest(d).to_string()),
+        barrier = ?barrier,
+        verdict = ?verdict,
+        "installations: an installation left activating is reconciled from the journal and the disk"
+    );
+    let step = match verdict {
+        Verdict::Activated => Step::Executed,
+        Verdict::BeforeSwitch => Step::Refused(name(dep::DEP_UPGRADE_INTERRUPTED)),
+        Verdict::Uncertain => Step::Refused(name(dep::DEP_ACTIVATION_UNCERTAIN)),
+    };
+    if let Some(active_seq) = finish(p, s, step) {
+        tracing::info!(f.installation_id = %id, f.journal_seq = active_seq, "activation reconciled");
+        start_unit(p, &s.bound(active_seq), s.instance, s.artifact);
+    }
+    p.reconcile_providers();
+    // `finish` logs a batch it could not journal; the operation is then still unsettled, for the next start
+    p.install_txn(|t| {
+        Ok(t.ops
+            .get(&s.operation_id)
+            .is_some_and(|r| r.state.is_terminal()))
+    })
+    .unwrap_or(false)
+}
+
+/// The activation state of `s`'s instance, read beneath the store's release layout.
+fn read_disk(p: &PackageHost, s: &Started) -> Result<ActivationDisk, String> {
+    let l = p.release_layout();
+    let root: OwnedFd = rustix::fs::open(
+        l.root.as_path(),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| format!("{}: {e}", l.root.display()))?;
+    activation_disk(
+        &ReleaseRoot {
+            root: &root,
+            root_path: &l.root,
+            state: l.state,
+            owner_uid: l.owner,
+        },
+        s.instance.as_str(),
+    )
+}
+
+/// Withdraws every queued helper request bound to `seq`, under the queue's `flock` (`helper::submit`'s): the helper
+/// never acts on a request it could not unlink. Returns how many it withdrew; a request that is gone already was taken.
+fn withdraw(p: &PackageHost, seq: u64) -> std::io::Result<usize> {
+    let (queue, _, _) = p.helper();
+    let lock = std::fs::File::open(queue)?;
+    lock.lock()?;
+    let mut n = 0;
+    for e in std::fs::read_dir(queue)? {
+        let e = e?;
+        let file = e.file_name();
+        if !file.to_string_lossy().ends_with(".json") {
+            continue;
+        }
+        // a request the agent wrote is bounded; anything that does not parse is not one of this record's
+        let Ok(bytes) = std::fs::read(e.path()) else {
+            continue;
+        };
+        if HelperRequest::parse(&bytes).is_ok_and(|r| r.journal_seq == seq) {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => n += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(n)
+}

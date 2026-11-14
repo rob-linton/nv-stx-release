@@ -526,6 +526,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // S2.2 task 7b: a native-dependency service upgrade left installing asks the helper's InstallRelease again,
         // which verifies an installed tree and never overwrites it (a reconciliation, SEAM-20 INV-ERR-13)
         mgmt::package::service_upgrades::resume(p);
+        // EX-D0-04 F2: an installation an earlier process left activating is decided from the journal and the disk
+        // (SEAM-19 §3.17 "Crash recovery"): active if ActivateGeneration's effect is there, else failed; never activated
+        mgmt::installations::reconcile_at_start(p);
     }
     // owner ruling G2-R3: report_seq is the host journal's committed head after startup recovery (the frame sequence
     // the audit list's positions are, read by the one `journal_head` GET /v1/events starts from), fixed for this
