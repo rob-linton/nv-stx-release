@@ -16,8 +16,9 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_kms_core::custody::{
     CustodyCall, CustodyCapabilities, CustodyDescriptor, CustodyError, CustodyProvider,
     CustodyProviderId, KEY_LEN, KMS_KWP_CTX_V1, KekWrapContext, KeyId, KeyRef, KeyVersion,
-    NamespaceScope, ProviderClass, ProviderCredentialRef, ProviderOperation, ProviderResult,
-    ProviderSession, SecretArena, SecretSlot, WorkingKeyWrapContext, kwp_ctx_v1_unwrap,
+    NamespaceScope, PoolDek, PoolKek, ProviderClass, ProviderCredentialRef, ProviderOperation,
+    ProviderResult, ProviderSession, SecretArena, SecretSlot, WorkingKeyWrapContext, WrapContext,
+    key_wrap_v1_unwrap_into, key_wrap_v1_wrap, kwp_ctx_v1_unwrap, kwp_ctx_v1_unwrap_into,
     kwp_ctx_v1_wrap,
 };
 
@@ -208,6 +209,91 @@ impl SoftwareSession {
             .ok_or(CustodyError::BadSecretLength)?;
         Ok(ProviderResult::Unwrapped { wrapping, secret })
     }
+
+    /// The pool KEK, opened from its persistence form under the NRK (read in place from the caller's locked slot)
+    /// straight into a slot of this session's arena; the slot is wiped when the caller drops it.
+    fn open_pool_kek(&self, k: &PoolKek<'_>) -> Result<SecretSlot, CustodyError> {
+        let mut slot = self.arena.alloc()?;
+        let opened = k
+            .nrk
+            .expose(|n| {
+                let n = <&[u8; KEY_LEN]>::try_from(n).map_err(|_| CustodyError::BadSecretLength)?;
+                slot.fill(|out| kwp_ctx_v1_unwrap_into(n, &k.kek_ctx, k.kek_blob, out))
+                    .ok_or(CustodyError::BadSecretLength)?
+                    .map_err(|_| CustodyError::UnwrapFailed)
+            })
+            .ok_or(CustodyError::BadSecretLength)??;
+        if opened != KEY_LEN {
+            return Err(CustodyError::UnwrapFailed);
+        }
+        Ok(slot)
+    }
+
+    /// `count` fresh DEKs, each in a slot of the batch's own locked arena, wrapped under the KEK with
+    /// `aes256-kwp-ctx-v1` and `wrap_ctx`.
+    fn issue_pool_deks(
+        &self,
+        k: &PoolKek<'_>,
+        wrap_ctx: &WrapContext,
+        count: u16,
+    ) -> Result<ProviderResult, CustodyError> {
+        let kek = self.open_pool_kek(k)?;
+        // SEAM-22 INV-KMS-31: the batch's DEKs live in their own locked, non-dumpable arena (no unlocked fallback)
+        let arena = SecretArena::new(
+            usize::from(count)
+                .checked_mul(KEY_LEN)
+                .ok_or(CustodyError::BadSecretLength)?,
+            KEY_LEN,
+        )?;
+        let mut deks = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let mut dek = arena.alloc()?;
+            // SEAM-15 INV-KEY-13: every pool DEK is fresh from the OS-backed generator, single use
+            dek.fill(|b| self.rng.fill(b))
+                .ok_or(CustodyError::BadSecretLength)?
+                .map_err(|_| CustodyError::Crypto)?;
+            // SEAM-15 OD-KEY-23: the KWP key schedule derived from the KEK lives in aws-lc's memory for the call
+            let wrapped = kek
+                .expose(|kk| {
+                    let kk = <&[u8; KEY_LEN]>::try_from(kk)
+                        .map_err(|_| CustodyError::BadSecretLength)?;
+                    dek.expose(|d| {
+                        let d = <&[u8; KEY_LEN]>::try_from(d)
+                            .map_err(|_| CustodyError::BadSecretLength)?;
+                        key_wrap_v1_wrap(kk, wrap_ctx, d).map_err(|_| CustodyError::Crypto)
+                    })
+                    .ok_or(CustodyError::BadSecretLength)?
+                })
+                .ok_or(CustodyError::BadSecretLength)??;
+            deks.push(PoolDek { dek, wrapped });
+        }
+        Ok(ProviderResult::PoolDeks { kek: k.kek, deks })
+    }
+
+    /// One pool DEK unwrapped under the KEK with `aes256-kwp-ctx-v1` and `wrap_ctx`, straight into a slot of this
+    /// session's arena.
+    fn unwrap_pool_dek(
+        &self,
+        k: &PoolKek<'_>,
+        wrap_ctx: &WrapContext,
+        wrapped: &[u8],
+    ) -> Result<ProviderResult, CustodyError> {
+        let kek = self.open_pool_kek(k)?;
+        let mut secret = self.arena.alloc()?;
+        // SEAM-15 OD-KEY-23: as for the wrap; a failure wipes the slot (no partial key bytes, OD-KEY-02 C4)
+        kek.expose(|kk| {
+            let kk = <&[u8; KEY_LEN]>::try_from(kk).map_err(|_| CustodyError::BadSecretLength)?;
+            secret
+                .fill(|out| key_wrap_v1_unwrap_into(kk, wrap_ctx, wrapped, out))
+                .ok_or(CustodyError::BadSecretLength)?
+                .map_err(|_| CustodyError::UnwrapFailed)
+        })
+        .ok_or(CustodyError::BadSecretLength)??;
+        Ok(ProviderResult::Unwrapped {
+            wrapping: k.kek,
+            secret,
+        })
+    }
 }
 
 /// Runs `f` on the KEK's 32 bytes, read in place from its locked slot.
@@ -245,6 +331,12 @@ impl ProviderSession for SoftwareSession {
                 ctx,
                 blob,
             } => self.unwrap(wrapping, &ctx, &blob),
+            ProviderOperation::IssuePoolDeks(k, wrap_ctx, count) => {
+                self.issue_pool_deks(&k, &wrap_ctx, count)
+            }
+            ProviderOperation::UnwrapPoolDek(k, wrap_ctx, wrapped) => {
+                self.unwrap_pool_dek(&k, &wrap_ctx, wrapped)
+            }
             _ => Err(CustodyError::Unsupported),
         }
     }

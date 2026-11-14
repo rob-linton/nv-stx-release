@@ -73,6 +73,16 @@ name = "cabi_fixture_second"
 crate-type = ["cdylib"]
 required-features = ["cabi-prototype"]
 
+# WP-M0-15 task 4 (design note §5.4): the M4 metadata-gate overhead harness, a sandboxed worker under the tier-U
+# `local_dev` plan; test tooling built off card, never packaged (INV-WS-50)
+[[example]]
+name = "gate_overhead"
+required-features = ["local-launch"]
+
+[[test]]
+name = "gate_overhead_m4"
+required-features = ["local-launch"]
+
 [[test]]
 name = "ct_ext_93_cabi_module"
 required-features = ["cabi-prototype"]
