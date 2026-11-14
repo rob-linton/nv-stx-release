@@ -162,18 +162,89 @@ fn the_body_is_compared_with_its_digest() {
 
 #[test]
 fn botocores_document_parses_and_duplicates_count_once() {
+    let keys = |d: &DeleteRequest| -> Vec<Vec<u8>> {
+        assert!(d.entries.iter().all(|e| e.version.is_none()));
+        d.entries.iter().map(|e| e.key.clone()).collect()
+    };
     let d = parse_delete(BODY).unwrap();
     assert!(d.quiet);
-    assert_eq!(d.keys, vec![b"p/a.txt".to_vec(), b"p/b & c.txt".to_vec()]);
+    assert_eq!(keys(&d), vec![b"p/a.txt".to_vec(), b"p/b & c.txt".to_vec()]);
     // no declaration, no namespace, whitespace, no Quiet, a repeated key, UTF-8 bytes kept
     let other = "<Delete>\n  <Object><Key>k1</Key></Object>\n  <Object><Key>caf\u{e9}</Key></Object>\n  \
                  <Object><Key>k1</Key></Object>\n</Delete>\n";
     let d = parse_delete(other.as_bytes()).unwrap();
     assert!(!d.quiet);
     assert_eq!(
-        d.keys,
+        keys(&d),
         vec![b"k1".to_vec(), "caf\u{e9}".as_bytes().to_vec()]
     );
+}
+
+/// S4.6: an entry's `VersionId` (what botocore sends for `delete-objects` with versions).
+/// ALLOW: kept as sent beside its key; the same key with another version, or with none, is another entry; the same key
+/// and version twice is one entry; `null` and SEAM-02's canonical text select that version (`entry_version`).
+/// DENY: two `VersionId`s in one `Object`, or one over `VERSION_ID_MAX`, are malformed; a `VersionId` that is empty, not
+/// canonical or not decodable is `DM_INVALID_ID` for that entry only (never the current version).
+#[test]
+fn a_version_id_names_its_entry_and_a_bad_one_is_that_entrys_error() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let doc = format!(
+        "<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object><Object><Key>k</Key></Object>\
+         <Object><Key>k</Key><VersionId>null</VersionId></Object><Object><Key>k</Key><VersionId>{v}</VersionId>\
+         </Object><Object><VersionId>bad</VersionId><Key>j</Key></Object></Delete>"
+    );
+    let d = parse_delete(doc.as_bytes()).unwrap();
+    let got: Vec<(&[u8], Option<&[u8]>)> = d
+        .entries
+        .iter()
+        .map(|e| (e.key.as_slice(), e.version.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (&b"k"[..], Some(v.as_bytes())),
+            (&b"k"[..], None),
+            (&b"k"[..], Some(&b"null"[..])),
+            (&b"j"[..], Some(&b"bad"[..])),
+        ],
+        "four entries: the repeated (k, v) once"
+    );
+    // ALLOW: the selectors, exactly as `?versionId=` reads them
+    assert_eq!(entry_version(None).unwrap(), PublicVersionSelector::Current);
+    assert_eq!(
+        entry_version(Some(b"null")).unwrap(),
+        PublicVersionSelector::Null
+    );
+    assert_eq!(
+        entry_version(Some(v.as_bytes())).unwrap(),
+        PublicVersionSelector::Id(t)
+    );
+    // DENY: a bad one is that entry's DM_INVALID_ID, never the current version
+    let lower = v.to_ascii_lowercase();
+    for bad in [&b""[..], b"bad", b"1abc", b"\xff", lower.as_bytes()] {
+        if bad == v.as_bytes() {
+            continue;
+        }
+        assert_eq!(
+            code(entry_version(Some(bad))),
+            nv_stx_errors::dm::DM_INVALID_ID,
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    // DENY: two VersionIds in one Object, and one too long, are malformed documents
+    let long = "1".repeat(VERSION_ID_MAX + 1);
+    for bad in [
+        "<Delete><Object><Key>a</Key><VersionId>null</VersionId><VersionId>null</VersionId></Object></Delete>"
+            .to_owned(),
+        format!("<Delete><Object><Key>a</Key><VersionId>{long}</VersionId></Object></Delete>"),
+        "<Delete><Object><VersionId>null</VersionId></Object></Delete>".to_owned(),
+    ] {
+        assert_eq!(code(parse_delete(bad.as_bytes())), codes::S3_XML_MALFORMED, "{bad}");
+    }
 }
 
 #[test]
@@ -187,7 +258,10 @@ fn a_thousand_keys_parse_and_a_thousand_and_one_are_malformed() {
         s
     };
     assert_eq!(
-        parse_delete(doc(KEYS_MAX).as_bytes()).unwrap().keys.len(),
+        parse_delete(doc(KEYS_MAX).as_bytes())
+            .unwrap()
+            .entries
+            .len(),
         KEYS_MAX
     );
     assert_eq!(
@@ -259,10 +333,6 @@ fn each_document_defect_is_refused() {
             codes::S3_XML_MALFORMED,
         ),
         (long_key.as_str(), codes::S3_XML_MALFORMED),
-        (
-            "<Delete><Object><Key>a</Key><VersionId>1abc</VersionId></Object></Delete>",
-            codes::S3_HEADER_UNSUPPORTED,
-        ),
     ] {
         assert_eq!(code(parse_delete(bad.as_bytes())), want, "{bad:?}");
     }
@@ -282,15 +352,21 @@ fn the_result_reports_each_key_and_quiet_keeps_only_errors() {
     let outcomes = [
         KeyOutcome {
             key: b"a<1>",
+            version: None,
             error: None,
+            marker: None,
         },
         KeyOutcome {
             key: b"b",
+            version: None,
             error: Some(denied.error()),
+            marker: None,
         },
         KeyOutcome {
             key: b"c",
+            version: None,
             error: Some(internal.error()),
+            marker: None,
         },
     ];
     let loud = String::from_utf8(delete_result_document(false, &outcomes)).unwrap();
@@ -311,4 +387,57 @@ fn the_result_reports_each_key_and_quiet_keeps_only_errors() {
     let quiet = String::from_utf8(delete_result_document(true, &outcomes)).unwrap();
     assert!(!quiet.contains("<Deleted>"), "{quiet}");
     assert_eq!(quiet.matches("<Error>").count(), 2);
+}
+
+/// S4.6: a version entry's result (the AWS `DeleteResult` shape). ALLOW: a removed version echoes its `VersionId`; a
+/// removed delete marker adds `DeleteMarker` and `DeleteMarkerVersionId`; a current delete that created a marker names
+/// the marker. DENY: a version entry's absence renders `NoSuchVersion` (a key entry's renders `NoSuchKey`), with the
+/// `VersionId` it named.
+#[test]
+fn a_version_entry_echoes_its_version_and_names_a_delete_marker() {
+    let gone = S3Error::code(err::ERR_CONCEALED_NOT_FOUND);
+    let outcomes = [
+        KeyOutcome {
+            key: b"k",
+            version: Some(b"null"),
+            error: None,
+            marker: None,
+        },
+        KeyOutcome {
+            key: b"m",
+            version: Some(b"1v"),
+            error: None,
+            marker: Some("1v"),
+        },
+        KeyOutcome {
+            key: b"c",
+            version: None,
+            error: None,
+            marker: Some("1new"),
+        },
+        KeyOutcome {
+            key: b"x",
+            version: Some(b"1gone"),
+            error: Some(gone.error()),
+            marker: None,
+        },
+        KeyOutcome {
+            key: b"y",
+            version: None,
+            error: Some(gone.error()),
+            marker: None,
+        },
+    ];
+    let doc = String::from_utf8(delete_result_document(false, &outcomes)).unwrap();
+    for want in [
+        "<Deleted><Key>k</Key><VersionId>null</VersionId></Deleted>",
+        "<Deleted><Key>m</Key><VersionId>1v</VersionId><DeleteMarker>true</DeleteMarker>\
+         <DeleteMarkerVersionId>1v</DeleteMarkerVersionId></Deleted>",
+        "<Deleted><Key>c</Key><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>1new</DeleteMarkerVersionId>\
+         </Deleted>",
+        "<Error><Key>x</Key><VersionId>1gone</VersionId><Code>NoSuchVersion</Code><Message>",
+        "<Error><Key>y</Key><Code>NoSuchKey</Code><Message>",
+    ] {
+        assert!(doc.contains(want), "{want} in {doc}");
+    }
 }

@@ -9407,6 +9407,210 @@ fn exec_answers_with(
     a
 }
 
+/// [`exec_answers_with`] for requests that carry a body (DeleteObjects): each `(head, body)` on its own connection.
+fn exec_answers_bodies(
+    tag: &str,
+    d: &Arc<Double>,
+    deleted: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Vec<Answer> {
+    let (c, storage) = case(tag);
+    let sc = delete_script(&storage, d, Duration::ZERO, Arc::clone(deleted), None);
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (head, body) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// `base64(md5(body))`, the `Content-MD5` a DeleteObjects body needs (RFC 4648 standard alphabet, padded; checked against
+/// Python's `base64.b64encode(hashlib.md5(DEL_BODY).digest())` = `DEL_MD5` below).
+fn content_md5(body: &[u8]) -> String {
+    use md5::Digest as _;
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let d: [u8; 16] = md5::Md5::digest(body).into();
+    let mut out = String::new();
+    for c in d.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// S4.6 (WP-D3-06, the dated slice "DeleteObjects VersionId"), security-relevant: an entry naming a `VersionId` is
+/// decided as `s3:DeleteObjectVersion` and removes exactly that version, as `DELETE ?versionId=` does.
+/// ALLOW: the owner's entry naming a versioned ID is resolved under that selector, deleted, and reported `Deleted` with
+/// its `VersionId`; an entry whose `VersionId` is not canonical is that entry's `<Error>` (`InvalidArgument`, with its
+/// `VersionId`), never resolved and never a current-version delete; a named delete marker is reported with
+/// `DeleteMarker` and `DeleteMarkerVersionId`.
+/// DENY: a key restricted to `s3:DeleteObject` is refused a version entry: as the first entry the whole request is `403`
+/// with no read and no DELETE; after an accepted key entry, that version entry alone is `AccessDenied`.
+/// PRESERVE: the same key's key entry is still deleted.
+#[test]
+fn delete_objects_version_entries_are_decided_as_delete_object_version_and_remove_only_that_version()
+ {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    assert_eq!(
+        content_md5(DEL_BODY),
+        DEL_MD5,
+        "harness: the Content-MD5 encoder"
+    );
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let req = |akid: &str, secret: &str, body: &str| {
+        let body = body.as_bytes().to_vec();
+        let md5 = content_md5(&body);
+        (delete_objects("own", akid, secret, &body, &md5), body)
+    };
+    let delete_only = || {
+        let mut d = world().serving_plan();
+        d.restrictions[0].2 = vec!["s3:DeleteObject".into()];
+        d
+    };
+    let doc = |a: &Answer| String::from_utf8(a.response.body.clone()).unwrap();
+    // ALLOW: the owner's version entry and a malformed one
+    let d = Arc::new(world().serving_plan());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid",
+        &d,
+        &deleted,
+        vec![req(
+            OWNER_KEY,
+            SECRET,
+            &format!(
+                "<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object>\
+                 <Object><Key>k</Key><VersionId>bad</VersionId></Object></Delete>"
+            ),
+        )],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "{:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    let x = doc(&a[0]);
+    assert!(
+        x.contains(&format!(
+            "<Deleted><Key>k</Key><VersionId>{v}</VersionId></Deleted>"
+        )),
+        "{x}"
+    );
+    assert!(
+        x.contains("<Error><Key>k</Key><VersionId>bad</VersionId><Code>InvalidArgument</Code>"),
+        "{x}"
+    );
+    assert_eq!(
+        *d.resolved_versions.lock().unwrap(),
+        vec![PublicVersionSelector::Id(t)],
+        "only the canonical version was resolved"
+    );
+    assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()], "one DELETE");
+    // ALLOW: a named delete marker is reported as one
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+    let a = exec_answers_bodies(
+        "p-dovid-marker",
+        &Arc::new(marked),
+        &Arc::default(),
+        vec![req(
+            OWNER_KEY,
+            SECRET,
+            &format!("<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"),
+        )],
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    assert!(
+        doc(&a[0]).contains(&format!(
+            "<Deleted><Key>k</Key><VersionId>{v}</VersionId><DeleteMarker>true</DeleteMarker>\
+             <DeleteMarkerVersionId>{v}</DeleteMarkerVersionId></Deleted>"
+        )),
+        "{}",
+        doc(&a[0])
+    );
+    // DENY: s3:DeleteObject alone, a version entry first: the whole request, nothing read or deleted
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid-deny",
+        &d,
+        &deleted,
+        vec![req(
+            GET_ONLY_KEY,
+            SECRET,
+            &format!("<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"),
+        )],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code),
+        (403, Stage::Authz, auz::AUZ_DENIED.into())
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0, "no read");
+    assert!(deleted.lock().unwrap().is_empty(), "no DELETE");
+    // PRESERVE + DENY: that key's key entry is deleted; its version entry after it is that entry's AccessDenied
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid-mixed",
+        &d,
+        &deleted,
+        vec![req(
+            GET_ONLY_KEY,
+            SECRET,
+            &format!(
+                "<Delete><Object><Key>k</Key></Object>\
+                 <Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"
+            ),
+        )],
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    let x = doc(&a[0]);
+    assert!(x.contains("<Deleted><Key>k</Key></Deleted>"), "{x}");
+    assert!(
+        x.contains(&format!(
+            "<Error><Key>k</Key><VersionId>{v}</VersionId><Code>AccessDenied</Code>"
+        )),
+        "{x}"
+    );
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec![b"k".to_vec()],
+        "the key entry only"
+    );
+}
+
 /// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant: a DELETE naming a version
 /// (`?versionId=`) is decided as `s3:DeleteObjectVersion` and removes exactly that version.
 /// ALLOW: the owner's DELETE of a versioned ID and of `null` is resolved under the request's selector, dispatched with an
