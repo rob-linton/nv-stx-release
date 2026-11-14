@@ -1068,7 +1068,8 @@ fn s22_5db1_deny_stop_while_the_latest_record_is_active() {
 fn s22_5db1_deny_an_instance_token_or_another_op() {
     let b = bed();
     let mut v = start(&b);
-    v["action"]["instance_token"] = serde_json::json!("tok");
+    // a well-formed §3.7 token (the parser refuses any other), still refused for a provider unit
+    v["action"]["instance_token"] = serde_json::json!("5e".repeat(32));
     put(&b, &v);
     denied(&b, "instance_token");
     for op in ["restart", "reload", "reload_dropins"] {
@@ -1468,7 +1469,7 @@ fn s22_5db1_deny_stop_with_an_unreadable_journal_on_a_non_template_or_foreign_un
         let b = bed();
         break_journal(&b, kind);
         let mut v = request(SOCKET, "stop", &b.digest.to_string(), EPOCH, ACTIVE_SEQ);
-        v["action"]["instance_token"] = serde_json::json!("tok");
+        v["action"]["instance_token"] = serde_json::json!("5e".repeat(32));
         put(&b, &v);
         denied(&b, "instance_token");
     }

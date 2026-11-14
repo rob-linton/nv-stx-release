@@ -58,8 +58,8 @@ use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
     ObjectVersionOrderKey, OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey,
-    RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnOptions,
-    VersionReleaseRowKey, Versioned, commit_placed,
+    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope,
+    TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::lb_adapter::release_state_code;
 use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
@@ -131,6 +131,11 @@ pub struct PublishRequest<'a> {
     /// S6.23 A2: `committed_at_ns` is this write's raw PD TSO stamp (option (A)'s order stamp). It becomes the head's
     /// `HeadSummary.tso_ordered`; `false` for any other time source (a wall clock), never copied from an earlier head.
     pub tso_ordered: bool,
+    /// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) The PUT was answered before this publication (a
+    /// one-sync or background publication, or its replay). A chunked PUT's first chunk transaction then emits
+    /// [`Handoff::AnsweredStagedChunks`] (its chunks retire only under its own `Abandoned` marker) instead of
+    /// [`Handoff::StagedChunks`] (retired once its lease is gone and no version exists). Read by chunked PUTs only.
+    pub answered: bool,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
     /// (SEAM-21 slice 2) What the PUT's W1 decided for a bucket with a finite `logical_total_bytes` ceiling, converted
@@ -1285,12 +1290,18 @@ fn chunk_failed(req: &PublishRequest<'_>, index: usize, e: &NvStxError) -> NvStx
 /// transaction's key count is bounded by the chunk width, never by the object's size (INV-IO-04). Until the version
 /// transaction commits, the staged chunks are unreferenced staging: nothing reaches them from a head or version
 /// (INV-IO-02); their reclaim is CP-017's (a gap in the pilot, as for an abandoned upload's parts).
+///
+/// q79 C3 (design note S6.19-q79-design-chunked, "resumable staging"): a chunk whose own marker already reads
+/// Committed was staged under these same identities by an earlier attempt (a replay resuming an answered chunked PUT);
+/// it is not staged again, its root entry is the same pure function of its receipts, and its RecordDirectory keys are
+/// returned so the version transaction re-reads them locked ([`check_skipped`]). A fresh PUT's identities are fresh, so
+/// every marker reads absent and nothing changes for it.
 async fn stage_chunks<Md: MetadataAuthority>(
     md: &Md,
     scope: &MetadataScope,
     req: &PublishRequest<'_>,
     bucket: nv_stx_types::id::BucketId,
-) -> Result<StagedManifest, NvStxError> {
+) -> Result<(StagedManifest, Vec<RecordDirectoryKey>), NvStxError> {
     let chunks = chunks_of(req)?;
     // WP-D0-13 task 6 (XO ruling, 7 November 2026): the first chunk transaction also commits the PUT's durable handoff
     // of every chunk it will stage, so a PUT that fails or crashes after a chunk committed and before its version
@@ -1301,31 +1312,63 @@ async fn stage_chunks<Md: MetadataAuthority>(
             .first()
             .map(|r| r.staging_lease_id)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let h = Handoff::StagedChunks {
-            bucket,
-            key: req.put.key.clone(),
-            generation: req.put.generation,
-            lease,
-            chunks: req.chunks.iter().map(|c| c.manifest_id).collect(),
+        let chunks = req.chunks.iter().map(|c| c.manifest_id).collect();
+        // q79 C3b: an answered PUT may still publish after its lease is gone (a replay), so its chunks wait for its
+        // own Abandoned marker, never for the lease alone
+        let h = if req.answered {
+            Handoff::AnsweredStagedChunks {
+                bucket,
+                key: req.put.key.clone(),
+                generation: req.put.generation,
+                lease,
+                chunks,
+                commit: req.commit_id,
+            }
+        } else {
+            Handoff::StagedChunks {
+                bucket,
+                key: req.put.key.clone(),
+                generation: req.put.generation,
+                lease,
+                chunks,
+            }
         };
         let event_id = req
             .staged_event_id
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let first = req
-            .chunks
-            .first()
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        gc_handoff::draft(req.ctx, event_id, first.commit_id, req.committed_at_ns, &h)
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        // a handoff that does not encode is a wiring fault, refused before any transaction
+        h.encode().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        (h, event_id)
     };
     let mut staged = Some(staged);
     let mut entries = Vec::with_capacity(chunks.len());
+    let mut skipped = Vec::new();
     for (index, c) in chunks.into_iter().enumerate() {
         let marker =
             super::multipart::marker(bucket, &req.put.key, req.put.generation, c.ids.commit_id);
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
+        // q79 C3: a chunk already staged under its own identities is not staged again (chunk 0's handoff with it)
+        match chunk_staged(&mut txn, req, bucket, c.ids.commit_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                let _ = txn.rollback().await;
+                // q79 C4 (C3 review M1): an answered PUT's handoff rides the first chunk this call stages, so chunks a late
+                // resume stages after its withdrawal was consumed retire too (a second kind-6 flip is a no-op); an
+                // unanswered PUT is never resumed, and its staged chunk 0 already carries kind 4
+                if index == 0 && !req.answered {
+                    staged = None;
+                }
+                skipped.extend(c.manifest.directory.into_iter().map(|(k, _)| k));
+                entries.push(c.entry);
+                continue;
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(chunk_failed(req, index, &e));
+            }
+        }
         let page_key = ManifestPageKey {
             bucket,
             key: req.put.key.clone(),
@@ -1344,9 +1387,19 @@ async fn stage_chunks<Md: MetadataAuthority>(
                 wrote = txn.put_if_revision(k, v, None);
             }
         }
-        if let (Ok(()), Some(ev)) = (&wrote, staged.take()) {
-            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06)
-            wrote = txn.emit(ev).await.map(|_| ());
+        if let (Ok(()), Some((h, event_id))) = (&wrote, staged.take()) {
+            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06); the event names the chunk transaction that
+            // carries it
+            wrote = match gc_handoff::draft(
+                req.ctx,
+                event_id,
+                c.ids.commit_id,
+                req.committed_at_ns,
+                &h,
+            ) {
+                Some(ev) => txn.emit(ev).await.map(|_| ()),
+                None => Err(refuse(err::ERR_INTERNAL)),
+            };
         }
         if let Err(e) = wrote {
             let _ = txn.rollback().await;
@@ -1360,7 +1413,73 @@ async fn stage_chunks<Md: MetadataAuthority>(
         }
         entries.push(c.entry);
     }
-    assembly_manifest(req, entries)
+    Ok((assembly_manifest(req, entries)?, skipped))
+}
+
+/// q79 C3: whether the chunk committing as `commit_id` is already staged (its marker reads Committed for this PUT's
+/// bucket, key and generation). Absent is `false`; an Abandoned chunk marker, or one naming another object, is refused
+/// (SEAM-05 INV-IO-44: one CommitId names one candidate), never read as either.
+async fn chunk_staged<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PublishRequest<'_>,
+    bucket: nv_stx_types::id::BucketId,
+    commit_id: CommitId,
+) -> Result<bool, NvStxError> {
+    let m = txn
+        .get::<PublicationMarker>(&PublicationMarkerKey::Object {
+            bucket,
+            key: req.put.key.clone(),
+            commit: commit_id,
+        })
+        .await?;
+    match m {
+        None => Ok(false),
+        Some(m)
+            if m.record.outcome == MarkerOutcome::Committed as i32
+                && m.record.bucket_id.as_slice() == bucket.as_bytes()
+                && m.record.key.as_slice() == req.put.key.as_bytes()
+                && m.record.generation.as_slice() == req.put.generation.as_bytes() =>
+        {
+            Ok(true)
+        }
+        Some(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE)
+            .origin(ORIGIN)
+            .build()),
+    }
+}
+
+/// q79 C3 backstop (design note 2, after review H1 on #2200): inside the version transaction, every RecordDirectory row
+/// of a chunk [`stage_chunks`] skipped is re-read locked and must be Protected. A row that is Retiring or gone means
+/// CP-017 reclaimed what this version would name, so the publication is refused (the caller holds its carrier; never a
+/// version over retired rows). The lock makes a concurrent retire flip and this version exclude each other.
+async fn check_skipped<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PublishRequest<'_>,
+    skipped: &[RecordDirectoryKey],
+) -> Result<(), NvStxError> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let rows = txn.get_many::<RecordDirectoryEntry>(skipped, true).await?;
+    let bad = rows
+        .iter()
+        .filter(|r| {
+            r.as_ref()
+                .is_none_or(|v| v.record.protection_state != ProtectionState::Protected as i32)
+        })
+        .count();
+    if bad > 0 {
+        tracing::error!(
+            request_id = %req.ctx.request_id(),
+            origin = ORIGIN,
+            rows = bad,
+            "io.publish: a resumed chunked PUT's staged rows are no longer Protected; the version is not written"
+        );
+        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE)
+            .origin(ORIGIN)
+            .build());
+    }
+    Ok(())
 }
 
 /// The version, head, order, release and marker rows of one publication over its manifest (`page`, `directory`) and
@@ -2322,14 +2441,20 @@ async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
     };
     // the version's root manifest, built once: one leaf page, or (a chunked PUT) the ASSEMBLY root over chunks staged
     // here, each in its own transaction, before the version transaction begins
-    let manifest = if req.chunks.is_empty() {
-        version_body(req)?
+    let (manifest, skipped) = if req.chunks.is_empty() {
+        (version_body(req)?, Vec::new())
     } else {
-        VersionBody::Staged(stage_chunks(md, scope, req, bucket).await?)
+        let (m, skipped) = stage_chunks(md, scope, req, bucket).await?;
+        (VersionBody::Staged(m), skipped)
     };
     let mut retries = 0u32;
     loop {
         let mut txn = md.begin(scope, TxnOptions::publication(deadline)).await?;
+        // q79 C3: a resumed PUT's skipped chunks must still be Protected, read locked in this transaction
+        if let Err(e) = check_skipped(&mut txn, req, &skipped).await {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
             Ok((set, evidence, superseded, audit, outbox_events, unversioned)) => {
                 // D37 K1: the publication's marker is grouped under its object

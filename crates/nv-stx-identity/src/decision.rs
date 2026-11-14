@@ -12,6 +12,7 @@ pub mod signer;
 /// The bed admission-signers file (§3.15a, 0.22): an unsigned development trust root, only in `bed-files` builds.
 #[cfg(feature = "bed-files")]
 pub mod signers;
+pub mod ttl;
 
 /// The raw, unguarded signer: bed and test fixtures only (a product build signs through `signer::AdmissionSigner`).
 #[cfg(feature = "bed-files")]

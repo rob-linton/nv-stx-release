@@ -9,6 +9,7 @@
 pub const SEAM_VERSION: &str = "1.0";
 
 pub mod allow_all;
+pub mod audit_codes;
 pub mod audit_kinds;
 pub mod benchmark;
 pub mod ci;

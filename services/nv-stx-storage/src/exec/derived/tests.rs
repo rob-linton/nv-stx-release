@@ -827,7 +827,7 @@ fn admitting(evaluator: Arc<Counting>) -> AuthzProviders {
 #[cfg(feature = "provider-cp-018")]
 #[test]
 fn s35_deny_a_source_the_owner_may_not_read_and_allow_one_it_may() {
-    use crate::meta_host::search_cp018_tests as fx;
+    use crate::meta_serve::search_cp018_tests as fx;
     let rt = fx::runtime();
     let store = fx::store();
     let guards = fx::fixture();

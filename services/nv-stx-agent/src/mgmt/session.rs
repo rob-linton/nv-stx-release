@@ -991,6 +991,12 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     if let Some(reason) = host.attester.as_ref().and_then(|a| a.closed_reason()) {
         body.data.reasons.push(reason.to_owned());
     }
+    // WP-D3-17 L2a, the same rule per hosted role: a role without a current service decision, or failing to renew it
+    if let Some(d) = &host.service_decisions {
+        body.data
+            .reasons
+            .extend(d.reasons().into_iter().map(str::to_owned));
+    }
     Some(body)
 }
 

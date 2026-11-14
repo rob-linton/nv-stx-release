@@ -203,7 +203,7 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
     /// S4.2: the same host whose broker search admits the linked CP-018 for namespaces that select exactly `release`
     /// (`authz.cp018_provider`). `None` admits nothing, so a namespace that selects a provider stays 503
     /// `AUZ_EVALUATOR_UNAVAILABLE` in CP-019, as before.
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     #[must_use]
     pub(crate) fn with_cp018(
         mut self,
@@ -213,6 +213,23 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
             self.adapter = self.adapter.with_authz_providers(cp018_providers(release));
         }
         self
+    }
+
+    /// S1.17: the start's admission step, the same on the bed's host (`meta_host::build`) and the product's
+    /// (`product_meta::serve`): [`Self::with_cp018`] with the release `cfg` names (`authz.cp018_provider`), logged. A
+    /// stand-in for SEAM-16 package admission.
+    #[cfg(feature = "provider-cp-018")]
+    #[must_use]
+    pub(crate) fn with_configured_cp018(self, cfg: &crate::config::StorageConfig) -> Self {
+        // SEAM-14 INV-AUZ-62: only the configured release is admitted; with none configured nothing is, and a namespace
+        // that selects a provider stays 503
+        if let Some(release) = cfg.cp018_provider {
+            tracing::info!(
+                release = %release.release.to_text(),
+                "broker search: CP-018 admitted for namespaces selecting this release"
+            );
+        }
+        self.with_cp018(cfg.cp018_provider)
     }
 
     /// The adapter (its ports, for the bed host's tests).
@@ -225,7 +242,7 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
 /// S4.2: the broker's admitted authorization providers: CP-018's product evaluator exactly when the namespace's
 /// selected `ProviderRef` is `release`, and nothing for any other selection (the lb's admission rule,
 /// `pipeline::authz::admitted`). A stand-in for SEAM-16 package admission.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 pub(crate) fn cp018_providers(
     release: nv_stx_types::profile::ProviderRef,
 ) -> nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders {
@@ -335,3 +352,8 @@ fn served_outcome(
         }
     }
 }
+
+// S4.2, S1.17: the broker search in a CP-018 namespace through `with_cp018` and the start's `with_configured_cp018`, in
+// every build with CP-018 linked (the file gates itself on `provider-cp-018`)
+#[cfg(test)]
+pub(crate) mod search_cp018_tests;

@@ -367,3 +367,134 @@ fn c7_a_paged_part_a_complete_drops_retires_through_the_upload_gate() {
         "the listed part stays"
     );
 }
+
+/// q79 C8b: commits part `n` of `case` by order (an answered, one-sync part) with `leaves`.
+pub(crate) fn commit_big_ordered(
+    md: &Mem,
+    ctx: &RequestContext,
+    case: &Case,
+    n: u16,
+    leaves: &[CommitId],
+) -> Result<(PartOutcome, PartFate), NvStxError> {
+    let mut staged = case.req(ctx);
+    staged.etag = E1.to_vec();
+    staged.staged_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x7E; 16]).unwrap());
+    block_on(commit_part_ordered(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+            checksum_alg: 0,
+            checksum: None,
+            leaves,
+        },
+    ))
+}
+
+/// q79 C8b (resumable staging; nv-stx's ruling, Gap 2): an answered part whose staging stopped after its first two
+/// leaves (a stray page 3: the leaf conflicts, the part is abandoned with nothing committed) commits whole on a later
+/// attempt under the same identities: leaves 1 and 2 are not staged again (their markers read Committed), leaf 3 is,
+/// and the part row and root land in the part's own transaction (Stored: row and marker in ONE transaction, the
+/// premise of the kind 9 Committed rule). The root names every leaf with its stored page's digest.
+#[test]
+fn c8b_an_answered_parts_staging_resumes_under_its_identities_and_commits_whole() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = big_case();
+    let leaves = leaf_commits(3, 0xD0);
+    let stray = page_key_in(KEY, case.manifest, 3);
+    put_row(
+        &md,
+        &ctx,
+        &stray,
+        &page_of_case(&ctx, &Case::new(0x2A, 0x3A, &[5])),
+    );
+    let e = commit_big_ordered(&md, &ctx, &case, 1, &leaves).unwrap_err();
+    assert_eq!(
+        e.code(),
+        io::IO_CANDIDATE_ABANDONED,
+        "harness: stopped at leaf 3"
+    );
+    assert!(page_bytes(&md, &ctx, &case, 1).is_some() && page_bytes(&md, &ctx, &case, 2).is_some());
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+    {
+        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .remove(&stray.encode(&scope).unwrap());
+    }
+    let commits = md.0.lock().unwrap().commits;
+    let (o, fate) = commit_big_ordered(&md, &ctx, &case, 1, &leaves).unwrap();
+    assert_eq!(fate, PartFate::Stored);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits + 2,
+        "leaf 3's transaction and the part's: leaves 1 and 2 are not staged again"
+    );
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.staged_manifest_id, case.manifest.as_bytes().to_vec());
+    assert_eq!(p.part_generation, o.part_generation);
+    let root = decode_manifest_page(
+        &page_bytes(&md, &ctx, &case, 0).unwrap(),
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    let Entries::Interior(es) = &root.entries else {
+        panic!("an Interior root")
+    };
+    assert_eq!(es.len(), 3);
+    for e in es {
+        let bytes = page_bytes(&md, &ctx, &case, e.child_page_number).unwrap();
+        assert_eq!(e.child_sha256.to_vec(), sha256(&bytes));
+    }
+}
+
+/// q79 C8b backstop (as C3's): a resumed part whose skipped leaf's records are no longer Protected (CP-017 retired
+/// them meanwhile) is refused `IO_INTEGRITY_FAILURE` inside the part commit: no part row, no root, never a part over
+/// retired rows.
+#[test]
+fn c8b_a_resumed_part_over_a_retired_leaf_is_refused() {
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = big_case();
+    let leaves = leaf_commits(3, 0xD0);
+    let stray = page_key_in(KEY, case.manifest, 3);
+    put_row(
+        &md,
+        &ctx,
+        &stray,
+        &page_of_case(&ctx, &Case::new(0x2A, 0x3A, &[5])),
+    );
+    let _ = commit_big_ordered(&md, &ctx, &case, 1, &leaves).unwrap_err();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    md.0.lock()
+        .unwrap()
+        .rows
+        .remove(&stray.encode(&scope).unwrap());
+    // leaf 1's first record retired meanwhile
+    let k = RecordDirectoryKey {
+        bucket: bucket_ctx().bucket,
+        key: key(KEY),
+        record: case.receipts[0].record_id,
+    };
+    let mut row = read::<RecordDirectoryEntry>(&md, &ctx, &k).unwrap().record;
+    row.protection_state = ProtectionState::Retiring as i32;
+    row.retiring_since_ts = Some(1);
+    put_row(&md, &ctx, &k, &row);
+    let e = commit_big_ordered(&md, &ctx, &case, 1, &leaves).unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    assert!(
+        read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none(),
+        "no part row"
+    );
+    assert!(page_bytes(&md, &ctx, &case, 0).is_none(), "no root");
+}
