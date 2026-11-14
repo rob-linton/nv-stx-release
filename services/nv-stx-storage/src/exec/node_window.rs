@@ -50,6 +50,12 @@
 //!   publish, and every row is rewritten without its drained buckets. A stopped node therefore holds no bucket on the
 //!   other nodes; a place still pending at the bound keeps its bucket listed (fail closed) until this node's restart
 //!   replay publishes it.
+//!   - **Departed rows.** From the moment the leave begins this process serves no read from its cache
+//!     ([`NodeWindows::fast_pass`] refuses, the refreshes stop), so each row it rewrites with no bucket carries
+//!     [`NODE_WINDOW_DEPARTED`], the empty rows included. Another node's listing handshake skips a departed row
+//!     instead of waiting `LEASE + MARGIN` for a `seen` that never moves. The next process rewrites its row without the
+//!     bit (its first refresh, or a listing) and takes a cache lease only from a snapshot holding that non-departed
+//!     row, so a writer that skipped the departed row was ordered before anything the new cache serves.
 //!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
@@ -63,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::NvStxError;
 use nv_stx_metadata::records::node_window::{
-    MAX_WINDOW_BUCKETS, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
+    MAX_WINDOW_BUCKETS, NODE_WINDOW_DEPARTED, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NodeId};
@@ -259,7 +265,7 @@ enum Listing {
 /// What a planned leave ([`NodeWindows::leave`]) did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Left {
-    /// Rows rewritten with no bucket.
+    /// Rows rewritten with no bucket, as departed ([`NODE_WINDOW_DEPARTED`]).
     pub(crate) cleared: usize,
     /// Buckets still listed at the bound (each holds a pending place; this node's restart replay publishes it).
     pub(crate) kept: usize,
@@ -514,6 +520,8 @@ impl NodeWindows {
                 && rows
                     .iter()
                     .filter(|w| w.node.as_slice() != own)
+                    // S6.23: a departed process serves no cache read and lists no bucket (a body rule)
+                    .filter(|w| w.features & NODE_WINDOW_DEPARTED == 0)
                     .all(|w| w.seen >= l)
             {
                 break;
@@ -541,7 +549,8 @@ impl NodeWindows {
     /// lease as it is, so it lapses and reads take the barrier; a new cache is used under the old lease, because a
     /// later snapshot never lacks a bucket that still needs the barrier.
     pub(crate) fn refresh(&self, ns: &NamespaceScope, pending: &dyn PendingPlaces) {
-        if !self.ready.load(Ordering::Acquire) {
+        // S6.23: a leaving process takes no lease and keeps its rows departed
+        if !self.ready.load(Ordering::Acquire) || self.leaving.load(Ordering::Acquire) {
             return;
         }
         // F3: t0 before the snapshot's TSO, so the lease never outlives `real(C) + LEASE`
@@ -553,8 +562,14 @@ impl NodeWindows {
         let own = self.node.as_bytes().as_slice();
         // F2: a lease only from a snapshot that already holds this node's row, so a writer re-reading the rows at or
         // after its L′ sees this node
-        let present = read.iter().any(|w| w.node.as_slice() == own);
-        let unpublished_peer = read.iter().any(|w| w.node.as_slice() != own && w.seen == 0);
+        // S6.23: this node's own row as a departed process left it does not count, so a restarted process leases only
+        // once its own non-departed row is in the snapshot
+        let present = read
+            .iter()
+            .any(|w| w.node.as_slice() == own && w.features & NODE_WINDOW_DEPARTED == 0);
+        let unpublished_peer = read.iter().any(|w| {
+            w.node.as_slice() != own && w.seen == 0 && w.features & NODE_WINDOW_DEPARTED == 0
+        });
         // q79 C10: a row advertises the barrier only while its writer keeps rewriting it (every REFRESH)
         let fresh_from = c.saturating_sub(lease_in_tso());
         let advertises =
@@ -641,11 +656,13 @@ impl NodeWindows {
     /// handshake, so nothing passes from the cache while one is there), and none of them listed the bucket.
     pub(crate) fn fast_pass(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
         let now = self.clock.now();
-        let pass = self.cache().get(ns).is_some_and(|c| {
-            c.lease_until.is_some_and(|u| now < u)
-                && !c.unpublished_peer
-                && !c.others.contains(bucket.as_bytes())
-        });
+        // S6.23: a leaving process serves no read from its cache (its rows say departed)
+        let pass = !self.leaving.load(Ordering::Acquire)
+            && self.cache().get(ns).is_some_and(|c| {
+                c.lease_until.is_some_and(|u| now < u)
+                    && !c.unpublished_peer
+                    && !c.others.contains(bucket.as_bytes())
+            });
         let st = &self.stats;
         if pass { &st.fast } else { &st.slow }.fetch_add(1, Ordering::Relaxed);
         pass
@@ -725,8 +742,9 @@ impl NodeWindows {
     }
 
     /// S6.23 planned leave (module doc): from now on nothing is listed, then, waiting at most `bound` on the window clock,
-    /// every row that lists buckets is rewritten without the drained ones as soon as none of its buckets holds a pending
-    /// place; at the bound the rows still listing are rewritten keeping only their busy buckets. A row that fails to load
+    /// every row is rewritten once without its drained buckets as soon as none of them holds a pending place (an empty
+    /// row too); a row left with no bucket is departed ([`NODE_WINDOW_DEPARTED`]). At the bound the rows still listing
+    /// are rewritten keeping only their busy buckets (a later tick that drops them writes them departed). A row that fails to load
     /// or write is retried until the bound, then left as last committed (fail closed). Before the crash replay finished
     /// ([`Self::ready`]) nothing is rewritten. Blocks the calling thread (the port's calls do).
     pub(crate) fn leave(&self, pending: &dyn PendingPlaces, bound: Duration) -> Left {
@@ -736,17 +754,19 @@ impl NodeWindows {
             return out;
         }
         let start = self.clock.now();
+        // the rows written departed (each once; an empty row too, so no handshake waits on its stale `seen`)
+        let mut departed: HashSet<NamespaceScope> = HashSet::new();
         loop {
             let last = self.clock.now().saturating_sub(start) >= bound;
             let mut rows = self.lock();
             let mut open = 0usize;
             let mut kept = 0usize;
             for (ns, row) in rows.iter_mut() {
-                if self.load(ns, row).is_err() {
-                    open += 1;
+                if departed.contains(ns) {
                     continue;
                 }
-                if row.listed.is_empty() && row.owed.is_empty() {
+                if self.load(ns, row).is_err() {
+                    open += 1;
                     continue;
                 }
                 let mut asked = row.listed.clone();
@@ -760,6 +780,7 @@ impl NodeWindows {
                 if self.write(ns, row, all, pending, true, None).is_err() {
                     open += 1;
                 } else if row.listed.is_empty() {
+                    departed.insert(*ns);
                     out.cleared += 1;
                 } else {
                     kept += row.listed.len();
@@ -892,7 +913,12 @@ impl NodeWindows {
             epoch: row.epoch,
             // read before S, so never above it (a body rule)
             seen: seen.map_or(row.seen, |c| c.max(row.seen)),
-            features: ADVERTISED,
+            // S6.23: a row a leaving process writes with no bucket is departed
+            features: if buckets.is_empty() && self.leaving.load(Ordering::Acquire) {
+                ADVERTISED | NODE_WINDOW_DEPARTED
+            } else {
+                ADVERTISED
+            },
         };
         match self.port.write(ns, &window, row.revision) {
             Ok(revision) => {
