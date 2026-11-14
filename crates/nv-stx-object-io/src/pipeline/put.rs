@@ -1427,6 +1427,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: self.stream,
+                    io: self.write_io,
                 },
             )
             .await?;
