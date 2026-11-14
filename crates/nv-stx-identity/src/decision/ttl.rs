@@ -7,6 +7,12 @@ pub const SERVICE_TTL_DEFAULT_MS: u64 = 259_200_000;
 /// The longest `--service-ttl-ms`, and with [`SERVICE_TTL_SKEW_SLACK_MS`] the furthest-ahead `not_after` a decision served
 /// through the agent may carry.
 pub const SERVICE_TTL_MAX_MS: u64 = 259_200_000;
+// WP-D3-17 L2b (the SEAM-19 key owner's condition 3): nv-stx-config refuses `identity.feed.max_staleness_s` at or past
+// TTL_MAX with its own copy of the value (it sits below this crate); the two never drift apart
+const _: () = assert!(
+    SERVICE_TTL_MAX_MS == nv_stx_config::bootstrap::SERVICE_TTL_MAX_S * 1000,
+    "nv-stx-config's SERVICE_TTL_MAX_S is not SERVICE_TTL_MAX_MS"
+);
 /// The shortest `--service-ttl-ms` (a test run's).
 pub const SERVICE_TTL_MIN_MS: u64 = 1_000;
 /// The default validity of a development device decision (72 h).

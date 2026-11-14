@@ -628,11 +628,14 @@ struct Caller {
     /// SEAM-17 field 9.3, the agent's SEAM-18 `idempotency_digest`: copied into the audit event only, never a
     /// deduplication key or an authority input (nv-stx3's and nv-stx's rulings of 13 November 2026).
     actor_key_digest: Option<[u8; 32]>,
+    /// SEAM-17 field 14: the Principal `0x04` state generation the agent verified the cluster session at; CP-019's
+    /// owner check requires the row to be at exactly this generation (KMS 2e (ii-a2), nv-stx5's ruling D).
+    principal_state_generation: u64,
 }
 
-/// The request's [`Caller`], or `None` when field 4 or 9 is absent or breaks a rule (a principal that is not a SEAM-02
-/// `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
-/// `actor_key_digest` present but not 32 bytes).
+/// The request's [`Caller`], or `None` when field 4, 9 or 14 is absent or breaks a rule (a principal that is not a
+/// SEAM-02 `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
+/// `actor_key_digest` present but not 32 bytes, a principal state generation of 0).
 fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     let principal = request.principal.as_ref()?.to_domain()?.principal;
     let binding = request.idempotency.as_ref()?;
@@ -641,11 +644,16 @@ fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     if !binding.actor_key_digest_ok() {
         return None;
     }
+    // SEAM-14 INV-AUZ-62: 0 is "absent"; without the session's generation the owner check cannot run (ruling D)
+    if request.principal_state_generation == 0 {
+        return None;
+    }
     Some(Caller {
         principal,
         fingerprint,
         digest,
         actor_key_digest: binding.actor_key_digest(),
+        principal_state_generation: request.principal_state_generation,
     })
 }
 
@@ -951,16 +959,11 @@ impl ProductHandler {
     /// The live view for `scope`, read now.
     ///
     /// # Errors
-    /// The registered code to answer: the revocation feed not installed or stale, or the namespace read failed
-    /// (`ERR_DEPENDENCY_UNAVAILABLE`, retryable).
+    /// The registered code to answer: the namespace read failed (`ERR_DEPENDENCY_UNAVAILABLE`, retryable). WP-D3-17 L2b
+    /// (q122): a stale or unread revocation feed is an alert, never a refusal, so it no longer answers here.
     fn live(&self, scope: nv_stx_types::NamespaceScope) -> Result<ProfileLive, ErrorCode> {
-        use crate::own_admission::NotAdmitted;
-        let admission = match self.own.admitted_now() {
-            Ok(a) => Some(a),
-            Err(NotAdmitted::FeedStale) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
-            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
-            Err(_) => None,
-        };
+        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
+        let admission = self.own.admitted_now().ok();
         let facts = self
             .rt
             .block_on(nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_exec_facts(
@@ -1077,6 +1080,7 @@ impl ProductHandler {
             committed_unix_ms: crate::exec::audit_s1::wall_ns()
                 .div_euclid(1_000_000)
                 .max(1),
+            principal_state_generation: caller.principal_state_generation,
         };
         let result = self.rt.block_on(
             nv_stx_cp_019_tikv_metadata::namespace_profile::update_namespace_profile(
@@ -1167,13 +1171,9 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
-        use crate::own_admission::NotAdmitted;
-        let admission = match self.own.admitted_now() {
-            Ok(a) => Some(a),
-            Err(NotAdmitted::FeedStale) => return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
-            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
-            Err(_) => None,
-        };
+        // q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
+        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
+        let admission = self.own.admitted_now().ok();
         Ok(crate::scc_session::AdmissionLive {
             local: self.local,
             admission,

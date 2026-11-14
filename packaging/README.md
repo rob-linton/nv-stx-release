@@ -70,6 +70,18 @@ base release declares none of them.
   path. Readiness, unsealed or not, is reported over the supervisor channel.
 - No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
 
+## providers/: a provider release's own account (SEAM-19 §3.2 account rule, §3.4; F1 of the EX-D0-04 generic-host run)
+
+| File | Packed as | SEAM-19 |
+|---|---|---|
+| `cp-023/sysusers.d/nv-stx-provider.conf` | `data/sysusers.d/nv-stx-provider.conf` in the cp-023 `.nvx` | §3.4: `nvstx-cp023`, member of `nvstx-mdadmin` |
+| `authn-reference/sysusers.d/nv-stx-provider.conf` | the same path in the authn-reference `.nvx` | §3.4: `nvstx-authnreference`, no other group |
+
+`cargo xtask package-provider` packs the file (0444) for those two instances. `nv-stx-helper`'s InstallRelease checks it
+against the account the verified manifest's entrypoint names (`core_layout::parse_release_sysusers`: one `u` line, no
+pinned id, no home, `m` lines only into the groups §3.4 allows that account, no `g` line). It then runs
+`systemd-sysusers` on the installed file. cp-020's release carries none, because the helper starts no cp-020 unit.
+
 ## console/: the console management-service package (WP-D3-29 task 8 slice 1)
 
 The production `nv-stx-console` runs off card on the x86_64 Linux `mgmt-host` (SEAM-19 §3.2, OD-DEP-16, operator

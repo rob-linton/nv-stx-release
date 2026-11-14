@@ -98,8 +98,12 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
             binding_digest: vec![0xd1; 32],
             actor_key_digest: vec![0xa7; 32],
         }),
+        principal_state_generation: PSG,
     }
 }
+
+/// The principal state generation the agent verified the session at (field 14).
+const PSG: u64 = 7;
 
 /// A client's Idempotency-Key and its fingerprint as the agent hands it over (CP-023 never sees the key).
 const KEY: &str = "ik-test-key-0001-abcdef";
@@ -218,11 +222,35 @@ fn allow_a_key_admin_sets_explicit_none_and_gets_the_new_revision() {
     assert_eq!(inner.target_chain, chain());
     assert_eq!(inner.if_match, Some(1));
     assert_eq!(inner.deadline_unix_ms, 1_800_000_002_000);
-    // the provider adds no authority: 3, 4 and 9 are the agent's to fill on the inner hop
+    // the provider adds no authority (field 3 unset); 4, 9 and 14 are the open dispatch's, unchanged, so their
+    // encodings are the bytes the agent compares with its own record of that dispatch (SEAM-16 §3.19.5 inner hop)
+    let outer = request(NONE, Some(1));
+    assert_eq!(inner.authority, None);
     assert_eq!(
-        (&inner.authority, &inner.principal, &inner.idempotency),
-        (&None, &None, &None)
+        (
+            &inner.principal,
+            &inner.idempotency,
+            inner.principal_state_generation
+        ),
+        (&outer.principal, &outer.idempotency, PSG)
     );
+    let inner_enc = prost::Message::encode_to_vec(inner);
+    let fields = dispatch::inner_hop_fields(&inner_enc).unwrap();
+    let outer_enc = prost::Message::encode_to_vec(&outer);
+    let want = dispatch::inner_hop_fields(&outer_enc).unwrap();
+    assert_eq!(
+        (
+            fields.principal,
+            fields.idempotency,
+            fields.principal_state_generation
+        ),
+        (
+            want.principal,
+            want.idempotency,
+            want.principal_state_generation
+        )
+    );
+    assert!(fields.authority.is_empty());
     let d = decode_encryption_default(&inner.body).unwrap();
     assert_eq!(d.kind, ENCRYPTION_KIND_NONE);
 }
@@ -462,7 +490,12 @@ fn deny_a_dispatch_without_the_agents_caller_fields_forwards_nothing() {
         kind: dispatch::AuthorityKind::Cluster as i32,
         id: vec![0x0d; 16],
     });
-    let edits: [(&str, Edit); 6] = [
+    let edits: [(&str, Edit); 7] = [
+        // (ruling D) field 14 absent: CP-019's owner check would have no generation to compare
+        (
+            "no principal state generation",
+            Box::new(|r| r.principal_state_generation = 0),
+        ),
         ("no authority", Box::new(|r| r.authority = None)),
         (
             "node authority",
@@ -560,4 +593,42 @@ fn deny_an_ambiguous_commit_is_rewritten_to_outcome_unknown_by_the_key_fingerpri
     let f = Fwd::failing(1, Forwarded::Answered(stale.clone()));
     let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
     assert_eq!(r, stale);
+}
+
+/// KMS 2e (ii-a2) ruling C, CP-023's half: the production pre-check. DENY, nothing forwarded and the one concealed
+/// `AUZ_DENIED` CP-019's owner check also answers: a system principal, and a principal of another tenant (however
+/// valid its session). ALLOW: a principal of the target's own tenant goes on to the forward, where CP-019 decides.
+#[test]
+fn kms2e_ii_a2_the_precheck_refuses_system_and_other_tenant_principals() {
+    let other_tenant = {
+        let mut p = principal();
+        p.home_tenant_id = vec![0x62; 16];
+        p
+    };
+    let system = {
+        let mut p = principal();
+        p.home_tenant_id = vec![];
+        p.kind = dispatch::PrincipalKind::ServiceAccount as i32;
+        p
+    };
+    for (why, p) in [("another tenant's", other_tenant), ("a system", system)] {
+        let mut req = request(NONE, Some(1));
+        req.principal = Some(p);
+        let f = Fwd::new(1);
+        let r = update(&req, &TenantHomePrecheck, &f);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{why} principal"
+        );
+        assert!(
+            f.seen.borrow().is_empty(),
+            "{why} principal: nothing forwarded"
+        );
+    }
+    // ALLOW: the target tenant's principal reaches CP-019
+    let f = Fwd::new(1);
+    let r = update(&request(NONE, Some(1)), &TenantHomePrecheck, &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(f.seen.borrow().len(), 1);
 }

@@ -186,7 +186,8 @@ async fn read_stripe<Sn: ReadSnapshot>(
             s.stripe_id.as_slice() == raw.as_slice()
                 && usize::try_from(s.member_index).ok() == Some(i)
         });
-        let Ok(expected) = expected_from_directory(&e) else {
+        // an erasure-coded member is raw (a sealed PUT is never coded), so no opener reads it
+        let Ok(expected) = expected_from_directory(&e, false) else {
             unusable(&raw, "a member's directory entry is unusable");
             return Ok(None);
         };

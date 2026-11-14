@@ -13,6 +13,9 @@ use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{Assurance, Restriction, SessionState};
 use nv_stx_auth::token::{self, IssuedToken, TokenKind};
 use nv_stx_config::instance_token::InstanceToken;
+use nv_stx_extension_api::provider_channel::host::{
+    FamilyRef, HostSession, ProviderExpectation, Timeouts,
+};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::{
     self, DispatchAssembler, HandlerRole, HelloAck, Origin, Role, ScBody, SccTransport,
@@ -35,6 +38,8 @@ const T0: u64 = 1_800_000_000_000;
 const NOW: u64 = T0 + 10 * MINUTE_MS;
 /// The storage launch's instance token byte.
 const LAUNCH: u8 = 0x5a;
+/// The session principal's home tenant, as its `0x04` row holds it (KMS 2e (ii-a2)).
+const HOME_TENANT: [u8; 16] = [0x61; 16];
 
 fn cluster(b: u8) -> ClusterId {
     ClusterId::from_bytes([b; 16]).unwrap()
@@ -64,6 +69,8 @@ struct Seen {
     dials: AtomicUsize,
     packets: AtomicUsize,
     dispatches: Mutex<Vec<(String, Origin, DispatchRequest)>>,
+    /// Each reassembled dispatch's bytes as storage received them (KMS 2e (ii-a2): the relay is byte for byte).
+    encoded: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Seen {
@@ -100,7 +107,10 @@ impl SccTransport for FakeStorage {
                     instance_token: vec![self.ack_token; 32],
                     loaded_artifact_digest: vec![1; 32],
                     release_version: "1.0.0-test".to_owned(),
-                    capabilities: vec![HandlerRole::Authorization.capability()],
+                    capabilities: vec![
+                        HandlerRole::Authorization.capability(),
+                        HandlerRole::Metadata.capability(),
+                    ],
                 };
                 self.out
                     .push_back(scc::encode_packet(ScBody::HelloAck(ack)).unwrap());
@@ -114,6 +124,7 @@ impl SccTransport for FakeStorage {
                     let req = nv_stx_mgmt_api::dispatch::decode_request(&a.encoded).unwrap();
                     let origin = scc::check_origin(d.origin.as_ref()).unwrap();
                     let resp = (self.answer)(&req);
+                    self.seen.encoded.lock().unwrap().push(a.encoded.clone());
                     self.seen
                         .dispatches
                         .lock()
@@ -186,6 +197,195 @@ fn cluster_host_on(
     (Arc::new(h), seen)
 }
 
+/// The check passed and the request reached the security-profile route, on a host with no product handler session
+/// attached: 503 `EXT_PROVIDER_UNAVAILABLE` (KMS 2e (ii-a2); the route's 501 is gone). Never one of the check's own
+/// 503s (`AUZ_TIME_UNTRUSTED`, `AUZ_DEPENDENCY_UNAVAILABLE`), which the detail code tells apart.
+fn assert_reached_route(status: u16, body: &str) {
+    assert_eq!(
+        (status, detail(body).as_str()),
+        (503, "EXT_PROVIDER_UNAVAILABLE"),
+        "{body}"
+    );
+}
+
+/// KMS 2e (ii-a2): the admitted release digest of the test's CP-023.
+const CP023_DIGEST: [u8; 32] = [0xD7; 32];
+/// The client's `Idempotency-Key` (`session/tests.rs` `security_profile_patch`).
+const KEY: &str = "ik_0123456789ABCDEFGHJKMNPQRV";
+
+/// The test's CP-023 session: the agent's end of a socket pair whose other end runs CP-023's own `serve_one` (its
+/// real `serve_session`, `RouteSession` and security-profile handler) on a thread.
+struct Cp023(Mutex<HostSession>);
+
+impl crate::mgmt::cluster_dispatch::RouteHandler for Cp023 {
+    fn dispatch(
+        &self,
+        request: &DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<DispatchResponse, crate::mgmt::cluster_dispatch::RouteFailure> {
+        let mut s = self.0.lock().unwrap();
+        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP023_DIGEST, request, relay)
+    }
+}
+
+/// CP-023 serving one session on a socket pair; the agent's handshaken end.
+fn cp023() -> HostSession {
+    use std::os::unix::fs::MetadataExt as _;
+    let (host_end, mut prov) = std::os::unix::net::UnixStream::pair().unwrap();
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    std::thread::spawn(move || {
+        let cfg = nv_stx_cp_023_admin::provider::ProviderConfig {
+            release_digest: CP023_DIGEST,
+            host_uid: uid,
+        };
+        nv_stx_cp_023_admin::provider::serve_one(&mut prov, &cfg);
+    });
+    HostSession::handshake(
+        host_end,
+        &ProviderExpectation {
+            admitted_digest: CP023_DIGEST,
+            families: vec![FamilyRef {
+                id: nv_stx_mgmt_api::dispatch::FAMILY_ID.to_owned(),
+                major: nv_stx_mgmt_api::dispatch::FAMILY_MAJOR,
+            }],
+            peer_uid: None,
+        },
+        Timeouts::default(),
+    )
+    .unwrap()
+}
+
+/// A SEAM-18 T1 `AuditRef` in namespace `(tenant, ns)`, as CP-019's commit names it.
+fn t1_audit_ref(tenant: &[u8], ns: &[u8]) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, AuditStreamRef, OutboxPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
+        audit_ref::Position,
+    };
+    AuditRef {
+        stream: Some(AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: Tel::Namespace as i32,
+                node_id: Vec::new(),
+                tenant_id: tenant.to_vec(),
+                namespace_id: ns.to_vec(),
+            }),
+            stream_kind: StreamKind::T1 as i32,
+            partition: vec![0, 0],
+        }),
+        event_id: vec![0xae; 16],
+        position: Some(Position::Outbox(OutboxPosition {
+            partition: 0,
+            commit_order: 9,
+        })),
+    }
+    .encode_to_vec()
+}
+
+/// Storage's Metadata role for the profile update, as `scc_metadata` answers CP-023's relayed request: a 200 with the
+/// new version, its ETag revision and this namespace's T1 audit reference; a second request under the same key
+/// fingerprint replays the first answer when its binding digest is the same, and is the 409 `ERR_IDEMPOTENCY_KEY_REUSED`
+/// when it differs (the record itself is CP-019's, proved there).
+fn profile_storage() -> impl Fn(&DispatchRequest) -> DispatchResponse + Send + Sync {
+    // (key fingerprint, binding digest, the stored answer)
+    type Stored = (Vec<u8>, Vec<u8>, DispatchResponse);
+    let records: Mutex<Vec<Stored>> = Mutex::new(Vec::new());
+    move |req: &DispatchRequest| {
+        let b = req.idempotency.clone().unwrap();
+        let mut records = records.lock().unwrap();
+        if let Some((_, digest, answer)) =
+            records.iter().find(|(fp, _, _)| *fp == b.key_fingerprint)
+        {
+            if *digest == b.binding_digest {
+                return answer.clone();
+            }
+            return nv_stx_mgmt_api::dispatch::problem_response(
+                nv_stx_errors::err::ERR_IDEMPOTENCY_KEY_REUSED,
+                &<[u8; 16]>::try_from(req.request_id.as_slice()).unwrap(),
+            )
+            .unwrap();
+        }
+        let version = req.if_match.unwrap() + 1;
+        let answer = DispatchResponse {
+            status: 200,
+            body: format!("{{\"profile_version\":\"{version}\"}}").into_bytes(),
+            etag_revision: Some(version),
+            audit_ref: t1_audit_ref(&req.target_chain[0].id, &req.target_chain[1].id),
+        };
+        records.push((b.key_fingerprint, b.binding_digest, answer.clone()));
+        answer
+    }
+}
+
+/// A cluster host whose verifier and security-profile route share one stand-in storage SCC (resolve for `tok`'s
+/// session with standing `standing`, and [`profile_storage`]), the route dispatching to a real CP-023 session.
+fn routed_host(
+    d: &Path,
+    last: u8,
+    tok: &IssuedToken,
+    standing: u64,
+) -> (Arc<ClaimHost>, Arc<Seen>) {
+    routed_host_with(d, last, storage_with(tok, record(tok, 9), standing))
+}
+
+/// [`routed_host`] whose storage answers the resolve with `resolve`.
+fn routed_host_with(d: &Path, last: u8, resolve: Answer) -> (Arc<ClaimHost>, Arc<Seen>) {
+    let profile = profile_storage();
+    let answer: Answer = Arc::new(move |req: &DispatchRequest| {
+        if req.operation == OP_SESSION_RESOLVE {
+            resolve(req)
+        } else {
+            profile(req)
+        }
+    });
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
+    let seen = Arc::new(Seen::default());
+    let s2 = Arc::clone(&seen);
+    let scc = Arc::new(SupervisorStorageScc::launched(
+        InstanceToken::from_wire(&[LAUNCH; 32]).unwrap(),
+        move || {
+            s2.dials.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(FakeStorage {
+                ack_token: LAUNCH,
+                answer: Arc::clone(&answer),
+                seen: Arc::clone(&s2),
+                out: VecDeque::new(),
+                parts: DispatchAssembler::new(nv_stx_mgmt_api::dispatch::MAX_REQUEST_ENCODED_BYTES),
+            }) as Box<dyn SccTransport + Send>)
+        },
+    ));
+    let verifier = ClusterVerifier::with_monotonic(
+        Arc::clone(&scc) as Arc<dyn crate::mgmt::cluster_session::StorageScc>,
+        Arc::new(Mono::default()),
+    );
+    let dispatch = crate::mgmt::cluster_dispatch::ClusterDispatch::new(
+        Arc::new(Cp023(Mutex::new(cp023()))),
+        scc,
+    );
+    let h = ClaimHost::open(j, node(last), 1_762_400_000_000)
+        .unwrap()
+        .0
+        .with_cluster_verifier(Some(Arc::new(verifier)))
+        .with_cluster_dispatch(Some(Arc::new(dispatch)));
+    (Arc::new(h), seen)
+}
+
+/// A PATCH of the security profile with `if_match` and the bearer `bearer`.
+fn patch_with(h: &Arc<ClaimHost>, bearer: &str, if_match: &str) -> (u16, String, String) {
+    let body = r#"{"encryption_default":{"kind":"none"}}"#;
+    let req = format!(
+        "PATCH {SECURITY_PROFILE} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\nif-match: {if_match}\r\n\
+         idempotency-key: {KEY}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ask_on(h, Authority::Cluster, req.as_bytes())
+}
+
 /// An active cluster-9 session for `tok`, issued at T0 (access 15 min, idle 60 min, absolute 12 h), its principal at
 /// state generation 3 when issued; row cluster `row`.
 fn record(tok: &IssuedToken, row: u8) -> ClusterSessionView {
@@ -231,8 +431,13 @@ fn storage_at(
     let hash = tok.hash();
     let found = ResolvedSession {
         record: rec,
-        standing: PrincipalStateGeneration::new(standing)
-            .map(|state_generation| ClusterStanding { state_generation }),
+        standing: PrincipalStateGeneration::new(standing).map(|state_generation| ClusterStanding {
+            state_generation,
+            kind: nv_stx_types::principal::PrincipalKind::LocalUser,
+            home: nv_stx_types::principal::PrincipalHome::Tenant(
+                nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap(),
+            ),
+        }),
     };
     // the wire form at a reading, with the time stripped for an older storage
     let at = move |body: Vec<u8>| match time {
@@ -268,10 +473,12 @@ fn patch_as(h: &Arc<ClaimHost>, bearer: Option<&str>) -> (u16, String, String) {
 }
 
 /// ALLOW: a valid `ClusterMgmt(this cluster)` access token passes the check and reaches the security-profile route,
-/// whose answer is its planned 501 (the agent's dispatch to CP-023 is a later piece), after exactly one resolve: role
-/// `authorization`, the host's origin, the 32-byte hash of the presented token as the body (never its text) and the
-/// no-wall-clock deadline sentinel (storage clamps it). PRESERVE: with the same token a node-only route is misdirected
-/// (421) and a path no row names is the concealed 404, each after its own resolve.
+/// after exactly one resolve: role `authorization`, the host's origin, the 32-byte hash of the presented token as the
+/// body (never its text) and the no-wall-clock deadline sentinel (storage clamps it). (KMS 2e (ii-a2)) The route is no
+/// longer planned: on a host with no product handler session attached it is 503 `EXT_PROVIDER_UNAVAILABLE`, never the
+/// old 501 (the served answer is `kms2e_ii_a2_the_tenant_root_patches_through_cp023_and_storage`). PRESERVE: with the
+/// same token a node-only route is misdirected (421) and a path no row names is the concealed 404, each after its own
+/// resolve.
 #[test]
 fn a_valid_cluster_token_reaches_the_security_profile_route() {
     let d = tmp("cluster-allow");
@@ -281,7 +488,7 @@ fn a_valid_cluster_token_reaches_the_security_profile_route() {
     let (status, _, body) = patch_as(&h, Some(&bearer));
     assert_eq!(
         (status, detail(&body).as_str()),
-        (501, "ERR_FEATURE_PLANNED"),
+        (503, "EXT_PROVIDER_UNAVAILABLE"),
         "{body}"
     );
     {
@@ -352,7 +559,7 @@ fn no_token_or_another_kind_of_token_is_refused_before_any_lookup() {
         "no SCC session for a token that does not parse"
     );
     let (status, _, body) = patch_as(&h, Some(&format!("Bearer {}", tok.text())));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// DENY: a node session's access token (audience `NodeMgmt(this node)`, a real login on this host) is unknown to the
@@ -388,7 +595,7 @@ fn a_node_token_or_another_clusters_session_is_refused() {
     }
     assert_eq!(seen.dispatches.lock().unwrap().len(), 2);
     let (status, _, body) = patch_as(&h, Some(&format!("Bearer {}", tok.text())));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// TT-A1. DENY: a stale session (access expired a minute before storage's reading) and one expiring exactly at the
@@ -416,7 +623,7 @@ fn an_expired_cluster_token_is_refused() {
     inside.access_expires_at_ms = NOW + 2;
     let (h2, _) = cluster_host(&d2.0, 44, 0, LAUNCH, storage_with(&tok, inside, 3));
     let (status, _, body) = patch_as(&h2, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// TT-A1 (nv-stx7's condition: elapsed from the send). The stand-in storage takes 2 s of the agent's monotonic time to
@@ -445,7 +652,7 @@ fn the_elapsed_time_since_the_send_is_added_to_storages_reading() {
     rec.access_expires_at_ms = upper + 2_001;
     let (h, _) = cluster_host(&d.0, 45, 2_000, LAUNCH, storage_with(&tok, rec, 3));
     let (status, _, body) = patch_as(&h, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// TT-A1 (nv-stx's conditions; SEAM-14 OD-AUZ-05). DENY: storage's own 503 `AUZ_TIME_UNTRUSTED` (no TimePolicy row),
@@ -515,7 +722,7 @@ fn an_answer_without_trusted_time_is_503_time_untrusted() {
         storage_at(&tok, record(&tok, 9), 3, Some(at_bound)),
     );
     let (status, _, body) = patch_as(&h, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// SEAM-18 (WARN is never written at request rate), kept under TT-A1. On one verifier, the stand-in storage switched
@@ -565,6 +772,8 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
             assert_eq!(status, want, "{body}");
             if want == 503 {
                 assert_eq!(detail(&body), "AUZ_TIME_UNTRUSTED", "{body}");
+            } else {
+                assert_reached_route(status, &body);
             }
         }
     };
@@ -572,7 +781,17 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
     mode.store(1, Ordering::SeqCst);
     ask(503, 2);
     mode.store(2, Ordering::SeqCst);
-    ask(501, 2);
+    // the check passes and the route answers (KMS 2e (ii-a2): no handler attached here, its 503)
+    let passed = |n: usize| {
+        for _ in 0..n {
+            let (status, _, body) =
+                tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+                    patch_as(&h, Some(&bearer))
+                });
+            assert_reached_route(status, &body);
+        }
+    };
+    passed(2);
     mode.store(3, Ordering::SeqCst);
     ask(503, 1);
 
@@ -655,7 +874,7 @@ fn storage_unavailable_is_a_503_never_a_401() {
     let d = tmp("cluster-storage-ok");
     let (h, _) = cluster_host(&d.0, 48, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
     let (status, _, body) = patch_as(&h, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// DENY (SEAM-14 INV-AUZ-41; nv-stx7's and nv-stx5's rulings): a session whose principal is suspended (storage reports
@@ -691,7 +910,7 @@ fn a_suspended_principal_and_a_moved_generation_answer_like_an_unknown_token() {
     let d = tmp("cluster-conceal-ok");
     let (h, _) = cluster_host(&d.0, 50, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
     let (status, _, body) = patch_as(&h, Some(&bearer));
-    assert_eq!(status, 501, "{body}");
+    assert_reached_route(status, &body);
 }
 
 /// Every event's level, target, message and fields as text (all levels).
@@ -762,7 +981,8 @@ fn the_token_and_its_hash_never_reach_a_log() {
     let garbage: Answer = Arc::new(|_: &DispatchRequest| ok(vec![0xff, 0xff]));
     let log = Arc::new(Mutex::new(String::new()));
     let cases: Vec<(Answer, u16)> = vec![
-        (storage_with(&tok, record(&tok, 9), 3), 501),
+        // the check passes: the route's own answer with no handler attached (asserted by detail below)
+        (storage_with(&tok, record(&tok, 9), 3), 0),
         (storage_with(&access(), record(&access(), 9), 3), 401),
         (storage_with(&tok, record(&tok, 9), 0), 401),
         (refused, 503),
@@ -777,7 +997,11 @@ fn the_token_and_its_hash_never_reach_a_log() {
             tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
                 patch_as(&h, Some(&bearer))
             });
-        assert_eq!(status, want, "case {n}: {body}");
+        if want == 0 {
+            assert_reached_route(status, &body);
+        } else {
+            assert_eq!(status, want, "case {n}: {body}");
+        }
     }
     let text = log.lock().unwrap().clone();
     assert!(
@@ -794,4 +1018,226 @@ fn the_token_and_its_hash_never_reach_a_log() {
     );
     // the token's random part alone, without its prefix
     assert!(!text.contains(&tok.text()[6..]), "token body in a log line");
+}
+
+/// KMS 2e (ii-a2) pieces 4 and 5, end to end through the real cluster listener: the tenant root's PATCH is verified
+/// (one resolve), dispatched to CP-023's own serve_session and handler, whose nested `metadata.dispatch` the agent
+/// checks and relays over the one real SCC session to storage's Metadata role. ALLOW: 200 (never 500) with the new
+/// revision and its `"r2"` ETag; storage received the inner request under origin `(0x0101, "cp-023", the admitted
+/// digest)` carrying the agent's caller: field 4 the session's principal (kind and home from its `0x04` row, the session
+/// as the credential at generation 1), field 9 with `actor_key_digest` = SHA-256(principal ID ‖ key) (the L421 form,
+/// computed outside Rust), field 14 the session's generation; and the 200 carried this namespace's T1 audit reference
+/// (CP-023 and the agent both refuse a 2xx without one). One SCC dial served both the resolve and the write (M1).
+#[test]
+fn kms2e_ii_a2_the_tenant_root_patches_through_cp023_and_storage() {
+    let d = tmp("cluster-e2e");
+    let tok = access();
+    let (h, seen) = routed_host(&d.0, 50, &tok, 3);
+    let bearer = format!("Bearer {}", tok.text());
+    let (status, head, body) = patch_with(&h, &bearer, "\"r1\"");
+    assert_eq!(status, 200, "{body}");
+    assert!(head.to_ascii_lowercase().contains("etag: \"r2\""), "{head}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["revision"], "2");
+    assert_eq!(v["encryption_default"]["kind"], "none");
+    let d = seen.dispatches.lock().unwrap();
+    assert_eq!(d.len(), 2, "one resolve, one relayed write");
+    // one SCC session refuses a request ID it saw: the check takes its own, derived ID
+    assert_eq!(
+        d[0].2.request_id,
+        crate::mgmt::cluster_session::resolve_id(
+            &nv_stx_types::id::RequestId::from_bytes(
+                <[u8; 16]>::try_from(d[1].2.request_id.as_slice()).unwrap()
+            )
+            .unwrap()
+        )
+        .to_vec()
+    );
+    let (role, origin, req) = &d[1];
+    assert_eq!(role, HandlerRole::Metadata.wire());
+    assert_eq!(
+        *origin,
+        Origin::Provider {
+            code: 0x0101,
+            provider: "cp-023".to_owned(),
+            release_digest: CP023_DIGEST,
+        }
+    );
+    assert_eq!(req.operation, "metadata.namespace_security_profile.update");
+    assert!(req.authority.is_none(), "the provider adds no authority");
+    let p = req.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.principal, record(&tok, 9).principal_id);
+    assert_eq!(p.kind, nv_stx_types::principal::PrincipalKind::LocalUser);
+    assert_eq!(
+        p.home,
+        nv_stx_types::principal::PrincipalHome::Tenant(
+            nv_stx_types::id::TenantId::from_bytes(HOME_TENANT).unwrap()
+        )
+    );
+    assert_eq!(p.credential.id, record(&tok, 9).session_id);
+    assert_eq!(p.credential.generation.get(), 1);
+    assert_eq!(req.principal_state_generation, 3);
+    assert_eq!(req.target_chain[0].id, HOME_TENANT.to_vec());
+    let b = req.idempotency.as_ref().unwrap();
+    // SHA-256([0xa1; 16] || "ik_0123456789ABCDEFGHJKMNPQRV"), Python hashlib
+    let want = "be98bbfdc5edeefcc1e38bb4990c89b08a32dbd945c3dcb9ba215577e3fb74c8";
+    let got: String = b
+        .actor_key_digest
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    assert_eq!(got, want);
+    // the relay is byte for byte: what storage got re-encodes to itself and carries the outer dispatch's caller bytes
+    let raw = seen.encoded.lock().unwrap()[1].clone();
+    assert_eq!(req.encode_to_vec(), raw);
+    assert_eq!(seen.dials(), 1, "one shared SCC session (M1)");
+}
+
+/// The agent passes storage's idempotent answers through unchanged. ALLOW: the same PATCH again under the same key is
+/// the stored answer, byte for byte (status, ETag, body). DENY: the same key with another binding (here another
+/// If-Match) is the 409 `ERR_IDEMPOTENCY_KEY_REUSED`, never a second write. (The record itself is CP-019's, proved
+/// in its own tests.)
+#[test]
+fn kms2e_ii_a2_a_replay_is_the_stored_answer_and_another_binding_is_409() {
+    let d = tmp("cluster-replay");
+    let tok = access();
+    let (h, _) = routed_host(&d.0, 51, &tok, 3);
+    let bearer = format!("Bearer {}", tok.text());
+    let first = patch_with(&h, &bearer, "\"r1\"");
+    assert_eq!(first.0, 200, "{}", first.2);
+    let again = patch_with(&h, &bearer, "\"r1\"");
+    assert_eq!((again.0, &again.2), (first.0, &first.2));
+    assert!(again.1.to_ascii_lowercase().contains("etag: \"r2\""));
+    let (status, _, body) = patch_with(&h, &bearer, "\"r2\"");
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED"),
+        "{body}"
+    );
+}
+
+/// DENY: a verified session whose principal is no tenant's (its `0x04` row homed in the system) has no tenant to act
+/// in: 403 `AUZ_DENIED` with nothing dispatched to CP-023 or relayed to storage (only the resolve). Never inferred
+/// from the target.
+#[test]
+fn kms2e_ii_a2_a_system_principal_is_denied_before_any_dispatch() {
+    let d = tmp("cluster-system");
+    let tok = access();
+    // the session's 0x04 row homed in the system
+    let rec = record(&tok, 9);
+    let resolve: Answer = Arc::new(move |_req: &DispatchRequest| {
+        let found = ResolvedSession {
+            record: rec.clone(),
+            standing: Some(ClusterStanding {
+                state_generation: PrincipalStateGeneration::new(3).unwrap(),
+                kind: nv_stx_types::principal::PrincipalKind::ServiceAccount,
+                home: nv_stx_types::principal::PrincipalHome::System,
+            }),
+        };
+        ok(wire::encode_found(&found, cluster(9), &served()))
+    });
+    let (h, seen) = routed_host_with(&d.0, 52, resolve);
+    let (status, _, body) = patch_with(&h, &format!("Bearer {}", tok.text()), "\"r1\"");
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (403, "AUZ_DENIED"),
+        "{body}"
+    );
+    let d = seen.dispatches.lock().unwrap();
+    assert_eq!(d.len(), 1, "only the resolve");
+    assert_eq!(d[0].2.operation, OP_SESSION_RESOLVE);
+}
+
+/// #2250 review M1 through the real listener: N = 6 concurrent valid PATCHes (more than storage's two agent
+/// connections) each get an answer that is a 200, a replay of it or a bounded 503, never a hang or a 500; the profile
+/// write reached storage, and the agent opened one SCC session for all of them.
+#[test]
+fn kms2e_ii_a2_concurrent_requests_share_one_scc_session() {
+    let d = tmp("cluster-m1");
+    let tok = access();
+    let (h, seen) = routed_host(&d.0, 53, &tok, 3);
+    let bearer = format!("Bearer {}", tok.text());
+    let answers: Vec<(u16, String, String)> = std::thread::scope(|s| {
+        let joins: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| patch_with(&h, &bearer, "\"r1\"")))
+            .collect();
+        joins.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+    for (status, _, body) in &answers {
+        assert!(
+            *status == 200 || (*status == 503 && body.contains("unavailable")),
+            "{status} {body}"
+        );
+    }
+    assert!(answers.iter().any(|a| a.0 == 200));
+    assert!(
+        seen.dispatches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, r)| r.operation == "metadata.namespace_security_profile.update"),
+        "the profile write got through"
+    );
+    assert_eq!(seen.dials(), 1);
+}
+
+/// #2250 review M1 at the queue: twelve dispatches at once against a storage that takes 300 ms each. At most
+/// `MAX_SCC_QUEUE` are admitted, the rest are `Busy` (503) with nothing sent, every one answers, and one session served
+/// them all.
+#[test]
+fn kms2e_ii_a2_the_scc_queue_is_bounded() {
+    use crate::mgmt::cluster_session::{MAX_SCC_QUEUE, SccFailure, StorageScc as _};
+    let seen = Arc::new(Seen::default());
+    let s2 = Arc::clone(&seen);
+    let slow: Answer = Arc::new(|_req: &DispatchRequest| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        ok(Vec::new())
+    });
+    let scc = SupervisorStorageScc::launched(
+        InstanceToken::from_wire(&[LAUNCH; 32]).unwrap(),
+        move || {
+            s2.dials.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(FakeStorage {
+                ack_token: LAUNCH,
+                answer: Arc::clone(&slow),
+                seen: Arc::clone(&s2),
+                out: VecDeque::new(),
+                parts: DispatchAssembler::new(nv_stx_mgmt_api::dispatch::MAX_REQUEST_ENCODED_BYTES),
+            }) as Box<dyn SccTransport + Send>)
+        },
+    );
+    let barrier = std::sync::Barrier::new(12);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let joins: Vec<_> = (0..12u8)
+            .map(|i| {
+                let (scc, barrier) = (&scc, &barrier);
+                s.spawn(move || {
+                    let rq = DispatchRequest {
+                        request_id: vec![i + 1; 16],
+                        operation: OP_SESSION_RESOLVE.to_owned(),
+                        body: vec![0; 32],
+                        deadline_unix_ms: nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK,
+                        ..DispatchRequest::default()
+                    };
+                    barrier.wait();
+                    scc.dispatch(HandlerRole::Authorization, &rq)
+                })
+            })
+            .collect();
+        joins.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+    let busy = results
+        .iter()
+        .filter(|r| matches!(r, Err(SccFailure::Busy)))
+        .count();
+    let done = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(busy + done, 12, "{results:?}");
+    assert!((1..=MAX_SCC_QUEUE).contains(&done), "{done}");
+    assert!(busy >= 12 - MAX_SCC_QUEUE, "{busy}");
+    assert_eq!(seen.dials(), 1);
+    assert_eq!(
+        seen.dispatches.lock().unwrap().len(),
+        done,
+        "a Busy one sent nothing"
+    );
 }
