@@ -71,8 +71,15 @@ const CP_023: &str = "cp-023";
 /// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
-    const PROVIDER: &[(u32, &str, &str)] =
-        &[(HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE)];
+    const PROVIDER: &[(u32, &str, &str)] = &[
+        (HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE),
+        // (S4.18 B4) the backup-policy create, relayed by CP-005 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backup_policy::CP_005,
+            backup_policy::OP_BACKUP_POLICY_CREATE,
+        ),
+    ];
     const HOST: &[&str] = &[];
     match origin {
         Origin::Host => HOST.contains(&operation),
@@ -531,6 +538,9 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
+    /// ([`backup_policy::backup_development`]); never a request field.
+    backup_development: bool,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -953,7 +963,15 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            backup_development: false,
         }
+    }
+
+    /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
+    #[must_use]
+    pub(crate) fn with_backup_development(mut self, on: bool) -> Self {
+        self.backup_development = on;
+        self
     }
 
     /// The live view for `scope`, read now.
@@ -1206,6 +1224,7 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
+            backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1233,21 +1252,25 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    backup_development: bool,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(ProductHandler::new(
-        authority.clone(),
-        catalog.clone(),
-        Arc::clone(own),
-        local,
-        tokio::runtime::Handle::current(),
-        boot_epoch,
-        time,
-    ));
+    spawn(
+        ProductHandler::new(
+            authority.clone(),
+            catalog.clone(),
+            Arc::clone(own),
+            local,
+            tokio::runtime::Handle::current(),
+            boot_epoch,
+            time,
+        )
+        .with_backup_development(backup_development),
+    );
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1285,6 +1308,8 @@ fn spawn(handler: ProductHandler) {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
 }
+
+pub(crate) mod backup_policy;
 
 #[cfg(test)]
 mod tests;

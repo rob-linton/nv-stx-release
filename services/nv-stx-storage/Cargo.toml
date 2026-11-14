@@ -124,6 +124,8 @@ nv-stx-topology = { workspace = true }
 nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
 nv-stx-backup = { workspace = true }
+# S4.18 B4: the backup-policy create's dispatch body is CP-005's JSON form (serde_json, [library])
+serde_json = { workspace = true }
 nv-stx-billing = { workspace = true }
 nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }
