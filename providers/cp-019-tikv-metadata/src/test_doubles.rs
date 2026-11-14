@@ -442,6 +442,44 @@ pub async fn put_raw_rows(
         .map_err(|e| map_client_error(&e, None))
 }
 
+/// (S3.5 key-on (c)) Writes `rows` into the real TiKV behind `authority` as a policy writer commits them: one
+/// pessimistic transaction that first reads every key locked (one `batch_get_for_update`), so a key another transaction
+/// holds locked refuses it once the client's lock backoff is spent (nothing is written), then puts them and commits.
+/// Answers the commit timestamp. Test tooling only.
+///
+/// # Errors
+/// The store's failure class; nothing is written.
+pub async fn put_raw_rows_locked(
+    authority: &crate::authority::TikvAuthority,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<u64, MdError> {
+    use crate::authority::map_client_error;
+    use tikv_client::TimestampExt as _;
+    let mut t = authority
+        .client()
+        .begin_with_options(
+            tikv_client::TransactionOptions::new_pessimistic()
+                .drop_check(tikv_client::CheckLevel::Warn),
+        )
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
+    if let Err(e) = t.batch_get_for_update(keys).await {
+        let _ = t.rollback().await;
+        return Err(map_client_error(&e, None));
+    }
+    for (k, v) in rows {
+        if let Err(e) = t.put(k, v).await {
+            let _ = t.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    }
+    match t.commit().await {
+        Ok(ts) => Ok(ts.map_or(0, |t| t.version())),
+        Err(e) => Err(map_client_error(&e, None)),
+    }
+}
+
 /// (S3.5 pre-key item 6) Every stored `(key, value)` in `[lo, hi)`, at most `limit`, read raw at one fresh timestamp
 /// from the real TiKV behind `authority`: a real-TiKV test's oracle of what a writer committed, independent of the
 /// writer's own reads. Test tooling only.
@@ -454,12 +492,46 @@ pub async fn scan_raw_rows(
     hi: Vec<u8>,
     limit: u32,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
-    use crate::authority::map_client_error;
-    let client = authority.client();
-    let ts = client
+    let ts = authority
+        .client()
         .current_timestamp()
         .await
-        .map_err(|e| map_client_error(&e, None))?;
+        .map_err(|e| crate::authority::map_client_error(&e, None))?;
+    scan_raw_rows_at(authority, lo, hi, limit, ts).await
+}
+
+/// (S3.5 key-on (c)) [`scan_raw_rows`] at the TSO `version` (a commit timestamp minus one reads what was committed
+/// strictly before that commit). Test tooling only.
+///
+/// # Errors
+/// The store's failure class.
+pub async fn scan_raw_rows_at_version(
+    authority: &crate::authority::TikvAuthority,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: u32,
+    version: u64,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    use tikv_client::TimestampExt as _;
+    scan_raw_rows_at(
+        authority,
+        lo,
+        hi,
+        limit,
+        tikv_client::Timestamp::from_version(version),
+    )
+    .await
+}
+
+async fn scan_raw_rows_at(
+    authority: &crate::authority::TikvAuthority,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: u32,
+    ts: tikv_client::Timestamp,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    use crate::authority::map_client_error;
+    let client = authority.client();
     let mut snap = client.snapshot(
         ts,
         tikv_client::TransactionOptions::new_optimistic().read_only(),

@@ -23,6 +23,15 @@
 //!   `EXT_LINEAGE_DENIED`; the membership is restored at a later generation before ALLOW.
 //! - ALLOW: the owner may read `photos/1.jpg`: `publish` succeeds, and the raw scan holds the output's head, its version
 //!   with field 24 `lineage_ref`, and the `0x17` row it names, recording the source version and the binding.
+//! - RACE ALLOW and RACE REVOKE (S3.5 key-on (c)): CP-019's guard-held pause (`set_guard_held_pause_for_test`, the
+//!   `test-doubles` feature) holds the publication transaction open after its guard keys are locked and checked, while
+//!   a separate pessimistic transaction commits. A write no guard names commits inside the pause and the output then
+//!   publishes; a bucket policy change of `photos` never interleaves with it: the revoke waits for the guard locks and
+//!   commits after the output (read at the revoke's commit ts - 1), or commits first and the publication is refused
+//!   `AUZ_POLICY_CHANGED` with nothing written.
+//!
+//! A sibling `#[ignore]` measurement (`s35_stripe0_serialisation_measure_on_pinned_tikv_pd`, never a gate) publishes
+//! eight lineage-on outputs concurrently into one bucket, then eight with the key off, and logs the timings.
 //!
 //! The oracle is the raw scan decoded with nv-stx-metadata's own key and value codecs, never `publish`'s answer.
 //! Harness failures (the real-TiKV start, connect, seed, scan) panic `NO DATA`; a product finding panics
@@ -61,12 +70,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_014_xfs_store::lifecycle::{OpenPool, XfsLifecycle, XfsLifecycleConfig};
+use nv_stx_cp_019_tikv_metadata::authority::GuardHeldPause;
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, DevTrustDomain, SCHEMA, SharedBedSource,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
-use nv_stx_cp_019_tikv_metadata::test_doubles::{put_raw_rows, scan_raw_rows};
+use nv_stx_cp_019_tikv_metadata::test_doubles::{
+    put_raw_rows, put_raw_rows_locked, scan_raw_rows, scan_raw_rows_at_version,
+};
 use nv_stx_encoded_store::pool::{Attachment, PoolLifecycle as _, PoolRegistration};
 use nv_stx_errors::{auz, ext};
 use nv_stx_extension_api::publication::{
@@ -278,6 +290,26 @@ fn out_key(source: &[u8]) -> Vec<u8> {
 }
 
 fn proposal(source: &[u8]) -> DerivedOutputProposal {
+    proposal_job(source, (JOB, [0x1D; 32]))
+}
+
+/// The race halves' and the measurement's own sources (`photos/...`, which `READER` may read), each with its own job.
+const RACE_ALLOW: u8 = 1;
+const RACE_REVOKE: u8 = 2;
+/// The measurement's lineage-on and lineage-off sources: `MEASURE_ON + i` and `MEASURE_OFF + i`, `i < MEASURE_N`.
+const MEASURE_ON: u8 = 10;
+const MEASURE_OFF: u8 = 30;
+const MEASURE_N: u8 = 8;
+
+/// Extra source `i`'s key, its job's id and the job's idempotency key.
+fn extra(i: u8) -> (Vec<u8>, ([u8; 16], [u8; 32])) {
+    let (mut job, mut idem) = (JOB, [0x1D; 32]);
+    job[15] = i;
+    idem[31] = i;
+    (format!("photos/extra-{i}.jpg").into_bytes(), (job, idem))
+}
+
+fn proposal_job(source: &[u8], (job, idempotency): ([u8; 16], [u8; 32])) -> DerivedOutputProposal {
     DerivedOutputProposal {
         bucket: photos(),
         source_key: source.to_vec(),
@@ -287,11 +319,8 @@ fn proposal(source: &[u8]) -> DerivedOutputProposal {
             content_type: b"text/plain".to_vec(),
             body: b"derived".to_vec(),
         },
-        idempotency: [0x1D; 32],
-        job: JobFence {
-            job: JOB,
-            fence: FENCE,
-        },
+        idempotency,
+        job: JobFence { job, fence: FENCE },
     }
 }
 
@@ -371,6 +400,15 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
     let s = scope();
     let mut m = fx::store();
     m.set_placement(place);
+    // S3.5 key-on (c): the race halves' and the measurement's sources, each a committed version at SOURCE_GENERATION
+    let extras: Vec<u8> = [RACE_ALLOW, RACE_REVOKE]
+        .into_iter()
+        .chain((0..MEASURE_N).flat_map(|i| [MEASURE_ON + i, MEASURE_OFF + i]))
+        .collect();
+    for i in &extras {
+        let (src, _) = extra(*i);
+        fx::object(&mut m, std::str::from_utf8(&src).unwrap(), "image/jpeg");
+    }
     let mut put = |key: Vec<u8>, value: Vec<u8>| m.insert(key, value);
     let (k, v) = photos_record(BUCKET_POLICY);
     put(k, v);
@@ -403,13 +441,24 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         revoked_ms: 0,
     };
     put(k.clone(), encode_owned(&s, &k, &grant).unwrap());
+    for (job, idem) in core::iter::once((JOB, [0x1D; 32])).chain(extras.iter().map(|i| extra(*i).1))
+    {
+        let (k, v) = job_row(job, idem);
+        put(k, v);
+    }
+    m.stored_rows()
+}
+
+/// The leased Job `job` (fence `FENCE`, idempotency `idem`) as an encoded row.
+fn job_row(job_id: [u8; 16], idem: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let s = scope();
     let k = JobKey {
-        job: JobId::from_bytes(JOB).unwrap(),
+        job: JobId::from_bytes(job_id).unwrap(),
     }
     .encode_in(&s)
     .unwrap();
     let job = Job {
-        job_id: JOB.to_vec(),
+        job_id: job_id.to_vec(),
         kind: JOB_KIND_HOOK_DELIVERY,
         hook: "object.committed".into(),
         state: u32::from(JobState::Leased.code()),
@@ -421,11 +470,11 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         input_order: 1,
         input_commit_id: vec![0x21; 16],
         updated_ns: 1,
-        idempotency_key: vec![0x1D; 32],
+        idempotency_key: idem.to_vec(),
         ..Job::default()
     };
-    put(k.clone(), encode_owned(&s, &k, &job).unwrap());
-    m.stored_rows()
+    let v = encode_owned(&s, &k, &job).unwrap();
+    (k, v)
 }
 
 /// The bed file of the namespace, with the stand-ins the CP-018 search fixture holds (`search_cp018_tests::fixture`).
@@ -578,14 +627,24 @@ impl DataSink for Captured {
 
 /// Every `(key, value)` of the namespace's key range, read raw at one fresh timestamp.
 async fn scan_ns(meta: &SharedAuthority) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
+    scan_ns_at(meta, None).await
+}
+
+/// [`scan_ns`] at the TSO `at` (`None`: a fresh one).
+async fn scan_ns_at(
+    meta: &SharedAuthority,
+    at: Option<u64>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
     let s = scope();
     let mut lo = vec![0x01, 0x30];
     lo.extend_from_slice(s.tenant.as_bytes());
     lo.extend_from_slice(s.namespace.as_bytes());
     let hi = nv_stx_metadata::key::strinc(&lo).map_err(|e| Failure::NoData(e.to_string()))?;
-    let rows = scan_raw_rows(meta.authority(), lo, hi, 10_000)
-        .await
-        .map_err(|e| Failure::NoData(format!("raw scan: {:?}", e.code())))?;
+    let rows = match at {
+        None => scan_raw_rows(meta.authority(), lo, hi, 10_000).await,
+        Some(v) => scan_raw_rows_at_version(meta.authority(), lo, hi, 10_000, v).await,
+    }
+    .map_err(|e| Failure::NoData(format!("raw scan: {:?}", e.code())))?;
     if rows.len() >= 10_000 {
         return Err(Failure::NoData(
             "raw scan: the namespace holds 10,000 rows or more".into(),
@@ -748,11 +807,48 @@ async fn revoke_between(
     Ok(line)
 }
 
-/// The two halves over one connected store and one built sink.
-async fn halves(
-    t: &real_tikv::RealTikv,
-    rt: tokio::runtime::Handle,
-) -> Result<Vec<String>, Failure> {
+/// The handles `ExecHost::derived_sink` passes, over one connected and seeded store and one real pool.
+struct Bed {
+    meta: SharedAuthority,
+    reads: Arc<ExecReads<SharedAuthority, SharedBedSource>>,
+    data: Arc<OnceLock<DataPath>>,
+    sealer: Arc<AuditSealer>,
+    reclaim: Arc<Reclaimer>,
+    lineage: LineageBinding,
+    pool_root: PathBuf,
+    /// What storage's `GetHost` hosted (the pool stays open while it lives).
+    _hosted: crate::engines::Hosted,
+}
+
+impl Bed {
+    /// The sink as `ExecHost::derived_sink` builds it, with `lineage` (the key on, `READER` owning the binding) or not,
+    /// and the `between` test seam (S3.5 key-on item 7: awaited after the owner read, before the publication
+    /// transaction).
+    fn sink(&self, lineage: Option<LineageBinding>, between: Option<BetweenHook>) -> DerivedSink {
+        DerivedSink {
+            meta: self.meta.clone(),
+            reads: self.reads.clone(),
+            data: self.data.clone(),
+            service: service(),
+            keys: nv_stx_kms_client::KeyProviderHandle::Absent,
+            limits: EngineLimits::DEFAULT,
+            sealer: self.sealer.clone(),
+            index: None,
+            reclaim: self.reclaim.clone(),
+            grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+            now_ms: bed_now_ms,
+            stamp: crate::stamp::StampClock::Bed,
+            ext: ext(),
+            bench: None,
+            lineage,
+            authz: Some(crate::meta_serve::cp018_providers(fx::release())),
+            between,
+        }
+    }
+}
+
+/// Connects to the run's PD, seeds the store and opens the pool: the [`Bed`] every half and the measurement use.
+async fn bed(t: &real_tikv::RealTikv, rt: tokio::runtime::Handle) -> Result<Bed, Failure> {
     let s = scope();
     // the store: CP-019's TikvAuthority over the run's meta-plane mTLS (INV-MD-01: CP-019 alone links the client)
     let tls = MetaTls {
@@ -807,7 +903,7 @@ async fn halves(
     std::fs::create_dir_all(&mount).map_err(|e| Failure::NoData(e.to_string()))?;
     let pool = open_pool(&mount).await.map_err(no_data("pool"))?;
     let captured = Arc::new(Captured::default());
-    let _hosted = crate::pools::GetHost::new(meta.clone(), rt)
+    let hosted = crate::pools::GetHost::new(meta.clone(), rt)
         .with_sink(Some(captured.clone() as Arc<dyn DataSink>))
         .host(vec![pool]);
     let (engine, store) = captured
@@ -858,30 +954,31 @@ async fn halves(
         Duration::from_secs(60),
         crate::stamp::StampClock::Bed,
     ));
+    Ok(Bed {
+        meta,
+        reads,
+        data,
+        sealer,
+        reclaim,
+        lineage,
+        pool_root: mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT),
+        _hosted: hosted,
+    })
+}
+
+/// The halves over one connected store and one built sink.
+async fn halves(
+    t: &real_tikv::RealTikv,
+    rt: tokio::runtime::Handle,
+) -> Result<Vec<String>, Failure> {
+    let s = scope();
+    let bed = bed(t, rt).await?;
+    let (meta, lineage, pool_root) = (bed.meta.clone(), bed.lineage, bed.pool_root.clone());
     // S3.5 key-on item 7: the same sink, with `between` awaited after the owner read and before the publication
     // transaction (the only difference between the halves' sinks)
-    let sink_with = |between: Option<BetweenHook>| DerivedSink {
-        meta: meta.clone(),
-        reads: reads.clone(),
-        data: data.clone(),
-        service: service(),
-        keys: nv_stx_kms_client::KeyProviderHandle::Absent,
-        limits: EngineLimits::DEFAULT,
-        sealer: sealer.clone(),
-        index: None,
-        reclaim: reclaim.clone(),
-        grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
-        now_ms: bed_now_ms,
-        stamp: crate::stamp::StampClock::Bed,
-        ext: ext(),
-        bench: None,
-        lineage: Some(lineage),
-        authz: Some(crate::meta_serve::cp018_providers(fx::release())),
-        between,
-    };
+    let sink_with = |between: Option<BetweenHook>| bed.sink(Some(lineage), between);
     let sink = sink_with(None);
     let source = source_ctx();
-    let pool_root = mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT);
     let mut report = Vec::new();
 
     // DENY: the owner may not read `secret/1`
@@ -988,7 +1085,37 @@ async fn halves(
         .publish_derived(&source, &proposal(ALLOWED_SOURCE))
         .await;
     let rows2 = scan_ns(&meta).await?;
-    let published = match &allowed {
+    let line = check_published(
+        &meta,
+        &rows2,
+        ALLOWED_SOURCE,
+        &allowed,
+        &lineage,
+        "ALLOW",
+        1,
+    )?;
+    report.push(line);
+
+    // S3.5 key-on (c): the races inside the open publication transaction (CP-019's guard-held pause)
+    report.push(race_allow(&bed, &source).await?);
+    report.push(race_revoke(&bed, &source).await?);
+    Ok(report)
+}
+
+/// The published output of `source` in `rows` (a raw scan after `got`): `got` is a fresh version, the output's head
+/// names it, its version carries field 24 and the `0x17` row it names records the source version and the binding, and
+/// the namespace holds `lineage_count` `0x17` rows in all. Prints and answers the half's line.
+fn check_published(
+    meta: &SharedAuthority,
+    rows2: &[(Vec<u8>, Vec<u8>)],
+    source: &[u8],
+    got: &Result<PublishedVersion, PublishFailure>,
+    lineage: &LineageBinding,
+    half: &str,
+    lineage_count: usize,
+) -> Result<String, Failure> {
+    let s = scope();
+    let published = match got {
         Ok(PublishedVersion {
             generation,
             replayed: false,
@@ -996,11 +1123,16 @@ async fn halves(
         }) => *generation,
         other => {
             return Err(Failure::Product(format!(
-                "ALLOW: publish answered {other:?}, not a fresh version"
+                "{half}: publish answered {other:?}, not a fresh version"
             )));
         }
     };
-    let out = out_key(ALLOWED_SOURCE);
+    let lineage_rows = |rows: &[(Vec<u8>, Vec<u8>)]| {
+        rows.iter()
+            .filter(|(k, _)| family_of(k) == Some(<DerivedArtifact as Record>::FAMILY))
+            .count()
+    };
+    let out = out_key(source);
     let okey = ObjectKey::from_wire_bytes(&out).unwrap();
     let head_key = meta.authority().placement().store_key(
         ObjectHeadKey {
@@ -1012,11 +1144,11 @@ async fn halves(
     );
     let find = |k: &[u8]| rows2.iter().find(|(rk, _)| rk == k).map(|(_, v)| v.clone());
     let head_v = find(&head_key)
-        .ok_or_else(|| Failure::Product("ALLOW: no ObjectHead at the output key".into()))?;
+        .ok_or_else(|| Failure::Product(format!("{half}: no ObjectHead at the output key")))?;
     let (head, _) = decode::<ObjectHead>(&head_key, &head_v)?;
     check(head.current == published.to_vec(), || {
         format!(
-            "ALLOW: the head's current {} is not the published {}",
+            "{half}: the head's current {} is not the published {}",
             hex(&head.current),
             hex(&published)
         )
@@ -1030,13 +1162,15 @@ async fn halves(
     .encode_in(&s)
     .unwrap();
     let version_v = find(&version_key).ok_or_else(|| {
-        Failure::Product("ALLOW: no ObjectVersion at the published generation".into())
+        Failure::Product(format!(
+            "{half}: no ObjectVersion at the published generation"
+        ))
     })?;
     let (version, body) = decode::<ObjectVersion>(&version_key, &version_v)?;
     let field24 = lineage_field_present(&body).map_err(|e| Failure::Product(e.to_string()))?;
     let artifact = version
         .lineage()
-        .ok_or_else(|| Failure::Product("ALLOW: the version carries no lineage_ref".into()))?;
+        .ok_or_else(|| Failure::Product(format!("{half}: the version carries no lineage_ref")))?;
     let row_key = DerivedArtifactKey {
         bucket: photos(),
         key: okey,
@@ -1046,17 +1180,17 @@ async fn halves(
     .encode_in(&s)
     .unwrap();
     let row_v = find(&row_key).ok_or_else(|| {
-        Failure::Product("ALLOW: no 0x17 row at the version's lineage_ref".into())
+        Failure::Product(format!("{half}: no 0x17 row at the version's lineage_ref"))
     })?;
     let (row, _) = decode::<DerivedArtifact>(&row_key, &row_v)?;
     let allow_line = format!(
-        "S35-E2E ALLOW: publish -> Ok(generation {}); store read (raw scan): ObjectHead current {}; ObjectVersion \
+        "S35-E2E {half}: publish -> Ok(generation {}); store read (raw scan): ObjectHead current {}; ObjectVersion \
          field 24 present {field24}, lineage_ref {}; 0x17 rows {}: artifact {}, sources [{}], binding {} generation \
          {}, release {}, hop {}",
         hex(&published),
         hex(&head.current),
         hex(&version.lineage_ref),
-        lineage_rows(&rows2),
+        lineage_rows(rows2),
         hex(&row.artifact_id),
         row.sources
             .iter()
@@ -1074,19 +1208,20 @@ async fn halves(
         row.hop_count,
     );
     println!("{allow_line}");
-    report.push(allow_line);
-    check(field24, || "ALLOW: the version body has no field 24".into())?;
-    check(lineage_rows(&rows2) == 1, || {
-        "ALLOW: not exactly one 0x17 row".into()
+    check(field24, || {
+        format!("{half}: the version body has no field 24")
+    })?;
+    check(lineage_rows(rows2) == lineage_count, || {
+        format!("{half}: not exactly {lineage_count} 0x17 rows")
     })?;
     check(
         row.sources
             == vec![SourceDependency {
                 bucket_id: photos().as_bytes().to_vec(),
-                key: ALLOWED_SOURCE.to_vec(),
+                key: source.to_vec(),
                 generation: SOURCE_GENERATION.to_vec(),
             }],
-        || "ALLOW: the 0x17 row does not name the source version".into(),
+        || format!("{half}: the 0x17 row does not name the source version"),
     )?;
     check(
         row.binding_id == lineage.binding.to_vec()
@@ -1096,10 +1231,428 @@ async fn halves(
             && row.hop_count == 1
             && row.artifact_id == artifact.as_bytes().to_vec(),
         || {
-            "ALLOW: the 0x17 row does not name the binding, release, hop 1 and its own artifact"
-                .into()
+            format!(
+                "{half}: the 0x17 row does not name the binding, release, hop 1 and its own artifact"
+            )
         },
     )?;
+    Ok(allow_line)
+}
+
+/// How long a race half holds the publication paused inside its open transaction: under the pinned client's 2 s
+/// async-commit window from the start timestamp (vendored patch 0006: past it TiKV declines the one-phase commit and
+/// the product retries the whole transaction in 2PC, seen with a 3 s hold), and well under the guard locks' 20 s TTL.
+const HOLD: Duration = Duration::from_millis(1200);
+/// How long the separate transaction retries a lock refusal before the race calls the locks stuck.
+const WRITER_DEADLINE: Duration = Duration::from_secs(30);
+
+/// What a race half's separate transaction saw.
+#[derive(Debug, Default)]
+struct Raced {
+    attempts: usize,
+    /// Each refused attempt's code (a lock it met, once the client's backoff was spent).
+    refused: Vec<String>,
+    /// Its commit timestamp and when the commit returned.
+    committed: Option<(u64, Instant)>,
+    gave_up: Option<String>,
+    /// When the pause began and ended.
+    pause: Option<(Instant, Instant)>,
+    /// The namespace read raw at a fresh timestamp at the end of the pause (the publication still open).
+    during: Option<Result<Rows, String>>,
+}
+
+/// Raw `(key, value)` rows as a scan returns them.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+/// `(commit ts, inside the pause, ms into the pause, pause ms)`.
+type CommitSeen = (u64, bool, u128, u128);
+
+/// One race (S3.5 key-on (c)): publishes extra source `i`'s output while CP-019's guard-held pause is set. When the
+/// publication transaction pauses (its guard keys locked and checked, nothing sent or committed), a separate pessimistic
+/// transaction starts committing `rows` (retried on a refusal until [`WRITER_DEADLINE`]); the pause ends after [`HOLD`]
+/// or once that commit returned. Answers the publish result, how often the pause ran and what the transaction saw.
+async fn race(
+    bed: &Bed,
+    source: &nv_stx_types::context::RequestContext,
+    i: u8,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(Result<PublishedVersion, PublishFailure>, usize, Raced), Failure> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let placed: Vec<(Vec<u8>, Vec<u8>)> = rows
+        .into_iter()
+        .map(|(k, v)| (bed.meta.authority().placement().store_key(k), v))
+        .collect();
+    let seen = Arc::new(Mutex::new(Raced::default()));
+    let task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (meta, seen2, task2, ran2) = (bed.meta.clone(), seen.clone(), task.clone(), ran.clone());
+    let pause: GuardHeldPause = Arc::new(move || {
+        let (meta, seen, task, ran) = (meta.clone(), seen2.clone(), task2.clone(), ran2.clone());
+        let (rows, probe) = (placed.clone(), meta.clone());
+        Box::pin(async move {
+            if ran.fetch_add(1, SeqCst) > 0 {
+                return;
+            }
+            let start = Instant::now();
+            let w = seen.clone();
+            let writer = tokio::spawn(async move {
+                loop {
+                    w.lock().unwrap().attempts += 1;
+                    match put_raw_rows_locked(meta.authority(), rows.clone()).await {
+                        Ok(ts) => {
+                            w.lock().unwrap().committed = Some((ts, Instant::now()));
+                            return;
+                        }
+                        Err(e) if start.elapsed() < WRITER_DEADLINE => {
+                            w.lock().unwrap().refused.push(format!("{:?}", e.code()));
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(e) => {
+                            w.lock().unwrap().gave_up = Some(format!("{:?}", e.code()));
+                            return;
+                        }
+                    }
+                }
+            });
+            *task.lock().unwrap() = Some(writer);
+            while start.elapsed() < HOLD {
+                let done = seen.lock().unwrap().committed.is_some();
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // a raw scan at a fresh timestamp, still inside the pause: what any reader sees while the publication is open
+            let during = scan_ns(&probe).await.map_err(|f| format!("{f:?}"));
+            let mut g = seen.lock().unwrap();
+            g.during = Some(during);
+            g.pause = Some((start, Instant::now()));
+        })
+    });
+    bed.meta
+        .authority()
+        .set_guard_held_pause_for_test(Some(pause));
+    let sink = bed.sink(Some(bed.lineage), None);
+    let (src, job) = extra(i);
+    let got = tokio::time::timeout(
+        Duration::from_secs(60),
+        sink.publish_derived(source, &proposal_job(&src, job)),
+    )
+    .await;
+    bed.meta.authority().set_guard_held_pause_for_test(None);
+    let got = got.map_err(|_| Failure::Product("race: publish did not return in 60 s".into()))?;
+    let writer = task.lock().unwrap().take();
+    if let Some(w) = writer {
+        tokio::time::timeout(Duration::from_secs(60), w)
+            .await
+            .map_err(|_| {
+                Failure::Product(
+                    "race: the separate transaction did not end 60 s after the publication".into(),
+                )
+            })?
+            .map_err(|e| Failure::NoData(format!("race: the separate transaction's task: {e}")))?;
+    }
+    let raced = std::mem::take(&mut *seen.lock().unwrap());
+    if let Some(e) = &raced.gave_up {
+        return Err(Failure::Product(format!(
+            "race: the separate transaction never committed ({e}; refusals {:?}): the guard locks outlived the \
+             publication",
+            raced.refused
+        )));
+    }
+    Ok((got, ran.load(SeqCst), raced))
+}
+
+/// `(commit ts, inside the pause, ms into the pause, pause ms)` of a race whose separate transaction committed, and the
+/// rows read during the pause.
+fn raced_commit<'r>(raced: &'r Raced, half: &str) -> Result<(CommitSeen, &'r Rows), Failure> {
+    let during = match &raced.during {
+        Some(Ok(rows)) => rows,
+        Some(Err(e)) => {
+            return Err(Failure::NoData(format!(
+                "{half}: the scan in the pause: {e}"
+            )));
+        }
+        None => return Err(Failure::Product(format!("{half}: the pause did not run"))),
+    };
+    match (raced.committed, raced.pause) {
+        (Some((ts, at)), Some((p0, p1))) => Ok((
+            (
+                ts,
+                at <= p1,
+                at.saturating_duration_since(p0).as_millis(),
+                (p1 - p0).as_millis(),
+            ),
+            during,
+        )),
+        _ => Err(Failure::Product(format!(
+            "{half}: the pause or the separate commit did not happen (committed {:?}, pause {:?})",
+            raced.committed, raced.pause
+        ))),
+    }
+}
+
+/// The output head of `source` (placed) and the prefix of its versions.
+fn output_keys(meta: &SharedAuthority, source: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let out = out_key(source);
+    let head = ObjectHeadKey {
+        bucket: photos(),
+        key: ObjectKey::from_wire_bytes(&out).unwrap(),
+    }
+    .encode_in(&scope())
+    .unwrap();
+    (
+        meta.authority().placement().store_key(head),
+        version_prefix(&out),
+    )
+}
+
+/// `photos`' bucket policy generation in `rows`: its stripe 0's and its BucketRecord's.
+fn photos_policy_in(
+    meta: &SharedAuthority,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(Option<u64>, Option<u64>), Failure> {
+    let s = scope();
+    let place = |k: Vec<u8>| meta.authority().placement().store_key(k);
+    let stripe = place(
+        PolicyStripeKey {
+            scope: StripeScope::Bucket(photos()),
+            stripe: 0,
+        }
+        .encode_in(&s)
+        .unwrap(),
+    );
+    let record = place(BucketRecordKey { bucket: photos() }.encode_in(&s).unwrap());
+    let find = |k: &[u8]| rows.iter().find(|(rk, _)| rk == k).map(|(_, v)| v.clone());
+    let stripe0 = match find(&stripe) {
+        Some(v) => Some(decode::<PolicyStripe>(&stripe, &v)?.0.policy_generation),
+        None => None,
+    };
+    let rec = match find(&record) {
+        Some(v) => Some(
+            decode::<BucketRecord>(&record, &v)?
+                .0
+                .bucket_policy_generation,
+        ),
+        None => None,
+    };
+    Ok((stripe0, rec))
+}
+
+/// RACE ALLOW (S3.5 key-on (c)): while the publication holds its guard locks, a separate transaction commits a write no
+/// guard names (principal 0x54's PrincipalMirror row). It commits inside the pause on its first attempt, the store at its
+/// commit holds no output (the publication is still open), and the publication then commits its output, field 24 and
+/// its `0x17` row.
+async fn race_allow(
+    bed: &Bed,
+    source: &nv_stx_types::context::RequestContext,
+) -> Result<String, Failure> {
+    let s = scope();
+    let other = fx::p(0x54);
+    let k = PrincipalMirrorKey { principal: other }
+        .encode_in(&s)
+        .unwrap();
+    let row = PrincipalMirror::new(
+        &other,
+        4,
+        PrincipalKind::LocalUser,
+        PrincipalHome::Tenant(s.tenant),
+        true,
+    );
+    let v = encode_owned(&s, &k, &row).unwrap();
+    let k54 = bed.meta.authority().placement().store_key(k.clone());
+    let (got, ran, raced) = race(bed, source, RACE_ALLOW, vec![(k, v)]).await?;
+    let half = "RACE-ALLOW";
+    check(ran == 1, || {
+        format!("{half}: the guard-held pause ran {ran} times")
+    })?;
+    let ((ts, inside, into, held), during) = raced_commit(&raced, half)?;
+    let (src, _) = extra(RACE_ALLOW);
+    let (head, _) = output_keys(&bed.meta, &src);
+    let heads_during = during.iter().filter(|(k, _)| *k == head).count();
+    let other_during = during.iter().filter(|(k, _)| *k == k54).count();
+    // informational: a read at the separate commit's own ts (commit timestamps of two transactions that share no key
+    // need not follow their real-time order under 1PC/async commit, so this is not the oracle)
+    let then = scan_ns_at(&bed.meta, Some(ts)).await?;
+    let heads_then = then.iter().filter(|(k, _)| *k == head).count();
+    let line = format!(
+        "S35-E2E {half} (a non-guard write while the publication holds its guard locks): pause ran {ran}; the separate \
+         transaction's attempts {} (refused {:?}), committed at ts {ts}, {into} ms into a {held} ms pause (inside it: \
+         {inside}); raw scan at a fresh ts inside the pause: output heads {heads_during}, the separate row {other_during}; \
+         (informational) output heads in a raw scan at the separate commit's ts: {heads_then}; publish -> {got:?}",
+        raced.attempts, raced.refused,
+    );
+    println!("{line}");
+    check(inside && raced.attempts == 1, || {
+        format!("{half}: the non-guard write did not commit at once inside the pause")
+    })?;
+    check(heads_during == 0 && other_during == 1, || {
+        format!(
+            "{half}: inside the pause the output was visible or the committed non-guard row was not (heads \
+             {heads_during}, row {other_during})"
+        )
+    })?;
+    let after = scan_ns(&bed.meta).await?;
+    let published = check_published(&bed.meta, &after, &src, &got, &bed.lineage, half, 2)?;
+    Ok(format!("{line}; {published}"))
+}
+
+/// RACE REVOKE (S3.5 key-on (c)): while the publication holds its guard locks (`photos`' bucket policy stripe 0 among
+/// them), a separate pessimistic transaction commits a bucket policy change of `photos` (its stored generation + 1: its
+/// record and all 16 stripes, as REVOKE BETWEEN's). The two never interleave: either the publication commits first and
+/// the revoke after it (a fresh read inside the pause holds neither, and the store just before the revoke's commit holds
+/// the output with stripe 0 at the old generation), or the revoke commits first and the publication (the paused attempt
+/// or the product's retry of it) is refused `AUZ_POLICY_CHANGED` with nothing of its output written. An output published
+/// with the revoke committed before it is a PRODUCT FAILURE.
+async fn race_revoke(
+    bed: &Bed,
+    source: &nv_stx_types::context::RequestContext,
+) -> Result<String, Failure> {
+    let half = "RACE-REVOKE";
+    let from = match photos_policy_in(&bed.meta, &scan_ns(&bed.meta).await?)? {
+        (Some(g), Some(r)) if g == r => g,
+        other => {
+            return Err(Failure::NoData(format!(
+                "{half}: photos' stored policy generation is not one number: {other:?}"
+            )));
+        }
+    };
+    let (old, new) = ((Some(from), Some(from)), (Some(from + 1), Some(from + 1)));
+    let (got, ran, raced) = race(bed, source, RACE_REVOKE, photos_policy_bump(from + 1)).await?;
+    let ((ts, inside, into, held), during) = raced_commit(&raced, half)?;
+    let (src, _) = extra(RACE_REVOKE);
+    let (head, vp) = output_keys(&bed.meta, &src);
+    let (before, after) = (
+        scan_ns_at(&bed.meta, Some(ts - 1)).await?,
+        scan_ns(&bed.meta).await?,
+    );
+    let heads_during = during.iter().filter(|(k, _)| *k == head).count();
+    let policy_during = photos_policy_in(&bed.meta, during)?;
+    let heads_before = before.iter().filter(|(k, _)| *k == head).count();
+    let (heads, versions) = (
+        after.iter().filter(|(k, _)| *k == head).count(),
+        after.iter().filter(|(k, _)| k.starts_with(&vp)).count(),
+    );
+    let lineage = after
+        .iter()
+        .filter(|(k, _)| family_of(k) == Some(<DerivedArtifact as Record>::FAMILY))
+        .count();
+    let (policy_before, policy_after) = (
+        photos_policy_in(&bed.meta, &before)?,
+        photos_policy_in(&bed.meta, &after)?,
+    );
+    let ordering = if got.is_ok() {
+        "publication first: the revoke waited for its guard locks and committed after it"
+    } else {
+        "revoke first: the publication was refused"
+    };
+    let line = format!(
+        "S35-E2E {half} (photos' bucket policy {from} -> {} while the publication holds its guard locks): pause ran \
+         {ran} (more than 1: the product retried the paused transaction); ordering: {ordering}; the revoke's attempts {} (refused {:?}), committed at ts {ts}, {into} ms into a {held} ms \
+         pause (inside it: {inside}); raw scan at a fresh ts inside the pause: output heads {heads_during}, photos \
+         stripe 0 / record generation {policy_during:?}; publish -> {got:?}; store just before the revoke's commit \
+         (raw scan at ts - 1): \
+         output heads {heads_before}, photos stripe 0 / record generation {policy_before:?}; store after: output heads \
+         {heads}, versions {versions}, 0x17 rows {lineage}, stripe 0 / record generation {policy_after:?}",
+        from + 1,
+        raced.attempts,
+        raced.refused,
+    );
+    println!("{line}");
+    check(ran >= 1, || {
+        format!("{half}: the guard-held pause never ran")
+    })?;
+    check(policy_after == new, || {
+        format!("{half}: the revoke's generation is not the stored one")
+    })?;
+    match &got {
+        Ok(_) => {
+            check(heads_during == 0 && policy_during == old, || {
+                format!(
+                    "{half}: inside the pause the output was visible or the revoke's generation was stored, and the \
+                     publication still committed"
+                )
+            })?;
+            check(heads_before == 1 && policy_before == old, || {
+                format!(
+                    "{half}: published, but the store before the revoke's commit lacks the output or holds the new \
+                     generation (the revoke committed before the publication)"
+                )
+            })?;
+            let published = check_published(&bed.meta, &after, &src, &got, &bed.lineage, half, 3)?;
+            Ok(format!("{line}; {published}"))
+        }
+        Err(_) => {
+            check(
+                got == Err(PublishFailure::Retry(auz::AUZ_POLICY_CHANGED)),
+                || {
+                    format!(
+                        "{half}: the revoke committed first, and publish answered {got:?}, not AUZ_POLICY_CHANGED"
+                    )
+                },
+            )?;
+            check(heads == 0 && versions == 0 && lineage == 2, || {
+                format!("{half}: refused, but an output head, version or 0x17 row exists")
+            })?;
+            Ok(line)
+        }
+    }
+}
+
+/// The S3.5 stripe-0 serialisation measurement (XO, 14 November 2026; a measurement, never a gate): [`MEASURE_N`]
+/// lineage-on derived outputs published concurrently into `photos` (each locks the bucket's and the namespace's policy
+/// stripe 0), then [`MEASURE_N`] with the lineage key off (no guard locked). Logs wall time and per-publication p50 and
+/// max; asserts no timing.
+async fn measure(
+    t: &real_tikv::RealTikv,
+    rt: tokio::runtime::Handle,
+) -> Result<Vec<String>, Failure> {
+    let bed = bed(t, rt).await?;
+    let source = source_ctx();
+    let mut report = Vec::new();
+    for (label, lineage, base) in [
+        ("lineage on", Some(bed.lineage), MEASURE_ON),
+        ("lineage off", None, MEASURE_OFF),
+    ] {
+        let sink = Arc::new(bed.sink(lineage, None));
+        let mut set = tokio::task::JoinSet::new();
+        let start = Instant::now();
+        for i in 0..MEASURE_N {
+            let (sink, source) = (sink.clone(), source.clone());
+            set.spawn(async move {
+                let (src, job) = extra(base + i);
+                let t0 = Instant::now();
+                let got = sink
+                    .publish_derived(&source, &proposal_job(&src, job))
+                    .await;
+                (t0.elapsed(), got)
+            });
+        }
+        let (mut took, mut refused) = (Vec::new(), Vec::new());
+        while let Some(r) = tokio::time::timeout(Duration::from_secs(120), set.join_next())
+            .await
+            .map_err(|_| Failure::NoData("measurement: a round exceeded 120 s".into()))?
+        {
+            let (d, got) = r.map_err(|e| Failure::NoData(format!("measurement task: {e}")))?;
+            took.push(d);
+            if let Err(e) = got {
+                refused.push(format!("{e:?}"));
+            }
+        }
+        let wall = start.elapsed();
+        took.sort();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let line = format!(
+            "S35-STRIPE0-MEASURE ({label}: {MEASURE_N} concurrent derived outputs into one bucket; generic-host x86_64 \
+             builder, pinned TiKV/PD): wall {:.1} ms; per publication p50 {:.1} ms, max {:.1} ms; published {}, \
+             refused {refused:?}",
+            ms(wall),
+            ms(took[took.len() / 2]),
+            ms(took.last().copied().unwrap_or_default()),
+            took.len() - refused.len(),
+        );
+        println!("{line}");
+        report.push(line);
+    }
     Ok(report)
 }
 
@@ -1115,15 +1668,43 @@ fn target_tmp() -> PathBuf {
 #[test]
 #[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts PD and TiKV (CP-019's harness); run with --ignored (XO GO 3 Nov 2026)"]
 fn s35_lineage_publish_e2e_on_pinned_tikv_pd() {
-    let t = real_tikv::start(&target_tmp(), "s35-lineage");
+    on_real_tikv("s35-lineage", "S35-LINEAGE-E2E-EVIDENCE", |t, rt| {
+        Box::pin(halves(t, rt))
+    });
+}
+
+#[test]
+#[ignore = "real TiKV/PD: a measurement (S3.5 stripe-0 serialisation, XO 14 Nov 2026), never a gate; run with --ignored"]
+fn s35_stripe0_serialisation_measure_on_pinned_tikv_pd() {
+    on_real_tikv("s35-stripe0", "S35-STRIPE0-MEASURE-EVIDENCE", |t, rt| {
+        Box::pin(measure(t, rt))
+    });
+}
+
+/// What one run does over the started store: the halves' lines, or why it did not pass.
+type Run = for<'a> fn(
+    &'a real_tikv::RealTikv,
+    tokio::runtime::Handle,
+) -> core::pin::Pin<
+    Box<dyn core::future::Future<Output = Result<Vec<String>, Failure>> + 'a>,
+>;
+
+/// Starts the pinned PD/TiKV (CP-019's harness), runs `run` over it within 300 s, stops it and prints the evidence line
+/// `tag`. Harness failures panic `NO DATA`, product findings `PRODUCT FAILURE`.
+fn on_real_tikv(name: &str, tag: &str, run: Run) {
+    let t = real_tikv::start(&target_tmp(), name);
     let rt = fx::runtime();
+    // the product's warnings and errors of the run (the halves run on this thread, inside `block_on`)
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish(),
+    );
     let outcome = rt.block_on(Box::pin(async {
-        tokio::time::timeout(
-            Duration::from_secs(300),
-            Box::pin(halves(&t, rt.handle().clone())),
-        )
-        .await
-        .unwrap_or_else(|_| Err(Failure::NoData("the halves exceeded 300 s".into())))
+        tokio::time::timeout(Duration::from_secs(300), run(&t, rt.handle().clone()))
+            .await
+            .unwrap_or_else(|_| Err(Failure::NoData("the run exceeded 300 s".into())))
     }));
     let end = t.finish(outcome.is_err());
     let evidence = serde_json::json!({
@@ -1134,7 +1715,7 @@ fn s35_lineage_publish_e2e_on_pinned_tikv_pd() {
         "outcome": match &outcome { Ok(_) => "pass".to_owned(), Err(f) => format!("{f:?}") },
         "stopped": end.stopped, "data_removed": end.data_removed, "logs_on_failure": end.logs,
     });
-    println!("S35-LINEAGE-E2E-EVIDENCE {evidence}");
+    println!("{tag} {evidence}");
     if !end.healthy {
         real_tikv::no_data("the PD health probe failed during the run");
     }

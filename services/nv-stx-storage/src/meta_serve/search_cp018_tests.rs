@@ -180,7 +180,7 @@ pub(crate) fn bucket_id() -> BucketId {
 }
 
 /// The object `k` of `photos`: its head and current version, whose `content_type` is `ct`.
-fn object(m: &mut MemPolicyStore, k: &str, ct: &str) {
+pub(crate) fn object(m: &mut MemPolicyStore, k: &str, ct: &str) {
     let key = ObjectKey::from_wire_bytes(k.as_bytes()).unwrap();
     let root = ManifestRootRef {
         manifest_id: vec![0x34; 16],

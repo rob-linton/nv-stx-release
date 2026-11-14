@@ -1746,7 +1746,17 @@ pub struct TikvAuthority {
     /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
     /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
     heads_grouped: std::sync::atomic::AtomicBool,
+    /// (S3.5 key-on (c)) Test seam, [`TikvAuthority::set_guard_held_pause_for_test`]: awaited inside a transaction
+    /// that carries a `Guard::PolicyGuards`, while it holds its guard locks. Never in a product or bed build.
+    #[cfg(any(test, feature = "test-doubles"))]
+    guard_held_pause: std::sync::Mutex<Option<GuardHeldPause>>,
 }
+
+/// The [`TikvAuthority::set_guard_held_pause_for_test`] test seam: one future per paused transaction.
+#[cfg(any(test, feature = "test-doubles"))]
+pub type GuardHeldPause = std::sync::Arc<
+    dyn Fn() -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
 /// on #1154's review L2): the retry of the declined transaction runs in 2PC, so a write set TiKV always declines can
@@ -2154,6 +2164,18 @@ impl TikvAuthority {
             gc: None,
             time_writer: None,
             heads_grouped: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-doubles"))]
+            guard_held_pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// (S3.5 key-on (c)) Real-TiKV scenarios only: `pause` (or none) is awaited by every transaction of this authority
+    /// that carries a `Guard::PolicyGuards`, inside `apply`, after its lock request and the guard check and before its
+    /// write set is sent and committed: the window in which a separate transaction races the held guard locks.
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn set_guard_held_pause_for_test(&self, pause: Option<GuardHeldPause>) {
+        if let Ok(mut slot) = self.guard_held_pause.lock() {
+            *slot = pause;
         }
     }
 
@@ -3192,6 +3214,19 @@ impl TikvTxn<'_> {
                     expected_digest,
                 )
                 .await?;
+            }
+            // (S3.5 key-on (c)) the test seam: the guard keys are held and checked, nothing is sent or committed yet
+            #[cfg(any(test, feature = "test-doubles"))]
+            {
+                let pause = self
+                    .owner
+                    .guard_held_pause
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(pause) = pause {
+                    pause().await;
+                }
             }
         }
         let stored: std::collections::HashMap<&[u8], &[u8]> = keys
