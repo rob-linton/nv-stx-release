@@ -3038,6 +3038,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
         ec: None,
+        // Rob q125: a copied PUT is never answered early (`PutExec::early_eligible`); its copies go with it regardless
+        copies: job.ready.copies(),
         release: None,
     }
 }

@@ -3568,15 +3568,16 @@ impl<S: ExecSource> SessionExec<S> {
         // segment generations under it, and only for a PUT abandoned before its publication began
         let reclaim = data.store_scope_on(&home, &a.ctx, cap, StoreOps::RECLAIM);
         // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
-        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
-        // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
-        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool
-        // S4.12 slice 1: with `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation
-        let ec = self
-            .host
-            .ec
-            .as_ref()
-            .and_then(|e| super::ec::plan(e, &*data.drives, &scopes, h, a.placement));
+        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more than
+        // one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
+        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool S4.12 slice 1: with
+        // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
+        // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
+        let ec = self.host.ec.as_ref().map(|e| {
+            super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
+                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
+            })
+        });
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
