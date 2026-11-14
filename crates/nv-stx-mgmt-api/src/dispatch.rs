@@ -334,6 +334,8 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
+    /// A bucket (`bk_`), only as the last entry of `[tenant, namespace, bucket]` (S2.7 task 3).
+    Bucket = 3,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -469,10 +471,24 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace)
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::Bucket)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
+        return Err(DispatchRefusal::TargetChain);
+    }
+    // (S2.7 task 3; SEAM-17 owners' ruling of 14 November 2026) a chain that names a bucket is exactly
+    // [tenant, namespace, bucket], once each: a bucket is only ever looked up under its namespace
+    let bucket_chain = [
+        ScopeKind::Tenant as i32,
+        ScopeKind::Namespace as i32,
+        ScopeKind::Bucket as i32,
+    ];
+    if r.target_chain
+        .iter()
+        .any(|s| s.kind == ScopeKind::Bucket as i32)
+        && !r.target_chain.iter().map(|s| s.kind).eq(bucket_chain)
+    {
         return Err(DispatchRefusal::TargetChain);
     }
     if r.idempotency

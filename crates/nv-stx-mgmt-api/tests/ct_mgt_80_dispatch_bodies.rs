@@ -305,6 +305,59 @@ fn ct_mgt_80_golden_fixtures() {
     }
 }
 
+fn bucket() -> ScopeRef {
+    ScopeRef {
+        kind: ScopeKind::Bucket as i32,
+        id: (0xa1u8..=0xb0).collect(),
+    }
+}
+
+/// S2.7 task 3 (SEAM-17 owners nv-stx3 and nv-stx, 14 November 2026): `ScopeKind` 3 is a bucket, wire value spelled
+/// here, and a chain naming one is exactly `[tenant, namespace, bucket]`, once each.
+#[test]
+fn ct_mgt_80_bucket_chain() {
+    assert_eq!(ScopeKind::Bucket as i32, 3);
+    // Allow: the one bucket shape decodes
+    let ok = DispatchRequest {
+        target_chain: vec![tenant(), namespace(), bucket()],
+        ..update()
+    };
+    assert_eq!(decode_request(&ok.encode_to_vec()), Ok(ok.clone()));
+    // Deny: a bucket without its namespace right before it, out of order, twice, or with a zero id; an unknown kind
+    let zero = ScopeRef {
+        id: vec![0; 16],
+        ..bucket()
+    };
+    let unknown = ScopeRef {
+        kind: 4,
+        ..bucket()
+    };
+    for chain in [
+        vec![bucket()],
+        vec![tenant(), bucket()],
+        vec![namespace(), bucket()],
+        vec![tenant(), bucket(), namespace()],
+        vec![tenant(), namespace(), bucket(), bucket()],
+        vec![tenant(), namespace(), namespace(), bucket()],
+        vec![tenant(), tenant(), namespace(), bucket()],
+        vec![tenant(), namespace(), zero],
+        vec![tenant(), namespace(), unknown],
+    ] {
+        let r = DispatchRequest {
+            target_chain: chain,
+            ..update()
+        };
+        assert_eq!(
+            check_request(&r),
+            Err(DispatchRefusal::TargetChain),
+            "{:?}",
+            r.target_chain
+        );
+    }
+    // a chain with no bucket keeps its earlier rules
+    assert_eq!(check_request(&update()), Ok(()));
+}
+
 #[test]
 fn ct_mgt_80_request_body_bound() {
     // Allow: a body of exactly 1 MiB, with the other fields, fits the encoded bound and decodes.
