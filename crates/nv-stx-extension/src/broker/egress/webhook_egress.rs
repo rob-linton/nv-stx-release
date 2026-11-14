@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_net::egress::{
@@ -265,6 +265,12 @@ impl WebhookEgress {
         }
     }
 
+    /// How long the next wait may be: what is left before `deadline`, at most `io_timeout`; `None` once it has passed.
+    fn io_wait(&self, deadline: Instant) -> Option<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| left.min(self.net.io_timeout))
+    }
+
     /// The E-12 grant for `d`, owned by this binding: exactly its destination, redirects `Deny`, one connection.
     fn grant(&self, d: &WebhookDestination) -> EgressGrant {
         let mut g = EgressGrant::new(
@@ -291,6 +297,7 @@ impl Egress for WebhookEgress {
         destination: &str,
         delivery_id: &str,
         body: &[u8],
+        deadline: Instant,
     ) -> Result<u16, ExtError> {
         if profile != PROFILE_HTTPS_WEBHOOK_V1 {
             return Err(ExtError::CapabilityDenied);
@@ -323,20 +330,21 @@ impl Egress for WebhookEgress {
             ExtError::DependencyUnavailable
         };
         // SEAM-12 INV-NET-28: the only dial is egress::connect under the grant, every resolved address judged first
-        let tcp = match egress::connect(
+        let tcp = match egress::connect_until(
             &grant,
             &d.target,
             self.net.policy.as_ref(),
             self.net.resolver.as_ref(),
             now_s.saturating_mul(1000),
+            deadline,
         ) {
             Ok((tcp, _permit)) => tcp,
             Err(NetError::EgressDenied { reason }) => return Err(fail(reason.as_str())),
             Err(_) => return Err(fail("dial")),
         };
-        if tcp.set_read_timeout(Some(self.net.io_timeout)).is_err()
-            || tcp.set_write_timeout(Some(self.net.io_timeout)).is_err()
-        {
+        // the handshake and the request share what is left before `deadline`, each wait at most `io_timeout`
+        let wait = self.io_wait(deadline).ok_or_else(|| fail("deadline"))?;
+        if tcp.set_read_timeout(Some(wait)).is_err() || tcp.set_write_timeout(Some(wait)).is_err() {
             return Err(fail("socket"));
         }
         let server_name = grant
@@ -367,7 +375,12 @@ impl Egress for WebhookEgress {
             .and_then(|()| stream.write_all(body))
             .and_then(|()| stream.flush())
             .map_err(|_| fail("send"))?;
-        let status = read_status(&mut stream).ok_or_else(|| fail("answer"))?;
+        // each read waits at most what is left: a destination that trickles its answer ends at `deadline`
+        let status = read_status(&mut stream, |s| {
+            self.io_wait(deadline)
+                .is_some_and(|w| s.sock.set_read_timeout(Some(w)).is_ok())
+        })
+        .ok_or_else(|| fail("answer"))?;
         stream.conn.send_close_notify();
         let _ = stream.flush();
         // SEAM-12 INV-NET-28: a redirect is never followed (also SEAM-16 §3.24); the 3xx is the answer
@@ -383,12 +396,13 @@ impl Egress for WebhookEgress {
     }
 }
 
-/// The status code of an HTTP/1.1 answer, from its head read within [`MAX_RESPONSE_HEAD`] bytes.
-fn read_status(r: &mut impl Read) -> Option<u16> {
+/// The status code of an HTTP/1.1 answer, from its head read within [`MAX_RESPONSE_HEAD`] bytes; `before_read` runs
+/// before each read and ends the read (no status) when it answers `false`.
+fn read_status<R: Read>(r: &mut R, mut before_read: impl FnMut(&mut R) -> bool) -> Option<u16> {
     let mut head = Vec::new();
     let mut b = [0u8; 512];
     while !head.windows(2).any(|w| w == b"\r\n") {
-        if head.len() >= MAX_RESPONSE_HEAD {
+        if head.len() >= MAX_RESPONSE_HEAD || !before_read(r) {
             return None;
         }
         let n = r.read(&mut b).ok()?;

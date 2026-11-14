@@ -21,6 +21,11 @@ fn key() -> Vec<u8> {
     vec![7u8; 32]
 }
 
+/// A deadline no test here reaches.
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
 fn dest(name: &str, n: u8, url: &str) -> WebhookDestination {
     WebhookDestination::new(name, ns(n), url, key()).unwrap()
 }
@@ -161,7 +166,7 @@ fn refusals_come_before_any_dial() {
         ],
         1,
     );
-    let r = |profile: &str, d: &str, id: &str, body: &[u8]| e.request(profile, d, id, body);
+    let r = |profile: &str, d: &str, id: &str, body: &[u8]| e.request(profile, d, id, body, soon());
     assert_eq!(
         r("s3-replica-v1", "ours", "ev1", b"{}"),
         Err(ExtError::CapabilityDenied)
@@ -201,7 +206,7 @@ fn forbidden_addresses_are_never_dialled() {
     ] {
         let e = egress(vec![dest("d", 1, url)], 1);
         assert_eq!(
-            e.request(PROFILE_HTTPS_WEBHOOK_V1, "d", "ev1", b"{}"),
+            e.request(PROFILE_HTTPS_WEBHOOK_V1, "d", "ev1", b"{}", soon()),
             Err(ExtError::DependencyUnavailable),
             "{url}"
         );

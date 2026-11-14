@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_extension::broker::egress::{
     Egress, EgressNet, PROFILE_HTTPS_WEBHOOK_V1, WebhookDestination, WebhookDestinations,
@@ -207,7 +207,7 @@ fn a_destination_of_the_namespace_gets_one_signed_post() {
     );
     let body = br#"{"specversion":"1.0","id":"0a0b","type":"com.nv-stx.object.committed"}"#;
     assert_eq!(
-        e.request(PROFILE_HTTPS_WEBHOOK_V1, "ops-hook", "0a0b", body),
+        e.request(PROFILE_HTTPS_WEBHOOK_V1, "ops-hook", "0a0b", body, soon()),
         Ok(204)
     );
     let got = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
@@ -251,7 +251,7 @@ fn a_redirect_is_answered_and_never_followed() {
         policy(),
     );
     assert_eq!(
-        e.request(PROFILE_HTTPS_WEBHOOK_V1, "ops-hook", "ev-1", b"{}"),
+        e.request(PROFILE_HTTPS_WEBHOOK_V1, "ops-hook", "ev-1", b"{}", soon()),
         Ok(302)
     );
     assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_some());
@@ -273,7 +273,7 @@ fn another_namespaces_destination_is_never_dialled() {
         Arc::clone(&pol),
     );
     assert_eq!(
-        e.request(PROFILE_HTTPS_WEBHOOK_V1, "theirs", "ev-1", b"{}"),
+        e.request(PROFILE_HTTPS_WEBHOOK_V1, "theirs", "ev-1", b"{}", soon()),
         Err(ExtError::CapabilityDenied)
     );
     assert!(
@@ -297,8 +297,43 @@ fn a_server_outside_the_anchors_gets_no_request() {
         policy(),
     );
     assert_eq!(
-        e.request(PROFILE_HTTPS_WEBHOOK_V1, "ops-hook", "ev-1", b"{}"),
+        e.request(PROFILE_HTTPS_WEBHOOK_V1, "ops-hook", "ev-1", b"{}", soon()),
         Err(ExtError::DependencyUnavailable)
     );
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+}
+
+/// S4.23 piece B (review M1 of piece A), DENY: a destination that accepts the connection and never answers ends the
+/// request at its deadline (`EXT_DEPENDENCY_UNAVAILABLE`), not after the 5 s I/O timeout of this egress.
+#[test]
+fn a_silent_destination_ends_at_the_deadline() {
+    let p = pki();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    // accepts and holds the connection, sending nothing
+    let held = std::thread::spawn(move || l.accept().map(|(s, _)| s));
+    let e = egress(
+        &p.ca,
+        &[("ops-hook", 1, format!("https://{addr}/in"))],
+        policy(),
+    );
+    let start = Instant::now();
+    assert_eq!(
+        e.request(
+            PROFILE_HTTPS_WEBHOOK_V1,
+            "ops-hook",
+            "ev-1",
+            b"{}",
+            start + Duration::from_millis(300)
+        ),
+        Err(ExtError::DependencyUnavailable)
+    );
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    drop(held.join().unwrap());
+}
+
+/// A deadline no test here reaches but the silent one.
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(10)
 }

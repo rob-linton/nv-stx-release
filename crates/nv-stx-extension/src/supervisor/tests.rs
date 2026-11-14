@@ -29,6 +29,7 @@ fn key(generation: u64) -> WorkerKey {
         binding: [0xB1; 16],
         generation,
         digest: DIGEST,
+        namespace: None,
     }
 }
 
@@ -397,6 +398,7 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
         binding: [0xB1; 16],
         generation: 1,
         digest,
+        namespace: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let s2 = scratch.clone();
