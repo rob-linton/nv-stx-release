@@ -68,6 +68,16 @@ fn stage(d: &Path) {
 
 /// Journals each production-verified `(digest, kind, manifest)` and its staged tree under `d`.
 fn stage_these(d: &Path, these: &[(ArtifactDigest, ArtifactKind, &[u8])]) {
+    stage_mode(d, these, Mode::Production, None);
+}
+
+/// [`stage_these`], verified at `mode` (and, for development, `development_epoch`).
+fn stage_mode(
+    d: &Path,
+    these: &[(ArtifactDigest, ArtifactKind, &[u8])],
+    mode: Mode,
+    development_epoch: Option<u64>,
+) {
     let h = host(d, card_facts());
     let p = h.packages.as_ref().unwrap();
     let mut journal = p.journal.lock().unwrap();
@@ -77,8 +87,8 @@ fn stage_these(d: &Path, these: &[(ArtifactDigest, ArtifactKind, &[u8])]) {
             kind,
             name: "nv-stx-fixture".to_owned(),
             version: "0.3.0".to_owned(),
-            mode: Mode::Production,
-            development_epoch: None,
+            mode,
+            development_epoch,
             signature_status: SignatureCode::Verified,
             provenance_status: ProvenanceCode::Verified,
             signers: Vec::new(),
@@ -593,6 +603,94 @@ fn a_committing_upgrade_completes_at_the_next_look_after_readiness() {
     assert_eq!(upgrade_records(&h).len(), records + 1);
     // HELLO keys 15-16 from here on: the measured target and core_generation 1 (0 before the completion)
     assert_eq!(p.core_facts(), (to.0, Some(1)));
+}
+
+/// S2.3 G1: the readiness driver completes a `committing` upgrade with no `GET` at all. DENY: before readiness it
+/// never completes it (the committing gate decides), and it stops at its pass bound. PRESERVE: with nothing mid-way
+/// it runs no pass.
+#[test]
+fn the_readiness_driver_completes_a_committing_upgrade_without_a_get() {
+    let to = core();
+    let (d, id) = started("upgrade-driver");
+    let h = upgrade_host(&d.0, after_install(Loaded::Known(to.0)));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    p.reconcile_upgrades(true);
+    let records = upgrade_records(&h).len();
+    // DENY: not ready yet, so every pass leaves it committing, and the driver stops at its bound
+    let slept = std::cell::Cell::new(0u32);
+    let sleep = || slept.set(slept.get() + 1);
+    assert_eq!(p.drive_upgrade_reconcile(3, &sleep), 3);
+    assert_eq!((upgrade_records(&h).len(), slept.get()), (records, 3));
+    // ALLOW: readiness lands (without set_management_ready's own pass); the driver alone completes it
+    p.upgrade_mem().ready = true;
+    assert_eq!(p.drive_upgrade_reconcile(90, &sleep), 1);
+    assert_eq!(upgrade_records(&h).len(), records + 1);
+    let admin = login(&h);
+    let (_, v) = view(&h, &admin, &id);
+    assert_eq!(v["state"], "completed", "{v}");
+    assert_eq!(v["revision"], "5");
+    // PRESERVE: nothing mid-way, so no pass and no sleep
+    let before = slept.get();
+    assert_eq!(p.drive_upgrade_reconcile(90, &sleep), 0);
+    assert_eq!(slept.get(), before);
+}
+
+/// S2.3 task 5: `signature_policy` is a real check, decided under the mode lock. DENY: a development-only core on a
+/// production node fails it (`DEP_DEV_ONLY_ARTIFACT`): the plan route journals nothing, the local verb journals
+/// `failed_before_boundary` with the check's detail and queues nothing. ALLOW: a production core passes it.
+/// (`target_identity`'s manifest rule: the `upgrade::start` tests and the card-sources route test.)
+#[test]
+fn signature_policy_is_a_real_check() {
+    const DEV_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-dev-core"}"#;
+    let dev = ArtifactDigest(sha256(DEV_MANIFEST));
+    let d = tmp("upgrade-real-checks");
+    stage(&d.0);
+    stage_mode(
+        &d.0,
+        &[(dev, ArtifactKind::Core, DEV_MANIFEST)],
+        Mode::Development,
+        Some(1),
+    );
+    let h = upgrade_host(&d.0, at(0, 0));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let queue = d.0.join("queue");
+    // DENY: the plan route journals nothing
+    let (_, _, b) = post(
+        &h,
+        &admin,
+        UPGRADES_PATH,
+        KEY,
+        &plan_body(&dev, "0", Some("0")),
+    );
+    assert_eq!(detail(&b), "DEP_DEV_ONLY_ARTIFACT", "{b}");
+    assert!(upgrade_records(&h).is_empty());
+    // DENY: the local verb journals the failing check, its detail, and queues nothing
+    let Err(CoreUpdateRefusal::Plan { code, .. }) =
+        p.start_core_update(&dev, &queue, (1, 1), p.upgrade_sources())
+    else {
+        panic!("a development-only core must fail signature_policy on a production node");
+    };
+    assert_eq!(code, dep::DEP_DEV_ONLY_ARTIFACT);
+    let r = upgrade_records(&h).pop().unwrap();
+    assert_eq!(r.state, urec::StateCode::FailedBeforeBoundary);
+    assert_eq!(r.checks[0].result, urec::CheckResult::Pass);
+    assert_eq!(r.checks[3].result, urec::CheckResult::Fail);
+    let why = r.checks[3].detail.clone().unwrap();
+    assert!(
+        why.starts_with(
+            "signature_policy: a Development core accepted at development epoch Some(1)"
+        ),
+        "{why}"
+    );
+    assert_eq!(queued(&d.0), 0);
+    // ALLOW: a production core passes it
+    p.start_core_update(&core(), &queue, (1, 1), p.upgrade_sources())
+        .unwrap();
+    let r = upgrade_records(&h).pop().unwrap();
+    assert_eq!(r.state, urec::StateCode::Started);
+    assert_eq!(r.checks[3].result, urec::CheckResult::Pass);
+    assert_eq!(queued(&d.0), 1);
 }
 
 /// HELLO keys 15-16 (`PackageHost::core_facts`) on a node that never completed an upgrade: the measured core, or all
