@@ -130,9 +130,10 @@ fn idem(who: u8, fp: u64, d: u8) -> CreateIdempotency {
     }
 }
 
-fn events()
--> CreateEvents<impl FnOnce(&PluginBinding) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send>
-{
+/// The audit closure's answer: the T1 draft and its 16-byte SEAM-18 event ID.
+type Draft = Result<(OutboxEventDraft, [u8; 16]), MdError>;
+
+fn events() -> CreateEvents<impl FnOnce(&PluginBinding) -> Draft + Send> {
     CreateEvents {
         changed_id: OutboxEventId::from_bytes([0xC1; 16]).unwrap(),
         time_ns: 1,
