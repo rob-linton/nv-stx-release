@@ -1,0 +1,24 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.6 administrative TenantRecord `0x01` body (KMS 2e (ii-a2); nv-stx5's SEAM-03 and nv-stx7's SEAM-14
+// rulings of 14 November 2026). SEAM-14 §3.3 TenantRecord (minimal subset): what the namespace security-profile update
+// reads to judge the tenant root (SEAM-14 §3.11.1 rule 3, OD-AUZ-30, INV-AUZ-62: owner-only with no provider).
+//
+// Key: administrative, AdminScope Tenant(tenant_id), family 0x01, empty tuple: `01 20 01 ‖ tenant_id ‖ 01`.
+// `schema_id` 0x0332, `schema_version` 1. Read only in this slice: no bed or product writer yet (owed).
+// Decoded strictly (R4 canonical); a body under another tenant's key is refused (R9 self-key).
+// The data plane never reads it (SEAM-14 §3.3 L245): it is read on the administrative plane only.
+syntax = "proto3";
+
+package nvstx.md.tenant.v1;
+
+message TenantRecord {
+  bytes tenant_id = 1;               // 16 B TenantId, non-zero; equal to the key's tenant (R9 self-key)
+  bytes root_principal = 2;          // 16 B PrincipalId, non-zero: the tenant root (SEAM-14 §3.3 L237-244)
+  uint32 state = 3;                  // 1 Active, 2 Suspended, 3 Deleted; 0 or any other value is malformed
+  uint64 state_generation = 4;       // non-zero; bumped on every state change and root transfer
+  // 5 = name (TenantName; P9 9b-3, nv-stx2 appends it).
+  // 6..15 = the SEAM-14 root-transfer fields, when written.
+  reserved 5 to 15;
+}

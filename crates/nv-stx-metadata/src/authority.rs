@@ -2235,6 +2235,62 @@ pub const FAMILY_SESSION: u8 = 0x28;
 /// `credential_kind ‖ token_hash`).
 pub const FAMILY_CREDENTIAL_HASH_INDEX: u8 = 0x29;
 
+/// (KMS 2e (ii-a2)) The administrative TenantRecord family tag (§3.4.6 row `0x01`, empty tuple, tenant scope).
+pub const FAMILY_TENANT_RECORD: u8 = 0x01;
+
+/// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
+/// November 2026): the one scope that reads its own tenant's TenantRecord `0x01` and its own actor's Principal `0x04`.
+fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
+    scope.purpose == ScopePurpose::NamespaceProfileAdmin
+        && scope.domain == DomainClass::Namespace
+        && scope.tenant.as_ref() == Some(tenant)
+        && scope.namespace.is_some()
+}
+
+/// TenantRecord `0x01` key: the tenant's administrative scope, family `0x01`, empty tuple, `01 20 01 ‖ tenant ‖ 01`.
+/// Only a `NamespaceProfileAdmin` scope of that same tenant builds it: the tenant comes from the verified scope, never
+/// from a request (nv-stx5's ruling B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantRecordKey {
+    pub tenant: TenantId,
+}
+
+impl RecordKey for TenantRecordKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row
+        if !profile_admin_of(scope, &self.tenant) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*self.tenant.as_bytes()),
+            FAMILY_TENANT_RECORD,
+        )?
+        .finish()?)
+    }
+}
+
+impl Record for crate::records::tenant_record::TenantRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_TENANT_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::tenant_record::TENANT_RECORD_SCHEMA_VERSION;
+    type Key = TenantRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, a tenant row is read only under its own tenant's key
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let tenant = TenantId::from_bytes(body_id16(&self.tenant_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("tenant_id"))?;
+        Ok(Some(TenantRecordKey { tenant }))
+    }
+}
+
 /// Only the `ClusterSessionRead` scope (administrative, no tenant or namespace) builds a cluster session key. The
 /// cluster session issuer's own purpose widens this when it lands.
 fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {
@@ -2299,7 +2355,16 @@ pub struct PrincipalKey {
 
 impl RecordKey for PrincipalKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        cluster_session_scope(scope)?;
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) a NamespaceProfileAdmin scope names exactly one Principal row: its own
+        // actor's, under its own tenant (a principal homed anywhere else is never read, so it never passes the check)
+        let own_actor = self
+            .home
+            .as_ref()
+            .is_some_and(|t| profile_admin_of(scope, t))
+            && scope.profile_actor() == Some(&self.principal);
+        if !own_actor {
+            cluster_session_scope(scope)?;
+        }
         let admin = match self.home {
             None => crate::key::AdminScope::System,
             Some(t) => crate::key::AdminScope::Tenant(*t.as_bytes()),

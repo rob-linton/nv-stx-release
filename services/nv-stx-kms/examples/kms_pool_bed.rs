@@ -1,0 +1,267 @@
+//! Test tooling (WP-M0-20 task 4c slice 2b): a running development `nv-stx-kms serve` with pool DEKs, for another
+//! package's end-to-end test. nv-stx-storage's `provider-cp-011` test builds this example and the `nv-stx-kms` binary
+//! (nested `cargo build`, `--features dev-admission-signers`), runs it, and drives storage's real CP-011 sealer and
+//! opener against the KMS it starts: the same bed as `tests/client_e2e.rs` (`bed_with(.., POOL, true)`), here as a
+//! process because a test of another package cannot include this package's fixtures.
+//!
+//! `kms_pool_bed <serve-binary> <out-dir>`: writes the development genesis (`local-software` custody, a pool BEP of the
+//! domain, `src/test_fixtures.rs`), a scratch development root with the KMS leaf and a storage client leaf on the
+//! genesis node, a fixture admission signer and the storage client's development decision (audience `peers` and
+//! `kms`), starts serve with its officer share on an inherited descriptor (SEAM-22 INV-KMS-13) and waits for `READY=1`.
+//! Then it writes into `out-dir` what a storage client needs (`root.der`, `client.der`, `client.key` 0600, a scratch
+//! PKCS#8 test key that only this bed's root certifies, `admission.cose`, and `bed.txt`: one `name=hex` line per ID),
+//! prints `READY` on stdout and serves until its stdin closes, when it stops serve and removes its scratch directory.
+//! Never packaged (SEAM-01 INV-WS-50): an example, built only on request.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test tooling
+
+#[allow(dead_code)]
+#[path = "../src/test_fixtures.rs"]
+mod test_fixtures;
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+use nv_stx_identity::cert::IssueTime;
+use nv_stx_identity::cert::dev_root::{DevLeaf, DevRoot, dev_cluster, dev_svc_uri, pop_message};
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_types::ServiceRole;
+use nv_stx_types::id::NodeId;
+
+use test_fixtures::{AdmissionFixture, DEV, Genesis, Scratch, genesis, pem, write_file};
+
+/// The development genesis in `local-software` custody with pool DEKs (`tests/client_e2e.rs` `POOL`).
+const POOL: Genesis = Genesis {
+    software: true,
+    pool: true,
+    ..DEV
+};
+/// Bound on serve's start (state load, TLS inputs, bind).
+const READY_WITHIN: Duration = Duration::from_secs(30);
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the leaves must be valid on the clock rustls verifies them with"
+)]
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn dev_leaf(root: &DevRoot, node: &NodeId, role: ServiceRole) -> (DevLeaf, Vec<u8>) {
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref()).unwrap();
+    let nonce = root.nonce().unwrap();
+    let pop = key
+        .sign(&rng, &pop_message(root.trust_domain(), node, role, &nonce))
+        .unwrap();
+    let leaf = root
+        .issue(
+            key.public_key().as_ref(),
+            pop.as_ref(),
+            node,
+            role,
+            &nonce,
+            IssueTime(now_s()),
+        )
+        .unwrap();
+    (leaf, doc.as_ref().to_vec())
+}
+
+/// The running binary; killed and reaped on drop.
+struct Serve(Child);
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The name of group `gid` in `/etc/group` (serve's `--client-group` takes a name).
+fn group_name(gid: u32) -> String {
+    let text = fs::read_to_string("/etc/group").unwrap();
+    text.lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            let _pw = f.next()?;
+            (f.next()?.parse::<u32>().ok()? == gid).then(|| name.to_owned())
+        })
+        .unwrap_or_else(|| panic!("harness: gid {gid} has no /etc/group entry"))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(serve_bin), Some(out)) = (args.next(), args.next()) else {
+        panic!("usage: kms_pool_bed <serve-binary> <out-dir>");
+    };
+    let out = PathBuf::from(out);
+    let scratch = Scratch::new("pool-bed");
+    let dir = scratch.0.clone();
+    let mkdir = |name: &str| {
+        let p = dir.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        p
+    };
+    let state_dir = mkdir("state");
+    let fixture = genesis(&state_dir, POOL);
+    let pool = fixture.pool.expect("a pool genesis");
+    let ausk_public = dir.join("ausk.pub");
+    write_file(&ausk_public, &fixture.ausk_public, 0o644);
+    assert_eq!(fixture.shares.len(), 1, "harness: a 1-of-1 genesis");
+    let share = dir.join("share-0");
+    write_file(&share, &fixture.shares[0], 0o600);
+    let root = DevRoot::create(&dir.join("dev-identity"), IssueTime(now_s())).unwrap();
+    let node = NodeId::from_bytes(fixture.node).unwrap();
+    let (kms_leaf, kms_key) = dev_leaf(&root, &node, ServiceRole::Kms);
+    let (client_leaf, client_key) = dev_leaf(&root, &node, ServiceRole::Storage);
+    let cert_chain = dir.join("chain.pem");
+    write_file(
+        &cert_chain,
+        pem("CERTIFICATE", kms_leaf.cert_der.as_ref()).as_bytes(),
+        0o644,
+    );
+    let key_file = dir.join("key.pem");
+    write_file(&key_file, pem("PRIVATE KEY", &kms_key).as_bytes(), 0o600);
+    let client_ca = dir.join("client-ca.pem");
+    write_file(
+        &client_ca,
+        pem("CERTIFICATE", root.certificate().as_ref()).as_bytes(),
+        0o644,
+    );
+    let runtime = mkdir("run");
+    fs::set_permissions(
+        &runtime,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let socket = runtime.join("kms").join("local.sock");
+    let notify_path = dir.join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let own = fs::metadata(&dir).unwrap();
+    let cluster = *dev_cluster(&node).unwrap().as_bytes();
+    let adm = AdmissionFixture::new(root.trust_domain(), cluster);
+    let signers_file = dir.join("signers.cbor");
+    write_file(&signers_file, &adm.signers_file(), 0o644);
+    let client_spki_sha256 = leaf_spki_sha256(client_leaf.cert_der.as_ref()).unwrap();
+    // storage's decision as the bed mints it: development, audience `peers` and `kms`, bound to the client leaf
+    let mut d = adm.decision(fixture.node, ServiceRole::Storage, client_spki_sha256);
+    d.common.audience = vec!["peers".to_owned(), "kms".to_owned()];
+    let admission = adm.sign(&d);
+    // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor, never as an argument
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
+        .arg(&serve_bin)
+        .arg(&share)
+        .arg("serve")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--ausk-public")
+        .arg(&ausk_public)
+        .args(["--share-fd", "3"])
+        .args(["--separation", "dpu"])
+        .arg("--cert-chain")
+        .arg(&cert_chain)
+        .arg("--key-file")
+        .arg(&key_file)
+        .arg("--client-ca")
+        .arg(&client_ca)
+        .args(["--client-uid", &own.uid().to_string()])
+        .args(["--client-group", &group_name(own.gid())])
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--admission-signers")
+        .arg(&signers_file)
+        .arg("--admission-trust-domain")
+        .arg(root.trust_domain())
+        .arg("--admission-cluster-id")
+        .arg(hex(&cluster))
+        .env("NOTIFY_SOCKET", &notify_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut serve = Serve(child);
+    let started = Instant::now();
+    let mut buf = [0u8; 256];
+    loop {
+        match notify.recv(&mut buf) {
+            Ok(n) if buf[..n].split(|b| *b == b'\n').any(|l| l == b"READY=1") => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("harness: NOTIFY_SOCKET: {e}"),
+        }
+        if let Some(status) = serve.0.try_wait().unwrap() {
+            panic!("nv-stx-kms serve exited before READY=1: {status}");
+        }
+        assert!(
+            started.elapsed() < READY_WITHIN,
+            "harness: no READY=1 from serve within {READY_WITHIN:?}"
+        );
+    }
+    assert!(
+        fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "kms.local is bound before READY=1"
+    );
+    let put =
+        |name: &str, bytes: &[u8], mode: u32| write_file(&Path::new(&out).join(name), bytes, mode);
+    put("root.der", root.certificate().as_ref(), 0o644);
+    put("client.der", client_leaf.cert_der.as_ref(), 0o644);
+    put("client.key", &client_key, 0o600);
+    put("admission.cose", &admission, 0o644);
+    let sd = fixture
+        .domain
+        .security_domain()
+        .expect("an object-record domain names its security domain");
+    let kms_uri = dev_svc_uri(root.trust_domain(), &node, ServiceRole::Kms).unwrap();
+    let lines = [
+        format!("node={}", hex(&fixture.node)),
+        format!("instance={}", hex(&fixture.instance)),
+        format!("tenant={}", hex(fixture.scope.tenant.as_bytes())),
+        format!("namespace={}", hex(fixture.scope.namespace.as_bytes())),
+        format!("security_domain={}", hex(sd.as_bytes())),
+        format!("bep={}", hex(pool.bep.as_bytes())),
+        format!("other_bep={}", hex(pool.other_bep.as_bytes())),
+        format!("kms_uri={}", hex(kms_uri.as_bytes())),
+        format!("socket={}", hex(socket.as_os_str().as_encoded_bytes())),
+    ];
+    put("bed.txt", lines.join("\n").as_bytes(), 0o644);
+    let mut stdout = io::stdout();
+    stdout.write_all(b"READY\n").unwrap();
+    stdout.flush().unwrap();
+    // serve until the test closes our stdin (or exits); then `serve` and `scratch` drop: serve stopped, state removed
+    let mut sink = Vec::new();
+    let _ = io::stdin().read_to_end(&mut sink);
+    drop(serve);
+    drop(scratch);
+}

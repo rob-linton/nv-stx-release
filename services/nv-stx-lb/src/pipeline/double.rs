@@ -194,6 +194,9 @@ pub(crate) struct Double {
     pub(crate) no_list_versions: bool,
     /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
     pub(crate) not_after_ms: Option<u64>,
+    /// (WP-M0-20 4c slice 2b) The names of the buckets answered with an encrypted profile (AES-256-GCM v1) instead of
+    /// the golden answer's `none`.
+    pub(crate) encrypted: Vec<Vec<u8>>,
     /// (S4.7) The FolderSecurity rows `ReadPolicyState` answers from, as CP-019's 0x40/0x41 records.
     pub(crate) folders: Vec<FolderRow>,
     /// (S4.7) The buckets whose `BucketRecord.folders_ever` is set: (namespace, name).
@@ -565,6 +568,7 @@ impl Double {
             list_versions_mode: Mutex::new(Vec::new()),
             no_list_versions: false,
             not_after_ms: None,
+            encrypted: Vec::new(),
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
@@ -999,6 +1003,17 @@ impl Double {
                 }
                 if let Some(v) = self.versioning {
                     a.bucket_versioning = Some(v);
+                }
+                if let (Some(ctx), Some(name)) = (a.bucket.as_mut(), req.bucket.as_ref())
+                    && self.encrypted.contains(name)
+                {
+                    ctx.encryption.mode = nv_stx_types::context::EncryptionSummary::encrypted(
+                        nv_stx_types::ReprTag {
+                            code: 0x0202,
+                            version: 1,
+                        },
+                    )
+                    .expect("a payload suite");
                 }
             }
             None => {

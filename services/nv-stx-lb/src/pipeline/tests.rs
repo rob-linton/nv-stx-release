@@ -10513,6 +10513,83 @@ fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints
     assert_eq!(a.code, nv_stx_errors::io::IO_PRECONDITION_FAILED);
 }
 
+/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): a copy that touches an encrypted bucket is refused with the one named code
+/// `ERR_UNSUPPORTED` (501 NotImplemented), after both decisions and before the source is resolved, so no storage call
+/// is made and nothing is read or written (interim until a re-seal copy exists). DENY: CopyObject out of an encrypted
+/// bucket into a raw one, into an encrypted bucket from a raw one, and between two encrypted buckets; UploadPartCopy
+/// from an encrypted source and into an encrypted destination. PRESERVE: a raw-to-raw CopyObject and UploadPartCopy are
+/// authorized and resolve their source (they reach the EXEC step: the 503 of no storage session in this harness).
+#[test]
+fn a_copy_touching_an_encrypted_bucket_is_refused_before_any_storage_call() {
+    let mut d = world().serving_plan();
+    d.buckets.push((A, b"enc".to_vec(), OWNER));
+    d.buckets.push((A, b"enc2".to_vec(), OWNER));
+    d.encrypted = vec![b"enc".to_vec(), b"enc2".to_vec()];
+    let denied = [
+        (
+            copy_head(OWNER_KEY, SECRET, "/enc/src", "/own/dst"),
+            "CopyObject encrypted to raw",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst"),
+            "CopyObject raw to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst"),
+            "CopyObject encrypted to encrypted",
+        ),
+        (
+            part_copy_head(OWNER_KEY, SECRET, "/enc/src", "/own/dst", None),
+            "UploadPartCopy from an encrypted source",
+        ),
+        (
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst", None),
+            "UploadPartCopy into an encrypted destination",
+        ),
+    ];
+    let mut reqs: Vec<(&str, Vec<u8>)> = denied.iter().map(|(h, _)| (NAME, h.clone())).collect();
+    reqs.push((NAME, copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst")));
+    reqs.push((
+        NAME,
+        part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst", None),
+    ));
+    let (a, d) = answers("p-copy-enc", d, directory(NAME), true, reqs);
+    for (answer, (_, what)) in a.iter().zip(&denied) {
+        assert_refused(answer, 501, "NotImplemented", what);
+        assert_eq!(answer.code, err::ERR_UNSUPPORTED, "{what}");
+    }
+    assert_authorized(&a[5], "a raw-to-raw CopyObject");
+    assert_authorized(&a[6], "a raw-to-raw UploadPartCopy");
+    assert_eq!(
+        resolve_calls(&d),
+        2,
+        "only the two raw copies resolve their source: no refused copy reaches a read"
+    );
+}
+
+/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): multipart into an encrypted bucket is not served, so its
+/// CreateMultipartUpload is refused `ERR_UNSUPPORTED` (501) after its decision, before any storage call. PRESERVE: a raw
+/// bucket's CreateMultipartUpload is authorized (it reaches the EXEC step: the 503 of no storage session here).
+#[test]
+fn create_multipart_upload_on_an_encrypted_bucket_is_refused_and_a_raw_one_is_authorized() {
+    let mut d = world();
+    d.buckets.push((A, b"enc".to_vec(), OWNER));
+    d.encrypted = vec![b"enc".to_vec()];
+    let cmu =
+        |path: &str| signed_query_at("POST", NAME, path, "uploads", &[], OWNER_KEY, SECRET, 0);
+    let (a, _) = answers(
+        "p-cmu-enc",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, cmu("/enc/k")), (NAME, cmu("/own/k"))],
+    );
+    assert_refused(&a[0], 501, "NotImplemented", "CMU on an encrypted bucket");
+    assert_eq!(a[0].code, err::ERR_UNSUPPORTED);
+    assert_eq!(a[0].op, Some(S3OperationId::CreateMultipartUpload));
+    assert_authorized(&a[1], "CMU on a raw bucket");
+}
+
 /// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose
 /// `x-amz-copy-source` was added after signing (outside `SignedHeaders`, as a proxy could inject it) is 403
 /// SignatureDoesNotMatch at the op gate, with no credential lookup, no decision and no resolution. PRESERVE: the same

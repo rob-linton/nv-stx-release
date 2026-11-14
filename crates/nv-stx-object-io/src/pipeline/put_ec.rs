@@ -75,6 +75,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             || self.inline.is_some()
             || self.holds_record()
             || self.stream.is_some()
+            // WP-M0-20 4c slice 2b: a sealed PUT is written record by record through its own store
+            || self.sealer.is_some()
             || self.cutter.received() > 0
         {
             return plain(EcPlain::Session);
