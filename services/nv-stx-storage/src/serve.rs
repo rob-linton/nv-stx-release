@@ -996,7 +996,21 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
-                    crate::scc_metadata::backup_policy::backup_development(cfg),
+                    // (S4.18 B4) storage's own development switch for a loopback destination; (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
+                    // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
+                    |h| {
+                        let h = h.with_backup_development(
+                            crate::scc_metadata::backup_policy::backup_development(cfg),
+                        );
+                        #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+                        let h = h.with_repository_reader(
+                            e.repository_reader(),
+                            cfg.cp018_provider.map(crate::meta_serve::cp018_providers),
+                        );
+                        #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
+                        let h = h.with_repository_reader(e.repository_reader(), None);
+                        h
+                    },
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());

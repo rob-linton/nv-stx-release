@@ -438,7 +438,7 @@ mod tests {
 
     /// S4.18 B3a (the verify route ruled 15 November 2026, conditions 1 and 2): the interim verify row is appended,
     /// CP-005's (`backup`), cluster authority only, non-mutating (no Idempotency-Key, no If-Match, synchronous), with
-    /// the next free audit code 96, and its operation is the one the agent lists `repository.get` under.
+    /// audit code 99 (95-98 are taken or reserved on main and in #2458), and its operation is the one the agent lists `repository.get` under.
     #[test]
     fn the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch() {
         use crate::discovery::ProviderRole;
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(r.revision, RevisionRule::None);
         assert_eq!(r.async_kind, None);
         assert_eq!(r.body, BodyKind::Json { max_bytes: 512 });
-        assert_eq!(r.audit_code, Some(96));
+        assert_eq!(r.audit_code, Some(99));
         assert_eq!(
             ps,
             vec![

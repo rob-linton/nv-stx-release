@@ -82,6 +82,10 @@ mod resolve;
 mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 
+/// (S4.18 B3a) Storage's `repository.get` reads (D1, D2): the Destination, the naming policy, the owner and the
+/// owner's GetObject decision in one snapshot; a read beside the adapter, not an adapter operation.
+#[path = "lb_adapter_backup_read.rs"]
+pub mod backup_read;
 /// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a read beside the adapter, in every build, sharing its
 /// value path; not an adapter operation.
 #[path = "exec_reads.rs"]

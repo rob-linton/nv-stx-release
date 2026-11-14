@@ -554,10 +554,12 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     // S4.18 B3a: each name once, so a handler reading a parameter reads the one the agent matched
     if r.path_params.len() > MAX_PATH_PARAMS
         || !r.path_params.iter().all(path_param_ok)
-        || r.path_params
-            .iter()
-            .enumerate()
-            .any(|(i, p)| r.path_params.iter().skip(i + 1).any(|q| q.name == p.name))
+        || r.path_params.iter().enumerate().any(|(i, p)| {
+            r.path_params
+                .iter()
+                .skip(i.saturating_add(1))
+                .any(|q| q.name == p.name)
+        })
     {
         return Err(DispatchRefusal::PathParams);
     }

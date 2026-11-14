@@ -79,6 +79,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backup_policy::CP_005,
             backup_policy::OP_BACKUP_POLICY_CREATE,
         ),
+        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
+        #[cfg(feature = "dev-gate")]
+        (
+            nv_stx_mgmt_api::scc::HOST_METHOD_REPOSITORY_GET,
+            repository_get::CP_005,
+            dispatch::OPERATION_REPOSITORY_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -541,6 +548,12 @@ pub(crate) struct ProductHandler {
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
+    /// (S4.18 B3a) The exec server's repository read; `None` serves no `repository.get` (refused).
+    #[cfg(feature = "dev-gate")]
+    repository: Option<Arc<dyn repository_get::RepositoryRead>>,
+    /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
+    #[cfg(feature = "dev-gate")]
+    authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -964,7 +977,24 @@ impl ProductHandler {
             boot_epoch,
             time,
             backup_development: false,
+            #[cfg(feature = "dev-gate")]
+            repository: None,
+            #[cfg(feature = "dev-gate")]
+            authz: None,
         }
+    }
+
+    /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
+    #[cfg(feature = "dev-gate")]
+    #[must_use]
+    pub(crate) fn with_repository_reader(
+        mut self,
+        reader: Arc<dyn repository_get::RepositoryRead>,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+    ) -> Self {
+        self.repository = Some(reader);
+        self.authz = authz;
+        self
     }
 
     /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
@@ -1216,6 +1246,8 @@ impl MetadataHandler for ProductHandler {
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
+            #[cfg(feature = "dev-gate")]
+            dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1243,25 +1275,22 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
-    backup_development: bool,
+    configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(
-        ProductHandler::new(
-            authority.clone(),
-            catalog.clone(),
-            Arc::clone(own),
-            local,
-            tokio::runtime::Handle::current(),
-            boot_epoch,
-            time,
-        )
-        .with_backup_development(backup_development),
-    );
+    spawn(configure(ProductHandler::new(
+        authority.clone(),
+        catalog.clone(),
+        Arc::clone(own),
+        local,
+        tokio::runtime::Handle::current(),
+        boot_epoch,
+        time,
+    )));
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1301,6 +1330,8 @@ fn spawn(handler: ProductHandler) {
 }
 
 pub(crate) mod backup_policy;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod repository_get;
 
 #[cfg(test)]
 mod tests;
