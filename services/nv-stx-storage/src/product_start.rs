@@ -53,6 +53,13 @@ pub(crate) fn synced_clock() -> (u64, UnixTime) {
         .unwrap_or((0, UnixTime::since_unix_epoch(core::time::Duration::ZERO)))
 }
 
+/// WP-D3-17 L2b: [`synced_clock`]'s Unix milliseconds, the product revocation feed's clock (SEAM-13 §3.16: freshness
+/// and every feed message's `issued_at_ms` on the trusted upper bound); 0 when unsynchronised, so every message is
+/// future-dated and refused and the feed stays stale (an alert, never a refusal of a peer).
+pub(crate) fn synced_ms() -> u64 {
+    synced_clock().0
+}
+
 /// The one sync predicate: the kernel calls the clock synchronised and its maximum error is within
 /// [`SYNC_MAX_ERROR_US`]. The start's gate ([`gate`]) and the exec path's informational stamps
 /// ([`crate::stamp::StampClock`]) both read time only through it.

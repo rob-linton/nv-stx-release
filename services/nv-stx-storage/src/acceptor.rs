@@ -11,7 +11,7 @@
 //!
 //! 1. `SO_PEERCRED` ([`admit_peer`], by the process's [`PeerRule`]): on the bed the peer runs as storage's own uid; in
 //!    a product build it runs as the `nvstx-lb` account's uid, never storage's own (SEAM-09 OD-TR-05); else close with
-//!    no bytes; at most [`MAX_SESSIONS`] sessions, a further connection closed at once;
+//!    no bytes; at most [`max_sessions`] sessions, a further connection closed at once;
 //! 2. HELLO within the 5 s handshake deadline (`SessionConfig::hello_timeout_ms`, enforced by `Session::poll`);
 //! 3. the lb's chain to storage's `trust_bundle` (clientAuth), its decision bound to that leaf, role `Lb`, the
 //!    `admission_ref` naming it, then `negotiate_hello` with storage's own offer;
@@ -83,18 +83,31 @@ use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_net::proc_ids::{self, ProcessIds};
 
 #[cfg(feature = "bed-file-identity")]
-use crate::config::{FeedConfig, IdentityFiles};
-use crate::config::{IdentityStore, KeyFileFacts, TopologyValues, check_key_facts};
-use crate::own_admission::{self, FeedChecked, verify_with_feed};
-use nv_stx_identity::revocation::client::FeedClient;
-#[cfg(feature = "bed-file-identity")]
-use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedVoter};
+use crate::config::IdentityFiles;
+use crate::config::{FeedConfig, IdentityStore, KeyFileFacts, TopologyValues, check_key_facts};
+use crate::own_admission::{self, verify_with_feed};
+use nv_stx_config::readiness::AdvisoryCode;
+use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedVoter};
+use nv_stx_identity::revocation::watch::{self, RevocationCheck};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40 on
 /// the card, so the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare. q114
 /// (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature, the
-/// SEAM-19 §3.28 profile) holds 56, for the lb's 48 exec sessions and its 4 META-only ones with room to spare.
-pub(crate) const MAX_SESSIONS: usize = if cfg!(feature = "generic") { 56 } else { 40 };
+/// SEAM-19 §3.28 profile) on a big host (`pools::host_is_big`, the lb's #2188 bounds) holds 56, for the lb's 48 exec
+/// sessions and its 4 META-only ones with room to spare; every smaller generic host keeps the card's 40. Pure.
+pub(crate) const fn max_sessions_for(big_generic: bool) -> usize {
+    if big_generic { 56 } else { 40 }
+}
+
+/// This process's session limit: [`max_sessions_for`] this host (`pools::big_generic_host`, read once). A build
+/// without the pool provider (`provider-cp-014`, the zero-provider build) has no GET pool and keeps 40.
+pub(crate) fn max_sessions() -> usize {
+    #[cfg(feature = "provider-cp-014")]
+    let big_generic = crate::pools::big_generic_host();
+    #[cfg(not(feature = "provider-cp-014"))]
+    let big_generic = false;
+    max_sessions_for(big_generic)
+}
 /// The key name of storage's file-backed service key in its one-key store.
 pub(crate) const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.
@@ -356,7 +369,26 @@ pub(crate) struct Identity {
     node_id: [u8; 16],
     /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
     /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
-    feed: Option<Arc<BedFeed>>,
+    feed: Option<Arc<RunningFeed>>,
+    /// WP-D3-17 L2b (the XO's HIGH 2): the verifier members' feed-signing keys `[identity.feed]` voters must name, each
+    /// once: the bed's signers file (one key set for decisions and the feed, SEAM-13 §3.15a), or the product bundle's
+    /// `feed-sign` members (SEAM-13 §3.3 item 8, r11: each answer under its member's own feed-signing key).
+    feed_keys: FeedKeys,
+    /// WP-D3-17 L2b, the SEAM-19 key owner's condition (b): no `[identity.feed]` in this `dev-*` trust domain, shown as
+    /// the advisory `revocation_feed_unconfigured` ([`Identity::configure_feed`]).
+    feed_unconfigured: bool,
+}
+
+/// Where an identity's feed-signing keys come from ([`Identity::start_feed`]).
+#[derive(Clone, Debug)]
+struct FeedKeys {
+    /// `(member_id, uncompressed P-256 point)`, one per member.
+    members: Vec<([u8; 16], Vec<u8>)>,
+    /// What the members are, for a refusal ("admission_signers" or "trust bundle feed-sign").
+    source: &'static str,
+    /// The product rule: `identity.feed.cluster_id` must be the verified bundle's cluster (the agent's rule,
+    /// `kms_relay::source::voters`). The bed's feed cluster is the verifier's development cluster, as before.
+    same_cluster: bool,
 }
 
 /// Storage's own decision as verified (WP-D3-17 L2): the bytes HELLO_ACK presents and the fields every reader takes
@@ -493,16 +525,80 @@ pub(crate) struct KmsClientIdentity {
     pub(crate) development_epoch: u64,
 }
 
-/// The running feed client and its rule 3 bound.
-struct BedFeed {
+/// The running feed client and its rule 3 bound (WP-D3-17 L2b: the stale alert's threshold, never a refusal), in a
+/// bed or a product build (the XO's HIGH 2).
+pub(crate) struct RunningFeed {
     client: FeedClient,
     max_staleness_ms: u64,
+    /// The SEAM-19 key owner's condition 3: the last own decision loaded or refreshed lives no longer than the threshold.
+    lifetime_short: AtomicBool,
+}
+
+impl RunningFeed {
+    /// The readiness advisories the feed adds now (WP-D3-17 L2b): the stale alert, and the lifetime check's. Advisories,
+    /// never reasons (the SEAM-19 key owner's condition (a)).
+    fn advisories(&self) -> Vec<AdvisoryCode> {
+        let mut r = Vec::new();
+        if self.client.is_stale() {
+            r.push(watch::FEED_STALE_ADVISORY);
+        }
+        if self.lifetime_short.load(Ordering::Relaxed) {
+            r.push(watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY);
+        }
+        r
+    }
+
+    /// The lifetime check (the SEAM-19 key owner's condition 3) on an own decision just loaded or refreshed.
+    fn check_lifetime(&self, issued_at_ms: u64, not_after_ms: u64) {
+        let short =
+            watch::check_lifetime(self.max_staleness_ms, issued_at_ms, not_after_ms).is_some();
+        self.lifetime_short.store(short, Ordering::Relaxed);
+    }
+}
+
+/// WP-D3-17 L2b: what the revocation feed adds to storage's readiness: the running feed, or (a `dev-*` trust domain with
+/// no `[identity.feed]`) none and the advisory `revocation_feed_unconfigured`. Taken from the identity before it moves
+/// into the acceptor ([`Identity::feed_state`]).
+#[derive(Clone, Default)]
+pub(crate) struct FeedState {
+    feed: Option<Arc<RunningFeed>>,
+    unconfigured: bool,
+}
+
+impl FeedState {
+    /// The advisories now (the SEAM-19 key owner's condition (a): never readiness reasons).
+    pub(crate) fn advisories(&self) -> Vec<AdvisoryCode> {
+        let mut r = self
+            .feed
+            .as_deref()
+            .map(RunningFeed::advisories)
+            .unwrap_or_default();
+        if self.unconfigured {
+            r.push(AdvisoryCode::RevocationFeedUnconfigured);
+        }
+        r
+    }
+}
+
+/// WP-D3-17 L2b: the `STATUS=` part naming the revocation feed's advisories (`revocation_feed_stale`, the lifetime
+/// check's, `revocation_feed_unconfigured`), empty when there are none. An advisory never makes storage not ready (the
+/// SEAM-19 key owner's condition (a)); display only until S4.17's q122 follow-up (owner nv-stx7, XO ruling of 14
+/// November 2026) carries them into the agent's `data.advisories`, so a stale feed on storage shows in
+/// `GET /v1/readiness`.
+pub(crate) fn feed_status(state: &FeedState) -> String {
+    let r = state.advisories();
+    if r.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = r.iter().map(|a| a.as_str()).collect();
+        format!("; advisories: {}", names.join(", "))
+    }
 }
 
 /// The feed client's clock: [`bed_system_clock`], the named bed stand-in for SEAM-06 trusted time (SEAM-13 §3.15a's
-/// bed-only system clock). A production consumer passes `QualifiedNow.upper`.
+/// bed-only system clock). A production consumer passes `QualifiedNow.upper` (`product_start::synced_ms`).
 #[cfg(feature = "bed-file-identity")]
-fn bed_feed_clock() -> u64 {
+pub(crate) fn bed_feed_clock() -> u64 {
     bed_system_clock().0
 }
 
@@ -522,7 +618,7 @@ pub(crate) struct OwnAdmission {
     clock_label: &'static str,
     /// SHA-256 of storage's own leaf SPKI: the key the decision binds (key 33).
     presented_spki_sha256: Option<[u8; 32]>,
-    feed: Option<Arc<BedFeed>>,
+    feed: Option<Arc<RunningFeed>>,
 }
 
 impl core::fmt::Debug for OwnAdmission {
@@ -563,16 +659,14 @@ impl OwnAdmission {
                 now_ms,
                 own_admission::Revocation::NotConfigured,
             ),
-            // SEAM-13 INV-ID-10: the configured feed's view, on the same clock reading (fail closed when stale)
+            // SEAM-13 INV-ID-10: the configured feed's applied entries (its own node or decision revoked refuses); a
+            // stale feed is the watch's alert, never a refusal here (WP-D3-17 L2b)
             Some(f) => f.client.with_view(|view| {
                 own_admission::admitted_at(
                     &current.bytes,
                     &inputs,
                     now_ms,
-                    own_admission::Revocation::Feed {
-                        view,
-                        max_staleness_ms: f.max_staleness_ms,
-                    },
+                    own_admission::Revocation::Feed { view },
                 )
             }),
         };
@@ -812,6 +906,12 @@ impl Identity {
             "storage admission decision verified at load (refusal-only precheck)"
         );
         let peers = PeerTrust::bed(&signers);
+        // the bed's signers file names one key set for decisions and the feed alike (SEAM-13 §3.15a)
+        let feed_keys = FeedKeys {
+            members: peers.members.clone(),
+            source: "admission_signers",
+            same_cluster: false,
+        };
         Ok(Self {
             chain,
             anchors,
@@ -825,6 +925,8 @@ impl Identity {
             held: Arc::new(HeldDecision::new(own)),
             node_id,
             feed: None,
+            feed_keys,
+            feed_unconfigured: false,
         })
     }
 
@@ -977,6 +1079,17 @@ impl Identity {
             own_decision(si.admission_result().to_vec(), &v, served.is_some(), now_ms)
                 .map_err(|e| LoadRefused::decision(refused("identity.store.admission_result", e)))?
         };
+        // WP-D3-17 L2b (the XO's HIGH 2): the product feed's voter keys are the verified bundle's feed-sign members (SEAM-13
+        // §3.3 item 8, r11: each answer under its member's own feed-signing key), never configuration
+        let feed_keys = FeedKeys {
+            members: bundle
+                .member_keys(Capability::FeedSign)
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            source: "trust bundle feed-sign",
+            same_cluster: true,
+        };
         let ident = Self {
             anchors,
             service_anchors: ServiceAnchors(live(Plane::Svc)),
@@ -989,23 +1102,72 @@ impl Identity {
             held: Arc::new(HeldDecision::new(own)),
             node_id: *si.node_id().as_bytes(),
             feed: None,
+            feed_keys,
+            feed_unconfigured: false,
             chain,
         };
         Ok((ident, si))
     }
 
+    /// WP-D3-17 L2b, the SEAM-19 key owner's condition (b) (absence is explicit): with `[identity.feed]` the feed starts
+    /// ([`Identity::start_feed`], on `now_ms`); without it, a `dev-*` trust domain starts with the advisory
+    /// `revocation_feed_unconfigured`, and any other domain is refused (exit 78). The domain is this identity's own, the
+    /// verified trust bundle's (or the bed's signers file's, always `dev-*`), never a configuration value.
+    ///
+    /// # Errors
+    /// No feed in a production trust domain, or [`Identity::start_feed`]'s refusal.
+    pub(crate) fn configure_feed(
+        &mut self,
+        cfg: Option<&FeedConfig>,
+        now_ms: fn() -> u64,
+    ) -> Result<(), IdentityRefused> {
+        match cfg {
+            Some(c) => self.start_feed(c, now_ms),
+            // SEAM-13 INV-ID-10: the dev/prod decision is the admitted identity's trust domain (SEAM-13 binding)
+            None if names::is_dev_trust_domain(&self.peers.trust_domain) => {
+                tracing::warn!(
+                    advisory = AdvisoryCode::RevocationFeedUnconfigured.as_str(),
+                    trust_domain = %self.peers.trust_domain,
+                    "no [identity.feed] in a dev-* trust domain: storage starts and consults no revocation feed"
+                );
+                self.feed_unconfigured = true;
+                Ok(())
+            }
+            None => Err(refused(
+                "identity.feed",
+                format!(
+                    "required in production trust domain {} (a node without the revocation feed would never see a \
+                     revocation)",
+                    self.peers.trust_domain
+                ),
+            )),
+        }
+    }
+
     /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) with storage's own `svc`
     /// leaf and key and the trust bundle's anchors for each verifier's leaf. Its first snapshot is the SEAM-13 §3.3
     /// item 8 restart read over `identity.feed.voters` (XO rulings D1-D3 of 9 Nov 2026): each voter is read at its own
-    /// address under a server check naming its node, and under its own key from the signers file. The voters must name
-    /// exactly the signers file's members, so n is the bundle's. From then on [`verify_lb`] refuses a revoked lb
-    /// decision and, while the feed is stale (until the read completes included), every new session. Time is
-    /// [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
-    #[cfg(feature = "bed-file-identity")]
-    pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
-        // the bed's signers file names one key set for decisions and the feed alike (SEAM-13 §3.15a)
-        let keys = &self.peers.members;
-        // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (here the signers file), each once
+    /// address under a server check naming its node, and under its own feed-signing key ([`FeedKeys`]: the bed's signers
+    /// file, or the product bundle's feed-sign members). The voters must name exactly those members, so n is the
+    /// bundle's. From then on [`verify_lb`] refuses a revoked lb decision at HELLO and [`ExecAdmission::check`] on every
+    /// Dispatch of a Ready session (and [`ExecAdmission::check_peer`] on every META call and `BindRelayPool`). WP-D3-17
+    /// L2b (operator ruling q122): a stale feed, the restart read not complete included, refuses nothing; it is the
+    /// watch's alert (WARN, advisory `revocation_feed_stale` in `STATUS=`, the age gauge). Time is `now_ms`: the bed's
+    /// [`bed_feed_clock`] (no SEAM-06 trusted time on a bed), or the product's synchronised kernel clock's upper bound.
+    pub(crate) fn start_feed(
+        &mut self,
+        cfg: &FeedConfig,
+        now_ms: fn() -> u64,
+    ) -> Result<(), IdentityRefused> {
+        let keys = &self.feed_keys.members;
+        // the agent's rule: a product feed is the verified bundle's cluster's
+        if self.feed_keys.same_cluster && cfg.cluster_id != self.peers.cluster_id {
+            return Err(refused(
+                "identity.feed.cluster_id",
+                "is not the trust bundle's cluster",
+            ));
+        }
+        // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (the signers file on a bed), each once
         if cfg.voters.len() != keys.len()
             || keys
                 .iter()
@@ -1013,7 +1175,10 @@ impl Identity {
         {
             return Err(refused(
                 "identity.feed.voters",
-                "must name each admission_signers member exactly once",
+                format!(
+                    "must name each {} member exactly once",
+                    self.feed_keys.source
+                ),
             ));
         }
         let mut voters = Vec::with_capacity(cfg.voters.len());
@@ -1022,7 +1187,10 @@ impl Identity {
                 .iter()
                 .find(|(id, _)| *id == v.member_id)
                 .ok_or_else(|| {
-                    refused("identity.feed.voters", "a member the signers file lacks")
+                    refused(
+                        "identity.feed.voters",
+                        format!("a member the {} keys lack", self.feed_keys.source),
+                    )
                 })?;
             let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
             let tls = client::svc_leaf_client_config(
@@ -1042,27 +1210,48 @@ impl Identity {
                 tls,
             });
         }
-        let client = FeedClient::spawn(FeedClientConfig {
+        // WP-D3-17 L2b: with the stale alert (q122)
+        let client = FeedClient::spawn_alerting(FeedClientConfig {
             voters,
             trust_domain: self.peers.trust_domain.clone(),
             cluster_id: cfg.cluster_id,
-            bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            // the bed's is BED_TRUST_BUNDLE_GENERATION; a product identity's, its verified bundle's
+            bundle_generation: self.bundle_generation,
             max_staleness_ms: cfg.max_staleness_ms,
             max_skew_ms: cfg.max_skew_ms,
-            now_ms: bed_feed_clock,
+            now_ms,
         })
         .map_err(|e| refused("identity.feed", e))?;
         tracing::info!(
             voters = cfg.voters.len(),
             max_staleness_ms = cfg.max_staleness_ms,
-            clock = "system-bed",
+            clock = self.clock_label,
             "storage revocation feed client started"
         );
-        self.feed = Some(Arc::new(BedFeed {
+        let feed = RunningFeed {
             client,
             max_staleness_ms: cfg.max_staleness_ms,
-        }));
+            lifetime_short: AtomicBool::new(false),
+        };
+        // the SEAM-19 key owner's condition 3: the own decision held at start
+        let own = self.held.current();
+        feed.check_lifetime(own.issued_at_ms, own.not_after_ms);
+        self.feed = Some(Arc::new(feed));
         Ok(())
+    }
+
+    /// WP-D3-17 L2b: what the revocation feed adds to readiness, for the advisories in `STATUS=` ([`feed_status`]).
+    pub(crate) fn feed_state(&self) -> FeedState {
+        FeedState {
+            feed: self.feed.clone(),
+            unconfigured: self.feed_unconfigured,
+        }
+    }
+
+    /// The running feed client, for a product test's revocation hook (`FeedClient::test_enforce`).
+    #[cfg(all(test, not(feature = "bed-file-identity")))]
+    pub(crate) fn feed_client(&self) -> Option<&FeedClient> {
+        self.feed.as_deref().map(|f| &f.client)
     }
 
     /// Storage's own admission probe ([`OwnAdmission`]) over the decision loaded here and, when it runs, the feed;
@@ -1121,6 +1310,10 @@ impl Identity {
             Ok(d) => {
                 let generation = d.generation;
                 let not_after_ms = d.not_after_ms;
+                // the SEAM-19 key owner's condition 3, on every refresh
+                if let Some(f) = &self.feed {
+                    f.check_lifetime(d.issued_at_ms, not_after_ms);
+                }
                 self.held.swap(d);
                 tracing::info!(
                     generation,
@@ -1269,18 +1462,14 @@ impl Identity {
         };
         match &self.feed {
             None => verify_decision(admission_result, &ctx).map_err(|e| e.code()),
-            // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and
-            // only while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a
-            // session already Ready is never re-checked here, so it continues)
+            // S4.17 (a1), WP-D3-17 L2b: with a feed, the decision is also checked against every entry it applied
+            // (ID_ADMISSION_REVOKED), whatever its age: a stale feed is an alert (the watch's WARN, readiness reason
+            // and gauge), never a refusal; a session already Ready is held to the same entries per Dispatch
+            // (`ExecAdmission::check`)
             Some(f) => f
                 .client
-                .with_view(|view| {
-                    verify_with_feed(view, f.max_staleness_ms, now_ms, admission_result, &ctx)
-                })
-                .map_err(|e| match e {
-                    FeedChecked::Stale => IdCode::RevocationFeedStale,
-                    FeedChecked::Refused(e) => e.code(),
-                }),
+                .with_view(|view| verify_with_feed(view, admission_result, &ctx))
+                .map_err(|e| e.code()),
         }
     }
 
@@ -1447,14 +1636,14 @@ pub(crate) struct ProcessCtx {
     agent: Option<std::path::PathBuf>,
 }
 
-/// One of the [`MAX_SESSIONS`] session slots. It is released on drop, so a session thread that unwinds from a panic,
+/// One of the [`max_sessions`] session slots. It is released on drop, so a session thread that unwinds from a panic,
 /// or a thread that never starts, still gives its slot back.
 struct SessionSlot(Arc<AtomicUsize>);
 
 impl SessionSlot {
-    /// Takes a slot, or `None` when all [`MAX_SESSIONS`] are held (the count is left unchanged).
+    /// Takes a slot, or `None` when all [`max_sessions`] are held (the count is left unchanged).
     fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_SESSIONS {
+        if active.fetch_add(1, Ordering::AcqRel) >= max_sessions() {
             active.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -1732,11 +1921,11 @@ fn accept_loop(listener: &SeqpacketListener, ctx: &Arc<ProcessCtx>, stop: &Arc<A
                 continue;
             }
         };
-        // SEAM-08 INV-RPC-16: bounded: at most MAX_SESSIONS sessions; a further connection is closed at once
+        // SEAM-08 INV-RPC-16: bounded: at most max_sessions() sessions; a further connection is closed at once
         let Some(slot) = SessionSlot::claim(&ctx.active) else {
             drop(sock);
             tracing::warn!(
-                limit = MAX_SESSIONS,
+                limit = max_sessions(),
                 "nvrpc/1 connection closed: session limit"
             );
             continue;
@@ -1883,6 +2072,10 @@ struct VerifiedLb {
     /// D9-4: what the exec arm needs of the verified lb.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     exec: LbExecPeer,
+    /// (L2b) The lb's decision's `not_after_ms`, for the per-Dispatch check.
+    not_after_ms: u64,
+    /// (L2b) The lb's verified decision, for the per-Dispatch revocation check (with a feed).
+    decision: nv_stx_identity::decision::AdmissionDecision,
 }
 
 /// D9-4: the lb as the exec arm sees it, every field from the HELLO checks 1-4 (SEAM-13 §3.15a).
@@ -2063,6 +2256,8 @@ fn verify_lb_with(
             role: LB_ROLE,
             instance_generation: vh.instance.generation.get(),
         },
+        not_after_ms: c.not_after_ms,
+        decision: v.decision.clone(),
     })
 }
 
@@ -2797,15 +2992,22 @@ struct ReadyKeys {
     own_local: Option<(nv_stx_kernel::authority::LocalService, [u8; 16])>,
 }
 
-/// WP-D3-17 L2a: what every exec request of a session is held to, read in O(1): storage's own current decision's
-/// `not_after_ms` (it moves with each accepted refresh). The peer (lb) half is L2b's, with the feed watch.
+/// WP-D3-17 L2a and L2b: what every exec request of a session is held to, read in O(1) with no signature check (SEAM-13
+/// INV-ID-31): storage's own current decision's `not_after_ms` (it moves with each accepted refresh), the lb peer's
+/// decision's `not_after_ms` (the lb re-forms its sessions on a refreshed decision, L2a), and, with a feed, whether an
+/// entry the feed applied revokes the lb's decision ([`RevocationCheck`]: one atomic load while the applied set has not
+/// grown).
 #[derive(Clone)]
 pub(crate) struct ExecAdmission {
     own: Arc<HeldDecision>,
     clock: Clock,
+    /// The lb's decision's `not_after_ms`, as verified at HELLO.
+    peer_not_after_ms: u64,
+    /// The feed and the lb's verified decision, when a feed is configured.
+    peer_revocation: Option<(Arc<RunningFeed>, Arc<RevocationCheck>)>,
 }
 
-/// Why an exec request was refused for an expired decision.
+/// Why an exec request was refused for an expired or revoked decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecExpired {
     /// Storage's own current decision passed its `not_after`.
@@ -2813,6 +3015,10 @@ pub(crate) enum ExecExpired {
     /// The identity's clock gave no trusted time (`product_start::synced_clock`'s 0: the kernel clock unsynchronised,
     /// its error over the bound, or the read failed), so no decision can be shown unexpired.
     NoTrustedTime,
+    /// (L2b) The lb's decision of this session passed its `not_after`.
+    Peer,
+    /// (L2b) An entry the revocation feed applied revokes the lb's decision of this session.
+    PeerRevoked,
 }
 
 impl ExecExpired {
@@ -2820,15 +3026,21 @@ impl ExecExpired {
         match self {
             Self::Own => "storage's own admission decision expired",
             Self::NoTrustedTime => "no trusted time: the identity's clock is unsynchronised",
+            Self::Peer => "the lb's admission decision of this session expired",
+            Self::PeerRevoked => {
+                "the revocation feed revoked the lb's admission decision of this session"
+            }
         }
     }
 
     /// The registered SEAM-13 code the refusal carries: `ID_ADMISSION_EXPIRED` for an expired decision,
-    /// `ID_TIME_UNTRUSTED` (retry with backoff) when there is no trusted time to judge it by.
+    /// `ID_ADMISSION_REVOKED` for a revoked one, `ID_TIME_UNTRUSTED` (retry with backoff) when there is no trusted time
+    /// to judge it by.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     fn code(self) -> IdCode {
         match self {
-            Self::Own => IdCode::AdmissionExpired,
+            Self::Own | Self::Peer => IdCode::AdmissionExpired,
+            Self::PeerRevoked => IdCode::AdmissionRevoked,
             Self::NoTrustedTime => IdCode::TimeUntrusted,
         }
     }
@@ -2848,14 +3060,71 @@ pub(crate) fn exec_admitted_at(own_not_after_ms: u64, now_ms: u64) -> Result<(),
     Ok(())
 }
 
+/// (L2b) The lb peer's half of one exec request at `now_ms`: its decision strictly before its `not_after_ms`, then no
+/// applied entry revoking it (`revoked`, asked only for an unexpired decision).
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+pub(crate) fn exec_peer_admitted_at(
+    peer_not_after_ms: u64,
+    now_ms: u64,
+    revoked: impl FnOnce() -> bool,
+) -> Result<(), ExecExpired> {
+    // SEAM-13 INV-ID-09: the lb's decision past its not_after serves nothing more on this session
+    if now_ms >= peer_not_after_ms {
+        return Err(ExecExpired::Peer);
+    }
+    // SEAM-13 INV-ID-11: a revoked lb is cut off on its established session, within the feed's delivery time
+    if revoked() {
+        return Err(ExecExpired::PeerRevoked);
+    }
+    Ok(())
+}
+
 impl ExecAdmission {
-    /// [`exec_admitted_at`] on the identity's clock now.
+    /// [`exec_admitted_at`], then [`exec_peer_admitted_at`], on the identity's clock now.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     fn check(&self) -> Result<(), ExecExpired> {
         let (now_ms, _) = (self.clock)();
-        // SEAM-13 INV-ID-31: one load and a clock read, no signature check per request
-        exec_admitted_at(self.own.not_after_ms(), now_ms)
+        // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
+        exec_admitted_at(self.own.not_after_ms(), now_ms)?;
+        self.peer_at(now_ms)
     }
+
+    /// (L2b review HIGH 1) The lb peer's half alone, on the identity's clock now: what every META call (C2, through the
+    /// metadata adapter) and every `BindRelayPool` of the session is held to, as Dispatch and `ReserveCredits` are. A
+    /// clock that gives no trusted time (0) refuses: an expiry it cannot judge is never served (fail closed, as
+    /// [`exec_admitted_at`]).
+    fn check_peer(&self) -> Result<(), ExecExpired> {
+        let (now_ms, _) = (self.clock)();
+        // SEAM-13 INV-ID-09: no trusted time never extends the lb's decision
+        if now_ms == 0 {
+            return Err(ExecExpired::NoTrustedTime);
+        }
+        self.peer_at(now_ms)
+    }
+
+    /// [`exec_peer_admitted_at`] at `now_ms`, with the feed's O(1) revocation check when a feed runs.
+    fn peer_at(&self, now_ms: u64) -> Result<(), ExecExpired> {
+        // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
+        exec_peer_admitted_at(self.peer_not_after_ms, now_ms, || {
+            self.peer_revocation
+                .as_ref()
+                .is_some_and(|(f, c)| c.revoked(&f.client))
+        })
+    }
+}
+
+/// (L2b review HIGH 1) A META request refused by [`ExecAdmission::check_peer`] before the metadata adapter is called:
+/// SEAM-13's registered code (`ID_ADMISSION_REVOKED` for a revoked lb, `ID_ADMISSION_EXPIRED` for one past its
+/// `not_after`, `ID_TIME_UNTRUSTED` with no trusted time) under its SEAM-08 status, logged at warn with the reason.
+fn meta_peer_refusal(why: ExecExpired) -> MetaRefusal {
+    let code = why.code();
+    tracing::warn!(
+        reason = why.reason(),
+        code = code.as_str(),
+        "META: request refused before the metadata adapter, the lb's admission decision of this session is revoked or \
+         expired"
+    );
+    id_refusal(code)
 }
 
 fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) {
@@ -3328,6 +3597,11 @@ fn handshake<S: Wire>(
         admitted: ExecAdmission {
             own: Arc::clone(&ident.held),
             clock: ident.clock,
+            peer_not_after_ms: lb.not_after_ms,
+            peer_revocation: ident
+                .feed
+                .as_ref()
+                .map(|f| (Arc::clone(f), Arc::new(RevocationCheck::new(lb.decision)))),
         },
         #[cfg(feature = "data-path")]
         own_local: ident.local_of(&own),
@@ -3557,6 +3831,11 @@ fn answer_meta<S: Wire>(
     host: &dyn MetaServe,
     keys: &ReadyKeys,
 ) -> bool {
+    // SEAM-13 INV-ID-11: (L2b review HIGH 1) a revoked or expired lb reaches no metadata adapter on its established
+    // session, inline META during a Dispatch included (O(1), SEAM-13 INV-ID-31)
+    if let Err(why) = keys.admitted.check_peer() {
+        return send_meta(conn, stream_id, &meta_encode(Err(meta_peer_refusal(why))));
+    }
     let body = meta_response(host, env, keys.negotiated, keys.lb_node);
     send_meta(conn, stream_id, &body)
 }
@@ -3685,6 +3964,11 @@ impl MetaInflight {
             .filter(|s| s.attached())
             .zip(env.as_ref().ok())
             .map(|(s, e)| (Arc::clone(s), crate::exec::spans::MetaSpan::begin(e)));
+        // SEAM-13 INV-ID-11: (L2b review HIGH 1) a revoked or expired lb reaches no metadata adapter on its established
+        // session (O(1), SEAM-13 INV-ID-31); answered at once, the host never called
+        if let Err(why) = keys.admitted.check_peer() {
+            return send_meta(conn, stream_id, &meta_encode(Err(meta_peer_refusal(why))));
+        }
         let call = match meta_call(env, keys.negotiated, keys.lb_node) {
             Ok(c) => c,
             Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
@@ -3808,7 +4092,16 @@ fn answer_exec<S: Wire>(
             exec_expired_answer(expired)
         }
         Ok(ExecRequest::ReserveCredits(r)) => exec.reserve(env, r),
-        Ok(ExecRequest::BindRelayPool(b)) => conn.bind_relay(b, passed),
+        // SEAM-13 INV-ID-11: (L2b review HIGH 1) a revoked or expired lb binds no relay pool on its established session;
+        // the descriptor its packet carried is closed (dropped) with the refusal, and the session stays on inline windows
+        Ok(ExecRequest::BindRelayPool(b)) => match keys.admitted.check_peer() {
+            Err(why) => {
+                conn.take_fd = false;
+                drop(passed);
+                exec_expired_answer(Some(why))
+            }
+            Ok(()) => conn.bind_relay(b, passed),
+        },
         Ok(ExecRequest::Dispatch(d, kind)) => {
             let mut io = ConnStream {
                 conn: &mut *conn,
@@ -5016,12 +5309,13 @@ mod tests {
     #[test]
     fn a_session_slot_is_released_when_its_thread_panics() {
         let active = Arc::new(AtomicUsize::new(0));
-        let mut slots: Vec<SessionSlot> = (0..MAX_SESSIONS)
+        let limit = max_sessions();
+        let mut slots: Vec<SessionSlot> = (0..limit)
             .map(|_| SessionSlot::claim(&active).expect("a free slot"))
             .collect();
-        // DENY: a claim beyond MAX_SESSIONS is refused and leaves the count at the limit
+        // DENY: a claim beyond max_sessions() is refused and leaves the count at the limit
         assert!(SessionSlot::claim(&active).is_none());
-        assert_eq!(active.load(Ordering::Acquire), MAX_SESSIONS);
+        assert_eq!(active.load(Ordering::Acquire), limit);
         // a session thread that panics while holding its slot still releases it (the unwind runs the guard)
         let one = slots.pop().expect("a held slot");
         let joined = std::thread::spawn(move || {
@@ -5030,7 +5324,7 @@ mod tests {
         })
         .join();
         assert!(joined.is_err());
-        assert_eq!(active.load(Ordering::Acquire), MAX_SESSIONS - 1);
+        assert_eq!(active.load(Ordering::Acquire), limit - 1);
         // PRESERVE: the freed slot can be claimed again, and dropping every slot returns the count to zero
         let again = SessionSlot::claim(&active).expect("the freed slot");
         drop(again);
@@ -5297,11 +5591,9 @@ mod tests {
         assert!(took < Duration::from_secs(3), "took {took:?}");
     }
 
-    #[cfg(feature = "bed-config-source")]
     use nv_stx_rpc::frame::DEFAULT_MAX_FRAME_BODY;
 
     /// The two machines in Ready without the identity exchange (the session rules, not the identities, are under test).
-    #[cfg(feature = "bed-config-source")]
     fn ready_machine(side: Side, config: SessionConfig) -> Session {
         let hdr = |t| FrameHeader::new(t, 0, 0, 0, DecodeLimits::PRE_HELLO).expect("hdr");
         let mut s = Session::new(side, config, 0);
@@ -5384,7 +5676,6 @@ mod tests {
     }
 
     /// A Ready session's keys for an exec stream (no capability or permit key: the session rules are under test).
-    #[cfg(feature = "bed-config-source")]
     fn ready_keys() -> ReadyKeys {
         let node = NodeId::from_bytes([0x1E; 16]).expect("node");
         let service = ServiceInstanceRef {
@@ -5428,10 +5719,334 @@ mod tests {
                     served: false,
                 })),
                 clock: || (1, UnixTime::since_unix_epoch(Duration::from_millis(1))),
+                peer_not_after_ms: u64::MAX,
+                peer_revocation: None,
             },
             #[cfg(feature = "data-path")]
             own_local: None,
         }
+    }
+
+    // ---- WP-D3-17 L2b review HIGH 1 and MED 2: the established session's per-request revocation checks ---------------
+
+    /// The lb node [`ready_keys`] names.
+    const L2B_LB_NODE: [u8; 16] = [0x1E; 16];
+
+    /// The lb's verified service decision for `node` (the fields the per-request check reads: its node, generation and
+    /// lineage), as HELLO would have verified it.
+    fn l2b_lb_decision(node: [u8; 16]) -> nv_stx_identity::decision::AdmissionDecision {
+        use nv_stx_identity::decision::codec::{
+            NamespaceScope, Separation, ServiceScope, ServiceTerms,
+        };
+        use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode};
+        AdmissionDecision {
+            common: DecisionCommon {
+                admission_id: [0x1F; 16],
+                generation: 2,
+                trust_domain: "prod".to_owned(),
+                cluster_id: [0x5C; 16],
+                node_id: node,
+                key_epoch: 1,
+                hardware_class: "generic-host".to_owned(),
+                evidence_digest: [0; 32],
+                challenge_id: [0xC2; 16],
+                claims: Vec::new(),
+                policy: ([0xB1; 16], 1),
+                reference_set: ([0xB2; 16], 1),
+                collateral_generation: 1,
+                verifier: ([0x4D; 16], "test".to_owned()),
+                issued_at_ms: 0,
+                not_after_ms: u64::MAX,
+                audience: vec![PEER_AUDIENCE.to_owned()],
+                mode: DecisionMode::Production,
+                extensions: Vec::new(),
+                separation: Separation::Host,
+                trust_root: None,
+            },
+            service: Some(ServiceTerms {
+                device_decision: ([0xD1; 16], 1),
+                role: u64::from(LB_ROLE),
+                qualifier: None,
+                service_key_spki_sha256: [0x5B; 32],
+                cert_serial: Vec::new(),
+                software: Vec::new(),
+                scope: ServiceScope {
+                    pools: Vec::new(),
+                    namespaces: NamespaceScope::Pool,
+                    scope_generation: 1,
+                },
+                config_generation: 1,
+                development_epoch: 1,
+                instance_id: None,
+            }),
+        }
+    }
+
+    /// [`ready_keys`] (the relay bit negotiated too) whose lb peer is held to a test feed (`FeedClient::test_detached`,
+    /// fed through the view's own enforce path), with that feed to revoke the lb through.
+    fn l2b_revocable_keys() -> (ReadyKeys, Arc<RunningFeed>) {
+        let mut keys = ready_keys();
+        keys.negotiated = negotiated().with(Feature::TRANSPORT_LOCAL_RELAY);
+        let feed = Arc::new(RunningFeed {
+            client: FeedClient::test_detached("prod", [0x5C; 16], 120_000, || 1),
+            max_staleness_ms: 120_000,
+            lifetime_short: AtomicBool::new(false),
+        });
+        keys.admitted.peer_revocation = Some((
+            Arc::clone(&feed),
+            Arc::new(RevocationCheck::new(l2b_lb_decision(L2B_LB_NODE))),
+        ));
+        (keys, feed)
+    }
+
+    /// An entry revoking every decision of the session's lb node, applied to `feed` as a verified message's would be.
+    fn l2b_revoke(feed: &RunningFeed) {
+        feed.client
+            .test_enforce(&[nv_stx_identity::revocation::RevocationEntry {
+                id: [0xE6; 16],
+                subject: nv_stx_identity::revocation::Subject::Node {
+                    node_id: L2B_LB_NODE,
+                    below_key_epoch: None,
+                },
+                reason: 1,
+                effective_generation: 1,
+                effective_from_ms: 0,
+                issued_by: [0x4D; 16],
+            }])
+            .expect("enforced");
+    }
+
+    /// A Ready acceptor connection on `sock`.
+    fn l2b_conn(sock: SeqpacketSocket) -> Conn {
+        let mut conn = Conn {
+            sock,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        conn
+    }
+
+    /// The lb opens a stream and sends `env` as its REQUEST from `peer`; `conn` reads it. The stream and the envelope.
+    fn l2b_request(
+        lb: &mut Session,
+        peer: &SeqpacketSocket,
+        conn: &mut Conn,
+        env: &proto::Envelope,
+    ) -> (u64, Result<proto::Envelope, prost::DecodeError>) {
+        let id = lb.open_stream().expect("open");
+        let bytes = env.encode_to_vec();
+        let len = u32::try_from(bytes.len()).expect("len");
+        let req =
+            FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &bytes[..]].concat())
+            .expect("request");
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        let env = proto::Envelope::decode(conn.body(n));
+        conn.wipe(n);
+        (h.stream_id(), env)
+    }
+
+    /// The answer the lb got on `peer`: its status and the error code's registered name (empty without one).
+    fn l2b_answer(peer: &SeqpacketSocket, lb: &Session) -> (u32, String) {
+        let packet = recv_packet(peer);
+        let (h, body) = frame::decode_datagram(&packet, lb.decode_limits()).expect("frame");
+        assert_eq!(h.frame_type(), FrameType::Response);
+        let r = decode(body);
+        (r.status, code_of(&r))
+    }
+
+    /// A META host that counts the calls it serves (each answered with its body).
+    #[derive(Default)]
+    struct L2bCounted(AtomicUsize);
+
+    impl MetaServe for L2bCounted {
+        fn serve_meta(
+            &self,
+            _: &ServiceInstanceRef,
+            _: u16,
+            body: &[u8],
+            _: Duration,
+        ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Zeroizing::new(body.to_vec()))
+        }
+    }
+
+    /// WP-D3-17 L2b review HIGH 1 (SEAM-13 INV-ID-11): a revoked lb keeps no META on its established session. ALLOW,
+    /// before the revocation: a META call through the concurrent arm (`MetaInflight::start`) and through the inline arm
+    /// (`answer_meta`, the one a META during a Dispatch takes) each reach the metadata host and are answered OK. DENY,
+    /// after an entry revoking the lb's node is applied to the feed, on the same session: both arms answer `FAILED` with
+    /// `ID_ADMISSION_REVOKED` at once, and the host is never called again.
+    #[test]
+    fn l2b_high1_a_revoked_lb_reaches_no_metadata_host_on_its_established_session() {
+        let (me, peer) = pair("l2b-meta-revoked");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let mut conn = l2b_conn(me);
+        let (keys, feed) = l2b_revocable_keys();
+        let host = Arc::new(L2bCounted::default());
+        let shared: Arc<dyn MetaServe> = Arc::clone(&host) as Arc<dyn MetaServe>;
+        let mut q = MetaInflight::new().expect("the wake pair");
+        let meta = envelope(meta::method::RESOLVE_READ, b"plan".to_vec());
+        let ok = (RpcStatus::Ok.to_wire(), String::new());
+        let revoked = (
+            RpcStatus::Failed.to_wire(),
+            "ID_ADMISSION_REVOKED".to_owned(),
+        );
+        // ALLOW
+        let (id, env) = l2b_request(&mut lb, &peer, &mut conn, &meta);
+        assert!(q.start(&mut conn, id, env, &shared, &keys));
+        assert!(q.flush(&mut conn));
+        assert_eq!(l2b_answer(&peer, &lb), ok, "concurrent arm, before");
+        let (id, env) = l2b_request(&mut lb, &peer, &mut conn, &meta);
+        assert!(answer_meta(&mut conn, id, env, &*host, &keys));
+        assert_eq!(l2b_answer(&peer, &lb), ok, "inline arm, before");
+        assert_eq!(host.0.load(Ordering::SeqCst), 2);
+        // the lb is revoked on its established session
+        l2b_revoke(&feed);
+        // DENY
+        let (id, env) = l2b_request(&mut lb, &peer, &mut conn, &meta);
+        assert!(q.start(&mut conn, id, env, &shared, &keys));
+        assert_eq!(l2b_answer(&peer, &lb), revoked, "concurrent arm, after");
+        assert_eq!(q.pending, 0, "never handed to the host");
+        let (id, env) = l2b_request(&mut lb, &peer, &mut conn, &meta);
+        assert!(answer_meta(&mut conn, id, env, &*host, &keys));
+        assert_eq!(l2b_answer(&peer, &lb), revoked, "inline arm, after");
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            2,
+            "the host saw nothing more"
+        );
+    }
+
+    /// The exec server of the BindRelayPool and Dispatch tests: counts the Dispatches it answers (OK); never a credit.
+    #[cfg(feature = "data-path")]
+    struct L2bExec(Arc<AtomicUsize>);
+
+    #[cfg(feature = "data-path")]
+    impl ExecConn for L2bExec {
+        fn reserve(
+            &mut self,
+            _env: &proto::Envelope,
+            _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+        ) -> proto::ResponseEnvelope {
+            panic!("no ReserveCredits is sent");
+        }
+
+        fn dispatch(
+            &mut self,
+            _env: &proto::Envelope,
+            _d: &nv_stx_rpc::proto::exec::Dispatch,
+            _kind: nv_stx_rpc::exec::TargetKind,
+            _io: &mut dyn crate::exec::route_put::StreamIo,
+        ) -> proto::ResponseEnvelope {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            proto::ResponseEnvelope {
+                status: RpcStatus::Ok.to_wire(),
+                error: None,
+                required: None,
+                body: None,
+            }
+        }
+    }
+
+    /// A valid `BindRelayPool` (EXEC 5, bit 19 required, no scope; one slot of the first allowed size).
+    #[cfg(feature = "data-path")]
+    fn l2b_bind_relay() -> proto::Envelope {
+        let mut e = envelope(meta::method::RESOLVE_READ, Vec::new());
+        e.service = service::EXEC;
+        e.method = nv_stx_rpc::exec::method::BIND_RELAY_POOL;
+        e.required = Some(
+            FeatureSet::EMPTY
+                .with(Feature::TRANSPORT_LOCAL_RELAY)
+                .into(),
+        );
+        e.scope = None;
+        e.body = Some(proto::envelope::Body::BindRelayPool(
+            nv_stx_rpc::proto::exec::BindRelayPool {
+                slots: 1,
+                slot_size: nv_stx_rpc::exec::RELAY_SLOT_SIZES[0],
+            },
+        ));
+        e
+    }
+
+    /// WP-D3-17 L2b review HIGH 1 (BindRelayPool) and MED 2 (storage's per-Dispatch closure is consulted), through
+    /// `answer_exec` on one established session. ALLOW, before the revocation: a Dispatch reaches the exec server (OK),
+    /// and a `BindRelayPool` reaches the bind itself (its own refusal of a packet with no descriptor, `TRANSPORT_
+    /// UNAVAILABLE`, never an identity code). DENY, after an entry revoking the lb's node is applied to the feed: the
+    /// Dispatch and the `BindRelayPool` are each `FAILED` with `ID_ADMISSION_REVOKED`, the exec server is never called,
+    /// and the bind is closed for the session. A wiring that dropped the feed's closure from `ExecAdmission::check` or
+    /// skipped the check on the bind fails the DENY half.
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn l2b_high1_med2_a_revoked_lb_binds_no_relay_and_dispatches_nothing() {
+        let (me, peer) = pair("l2b-exec-revoked");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let mut conn = l2b_conn(me);
+        conn.take_fd = true;
+        let (keys, feed) = l2b_revocable_keys();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut exec = L2bExec(Arc::clone(&calls));
+        let stop = AtomicBool::new(false);
+        let get = crate::exec::tests::get(0x02, "token-get-a", 7);
+        let bind = l2b_bind_relay();
+        let mut ask = |lb: &mut Session, conn: &mut Conn, env: &proto::Envelope| {
+            let (id, decoded) = l2b_request(lb, &peer, conn, env);
+            let decoded = decoded.expect("an envelope");
+            assert!(answer_exec(
+                conn, id, &decoded, &mut exec, None, &keys, &stop
+            ));
+            l2b_answer(&peer, lb)
+        };
+        // ALLOW
+        assert_eq!(
+            ask(&mut lb, &mut conn, &get),
+            (RpcStatus::Ok.to_wire(), String::new()),
+            "Dispatch, before"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (status, code) = ask(&mut lb, &mut conn, &bind);
+        assert_eq!(
+            status,
+            RpcStatus::TransportUnavailable.to_wire(),
+            "the bind itself answers (no descriptor), {code}"
+        );
+        assert!(!code.starts_with("ID_"), "{code}");
+        // the lb is revoked on its established session
+        l2b_revoke(&feed);
+        let revoked = (
+            RpcStatus::Failed.to_wire(),
+            "ID_ADMISSION_REVOKED".to_owned(),
+        );
+        // DENY
+        conn.take_fd = true;
+        assert_eq!(ask(&mut lb, &mut conn, &get), revoked, "Dispatch, after");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "never reached the exec server"
+        );
+        assert_eq!(
+            ask(&mut lb, &mut conn, &bind),
+            revoked,
+            "BindRelayPool, after"
+        );
+        assert!(!conn.take_fd, "the bind is closed for the session");
+        assert!(conn.relay.is_none());
     }
 
     /// D36 (c), nv-stx8 (SEAM-09 INV-TR-05): an early window the session read before `Accepted` is held, and when the
