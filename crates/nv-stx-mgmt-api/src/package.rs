@@ -446,6 +446,40 @@ impl UploadClient<'_> {
         ]);
         self.head("PUT", crate::observability::CONFIG_PATH, &headers)
     }
+
+    /// One registry route's request head (S2.14, `nv-stxctl api call`): `method` on `path` (the route's template with
+    /// its parameters already filled in by the caller), with `If-Match: "<generation>"` when `generation` is given,
+    /// `Idempotency-Key` when `idempotency_key` is, and a JSON `Content-Length` when `body_len` is. A body follows the
+    /// head in the caller's bytes.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn route_head(
+        &self,
+        method: crate::route::Method,
+        path: &str,
+        generation: Option<u64>,
+        idempotency_key: Option<&str>,
+        body_len: Option<usize>,
+    ) -> Result<String, RequestError> {
+        let key = idempotency_key.map(idempotency).transpose()?;
+        let tag = generation.map(|g| format!("\"{g}\""));
+        let len = body_len.map(|n| n.to_string());
+        let mut headers = Vec::with_capacity(4);
+        if let Some(t) = &tag {
+            headers.push(("If-Match", t.as_str()));
+        }
+        if let Some(k) = key {
+            headers.push(("Idempotency-Key", k));
+        }
+        if let Some(n) = &len {
+            headers.extend([
+                ("Content-Type", "application/json"),
+                ("Content-Length", n.as_str()),
+            ]);
+        }
+        self.head(method.as_str(), path, &headers)
+    }
 }
 
 /// `UPLOADS_PATH/{upload_id}`, for the canonical SEAM-02 text of a `PackageUploadId` only (nothing else reaches a

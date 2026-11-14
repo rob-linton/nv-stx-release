@@ -767,6 +767,12 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::ApiGet("/v1/openapi.json".to_owned())),
         ),
         ("api matrix", get(Command::ApiMatrix)),
+        ("api call system.upgrades.list", {
+            let c = super::call::parse("system.upgrades.list", &[], None, None, None).unwrap();
+            client
+                .route_head(c.method, &c.path, c.if_match, None, None)
+                .unwrap()
+        }),
         ("node footprint", get(Command::NodeFootprint)),
         ("plugins upload", client.reserve(key, "{}").unwrap()),
         (
@@ -6467,5 +6473,164 @@ fn the_observability_apply_and_show_verbs() {
         },
     );
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// S2.14 (WP-D1-14 generated verbs): `api call <operation> [<param>...]` reaches one registry row with that row's
+/// method, path, body, `If-Match` and key rules, and the node decides who may call it.
+/// - Parse DENY (usage, nothing sent): an operation the registry lacks; a `LocalOnly` row and a `Recovery` row (never on
+///   the network endpoint); the `auth.*` rows (a session token is never printed); a wrong parameter count; a parameter
+///   that could leave its segment; `--file` on a bodiless row; a `Json` row without `--file`; `--if-match` missing where
+///   required or given where not; `--idempotency-key` on a row that reads none; a `Chunk` row.
+/// - Run ALLOW: a node administrator's GET of `system.nodes.get <id>` sends `GET /v1/system/nodes/<id>` with the session
+///   token and prints the 200 body (exit 0); `system.trust.update` sends `PUT /v1/system/trust` with `If-Match`, a
+///   generated `ik_` key, the JSON Content-Type and the 0600 file's exact bytes.
+/// - Run DENY: the node's 403 (`permission_denied`, a caller without the role) exits by its problem, never 0; a body
+///   file others can read (0644) is refused before anything is sent.
+#[test]
+fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let call = |w: &[&str]| parse(&[&["api", "call"][..], w].concat());
+    // ALLOW (parse): the row's own path, parameters in template order
+    let Ok(Command::Call(c)) = call(&["system.nodes.get", "nd_7"]) else {
+        panic!("system.nodes.get parses");
+    };
+    assert_eq!(
+        (c.method, c.path.as_str(), c.keyed, c.body.is_none()),
+        (
+            nv_stx_mgmt_api::route::Method::Get,
+            "/v1/system/nodes/nd_7",
+            false,
+            true
+        )
+    );
+    let Ok(Command::Call(c)) = call(&[
+        "system.trust.update",
+        "--file",
+        "/p.json",
+        "--if-match",
+        "7",
+    ]) else {
+        panic!("system.trust.update parses");
+    };
+    assert_eq!(
+        (c.path.as_str(), c.if_match, c.keyed),
+        ("/v1/system/trust", Some(7), true)
+    );
+    // DENY (parse)
+    for bad in [
+        &["no.such.operation"][..],
+        &["local.node.claim"],
+        &["recovery.get"],
+        &[
+            "namespaces.security_profile.update",
+            "ns_1",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "1",
+        ],
+        &["auth.sessions.create", "--file", "/l.json"],
+        &["auth.sessions.delete_current"],
+        &["system.nodes.get"],
+        &["system.nodes.get", "a", "b"],
+        &["system.nodes.get", ".."],
+        &["system.nodes.get", "a%2Fb"],
+        &["system.nodes.get", "nd_7", "--file", "/x.json"],
+        &["system.nodes.get", "nd_7", "--if-match", "1"],
+        &[
+            "system.nodes.get",
+            "nd_7",
+            "--idempotency-key",
+            "ik_0123456789ABCDEFGHJKMNPQRS",
+        ],
+        &["system.trust.update", "--if-match", "7"],
+        &["system.trust.update", "--file", "/p.json"],
+        &[
+            "system.trust.update",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "x7",
+        ],
+        &["system.plugin_packages.uploads.chunks.update", "pu_1", "0"],
+    ] {
+        assert!(call(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("apicall");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_call = |status: u16, answer: &str, c: Command| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = c;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, String::from_utf8(err).unwrap(), req)
+    };
+    let view = r#"{"node_id":"nd_7"}"#;
+    // ALLOW: the 200 body, exit 0, the session token as the bearer
+    let get = call(&["system.nodes.get", "nd_7"]).unwrap();
+    let (code, out, _, req) = run_call(200, view, get.clone());
+    assert_eq!((code, out.as_slice()), (0, view.as_bytes()));
+    let req = String::from_utf8(req.unwrap()).unwrap();
+    assert!(
+        req.starts_with("GET /v1/system/nodes/nd_7 HTTP/1.1\r\n"),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_secretvalue\r\n"),
+        "{req}"
+    );
+    assert!(!req.contains("Idempotency-Key"), "{req}");
+    // DENY: the node refuses a caller without the role; the 403 exits by its problem, never 0
+    let (code, _, _, req) = run_call(403, FORBIDDEN, get);
+    assert!(req.is_some());
+    assert_eq!(code, problem_exit(FORBIDDEN.as_bytes()));
+    assert_ne!(code, 0);
+
+    // ALLOW: the keyed PUT, its If-Match, a generated key and the 0600 file's exact bytes
+    let body = br#"{"schema":"nv-stx.trust-policy.v1"}"#;
+    let file = d.join("policy.json");
+    std::fs::write(&file, body).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let f = file.to_string_lossy().into_owned();
+    let put = call(&["system.trust.update", "--file", &f, "--if-match", "7"]).unwrap();
+    let (code, _, _, req) = run_call(200, "{}", put.clone());
+    assert_eq!(code, 0);
+    let req = req.unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&req[..at]).unwrap();
+    assert!(
+        head.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nIf-Match: \"7\""), "{head}");
+    assert!(head.contains("\r\nIdempotency-Key: ik_"), "{head}");
+    assert!(
+        head.contains("\r\nContent-Type: application/json"),
+        "{head}"
+    );
+    assert_eq!(&req[at + 4..], body);
+    // a refused keyed call names its key and the replay command
+    let (code, _, err, _) = run_call(403, FORBIDDEN, put.clone());
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("idempotency key: ik_") && err.contains("api call system.trust.update"),
+        "{err}"
+    );
+    // DENY: a body file others can read is refused before anything is sent
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    let (code, out, err, req) = run_call(200, "{}", put);
+    assert_eq!(
+        (code, out.is_empty(), req.is_none()),
+        (EXIT_USAGE, true, true)
+    );
+    assert!(err.contains("0600"), "{err}");
     let _ = std::fs::remove_dir_all(d);
 }
