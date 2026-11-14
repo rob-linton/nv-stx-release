@@ -411,6 +411,12 @@ impl Store {
             ));
         }
         new.observe();
+        // the armed failpoints are the node's, not the file's: the reopened store keeps the registry handle, so a fault
+        // armed before the rebuild still fires after it (S2.13 review MED)
+        #[cfg(feature = "dev-failpoints")]
+        {
+            new.failpoints = self.failpoints.take();
+        }
         let old = std::mem::replace(self, new);
         drop(old);
         tracing::warn!(

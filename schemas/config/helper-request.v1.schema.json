@@ -34,7 +34,7 @@
         "unit": { "type": "string", "maxLength": 128, "pattern": "^nv-stx-[a-z0-9@-]+\\.(service|socket)$" },
         "op": { "enum": ["start", "stop", "restart", "reload", "reload_dropins"] },
         "expected_release": { "$ref": "#/$defs/digest" },
-        "instance_token": { "type": "string", "minLength": 1, "maxLength": 256 }
+        "instance_token": { "description": "SEAM-19 §3.7: a role unit's per-launch supervisor-channel InstanceToken in its unit-environment form, 64 lowercase hex, not all zero (the parser refuses all zero); only on start or restart of a role unit, refused for a provider unit.", "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
       }
     },
     "install_release": {
@@ -48,7 +48,7 @@
       }
     },
     "activate_generation": {
-      "description": "Point installations/<instance>/active at releases/<hex> and write generation n + 1, where generation is the expected current n (absent = 0).",
+      "description": "Point installations/<instance>/active at releases/<hex> and write generation n + 1, where generation is the expected current n (absent = 0). For the kms role target: point roles/kms/active at releases/<hex> and write the generation of the activating RoleActivation record the request's journal_seq names, which must be greater than n.",
       "type": "object",
       "additionalProperties": false,
       "required": ["verb", "target", "artifact", "generation"],
@@ -89,13 +89,25 @@
       }
     },
     "activation_target": {
-      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order. The role kind is reserved and refused in v1.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["installation"],
-      "properties": {
-        "installation": { "enum": ["cp-023", "cp-020", "cp-006", "authn-reference"] }
-      }
+      "description": "An installation keyed by its instance, from nv_stx_config::bootstrap::HOSTABLE_PROVIDERS in the same order, or a role from nv_stx_config::role_activation::ACTIVATED_ROLES: kms only (the SEAM-19 co-owners' Q2 lift, 13 November 2026); every other role is reserved and refused.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["installation"],
+          "properties": {
+            "installation": { "enum": ["cp-023", "cp-020", "cp-006", "authn-reference"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role"],
+          "properties": {
+            "role": { "enum": ["kms"] }
+          }
+        }
+      ]
     }
   }
 }
