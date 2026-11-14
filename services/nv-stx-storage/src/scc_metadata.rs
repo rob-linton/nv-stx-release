@@ -1171,16 +1171,23 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
-        // q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
-        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
-        let admission = self.own.admitted_now().ok();
-        Ok(crate::scc_session::AdmissionLive {
-            local: self.local,
-            admission,
-        })
+        Ok(session_live(&self.own, self.local))
     }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+}
+
+/// `ProductHandler::live`'s answer over storage's shared own admission `own` (the one the feed watch alerts on).
+/// q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
+/// SEAM-13 INV-ID-09: expired, revoked or invalid is `admission: None`, and the kernel refuses the grant.
+pub(crate) fn session_live(
+    own: &crate::acceptor::OwnAdmission,
+    local: nv_stx_kernel::authority::LocalService,
+) -> crate::scc_session::AdmissionLive {
+    crate::scc_session::AdmissionLive {
+        local,
+        admission: own.admitted_now().ok(),
     }
 }
 
