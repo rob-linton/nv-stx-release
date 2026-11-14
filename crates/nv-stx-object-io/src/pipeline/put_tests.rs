@@ -178,6 +178,15 @@ mod zero_copy_tests;
 #[path = "put_defer_last_tests.rs"]
 mod defer_last_tests;
 
+// q79 C2: chunked bodies held as a chain (CHUNK_LINK link records, the final record held with the chain's tail)
+#[cfg(feature = "object-meta")]
+#[path = "put_chain_tests.rs"]
+mod chain_tests;
+
+// q79 C3: a chunked publication resumed under the same identities (skipped chunks, the Protected backstop)
+#[path = "put_resume_tests.rs"]
+mod resume_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
@@ -597,6 +606,7 @@ fn publish_req<'a>(
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -1322,6 +1332,7 @@ async fn preserve_complete_then_get_round_trip() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1565,6 +1576,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1739,6 +1751,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -1866,6 +1879,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1938,6 +1952,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1986,6 +2001,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2088,6 +2104,7 @@ fn deny_chunk_identities_that_do_not_fit() {
                 staged_event_id: Some(
                     nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap(),
                 ),
+                answered: false,
                 ..publish_req(&ctx, &put, &ready, &v)
             },
         ))
@@ -2106,6 +2123,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2132,6 +2150,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2240,6 +2259,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -2376,6 +2396,7 @@ fn an_overwrite_frees_the_old_inline_value() {
             )
             .unwrap(),
             staged_event_id: None,
+            answered: false,
             ..publish_req(&ctx, put, &ready, &v)
         };
         block_on(publish(&md, &req)).unwrap();

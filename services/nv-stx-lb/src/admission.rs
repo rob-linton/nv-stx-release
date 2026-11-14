@@ -22,6 +22,7 @@
 use std::io::Read as _;
 #[cfg(feature = "bed-file-identity")]
 use std::path::Path;
+use std::sync::Arc;
 
 use nv_stx_identity::cert::{CertificateDer, TrustAnchor, UnixTime};
 #[cfg(feature = "bed-file-identity")]
@@ -37,11 +38,11 @@ use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
+use nv_stx_identity::svcadmit;
 use nv_stx_identity::trust::{Capability, Plane, VerifiedTrustBundle};
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::AdmissionGeneration;
 use nv_stx_types::id::AdmissionId;
-#[cfg(feature = "bed-file-identity")]
 use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 #[cfg(feature = "bed-file-identity")]
@@ -158,11 +159,138 @@ pub(crate) struct Identity {
     pub(crate) clock_label: &'static str,
     /// The trust-bundle generation the lb sends and signs with, and expects of storage (the bed's 1).
     pub(crate) bundle_generation: u64,
-    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof and (S5.6-3a)
-    /// the `storage.rpc` TLS client's CertificateVerify, so it is shared.
-    pub(crate) service_key: std::sync::Arc<dyn ServiceKeyStore + Send + Sync>,
+    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof, (S5.6-3a)
+    /// the `storage.rpc` TLS client's CertificateVerify and (WP-D3-17 L2) the service-admission proof the agent relays,
+    /// so it is shared, by every refreshed identity too ([`Identity::adopt`]).
+    pub(crate) service_key: Arc<dyn ServiceKeyStore + Send + Sync>,
     /// The service certificate chain, leaf first (HELLO `service_cert_chain`).
     pub(crate) service_cert_chain: Vec<CertificateDer<'static>>,
+    /// (WP-D3-17 L2) The decision's `issued_at_ms`: with `not_after_ms`, the agent poll's period
+    /// (`svcadmit::poll_interval_ms`).
+    #[cfg_attr(
+        not(any(feature = "provider-cp-021", feature = "bed-file-identity")),
+        allow(dead_code, reason = "only the CP-021 refresh polls on it")
+    )]
+    pub(crate) issued_at_ms: u64,
+}
+
+/// What a served decision's terms are, once it verified ([`served_terms`]).
+struct ServedTerms {
+    admission_ref: AdmissionRef,
+    issued_at_ms: u64,
+    not_after_ms: u64,
+}
+
+/// WP-D3-17 L2: an agent-served decision `bytes` for this lb, checked in full at `now_ms` (the checks the provisioned
+/// file passes, then the XO's skew cap): §3.10 rule 2 under `peers` (exactly one admission member, the trust domain and
+/// cluster, audience `peers`, kind Service, production unless `dev-*`), bound to the leaf whose SPKI digest is
+/// `spki_sha256`, role Lb, node `node`, a non-zero id and generation, and a `not_after` at most
+/// `SERVICE_TTL_MAX_MS` + `SERVICE_TTL_SKEW_SLACK_MS` ahead of `now_ms`. The rule broken is the refusal.
+fn served_terms(
+    peers: &PeerTrust,
+    bytes: &[u8],
+    spki_sha256: [u8; 32],
+    node: NodeId,
+    now_ms: u64,
+) -> Result<ServedTerms, &'static str> {
+    let keys = peers.member_keys();
+    let never = |_: &[u8; 16], _: u64| false;
+    let ctx = VerifyContext {
+        trust_domain: &peers.trust_domain,
+        cluster_id: peers.cluster_id,
+        audience: PEER_AUDIENCE,
+        expected_kind: DecisionKind::Service,
+        now_ms,
+        member_keys: &keys,
+        // SEAM-13 INV-ID-17: outside a dev-* domain only a production decision
+        require_production: peers.require_production,
+        is_revoked: &never,
+        // SEAM-13 INV-ID-08: the served decision binds the lb's own leaf key, never another
+        presented_spki_sha256: Some(spki_sha256),
+    };
+    let v = verify_decision(bytes, &ctx).map_err(decision_rule)?;
+    let d = &v.decision;
+    let role = d
+        .service
+        .as_ref()
+        .and_then(|s| u16::try_from(s.role).ok())
+        .and_then(|c| ServiceRole::from_code(c).ok());
+    // SEAM-13 INV-ID-08: a decision for another role is never the lb's
+    if role != Some(ServiceRole::Lb) {
+        return Err("the decision does not admit the lb role");
+    }
+    // SEAM-13 INV-ID-44: a decision for another node is never this lb's
+    if d.common.node_id != *node.as_bytes() {
+        return Err("the decision names another node");
+    }
+    // SEAM-13 INV-ID-09: the XO's skew bound: a served decision never lives longer than the TTL cap plus the slack
+    if !svcadmit::served_not_after_ok(d.common.not_after_ms, now_ms) {
+        return Err("not_after is further ahead than the service TTL cap plus the skew slack");
+    }
+    Ok(ServedTerms {
+        admission_ref: AdmissionRef {
+            admission: AdmissionId::from_bytes(d.common.admission_id)
+                .map_err(|_| "the decision's admission id is all zero")?,
+            generation: AdmissionGeneration::new(d.common.generation)
+                .ok_or("the decision's generation is 0")?,
+            service: ServiceInstanceRef {
+                node,
+                role: ServiceRole::Lb,
+            },
+        },
+        issued_at_ms: d.common.issued_at_ms,
+        not_after_ms: d.common.not_after_ms,
+    })
+}
+
+impl Identity {
+    /// WP-D3-17 L2: this identity with the agent-served decision `bytes` in place of its own, checked in full at
+    /// `now_ms` ([`served_terms`], bound to this identity's own leaf and node). Everything else (the key, the chain, the
+    /// peer trust, the clock, the bundle generation) is this identity's. The rule broken is the refusal, and this
+    /// identity stays the lb's.
+    ///
+    /// # Errors
+    /// The rule the served decision broke.
+    #[cfg_attr(
+        not(any(feature = "provider-cp-021", feature = "bed-file-identity", test)),
+        allow(
+            dead_code,
+            reason = "a zero-plugin product build holds one session and never refreshes it"
+        )
+    )]
+    pub(crate) fn adopt(&self, bytes: &[u8], now_ms: u64) -> Result<Identity, &'static str> {
+        let leaf = self
+            .service_cert_chain
+            .first()
+            .ok_or("the identity holds no certificate")?;
+        let spki = leaf_spki_sha256(leaf.as_ref()).ok_or("the leaf certificate does not parse")?;
+        let t = served_terms(
+            &self.peers,
+            bytes,
+            spki,
+            self.admission_ref.service.node,
+            now_ms,
+        )?;
+        Ok(Identity {
+            admission_result: bytes.to_vec(),
+            admission_ref: t.admission_ref,
+            not_after_ms: t.not_after_ms,
+            issued_at_ms: t.issued_at_ms,
+            peers: self.peers.clone(),
+            clock: self.clock,
+            clock_label: self.clock_label,
+            bundle_generation: self.bundle_generation,
+            service_key: Arc::clone(&self.service_key),
+            service_cert_chain: self.service_cert_chain.clone(),
+        })
+    }
+}
+
+/// The uncompressed P-256 point of `key`'s [`SERVICE_KEY_NAME`] (the last 65 bytes of its DER SPKI, leading `0x04`).
+pub(crate) fn service_point(key: &(dyn ServiceKeyStore + Send + Sync)) -> Option<Vec<u8>> {
+    let spki = key.public_key_spki(SERVICE_KEY_NAME).ok()?;
+    let point = spki.get(spki.len().checked_sub(65)?..)?;
+    (point.first() == Some(&0x04)).then(|| point.to_vec())
 }
 
 impl core::fmt::Debug for Identity {
@@ -383,11 +511,12 @@ pub(crate) fn load(
         admission_result: decision_bytes.to_vec(),
         admission_ref,
         not_after_ms,
+        issued_at_ms: d.common.issued_at_ms,
         peers: PeerTrust::bed(&signers),
         clock: bed_clock,
         clock_label: CLOCK_SOURCE,
         bundle_generation: BED_TRUST_BUNDLE_GENERATION,
-        service_key: std::sync::Arc::new(service_key),
+        service_key: Arc::new(service_key),
         service_cert_chain: chain,
     })
 }
@@ -592,7 +721,8 @@ pub(crate) fn load_product(
         require_production: !names::is_dev_trust_domain(bundle.trust_domain()),
     };
     // the decision's not_after, for the start log: the decision just verified, verified again under the same members
-    let not_after_ms = {
+    // (WP-D3-17 L2: and its issued_at, the agent poll's period)
+    let (not_after_ms, issued_at_ms) = {
         let keys = peers.member_keys();
         let never = |_: &[u8; 16], _: u64| false;
         let ctx = VerifyContext {
@@ -607,7 +737,12 @@ pub(crate) fn load_product(
             presented_spki_sha256: leaf_spki_sha256(leaf.as_ref()),
         };
         verify_decision(si.admission_result(), &ctx)
-            .map(|v| v.decision.common.not_after_ms)
+            .map(|v| {
+                (
+                    v.decision.common.not_after_ms,
+                    v.decision.common.issued_at_ms,
+                )
+            })
             .map_err(|e| field("identity.store.admission_result", decision_rule(e)))?
     };
     tracing::info!(
@@ -621,15 +756,202 @@ pub(crate) fn load_product(
             admission_result: si.admission_result().to_vec(),
             admission_ref,
             not_after_ms,
+            issued_at_ms,
             peers,
             clock,
             clock_label,
             bundle_generation: bundle.generation(),
-            service_key: std::sync::Arc::new(keystore),
+            service_key: Arc::new(keystore),
             service_cert_chain: chain,
         },
         anchors,
         bundle.clone(),
+    ))
+}
+
+/// The largest certificate-chain PEM the product base reads (`service_identity::MAX_CHAIN_PEM`).
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
+)]
+const PRODUCT_CHAIN_CAP: u64 = service_identity::MAX_CHAIN_PEM;
+
+/// WP-D3-17 L2: the lb's product identity apart from its decision, what an agent-served decision is verified under
+/// ([`load_product_base`], then [`ProductBase::identity`]). Holds no decision, so it is never an identity by itself.
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
+)]
+pub(crate) struct ProductBase {
+    peers: PeerTrust,
+    chain: Vec<CertificateDer<'static>>,
+    keystore: Arc<dyn ServiceKeyStore + Send + Sync>,
+    bundle_generation: u64,
+    /// The node the leaf's identity URI names (§3.12).
+    node: NodeId,
+    spki_sha256: [u8; 32],
+    clock: Clock,
+    clock_label: &'static str,
+}
+
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
+)]
+impl ProductBase {
+    /// Whether the bundle's trust domain is `dev-*` (the provisioned-file fallback is allowed only there).
+    pub(crate) fn is_dev(&self) -> bool {
+        names::is_dev_trust_domain(&self.peers.trust_domain)
+    }
+
+    /// The bundle's trust domain, for the logs.
+    pub(crate) fn trust_domain(&self) -> &str {
+        &self.peers.trust_domain
+    }
+
+    /// The service key (the agent fetch signs its proof with it).
+    pub(crate) fn service_key(&self) -> Arc<dyn ServiceKeyStore + Send + Sync> {
+        Arc::clone(&self.keystore)
+    }
+
+    /// The lb's identity on the agent-served decision `bytes`, checked in full at `now_ms` ([`served_terms`]).
+    ///
+    /// # Errors
+    /// The rule the served decision broke.
+    pub(crate) fn identity(&self, bytes: &[u8], now_ms: u64) -> Result<Identity, &'static str> {
+        let t = served_terms(&self.peers, bytes, self.spki_sha256, self.node, now_ms)?;
+        Ok(Identity {
+            admission_result: bytes.to_vec(),
+            admission_ref: t.admission_ref,
+            not_after_ms: t.not_after_ms,
+            issued_at_ms: t.issued_at_ms,
+            peers: self.peers.clone(),
+            clock: self.clock,
+            clock_label: self.clock_label,
+            bundle_generation: self.bundle_generation,
+            service_key: Arc::clone(&self.keystore),
+            service_cert_chain: self.chain.clone(),
+        })
+    }
+}
+
+/// A regular file (never through a symlink) of at most `cap` bytes, refused naming `key`.
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
+)]
+fn read_store_file(
+    path: &std::path::Path,
+    cap: u64,
+    key: &'static str,
+) -> Result<Vec<u8>, LbConfigError> {
+    use std::io::Read as _;
+    let m = std::fs::symlink_metadata(path).map_err(|_| field(key, "cannot be read"))?;
+    if !m.file_type().is_file() || m.len() > cap {
+        return Err(field(key, "is not a regular file within its size bound"));
+    }
+    let mut out = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(cap.saturating_add(1)).read_to_end(&mut out))
+        .map_err(|_| field(key, "cannot be read"))?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > cap {
+        return Err(field(key, "is not a regular file within its size bound"));
+    }
+    Ok(out)
+}
+
+/// WP-D3-17 L2: the lb's product identity from `[identity.store]` at `clock`'s time, without its decision file: the
+/// steps of [`load_product`] (`service_identity::load`) up to the decision, through the same public checks: the bundle
+/// under the pinned root, the chain to its svc plane (clientAuth), the leaf's identity URI naming the bundle's trust
+/// domain and cluster and the lb role, and the key store's key the leaf's (A4). Gives the base, the svc-plane anchors
+/// and the bundle. Used only where a decision may come from the agent; [`load_product`] stays the file path.
+///
+/// # Errors
+/// The first refusal, naming its `identity.store` key.
+#[cfg_attr(
+    all(feature = "bed-file-identity", not(test)),
+    allow(dead_code, reason = "a bed start loads its identity.files")
+)]
+pub(crate) fn load_product_base(
+    store: &IdentityStore,
+    clock: Clock,
+    clock_label: &'static str,
+) -> Result<(ProductBase, Vec<TrustAnchor<'static>>, VerifiedTrustBundle), LbConfigError> {
+    const BUNDLE: &str = "identity.store.trust_bundle";
+    const CHAIN: &str = "identity.store.service_cert_chain";
+    const KEYS: &str = "identity.store.key_store";
+    let (_, now) = clock().ok_or(field("identity.store", "no trusted time"))?;
+    let bytes = read_store_file(
+        &store.trust_bundle,
+        u64::try_from(nv_stx_identity::trust::TRUST_BUNDLE_CAP).unwrap_or(u64::MAX),
+        BUNDLE,
+    )?;
+    // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root
+    let bundle = nv_stx_identity::trust::verify_trust_bundle(&bytes, &store.root_spki_sha256)
+        .map_err(|_| field(BUNDLE, "does not verify under the pinned root"))?;
+    let anchors = bundle
+        .plane_anchors(Plane::Svc)
+        .map_err(|_| field(BUNDLE, "no usable svc plane"))?;
+    let pem = read_store_file(&store.service_cert_chain, PRODUCT_CHAIN_CAP, CHAIN)?;
+    let chain = nv_stx_identity::cert::pem_certificates(&pem)
+        .map_err(|_| field(CHAIN, "holds no certificate"))?;
+    // SEAM-13 INV-ID-57: the lb's own chain reaches the bundle's svc plane
+    let leaf = nv_stx_identity::cert::verify_chain_to_bundle(
+        &chain,
+        &anchors,
+        now,
+        nv_stx_identity::cert::KeyUsage::client_auth(),
+    )
+    .map_err(|_| field(CHAIN, "does not verify to the bundle's svc plane"))?;
+    let leaf = leaf.as_ref().to_vec();
+    let uri = names::svc_uri_of(&leaf).map_err(|_| field(CHAIN, "leaf identity URI"))?;
+    if uri.trust_domain() != bundle.trust_domain()
+        || *uri.cluster().as_bytes() != bundle.cluster_id()
+        || uri.role() != ServiceRole::Lb
+    {
+        return Err(field(
+            CHAIN,
+            "leaf names another trust domain, cluster or role than the bundle and the lb",
+        ));
+    }
+    let keystore =
+        FileKeyStore::open(&store.key_store).map_err(|_| field(KEYS, "cannot be opened"))?;
+    let key_spki = keystore
+        .public_key_spki(SERVICE_KEY_NAME)
+        .map_err(|_| field(KEYS, "holds no key `service`"))?;
+    // SEAM-13 INV-ID-57: A4, the proof key, the leaf and the decision bind the same key
+    if leaf_spki(&leaf).as_deref() != Some(key_spki.as_slice()) {
+        return Err(field(
+            KEYS,
+            "is not the key of the service certificate's leaf",
+        ));
+    }
+    let spki_sha256 =
+        leaf_spki_sha256(&leaf).ok_or(field(CHAIN, "the leaf certificate does not parse"))?;
+    let peers = PeerTrust {
+        trust_domain: bundle.trust_domain().to_owned(),
+        cluster_id: bundle.cluster_id(),
+        members: bundle
+            .member_keys(Capability::AdmissionSign)
+            .iter()
+            .map(|k| (k.member_id, k.public_key.to_vec()))
+            .collect(),
+        // SEAM-13 INV-ID-17: a development decision only in a dev-* domain
+        require_production: !names::is_dev_trust_domain(bundle.trust_domain()),
+    };
+    Ok((
+        ProductBase {
+            peers,
+            chain,
+            keystore: Arc::new(keystore),
+            bundle_generation: bundle.generation(),
+            node: uri.node(),
+            spki_sha256,
+            clock,
+            clock_label,
+        },
+        anchors,
+        bundle,
     ))
 }
 

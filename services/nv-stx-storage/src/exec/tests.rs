@@ -5170,7 +5170,11 @@ mod put_admit_gate {
         }
         struct L(AtomicI32);
         impl WorkerLauncher for L {
-            fn launch(&self, _: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+            fn launch(
+                &self,
+                _: &WorkerKey,
+                _: &nv_stx_extension::supervisor::BindingConfigOffer,
+            ) -> Result<Box<dyn LiveWorker>, ExtError> {
                 Ok(Box::new(W(100 + self.0.fetch_add(1, Ordering::SeqCst))))
             }
         }
@@ -5505,6 +5509,7 @@ mod delete_spans {
             removed_event_id: None,
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
         };

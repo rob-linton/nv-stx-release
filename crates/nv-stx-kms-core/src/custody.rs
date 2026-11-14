@@ -18,7 +18,9 @@
 //!   provider supplies only the [`ProviderSession`] half, and
 //!   [`NamespaceSession::open`] binds it to the scope the KMS asked for, so a provider cannot mislabel a session.
 //! * [`ProviderOperation`] has only the variants built so far (`GenerateKek`, `GenerateKekUnderRoot`, `Wrap`,
-//!   `Unwrap`); the wrap contexts are typed (`KekWrapContext` `NXK1` 0x0301, NRK → KEK; `WorkingKeyWrapContext`
+//!   `Unwrap`, and (WP-M0-20 task 4c slice 2a) `IssuePoolDeks` and `UnwrapPoolDek`, whose KEK is lent for the call
+//!   as a [`PoolKek`]: its persistence form under the NRK and the NRK's locked slot, opened by the provider and dropped
+//!   on return; the DEK wrap is SEAM-15 `aes256-kwp-ctx-v1` with a typed `WrapContext v1`); the wrap contexts are typed (`KekWrapContext` `NXK1` 0x0301, NRK → KEK; `WorkingKeyWrapContext`
 //!   0x0302, KEK → working key), not raw context bytes. `GenerateKek` names no NRK parent; `GenerateKekUnderRoot`
 //!   (S4.14 CP-022 slice 2) is lent the NRK's locked slot for the one call and returns the KEK's persistence form. Root, working-key, pool-DEK, signing and destroy operations, `health` and the
 //!   capability fields they need arrive with their slices.
@@ -34,9 +36,11 @@ pub use nv_stx_types::id::{
 pub use nv_stx_types::scope::NamespaceScope;
 
 pub use crate::hierarchy::{
-    HierarchyError, Id16, KEY_LEN, KekWrapContext, WorkingKeyWrapContext, kwp_ctx_v1_unwrap,
+    HierarchyError, Id16, KEY_LEN, KEY_WRAP_V1_WRAPPED_LEN, KekWrapContext, WorkingKeyWrapContext,
+    key_wrap_v1_unwrap_into, key_wrap_v1_wrap, kwp_ctx_v1_unwrap, kwp_ctx_v1_unwrap_into,
     kwp_ctx_v1_wrap,
 };
+pub use nv_stx_kms_proto::wrap_context::{WrapAlg, WrapContext};
 pub use nv_stx_secret_mem::{ArenaError, SecretArena, SecretSlot};
 
 /// `wrap_alg` code of `kms-kwp-ctx-v1` in the KMS-internal registry (SEAM-22 §3.7 `KeyVersionRecord.wrap_alg`).
@@ -134,6 +138,40 @@ pub enum ProviderOperation<'a> {
         /// The wrapped bytes (not secret).
         blob: Vec<u8>,
     },
+    /// Generate `count` pool DEKs from the OS-backed generator and wrap each under the KEK with SEAM-15
+    /// `aes256-kwp-ctx-v1` and `wrap_ctx` (SEAM-22 §3.17 `IssuePoolDeks`, §3.10 "Pool batches"). The KEK is opened for
+    /// the call from its persistence form under the NRK (as [`ProviderOperation::GenerateKekUnderRoot`] made it),
+    /// read in place from the NRK's locked slot, and dropped when the call returns. Each DEK lands in a locked slot.
+    IssuePoolDeks(PoolKek<'a>, WrapContext, u16),
+    /// Unwrap one pool DEK wrapped with `aes256-kwp-ctx-v1` under the KEK, `wrap_ctx` and the wrapped bytes (SEAM-22
+    /// §3.17 `UnwrapPoolDek`, §3.10 "Remote unwrap" row 13); the KEK is opened for the call as for
+    /// [`ProviderOperation::IssuePoolDeks`], and the DEK lands in a locked slot.
+    UnwrapPoolDek(PoolKek<'a>, WrapContext, &'a [u8]),
+}
+
+/// The KEK of a pool operation, lent for one call: its `KeyRef`, the namespace's NRK (version and locked slot), the
+/// KEK's persistence form under the NRK (the version's `Software` material, not secret) and its `NXK1` 0x0301 context.
+#[derive(Debug)]
+pub struct PoolKek<'a> {
+    /// The KEK version (the pool wrapping key, SEAM-15 mode 2).
+    pub kek: KeyRef,
+    /// The namespace's NRK version (the domain record's `nrk`).
+    pub root: KeyRef,
+    /// The NRK, in the unsealed member's locked slot.
+    pub nrk: &'a SecretSlot,
+    /// `kms-kwp-ctx-v1(NRK, kek_ctx, KEK)`.
+    pub kek_blob: &'a [u8],
+    /// The context of the KEK's wrap under the NRK; it must bind `kek` and `root`'s version.
+    pub kek_ctx: KekWrapContext,
+}
+
+/// One issued pool DEK: the plaintext in a locked slot and its `aes256-kwp-ctx-v1` wrap (not secret).
+#[derive(Debug)]
+pub struct PoolDek {
+    /// The DEK.
+    pub dek: SecretSlot,
+    /// `aes256-kwp-ctx-v1(KEK, wrap_ctx, dek)`.
+    pub wrapped: [u8; KEY_WRAP_V1_WRAPPED_LEN],
 }
 
 impl ProviderOperation<'_> {
@@ -144,6 +182,9 @@ impl ProviderOperation<'_> {
             | ProviderOperation::GenerateKekUnderRoot { key, .. } => key,
             ProviderOperation::Wrap { wrapping, .. }
             | ProviderOperation::Unwrap { wrapping, .. } => wrapping,
+            ProviderOperation::IssuePoolDeks(k, ..) | ProviderOperation::UnwrapPoolDek(k, ..) => {
+                &k.kek
+            }
         }
     }
 }
@@ -178,6 +219,13 @@ pub enum ProviderResult {
         /// The secret.
         secret: SecretSlot,
     },
+    /// The pool DEKs of [`ProviderOperation::IssuePoolDeks`], in order.
+    PoolDeks {
+        /// The wrapping KEK.
+        kek: KeyRef,
+        /// The DEKs and their wraps.
+        deks: Vec<PoolDek>,
+    },
 }
 
 impl ProviderResult {
@@ -187,20 +235,29 @@ impl ProviderResult {
             ProviderResult::KekGenerated { key } | ProviderResult::KekWrapped { key, .. } => key,
             ProviderResult::Wrapped { wrapping, .. }
             | ProviderResult::Unwrapped { wrapping, .. } => wrapping,
+            ProviderResult::PoolDeks { kek, .. } => kek,
         }
     }
 
-    const fn answers(&self, op: OpKind) -> bool {
-        matches!(
-            (self, op),
-            (ProviderResult::KekGenerated { .. }, OpKind::GenerateKek)
-                | (
-                    ProviderResult::KekWrapped { .. },
-                    OpKind::GenerateKekUnderRoot
-                )
-                | (ProviderResult::Wrapped { .. }, OpKind::Wrap)
-                | (ProviderResult::Unwrapped { .. }, OpKind::Unwrap)
-        )
+    fn answers(&self, op: OpKind) -> bool {
+        match (self, op) {
+            (ProviderResult::PoolDeks { deks, .. }, OpKind::IssuePoolDeks(count)) => {
+                deks.len() == usize::from(count)
+            }
+            (ProviderResult::Unwrapped { secret, .. }, OpKind::UnwrapPoolDek) => {
+                secret.expose(<[u8]>::len) == Some(KEY_LEN)
+            }
+            _ => matches!(
+                (self, op),
+                (ProviderResult::KekGenerated { .. }, OpKind::GenerateKek)
+                    | (
+                        ProviderResult::KekWrapped { .. },
+                        OpKind::GenerateKekUnderRoot
+                    )
+                    | (ProviderResult::Wrapped { .. }, OpKind::Wrap)
+                    | (ProviderResult::Unwrapped { .. }, OpKind::Unwrap)
+            ),
+        }
     }
 }
 
@@ -210,6 +267,8 @@ enum OpKind {
     GenerateKekUnderRoot,
     Wrap,
     Unwrap,
+    IssuePoolDeks(u16),
+    UnwrapPoolDek,
 }
 
 /// Custody errors. None carries key material, context bytes or credentials. [`CustodyError::key_status`] gives the
@@ -404,6 +463,8 @@ impl NamespaceSession {
             ProviderOperation::GenerateKekUnderRoot { .. } => OpKind::GenerateKekUnderRoot,
             ProviderOperation::Wrap { .. } => OpKind::Wrap,
             ProviderOperation::Unwrap { .. } => OpKind::Unwrap,
+            ProviderOperation::IssuePoolDeks(_, _, count) => OpKind::IssuePoolDeks(count),
+            ProviderOperation::UnwrapPoolDek(..) => OpKind::UnwrapPoolDek,
         };
         let result = self.inner.perform(&CustodyCall(()), op)?;
         // SEAM-22 INV-KMS-17: and again on the completion; a result for another key or namespace never leaves.
@@ -432,6 +493,42 @@ fn check_operation(scope: &NamespaceScope, op: &ProviderOperation<'_>) -> Result
         }
         ProviderOperation::Wrap { wrapping, ctx, .. }
         | ProviderOperation::Unwrap { wrapping, ctx, .. } => context_binds(scope, wrapping, ctx),
+        ProviderOperation::IssuePoolDeks(k, wrap_ctx, count) => {
+            if *count == 0 || *count > MAX_POOL_DEKS {
+                return Err(CustodyError::BadSecretLength);
+            }
+            pool_binds(scope, k, wrap_ctx)
+        }
+        ProviderOperation::UnwrapPoolDek(k, wrap_ctx, _) => pool_binds(scope, k, wrap_ctx),
+    }
+}
+
+/// The most DEKs one [`ProviderOperation::IssuePoolDeks`] makes (SEAM-15 §3.13 `IssueDekBatch`, count ≤ 256).
+pub const MAX_POOL_DEKS: u16 = 256;
+
+/// A pool operation's KEK context binds the KEK and NRK ([`kek_context_binds`]), and its `WrapContext v1` binds the
+/// KEK: the session's namespace, the KEK's security domain, purpose, key ID and version, and the
+/// `aes256-kwp-ctx-v1` construction (SEAM-15 INV-KEY-14, INV-KEY-38: a pool DEK is wrapped only under its own
+/// namespace's KEK).
+fn pool_binds(
+    scope: &NamespaceScope,
+    k: &PoolKek<'_>,
+    wrap_ctx: &WrapContext,
+) -> Result<(), CustodyError> {
+    kek_context_binds(scope, &k.kek, &k.root, &k.kek_ctx)?;
+    if wrap_ctx.scope() != scope {
+        return Err(CustodyError::NamespaceMismatch);
+    }
+    let domain = k.kek.domain();
+    let binds = wrap_ctx.security_domain() == domain.security_domain()
+        && wrap_ctx.purpose() == domain.purpose()
+        && wrap_ctx.key_id() == *k.kek.key_id()
+        && wrap_ctx.key_version() == k.kek.version()
+        && wrap_ctx.wrap_alg() == WrapAlg::Aes256KwpCtxV1;
+    if binds {
+        Ok(())
+    } else {
+        Err(CustodyError::ContextMismatch)
     }
 }
 
@@ -588,7 +685,7 @@ mod tests {
                     wrapping: self.answer,
                     blob: vec![0; 40],
                 },
-                ProviderOperation::Unwrap { .. } => {
+                ProviderOperation::Unwrap { .. } | ProviderOperation::UnwrapPoolDek(..) => {
                     let mut secret = self.arena.alloc()?;
                     secret.fill(|b| b.fill(0x5a)).ok_or(CustodyError::Crypto)?;
                     ProviderResult::Unwrapped {
@@ -596,6 +693,10 @@ mod tests {
                         secret,
                     }
                 }
+                ProviderOperation::IssuePoolDeks(..) => ProviderResult::PoolDeks {
+                    kek: self.answer,
+                    deks: Vec::new(),
+                },
             })
         }
     }
@@ -697,6 +798,104 @@ mod tests {
         let mut s = NamespaceSession::open(&p, &a, &ProviderCredentialRef::None).unwrap();
         let r = s.execute(ProviderOperation::GenerateKek { key: key(a, 1) });
         assert!(matches!(r, Ok(ProviderResult::KekGenerated { key: k }) if k == key(a, 1)));
+    }
+
+    fn wrap_ctx_for(k: &KeyRef, version: u64) -> WrapContext {
+        WrapContext::new(nv_stx_kms_proto::wrap_context::WrapContextFields {
+            scope: *k.domain().scope(),
+            bep: nv_stx_types::id::BucketEncryptionProfileId::from_bytes(id16(0xbe)).unwrap(),
+            security_domain: k.domain().security_domain(),
+            purpose: k.domain().purpose(),
+            key_version: KeyVersion::new(version).unwrap(),
+            key_id: *k.key_id(),
+            suite_code: 0x0202,
+            suite_version: 1,
+            wrap_alg: WrapAlg::Aes256KwpCtxV1,
+        })
+        .unwrap()
+    }
+
+    fn pool_kek<'a>(k: &KeyRef, nrk: &'a SecretSlot) -> PoolKek<'a> {
+        let root = KeyRef::new(
+            *k.authority(),
+            *k.domain(),
+            KeyId::from_bytes(id16(0x77)).unwrap(),
+            KeyVersion::new(1).unwrap(),
+        );
+        PoolKek {
+            kek: *k,
+            root,
+            nrk,
+            kek_blob: &[0; 40],
+            kek_ctx: kek_wrap_context(k, &root),
+        }
+    }
+
+    /// SEAM-15 INV-KEY-38, SEAM-22 INV-KMS-17: a pool operation is checked before the provider sees it. DENY: a KEK of
+    /// namespace B on A's session; A's KEK with a `WrapContext v1` naming B's namespace, another key version or the
+    /// GCM construction; a batch of 0 or more than 256. DENY after the call: a provider answering a batch of 3 with
+    /// another number of DEKs. ALLOW: the bound unwrap reaches the provider and returns its locked slot.
+    #[test]
+    fn pool_operations_bind_namespace_kek_and_wrap_context() {
+        let (a, b) = (scope(1), scope(2));
+        let arena = SecretArena::new(4096, KEY_LEN).unwrap();
+        let nrk = arena.alloc().unwrap();
+        let p = provider(key(a, 1));
+        let mut s = NamespaceSession::open(&p, &a, &ProviderCredentialRef::None).unwrap();
+        let err = |r: Result<ProviderResult, CustodyError>| r.map(|_| ()).unwrap_err();
+        let w = [0u8; 40];
+
+        let kb = key(b, 1);
+        let r = s.execute(ProviderOperation::UnwrapPoolDek(
+            pool_kek(&kb, &nrk),
+            wrap_ctx_for(&kb, 1),
+            &w,
+        ));
+        assert_eq!(err(r), CustodyError::NamespaceMismatch);
+        let ka = key(a, 1);
+        let r = s.execute(ProviderOperation::UnwrapPoolDek(
+            pool_kek(&ka, &nrk),
+            wrap_ctx_for(&key(b, 1), 1),
+            &w,
+        ));
+        assert_eq!(err(r), CustodyError::NamespaceMismatch);
+        let r = s.execute(ProviderOperation::UnwrapPoolDek(
+            pool_kek(&ka, &nrk),
+            wrap_ctx_for(&ka, 2),
+            &w,
+        ));
+        assert_eq!(err(r), CustodyError::ContextMismatch);
+        let mut gcm = wrap_ctx_for(&ka, 1).to_bytes();
+        gcm[101] = 0x02;
+        let gcm = WrapContext::from_bytes(&gcm).unwrap();
+        let r = s.execute(ProviderOperation::IssuePoolDeks(
+            pool_kek(&ka, &nrk),
+            gcm,
+            1,
+        ));
+        assert_eq!(err(r), CustodyError::ContextMismatch);
+        for count in [0, MAX_POOL_DEKS + 1] {
+            let r = s.execute(ProviderOperation::IssuePoolDeks(
+                pool_kek(&ka, &nrk),
+                wrap_ctx_for(&ka, 1),
+                count,
+            ));
+            assert_eq!(err(r), CustodyError::BadSecretLength, "count {count}");
+        }
+        // the stub answers every batch with no DEK: refused after the call
+        let r = s.execute(ProviderOperation::IssuePoolDeks(
+            pool_kek(&ka, &nrk),
+            wrap_ctx_for(&ka, 1),
+            3,
+        ));
+        assert_eq!(err(r), CustodyError::ResultMismatch);
+
+        let r = s.execute(ProviderOperation::UnwrapPoolDek(
+            pool_kek(&ka, &nrk),
+            wrap_ctx_for(&ka, 1),
+            &w,
+        ));
+        assert!(matches!(r, Ok(ProviderResult::Unwrapped { wrapping, .. }) if wrapping == ka));
     }
 
     #[test]

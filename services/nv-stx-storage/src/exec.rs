@@ -200,6 +200,9 @@ pub(crate) mod source;
 // PILOT (XO item 2): one runtime worker kept awake while a PUT is in flight
 #[cfg(feature = "data-path")]
 pub(crate) mod warm;
+// S6.27 (operator decision q116): one malloc_trim(0) after each idle period of the exec server (`idle_trim_after_s`)
+#[cfg(feature = "data-path")]
+pub(crate) mod idle_trim;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
 // session tests (`meta_host/tests.rs`) borrow its GET envelope
 #[cfg(test)]

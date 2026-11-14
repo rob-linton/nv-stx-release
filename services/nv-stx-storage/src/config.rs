@@ -153,6 +153,15 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "put_zero_copy_default")]
     put_zero_copy: bool,
+    /// S6.27 ([`IDLE_TRIM_AFTER_S_KEY`]; operator decision q116, 13 November 2026, "idle malloc_trim"): once storage
+    /// has served no request for this many seconds, it calls `malloc_trim(0)` once, so glibc returns the free arena
+    /// memory a PUT burst left behind (`exec::idle_trim`); the next request re-arms it. Absent:
+    /// [`DEFAULT_IDLE_TRIM_AFTER_S`], 60 s (operator ruling q118, 13 November 2026: on by default, with a longer wait
+    /// than the A/B's 10 s); 0 is off; at most [`MAX_IDLE_TRIM_AFTER_S`]. Only a `data-path` build accepts it (every
+    /// other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default = "idle_trim_after_s_default")]
+    idle_trim_after_s: u32,
     /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
     /// `dontneed` or `direct` (absent: CP-014's default, `buffered`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
@@ -197,6 +206,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_multi_record_default")]
     object_meta_one_sync_multi_record: bool,
+    /// q79 C4 ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]): a PutObject of more than 16 records, and since C8b an UploadPart,
+    /// is answered one-sync as a chain (link records, OBJECT_META v6). ON when absent since C10 (design note 2: the
+    /// replay reads v6 carriers since C5, chained parts since C8b, and a multi-node Complete is admitted only under the
+    /// cross-node barrier); `false` turns it off. Without multi-record one-sync it does nothing.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "object_meta_one_sync_chained_default")]
+    object_meta_one_sync_chained: bool,
     /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
@@ -228,19 +244,19 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     billing: BillingValues,
-    /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
-    /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
-    /// 503 (SEAM-14 INV-AUZ-62).
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
+    /// the META host's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search
+    /// in a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
-/// source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide its broker search.
-/// The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a stand-in for SEAM-16 package
-/// admission, which replaces both.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+/// source and the signed metadata catalog spell a namespace's `authz_selection`) that a namespace must select for
+/// CP-018 to decide its broker search. The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a
+/// stand-in for SEAM-16 package admission, which replaces both.
+#[cfg(feature = "provider-cp-018")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthzValues {
@@ -248,12 +264,12 @@ struct AuthzValues {
 }
 
 /// The key path of the CP-018 release the broker admits.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 pub(crate) const CP018_PROVIDER_KEY: &str = "authz.cp018_provider";
 
 /// The `ProviderRef` spelled by `s`: 128 lowercase hex digits that decode as exactly one DM-CBE `ProviderRef` (whose
 /// decoder refuses an all-zero ID). Anything else is `None`.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     use nv_stx_types::canon::{Cbe as _, Reader};
     let b = s.as_bytes();
@@ -301,6 +317,12 @@ fn object_meta_one_sync_default() -> bool {
 /// `false`.
 #[cfg(feature = "data-path")]
 fn object_meta_one_sync_multi_record_default() -> bool {
+    true
+}
+
+/// q79 C10 (design note 2): chained one-sync is on unless the values say `false`.
+#[cfg(feature = "data-path")]
+fn object_meta_one_sync_chained_default() -> bool {
     true
 }
 
@@ -357,6 +379,24 @@ pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 /// S6.27: the key of the PUT copy-cut (on by default in x86_64 builds, off on aarch64 until measured there).
 #[cfg(feature = "data-path")]
 pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
+
+/// S6.27 (operator decision q116): the key of the idle trim, the idle seconds after which storage calls
+/// `malloc_trim(0)` once; 0 is off, absent is [`DEFAULT_IDLE_TRIM_AFTER_S`].
+#[cfg(feature = "data-path")]
+pub(crate) const IDLE_TRIM_AFTER_S_KEY: &str = "idle_trim_after_s";
+
+/// The idle trim's wait when the key is absent: 60 s, on (operator ruling q118, 13 November 2026).
+#[cfg(feature = "data-path")]
+pub(crate) const DEFAULT_IDLE_TRIM_AFTER_S: u32 = 60;
+
+#[cfg(feature = "data-path")]
+fn idle_trim_after_s_default() -> u32 {
+    DEFAULT_IDLE_TRIM_AFTER_S
+}
+
+/// The largest idle wait the key accepts: one hour. A larger value is refused at load, never clamped.
+#[cfg(feature = "data-path")]
+pub(crate) const MAX_IDLE_TRIM_AFTER_S: u32 = 3_600;
 
 /// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `buffered` when absent).
 #[cfg(feature = "data-path")]
@@ -422,6 +462,10 @@ pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_pu
 /// The key of q79's multi-record one-sync (a body of 2..=16 records): on unless the values say `false` (slice 4).
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY: &str = "object_meta_one_sync_multi_record";
+
+/// The key of q79's chained one-sync (a body of more than 16 records): on unless the values say `false` (C10).
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_ONE_SYNC_CHAINED_KEY: &str = "object_meta_one_sync_chained";
 
 /// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
 /// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
@@ -1572,6 +1616,10 @@ pub(crate) struct StorageConfig {
     /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); on by default in x86_64 builds, off on aarch64.
     #[cfg(feature = "data-path")]
     pub(crate) put_zero_copy: bool,
+    /// S6.27 (q116, q118): the idle trim's wait in seconds ([`IDLE_TRIM_AFTER_S_KEY`]), 0 to 3600; 0 is off, 60 the
+    /// default.
+    #[cfg(feature = "data-path")]
+    pub(crate) idle_trim_after_s: u32,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
     /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); buffered reads, write advice on, 1 MiB,
     /// direct writes of large records by default (Rob, 13 November 2026).
@@ -1583,6 +1631,9 @@ pub(crate) struct StorageConfig {
     /// q79's multi-record one-sync ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]); on by default (slice 4).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync_multi_record: bool,
+    /// q79's chained one-sync ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]); off by default (C4).
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_one_sync_chained: bool,
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
@@ -1598,7 +1649,7 @@ pub(crate) struct StorageConfig {
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
     /// names none and every output is refused.
@@ -2097,8 +2148,8 @@ fn parse_inner(
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
     }
-    // S4.2: refused at start when it does not spell one ProviderRef, never read as "no provider"
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match &v.authz {
         None => None,
         Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
@@ -2118,6 +2169,11 @@ fn parse_inner(
     // S4.12 slice 2: the provider library, only beside `ec_layout` (with the key off it is never named, so never loaded)
     #[cfg(feature = "data-path")]
     let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
+    // S6.27 (q116): refused above one hour at start, never clamped silently
+    #[cfg(feature = "data-path")]
+    if v.idle_trim_after_s > MAX_IDLE_TRIM_AFTER_S {
+        return Err(field(IDLE_TRIM_AFTER_S_KEY, "0 (off) to 3600 seconds"));
+    }
     let placement = v.placement.validate().map_err(placement_refused)?;
     let (rpc_tcp, compat_profile) = rpc_tcp(v.net.as_ref(), v.transport.as_ref())?;
     Ok(StorageConfig {
@@ -2176,6 +2232,8 @@ fn parse_inner(
         #[cfg(feature = "data-path")]
         put_zero_copy: v.put_zero_copy,
         #[cfg(feature = "data-path")]
+        idle_trim_after_s: v.idle_trim_after_s,
+        #[cfg(feature = "data-path")]
         data_io: data_io(
             v.data_read_mode.as_deref(),
             v.data_write_dontneed,
@@ -2188,6 +2246,8 @@ fn parse_inner(
         #[cfg(feature = "data-path")]
         object_meta_one_sync_multi_record: v.object_meta_one_sync_multi_record,
         #[cfg(feature = "data-path")]
+        object_meta_one_sync_chained: v.object_meta_one_sync_chained,
+        #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "data-path")]
         ec_provider,
@@ -2195,7 +2255,7 @@ fn parse_inner(
         kms: kms_config(v.kms.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
-        #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+        #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
