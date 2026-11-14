@@ -451,6 +451,27 @@ pub(crate) async fn guards_current_in<P: PolicySnapshot, G: GuardStandIns>(
     Ok(read_guard_set(raw, stand_ins, scope, guards, None).await? == GuardsRead::Current)
 }
 
+/// (S3.5 key-on item 7) The keys [`read_guard_set`] reads in its first round for `keys` under `scope`, all known
+/// before any read: NsPolicy stripe 0, then each guard's first keys (the shared [`guard_first_keys`] mapping). The
+/// publication's `Guard::PolicyGuards` locks exactly these in its lock request (key-on M2, SEAM-03 OD-MD-06).
+///
+/// # Errors
+/// The key codec's, for stripe 0's key.
+pub(crate) fn guard_set_first_keys(
+    scope: &NamespaceScope,
+    keys: &[PolicyGuardKey],
+) -> Result<Vec<Vec<u8>>, MdError> {
+    let mut first = vec![
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(scope)?,
+    ];
+    first.extend(guard_first_keys(scope, keys));
+    Ok(first)
+}
+
 /// (S3.5 key-on item 7) How `guards` reads in `raw`, in the same two batch rounds `ResolveRead` primes (each guard's
 /// first keys, then its second), with NsPolicy stripe 0 read first and the pairs compared by the one shared
 /// [`compare_guards`]. Shared by storage's exec re-read ([`guards_current_in`]) and CP-019's publication
@@ -474,9 +495,8 @@ pub(crate) async fn read_guard_set<P: PolicySnapshot, G: GuardStandIns>(
         stripe: 0,
     };
     let mut snap = Prefetch::new(raw);
-    let mut first = vec![ns0.clone().encode_in(scope)?];
-    first.extend(guard_first_keys(scope, &keys));
-    snap.prime(first, MIXED_VALUE_MAX).await?;
+    snap.prime(guard_set_first_keys(scope, &keys)?, MIXED_VALUE_MAX)
+        .await?;
     let second = guard_second_keys(&mut snap, scope, &keys).await;
     snap.prime(second, MIXED_VALUE_MAX).await?;
     let stripe0 = stripe_generation(&mut snap, scope, ns0)

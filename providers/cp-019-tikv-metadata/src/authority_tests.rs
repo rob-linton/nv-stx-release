@@ -1717,3 +1717,102 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
     // the broker implements md.lineage: it is a known capability, so a derived version is never refused as unknown
     assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
 }
+
+/// (S3.5 key-on M2, SEAM-03 OD-MD-06) A `Guard::PolicyGuards` declared before the lock request puts its keys in that
+/// request after the first key (and after the NoWriterLock key) and before the outbox partition head, which stays last;
+/// held keys are never locked again; one declared after the request is checked at once and adds no key. The oracle for
+/// the guard keys is each record's own typed key builder, not the shared mapping the guard uses.
+#[test]
+fn policy_guard_keys_lock_after_the_first_key_and_before_the_outbox_head() {
+    use nv_stx_metadata::authority::{
+        OutboxPartitionHeadKey, PolicyStripeKey, PrincipalMirrorKey, StripeScope,
+    };
+    use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+    let s = scope(1, 1);
+    let ns = NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([1; 16]).unwrap(),
+    };
+    let photos = BucketId::from_bytes([0x30; 16]).unwrap();
+    let owner = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let object = ObjectKey::from_wire_bytes(b"out/1").unwrap();
+    let head = ObjectHeadKey {
+        bucket: photos,
+        key: object.clone(),
+    }
+    .encode(&s)
+    .unwrap();
+    let version = ObjectVersionKey {
+        bucket: photos,
+        key: object.clone(),
+        generation: generation(9),
+    }
+    .encode(&s)
+    .unwrap();
+    let outbox = OutboxPartitionHeadKey { partition: 3 }.encode(&s).unwrap();
+    let lock = WriterLockKey {
+        bucket: photos,
+        key: object,
+    }
+    .encode(&s)
+    .unwrap();
+    let g = |n| core::num::NonZeroU64::new(n).unwrap();
+    let set = PolicyGuardSet::new(vec![
+        (PolicyGuardKey::NsPolicy { stripe: 0 }, g(4)),
+        (PolicyGuardKey::BucketPolicy { bucket: photos }, g(7)),
+        (PolicyGuardKey::PrincipalMirror { principal: owner }, g(9)),
+    ])
+    .unwrap();
+    let guarded: Vec<Vec<u8>> = vec![
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode(&s)
+        .unwrap(),
+        PolicyStripeKey {
+            scope: StripeScope::Bucket(photos),
+            stripe: 0,
+        }
+        .encode(&s)
+        .unwrap(),
+        PrincipalMirrorKey { principal: owner }.encode(&s).unwrap(),
+    ];
+    let mut d = crate::lb_adapter::policy_guards::Deferred::default();
+    assert!(d.declare(&ns, set.clone(), [0; 16]).unwrap().is_none());
+    assert_eq!(d.keys(), guarded.as_slice());
+    let none = std::collections::HashMap::new();
+    let order = ahead_order(
+        vec![head.clone(), version.clone(), outbox.clone()],
+        core::slice::from_ref(&lock),
+        d.keys(),
+        &none,
+    );
+    let at = |k: &Vec<u8>| order.iter().position(|o| o == k).unwrap();
+    assert_eq!(at(&head), 0, "the head stays first: {order:?}");
+    assert_eq!(at(&outbox), order.len() - 1, "the outbox head stays last");
+    for k in &guarded {
+        assert!(at(&lock) < at(k) && at(k) < at(&version) && at(k) < at(&outbox));
+    }
+    // the guard keys follow the NoWriterLock key, in declaration order
+    let lock_at = at(&lock);
+    assert_eq!(
+        order[lock_at + 1..lock_at + 1 + guarded.len()],
+        guarded[..],
+        "{order:?}"
+    );
+    // held keys are never locked again
+    let held: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> =
+        guarded.iter().map(|k| (k.clone(), None)).collect();
+    let again = ahead_order(vec![head.clone(), outbox.clone()], &[], d.keys(), &held);
+    assert!(guarded.iter().all(|k| !again.contains(k)), "{again:?}");
+    // declared after the lock request: returned to be checked now, with no key added
+    d.mark_taken();
+    assert!(d.declare(&ns, set, [0; 16]).unwrap().is_some());
+    assert_eq!(d.keys(), guarded.as_slice());
+    assert_eq!(
+        d.take_sets().len(),
+        1,
+        "only the guard declared before is left for apply"
+    );
+}

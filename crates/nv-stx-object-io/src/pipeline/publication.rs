@@ -266,8 +266,9 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
 
     /// (S3.5 key-on item 7; SEAM-05 G2, SEAM-14 INV-AUZ-28) The policy guards the output's lineage decision was made
     /// on, with their SEAM-14 §3.12 digest: when `Some`, every attempt declares SEAM-03 `Guard::PolicyGuards` for them
-    /// after the job and grant rows are admitted and before the first write, so a guard that moved since the decision
-    /// refuses the publication with nothing written. `None` (the default) declares none. Built once by the caller; no
+    /// beside the writer guard, before its lock request (key-on M2: the guard keys are locked in that request, ahead
+    /// of the outbox partition head), and the store checks them before the commit, so a guard that moved since the
+    /// decision refuses the publication with nothing written. `None` (the default) declares none. Built once by the caller; no
     /// I/O (SEAM-05 INV-IO-05).
     fn policy_guards(&self) -> Option<(nv_stx_types::PolicyGuardSet, [u8; 16])> {
         None
@@ -1895,6 +1896,17 @@ async fn attempt<T: GuardedTxn + Send>(
         },
     };
     txn.guard(writer_guard).await?;
+    // SEAM-14 INV-AUZ-28: (S3.5 key-on item 7) the lineage decision's guard set is re-checked inside this transaction,
+    // before the first write and before the commit; a refusal ends the publication with nothing written
+    // SEAM-03 OD-MD-06: (key-on M2, the SEAM-03 co-owner's #2342 M2) declared beside the writer guard, before the lock
+    // request, so its keys join that request ahead of the outbox partition head, which stays last
+    if let Some((set, expected_digest)) = req.job.and_then(|j| j.policy_guards()) {
+        txn.guard(Guard::PolicyGuards {
+            set,
+            expected_digest,
+        })
+        .await?;
+    }
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
     let bucket_key = BucketRecordKey {
         bucket: head_key.bucket,
@@ -1971,15 +1983,6 @@ async fn attempt<T: GuardedTxn + Send>(
                 req.put.generation,
             )
             .map_err(gate_refused)?;
-        // SEAM-14 INV-AUZ-28: (S3.5 key-on item 7) the lineage decision's guard set is re-checked inside this
-        // transaction, before the first write; a refusal ends the publication with nothing written
-        if let Some((set, expected_digest)) = job.policy_guards() {
-            txn.guard(Guard::PolicyGuards {
-                set,
-                expected_digest,
-            })
-            .await?;
-        }
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
     }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;

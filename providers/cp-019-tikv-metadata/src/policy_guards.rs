@@ -29,7 +29,7 @@ use nv_stx_errors::{NvStxError, auz, err};
 use nv_stx_metadata::authority::MdError;
 use nv_stx_types::{NamespaceScope, PolicyGuardKey, PolicyGuardSet};
 
-use super::exec_reads::read_guard_set;
+use super::exec_reads::{guard_set_first_keys, read_guard_set};
 use super::{GuardsRead, NoStandIns, PolicySnapshot};
 
 /// The kind a commit does not re-check, as a log label; `None` for the three it does.
@@ -57,19 +57,7 @@ pub(crate) async fn check_policy_guards<P: PolicySnapshot>(
     set: &PolicyGuardSet,
     expected_digest: [u8; 16],
 ) -> Result<(), MdError> {
-    if set.is_empty() {
-        tracing::error!("cp-019: a PolicyGuards guard holds no pair; refused, nothing committed");
-        return Err(NvStxError::builder(err::ERR_INTERNAL).build());
-    }
-    // SEAM-03 INV-MD-16: fail closed on the whole set, never committing on the pairs that could be read
-    if let Some(kind) = set.pairs().find_map(|(k, _)| unsupported_kind(k)) {
-        tracing::warn!(
-            kind,
-            code = "ERR_FEATURE_DISABLED",
-            "cp-019: a PolicyGuards guard names a kind the commit does not re-check; refused, nothing committed"
-        );
-        return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
-    }
+    admit_set(set)?;
     let mut as_read: Vec<(PolicyGuardKey, NonZeroU64)> = Vec::with_capacity(set.len());
     match read_guard_set(snap, &NoStandIns, scope, set, Some(&mut as_read)).await? {
         GuardsRead::Current => {}
@@ -102,6 +90,87 @@ pub(crate) async fn check_policy_guards<P: PolicySnapshot>(
         return Err(NvStxError::builder(err::ERR_INTERNAL).build());
     }
     Ok(())
+}
+
+/// The checks of `set` that need no read: an empty set, and a set naming a kind the commit does not re-check (refused
+/// whole, before any key of it is read or locked).
+///
+/// # Errors
+/// `ERR_INTERNAL` for an empty set; `ERR_FEATURE_DISABLED` for a kind the commit does not re-check.
+pub(crate) fn admit_set(set: &PolicyGuardSet) -> Result<(), MdError> {
+    if set.is_empty() {
+        tracing::error!("cp-019: a PolicyGuards guard holds no pair; refused, nothing committed");
+        return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+    }
+    // SEAM-03 INV-MD-16: fail closed on the whole set, never committing on the pairs that could be read
+    if let Some(kind) = set.pairs().find_map(|(k, _)| unsupported_kind(k)) {
+        tracing::warn!(
+            kind,
+            code = "ERR_FEATURE_DISABLED",
+            "cp-019: a PolicyGuards guard names a kind the commit does not re-check; refused, nothing committed"
+        );
+        return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
+    }
+    Ok(())
+}
+
+/// (S3.5 key-on M2, the SEAM-03 co-owner's #2342 M2) The `Guard::PolicyGuards` a transaction declared before its lock
+/// request, as `Guard::NoWriterLock` is declared (D37 cut 4). Their keys ([`guard_set_first_keys`]: every key
+/// [`check_policy_guards`] reads for the three kinds it admits) join that request right after its first key, so they
+/// are locked before the outbox partition head, which stays last (SEAM-03 OD-MD-06). The sets are checked in `apply`,
+/// from the values that request locked, before the commit request. A guard declared once the lock request was sent is
+/// checked when declared, as before.
+#[derive(Debug, Default)]
+pub(crate) struct Deferred {
+    /// A lock request with a first key was sent: a guard declared now is checked at once.
+    taken: bool,
+    /// The keys the declared sets read, distinct, in declaration order.
+    keys: Vec<Vec<u8>>,
+    /// The declared sets with their digests, checked in `apply`.
+    sets: Vec<(PolicyGuardSet, [u8; 16])>,
+}
+
+impl Deferred {
+    /// Declares `set` for `scope`: refused whole before any read ([`admit_set`]); before the lock request its keys are
+    /// recorded and `None` is returned (checked in `apply`); after it, the set is returned for the caller to check now.
+    ///
+    /// # Errors
+    /// As [`admit_set`]; the key codec's.
+    pub(crate) fn declare(
+        &mut self,
+        scope: &NamespaceScope,
+        set: PolicyGuardSet,
+        expected_digest: [u8; 16],
+    ) -> Result<Option<(PolicyGuardSet, [u8; 16])>, MdError> {
+        admit_set(&set)?;
+        if self.taken {
+            return Ok(Some((set, expected_digest)));
+        }
+        let kinds: Vec<PolicyGuardKey> = set.pairs().map(|(k, _)| k.clone()).collect();
+        // SEAM-03 INV-MD-02: built under the transaction's own namespace by the shared mapping, never from the set
+        for k in guard_set_first_keys(scope, &kinds)? {
+            if !self.keys.contains(&k) {
+                self.keys.push(k);
+            }
+        }
+        self.sets.push((set, expected_digest));
+        Ok(None)
+    }
+
+    /// The keys that join the next lock request after its first key.
+    pub(crate) fn keys(&self) -> &[Vec<u8>] {
+        &self.keys
+    }
+
+    /// A lock request with a first key was sent (its keys included these).
+    pub(crate) fn mark_taken(&mut self) {
+        self.taken = true;
+    }
+
+    /// The declared sets, for `apply` to check (once).
+    pub(crate) fn take_sets(&mut self) -> Vec<(PolicyGuardSet, [u8; 16])> {
+        core::mem::take(&mut self.sets)
+    }
 }
 
 #[cfg(test)]

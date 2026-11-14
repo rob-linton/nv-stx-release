@@ -26,7 +26,7 @@ use nv_stx_types::id::{BucketId, CredentialId, NamespaceId, PrincipalId, TenantI
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::{Cbe as _, FolderPrefix, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
 
-use super::check_policy_guards;
+use super::{Deferred, check_policy_guards};
 use crate::lb_adapter::PolicySnapshot;
 use crate::record_value::encode_owned;
 
@@ -450,4 +450,115 @@ fn the_accepted_kinds_are_policy_stripe_point_gets_the_object_io_gate_admits() {
         FAMILY_POLICY_STRIPE,
         FamilyOp::Get
     ));
+}
+
+/// (key-on M2) The transaction's held-key cache after its lock request: exactly the keys [`Deferred`] joined to it,
+/// with the values the store held when that request ran (`None`: absent), as CP-019's `read_raw` answers a held key.
+/// A read of any other key would be a request of its own after the outbox head: it panics.
+struct Held(std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>);
+
+impl PolicySnapshot for Held {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        match self.0.get(&key) {
+            Some(v) => Ok(v.clone()),
+            None => panic!("a guard read outside the lock request: {key:?}"),
+        }
+    }
+
+    async fn scan(
+        &mut self,
+        _: Vec<u8>,
+        _: Vec<u8>,
+        _: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        panic!("the guard check never reads a range")
+    }
+}
+
+/// `pairs` declared on a fresh [`Deferred`] before the lock request, the request run on `store`, then `apply`'s check
+/// of every declared set from the values it locked; the code of a refusal.
+fn declared_then_checked(store: &Mem, pairs: Vec<(PolicyGuardKey, u64)>) -> Result<(), ErrorCode> {
+    let mut d = Deferred::default();
+    let s = set(pairs);
+    let digest = oracle_digest(&s);
+    assert!(d.declare(&ns(NS_A), s, digest).unwrap().is_none());
+    let mut held = Held(
+        d.keys()
+            .iter()
+            .map(|k| (k.clone(), store.map.get(k).cloned()))
+            .collect(),
+    );
+    for (s, digest) in d.take_sets() {
+        run(check_policy_guards(&mut held, &ns(NS_A), &s, digest)).map_err(|e| e.code())?;
+    }
+    Ok(())
+}
+
+/// (key-on M2) Declared before the lock request, the owner-read set is checked from the values that request locked,
+/// with no read of its own: ALLOW at the stored generations, DENY (`AUZ_POLICY_CHANGED`) when the batch-locked value of
+/// each kind moved since the decision (a revoke committed before the lock request).
+#[test]
+fn a_guard_declared_before_the_lock_request_is_checked_from_the_batch_locked_values() {
+    let all = || vec![ns0(4), photos(7), owner(9)];
+    assert_eq!(declared_then_checked(&seeded(), all()), Ok(()));
+    let moved = Err(auz::AUZ_POLICY_CHANGED);
+    let mut m = seeded();
+    m.stripes(ns(NS_A), StripeScope::Bucket(bucket(PHOTOS)), 8);
+    assert_eq!(declared_then_checked(&m, all()), moved, "bucket");
+    let mut m = seeded();
+    m.mirror(ns(NS_A), OWNER, 10);
+    assert_eq!(declared_then_checked(&m, all()), moved, "mirror");
+    let mut m = seeded();
+    m.stripes(ns(NS_A), StripeScope::Namespace, 5);
+    assert_eq!(declared_then_checked(&m, all()), moved, "ns");
+    // a bucket of no record in the namespace: its key was locked (absent) and the check reads it from there
+    let unknown = (
+        PolicyGuardKey::BucketPolicy {
+            bucket: bucket(0x77),
+        },
+        1,
+    );
+    assert_eq!(
+        declared_then_checked(&seeded(), vec![ns0(4), unknown]),
+        moved
+    );
+}
+
+/// (key-on M2) A Folder set is refused whole when declared, before any key of it joins the lock request; a guard
+/// declared after the lock request is handed back to be checked at once (today's path).
+#[test]
+fn declaring_refuses_an_unchecked_kind_before_any_key_and_defers_only_before_the_request() {
+    let mut d = Deferred::default();
+    let folder = set(vec![
+        ns0(4),
+        (
+            PolicyGuardKey::Folder {
+                bucket: bucket(PHOTOS),
+                prefix: FolderPrefix::new(b"a/").unwrap(),
+            },
+            1,
+        ),
+    ]);
+    let refused = d.declare(&ns(NS_A), folder, [0; 16]).unwrap_err();
+    assert_eq!(refused.code(), err::ERR_FEATURE_DISABLED);
+    assert!(d.keys().is_empty() && d.take_sets().is_empty());
+    d.mark_taken();
+    let s = set(vec![ns0(4), photos(7), owner(9)]);
+    let digest = oracle_digest(&s);
+    let now = d.declare(&ns(NS_A), s, digest).unwrap();
+    assert!(
+        d.keys().is_empty(),
+        "declared after: no key joins a request"
+    );
+    let (s, digest) = now.expect("declared after the request: checked at once");
+    let mut m = seeded();
+    assert_eq!(
+        run(check_policy_guards(&mut m, &ns(NS_A), &s, digest)).map_err(|e| e.code()),
+        Ok(())
+    );
+    m.stripes(ns(NS_A), StripeScope::Bucket(bucket(PHOTOS)), 8);
+    assert_eq!(
+        run(check_policy_guards(&mut m, &ns(NS_A), &s, digest)).map_err(|e| e.code()),
+        Err(auz::AUZ_POLICY_CHANGED)
+    );
 }
