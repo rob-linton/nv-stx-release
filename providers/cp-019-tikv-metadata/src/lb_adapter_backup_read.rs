@@ -427,7 +427,7 @@ where
     let Some(destination) = read_record::<Destination, _>(&mut snap, dest_key).await? else {
         return Ok(None);
     };
-    // SEAM-24 §3.9: the cp-005 provider's E-11 grant only
+    // the cp-005 provider's E-11 grant only (SEAM-24 §3.9)
     if destination.owner_kind != OWNER_PROVIDER
         || destination.owner_provider != BACKUP_PROVIDER
         || destination.purpose != PURPOSE_E11_BACKUP

@@ -228,7 +228,7 @@
       },
       "BackupPolicyVerifyResult": {
         "additionalProperties": false,
-        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason",
+        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason. The result holds against the caller-supplied trust anchor only (verified_against); the route does not vouch for the anchor, and names it only by trust_anchor_sha256, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
         "properties": {
           "objects": { "maximum": 3, "minimum": 0, "type": "integer" },
           "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
@@ -246,9 +246,11 @@
             "type": "array"
           },
           "seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
-          "verified": { "type": "boolean" }
+          "trust_anchor_sha256": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "verified": { "type": "boolean" },
+          "verified_against": { "enum": ["caller_supplied_trust_anchor"], "type": "string" }
         },
-        "required": ["policy_id", "seq", "verified", "objects", "refused"],
+        "required": ["policy_id", "seq", "verified", "objects", "refused", "trust_anchor_sha256", "verified_against"],
         "type": "object"
       },
       "ByteRange": {
