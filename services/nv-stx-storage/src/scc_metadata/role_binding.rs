@@ -345,7 +345,7 @@ impl ProductHandler {
             );
             return refuse(err::ERR_INTERNAL);
         };
-        // SEAM-03: (nv-stx5's ruling (2), interim) a create's binding ID is this CommitId (CP-019 role_binding_admin);
+        // Interim, per the SEAM-03 owner nv-stx5's ruling (2): a create's binding ID is this CommitId (CP-019 role_binding_admin);
         // the SEAM-01 [mint] follow-up for RoleBindingId is owed
         let (subject, binding) = match input.ask {
             Ask::Create { subject, .. } => (Some(subject), *commit.as_bytes()),

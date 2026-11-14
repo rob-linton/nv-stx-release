@@ -340,7 +340,7 @@ async fn stage_create<T: BucketAdminTxn, F: ProfileAudit>(
         );
         return Err(code(md::MD_BOUND_EXCEEDED));
     }
-    // SEAM-03: (nv-stx5's ruling (2) of 14 November 2026, interim) the binding ID is the dispatch's CommitId bytes, a
+    // Interim, per the SEAM-03 owner nv-stx5's ruling (2) of 14 November 2026: the binding ID is the dispatch's CommitId bytes, a
     // fresh CSPRNG Id128, stored as a RoleBindingId (kind 0x00D4); a replay recovers it from the 0x0B record. A SEAM-01
     // [mint] follow-up making RoleBindingId kernel-issued is owed. Never look a binding up by CommitId anywhere else
     let binding =
