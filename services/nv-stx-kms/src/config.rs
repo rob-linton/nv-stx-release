@@ -265,9 +265,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
     Ok(args)
 }
 
-/// Reads `path` (a regular file reached without a symlink, at most [`MAX_FILE_BYTES`]) and [`parse`]s it.
+/// Reads `path` and [`parse`]s it. `path` is the unit's `current.json`: a regular file, or the SEAM-19 §3.5 layout's
+/// one link to a sibling `effective-<gen>.json` the agent installs (S1.6). Any other link is refused, and the file
+/// itself is read without following a symlink, at most [`MAX_FILE_BYTES`].
 pub(crate) fn load(path: &Path) -> Result<ServeArgs, String> {
     let max = u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX);
-    let bytes = crate::serve::read_input(path, max, false)?;
+    // SEAM-19 §3.10: `current.json -> effective-<gen>.json`, exactly one sibling link
+    let file = nv_stx_runtime::effective_file::resolve_config(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = crate::serve::read_input(&file, max, false)?;
     parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }

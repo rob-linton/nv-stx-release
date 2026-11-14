@@ -959,7 +959,7 @@ fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
         .expect("render");
     // the writer's bytes are the hand-built envelope's (the same canonical form and digest)
     assert_eq!(gen4, file(values("s16"), ROLE));
-    nv_stx_runtime::effective_file::install(&d, 4, &gen4, 0o440).expect("install");
+    nv_stx_runtime::effective_file::install(&d, 4, &gen4, 0o440, None).expect("install");
     let current = d.join(nv_stx_runtime::effective_file::CURRENT);
     assert_eq!(
         std::fs::read_link(&current).expect("a link"),
@@ -975,7 +975,7 @@ fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
     v5["pools"] = json!(["/mnt/nvme1"]);
     let gen5 =
         nv_stx_config::effective::render(ROLE, 5, &release, "bed-1", v5, &none).expect("render");
-    nv_stx_runtime::effective_file::install(&d, 5, &gen5, 0o440).expect("install 5");
+    nv_stx_runtime::effective_file::install(&d, 5, &gen5, 0o440, None).expect("install 5");
     let c5 = parse_t(&std::fs::read(&current).expect("read")).expect("generation 5");
     assert_eq!(c5.pools, vec![PathBuf::from("/mnt/nvme1")]);
     assert_ne!(c4, c5);
