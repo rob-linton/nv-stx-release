@@ -78,6 +78,19 @@ pub(crate) struct DeviceAuthorization {
     pub(crate) slow_downs: u32,
     /// When it was redeemed, Unix milliseconds.
     pub(crate) redeemed_unix_ms: Option<u64>,
+    /// The claim kind the console derived from the create's `prior_binding` (SEAM-23 §3.4.3): true for a
+    /// `reauthorization` of this console's binding, whose `binding_generation` above is then the record's own, never a
+    /// reservation; false for a `console_pairing`. Absent (false) in older records and left out of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reauthorization: bool,
+    /// The create's `recovery` flag (§3.4.3 "Registered to this console, different `MK`" row; absent = false). Left out
+    /// of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) recovery: bool,
+    /// The create's `key_epoch` (SEAM-13 `KeyEpoch`, §3.4.2). 0 in a record written before it was kept, and left out of
+    /// the JSON while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) key_epoch: u64,
 }
 
 /// One registered device.
@@ -181,6 +194,12 @@ pub(crate) struct RegisteredDevice {
     /// no HELLO reported a role fact, and left out of the JSON while absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) roles_as_of_unix_ms: Option<u64>,
+    /// The `key_epoch` of the `MK` registered here (SEAM-13 `KeyEpoch`), from the create the registration or its last
+    /// recovery re-authorization was redeemed from (SEAM-23 §3.4.3: a recovery needs a strictly greater one). 0 in a
+    /// record written before it was kept, which no recovery re-authorizes (fail closed), and left out of the JSON while
+    /// 0, so those records encode unchanged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) key_epoch: u64,
 }
 
 /// What became of a desired-state receipt (WP-D1-01 T5).
