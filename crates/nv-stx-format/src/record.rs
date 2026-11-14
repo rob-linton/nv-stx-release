@@ -639,6 +639,53 @@ pub fn encode_record_prefix_into(
     Ok(crc)
 }
 
+/// The label every record AAD starts with (SEAM-04 §3.11).
+pub const AAD_LABEL: [u8; 12] = *b"NVSTX-AAD-v1";
+/// The AAD's fixed part: the label and the twelve fields before the IN_AAD TLVs (SEAM-04 §3.11).
+pub const AAD_FIXED_LEN: usize = 110;
+
+/// The canonical associated data of an encrypted record (SEAM-04 §3.11), from its header, into `out` (cleared and
+/// refilled, so a warm buffer allocates nothing): the label, `header_format_version`, `representation_version`,
+/// `record_kind`, the tenant, namespace, security domain and record IDs, `logical_length`, `stored_length`, the six
+/// representation codes and versions, then `type u16 ‖ length u32 ‖ value` of every TLV with IN_AAD, in header order.
+/// The physical fields (allocation, segment generation, record sequence, staging lease) and every TLV without IN_AAD
+/// (AEAD_PARAMS, WRAPPED_DEK, SEGMENT_BINDING) are left out, so relocation and same-profile rewrap keep the
+/// ciphertext. The writer builds it from the header it is about to write and the reader from the header it decoded,
+/// so both sides compute it with this one function. Pure: no key, nonce or payload byte is read.
+///
+/// # Errors
+/// `LengthOverflow` for a TLV value longer than `u32::MAX`.
+pub fn record_aad_into(h: &RecordHeaderV1, out: &mut Vec<u8>) -> Result<(), FormatError> {
+    // SEAM-04 INV-PF-19: physical fields and WRAPPED_DEK stay out of the AAD; record identity and lengths are in it
+    out.clear();
+    out.extend_from_slice(&AAD_LABEL);
+    for x in [HEADER_FORMAT_V1, h.representation_version, h.kind.code()] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for id in [&h.tenant, &h.namespace, &h.security_domain, &h.record_id] {
+        out.extend_from_slice(id);
+    }
+    out.extend_from_slice(&h.logical_length.to_le_bytes());
+    out.extend_from_slice(&h.stored_length.to_le_bytes());
+    for x in [
+        h.chunking_code,
+        h.chunking_version,
+        h.compression_code,
+        h.compression_version,
+        h.encryption_code,
+        h.encryption_version,
+    ] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for t in h.tlvs.iter().filter(|t| t.flags & TLV_IN_AAD != 0) {
+        let len = u32::try_from(t.value.len()).map_err(|_| FormatError::LengthOverflow("TLV"))?;
+        out.extend_from_slice(&t.typ.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&t.value);
+    }
+    Ok(())
+}
+
 pub(crate) struct Cur<'a> {
     pub(crate) b: &'a [u8],
     pub(crate) at: usize,

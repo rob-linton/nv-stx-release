@@ -58,7 +58,9 @@
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
+//! `install.rs`. An installed provider release that carries its `sysusers.d` fragment, which `install.rs` has checked,
+//! then gets `/usr/bin/systemd-sysusers <that installed file>` (SEAM-19 §3.4), the way `prepare` applies the core's.
+//! An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
 //! `RoleActivation` record, `activating` with the request's artifact ([`authorize_role_activation`]); its generation is
 //! the one written. `install_unit` (S1.4 (a)) checks the epoch the same way and then writes the unit's preset drop-in
 //! (`preset_dropin.rs`). Steps 1-3 and 6 are shared.
@@ -79,7 +81,7 @@ use nv_stx_config::bootstrap::{
     INTERIM_RELEASES_DIR, InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap,
     interim_provider_service_account, interim_provider_unit,
 };
-use nv_stx_config::core_layout::AGENT_HOME;
+use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::NEVER_ENTERED;
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
@@ -186,7 +188,8 @@ const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
 /// The role unit's runtime drop-in naming its launch environment file.
 pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
 
-/// The fixed systemctl calls, each on a unit of a compiled row; nothing else is ever run.
+/// The fixed calls: systemctl, each on a unit of a compiled row, and systemd-sysusers on an installed release's own
+/// fragment; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     DaemonReload,
@@ -198,25 +201,36 @@ pub(crate) enum Call {
     StartRole(&'static RoleUnit),
     RestartRole(&'static RoleUnit),
     StopRole(&'static RoleUnit),
+    /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
+    Sysusers(ArtifactDigest),
 }
 
 impl Call {
-    /// The argv, program first: only compiled unit names, never a request value (so never an instance token).
-    pub(crate) fn argv(self) -> Vec<&'static str> {
+    /// The argv, program first: compiled unit names and, for `Sysusers`, the installed release's fixed path built from
+    /// its digest; never a request value (so never an instance token).
+    pub(crate) fn argv(self) -> Vec<String> {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect();
         match self {
-            Self::DaemonReload => vec![SYSTEMCTL, "daemon-reload"],
-            Self::StartSocket(u) => vec![SYSTEMCTL, "start", u.socket],
-            Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
-            Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
-            Self::TryRestartService(u) => vec![SYSTEMCTL, "try-restart", u.service],
-            Self::StartRole(u) => vec![SYSTEMCTL, "start", u.unit],
-            Self::RestartRole(u) => vec![SYSTEMCTL, "restart", u.unit],
-            Self::StopRole(u) => vec![SYSTEMCTL, "stop", u.unit],
+            Self::DaemonReload => v(&[SYSTEMCTL, "daemon-reload"]),
+            Self::StartSocket(u) => v(&[SYSTEMCTL, "start", u.socket]),
+            Self::StopSocket(u) => v(&[SYSTEMCTL, "stop", u.socket]),
+            Self::StopService(u) => v(&[SYSTEMCTL, "stop", u.service]),
+            Self::TryRestartService(u) => v(&[SYSTEMCTL, "try-restart", u.service]),
+            Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
+            Self::RestartRole(u) => v(&[SYSTEMCTL, "restart", u.unit]),
+            Self::StopRole(u) => v(&[SYSTEMCTL, "stop", u.unit]),
+            Self::Sysusers(d) => vec![
+                SYSTEMD_SYSUSERS.to_owned(),
+                format!(
+                    "{INTERIM_RELEASES_DIR}/{}/{RELEASE_SYSUSERS}",
+                    nv_stx_package::digest::hex(&d.0)
+                ),
+            ],
         }
     }
 }
 
-/// Runs systemctl. Production runs the fixed argv; tests record the calls.
+/// Runs the fixed calls. Production runs the fixed argv; tests record the calls.
 pub(crate) trait Systemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal>;
 }
@@ -240,9 +254,11 @@ pub(crate) struct SystemSystemctl;
 impl Systemctl for SystemSystemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         // INV-DEP-34 helper: a fixed argv by absolute path, env_clear, stdin /dev/null, no shell
-        run_bounded(&call.argv(), SYSTEMCTL_TIMEOUT)
+        let argv = call.argv();
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_bounded(&argv, SYSTEMCTL_TIMEOUT)
             .map(|o| o.status)
-            .map_err(|e| Refusal::transient(format!("systemctl: {e:?}")))
+            .map_err(|e| Refusal::transient(format!("{argv:?}: {e:?}")))
     }
 }
 
@@ -1400,7 +1416,7 @@ pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Ref
     match s? {
         ChildStatus::Exited(0) => Ok(()),
         other => Err(Refusal::transient(format!(
-            "systemctl {:?} ended {other:?}",
+            "{:?} ended {other:?}",
             call.argv()
         ))),
     }
@@ -1532,8 +1548,17 @@ fn act(
         HelperAction::UnitControl { .. } => {
             authorize(h, agent, req, journal).and_then(|plan| execute(h, &plan, sys))
         }
-        HelperAction::InstallRelease { artifact } => epoch_current(req, journal)
-            .and_then(|()| install::install_release(&h.root, &owners, artifact, ports)),
+        HelperAction::InstallRelease { artifact } => {
+            epoch_current(req, journal)?;
+            let done = install::install_release(&h.root, &owners, artifact, ports)?;
+            if !done.sysusers {
+                return Ok(done.detail);
+            }
+            // §3.4: the release's own account, from its installed and checked fragment, by a fixed program and path
+            let call = Call::Sysusers(*artifact);
+            ran(sys.run(call), call)?;
+            Ok(format!("{}; its service account applied", done.detail))
+        }
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),
             artifact,

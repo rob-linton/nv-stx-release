@@ -77,6 +77,11 @@ pub struct Instance {
     pub select: Selector,
     /// `extension.product_service_kind` (SEAM-16 §3.2; nv-stx6's rulings 2 and 3).
     pub kind: ProductServiceKind,
+    /// The release's `sysusers.d` fragment (`packaging/providers/<name>/sysusers.d/nv-stx-provider.conf`), packed at
+    /// [`SYSUSERS_PATH`]: the instance's SEAM-19 §3.2 account, which `nv-stx-helper` creates at InstallRelease
+    /// (§3.4: every account beyond the core's comes with the release that uses it). `None`: the helper starts no
+    /// unit of this instance, so it has no account to create.
+    pub sysusers: Option<&'static [u8]>,
 }
 
 /// The providers `package-provider` packages, as `nv_stx_config::bootstrap::HOSTABLE_PROVIDERS` names them. cp-023's
@@ -89,16 +94,23 @@ pub const INSTANCES: [Instance; 3] = [
         name: "cp-023",
         select: Selector::Cp("CP-023"),
         kind: ProductServiceKind::ManagementHandler,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/providers/cp-023/sysusers.d/nv-stx-provider.conf"
+        )),
     },
     Instance {
         name: "cp-020",
         select: Selector::Cp("CP-020"),
         kind: ProductServiceKind::General,
+        sysusers: None,
     },
     Instance {
         name: "authn-reference",
         select: Selector::Package("nv-stx-authn-reference"),
         kind: ProductServiceKind::AuthenticationProvider,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/providers/authn-reference/sysusers.d/nv-stx-provider.conf"
+        )),
     },
 ];
 
@@ -110,6 +122,10 @@ pub const SCOPE: &str = "system";
 pub const RECORD_PATH: &str = "provenance/build-record.v1.json";
 /// The build's unsafe/FFI inventory inside the package (the source of `extension.unsafe_inventory`, D3).
 pub const INVENTORY_PATH: &str = "provenance/unsafe-inventory.json";
+/// The release's `sysusers.d` fragment inside the package, a `data/**` file (SEAM-16 §3.5): the path
+/// `nv-stx-helper` reads (`nv_stx_config::core_layout::RELEASE_SYSUSERS`, which xtask may not link, SEAM-01
+/// INV-WS-56; a test holds the two equal).
+pub const SYSUSERS_PATH: &str = "data/sysusers.d/nv-stx-provider.conf";
 /// Largest `ffi[].reason` (the V12 plain-text bound SEAM-16 §3.4.2 sets for author text).
 pub const MAX_REASON_BYTES: usize = 256;
 
@@ -448,7 +464,7 @@ pub fn assemble(
         "extension": Value::Object(ext_map),
     });
     let m: ArtifactManifest = serde_json::from_value(manifest).context("provider manifest")?;
-    let files = vec![
+    let mut files = vec![
         (entry_path, FileMode::Executable, d.dist.binary.clone()),
         (DESCRIPTOR_PATH.to_owned(), FileMode::ReadOnly, descriptor),
         (schema_path, FileMode::ReadOnly, CONFIGLESS_SCHEMA.to_vec()),
@@ -464,6 +480,9 @@ pub fn assemble(
             d.inventory.clone(),
         ),
     ];
+    if let Some(s) = inst.sysusers {
+        files.push((SYSUSERS_PATH.to_owned(), FileMode::ReadOnly, s.to_vec()));
+    }
     Ok((m, files))
 }
 

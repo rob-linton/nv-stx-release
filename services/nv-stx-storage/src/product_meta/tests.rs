@@ -996,6 +996,18 @@ mod start_order {
         // 127.0.0.1 port 9 (discard): nothing listens on a CI host; plaintext is allowed for a loopback PD only
         cfg.pd_endpoints = vec!["127.0.0.1:9".parse().unwrap()];
         cfg.tikv_loopback_plaintext = true;
+        // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): a `prod` start needs `[identity.feed]`, parsed by the
+        // real parser: the world's one feed-sign member (node 0x11..) at a loopback port where nothing listens
+        cfg.identity_feed = crate::config::tests::product_config(
+            serde_json::json!({ "feed": crate::config::tests::feed_values(
+                MEMBER_ID,
+                &NodeId::from_bytes([0x11; 16]).unwrap().to_text(),
+                CLUSTER,
+            ) }),
+            serde_json::json!({ "site": "s1", "rack": "r1", "server": "storage-0" }),
+        )
+        .unwrap()
+        .identity_feed;
         cfg
     }
 

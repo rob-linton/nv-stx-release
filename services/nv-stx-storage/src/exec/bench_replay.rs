@@ -72,25 +72,15 @@ impl AdmittedNow for crate::acceptor::OwnAdmission {
 /// kept off the replay floor, and the data path still opens).
 ///
 /// # Errors
-/// A failed start attempt naming no record (`ERR_DEPENDENCY_UNAVAILABLE`, so `replay_until_done` retries it with its
-/// backoff and never quarantines) when the configured revocation feed is not installed yet or is stale, logged once.
+/// None since WP-D3-17 L2b: a revocation feed not installed yet or stale no longer fails the attempt (it was
+/// `ERR_DEPENDENCY_UNAVAILABLE`, retried); the `Result` stays the shape `replay_until_done`'s attempts return.
 pub(crate) fn recovery_admission(
     admitted: &dyn AdmittedNow,
 ) -> Result<Option<AdmissionRef>, ReplayFailure> {
     match admitted.admitted_now() {
+        // WP-D3-17 L2b (operator ruling q122): a feed not read yet or stale is an alert, never a refusal, so the start
+        // replay runs on storage's unexpired, unrevoked admission and publishes the acked PUTs
         Ok(a) => Ok(Some(a)),
-        // SEAM-13 INV-ID-10: a feed not installed yet (the start can run before its first snapshot) fails the whole
-        // attempt, fail closed: refusing each entry and opening the data path would read an acked PUT as 404 until a
-        // later start (read-your-writes on the writing node); nothing is minted or served until a later attempt
-        Err(NotAdmitted::FeedStale) => {
-            tracing::warn!(
-                reason = NotAdmitted::FeedStale.reason(),
-                "BENCH REPLAY: revocation feed not yet installed; start replay retried"
-            );
-            Err(NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE)
-                .build()
-                .into())
-        }
         // SEAM-13 INV-ID-09: expired, revoked or invalid refuses every entry of the view; the attempt itself succeeds
         Err(NotAdmitted::Expired | NotAdmitted::Revoked | NotAdmitted::Invalid) => Ok(None),
     }
@@ -286,6 +276,10 @@ pub(crate) trait ReplayPort {
         _upload: Option<nv_stx_types::id::UploadId>,
     ) {
     }
+    /// S6.23 restart replay: an answered PUT of `bucket` this replay left unpublished for a later start (its context
+    /// refused, a writer lock refused its publication, or it was quarantined), so this node's window rows keep the
+    /// bucket listed until a start publishes it ([`LeftUnpublished`]). A port without a window keeps nothing.
+    fn left_unpublished(&self, _bucket: BucketId) {}
     /// q79 C5 (C3b, lane nv-stx's ruling, condition 2): a quarantined v6 carrier `m` (named by `carrier`): its chunks,
     /// when its chain reads back, are noted with its commit so the DELETE that withdraws it hands them to CP-017
     /// ([`GivenUp::note_chunks`]). A chain that does not read back notes nothing (a leak, never a loss). A port without
@@ -601,7 +595,8 @@ pub(crate) fn carrier_segments(
 /// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
 ///
 /// A refused meta is an answered PUT the replay did not publish: no live namespace view or stand-in for this start,
-/// a bucket that is not Active, or another namespace's bucket. Its segments stay off the floor, so every later start
+/// a bucket that is not Active, another namespace's bucket, or (S6.23) a writer lock that refused its publication. Its
+/// segments stay off the floor, so every later start
 /// reads them again and publishes it once its stand-in or bucket is live: it is never settled behind the client's
 /// back. A meta refused for good (another namespace's bucket) only costs that namespace's scan at each start.
 pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
@@ -615,6 +610,38 @@ fn hex16(id: &[u8; 16]) -> String {
 
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
 pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
+
+/// S6.23 restart replay: the buckets of answered PUTs this start's replay left unpublished for a later start (a refused
+/// context: no live view or stand-in, a bucket not Active, an expired admission; a writer lock's refusal; or a
+/// quarantined record, which a later start may publish). A cluster node's window rows keep each one listed for the life
+/// of the process (`NodeWindows::hold_replayed`), so another node never serves a read of the bucket around such a
+/// write, nor commits a DELETE, lock change or DeleteBucket there that the later start's publication would undo. Filled by the attempt that succeeded: each attempt starts empty.
+#[derive(Default)]
+pub(crate) struct LeftUnpublished(std::sync::Mutex<std::collections::BTreeSet<BucketId>>);
+
+impl LeftUnpublished {
+    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<BucketId>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes `bucket`.
+    pub(crate) fn note(&self, bucket: BucketId) {
+        self.set().insert(bucket);
+    }
+
+    /// Forgets every bucket (a new start attempt).
+    pub(crate) fn clear(&self) {
+        self.set().clear();
+    }
+
+    /// The buckets noted, leaving none.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn take(&self) -> std::collections::BTreeSet<BucketId> {
+        std::mem::take(&mut *self.set())
+    }
+}
 
 /// S6.23 slice D2-1 (Z′): the answered PUTs this process's start replay gave up on (quarantined), per key. A DELETE of
 /// the key that commits withdraws them in its own transaction (their `Abandoned` markers), so a later start whose
@@ -1095,6 +1122,13 @@ pub(crate) fn replay_namespace_quarantining(
                  attempts; never published, its bytes kept, the replay goes on (reported at every start)"
             );
             out.quarantined = out.quarantined.saturating_add(1);
+            // S6.23 (review MED-2, raised to HIGH: never a loss window): quarantine lives in memory, and a later start
+            // may publish the record, so its bucket stays held in this node's window rows like any answered PUT left
+            // unpublished: no other node serves an older version or commits a DELETE there that the later
+            // publication would undo. Its bucket ID alone, so a meta whose key or principal does not decode holds too
+            if let Ok(bucket) = BucketId::from_bytes(m.bucket) {
+                port.left_unpublished(bucket);
+            }
             if m.complete.is_some() {
                 hold_quarantined(port, live, &m, deadline);
             }
@@ -1309,6 +1343,8 @@ fn replay_one(
                 "BENCH REPLAY: a meta's context was refused (another namespace's bucket, or no live view); never published"
             );
             out.refused = out.refused.saturating_add(1);
+            // S6.23: a later start replays it (its segments stay off the floor); until then its bucket stays held
+            port.left_unpublished(n.bucket);
             return Ok(());
         }
     };
@@ -1525,15 +1561,34 @@ fn replay_one(
                         quota: port.quota(&job).map_err(|e| step_failed("quota", e))?,
                         ..job
                     };
-                    port.publish(&job).map_err(|e| {
-                        let e = step_failed("publish", e);
-                        // the generation already names a committed version of this key: proven for this record
-                        if e.code() == io::IO_GENERATION_EXISTS {
-                            own(e)
-                        } else {
-                            e
+                    match port.publish(&job) {
+                        Ok(()) => {}
+                        // SEAM-05 INV-IO-21: S6.23, a writer lock refused it over an absent marker: nothing was
+                        // written and the marker stays absent, so it is left for a later start (counted refused: its
+                        // segments stay off the replay floor and held from the sweep), never counted as published
+                        Err(e) if super::bench_ack::writer_lock_refusal(&e) => {
+                            tracing::error!(
+                                namespace = %live.scope.namespace,
+                                bucket = ?job.put.bucket,
+                                commit_id = %hex16(job.commit_id.as_bytes()),
+                                code = %e.code(),
+                                "BENCH REPLAY: a writer lock refused an answered PUT's replayed publication; left \
+                                 unpublished (marker absent), its segments off the replay floor; a later start replays it"
+                            );
+                            out.refused = out.refused.saturating_add(1);
+                            port.left_unpublished(job.put.bucket);
+                            return Ok(());
                         }
-                    })?;
+                        Err(e) => {
+                            let e = step_failed("publish", e);
+                            // the generation already names a committed version of this key: proven for this record
+                            return Err(if e.code() == io::IO_GENERATION_EXISTS {
+                                own(e)
+                            } else {
+                                e
+                            });
+                        }
+                    }
                     out.published = out.published.saturating_add(1);
                     if v1 {
                         tracing::warn!(
@@ -1606,6 +1661,8 @@ pub(crate) struct MdReplay<'a> {
     pub(crate) link: Box<LinkReader<'a>>,
     /// S6.23 slice D2-1: where a quarantined meta's commit is noted for its key's DELETE.
     pub(crate) given_up: std::sync::Arc<GivenUp>,
+    /// S6.23 restart replay: where an answered PUT left unpublished notes its bucket for the window rows.
+    pub(crate) left: std::sync::Arc<LeftUnpublished>,
 }
 
 /// [`MdReplay::link`]: one link record (its entry, and the carrier's receipt for its namespace) to its receipt, payload
@@ -1630,6 +1687,9 @@ impl ReplayPort for MdReplay<'_> {
         upload: Option<nv_stx_types::id::UploadId>,
     ) {
         self.given_up.note(bucket, key, commit, generation, upload);
+    }
+    fn left_unpublished(&self, bucket: BucketId) {
+        self.left.note(bucket);
     }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         let Some(upto) = self.upto else {
@@ -1674,7 +1734,8 @@ impl ReplayPort for MdReplay<'_> {
     }
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
-        super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
+        // S6.23: a writer lock's refusal answers its code, so the replay never counts it as published
+        super::bench_ack::publish_replayed(&self.publisher, &self.rt, job)
     }
 
     fn quota(&self, job: &Job) -> Result<Option<QuotaCommit>, NvStxError> {

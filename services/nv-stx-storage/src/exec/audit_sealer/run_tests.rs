@@ -79,6 +79,23 @@ fn ns() -> NamespaceScope {
 
 /// A kernel-minted PUT context (the `windows` tests' builder), whose scope the sealer's maintenance scope copies.
 pub(crate) fn ctx() -> Arc<RequestContext> {
+    ctx_for(
+        ns(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    )
+}
+
+/// [`ctx`] in namespace `scope`, its bucket's encryption summary `encryption` (WP-M0-20 4c slice 2b: an encrypted
+/// bucket of a KMS fixture's namespace).
+pub(crate) fn ctx_for(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+) -> Arc<RequestContext> {
+    let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
         role: ServiceRole::Storage,
@@ -132,11 +149,7 @@ pub(crate) fn ctx() -> Arc<RequestContext> {
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
                 deduplication: Selection::None,
                 compression: Selection::None,
-                encryption: BucketEncryptionSummary {
-                    id: tid(0x0E),
-                    mode: EncryptionSummary::None,
-                    security_domain: tid(0x0F),
-                },
+                encryption,
             },
         }),
         object: Some(ObjectTarget::Unresolved {
@@ -1006,6 +1019,94 @@ fn the_sealers_cursor_copies_the_bytes_through_of_the_last_event_it_passed() {
     assert_eq!(block_on(sealer.run_once(&mem)).batches, 1);
     assert_eq!(chain(&mem, &c, P).0, 3);
     assert_eq!(bytes_acked(), Some(900));
+}
+
+/// One seal of partition `P` with phases `ph`, and its wall time from an `Instant` of its own (independent of `ph`).
+fn timed_seal(
+    sealer: &AuditSealer,
+    mem: &Mem,
+    c: &RequestContext,
+    ph: &mut super::super::reserve_prof::Phases,
+) -> (Result<Sealed, NvStxError>, u64) {
+    let s = scope(c);
+    let ns = super::super::audit_reserve::ns_key(c);
+    let t0 = Instant::now();
+    let r = block_on(sealer.seal_partition(mem, &s, ns, bucket(), P, None, ph));
+    (r, u64::try_from(t0.elapsed().as_nanos()).unwrap())
+}
+
+/// S6.20 follow-up (measurement-only, `reserve_prof`'s seal-phase line): with the profile recording, a seal that
+/// commits a batch stamps ONE sample in each of its phases (begin, the unlocked cursor read, the outbox read, the
+/// cursor lock, the newest batch read, the writes, the commit) and none in rollback; the next seal, with nothing left,
+/// stamps begin, the cursor read, the outbox read and its rollback. Every phase's sum, and all of them together, stay
+/// within the seal's wall time as an independent `Instant` around the call measured it.
+#[test]
+fn with_the_profile_on_a_seal_stamps_one_sample_per_phase_within_its_wall_time() {
+    use super::super::reserve_prof::{Phase, Phases};
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    mem.publish(P, 1);
+    let within = |ph: &Phases, wall: u64| {
+        let mut sum = 0u64;
+        for p in Phase::ALL {
+            let s = ph.get(p);
+            assert!(s.ns <= wall, "{p:?}: {s:?} above the seal's {wall} ns");
+            assert!(s.max <= s.ns, "{p:?}: {s:?}");
+            sum += s.ns;
+        }
+        assert!(sum <= wall, "phases {sum} ns above the seal's {wall} ns");
+    };
+    // a seal that commits a batch
+    let mut ph = Phases::new(Some(Instant::now()));
+    let (r, wall) = timed_seal(&sealer, &mem, &c, &mut ph);
+    assert!(matches!(r, Ok(Sealed::Batch(1, 1))), "one event sealed");
+    assert_eq!(chain(&mem, &c, P).0, 1, "the batch committed");
+    let committed = [
+        Phase::Begin,
+        Phase::Get,
+        Phase::Scan,
+        Phase::Lock,
+        Phase::Prev,
+        Phase::Insert,
+        Phase::Commit,
+    ];
+    for p in Phase::ALL {
+        let want = u64::from(committed.contains(&p));
+        assert_eq!(ph.get(p).n, want, "{p:?}");
+    }
+    within(&ph, wall);
+    // the next seal finds nothing and rolls back
+    let mut ph = Phases::new(Some(Instant::now()));
+    let (r, wall) = timed_seal(&sealer, &mem, &c, &mut ph);
+    assert!(matches!(r, Ok(Sealed::Nothing)), "nothing left to seal");
+    let empty = [Phase::Begin, Phase::Get, Phase::Scan, Phase::Rollback];
+    for p in Phase::ALL {
+        let want = u64::from(empty.contains(&p));
+        assert_eq!(ph.get(p).n, want, "{p:?}");
+    }
+    within(&ph, wall);
+    // the behaviour is the off path's: one commit, one rollback, the counts the sealer's other tests expect
+    let (begins, commits, rollbacks) = mem.counts();
+    assert_eq!((begins, commits, rollbacks), (2, 1, 1));
+}
+
+/// With the profile off (the process default: no test switches it on) a seal's phases are built from the real stamp,
+/// which is `None`: the seal commits its batch as ever and records nothing in any phase.
+#[test]
+fn with_the_profile_off_a_seal_records_no_phase() {
+    use super::super::reserve_prof::{Phase, Phases, Sample, stamp};
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    mem.publish(P, 1);
+    let t = stamp();
+    assert!(t.is_none(), "the knob is off in tests");
+    let mut ph = Phases::new(t);
+    let (r, _) = timed_seal(&sealer, &mem, &c, &mut ph);
+    assert!(matches!(r, Ok(Sealed::Batch(1, 1))), "one event sealed");
+    assert_eq!(chain(&mem, &c, P).0, 1, "the batch committed");
+    for p in Phase::ALL {
+        assert_eq!(ph.get(p), Sample::default(), "{p:?}");
+    }
 }
 
 /// XO HIGH on #1667: a start replay's quarantine, with no PUT after it, is sealed on the sealer's next tick and

@@ -650,6 +650,24 @@ impl ProductReady {
     }
 }
 
+/// WP-D3-17 L2b (the XO's HIGH 2): a product start's revocation feed over `[identity.feed]` (nv-stx-config's one parser,
+/// in the product configuration too), on the product identity: its voters' keys are the verified bundle's feed-sign
+/// members, its client leaf storage's product `svc` leaf and key-store key, its time `now_ms` (the synchronised kernel
+/// clock's upper bound). Absent, the SEAM-19 key owner's condition (b): 78 outside a `dev-*` trust domain, the advisory
+/// `revocation_feed_unconfigured` inside one; the domain is the verified bundle's, never a configuration value.
+///
+/// # Errors
+/// 78 for every refusal ([`product_refused`]).
+pub(crate) fn product_feed(
+    identity: &mut crate::acceptor::Identity,
+    cfg: &StorageConfig,
+    now_ms: fn() -> u64,
+) -> Result<(), StartError> {
+    identity
+        .configure_feed(cfg.identity_feed.as_ref(), now_ms)
+        .map_err(|e| product_refused(format!("product identity refused: {e}")))
+}
+
 /// The 78 of a product start (SEAM-19 INV-DEP-30: never restarted, never READY), logged once.
 fn product_refused(e: String) -> StartError {
     tracing::error!(
@@ -831,8 +849,11 @@ pub(crate) async fn product_prestart(
             crate::acceptor::LB_ACCOUNT
         )));
     }
-    #[cfg(feature = "provider-cp-019")]
+    // WP-D3-17 L2b (the XO's HIGH 2; the SEAM-19 key owner's condition (b)): the revocation feed starts before the own
+    // admission probe, the META host and the acceptor, so each reads it; no `[identity.feed]` is 78 outside a dev-*
+    // trust domain (the verified bundle's), and the advisory revocation_feed_unconfigured inside one
     let mut start = start;
+    product_feed(&mut start.identity, cfg, crate::product_start::synced_ms)?;
     #[cfg(feature = "data-path")]
     let mut exec = None;
     #[cfg(feature = "provider-cp-019")]
@@ -1139,13 +1160,12 @@ async fn start_and_serve(
     #[cfg(feature = "bed-file-identity")]
     let mut ident = crate::acceptor::Identity::load_with_agent(&cfg.identity, Some(&agent))
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
-    // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
+    // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed; WP-D3-17 L2b (the SEAM-19
+    // key owner's condition (b)): without it, the bed's dev-* domain starts with the advisory revocation_feed_unconfigured
     #[cfg(feature = "bed-file-identity")]
-    if let Some(feed) = &cfg.identity_feed {
-        ident
-            .start_feed(feed)
-            .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
-    }
+    ident
+        .configure_feed(cfg.identity_feed.as_ref(), crate::acceptor::bed_feed_clock)
+        .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
     // Q8 (bed-config-source build): the C2 META host is built before any pool or socket file is written: its C2
     // trust-domain gate and the bed source refuse with 78, an unreachable PD with 70, and neither reports READY
     #[cfg(feature = "bed-config-source")]
@@ -1513,6 +1533,15 @@ async fn start_and_serve(
         }
         None => "local startup only: no identity.store, so no nvrpc/1 acceptor (D9-1a)",
     };
+    // WP-D3-17 L2b: the revocation feed's advisories go to STATUS, in a bed and a product build alike (the XO's HIGH 2);
+    // a product start without an identity has no feed and no peer
+    #[cfg(feature = "bed-file-identity")]
+    let feed = ident.feed_state();
+    #[cfg(not(feature = "bed-file-identity"))]
+    let feed = product
+        .as_ref()
+        .map(|p| p.start.identity.feed_state())
+        .unwrap_or_default();
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
@@ -1701,10 +1730,25 @@ async fn start_and_serve(
         );
     }
     // step 8
-    // the STATUS line is sent on each readiness change, and again on the next beat after the time part changes
+    // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
+    // L2b) the revocation feed's advisories change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
+    let feed_part = || crate::acceptor::feed_status(&feed);
+    let last_feed = std::sync::Mutex::new(feed_part());
+    let feed_changed = || {
+        let now = feed_part();
+        let mut last = last_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *last != now;
+        *last = now;
+        changed
+    };
     let send_status = |now: &DataReady| {
-        let line = engines::status_text(&format!("{base}; {}", time_status.text()), now);
+        let line = engines::status_text(
+            &format!("{base}; {}{}", time_status.text(), feed_part()),
+            now,
+        );
         let _ = notifier.status(&line);
     };
     let _hosted = serve_until_stop(
@@ -1720,7 +1764,9 @@ async fn start_and_serve(
         },
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
-            if time_status.take_changed() {
+            // both are read every beat, so neither change is lost behind the other
+            let (time_moved, feed_moved) = (time_status.take_changed(), feed_changed());
+            if time_moved || feed_moved {
                 let last = last_ready
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1736,6 +1782,11 @@ async fn start_and_serve(
     // step 8), then remove only our own socket files
     let _ = notifier.stopping();
     drop(acceptors);
+    // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
+    // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
+    // the rows are written through it). A process that keeps no rows does nothing
+    #[cfg(feature = "bed-config-source")]
+    let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     #[cfg(feature = "bed-config-source")]
     if let Some(b) = broker {
         b.stop();
