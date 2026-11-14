@@ -301,6 +301,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             audit_partition: u32::from(at.partition),
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
+            resource_id: Vec::new(),
         },
         None,
     )?;

@@ -1996,6 +1996,11 @@ mod encryption;
 #[path = "namespace_profile_tests.rs"]
 mod namespace_profile;
 
+// S2.7 task 3 slice 1: the forwarded plugin-binding create (BindingAdmin grant scope)
+#[cfg(test)]
+#[path = "plugin_binding_tests.rs"]
+mod plugin_binding;
+
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]
 #[path = "folder_admin_tests.rs"]

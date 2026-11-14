@@ -57,6 +57,9 @@ pub struct IdempotencyRecord {
     /// When the writer committed it, Unix ms, > 0.
     #[prost(int64, tag = "11")]
     pub committed_unix_ms: i64,
+    /// (field 12) The 16-byte ID of the resource the mutation created, which a replay answers; empty when it created none.
+    #[prost(bytes = "vec", tag = "12")]
+    pub resource_id: Vec<u8>,
 }
 
 /// The key's `idem_key` for a key fingerprint: its 16 lowercase hex characters.
@@ -121,6 +124,12 @@ impl Body for IdempotencyRecord {
         if self.committed_unix_ms <= 0 {
             return Err(bad("idempotency committed_unix_ms is not positive"));
         }
+        if !self.resource_id.is_empty() {
+            id(
+                &self.resource_id,
+                "idempotency resource_id is not a 16-byte non-zero id",
+            )?;
+        }
         Ok(())
     }
 }
@@ -130,6 +139,7 @@ impl Body for IdempotencyRecord {
 mod tests {
     use super::super::publication::{decode_body, encode_body};
     use super::*;
+    use prost::Message;
 
     fn rec() -> IdempotencyRecord {
         IdempotencyRecord {
@@ -144,6 +154,29 @@ mod tests {
             audit_partition: 0,
             audit_commit_order: 1,
             committed_unix_ms: 1_800_000_000_000,
+            resource_id: Vec::new(),
+        }
+    }
+
+    /// (S2.7 task 3, nv-stx5's ruling) ALLOW: no created resource (empty), and a created resource's 16-byte ID, each
+    /// round-trips. DENY: a short, long or all-zero one.
+    #[test]
+    fn s27_a_created_resource_id_round_trips_and_a_malformed_one_is_refused() {
+        let created = IdempotencyRecord {
+            resource_id: vec![0x42; 16],
+            ..rec()
+        };
+        let bytes = encode_body(&created).unwrap();
+        assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), created);
+        let bytes = encode_body(&rec()).unwrap();
+        assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), rec());
+        for bad_id in [vec![1; 15], vec![1; 17], vec![0; 16]] {
+            let r = IdempotencyRecord {
+                resource_id: bad_id,
+                ..rec()
+            };
+            assert!(encode_body(&r).is_err());
+            assert!(decode_body::<IdempotencyRecord>(&r.encode_to_vec()).is_err());
         }
     }
 
@@ -179,9 +212,9 @@ mod tests {
         let mut r = rec();
         r.audit_commit_order = 0;
         assert!(encode_body(&r).is_err());
-        // R4: an unknown field (12, varint 1) appended to a valid body is refused, never stripped
+        // R4: an unknown field (13, varint 1) appended to a valid body is refused, never stripped
         let mut extra = encode_body(&rec()).unwrap();
-        extra.extend_from_slice(&[0x60, 0x01]);
+        extra.extend_from_slice(&[0x68, 0x01]);
         assert!(decode_body::<IdempotencyRecord>(&extra).is_err());
     }
 }
