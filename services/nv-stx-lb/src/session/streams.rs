@@ -1037,7 +1037,8 @@ async fn open(
         return Ok(Err(OpenError::TooLarge));
     };
     // SEAM-08 INV-RPC-28: (S4.7) the stream's RESPONSE bound is chosen from this REQUEST's service and method (only a
-    // META ReadPolicyState answer may pass 64 KiB), so the machine checks each RESPONSE from its header alone. The lb
+    // META ReadPolicyState answer and, S3.5 slice 3b-i, a ResolveRead plan may pass 64 KiB), so the machine checks each
+    // RESPONSE from its header alone. The lb
     // encodes every envelope itself; one that is not a field sequence is refused unsent, as an oversized one
     let Some((service, method)) = nv_stx_rpc::exec::request_kind(envelope) else {
         return Ok(Err(OpenError::TooLarge));

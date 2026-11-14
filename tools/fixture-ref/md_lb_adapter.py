@@ -369,20 +369,43 @@ def meta_entry(name, value):
 
 
 def lb_read_plan(pages=None, kind=1, release=1, seq=3, conf=90, etag=b"\x9a" * 16, length=5, gen=GEN,
-                 plan=PLAN_TOKEN, pubver=AUTO, lastmod=LAST_MODIFIED, ctype=CTYPE, meta=None, lineage=b""):
+                 plan=PLAN_TOKEN, pubver=AUTO, lastmod=LAST_MODIFIED, ctype=CTYPE, meta=None, lineage=b"", sources=()):
     """`pubver` AUTO: Versioned(GEN); None: field 12 absent (the null version); bytes: those DM-CBE bytes.
     `meta` None: USER_META; a list of (name, value): those entries (SEAM-03 0.22 fields 12-15).
-    `lineage`: S3.5 slice 3a field 17 `lineage_ref` (omitted when empty, so an ordinary plan's bytes are unchanged)."""
+    `lineage`: S3.5 slice 3a field 17 `lineage_ref` (omitted when empty, so an ordinary plan's bytes are unchanged).
+    `sources`: S3.5 slice 3b-i field 18, encoded `LineageSource` messages (none: zero bytes)."""
     pages = [page()] if pages is None else pages
     pubver = public_version_versioned() if pubver is AUTO else pubver
     meta = USER_META if meta is None else meta
     return (f_bytes(1, plan) + f_bytes(2, gen) + f_varint(3, seq) + f_varint(4, kind) + f_varint(5, length)
             + f_bytes(6, etag) + f_varint(7, release) + f_repeated(8, pages) + f_varint(9, 6) + f_varint(10, 30_000)
             + f_varint(11, conf) + (b"" if pubver is None else f_present(12, pubver)) + f_varint(13, lastmod)
-            + f_bytes(14, ctype) + f_repeated(15, [meta_entry(n, v) for n, v in meta]) + f_bytes(17, lineage))
+            + f_bytes(14, ctype) + f_repeated(15, [meta_entry(n, v) for n, v in meta]) + f_bytes(17, lineage)
+            + f_repeated(18, list(sources)))
 
 
 LINEAGE = bytes([0x51] * 16)  # S3.5 slice 3a: a DerivedArtifactId (SEAM-02 kind 0x0047), opaque 16 non-zero bytes
+
+# S3.5 slice 3b-i: LbReadPlan field 18, the lineage row's sources
+SRC_BUCKET, SRC_BUCKET_2, SRC_GEN = ident(0x56), ident(0x57), ident(0x58)
+CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
+
+
+def version_text(g):
+    """A Versioned public version ID's SEAM-02 §3.4 text, by hand: `1`, then the 128-bit generation as 26 lowercase
+    Crockford base32 digits, most significant first (so the first digit carries 3 bits)."""
+    n = int.from_bytes(g, "big")
+    return ("1" + "".join(CROCKFORD[(n >> (5 * (25 - i))) & 31] for i in range(26))).encode()
+
+
+def lineage_source(bucket=SRC_BUCKET, key=b"src/a.jpg", version=b"", name=b"photos"):
+    """LineageSource: bucket_id 1, key 2, version_id 3 (a string; empty: the current version), bucket_name 4."""
+    return f_bytes(1, bucket) + f_bytes(2, key) + f_bytes(3, version) + f_bytes(4, name)
+
+
+LINEAGE_SOURCES = [lineage_source(),
+                   lineage_source(bucket=SRC_BUCKET_2, key=b"raw/b.tif", version=version_text(SRC_GEN),
+                                  name=b"raw-photos")]
 
 
 def lb_read_plan_dm(**kw):
@@ -519,6 +542,8 @@ def cases():
         # S3.5 slice 3a: ResolveReadRequest field 7 and LbReadPlan field 17 (the ordinary cases above are unchanged)
         ("resolve-read-lineage-aware", RR, "-", "a lineage-aware caller: field 7 true (S3.5 slice 3a)", resolve_read(aware=True)),
         ("lb-read-plan-lineage", PL, "4", "the lb-read-plan object plus a lineage link, field 17 (S3.5 slice 3a)", lb_read_plan(lineage=LINEAGE)),
+        # S3.5 slice 3b-i: LbReadPlan field 18 (every case above is unchanged)
+        ("lb-read-plan-lineage-sources", PL, "4", "the lineage case plus two sources, field 18: one current, one a named version (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=LINEAGE_SOURCES)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -707,6 +732,19 @@ def cases():
         ("pl-lineage-ref-17", PL, "4", "lineage_ref of 17 bytes (S3.5 slice 3a)", lb_read_plan(lineage=LINEAGE + b"\x51")),
         ("pl-lineage-ref-zero", PL, "4", "lineage_ref all zero (S3.5 slice 3a)", lb_read_plan(lineage=bytes(16))),
         ("pl-delete-marker-with-lineage", PL, "4", "a delete marker with a lineage_ref (S3.5 slice 3a)", lb_read_plan_dm(lineage=LINEAGE)),
+        # S3.5 slice 3b-i: LbReadPlan field 18, each source in shape, at most 64, and only with field 17
+        ("pl-sources-without-lineage", PL, "4", "a source without a lineage_ref (S3.5 slice 3b-i)", lb_read_plan(sources=[lineage_source()])),
+        ("pl-delete-marker-with-sources", PL, "4", "a delete marker with a source (S3.5 slice 3b-i)", lb_read_plan_dm(sources=[lineage_source()])),
+        ("pl-65-sources", PL, "4", "65 sources (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(key=b"k%02d" % i) for i in range(65)])),
+        ("pl-source-bucket-15", PL, "4", "a source bucket_id of 15 bytes (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(bucket=SRC_BUCKET[:15])])),
+        ("pl-source-bucket-zero", PL, "4", "a source bucket_id all zero (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(bucket=bytes(16))])),
+        ("pl-source-key-empty", PL, "4", "a source with no key (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(key=b"")])),
+        ("pl-source-key-1025", PL, "4", "a source key of 1,025 bytes (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(key=b"k" * 1025)])),
+        ("pl-source-key-not-utf8", PL, "4", "a source key that is not UTF-8 (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(key=b"\xff")])),
+        ("pl-source-name-absent", PL, "4", "a source with no bucket name (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(name=b"")])),
+        ("pl-source-name-upper", PL, "4", "a source bucket name with an upper-case letter (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(name=b"Photos")])),
+        ("pl-source-version-upper", PL, "4", "a source version_id in upper case, a non-canonical spelling (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(version=version_text(SRC_GEN).upper())])),
+        ("pl-source-version-generation", PL, "4", "a source version_id in the internal generation's gn_ form (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(version=b"gn_" + version_text(SRC_GEN)[1:])])),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]
