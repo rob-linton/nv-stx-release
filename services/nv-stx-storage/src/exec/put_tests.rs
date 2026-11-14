@@ -2308,6 +2308,36 @@ mod bed_rerun {
             stamp: crate::stamp::StampClock,
             pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            let store = MemStore::default();
+            serve_keyed(
+                script,
+                publisher,
+                bucket,
+                meters,
+                live,
+                stamp,
+                pre_publish,
+                &KeyProviderHandle::Absent,
+                &store,
+            )
+        }
+
+        /// [`serve_with`] with the host's key provider `keys`, writing into `store` (WP-M0-20 4c slice 2b).
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "serve_with's inputs and the two the key path adds"
+        )]
+        fn serve_keyed(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
+            stamp: crate::stamp::StampClock,
+            pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
+            keys: &KeyProviderHandle,
+            store: &MemStore,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -2319,7 +2349,6 @@ mod bed_rerun {
                 claim.bucket = Some(b);
             }
             let mut fx = Fx::from(sp);
-            let store = MemStore::default();
             let g = reserve_write(&mut fx, A, 1);
             let mut env = put_with(A, &claim, v("token-put-stage-a"), GEN, Some(3), g);
             set_attempt(&mut env, 1);
@@ -2335,14 +2364,14 @@ mod bed_rerun {
                     lb: lb_peer(),
                     lb_admission: lb_service().admission,
                     reads: &reads,
-                    store: &store,
+                    store,
                     scope: store_scope(),
                     reclaim: None,
                     stripe: None,
                     ec: None,
                     publisher,
                     rt: rt.handle(),
-                    keys: &KeyProviderHandle::Absent,
+                    keys,
                     meters,
                     live,
                     // the record path: this test watches the records' staging lease
@@ -3014,12 +3043,87 @@ mod bed_rerun {
             let mut s = Script::default();
             three_byte_put(&mut s);
             let publisher = Pub::new(Then::Commit);
-            let (r, _) = serve_on(&mut s, &publisher, Some(b));
+            let store = MemStore::default();
+            let (r, _) = serve_keyed(
+                &mut s,
+                &publisher,
+                Some(b),
+                &PutMeters::default(),
+                None,
+                crate::stamp::tests::ANY,
+                None,
+                &KeyProviderHandle::Absent,
+                &store,
+            );
             let f = r.unwrap_err();
             assert_eq!(f.error.code(), err::ERR_FEATURE_NOT_INSTALLED);
             assert_eq!(f.status, RpcStatus::Failed);
             assert!(s.sent.is_empty(), "{:?}", s.sent);
             assert_eq!(publisher.count(), 0);
+            // WP-M0-20 4c slice 2b: nothing reached the store either, in this build and in a `provider-cp-011` one
+            assert!(
+                store.written.lock().unwrap().is_empty(),
+                "a record was written"
+            );
+            assert_eq!(store.flat_calls(), 0);
+        }
+
+        /// WP-M0-20 4c slice 2b (SEAM-15 INV-KEY-03), DENY, `provider-cp-011` builds: a configured data-KMS whose
+        /// last connect failed refuses the same encrypted-bucket PUT with `ERR_DEPENDENCY_UNAVAILABLE` before
+        /// `Accepted`, nothing written or published (the UploadPart refusal is `cp011::tests`'s `sealer_for` case).
+        /// ALLOW: the same unavailable KMS still serves a raw bucket's PUT (no key call on the raw path, INV-KEY-01).
+        #[cfg(feature = "provider-cp-011")]
+        #[test]
+        fn deny_unavailable_kms_refuses_an_encrypted_bucket_put_and_serves_a_raw_one() {
+            let keys = crate::cp011::tests::unreachable_keys("put-deny");
+            let mut b = bucket_ctx(BUCKET);
+            b.encryption.mode = EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap();
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let store = MemStore::default();
+            let (r, _) = serve_keyed(
+                &mut s,
+                &publisher,
+                Some(b),
+                &PutMeters::default(),
+                None,
+                crate::stamp::tests::ANY,
+                None,
+                &keys,
+                &store,
+            );
+            let f = r.unwrap_err();
+            assert_eq!(f.error.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+            assert_eq!(f.status, RpcStatus::Failed);
+            assert!(s.sent.is_empty(), "{:?}", s.sent);
+            assert_eq!(publisher.count(), 0);
+            assert!(
+                store.written.lock().unwrap().is_empty(),
+                "a record was written"
+            );
+            // ALLOW: the raw path makes no key call, so the unavailable KMS does not stop it
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let store = MemStore::default();
+            let (r, _) = serve_keyed(
+                &mut s,
+                &publisher,
+                None,
+                &PutMeters::default(),
+                None,
+                crate::stamp::tests::ANY,
+                None,
+                &keys,
+                &store,
+            );
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
         }
 
         /// PRESERVE, the arm end to end: `Accepted` carries the four grants and a `payload_bind` that
