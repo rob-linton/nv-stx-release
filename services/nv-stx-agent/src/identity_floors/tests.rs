@@ -59,8 +59,25 @@ impl Journal for FaultJournal {
         }
         self.store.append_batch(records)
     }
+    fn append_recovery_action(
+        &mut self,
+        records: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        // the store's own Recovery class (a 0x0100 and a state record required)
+        self.store
+            .append::<crate::journal::store::RecoveryAction>(records)
+    }
     fn frames(&self) -> &[Frame] {
         self.store.frames()
+    }
+    fn tombstones(&self) -> &[nv_stx_journal::tombstone::Tombstone] {
+        self.store.tombstones()
     }
     fn read_only(&self) -> bool {
         self.force_read_only || self.store.read_only().is_some()
@@ -1521,4 +1538,423 @@ fn advance_mode_writes_floors_then_mode_record_then_audit_in_one_batch() {
             "the mode record follows its floors"
         );
     });
+}
+
+// ---- S5.5 slice 2: the MK recovery rotation (SEAM-13 §3.5; the SEAM-17/-19 co-owner's Q1-Q3 rulings and nv-stx's
+// must-haves of 15 November 2026)
+
+const ROOT: crate::devmode::audit::Peer = crate::devmode::audit::Peer {
+    uid: 0,
+    gid: 0,
+    pid: 1,
+};
+
+/// The rotation's audit record.
+fn rotated_audit() -> (u16, u16, Vec<u8>) {
+    crate::devmode::audit::record(NODE, 1, ROOT, crate::devmode::audit::DevEvent::MkRotated)
+        .unwrap()
+}
+
+/// Development, disabling and production-ineligible at epoch 3 (the disable's batch floors at key epoch 1).
+fn ineligible(s: &JournalFloorStore) {
+    use NodeMode::{Development, Disabling, ProductionIneligible};
+    s.advance_mode(&mode_rec_of(Development, 2), &[]).unwrap();
+    s.advance_mode(&mode_rec_of(Disabling, 3), &[]).unwrap();
+    s.advance_mode(&mode_rec_of(ProductionIneligible, 3), &[])
+        .unwrap();
+}
+
+fn mk_spki_of(card: &Card, name: &str) -> Option<Vec<u8>> {
+    card.fks.public_key_spki(name).ok()
+}
+
+fn count(st: &Store, ty: u16) -> usize {
+    st.frames().iter().filter(|f| f.record_type == ty).count()
+}
+
+/// A rotation built and signed outside the store (a crash window or a hand-made journal): stages a new key under
+/// [`MK_STAGING_KEY_NAME`] and returns the `0x8010` and `0x8013` payloads, with `edit` applied to the record before
+/// it is signed. Nothing is written.
+fn staged_rotation(card: &Card, edit: impl FnOnce(&mut NodeIdentityRef)) -> (Vec<u8>, Vec<u8>) {
+    let st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    let history = floors_frames(&st);
+    drop(st);
+    let current = card.load().unwrap();
+    let digest =
+        node_ref::history_digest(history.iter().map(|f| (f.seq, f.payload.as_slice()))).unwrap();
+    let new_spki = card.fks.generate(MK_STAGING_KEY_NAME).unwrap();
+    let new_key = *card
+        .fks
+        .derive_secret(MK_STAGING_KEY_NAME, MAC_KEY_INFO)
+        .unwrap();
+    let prior = history.last().unwrap().payload.clone();
+    let input = RotationInput {
+        current: &current,
+        prior_bytes: &prior,
+        old_key: &card.mac(),
+        history: digest,
+        new_spki: &new_spki,
+        new_key: &new_key,
+        issued_at_ms: 9,
+    };
+    let (_, floors_bytes, mut rec) = rotation_batch(&input, |_| Ok(())).unwrap();
+    edit(&mut rec);
+    let rec_bytes = rec.sign(&*card.fks, MK_STAGING_KEY_NAME).unwrap();
+    (rec_bytes, floors_bytes)
+}
+
+/// ALLOW, the real-node path of the store: on a production-ineligible card the rotation writes 0x8010, 0x8013 and the
+/// audit record as one Recovery-class batch (in that order), the new MK replaces the old one, the floors are at key
+/// epoch 2 under the new fingerprint, a restart folds them, the key epoch at the disable is still read (1), and the
+/// requalification at the rotated epoch is accepted and reads Production after a restart.
+#[test]
+fn a_recovery_rotation_then_requalification_reaches_production_across_restarts() {
+    use nv_stx_journal::frame::FLAG_BATCH_START;
+    let (card, a) = Card::activated("rotate-ok");
+    let old_spki = mk_spki_of(&card, MK_KEY_NAME).unwrap();
+    let rotated = card.with(card.keys(), |j, s| {
+        ineligible(s);
+        let f = s.rotate_mk_recovery(5, &[rotated_audit()]).unwrap();
+        let g = j.lock().unwrap();
+        let frames = g.store.frames();
+        let tail = &frames[frames.len() - 3..];
+        assert_eq!(
+            tail.iter().map(|f| f.record_type).collect::<Vec<_>>(),
+            vec![
+                node_ref::RECORD_TYPE,
+                RECORD_TYPE,
+                crate::journal::store::AUDIT_RECORD
+            ],
+            "Q3: 0x8010, 0x8013, 0x0100"
+        );
+        assert_eq!(tail[0].flags & FLAG_BATCH_START, FLAG_BATCH_START);
+        assert_eq!(tail[2].flags & FLAG_BATCH_END, FLAG_BATCH_END);
+        assert_eq!(tail[1].seq, tail[0].seq + 1);
+        f
+    });
+    let new_spki = mk_spki_of(&card, MK_KEY_NAME).unwrap();
+    assert_ne!(new_spki, old_spki, "the old MK is destroyed");
+    assert!(mk_spki_of(&card, MK_STAGING_KEY_NAME).is_none());
+    assert_eq!(rotated.key_epoch, key_epoch(2));
+    assert_eq!(
+        rotated.mk_fingerprint,
+        NodeFingerprint::compute(&a.node_id, &new_spki).unwrap()
+    );
+    assert_eq!(rotated.mode, NodeMode::ProductionIneligible);
+    // a restart folds the rotated history
+    assert_eq!(card.load().unwrap(), rotated);
+    card.with(card.keys(), |_, s| {
+        assert_eq!(s.last_mode_batch_key_epoch(), Ok(Some(key_epoch(1))));
+        s.advance_mode(&requalify_rec(2), &[]).unwrap();
+    });
+    let f = card.load().unwrap();
+    assert_eq!((f.mode, f.key_epoch), (NodeMode::Production, key_epoch(2)));
+}
+
+/// DENY: a rotation outside ProductionIneligible (in Production, in Development) is refused before any key or record
+/// is made.
+#[test]
+fn a_rotation_outside_production_ineligible_writes_nothing() {
+    let (card, _) = Card::activated("rotate-not-pi");
+    let mk = mk_spki_of(&card, MK_KEY_NAME);
+    card.with(card.keys(), |j, s| {
+        let before = frames_of(j);
+        let refused = Err(ModeWriteError::Rotation(
+            "an MK recovery rotation needs a ProductionIneligible node",
+        ));
+        assert_eq!(s.rotate_mk_recovery(5, &[rotated_audit()]), refused);
+        s.advance_mode(&mode_rec_of(NodeMode::Development, 2), &[])
+            .unwrap();
+        let before_dev = frames_of(j);
+        assert_eq!(s.rotate_mk_recovery(5, &[rotated_audit()]), refused);
+        assert_eq!(frames_of(j), before_dev);
+        assert!(before < before_dev);
+    });
+    assert_eq!(mk_spki_of(&card, MK_KEY_NAME), mk);
+    assert!(mk_spki_of(&card, MK_STAGING_KEY_NAME).is_none());
+}
+
+/// nv-stx's must-have 2, at the writer. ALLOW: the carried floors are the last record, which is the fold of the whole
+/// history. DENY: an older record that also verifies under the old MK; new floors that lower a floor.
+#[test]
+fn the_rotation_batch_carries_the_whole_history_fold_and_never_lowers_a_floor() {
+    let (card, _) = Card::activated("rotate-must-have-2");
+    card.with(card.keys(), |_, s| {
+        s.advance(|f| {
+            f.trust_bundle_generation = Some(TrustBundleGeneration::new(4).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        ineligible(s);
+    });
+    let st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    let history = floors_frames(&st);
+    drop(st);
+    let current = card.load().unwrap();
+    let new_spki = card.fks.generate(MK_STAGING_KEY_NAME).unwrap();
+    let new_key = *card
+        .fks
+        .derive_secret(MK_STAGING_KEY_NAME, MAC_KEY_INFO)
+        .unwrap();
+    let digest =
+        node_ref::history_digest(history.iter().map(|f| (f.seq, f.payload.as_slice()))).unwrap();
+    let old_key = card.mac();
+    let last = history.last().unwrap().payload.clone();
+    let first = history.first().unwrap().payload.clone();
+    let base = RotationInput {
+        current: &current,
+        prior_bytes: &last,
+        old_key: &old_key,
+        history: digest,
+        new_spki: &new_spki,
+        new_key: &new_key,
+        issued_at_ms: 1,
+    };
+    let (next, _, rec) = rotation_batch(&base, |_| Ok(())).unwrap();
+    assert_eq!(next.key_epoch, key_epoch(2));
+    assert_eq!(rec.prior.unwrap().prior_floors, last);
+    // DENY: the first record (validly MAC'd under the old MK, but not the fold of the history)
+    let older = RotationInput {
+        prior_bytes: &first,
+        ..base
+    };
+    assert_eq!(
+        rotation_batch(&older, |_| Ok(())).map(|_| ()),
+        Err(FloorError::Damaged(
+            "the carried floors are not the fold of the whole history"
+        ))
+    );
+    // DENY: new floors that lower the trust-bundle floor
+    assert_eq!(
+        rotation_batch(&base, |f| {
+            f.trust_bundle_generation = Some(TrustBundleGeneration::new(3).unwrap());
+            Ok(())
+        })
+        .map(|_| ()),
+        Err(FloorError::Rollback {
+            field: FloorField::TrustBundleGeneration
+        })
+    );
+}
+
+/// Crash window 1 (Q3): the batch was durable, the replace did not happen. The reader refuses (the record names
+/// another MK); the start's settle promotes the staged key, destroying the old MK, and the floors then fold at key
+/// epoch 2. Crash window 2: a staged key with no durable batch is an orphan: destroyed, the old MK and floors stand.
+#[test]
+fn both_crash_windows_are_settled_at_start() {
+    // window 1
+    let (card, _) = Card::activated("rotate-crash-durable");
+    card.with(card.keys(), |_, s| ineligible(s));
+    let (rec, floors_bytes) = staged_rotation(&card, |_| {});
+    let staged = mk_spki_of(&card, MK_STAGING_KEY_NAME).unwrap();
+    {
+        let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+        st.append::<crate::journal::store::RecoveryAction>(&[
+            (node_ref::RECORD_TYPE, node_ref::PAYLOAD_VERSION, rec),
+            (RECORD_TYPE, PAYLOAD_VERSION, floors_bytes),
+            rotated_audit(),
+        ])
+        .unwrap();
+    }
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged(
+            "the 0x8010 record does not name the current MK"
+        )),
+        "without the settle the reader refuses"
+    );
+    let st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    assert_eq!(
+        settle_staged_mk(st.frames(), &card.keys()),
+        Ok(Settled::Promoted)
+    );
+    assert_eq!(mk_spki_of(&card, MK_KEY_NAME), Some(staged));
+    assert!(mk_spki_of(&card, MK_STAGING_KEY_NAME).is_none());
+    // idempotent: a second start has nothing to settle
+    assert_eq!(
+        settle_staged_mk(st.frames(), &card.keys()),
+        Ok(Settled::Nothing)
+    );
+    drop(st);
+    assert_eq!(card.load().unwrap().key_epoch, key_epoch(2));
+
+    // window 2
+    let (card, _) = Card::activated("rotate-crash-orphan");
+    card.with(card.keys(), |_, s| ineligible(s));
+    let old = mk_spki_of(&card, MK_KEY_NAME);
+    let want = card.load().unwrap();
+    let _ = staged_rotation(&card, |_| {});
+    let st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    assert_eq!(
+        settle_staged_mk(st.frames(), &card.keys()),
+        Ok(Settled::Discarded)
+    );
+    drop(st);
+    assert_eq!(mk_spki_of(&card, MK_KEY_NAME), old);
+    assert!(mk_spki_of(&card, MK_STAGING_KEY_NAME).is_none());
+    assert_eq!(card.load().unwrap(), want);
+}
+
+/// A failed write of the rotation batch is outcome-unknown: the handle latches and the staged key is kept; the next
+/// start decides from the journal (nothing durable: the orphan is destroyed, the old MK stands).
+#[test]
+fn a_failed_rotation_write_latches_and_the_start_decides() {
+    let (card, _) = Card::activated("rotate-io");
+    let old = mk_spki_of(&card, MK_KEY_NAME);
+    card.with(card.keys(), |j, s| {
+        ineligible(s);
+        j.lock().unwrap().fail_next = true;
+        assert!(matches!(
+            s.rotate_mk_recovery(5, &[rotated_audit()]),
+            Err(ModeWriteError::Journal(_))
+        ));
+        assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
+    });
+    assert!(mk_spki_of(&card, MK_STAGING_KEY_NAME).is_some());
+    let st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    assert_eq!(
+        settle_staged_mk(st.frames(), &card.keys()),
+        Ok(Settled::Discarded)
+    );
+    drop(st);
+    assert_eq!(mk_spki_of(&card, MK_KEY_NAME), old);
+    assert_eq!(card.load().unwrap().key_epoch, key_epoch(1));
+}
+
+/// DENY at the reader (every case written by hand under the new MK, then the key promoted as a start would):
+/// a rotation whose history digest is not the journal's; one carrying an older record than the last; one not followed
+/// by its floors; floors after it that lower a floor.
+#[test]
+fn a_rotated_history_that_breaks_the_fold_is_damage() {
+    type Case = (
+        &'static str,
+        fn(&mut NodeIdentityRef),
+        bool,
+        Option<fn(&mut IdentityFloors)>,
+        FloorError,
+    );
+    let cases: [Case; 4] = [
+        (
+            "digest",
+            |r| r.prior.as_mut().unwrap().prior_history_sha256 = [0xEE; 32],
+            true,
+            None,
+            FloorError::Damaged(
+                "the floors before the rotation are not the history the rotation signed",
+            ),
+        ),
+        (
+            "older carried",
+            |_| {},
+            true,
+            None,
+            FloorError::Damaged("the last floors before the rotation are not the carried floors"),
+        ),
+        (
+            "no floors",
+            |_| {},
+            false,
+            None,
+            FloorError::Damaged("a rotation record is not followed by its floors"),
+        ),
+        (
+            "lowered after",
+            |_| {},
+            true,
+            Some(|f| {
+                f.trust_bundle_generation = Some(TrustBundleGeneration::new(1).unwrap());
+            }),
+            FloorError::Rollback {
+                field: FloorField::TrustBundleGeneration,
+            },
+        ),
+    ];
+    for (what, edit, with_floors, after, want) in cases {
+        let (card, _) = Card::activated("rotate-deny");
+        card.with(card.keys(), |_, s| {
+            s.advance(|f| {
+                f.trust_bundle_generation = Some(TrustBundleGeneration::new(4).unwrap());
+                Ok(())
+            })
+            .unwrap();
+            ineligible(s);
+        });
+        let first = {
+            let st = Store::open_settled(&card.jdir(), NODE).unwrap();
+            floors_frames(&st).first().unwrap().payload.clone()
+        };
+        let older = what == "older carried";
+        let (rec, floors_bytes) = staged_rotation(&card, |r| {
+            edit(r);
+            if older {
+                // the first record names the same node, epoch and MK, so the record itself is well formed
+                let mut p = IdentityFloors::decode(&first, 1, &card.mac()).unwrap();
+                p.mode = NodeMode::ProductionIneligible;
+                r.prior.as_mut().unwrap().prior_floors = first.clone();
+            }
+        });
+        let new_key = *card
+            .fks
+            .derive_secret(MK_STAGING_KEY_NAME, MAC_KEY_INFO)
+            .unwrap();
+        {
+            let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+            st.append_batch(&[(node_ref::RECORD_TYPE, node_ref::PAYLOAD_VERSION, rec)])
+                .unwrap();
+            if with_floors {
+                st.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, floors_bytes.clone())])
+                    .unwrap();
+            } else {
+                st.append_batch(&[(0x8023, 1, vec![0])]).unwrap();
+            }
+            if let Some(lower) = after {
+                let mut f = IdentityFloors::decode(&floors_bytes, 1, &new_key).unwrap();
+                lower(&mut f);
+                st.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, f.encode(&new_key).unwrap())])
+                    .unwrap();
+            }
+        }
+        card.fks.replace(MK_STAGING_KEY_NAME, MK_KEY_NAME).unwrap();
+        assert_eq!(card.load(), Err(want), "{what}");
+    }
+}
+
+/// The co-owner's Q2 test and M1: rotate, compact, restart: the floors read at key epoch 2 (the pre-rotation history
+/// is gone, a tombstone covers it), the key epoch at the disable comes from the rotation record, the requalification
+/// is accepted, and after a second compaction and restart the node reads Production.
+#[test]
+fn rotate_compact_restart_requalify_compact_restart_reads_production() {
+    let (card, _) = Card::activated("rotate-compact");
+    card.with(card.keys(), |_, s| {
+        ineligible(s);
+        s.rotate_mk_recovery(5, &[rotated_audit()]).unwrap();
+    });
+    let want = card.load().unwrap();
+    {
+        let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+        assert!(count(&st, RECORD_TYPE) > 1, "harness: a history to fold");
+        st.compact(&[&IdentityFloorsFold::new(card.keys())])
+            .unwrap()
+            .expect("compacted");
+        assert_eq!(count(&st, RECORD_TYPE), 1);
+        assert_eq!(count(&st, node_ref::RECORD_TYPE), 1);
+    }
+    assert_eq!(
+        card.load().unwrap(),
+        want,
+        "rotated floors after compaction"
+    );
+    card.with(card.keys(), |_, s| {
+        // M1: the disable batch's floors were compacted away; the rotation record carries the key epoch at disable
+        assert_eq!(s.last_mode_batch_key_epoch(), Ok(Some(key_epoch(1))));
+        s.advance_mode(&requalify_rec(2), &[]).unwrap();
+    });
+    {
+        let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+        st.compact(&[&IdentityFloorsFold::new(card.keys())])
+            .unwrap()
+            .expect("compacted");
+    }
+    let f = card.load().unwrap();
+    assert_eq!((f.mode, f.key_epoch), (NodeMode::Production, key_epoch(2)));
 }

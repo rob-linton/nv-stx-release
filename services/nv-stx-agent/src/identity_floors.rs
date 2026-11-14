@@ -48,6 +48,7 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
@@ -63,7 +64,7 @@ use nv_stx_identity::node_ref::{
     self, NodeIdentityRef, PriorIdentity, RotationReason, SignedNodeIdentityRef,
     VerifiedNodeIdentityRef,
 };
-use nv_stx_journal::frame::{FLAG_BATCH_END, Frame};
+use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_SNAPSHOT, FLAG_TOMBSTONE, Frame};
 use nv_stx_journal::tombstone;
 use nv_stx_types::generation::{DevelopmentEpoch, KeyEpoch};
 use nv_stx_types::id::NodeId;
@@ -203,6 +204,25 @@ fn last_folded_seq(frames: &[Frame]) -> Option<u64> {
         .map(|f| f.seq)
 }
 
+/// The journal's frames as a fold reads them: the kept frames, then the newest snapshot's tombstone runs as frames
+/// (flags `snapshot | tombstone`, at their run's last seq), which `Journal::frames` does not return. A missing frame
+/// is compacted only when one of these covers it.
+fn fold_frames(j: &dyn Journal) -> Cow<'_, [Frame]> {
+    let runs = j.tombstones();
+    if runs.is_empty() {
+        return Cow::Borrowed(j.frames());
+    }
+    let mut v = j.frames().to_vec();
+    v.extend(runs.iter().map(|t| Frame {
+        flags: FLAG_SNAPSHOT | FLAG_TOMBSTONE,
+        seq: t.last_seq,
+        record_type: tombstone::RECORD_TYPE,
+        payload_version: tombstone::PAYLOAD_VERSION,
+        payload: tombstone::encode(t),
+    }));
+    Cow::Owned(v)
+}
+
 /// Brings the handle's state up to the journal it holds locked (module doc, "Several handles").
 ///
 /// # Errors
@@ -223,7 +243,7 @@ fn sync(inner: &mut Inner, j: &dyn Journal) -> Result<(), FloorError> {
         return Err(FloorError::Unavailable);
     }
     // SEAM-13 INV-ID-12: another handle's records are taken only after the checks a restart applies (fold)
-    inner.state = fold(j.frames(), false, &inner.keys);
+    inner.state = fold(&fold_frames(&*j), false, &inner.keys);
     inner.seen = last;
     Ok(())
 }
@@ -709,7 +729,7 @@ impl JournalFloorStore {
         let (state, seen) = {
             let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
             (
-                fold(j.frames(), j.read_only(), &keys),
+                fold(&fold_frames(&*j), j.read_only(), &keys),
                 last_folded_seq(j.frames()),
             )
         };
@@ -735,7 +755,7 @@ impl JournalFloorStore {
         let journal = Arc::clone(&inner.journal);
         let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
         // SEAM-13 INV-ID-12: the open's checks, never "latest wins"
-        inner.state = fold(j.frames(), j.read_only(), &inner.keys);
+        inner.state = fold(&fold_frames(&*j), j.read_only(), &inner.keys);
         inner.seen = last_folded_seq(j.frames());
         Ok(())
     }
@@ -837,14 +857,15 @@ impl JournalFloorStore {
         if let State::Latched(e) = &inner.state {
             return Err(e.clone());
         }
-        let Some((seq, _)) = mode_records(j.frames())?.pop() else {
+        let Some((seq, _)) = mode_records(&fold_frames(&*j))?.pop() else {
             return Ok(None);
         };
-        let epochs = fold_floors_epochs(j.frames(), &inner.keys)?
+        let epochs = fold_floors_epochs(&fold_frames(&*j), &inner.keys)?
             .map(|(_, e)| e)
             .unwrap_or_default();
         // M1: a compacted disable batch falls back to the recovery rotation's prior key epoch
-        Ok(batch_key_epoch(j.frames(), &epochs, seq)?.or(rotation_prior_after(j.frames(), seq)))
+        Ok(batch_key_epoch(&fold_frames(&*j), &epochs, seq)?
+            .or(rotation_prior_after(&fold_frames(&*j), seq)))
     }
 
     /// Writes one development-mode transition (SEAM-19 §3.21): the floors advanced to `rec`'s `mode` and
@@ -886,7 +907,7 @@ impl JournalFloorStore {
         // SEAM-13 INV-ID-12: the transition follows the persisted mode record: its epoch rises, it completes a disable
         // at the same epoch, or it requalifies (the fold checked the history at sync, so this re-read cannot fail on a
         // Ready handle)
-        let records = mode_records(j.frames()).map_err(floors_err)?;
+        let records = mode_records(&fold_frames(&*j)).map_err(floors_err)?;
         let persisted = records
             .last()
             .map_or(NEVER_ENTERED, |(_, r)| (r.mode, r.development_epoch));
@@ -907,16 +928,16 @@ impl JournalFloorStore {
                     "rotated_key_epoch is not the identity floors' key_epoch",
                 ));
             }
-            let epochs = fold_floors_epochs(j.frames(), &inner.keys)
+            let epochs = fold_floors_epochs(&fold_frames(&*j), &inner.keys)
                 .map_err(floors_err)?
                 .map(|(_, e)| e)
                 .unwrap_or_default();
             // M1 of the 1a+1b review: where compaction dropped the disable batch's floors, the recovery rotation
             // written since carries the key epoch held at the disable
             let at_disable = match records.last() {
-                Some((seq, _)) => batch_key_epoch(j.frames(), &epochs, *seq)
+                Some((seq, _)) => batch_key_epoch(&fold_frames(&*j), &epochs, *seq)
                     .map_err(floors_err)?
-                    .or(rotation_prior_after(j.frames(), *seq)),
+                    .or(rotation_prior_after(&fold_frames(&*j), *seq)),
                 None => None,
             };
             match at_disable {
@@ -1010,7 +1031,9 @@ impl JournalFloorStore {
             return Err(floors_err(e));
         }
         // SEAM-13 INV-ID-19: the recovery rotation is the development exit's, on a ProductionIneligible node only
-        if persisted_mode(j.frames()).map_err(floors_err)?.0 != NodeMode::ProductionIneligible {
+        if persisted_mode(&fold_frames(&*j)).map_err(floors_err)?.0
+            != NodeMode::ProductionIneligible
+        {
             return Err(ModeWriteError::Rotation(
                 "an MK recovery rotation needs a ProductionIneligible node",
             ));

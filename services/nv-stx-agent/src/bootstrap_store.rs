@@ -47,6 +47,7 @@ use nv_stx_auth::node::journal::{
     NODE_ADMIN_ROLE, NodeActivationRecord, PAYLOAD_VERSION,
 };
 use nv_stx_journal::frame::Frame;
+use nv_stx_journal::tombstone::Tombstone;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
@@ -65,6 +66,11 @@ pub(crate) trait Journal: Send {
     fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError>;
     /// The committed frames, in seq order.
     fn frames(&self) -> &[Frame];
+    /// The newest snapshot's tombstone runs (SEAM-19 §3.20): what compaction dropped, which [`Journal::frames`] does
+    /// not show. A test double without compaction has none.
+    fn tombstones(&self) -> &[Tombstone] {
+        &[]
+    }
     /// Whether the journal refuses appends (damaged at open, or after an I/O failure).
     fn read_only(&self) -> bool;
     /// The state (journal) share as `(used, budget)` bytes, or `None` when the journal cannot say (a test double).
@@ -156,6 +162,9 @@ impl Journal for Store {
     }
     fn node_id(&self) -> Option<[u8; 16]> {
         Some(Store::node_id(self))
+    }
+    fn tombstones(&self) -> &[Tombstone] {
+        Store::tombstones(self)
     }
     fn audit_tier(&self) -> Option<nv_stx_telemetry::audit::proto::ReserveTier> {
         Some(Store::audit_tier(self))
