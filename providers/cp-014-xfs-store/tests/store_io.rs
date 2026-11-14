@@ -2283,7 +2283,7 @@ mod recycling {
 /// every read is the bytes the test wrote; the store's stats only show which path ran.
 mod data_io_modes {
     use super::*;
-    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice, ReadMode};
 
     const MIN: u64 = 4096;
     const MARK: u8 = 0xEE;
@@ -2295,6 +2295,50 @@ mod data_io_modes {
             direct_min_bytes: MIN,
             write_direct: false,
             zero_ahead: true,
+            read_advice: ReadAdvice::None,
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
+    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
+    /// The oracle of each count is the number of reads the test made (one reader per read).
+    #[test]
+    fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
+        for advice in ReadAdvice::ALL {
+            for mode in ReadMode::ALL {
+                let pool = pool_with(AllocationState::Active);
+                let st = store_io(
+                    &pool,
+                    ALIGN,
+                    DataIo {
+                        read_advice: advice,
+                        ..io(mode, false)
+                    },
+                );
+                let sc = scope(&OWNER, rw());
+                let d = OWNER.security_domain_id;
+                let small = pattern(1, 3000);
+                let big = pattern(2, (1 << 20) + 77);
+                let rs = block_on(st.write_records(
+                    &sc,
+                    batch(&[
+                        record(1, d, &small, &[profile_context()]),
+                        record(2, d, &big, &[profile_context()]),
+                    ]),
+                ))
+                .unwrap();
+                assert_eq!(read_all(&st, &sc, &rs[0]), small, "{advice:?} {mode:?}");
+                assert_eq!(read_all(&st, &sc, &rs[1]), big, "{advice:?} {mode:?}");
+                check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+                sealed(&st, &sc, &rs[1], &big);
+                let s = st.data_io_stats();
+                let want = match (advice, mode) {
+                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
+                    _ => 0,
+                };
+                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
+            }
         }
     }
 
@@ -2664,6 +2708,7 @@ mod data_io_modes {
                 direct_min_bytes: DIRECT_MIN,
                 write_direct,
                 zero_ahead: true,
+                read_advice: ReadAdvice::None,
             }
         }
 
