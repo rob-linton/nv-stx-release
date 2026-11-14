@@ -43,6 +43,9 @@
 //! actor reaches none), and outbox partition 0 as `emit` writes it (OutboxEvent `0x70` insert-if-absent, its
 //! OutboxPartitionHead `0x71` get and compare-and-set). Every other family, actor or partition, every range read but
 //! `0xC0`'s, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
+//! (KMS 2e (ii-a2); nv-stx5's ruling B of 14 November 2026) it also makes the owner check's two administrative point
+//! gets, each pinned to one exact key built from the verified scope: its own tenant's TenantRecord `0x01` and its own
+//! actor's Principal `0x04` under that tenant. No other administrative family or key, no range read, no write.
 //!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
@@ -80,9 +83,9 @@ use crate::authority::{
     FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
     FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
     FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
-    FAMILY_SESSION, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
-    Versioned,
+    FAMILY_SESSION, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION,
+    MarkerPut, MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey,
+    Record, RecordKey, ScopePurpose, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -166,6 +169,12 @@ pub fn family_admitted(
                 (FAMILY_ADMIN_AUDIT_EVENT, Scan) | (FAMILY_ADMIN_AUDIT_BATCH, Get | Put)
             );
     }
+    if purpose == ScopePurpose::NamespaceProfileAdmin && domain == DomainClass::Administrative {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
+        // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
+        // other administrative family, no range read, no write
+        return matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) && op == Get;
+    }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
         return false;
@@ -235,6 +244,10 @@ pub struct ScopeGate {
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
     /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
     profile_idem: Option<Vec<u8>>,
+    /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the exact administrative keys the owner check reads, each with its
+    /// family: the scope's tenant's TenantRecord `0x01` and, when the scope names an actor, that actor's Principal
+    /// `0x04` under the same tenant.
+    profile_admin: Vec<(u8, Vec<u8>)>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
@@ -302,6 +315,22 @@ impl ScopeGate {
             }
             _ => None,
         };
+        let mut profile_admin = Vec::new();
+        if let (ScopePurpose::NamespaceProfileAdmin, Some(tenant)) =
+            (scope.purpose(), scope.tenant_id())
+        {
+            profile_admin.push((
+                FAMILY_TENANT_RECORD,
+                TenantRecordKey { tenant }.encode(scope)?,
+            ));
+            if let Some(actor) = scope.profile_actor() {
+                let k = PrincipalKey {
+                    home: Some(tenant),
+                    principal: *actor,
+                };
+                profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+            }
+        }
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -309,6 +338,19 @@ impl ScopeGate {
             cursors: Vec::new(),
             wrote: false,
             profile_idem,
+            profile_admin,
+        })
+    }
+
+    /// Under `NamespaceProfileAdmin`, whether `key` of administrative `family` is exactly one of the owner check's
+    /// keys (`None` for any other family: not an administrative read of this purpose).
+    fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
+        (self.purpose == ScopePurpose::NamespaceProfileAdmin
+            && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+        .then(|| {
+            self.profile_admin
+                .iter()
+                .any(|(f, k)| *f == family && k.as_slice() == key)
         })
     }
 
@@ -331,6 +373,10 @@ impl ScopeGate {
             // SEAM-03 INV-MD-30: (KMS 2e (ii-a2)) the namespace-level partition 0 only: its head, its events
             FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            // (KMS 2e (ii-a2)) the owner check's two administrative rows, already pinned exactly by `own_key`
+            FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL => {
+                self.profile_admin_key(family, key) == Some(true)
+            }
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
@@ -342,6 +388,10 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
+        if let Some(exact) = self.profile_admin_key(family, key) {
+            return if exact { Ok(()) } else { Err(violation()) };
         }
         if self.purpose == ScopePurpose::ClusterSessionRead {
             return if exact_session_key(family, key) {

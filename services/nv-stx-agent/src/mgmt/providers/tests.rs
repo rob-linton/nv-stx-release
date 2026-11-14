@@ -441,8 +441,10 @@ fn a_missing_executable_is_unavailable_and_nothing_is_dialled() {
     sup.unwrap().stop();
 }
 
-/// R1's session test from the host's side: the provider's HELLO is admitted for the family and digest, a DISPATCH is
-/// answered `ERR_FEATURE_PLANNED`, and after the host disconnects the provider serves a second session.
+/// R1's session test from the host's side: the provider's HELLO is admitted for the family and digest, a DISPATCH that
+/// is not a served route is answered `ERR_FEATURE_PLANNED`, and after the host disconnects the provider serves a second
+/// session. (KMS 2e (ii-a2)) Method 1 is now `METHOD_ROUTE`: a route naming an operation CP-023 does not serve is still
+/// planned, and a route body that is not a `DispatchRequest` is `ERR_MALFORMED_MESSAGE`; any other method stays planned.
 #[test]
 fn a_dispatch_is_answered_feature_planned_and_a_second_session_is_served() {
     use nv_stx_extension_api::provider_channel::host::DispatchIds;
@@ -466,9 +468,35 @@ fn a_dispatch_is_answered_feature_planned_and_a_second_session_is_served() {
         )
         .unwrap();
         let reply = s
-            .dispatch(0, 1, b"{}", Duration::from_secs(5), &ids)
+            .dispatch(0, 2, b"{}", Duration::from_secs(5), &ids)
             .unwrap();
         assert_eq!(reply.status, "ERR_FEATURE_PLANNED");
+        let unserved = nv_stx_mgmt_api::dispatch::DispatchRequest {
+            request_id: vec![0x41; 16],
+            operation: "namespaces.delete".to_owned(),
+            deadline_unix_ms: nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK,
+            ..Default::default()
+        };
+        let reply = s
+            .dispatch(
+                0,
+                nv_stx_mgmt_api::dispatch::METHOD_ROUTE,
+                &prost::Message::encode_to_vec(&unserved),
+                Duration::from_secs(5),
+                &ids,
+            )
+            .unwrap();
+        assert_eq!(reply.status, "ERR_FEATURE_PLANNED");
+        let reply = s
+            .dispatch(
+                0,
+                nv_stx_mgmt_api::dispatch::METHOD_ROUTE,
+                b"{}",
+                Duration::from_secs(5),
+                &ids,
+            )
+            .unwrap();
+        assert_eq!(reply.status, "ERR_MALFORMED_MESSAGE");
         // the host disconnects without SHUTDOWN
         drop(s);
     }
