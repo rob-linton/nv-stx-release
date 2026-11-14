@@ -518,20 +518,19 @@ pub(crate) fn outer_request(
     {
         return Err(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413));
     }
-    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; a row with no
-    // revision precondition (a create) does not read the header, so it is neither bound nor forwarded
-    let (if_match_text, if_match) = match row.revision {
-        RevisionRule::IfMatchRequired => {
-            let text = match input.if_match {
-                Ok(Some(t)) => t,
-                Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
-                Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
-            };
-            let rev = revision_of(text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
-            (Some(text), Some(rev))
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; (S4.7 slice 5) a row
+    // with no revision rule carries none, whatever the request sent
+    let if_match_text = match (row.revision, input.if_match) {
+        (_, Err(())) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+        (RevisionRule::IfMatchRequired, Ok(Some(t))) => Some(t),
+        (RevisionRule::IfMatchRequired, Ok(None)) => {
+            return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED));
         }
-        RevisionRule::None => (None, None),
+        (RevisionRule::None, Ok(_)) => None,
     };
+    let if_match = if_match_text
+        .map(|t| revision_of(t).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT)))
+        .transpose()?;
     // SEAM-20 INV-ERR-24: the key is required on a mutating route and judged before anything runs (§3.16); a
     // non-mutating row (S4.18 B3a's verify, `not_applicable`) does not read the header, so it is neither bound nor
     // forwarded

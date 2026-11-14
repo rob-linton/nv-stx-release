@@ -51,6 +51,7 @@ fn g(n: u64) -> NonZeroU64 {
 /// L2: the product decision for `p` reading an object in a bucket `OWNER` owns, with no bucket policy.
 fn product(p: u8) -> DecisionEffect {
     let snap = PolicySnapshot {
+        role_grants: None,
         scope: scope(),
         bucket: Some(bucket()),
         policy_generation: PolicyGeneration::new(7).unwrap(),

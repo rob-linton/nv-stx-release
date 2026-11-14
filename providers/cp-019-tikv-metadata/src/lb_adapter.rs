@@ -78,6 +78,8 @@ mod listing;
 mod multipart_listing;
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
+#[path = "lb_adapter_role_bindings.rs"]
+mod role_bindings;
 #[path = "lb_adapter_search.rs"]
 mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
@@ -1427,6 +1429,10 @@ where
                 _ => (Vec::new(), None),
             };
             let bucket_has_folders = bucket.is_some() && folders_ever;
+            // SEAM-14 INV-AUZ-16: (S4.7 slice 3, §3.9) a non-owner caller's own namespace role bindings, in this snapshot
+            let role_bindings =
+                role_bindings::read_caller_bindings(&mut snap, &scope, credential, bucket_owner)
+                    .await?;
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1442,6 +1448,7 @@ where
                 bucket_has_folders,
                 folders,
                 caller_mapping,
+                role_bindings,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent

@@ -1,0 +1,246 @@
+//! S4.7 slice 5: CP-023's role-binding create and revoke. ALLOW: a valid create forwards exactly the inner create
+//! (subject and built-in role only) and answers 201 with the public view; a revoke forwards the binding ID and answers
+//! 200; a revoke of a revoked binding (no audit, nothing written) answers 200. DENY, nothing forwarded: the
+//! authorization pre-check's refusal; a role outside the built-in namespace roles, an unknown field, a malformed ID.
+//! DENY: a write answered without this namespace's T1 audit reference is outcome unknown, never a success.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::cell::RefCell;
+
+use nv_stx_errors::ErrorCode;
+use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
+use nv_stx_types::principal::PrincipalContext;
+
+use super::*;
+
+const RID: [u8; 16] = [0x41; 16];
+const TENANT: [u8; 16] = [0x61; 16];
+const NS: [u8; 16] = [0x81; 16];
+const SUBJECT: [u8; 16] = [0x5b; 16];
+const BINDING: [u8; 16] = [0xb1; 16];
+const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+
+fn cluster() -> dispatch::AuthorityScope {
+    dispatch::AuthorityScope {
+        kind: dispatch::AuthorityKind::Cluster as i32,
+        id: vec![0x0c; 16],
+    }
+}
+
+fn request(operation: &str, body: &str) -> DispatchRequest {
+    DispatchRequest {
+        request_id: RID.to_vec(),
+        operation: operation.into(),
+        target_chain: vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: TENANT.to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: NS.to_vec(),
+            },
+        ],
+        path_params: Vec::new(),
+        body: body.as_bytes().to_vec(),
+        deadline_unix_ms: 1_800_000_002_000,
+        authority: Some(cluster()),
+        principal: Some(dispatch::PrincipalContext {
+            principal_id: vec![0x5a; 16],
+            kind: dispatch::PrincipalKind::LocalUser as i32,
+            home_tenant_id: TENANT.to_vec(),
+            credential_id: vec![0x6c; 16],
+            credential_generation: 3,
+            authority: Some(cluster()),
+        }),
+        idempotency: Some(dispatch::IdempotencyBinding {
+            key_fingerprint: FP.to_vec(),
+            binding_digest: vec![0xd1; 32],
+            actor_key_digest: vec![0xa7; 32],
+        }),
+        if_match: None,
+        development_epoch: 0,
+        principal_state_generation: 7,
+    }
+}
+
+/// A T1 audit reference of this namespace.
+fn t1() -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, AuditStreamRef, OutboxPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
+        audit_ref::Position,
+    };
+    prost::Message::encode_to_vec(&AuditRef {
+        stream: Some(AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: Tel::Namespace as i32,
+                node_id: Vec::new(),
+                tenant_id: TENANT.to_vec(),
+                namespace_id: NS.to_vec(),
+            }),
+            stream_kind: StreamKind::T1 as i32,
+            partition: vec![0, 0],
+        }),
+        event_id: vec![0xae; 16],
+        position: Some(Position::Outbox(OutboxPosition {
+            partition: 0,
+            commit_order: 9,
+        })),
+    })
+}
+
+struct Authz(Result<(), ErrorCode>);
+impl ProfileAuthorizer for Authz {
+    fn may_update(&self, _: &PrincipalContext, t: &ProfileTarget) -> Result<(), ErrorCode> {
+        assert_eq!((t.tenant, t.namespace), (TENANT, NS));
+        self.0
+    }
+}
+
+/// A stand-in CP-019: records the inner requests and answers `status`, the binding, `revision` and `audit`.
+struct Fwd {
+    seen: RefCell<Vec<DispatchRequest>>,
+    answer: DispatchResponse,
+}
+impl Fwd {
+    fn new(status: u32, revision: u64, audit: Vec<u8>) -> Self {
+        Self {
+            seen: RefCell::new(Vec::new()),
+            answer: DispatchResponse {
+                status,
+                body: BINDING.to_vec(),
+                etag_revision: Some(revision),
+                audit_ref: audit,
+            },
+        }
+    }
+}
+impl MetadataForward for Fwd {
+    fn forward(&self, inner: &DispatchRequest) -> Forwarded {
+        self.seen.borrow_mut().push(inner.clone());
+        Forwarded::Answered(self.answer.clone())
+    }
+}
+
+fn detail_code(r: &DispatchResponse) -> String {
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    p["detail_code"].as_str().unwrap_or_default().to_owned()
+}
+
+fn view(r: &DispatchResponse) -> serde_json::Value {
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+fn create_json(role: &str) -> String {
+    let p = PrincipalId::from_bytes(SUBJECT).unwrap();
+    format!(r#"{{"principal_id":"{p}","role":"{role}"}}"#)
+}
+
+#[test]
+fn s47_5_allow_a_create_forwards_the_subject_and_role_and_answers_201() {
+    let f = Fwd::new(201, 1, t1());
+    let r = create(
+        &request(CREATE_OPERATION, &create_json("namespace.key-admin")),
+        &Authz(Ok(())),
+        &f,
+    );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let v = view(&r);
+    assert_eq!(
+        v["role_binding_id"],
+        RoleBindingId::from_bytes(BINDING).unwrap().to_string()
+    );
+    assert_eq!(
+        (v["state"].as_str(), v["revision"].as_str()),
+        (Some("active"), Some("1"))
+    );
+    assert_eq!(r.audit_ref, t1());
+    let seen = f.seen.borrow();
+    let [inner] = seen.as_slice() else {
+        panic!("one forward")
+    };
+    assert_eq!(inner.operation, INNER_CREATE);
+    assert_eq!(
+        (inner.request_id.as_slice(), inner.if_match),
+        (RID.as_slice(), None)
+    );
+    let b: NamespaceRoleBinding = prost::Message::decode(inner.body.as_slice()).unwrap();
+    assert_eq!(
+        b,
+        NamespaceRoleBinding {
+            subject: Some(Subject::PrincipalId(SUBJECT.to_vec())),
+            role_id: ROLE_NAMESPACE_KEY_ADMIN.to_vec(),
+            ..NamespaceRoleBinding::default()
+        }
+    );
+}
+
+#[test]
+fn s47_5_deny_refused_authorization_or_a_body_outside_the_shape_forwards_nothing() {
+    let p = PrincipalId::from_bytes(SUBJECT).unwrap();
+    for (authz, body, want) in [
+        (
+            Err(nv_stx_errors::auz::AUZ_DENIED),
+            create_json("namespace.admin"),
+            "AUZ_DENIED",
+        ),
+        (Ok(()), create_json("namespace.owner"), "MGT_FIELD_INVALID"),
+        (
+            Ok(()),
+            format!(r#"{{"principal_id":"{p}","role":"namespace.admin","delegable":true}}"#),
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            Ok(()),
+            r#"{"principal_id":"pr_nope","role":"namespace.admin"}"#.to_owned(),
+            "MGT_FIELD_INVALID",
+        ),
+    ] {
+        let f = Fwd::new(201, 1, t1());
+        let r = create(&request(CREATE_OPERATION, &body), &Authz(authz), &f);
+        assert_eq!(detail_code(&r), want, "{body}");
+        assert!(f.seen.borrow().is_empty(), "{body}: nothing forwarded");
+    }
+}
+
+#[test]
+fn s47_5_allow_a_revoke_and_a_revoke_of_a_revoked_binding() {
+    let b = RoleBindingId::from_bytes(BINDING).unwrap();
+    let body = format!(r#"{{"role_binding_id":"{b}"}}"#);
+    // a write: Revoked at revision 2, with its audit row
+    let f = Fwd::new(200, 2, t1());
+    let r = revoke(&request(REVOKE_OPERATION, &body), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        (view(&r)["state"].as_str(), view(&r)["revision"].as_str()),
+        (Some("revoked"), Some("2"))
+    );
+    let inner = f.seen.borrow()[0].clone();
+    assert_eq!(inner.operation, INNER_REVOKE);
+    let sent: NamespaceRoleBinding = prost::Message::decode(inner.body.as_slice()).unwrap();
+    assert_eq!(sent.binding_id, BINDING.to_vec());
+    assert!(sent.subject.is_none() && sent.role_id.is_empty());
+    // already revoked: nothing written, no audit reference, still 200 revoked
+    let f = Fwd::new(200, 2, Vec::new());
+    let r = revoke(&request(REVOKE_OPERATION, &body), &Authz(Ok(())), &f);
+    assert_eq!(
+        (r.status, view(&r)["state"].as_str()),
+        (200, Some("revoked"))
+    );
+}
+
+#[test]
+fn s47_5_deny_a_create_without_its_audit_reference_is_outcome_unknown() {
+    let f = Fwd::new(201, 1, Vec::new());
+    let r = create(
+        &request(CREATE_OPERATION, &create_json("namespace.admin")),
+        &Authz(Ok(())),
+        &f,
+    );
+    assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
+}

@@ -213,14 +213,154 @@ pub(crate) async fn owner_check<T: BucketAdminTxn>(
             && p.record.principal_id.as_slice() == actor
             && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
     if owner {
-        Ok(())
-    } else {
-        tracing::info!(
-            operation = %idem.operation,
-            "owner-only mutation refused: the caller is not this tenant's active root"
-        );
-        Err(denied())
+        return Ok(());
     }
+    // (S4.7) a member who is not the root: Active in this tenant at its session's generation, in an Active tenant,
+    // granted the update by a role binding of this namespace (namespace.key-admin, §3.9 row 13)
+    let member = matches!((&t, &p), (Some(t), Some(p))
+        if t.record.state == TENANT_ACTIVE
+            && p.record.state == PRINCIPAL_ACTIVE
+            && p.record.state_generation == idem.principal_state_generation
+            && p.record.principal_id.as_slice() == actor
+            && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
+    if member
+        && role_grants(txn, scope, tenant, idem.actor)
+            .await
+            .map_err(fault)?
+    {
+        return Ok(());
+    }
+    tracing::info!(
+        "namespace profile update refused: the caller is neither this tenant's active root nor granted the update"
+    );
+    Err(denied())
+}
+
+/// The most of a namespace's `0x43` rows the grant check reads: a family at or over it grants nothing (refused, never
+/// truncated).
+const BINDINGS_SCANNED_MAX: u32 = nv_stx_metadata::authority::MAX_SCAN_READ;
+/// The most of the caller's own `Active` bindings the grant check locks: over it, nothing is granted.
+const OWN_BINDINGS_MAX: usize = 32;
+
+/// Whether a role binding of `scope`'s namespace grants `actor` the profile update, by SEAM-14's
+/// [`effective_permission`](nv_stx_auth::rbac::effective_permission). Reads this namespace's `0x43` rows in the
+/// update's own transaction and re-reads the caller's own `Active` ones locked, so a concurrent revoke conflicts with
+/// this commit instead of racing it. No trusted time reaches this check, so a time-bound binding grants nothing.
+async fn role_grants<T: BucketAdminTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    tenant: nv_stx_types::id::TenantId,
+    actor: PrincipalId,
+) -> Result<bool, MdError> {
+    use nv_stx_auth::rbac::{AuthzTarget, Permission, PrincipalView, effective_permission};
+    use nv_stx_metadata::authority::ScopedRange;
+    use nv_stx_metadata::records::role_binding::{
+        BindingBody as _, NamespaceRoleBinding, RoleBindingState, binding_subject::Subject,
+    };
+    let Some(namespace) = scope.namespace_id() else {
+        return Ok(false);
+    };
+    let own = |b: &NamespaceRoleBinding| {
+        b.binding_state() == Some(RoleBindingState::Active)
+            && matches!(b.subject(), Some(Subject::PrincipalId(p)) if p.as_slice() == actor.as_bytes().as_slice())
+    };
+    let rows = txn
+        .scan(
+            &ScopedRange::<NamespaceRoleBinding>::family(),
+            BINDINGS_SCANNED_MAX,
+        )
+        .await?;
+    if u32::try_from(rows.len()).unwrap_or(u32::MAX) >= BINDINGS_SCANNED_MAX {
+        tracing::warn!(
+            limit = BINDINGS_SCANNED_MAX,
+            "namespace profile update: the namespace's role bindings reach the scan bound; none grants"
+        );
+        return Ok(false);
+    }
+    let keys: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, v)| own(&v.record))
+        .map(|(k, _)| k)
+        .collect();
+    if keys.len() > OWN_BINDINGS_MAX {
+        tracing::warn!(
+            limit = OWN_BINDINGS_MAX,
+            "namespace profile update: the caller holds more role bindings than the bound; none grants"
+        );
+        return Ok(false);
+    }
+    let mut held = Vec::with_capacity(keys.len());
+    for k in &keys {
+        // SEAM-14 INV-AUZ-62: locked, so a revoke committed after this read conflicts with the update
+        if let Some(v) = txn.get_for_update::<NamespaceRoleBinding>(k).await?
+            && own(&v.record)
+            && let Some(h) = held_binding(&v.record, actor, tenant, namespace)
+        {
+            held.push(h);
+        }
+    }
+    let view = PrincipalView {
+        id: actor,
+        home: nv_stx_types::principal::PrincipalHome::Tenant(tenant),
+        active: true,
+        assurance: 1,
+        active_tenant_root_of: None,
+    };
+    let Ok(action) = nv_stx_auth::catalogue::ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE.parse()
+    else {
+        return Ok(false);
+    };
+    let target = AuthzTarget {
+        action,
+        tenant,
+        namespace,
+        reason_given: false,
+    };
+    Ok(matches!(
+        effective_permission(&view, &target, &held, 0),
+        Permission::Allow(_)
+    ))
+}
+
+/// `b` as the evaluator reads it: a namespace-scope binding of `tenant`/`namespace` with no time bound and only
+/// conditions the evaluator decides without a clock; anything else (another scope or namespace, an expiry, a
+/// `NotBefore`/`NotAfter`, a field that does not parse) is `None` and grants nothing.
+fn held_binding(
+    b: &nv_stx_metadata::records::role_binding::NamespaceRoleBinding,
+    actor: PrincipalId,
+    tenant: nv_stx_types::id::TenantId,
+    namespace: nv_stx_types::id::NamespaceId,
+) -> Option<nv_stx_auth::rbac::HeldBinding> {
+    use nv_stx_auth::rbac::{Condition, HeldBinding, ResourceScope};
+    use nv_stx_metadata::records::role_binding::{
+        BindingBody as _, BindingScopeKind, binding_condition::Condition as C,
+    };
+    use nv_stx_types::id::{RoleBindingId, RoleId};
+    let s = b.scope()?;
+    let in_ns = BindingScopeKind::try_from(s.kind).ok()? == BindingScopeKind::Namespace
+        && s.tenant_id.as_slice() == tenant.as_bytes().as_slice()
+        && s.namespace_id.as_slice() == namespace.as_bytes().as_slice();
+    if !in_ns || b.not_after_ns.is_some() {
+        return None;
+    }
+    let conditions = b
+        .conditions()
+        .iter()
+        .map(|c| match c.condition? {
+            C::MinAssurance(v) => Some(Condition::MinAssurance(u8::try_from(v).ok()?)),
+            C::RequireReason(_) => Some(Condition::RequireReason),
+            C::NotBeforeMs(_) | C::NotAfterMs(_) => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(HeldBinding {
+        binding: RoleBindingId::from_bytes(b.binding_id().try_into().ok()?).ok()?,
+        principal: actor,
+        role: RoleId::from_bytes(b.role_id().try_into().ok()?).ok()?,
+        scope: ResourceScope::Namespace(tenant, namespace),
+        conditions,
+        active: true,
+        not_after_ns: None,
+    })
 }
 
 async fn stage<T: BucketAdminTxn, F: ProfileAudit>(

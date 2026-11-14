@@ -1675,6 +1675,7 @@ async fn start_and_serve(
             &cfg.pools,
             cfg.bed_plain_pools,
             cfg.small_record_lanes,
+            cfg.large_record_lanes,
             cfg.data_io,
             cfg.drive_writers,
             b,
@@ -1730,6 +1731,7 @@ async fn start_and_serve(
             rows,
             product_node,
             cfg.small_record_lanes,
+            cfg.large_record_lanes,
             data_io,
             host,
         ))

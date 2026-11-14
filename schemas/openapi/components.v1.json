@@ -2055,6 +2055,36 @@
           }
         }
       },
+      "RoleBindingCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/role-bindings (S4.7 slice 5, API-B14; SEAM-03 NamespaceRoleBinding 0x43): the principal of the tenant to grant and the built-in namespace role (SEAM-14 §3.9). The binding has namespace scope, no expiry, no conditions and is not delegable",
+        "required": ["principal_id", "role"],
+        "properties": {
+          "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "role": { "type": "string", "enum": ["namespace.admin", "namespace.key-admin"] }
+        }
+      },
+      "RoleBindingRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/role-binding-revocations (S4.7 slice 5, API-B14): the binding of this namespace to revoke. It is kept, Revoked, never deleted",
+        "required": ["role_binding_id"],
+        "properties": {
+          "role_binding_id": { "type": "string", "pattern": "^rb_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "RoleBindingView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace role binding as recorded (S4.7 slice 5, API-B14): its ID, its state and its revision (the binding's generation), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "required": ["role_binding_id", "state", "revision"],
+        "properties": {
+          "role_binding_id": { "type": "string", "pattern": "^rb_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["active", "revoked"] },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,

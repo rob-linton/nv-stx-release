@@ -46,6 +46,8 @@
 //! (KMS 2e (ii-a2); nv-stx5's ruling B of 14 November 2026) it also makes the owner check's two administrative point
 //! gets, each pinned to one exact key built from the verified scope: its own tenant's TenantRecord `0x01` and its own
 //! actor's Principal `0x04` under that tenant. No other administrative family or key, no range read, no write.
+//! (S4.7) It also gets and range-reads its own namespace's NamespaceRoleBinding `0x43` rows, read only, for a member's
+//! `namespace.key-admin` grant; no write or delete of them.
 //!
 //! (S4.18 B4; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupPolicyAdmin`] has the same shape with other own rows: its
 //! namespace's BackupPolicy `0xB0` rows of kind `0x01` only and its Destination `0x0E` rows, point gets and
@@ -69,14 +71,29 @@ use crate::authority::{
     FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
     FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
     FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL, FAMILY_SESSION,
-    FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut,
-    MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey, Record,
-    RecordKey, ScopePurpose, TenantRecordKey, Versioned,
+    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL,
+    FAMILY_SESSION, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION,
+    MarkerPut, MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey,
+    Record, RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
 use crate::records::outbox::OutboxConsumer;
+use crate::records::role_binding::{
+    FAMILY_NAMESPACE_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
+};
+
+/// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
+/// `RoleBindingAdmin`, and (S4.18 B4) `BackupPolicyAdmin`): they share the owner check's exact administrative reads,
+/// the actor's own `0x0B` rows and outbox partition 0.
+fn namespace_admin(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::BackupPolicyAdmin
+    )
+}
 
 /// What a typed operation does to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,13 +120,13 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
     )
 }
 
-/// The grant-scoped single-namespace mutators: `NamespaceProfileAdmin` and (S4.18 B4) `BackupPolicyAdmin`. Each
-/// reaches its own namespace's ruled rows insert-if-absent, its own actor's Idempotency `0x0B` rows, outbox partition
-/// 0, and the owner check's two exact administrative point gets; they differ only in their own namespace families.
+/// The grant-scoped single-namespace mutators that write insert-if-absent: `NamespaceProfileAdmin` and (S4.18 B4)
+/// `BackupPolicyAdmin`. `RoleBindingAdmin` has its own put rule (revoke by compare-and-set), so it is not one.
 fn admin_mutator(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
@@ -145,7 +162,7 @@ pub fn family_admitted(
             )
             && op == Get;
     }
-    if admin_mutator(purpose) && domain == DomainClass::Administrative {
+    if namespace_admin(purpose) && domain == DomainClass::Administrative {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
         // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
         // other administrative family, no range read, no write
@@ -191,6 +208,19 @@ pub fn family_admitted(
         ScopePurpose::NamespaceProfileAdmin => matches!(
             (family, op),
             (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
+                // (S4.7) the namespace's own role bindings, read only: a member's namespace.key-admin grant
+                | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling of 14 November 2026) the namespace's own 0x43 rows, read
+        // and written (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), its namespace NsPolicy
+        // stripes (the all-stripe bump), the actor's own idempotency record and outbox partition 0; no delete
+        ScopePurpose::RoleBindingAdmin => matches!(
+            (family, op),
+            (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan | Put)
+                | (FAMILY_POLICY_STRIPE, Get | Put)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -234,10 +264,16 @@ pub struct ScopeGate {
     /// family: the scope's tenant's TenantRecord `0x01` and, when the scope names an actor, that actor's Principal
     /// `0x04` under the same tenant.
     profile_admin: Vec<(u8, Vec<u8>)>,
+    /// `RoleBindingAdmin` (S4.7 slice 5): each `0x43` row this transaction point-read, with its value and revision
+    /// (`None`: absent), the base a revoke's compare-and-set must move from.
+    bindings: Vec<(Vec<u8>, BindingSeen)>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
 const PROFILE_PARTITION: [u8; 2] = 0u16.to_be_bytes();
+
+/// A `0x43` row as this transaction read it: its body and revision, `None` when absent.
+type BindingSeen = Option<(NamespaceRoleBinding, u64)>;
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
 type CursorSeen = Option<(u64, u64)>;
@@ -281,7 +317,7 @@ impl ScopeGate {
             _ => Vec::new(),
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
-            (p, Some(actor)) if admin_mutator(p) && !header.is_empty() => {
+            (p, Some(actor)) if namespace_admin(p) && !header.is_empty() => {
                 let mut p = header.clone();
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
@@ -290,15 +326,21 @@ impl ScopeGate {
             _ => None,
         };
         let mut profile_admin = Vec::new();
-        if let (true, Some(tenant)) = (admin_mutator(scope.purpose()), scope.tenant_id()) {
+        if let (p, Some(tenant)) = (scope.purpose(), scope.tenant_id())
+            && namespace_admin(p)
+        {
             profile_admin.push((
                 FAMILY_TENANT_RECORD,
                 TenantRecordKey { tenant }.encode(scope)?,
             ));
-            if let Some(actor) = scope.profile_actor() {
+            // (S4.7 slice 5) a RoleBindingAdmin create also reads its subject's row, under the same tenant
+            for principal in [scope.profile_actor(), scope.binding_subject()]
+                .into_iter()
+                .flatten()
+            {
                 let k = PrincipalKey {
                     home: Some(tenant),
-                    principal: *actor,
+                    principal: *principal,
                 };
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
@@ -311,13 +353,14 @@ impl ScopeGate {
             wrote: false,
             profile_idem,
             profile_admin,
+            bindings: Vec::new(),
         })
     }
 
     /// Under `NamespaceProfileAdmin`, whether `key` of administrative `family` is exactly one of the owner check's
     /// keys (`None` for any other family: not an administrative read of this purpose).
     fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
-        (admin_mutator(self.purpose) && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+        (namespace_admin(self.purpose) && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
             .then(|| {
                 self.profile_admin
                     .iter()
@@ -328,7 +371,7 @@ impl ScopeGate {
     /// Under `NamespaceProfileAdmin`: `key` (of `family`, already checked to be this namespace's) is one the profile
     /// scope may name: any `0xC0` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
-        if !admin_mutator(self.purpose) {
+        if !namespace_admin(self.purpose) {
             return Ok(());
         }
         let tail = key
@@ -336,11 +379,21 @@ impl ScopeGate {
             .unwrap_or_default();
         let backup = self.purpose == ScopePurpose::BackupPolicyAdmin;
         let ok = match family {
-            FAMILY_NAMESPACE_SECURITY_PROFILE => !backup,
+            FAMILY_NAMESPACE_SECURITY_PROFILE => {
+                self.purpose == ScopePurpose::NamespaceProfileAdmin
+            }
             // SEAM-03 INV-MD-02: (S4.18 B4) BackupRecord kind 0x01 (BackupPolicy) only: never coverage 0x0C or a
             // key-dependency 0x0B row, which the kernel's acceptance alone writes (SEAM-24 INV-BAK-28)
             FAMILY_BACKUP_RECORD => backup && tail.first() == Some(&BACKUP_KIND_POLICY),
             FAMILY_DESTINATION => backup,
+            // SEAM-03 INV-MD-16: (S4.7 slice 5) the namespace's own NsPolicy stripes only, never a bucket's
+            FAMILY_POLICY_STRIPE => {
+                self.purpose == ScopePurpose::RoleBindingAdmin
+                    && tail.first() == Some(&STRIPE_SCOPE_NAMESPACE)
+            }
+            // SEAM-03 INV-MD-02: (S4.7) any of this namespace's role bindings, for the update's grant check; `admit`
+            // refuses every write of them
+            FAMILY_NAMESPACE_ROLE_BINDING => true,
             // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
@@ -425,6 +478,15 @@ impl ScopeGate {
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
     /// the base its compare-and-set must move forward from.
     pub fn read<R: Record>(&mut self, key: &[u8], got: Option<&Versioned<R>>) {
+        // (S4.7 slice 5) a RoleBindingAdmin gate remembers each 0x43 row it point-read: a revoke's base
+        if self.purpose == ScopePurpose::RoleBindingAdmin
+            && R::FAMILY == FAMILY_NAMESPACE_ROLE_BINDING
+        {
+            let seen = got.and_then(|v| binding_of(&v.record).map(|b| (b, v.revision)));
+            self.bindings.retain(|(k, _)| k.as_slice() != key);
+            self.bindings.push((key.to_vec(), seen));
+            return;
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             return;
         }
@@ -480,6 +542,23 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling of 14 November 2026) a role binding is inserted if absent
+        // or revoked by a compare-and-set of exactly Active -> Revoked at generation + 1 from the row this transaction
+        // read; an overwrite, a Revoked -> Active and any other change are refused. The idempotency record and the
+        // outbox event are inserted, the partition head moves by compare-and-set, the NsPolicy stripes are put
+        if self.purpose == ScopePurpose::RoleBindingAdmin {
+            let ok = match R::FAMILY {
+                FAMILY_NAMESPACE_ROLE_BINDING => {
+                    expected == Some(None) || self.revokes(key, v, expected)
+                }
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                FAMILY_POLICY_STRIPE => true,
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
@@ -503,6 +582,26 @@ impl ScopeGate {
         }
         self.wrote = true;
         Ok(())
+    }
+
+    /// Under `RoleBindingAdmin`: whether writing `v` at `key` with compare-and-set `expected` is exactly a revoke of
+    /// the row this transaction read there: that row `Active` at revision `r`, `expected` `Some(Some(r))`, and `v` the
+    /// same row with state `Revoked` and `generation + 1`.
+    fn revokes<R: Record>(&self, key: &[u8], v: &R, expected: Option<Option<u64>>) -> bool {
+        let Some((_, Some((old, revision)))) =
+            self.bindings.iter().find(|(k, _)| k.as_slice() == key)
+        else {
+            return false;
+        };
+        let (Some(new), Some(next)) = (binding_of(v), old.generation.checked_add(1)) else {
+            return false;
+        };
+        let mut want = old.clone();
+        want.state = RoleBindingState::Revoked as i32;
+        want.generation = next;
+        old.state == RoleBindingState::Active as i32
+            && expected == Some(Some(*revision))
+            && new == want
     }
 
     /// Before a delete of `R` at `key`.
@@ -542,6 +641,7 @@ impl ScopeGate {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
@@ -598,6 +698,20 @@ fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
     let mut body = Vec::new();
     v.encode_body(&mut body).ok()?;
     <OutboxConsumer as Record>::decode_body(&body, <OutboxConsumer as Record>::SCHEMA_VERSION).ok()
+}
+
+/// The body of a `0x43` record, through its own codec (`None` for any other record or a body that fails it).
+fn binding_of<R: Record>(v: &R) -> Option<NamespaceRoleBinding> {
+    if R::FAMILY != FAMILY_NAMESPACE_ROLE_BINDING {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <NamespaceRoleBinding as Record>::decode_body(
+        &body,
+        <NamespaceRoleBinding as Record>::SCHEMA_VERSION,
+    )
+    .ok()
 }
 
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules

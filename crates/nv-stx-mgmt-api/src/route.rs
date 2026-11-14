@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(r.idempotency, IdempotencyRule::Required);
         assert_eq!(r.revision, RevisionRule::None);
         assert_eq!(r.body, BodyKind::Json { max_bytes: 4096 });
-        assert_eq!(r.audit_code, Some(95));
+        assert_eq!(r.audit_code, Some(98));
         assert_eq!(ps, vec![("namespace_id", "ns_01h00000000000000000000000")]);
         assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies").is_none());
     }

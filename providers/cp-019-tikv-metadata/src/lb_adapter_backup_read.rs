@@ -321,6 +321,8 @@ where
         // SEAM-14 INV-AUZ-62: membership only for this principal, confirmed in this snapshot
         namespace_member: Some(principal),
         guards: guards.clone(),
+        // S4.7 slice 3: role bindings grant only the bucket limits so far, never the owner's object read (R2)
+        role_grants: None,
     };
     let action = ActionId::from_str(ACTION_GET_OBJECT).map_err(|_| code(err::ERR_INTERNAL))?;
     // nv-stx7's R2 (SEAM-14): the owner's GetObject on the exact bucket and key, through the namespace's evaluator
