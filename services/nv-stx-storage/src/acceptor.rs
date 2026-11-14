@@ -99,9 +99,14 @@ pub(crate) const fn max_sessions_for(big_generic: bool) -> usize {
     if big_generic { 56 } else { 40 }
 }
 
-/// This process's session limit: [`max_sessions_for`] this host (`pools::big_generic_host`, read once).
+/// This process's session limit: [`max_sessions_for`] this host (`pools::big_generic_host`, read once). A build
+/// without the pool provider (`provider-cp-014`, the zero-provider build) has no GET pool and keeps 40.
 pub(crate) fn max_sessions() -> usize {
-    max_sessions_for(crate::pools::big_generic_host())
+    #[cfg(feature = "provider-cp-014")]
+    let big_generic = crate::pools::big_generic_host();
+    #[cfg(not(feature = "provider-cp-014"))]
+    let big_generic = false;
+    max_sessions_for(big_generic)
 }
 /// The key name of storage's file-backed service key in its one-key store.
 pub(crate) const KEY_NAME: &str = "storage-service";
