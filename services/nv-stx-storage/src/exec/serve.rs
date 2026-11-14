@@ -368,8 +368,12 @@ pub(crate) struct DataPath {
     pub(crate) drives: Arc<DriveSet<OpenPool>>,
     /// In `drives`' pool order.
     pools: Vec<PoolData>,
-    /// S6.27: the node-wide round-robin a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object.
+    /// S6.27: the node-wide rotation cursor a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object;
+    /// WP-D3-05 slice 1: CP-013's headroom pick turns it among the pools with near-best room. It counts every pick.
     next_start: AtomicUsize,
+    /// WP-D3-05 slice 1: the picks among more than one pool that fell back to the plain rotation (no pool's capacity
+    /// known with room); touched only then, so the PUT path's one shared counter stays `next_start`.
+    homes_round_robin: AtomicU64,
     /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
     /// `bed_stripe` chooses `Record` for its A/B).
     stripe: StripeMode,
