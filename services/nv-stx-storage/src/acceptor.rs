@@ -11,7 +11,7 @@
 //!
 //! 1. `SO_PEERCRED` ([`admit_peer`], by the process's [`PeerRule`]): on the bed the peer runs as storage's own uid; in
 //!    a product build it runs as the `nvstx-lb` account's uid, never storage's own (SEAM-09 OD-TR-05); else close with
-//!    no bytes; at most [`MAX_SESSIONS`] sessions, a further connection closed at once;
+//!    no bytes; at most [`max_sessions`] sessions, a further connection closed at once;
 //! 2. HELLO within the 5 s handshake deadline (`SessionConfig::hello_timeout_ms`, enforced by `Session::poll`);
 //! 3. the lb's chain to storage's `trust_bundle` (clientAuth), its decision bound to that leaf, role `Lb`, the
 //!    `admission_ref` naming it, then `negotiate_hello` with storage's own offer;
@@ -93,8 +93,21 @@ use nv_stx_identity::revocation::watch::{self, RevocationCheck};
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40 on
 /// the card, so the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare. q114
 /// (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature, the
-/// SEAM-19 §3.28 profile) holds 56, for the lb's 48 exec sessions and its 4 META-only ones with room to spare.
-pub(crate) const MAX_SESSIONS: usize = if cfg!(feature = "generic") { 56 } else { 40 };
+/// SEAM-19 §3.28 profile) on a big host (`pools::host_is_big`, the lb's #2188 bounds) holds 56, for the lb's 48 exec
+/// sessions and its 4 META-only ones with room to spare; every smaller generic host keeps the card's 40. Pure.
+pub(crate) const fn max_sessions_for(big_generic: bool) -> usize {
+    if big_generic { 56 } else { 40 }
+}
+
+/// This process's session limit: [`max_sessions_for`] this host (`pools::big_generic_host`, read once). A build
+/// without the pool provider (`provider-cp-014`, the zero-provider build) has no GET pool and keeps 40.
+pub(crate) fn max_sessions() -> usize {
+    #[cfg(feature = "provider-cp-014")]
+    let big_generic = crate::pools::big_generic_host();
+    #[cfg(not(feature = "provider-cp-014"))]
+    let big_generic = false;
+    max_sessions_for(big_generic)
+}
 /// The key name of storage's file-backed service key in its one-key store.
 pub(crate) const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.
@@ -1623,14 +1636,14 @@ pub(crate) struct ProcessCtx {
     agent: Option<std::path::PathBuf>,
 }
 
-/// One of the [`MAX_SESSIONS`] session slots. It is released on drop, so a session thread that unwinds from a panic,
+/// One of the [`max_sessions`] session slots. It is released on drop, so a session thread that unwinds from a panic,
 /// or a thread that never starts, still gives its slot back.
 struct SessionSlot(Arc<AtomicUsize>);
 
 impl SessionSlot {
-    /// Takes a slot, or `None` when all [`MAX_SESSIONS`] are held (the count is left unchanged).
+    /// Takes a slot, or `None` when all [`max_sessions`] are held (the count is left unchanged).
     fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_SESSIONS {
+        if active.fetch_add(1, Ordering::AcqRel) >= max_sessions() {
             active.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
@@ -1908,11 +1921,11 @@ fn accept_loop(listener: &SeqpacketListener, ctx: &Arc<ProcessCtx>, stop: &Arc<A
                 continue;
             }
         };
-        // SEAM-08 INV-RPC-16: bounded: at most MAX_SESSIONS sessions; a further connection is closed at once
+        // SEAM-08 INV-RPC-16: bounded: at most max_sessions() sessions; a further connection is closed at once
         let Some(slot) = SessionSlot::claim(&ctx.active) else {
             drop(sock);
             tracing::warn!(
-                limit = MAX_SESSIONS,
+                limit = max_sessions(),
                 "nvrpc/1 connection closed: session limit"
             );
             continue;
@@ -5296,12 +5309,13 @@ mod tests {
     #[test]
     fn a_session_slot_is_released_when_its_thread_panics() {
         let active = Arc::new(AtomicUsize::new(0));
-        let mut slots: Vec<SessionSlot> = (0..MAX_SESSIONS)
+        let limit = max_sessions();
+        let mut slots: Vec<SessionSlot> = (0..limit)
             .map(|_| SessionSlot::claim(&active).expect("a free slot"))
             .collect();
-        // DENY: a claim beyond MAX_SESSIONS is refused and leaves the count at the limit
+        // DENY: a claim beyond max_sessions() is refused and leaves the count at the limit
         assert!(SessionSlot::claim(&active).is_none());
-        assert_eq!(active.load(Ordering::Acquire), MAX_SESSIONS);
+        assert_eq!(active.load(Ordering::Acquire), limit);
         // a session thread that panics while holding its slot still releases it (the unwind runs the guard)
         let one = slots.pop().expect("a held slot");
         let joined = std::thread::spawn(move || {
@@ -5310,7 +5324,7 @@ mod tests {
         })
         .join();
         assert!(joined.is_err());
-        assert_eq!(active.load(Ordering::Acquire), MAX_SESSIONS - 1);
+        assert_eq!(active.load(Ordering::Acquire), limit - 1);
         // PRESERVE: the freed slot can be claimed again, and dropping every slot returns the count to zero
         let again = SessionSlot::claim(&active).expect("the freed slot");
         drop(again);
