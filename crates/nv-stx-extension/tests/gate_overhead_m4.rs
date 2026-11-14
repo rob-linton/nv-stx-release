@@ -13,8 +13,13 @@ mod dep_info;
 #[test]
 fn m4_times_continue_round_trips_and_the_deny_probe_denies() {
     let worker = dep_info::example("seccomp_worker");
+    // a 2 s deadline: a debug build under a loaded parallel test run must not time out (the 50 ms default is the
+    // measured configuration, not the smoke test's); the fixture is also the falsification worker
     let out = Command::new(dep_info::example("gate_overhead"))
-        .args(["m4", "--invocations", "200", "--warmup", "20", "--worker"])
+        .args(["m4", "--invocations", "200", "--warmup", "20"])
+        .args(["--deadline-ms", "2000", "--cpus", "auto", "--worker"])
+        .arg(&worker)
+        .arg("--falsify-worker")
         .arg(&worker)
         .output()
         .unwrap();
@@ -37,10 +42,17 @@ fn m4_times_continue_round_trips_and_the_deny_probe_denies() {
         "{text}"
     );
     assert!(text.contains("\"label\":\"not card evidence"), "{text}");
+    // the falsification arm ran on its own worker (its timing is not asserted in a debug build), and both masks the
+    // kernel reports are the pinned cores
+    assert!(
+        text.contains("\"falsification\":{\"spin_us\":100,"),
+        "{text}"
+    );
+    assert!(text.contains("\"confirmed\":true,"), "{text}");
     if cfg!(debug_assertions) {
         assert!(text.contains("\"build\":\"debug\""), "{text}");
         assert!(
-            text.contains("\"performance_outcome\":\"NoData\""),
+            text.contains("\"performance_outcome\":\"NoData\",\"nodata_reasons\":[\"debug-build\""),
             "{text}"
         );
     }
@@ -58,6 +70,8 @@ fn m4_rejects_bad_usage_and_a_worker_that_is_not_there() {
         vec!["m4", "--worker", "/x", "--bogus", "1"],
         vec!["m4", "--worker", "/x", "--context", "lab"],
         vec!["m4", "--worker", "/x", "--deadline-ms", "0"],
+        vec!["m4", "--worker", "/x", "--cpus", "3,3"],
+        vec!["m4", "--worker", "/x", "--cpus", "one"],
     ] {
         let out = Command::new(&exe).args(&args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
