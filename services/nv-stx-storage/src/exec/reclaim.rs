@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nv_stx_cp_017_gc::compaction::{Candidate, CompactionPlanner, CompactionPolicy};
+use nv_stx_cp_017_gc::compaction::{AllocationPlanners, Candidate, CompactionPolicy};
 use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
@@ -245,9 +245,10 @@ pub(crate) struct Reclaimer {
     /// The pass's clock (P3b-2 S2: the bed's system clock, or the synced kernel clock): it times only the reclamation
     /// delay, never anything on disk (SEAM-04 INV-PF-41). A pass with no reading skips, reclaiming nothing.
     clock: crate::stamp::TickStamp,
-    /// S4.4 slice 1 (WP-D3-04 task 3): CP-017's compaction planner, which picks which proposed segments each pass
-    /// compacts (most dead first, a per-pass segment budget, a byte rate). Never held across an await.
-    compaction: Mutex<CompactionPlanner>,
+    /// S4.4 slice 1 (WP-D3-04 task 3): CP-017's compaction planners, one per allocation (keyed by its ID), each picking
+    /// which of its allocation's proposed segments a pass compacts (most dead first, its own per-pass segment budget
+    /// and byte bucket, timed by the monotonic clock; pilot review HIGH and MED). Never held across an await.
+    compaction: Mutex<AllocationPlanners<[u8; 16]>>,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -272,17 +273,17 @@ impl Reclaimer {
             trim_held: core::sync::atomic::AtomicU64::new(0),
             held_warned: Mutex::new(HashMap::new()),
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
-            compaction: Mutex::new(CompactionPlanner::new(CompactionPolicy::default())),
+            compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
         }
     }
 
-    /// Puts the planner under compaction policy `policy`, its bucket full (tests).
+    /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
     #[cfg(test)]
     pub(crate) fn set_compaction(&self, policy: CompactionPolicy) {
         *self
             .compaction
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = CompactionPlanner::new(policy);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AllocationPlanners::new(policy);
     }
 
     /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
@@ -403,11 +404,9 @@ impl Reclaimer {
             Err(_) => return ReclaimRun::default(),
         };
         let mut run = ReclaimRun::default();
-        // S4.4 slice 1: one planner pass per reclaimer pass (the byte bucket refills for the time since the last)
-        self.compaction
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_pass(now);
+        // S4.4 slice 1 (pilot review MED): the planners' buckets refill on the monotonic clock, never the wall clock
+        // `now` above, so a backward wall-clock step never stalls compaction
+        let pass_at = Instant::now();
         let deadline = || Deadline::after(Instant::now(), STEP_DEADLINE);
         for space in &spaces {
             // the cursor advance's marker names a bucket of the namespace: the latest request's
@@ -493,8 +492,10 @@ impl Reclaimer {
                     .iter()
                     .filter(|c| !self.is_held(&c.segment.segment_id))
                     .collect();
-                // S4.4 slice 1 (WP-D3-04 task 3): CP-017 chooses which proposals this pass compacts; it proposes only,
-                // and each chosen one is rechecked row by row under lock in apply_compaction (SEAM-05 INV-IO-33)
+                // S4.4 slice 1 (WP-D3-04 task 3): this allocation's CP-017 planner chooses which of its proposals this
+                // pass compacts, under its own budget and bucket (pilot review HIGH: no namespace takes another's); it
+                // proposes only, and each chosen one is rechecked row by row under lock in apply_compaction (SEAM-05
+                // INV-IO-33)
                 let selection = {
                     let candidates: Vec<Candidate> = proposed
                         .iter()
@@ -507,7 +508,7 @@ impl Reclaimer {
                     self.compaction
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .select(&candidates)
+                        .select(*rc.allocation.as_bytes(), pass_at, &candidates)
                 };
                 run.compact_candidates += proposed.len();
                 run.compact_deferred += selection.deferred;
