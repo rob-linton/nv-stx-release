@@ -4,7 +4,8 @@
 //!
 //! - **Who.** Only the agent's own dispatches: origin `Host` (the agent's `agent.mgmt.cluster` verifier). A provider
 //!   origin (CP-023 or any other) is `AUZ_DENIED` by the allowlist before any handler, so no grant is minted and nothing
-//!   is read. Every other Authorization-role operation (`internal.auz.evaluate` included) stays `ERR_UNSUPPORTED`.
+//!   is read. (S4.21) `internal.auz.evaluate` is served beside it, by [`evaluate`], under the same allowlist; every
+//!   other Authorization-role operation stays `ERR_UNSUPPORTED`.
 //! - **Request.** `DispatchRequest.body` is exactly the 32-byte SHA-256 of the presented access token; any other length
 //!   is `ERR_MALFORMED_MESSAGE`, refused before anything else.
 //! - **Time** (XO ruling TT-A1; SEAM-14 OD-AUZ-05). Storage's qualified time (the SEAM-06 T2 Evaluator the time
@@ -43,16 +44,20 @@ pub(crate) const OP_SESSION_RESOLVE: &str = "internal.auz.session_resolve";
 /// so a longer budget is never even converted.
 const MAX_RESOLVE: Duration = nv_stx_kernel::authority::CLUSTER_SESSION_GRANT_MAX;
 
+/// (S4.21) The namespace authorization decision storage serves beside the resolve ([`evaluate`]).
+pub(crate) const OP_EVALUATE: &str = nv_stx_auth::authz_evaluate::OP_EVALUATE;
+
 /// Whether the Authorization role serves `operation` at all (anything else is `ERR_UNSUPPORTED`).
 pub(crate) fn served(operation: &str) -> bool {
-    operation == OP_SESSION_RESOLVE
+    operation == OP_SESSION_RESOLVE || operation == OP_EVALUATE
 }
 
 /// The Authorization role's allowlist, keyed by origin and deny by default (the SEAM-17 owners' ruling, 13 November
-/// 2026): the agent's own (host) dispatches may name [`OP_SESSION_RESOLVE`]; no provider may name anything.
+/// 2026): the agent's own (host) dispatches may name [`OP_SESSION_RESOLVE`] and (S4.21, the SEAM-17 co-owner's ruling
+/// of 14 November 2026) [`OP_EVALUATE`]; no provider may name anything.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
-    const HOST: &[&str] = &[OP_SESSION_RESOLVE];
+    const HOST: &[&str] = &[OP_SESSION_RESOLVE, OP_EVALUATE];
     match origin {
         Origin::Host => HOST.contains(&operation),
         Origin::Provider { .. } => false,
@@ -77,6 +82,9 @@ pub(crate) trait SessionResolveDeps {
     /// `AUZ_DEPENDENCY_UNAVAILABLE` when the admission is not installed. A stale feed is an alert, never an error
     /// (q122, L2b).
     fn live(&self) -> Result<Self::Live, ErrorCode>;
+    /// (S4.21) Whether the verified catalog knows `scope`'s namespace as its tenant's (matched on the whole pair, as the
+    /// namespace-profile grant's live view is): `false` for an unknown namespace or another tenant's.
+    fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool;
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: Future>(&self, f: F) -> F::Output;
 }
@@ -224,6 +232,9 @@ fn result_body<D: SessionResolveDeps>(
         }
     }
 }
+
+// S4.21: `internal.auz.evaluate`
+pub(crate) mod evaluate;
 
 #[cfg(test)]
 mod tests;

@@ -996,3 +996,7 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
 // S4.7 slice 5: the root's role-binding create and revoke (purpose 26), on these fixtures
 #[path = "role_binding_admin_tests.rs"]
 mod role_binding_admin;
+
+// S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
+#[path = "namespace_authz_tests.rs"]
+mod namespace_authz;
