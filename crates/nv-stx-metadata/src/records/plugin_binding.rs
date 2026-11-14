@@ -153,7 +153,12 @@ impl Subscription {
         }
     }
 
-    fn check(&self) -> Result<(), MdCodecError> {
+    /// R22's rules for one subscription: a subscribable hook, a mode it offers, and `deadline_ms` in 1..=30000 for a
+    /// timed mode and 0 otherwise (a route checks a request with this before any transaction).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` naming the rule broken.
+    pub fn check(&self) -> Result<(), MdCodecError> {
         let mode = self.hook_mode()?;
         let offered = usize::try_from(self.hook)
             .ok()

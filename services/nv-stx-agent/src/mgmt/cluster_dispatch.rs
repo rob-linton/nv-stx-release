@@ -37,7 +37,7 @@ use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::sha256;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{BucketId, NamespaceId, RequestId};
+use nv_stx_types::id::{BucketId, NamespaceId, RequestId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -344,9 +344,28 @@ pub(crate) fn outer_request(
     // the target chain: a system principal has no tenant to act in (never inferred from the target)
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
-        return Err(Refused::Code(auz::AUZ_DENIED));
+        // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
+        // sees it as absent, never as a forbidden one
+        return Err(Refused::Code(if row.revision == RevisionRule::Create {
+            err::ERR_CONCEALED_NOT_FOUND
+        } else {
+            auz::AUZ_DENIED
+        }));
     };
     let target_chain = match input.params {
+        // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
+        // malformed or not, is the concealed not-found (never a hint that it exists)
+        [("tenant_id", t)] => {
+            let t = TenantId::parse_text(t)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            if t != tenant {
+                return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+            }
+            vec![ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            }]
+        }
         [("namespace_id", ns)] => {
             let ns = NamespaceId::parse_text(ns)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;

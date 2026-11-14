@@ -71,8 +71,15 @@ const CP_023: &str = "cp-023";
 /// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
-    const PROVIDER: &[(u32, &str, &str)] =
-        &[(HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE)];
+    const PROVIDER: &[(u32, &str, &str)] = &[
+        (HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE),
+        // S2.7 task 3 slice 1: the bucket owner's binding create
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CREATE,
+        ),
+    ];
     const HOST: &[&str] = &[];
     match origin {
         Origin::Host => HOST.contains(&operation),
@@ -531,6 +538,9 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// The release staged on this node (a bed `dev-gate` build's `[dev_gate] release_digest`; S3.6 replaces it), or
+    /// `None`: every binding create is refused `EXT_PROVIDER_MISSING` (no binding this build cannot enforce).
+    staged_release: Option<[u8; 32]>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -953,7 +963,15 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            staged_release: None,
         }
+    }
+
+    /// This handler with `staged` as the release staged on this node (S2.7 task 3 slice 1; `None` refuses every
+    /// binding create `EXT_PROVIDER_MISSING`).
+    pub(crate) fn with_staged_release(mut self, staged: Option<[u8; 32]>) -> Self {
+        self.staged_release = staged;
+        self
     }
 
     /// The live view for `scope`, read now.
@@ -1197,6 +1215,7 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
+            plugin_binding::OP_BINDING_CREATE => self.create_binding(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1224,6 +1243,7 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    staged_release: Option<[u8; 32]>,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
@@ -1238,7 +1258,8 @@ pub(crate) fn start(
         tokio::runtime::Handle::current(),
         boot_epoch,
         time,
-    ));
+    )
+    .with_staged_release(staged_release));
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1276,6 +1297,8 @@ fn spawn(handler: ProductHandler) {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
 }
+
+mod plugin_binding;
 
 #[cfg(test)]
 mod tests;

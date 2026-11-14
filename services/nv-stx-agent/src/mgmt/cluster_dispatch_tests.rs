@@ -459,3 +459,78 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
         );
     }
 }
+
+/// The create route at `path` (POST): its row, params and a request with `if_match`, a key and a JSON body.
+fn create_outer(
+    s: &VerifiedClusterSession,
+    path: &'static str,
+    if_match: Option<&'static str>,
+) -> Result<DispatchRequest, Refused> {
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.revision, RevisionRule::Create, "{path}");
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"{}",
+        },
+        &rid(),
+    )
+}
+
+/// A tenant ID that matches the registry's pattern but not a valid ID (bad check/encoding is left to `parse_text`).
+const MALFORMED_TENANT: &str = "/v1/tenants/tn_zzzzzzzzzzzzzzzzzzzzzzzzzz/plugin-installations";
+
+/// S2.7 task 3 slice 1, ALLOW (tenancy): the tenant route's chain is `[the caller's home tenant]`, the bucket route's
+/// `[home tenant, namespace, bucket]`, each with no If-Match and the key's binding.
+#[test]
+fn s27_create_routes_target_the_callers_own_tenant() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let path: &'static str = Box::leak(format!("/v1/tenants/{t}/plugin-installations").into_boxed_str());
+    let o = create_outer(&session(), path, None).unwrap();
+    assert_eq!(o.operation, "tenants.plugin_installations.create");
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(o.target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+    assert!(o.if_match.is_none() && o.idempotency.is_some());
+    let b = create_outer(
+        &session(),
+        "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings",
+        None,
+    )
+    .unwrap();
+    assert_eq!(b.operation, "namespaces.buckets.plugin_bindings.create");
+    let kinds: Vec<i32> = b.target_chain.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [ScopeKind::Tenant as i32, ScopeKind::Namespace as i32, ScopeKind::Bucket as i32]
+    );
+    assert_eq!(b.target_chain[0].id, TENANT.to_vec());
+}
+
+/// S2.7 task 3 slice 1, DENY (tenancy): another tenant's ID (well formed) and a malformed one are the concealed
+/// not-found; a system principal on either create route is the concealed not-found too (nv-stx7's ruling), while a
+/// non-create route keeps `AUZ_DENIED`; an If-Match on a create is 412. Nothing is built, so nothing is sent.
+#[test]
+fn s27_create_routes_conceal_other_tenants_and_system_principals() {
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let other = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let other: &'static str = Box::leak(format!("/v1/tenants/{other}/plugin-installations").into_boxed_str());
+    assert_eq!(create_outer(&session(), other, None).unwrap_err(), concealed);
+    assert_eq!(create_outer(&session(), MALFORMED_TENANT, None).unwrap_err(), concealed);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let own: &'static str = Box::leak(format!("/v1/tenants/{t}/plugin-installations").into_boxed_str());
+    assert_eq!(create_outer(&system, own, None).unwrap_err(), concealed);
+    let bucket = "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings";
+    assert_eq!(create_outer(&system, bucket, None).unwrap_err(), concealed);
+    assert_eq!(
+        create_outer(&session(), own, Some("\"r1\"")).unwrap_err(),
+        Refused::Code(err::ERR_REVISION_CONFLICT)
+    );
+}

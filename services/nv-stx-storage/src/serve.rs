@@ -989,6 +989,11 @@ pub(crate) async fn product_prestart(
                 }
                 let e = e.with_bench(bench);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
+                #[cfg(feature = "dev-gate")]
+                let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
+                #[cfg(not(feature = "dev-gate"))]
+                let staged = None;
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
@@ -996,6 +1001,7 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    staged,
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());

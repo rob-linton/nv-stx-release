@@ -1187,3 +1187,84 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
     assert_eq!(ok.status, 200);
     assert!(!ok.audit_ref.is_empty());
 }
+
+/// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
+/// `body` verbatim.
+fn binding_request(body: &str) -> DispatchRequest {
+    let mut r = profile_request();
+    r.operation = plugin_binding::OP_BINDING_CREATE.into();
+    r.target_chain.push(ScopeRef {
+        kind: ScopeKind::Bucket as i32,
+        id: vec![0x91; 16],
+    });
+    r.if_match = None;
+    r.body = body.as_bytes().to_vec();
+    r
+}
+
+fn binding_body(subs: &str) -> String {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16]).unwrap().to_text();
+    format!(
+        r#"{{"installation_id":"{install}","release_digest":"sha256:{}","subscriptions":{subs}}}"#,
+        "ab".repeat(32)
+    )
+}
+
+/// S2.7 task 3 slice 1, ALLOW: CP-023's binding create is on the allowlist (and nobody else's); a well-formed body is
+/// admitted with the chain's bucket, the installation and digest as sent, and the subscriptions sorted by hook code.
+#[test]
+fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
+    assert!(allowed(&Origin::Provider {
+        code: HOST_METHOD_METADATA_DISPATCH,
+        provider: "cp-023".into(),
+        release_digest: [0xc2; 32],
+    }, plugin_binding::OP_BINDING_CREATE));
+    assert!(!allowed(&Origin::Host, plugin_binding::OP_BINDING_CREATE));
+    let subs = r#"[{"hook":"object.committed","mode":"async"},{"hook":"put.admit","mode":"sync","required":true,"deadline_ms":500}]"#;
+    let i = plugin_binding::create_input(&binding_request(&binding_body(subs))).unwrap();
+    assert_eq!(i.bucket.as_bytes(), &[0x91; 16]);
+    assert_eq!(i.installation.as_bytes(), &[0x17; 16]);
+    assert_eq!(i.release_digest, [0xab; 32]);
+    let hooks: Vec<u32> = i.subscriptions.iter().map(|s| s.hook).collect();
+    assert_eq!(hooks, [1, 8]);
+    assert!(i.subscriptions[0].required && i.subscriptions[0].deadline_ms == 500);
+}
+
+/// S2.7 task 3 slice 1, DENY: a two-entry chain and a missing field 4 are malformed; an If-Match is 412; each body
+/// fault (unknown member, unknown hook, unknown mode, a hook twice, a mode the hook does not offer, a timed mode with
+/// no deadline, no subscriptions, a digest that is not sha256 hex, config) is `MGT_FIELD_INVALID`, before any grant.
+#[test]
+fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
+    let ok = binding_body(r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5}]"#);
+    let mut short = binding_request(&ok);
+    short.target_chain.pop();
+    assert_eq!(plugin_binding::create_input(&short).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    let mut anon = binding_request(&ok);
+    anon.principal = None;
+    assert_eq!(plugin_binding::create_input(&anon).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    let mut matched = binding_request(&ok);
+    matched.if_match = Some(1);
+    assert_eq!(plugin_binding::create_input(&matched).unwrap_err(), err::ERR_REVISION_CONFLICT);
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16]).unwrap().to_text();
+    let bad = [
+        ok.replace(r#""subscriptions""#, r#""config":{},"subscriptions""#),
+        binding_body(r#"[{"hook":"no.such-hook","mode":"sync","deadline_ms":5}]"#),
+        binding_body(r#"[{"hook":"put.admit","mode":"later","deadline_ms":5}]"#),
+        binding_body(
+            r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5},{"hook":"put.admit","mode":"sync","deadline_ms":6}]"#,
+        ),
+        binding_body(r#"[{"hook":"object.committed","mode":"sync","deadline_ms":5}]"#),
+        binding_body(r#"[{"hook":"put.admit","mode":"sync"}]"#),
+        binding_body("[]"),
+        format!(
+            r#"{{"installation_id":"{install}","release_digest":"sha256:AB","subscriptions":[{{"hook":"put.admit","mode":"sync","deadline_ms":5}}]}}"#
+        ),
+    ];
+    for (i, body) in bad.iter().enumerate() {
+        assert_eq!(
+            plugin_binding::create_input(&binding_request(body)).unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            "case {i}: {body}"
+        );
+    }
+}

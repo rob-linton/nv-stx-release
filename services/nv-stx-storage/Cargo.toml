@@ -128,6 +128,9 @@ nv-stx-kms-client = { workspace = true }
 nv-stx-backup = { workspace = true }
 nv-stx-billing = { workspace = true }
 nv-stx-telemetry = { workspace = true }
+# S2.7 task 3 slice 1: the plugin-binding create route's JSON body, forwarded verbatim by CP-023 ([library]; was a dev
+# edge for the D9-1a config tests)
+serde_json = { workspace = true }
 nv-stx-config = { workspace = true }
 nv-stx-auth = { workspace = true }
 nv-stx-identity = { workspace = true }
@@ -187,8 +190,6 @@ nv-stx-testkit = { workspace = true }
 # D9 E2b: the open pass's bounds (timeout, retry, stop latency) are tested on tokio's paused clock, and the GET engine on
 # a multi-thread test runtime; dev edge only, as in nv-stx-object-io
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-# D9-1a config tests build effective-config files
-serde_json = { workspace = true }
 # D9-1b: the in-process initiator and the bed fixtures of tests/storage_acceptor.rs (and the bed configs of
 # tests/storage_start.rs and tests/ct_ffi_11_artifact.rs): `bed-test-pki` is SEAM-13 0.23's scratch CA, test tooling
 # that only dev-dependencies enable (SEAM-13 §3.15a); since SEAM-01 0.49 sealed to this dev edge by layers.toml
