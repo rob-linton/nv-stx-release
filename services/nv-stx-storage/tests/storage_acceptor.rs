@@ -473,11 +473,27 @@ fn a_second_hello_is_refused() {
 
 #[test]
 fn a_session_beyond_the_cap_is_closed_at_once() {
-    // storage's `acceptor::MAX_SESSIONS` (D9-4c: 40, for the lb's exec pool of 32; q114: 56 on a generic host)
-    const CAP: usize = if cfg!(feature = "generic") { 56 } else { 40 };
+    // storage's `acceptor::max_sessions` (D9-4c: 40, for the lb's exec pool of 32; q114: 56 only on a generic build on
+    // a big host, ≥ 96 CPUs and ≥ 700 GiB MemTotal, read the way the storage process reads it)
+    let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.trim().strip_suffix("kB"))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let big = cpus >= 96 && mem_kib >= 700 * 1024 * 1024;
+    let cap: usize = if cfg!(feature = "generic") && big {
+        56
+    } else {
+        40
+    };
     with_storage("nine", |rpc, _, _| {
-        // CAP connections that never send HELLO hold every session slot (each until its 5 s deadline)
-        let held: Vec<_> = (0..CAP).map(|_| support::lb::Conn::open(rpc)).collect();
+        // `cap` connections that never send HELLO hold every session slot (each until its 5 s deadline)
+        let held: Vec<_> = (0..cap).map(|_| support::lb::Conn::open(rpc)).collect();
         std::thread::sleep(Duration::from_millis(500));
         let extra = support::lb::Conn::open(rpc);
         let t0 = Instant::now();
