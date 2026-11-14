@@ -1201,6 +1201,112 @@ fn baseline_repr_accepts_exactly_the_raw_baseline() {
     assert_eq!(read_all(&st, &sc, &r), p);
 }
 
+/// A registry that also reads the SEAM-02 `aes-256-gcm` record suite (as nv-stx-storage's `provider-cp-011` build does).
+struct RawAndGcm;
+
+impl ReprRegistry for RawAndGcm {
+    fn accepts(&self, field: ReprField, code: u16, version: u16) -> bool {
+        RawCodes.accepts(field, code, version)
+            || (field == ReprField::Encryption
+                && code == repr::ENCRYPTION_AES_256_GCM
+                && version == 1)
+    }
+}
+
+/// SEAM-04 INV-PF-25 (§3.10 flag/content agreement), WP-M0-20 4c slice 2b: a record written with an encryption code
+/// carries the required ENCRYPTED bit the store derives from that code, with its three key TLVs, and reads back with
+/// them; a raw record carries no required bit (PRESERVE). DENY: the same encrypted record under a reader that does not
+/// know the suite (the raw baseline) is refused with no record written, never written as raw. (The lane's segment is
+/// opened before the batch is encoded, so the refusal leaves at most that segment's header block: no record byte.)
+#[test]
+fn an_encrypted_code_sets_the_required_encrypted_bit_and_a_raw_baseline_refuses_it() {
+    use nv_stx_format::record::{
+        REQ_ENCRYPTED, TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK,
+    };
+    let key_tlvs = [
+        profile_context(),
+        Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: vec![0x11; 40],
+        },
+        Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: [vec![0x22; 28], vec![0; 4]].concat(),
+        },
+        Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x33; 72],
+        },
+    ];
+    let mut gcm = raw_rep();
+    gcm.encryption = ReprTag {
+        code: repr::ENCRYPTION_AES_256_GCM,
+        version: 1,
+    };
+    let p = pattern(9, 5000);
+    let sc = scope(&OWNER, rw());
+    let read_header = |st: &XfsStore, r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator: r.locator,
+            range: None,
+        };
+        let rec = block_on(st.read_record(&sc, req, &mut buf)).unwrap();
+        assert_eq!(rec.payload, &p[..]);
+        rec.header
+    };
+    // ALLOW: the suite's reader writes and reads it, flag and code in agreement, the key TLVs in order
+    let pool = pool_with(AllocationState::Active);
+    let st = store_with(
+        &pool,
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(RawAndGcm),
+    );
+    let mut w = record(50, OWNER.security_domain_id, &p, &key_tlvs);
+    w.representation = gcm;
+    let r = block_on(st.write_records(&sc, batch(&[w])))
+        .unwrap()
+        .remove(0);
+    assert_eq!(r.representation, gcm);
+    let h = read_header(&st, &r);
+    assert_eq!(h.required_features, REQ_ENCRYPTED);
+    assert_eq!(h.encryption_code, repr::ENCRYPTION_AES_256_GCM);
+    assert_eq!(h.tlvs, key_tlvs.to_vec());
+    // PRESERVE: a raw record on the same store carries no required bit
+    let raw_tlvs = [profile_context()];
+    let raw = block_on(st.write_records(
+        &sc,
+        batch(&[record(51, OWNER.security_domain_id, &p, &raw_tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    assert_eq!(read_header(&st, &raw).required_features, 0);
+    // DENY: the raw baseline refuses the encrypted record before any segment, never stores it as raw
+    let pool = pool_with(AllocationState::Active);
+    let st = store_with(
+        &pool,
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(BaselineRepr),
+    );
+    let mut w = record(52, OWNER.security_domain_id, &p, &key_tlvs);
+    w.representation = gcm;
+    let e = block_on(st.write_records(&sc, batch(&[w]))).unwrap_err();
+    assert_eq!(code(&e), pf::PF_FORMAT_UNSUPPORTED);
+    // no record byte: every segment the refused batch left holds at most its header block
+    let header_blocks = segments(&pool) as u64 * nv_stx_format::segment::first_record_offset(ALIGN);
+    assert!(
+        segments(&pool) <= 1 && pool_bytes(&pool) <= header_blocks,
+        "{} segments, {} bytes",
+        segments(&pool),
+        pool_bytes(&pool)
+    );
+}
+
 /// D36 lane fan-out (`with_small_record_lanes(2)`):
 /// - Small-record batches alternate over the key's two lanes, each its own segment, and every record reads back.
 /// - One batch's records stay in one lane (one append, one sync).

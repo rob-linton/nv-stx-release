@@ -73,7 +73,7 @@ use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordOwner,
     RecordRepresentation, ReprTag,
 };
-use nv_stx_types::context::{BucketContext, RequestContext};
+use nv_stx_types::context::{BucketContext, EncryptionSummary, RequestContext};
 use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
 use nv_stx_types::id::{
     AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
@@ -756,6 +756,15 @@ fn precheck_with<'c>(
     }
     let scope = req.ctx.scope();
     let lease = req.receipts.first().map(|r| r.staging_lease_id);
+    // WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): an encrypted bucket's records are each sealed under its suite (and
+    // nothing else); every other bucket's are raw
+    let expected = match bucket.encryption.mode {
+        EncryptionSummary::None => RAW,
+        EncryptionSummary::Encrypted { suite } => nv_stx_encoded_store::store::Representation {
+            encryption: suite.tag(),
+            ..RAW
+        },
+    };
     for (i, r) in req.receipts.iter().enumerate() {
         // SEAM-05 INV-IO-14: every record lives in the context's own namespace
         if r.tenant != scope.tenant || r.namespace != scope.namespace {
@@ -772,9 +781,10 @@ fn precheck_with<'c>(
         if req.receipts[..i].iter().any(|p| p.record_id == r.record_id) {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        // SEAM-05 INV-IO-11: the reader decodes by the recorded representation; the skeleton's GET serves raw only,
-        // whose logical bytes are its stored bytes, so anything else would publish a version no GET can serve
-        if r.representation != RAW || r.stored_length != r.logical_length {
+        // SEAM-05 INV-IO-11: the reader decodes by the recorded representation; the GET serves raw, and a sealed
+        // record of its bucket's suite through its opener, both with logical bytes as long as stored bytes (the tag is
+        // in AEAD_PARAMS), so anything else would publish a version no GET can serve
+        if r.representation != expected || r.stored_length != r.logical_length {
             return Err(refuse(err::ERR_INTERNAL));
         }
     }
