@@ -1166,6 +1166,25 @@ impl DevMode {
     /// # Errors
     /// The floors' refusal, rendered as [`write_code`] renders it.
     pub(crate) fn requalification_now(&self) -> Result<RequalificationNow, ErrorCode> {
+        self.requalification_from(self.live_facts())
+    }
+
+    /// The package host's facts and the attester's device decision, read with no state-machine lock held: the package
+    /// host takes its own `inner` before this state's lock (`install_txn`, `mode_now`), so reading it under the write
+    /// lock would invert that order (pilot review HIGH).
+    fn live_facts(&self) -> (PackageFacts, Option<Arc<crate::attest::DeviceDecision>>) {
+        let facts = self.facts.get();
+        (
+            facts.map(|f| f.packages()).unwrap_or_default(),
+            facts.and_then(|f| f.device_decision()),
+        )
+    }
+
+    /// [`DevMode::requalification_now`] over facts already read ([`DevMode::live_facts`]).
+    fn requalification_from(
+        &self,
+        (packages, decision): (PackageFacts, Option<Arc<crate::attest::DeviceDecision>>),
+    ) -> Result<RequalificationNow, ErrorCode> {
         let floors_code = |e: FloorError| write_code(&ModeWriteError::Floors(e));
         let floors = self.floors.load().map_err(floors_code)?;
         let at_disable = self
@@ -1173,9 +1192,6 @@ impl DevMode {
             .last_mode_batch_key_epoch()
             .map_err(floors_code)?;
         let disabled_at = self.disabled_at_ms();
-        let facts = self.facts.get();
-        let packages = facts.map(|f| f.packages()).unwrap_or_default();
-        let decision = facts.and_then(|f| f.device_decision());
         let no_root = std::fs::symlink_metadata(&self.dev_identity).is_err();
         let key_epoch = floors.key_epoch;
         // SEAM-13 INV-ID-19: the admission is the verifier's, for this card at its rotated MK epoch, production
@@ -1262,6 +1278,9 @@ impl DevMode {
     /// [`Refused::Entry`]: a state other than `ProductionIneligible` ([`TRANSITION_NOT_ALLOWED`]) or the unmet
     /// requirements; [`Refused::Code`] for the floors' or the journal's failure.
     pub(crate) fn requalify(&self, peer: Peer, reason: &str) -> Result<ModeState, Refused> {
+        // the package host and attester first, before this state's write lock (lock order: package `inner`, then this
+        // state); in ProductionIneligible only signed artifacts can stage meanwhile, so the gap admits nothing unsigned
+        let facts = self.live_facts();
         let mut cell = self.write();
         let before = *cell;
         if before.mode != NodeMode::ProductionIneligible {
@@ -1271,7 +1290,7 @@ impl DevMode {
             };
             return Err(self.refuse(peer, ACTION_REQUALIFY, before, why));
         }
-        let now = self.requalification_now().map_err(Refused::Code)?;
+        let now = self.requalification_from(facts).map_err(Refused::Code)?;
         // CT-DEP-18, CT-ID-20: the full record and a verifier admission, or nothing
         if !now.missing.is_empty() {
             let why = Refused::Entry {
