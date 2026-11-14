@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant, OperationCode,
-    OutboxScanGrant, OutboxScanPass, RequestContext,
+    BackupPolicyGrant, ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant,
+    OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -290,6 +290,13 @@ pub enum ScopePurpose {
     /// scope) rows only; every range read, write, delete, other family, namespace or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     ClusterSessionRead = 18,
+    /// (S4.18 B4; SEAM-03 owner nv-stx5, one purpose per mutator, numbers 19-22 held by nv-stx6 and nv-stx3) One
+    /// relayed `metadata.backup_policy.create` under a kernel-minted [`BackupPolicyGrant`]
+    /// ([`MetadataScope::for_backup_policy`]): its own namespace's BackupPolicy `0xB0` kind `0x01` and Destination
+    /// `0x0E` rows, point gets and insert-if-absent writes only, plus the mutation's own idempotency record, its outbox
+    /// partition 0 emit and the owner check's two exact administrative point gets, as `NamespaceProfileAdmin`; every
+    /// other family, kind, overwrite, delete and range read is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    BackupPolicyAdmin = 23,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -877,6 +884,52 @@ impl MetadataScope {
         scope.self_marked = Some(commit);
         scope.profile_actor = Some(actor);
         scope
+    }
+
+    /// (S4.18 B4) The `BackupPolicyAdmin` scope of a kernel-minted [`BackupPolicyGrant`] (consumed: one grant, one
+    /// scope), built as [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch
+    /// and deadline, no principal, `commit` its reconcile identity (self-marked), and `actor` (the dispatch's
+    /// principal, which the agent derived from the authenticated session) narrowing only which `0x0B` rows and which
+    /// administrative `0x04` row the scope reaches. The store admits under it only what
+    /// [`ScopePurpose::BackupPolicyAdmin`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_backup_policy(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::BackupPolicyAdmin,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
+        scope
+    }
+
+    /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
+    /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_backup_policy_as(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::BackupPolicyAdmin;
+        s
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -2298,9 +2351,12 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 
 /// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
 /// November 2026): the one scope that reads its own tenant's TenantRecord `0x01` and its own actor's Principal `0x04`.
+/// (S4.18 B4) A `BackupPolicyAdmin` scope makes the same owner check, so it builds the same two keys.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
-    scope.purpose == ScopePurpose::NamespaceProfileAdmin
-        && scope.domain == DomainClass::Namespace
+    matches!(
+        scope.purpose,
+        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::BackupPolicyAdmin
+    ) && scope.domain == DomainClass::Namespace
         && scope.tenant.as_ref() == Some(tenant)
         && scope.namespace.is_some()
 }

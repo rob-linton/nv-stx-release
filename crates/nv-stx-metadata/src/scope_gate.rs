@@ -47,6 +47,11 @@
 //! gets, each pinned to one exact key built from the verified scope: its own tenant's TenantRecord `0x01` and its own
 //! actor's Principal `0x04` under that tenant. No other administrative family or key, no range read, no write.
 //!
+//! (S4.18 B4; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupPolicyAdmin`] has the same shape with other own rows: its
+//! namespace's BackupPolicy `0xB0` rows of kind `0x01` only and its Destination `0x0E` rows, point gets and
+//! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
+//! the kernel's acceptance's alone).
+//!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
 //! `0x29` (system scope, credential kind 1, one SHA-256 digest), Session `0x28` (system scope, one session ID) and
@@ -60,13 +65,14 @@
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
-    FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
-    FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
-    FAMILY_SESSION, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION,
-    MarkerPut, MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey,
-    Record, RecordKey, ScopePurpose, TenantRecordKey, Versioned,
+    BACKUP_KIND_POLICY, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
+    FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
+    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
+    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
+    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL, FAMILY_SESSION,
+    FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut,
+    MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey, Record,
+    RecordKey, ScopePurpose, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -97,6 +103,17 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::BackupPolicyAdmin
+    )
+}
+
+/// The grant-scoped single-namespace mutators: `NamespaceProfileAdmin` and (S4.18 B4) `BackupPolicyAdmin`. Each
+/// reaches its own namespace's ruled rows insert-if-absent, its own actor's Idempotency `0x0B` rows, outbox partition
+/// 0, and the owner check's two exact administrative point gets; they differ only in their own namespace families.
+fn admin_mutator(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::BackupPolicyAdmin
     )
 }
 
@@ -128,7 +145,7 @@ pub fn family_admitted(
             )
             && op == Get;
     }
-    if purpose == ScopePurpose::NamespaceProfileAdmin && domain == DomainClass::Administrative {
+    if admin_mutator(purpose) && domain == DomainClass::Administrative {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
         // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
         // other administrative family, no range read, no write
@@ -174,6 +191,16 @@ pub fn family_admitted(
         ScopePurpose::NamespaceProfileAdmin => matches!(
             (family, op),
             (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
+        // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
+        // idempotency record and outbox emit as NamespaceProfileAdmin
+        ScopePurpose::BackupPolicyAdmin => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -254,7 +281,7 @@ impl ScopeGate {
             _ => Vec::new(),
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
-            (ScopePurpose::NamespaceProfileAdmin, Some(actor)) if !header.is_empty() => {
+            (p, Some(actor)) if admin_mutator(p) && !header.is_empty() => {
                 let mut p = header.clone();
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
@@ -263,9 +290,7 @@ impl ScopeGate {
             _ => None,
         };
         let mut profile_admin = Vec::new();
-        if let (ScopePurpose::NamespaceProfileAdmin, Some(tenant)) =
-            (scope.purpose(), scope.tenant_id())
-        {
+        if let (true, Some(tenant)) = (admin_mutator(scope.purpose()), scope.tenant_id()) {
             profile_admin.push((
                 FAMILY_TENANT_RECORD,
                 TenantRecordKey { tenant }.encode(scope)?,
@@ -292,26 +317,30 @@ impl ScopeGate {
     /// Under `NamespaceProfileAdmin`, whether `key` of administrative `family` is exactly one of the owner check's
     /// keys (`None` for any other family: not an administrative read of this purpose).
     fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
-        (self.purpose == ScopePurpose::NamespaceProfileAdmin
-            && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
-        .then(|| {
-            self.profile_admin
-                .iter()
-                .any(|(f, k)| *f == family && k.as_slice() == key)
-        })
+        (admin_mutator(self.purpose) && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+            .then(|| {
+                self.profile_admin
+                    .iter()
+                    .any(|(f, k)| *f == family && k.as_slice() == key)
+            })
     }
 
     /// Under `NamespaceProfileAdmin`: `key` (of `family`, already checked to be this namespace's) is one the profile
     /// scope may name: any `0xC0` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
-        if self.purpose != ScopePurpose::NamespaceProfileAdmin {
+        if !admin_mutator(self.purpose) {
             return Ok(());
         }
         let tail = key
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
+        let backup = self.purpose == ScopePurpose::BackupPolicyAdmin;
         let ok = match family {
-            FAMILY_NAMESPACE_SECURITY_PROFILE => true,
+            FAMILY_NAMESPACE_SECURITY_PROFILE => !backup,
+            // SEAM-03 INV-MD-02: (S4.18 B4) BackupRecord kind 0x01 (BackupPolicy) only: never coverage 0x0C or a
+            // key-dependency 0x0B row, which the kernel's acceptance alone writes (SEAM-24 INV-BAK-28)
+            FAMILY_BACKUP_RECORD => backup && tail.first() == Some(&BACKUP_KIND_POLICY),
+            FAMILY_DESTINATION => backup,
             // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
@@ -441,7 +470,7 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
-        if self.purpose == ScopePurpose::NamespaceProfileAdmin {
+        if admin_mutator(self.purpose) {
             let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
                 expected.is_some()
             } else {
@@ -512,7 +541,8 @@ impl ScopeGate {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::ClusterSessionRead => Err(violation()),
+            | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::BackupPolicyAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
