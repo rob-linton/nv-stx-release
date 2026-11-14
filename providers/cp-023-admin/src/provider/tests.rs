@@ -30,6 +30,12 @@ fn cfg_err(pairs: &[(&str, &str)]) -> EnvError {
 }
 
 #[test]
+fn the_family_literal_is_the_dispatch_family() {
+    // the literal is what xtask package-provider reads; it must stay the family the dispatch bodies name
+    assert_eq!(FAMILY, (dispatch::FAMILY_ID, dispatch::FAMILY_MAJOR, 0));
+}
+
+#[test]
 fn the_environment_gives_the_digest_and_the_host_uid() {
     let cfg = ProviderConfig::from_env(env(&[
         (ENV_RELEASE_DIGEST, DIGEST_HEX),
