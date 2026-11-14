@@ -94,7 +94,7 @@ use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
     EncodedStore, GatherBatch, GatherWrite, RecordWrite, Representation, StoreOps, StoreScope,
-    WriteBatch,
+    WriteBatch, WriteIo,
 };
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::desc::MediaClass;
@@ -645,6 +645,9 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// (SEAM-04 0.14 stream lanes) `Some(staging_lease)` for a PUT of more records than one page holds: its records go
     /// to segments of their own, which storage reclaims whole if the PUT is abandoned before publication.
     stream: Option<StagingLeaseId>,
+    /// S6.29 q121: the write path of every data-record batch this PUT writes ([`PutSession::set_write_io`]); the
+    /// manifest pages and commit mark stay [`WriteIo::Pool`].
+    write_io: WriteIo,
     /// B4: `Some` for an inline body ([`PutSession::begin_object`]): the bytes received so far; no record is written.
     inline: Option<Vec<u8>>,
     failed: bool,
@@ -865,6 +868,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             stripe: None,
             budget,
             stream,
+            // S6.29 q121: the size gate, from the declared length (a part's own length for a part)
+            write_io: limits.write_io_for(req.len),
             cutter: RecordCutter::new(plan),
             sha: Context::new(&SHA256),
             receipts: Vec::new(),
@@ -1198,22 +1203,39 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// INV-PF-11: each from the `fdatasync` of its own file), and the write that cuts the last planned record returns
     /// only once every job is answered (SEAM-05 INV-IO-01). A failed job fails the PUT; the jobs still in flight are
     /// dropped (their workers finish them, and their records are orphans for the reclaimer, as an abandoned PUT's are).
+    /// S6.29 q121 (Rob's "ship whatever is fastest"): the write path of this PUT's data records, chosen by the caller
+    /// from the object's (or part's) declared length; [`WriteIo::Pool`] until set. Advisory (SEAM-04 owner's OK, 13
+    /// November 2026): it changes the descriptor the bytes go through, never the bytes, the receipts or when a receipt
+    /// is issued (the covering `fdatasync` still precedes every receipt, SEAM-04 INV-PF-11).
+    pub fn set_write_io(&mut self, io: WriteIo) {
+        self.write_io = io;
+    }
+
+    /// This PUT's data-record write path ([`PutSession::set_write_io`]).
+    #[must_use]
+    pub fn write_io(&self) -> WriteIo {
+        self.write_io
+    }
+
     async fn write_striped(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
         let records = self.owned_records(ids)?;
         let planned = self.planned;
         let stream = self.stream;
+        let io = self.write_io;
         let Self {
             stripe, receipts, ..
         } = self;
         let Some(s) = stripe.as_mut() else {
             return Err(refuse(err::ERR_INTERNAL));
         };
+        // S6.29 q121: every job of this PUT carries its one hint; a job is one PUT's records, never another's
         let job = |scope: &StoreScope, records: Vec<OwnedRecord>| WriteJob {
             scope: scope.clone(),
             lane: LaneClass::LargeSequential,
             media: MediaClass::Nvme,
             records,
             stream,
+            io,
         };
         let out: Result<(), NvStxError> = async {
             match s.mode {
@@ -1305,6 +1327,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: self.stream,
+                    io: self.write_io,
                 },
             )
             .await?;
@@ -1461,6 +1484,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: self.stream,
+                    io: self.write_io,
                 },
             )
             .await?;
@@ -1888,6 +1912,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         staging_lease: self.staging_lease,
                     }],
                     stream: self.stream,
+                    io: self.write_io,
                 },
             );
             s.batches = s.batches.saturating_add(1);
@@ -1912,6 +1937,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         media: MediaClass::Nvme,
                         records: &records,
                         stream: self.stream,
+                        io: self.write_io,
                     },
                 )
                 .await?
@@ -2121,6 +2147,7 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,
+                    io: WriteIo::Pool,
                 },
             )
             .await
@@ -2299,6 +2326,7 @@ impl<St: EncodedStore> CommitLane<'_, St> {
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,
+                    io: WriteIo::Pool,
                 },
             )
             .await?;

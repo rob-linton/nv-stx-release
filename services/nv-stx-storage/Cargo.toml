@@ -13,7 +13,9 @@ provider-cp-015 = ["dep:nv-stx-cp-015-nvidia-transport"]
 provider-cp-016 = ["dep:nv-stx-cp-016-repair"]
 provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
-provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint"]
+# (S1.18 verifier step 4) `cluster-session-mint`: the read-only grant one `internal.auz.session_resolve` dispatch reads
+# its 0x29, 0x28 and 0x04 rows under (`scc_session`); granted to this package in SEAM-01 [kernel-features]
+provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint"]
 default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
 generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
@@ -35,7 +37,10 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # loads CP-012's `nv-stx.ec.v1` library from `[ec_provider]` only when `ec_layout` is set. This feature of this crate is
 # the one artifact feature check-layers allows to enable the loader, for that one family (CT-EXT-95's allow-list); no
 # Cargo edge to CP-012 exists, of any kind.
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype"]
+# XO ruling TT-A1 (14 November 2026): it also enables nv-stx-net's `nts`, so the product start runs the same T2 time
+# sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
+# no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an

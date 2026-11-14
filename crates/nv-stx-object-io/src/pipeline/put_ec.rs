@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
+use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope, WriteIo};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::desc::MediaClass;
@@ -251,6 +251,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     media: MediaClass::Nvme,
                     records: vec![r],
                     stream: None,
+                    // EC data and parity fragments keep the pool's path (SEAM-04 owner's condition 3)
+                    io: WriteIo::Pool,
                 },
             ));
         }

@@ -51,6 +51,9 @@ mod product_rings;
 // started beside the product exec server
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_metadata;
+// S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_session;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -97,8 +100,9 @@ mod kms;
 #[cfg(feature = "provider-cp-011")]
 mod cp011;
 mod serve;
-// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
-#[cfg(feature = "bed-config-source")]
+// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
+// build with a data path (the bed's metadata source and the product start alike)
+#[cfg(feature = "data-path")]
 mod time_sampler;
 mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
@@ -146,6 +150,9 @@ fn main() -> ExitCode {
     #[cfg(feature = "bed-config-source")]
     log::install(&pools::spool::LOG);
     log::startup();
+    // measurement-only: the reserve drain profile's knob, read once (off: nothing recorded, no thread)
+    #[cfg(feature = "data-path")]
+    exec::reserve_prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }

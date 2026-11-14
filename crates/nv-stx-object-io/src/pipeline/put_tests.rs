@@ -12,7 +12,9 @@ use super::*;
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks};
+use nv_stx_encoded_store::store::{
+    EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks, WriteIo,
+};
 use nv_stx_errors::io;
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
@@ -51,6 +53,8 @@ struct Written {
     write_calls: usize,
     gathered_calls: usize,
     parts: Vec<Vec<(usize, usize)>>,
+    /// S6.29 q121: the write hint of every stored batch, in order.
+    ios: Vec<WriteIo>,
 }
 
 impl Written {
@@ -81,6 +85,7 @@ impl EncodedStore for MemStore {
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
         w.batches.push(batch.records.len());
+        w.ios.push(batch.io);
         let mut out = Vec::new();
         for r in batch.records {
             let n = w.payloads.len() as u64;
@@ -156,6 +161,7 @@ impl EncodedStore for MemStore {
                 media: batch.media,
                 records: &records,
                 stream: batch.stream,
+                io: batch.io,
             },
         )
         .await
@@ -211,6 +217,7 @@ const LIMITS: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
+    direct_min_object_bytes: 0,
 };
 
 /// The FIPS 180-2 known answers.
@@ -555,6 +562,62 @@ fn preserve_a_put_without_gather_budget_writes_record_by_record() {
     let w = st.0.lock().unwrap();
     assert_eq!(w.batches, vec![1; 10]);
     assert_eq!(w.payloads.concat(), b);
+}
+
+/// S6.29 q121, the PUT size gate: every data batch a session writes carries the one hint its declared length selects
+/// ([`EngineLimits::write_io_for`]): `Pool` with the gate off, `Buffered` below the gate, `Direct` at it. This holds
+/// with gather budget (batches of four, four and two, through `write_records_gathered`) and without it (record by
+/// record), and [`PutSession::set_write_io`] replaces it for every later batch. The bytes and the batching are the
+/// ungated PUT's: the hint never changes what is written.
+#[test]
+fn s629_every_data_batch_of_a_put_carries_its_declared_lengths_hint() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let b = body(9 * 4096 + 7);
+    let n = b.len() as u64;
+    for (budget, batches) in [(&BUDGET, vec![4, 4, 2]), (&EMPTY, vec![1; 10])] {
+        for (gate, want) in [
+            (0, WriteIo::Pool),
+            (n + 1, WriteIo::Buffered),
+            (n, WriteIo::Direct),
+        ] {
+            let limits = EngineLimits {
+                direct_min_object_bytes: gate,
+                ..LIMITS
+            };
+            let st = MemStore::default();
+            let ctx = context();
+            let mut s =
+                PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), budget)
+                    .unwrap();
+            assert_eq!(s.write_io(), want, "gate {gate}");
+            let mut ids = Counter(0);
+            for w in b.chunks(5000) {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+            assert_eq!(s.finish().unwrap().receipts().len(), 10);
+            let w = st.0.lock().unwrap();
+            assert_eq!(w.batches, batches, "gate {gate}: the ungated batching");
+            assert_eq!(w.payloads.concat(), b, "gate {gate}");
+            assert!(
+                w.ios.iter().all(|io| *io == want),
+                "gate {gate}: every batch {want:?}: {:?}",
+                w.ios
+            );
+        }
+    }
+    // the caller's override (a part's own length) applies to every later batch
+    let st = MemStore::default();
+    let ctx = context();
+    let mut s =
+        PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &LIMITS, lease(), &EMPTY).unwrap();
+    s.set_write_io(WriteIo::Direct);
+    let mut ids = Counter(0);
+    for w in b.chunks(5000) {
+        block_on(s.write(w, &mut ids)).unwrap();
+    }
+    assert_eq!(s.finish().unwrap().receipts().len(), 10);
+    assert_eq!(st.0.lock().unwrap().ios, vec![WriteIo::Direct; 10]);
 }
 
 /// DENY (SEAM-05 INV-IO-01; SEAM-04 INV-PF-11): a failed batch, here failing on the second record it holds, fails
@@ -1261,6 +1324,7 @@ async fn preserve_complete_then_get_round_trip() {
         record_size: MIB,
         max_inline_records: 16,
         inline_max: 0,
+        direct_min_object_bytes: 0,
     };
     let parts: [Vec<u8>; 2] = [
         body(MIN_PART_SIZE as usize),
