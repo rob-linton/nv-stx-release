@@ -758,43 +758,65 @@ fn s118_the_throttle_answers_429_before_any_hash_and_audits_with_the_cluster_aut
 /// and the next login is `201`.
 #[test]
 fn s118_a_full_login_queue_is_preauth_budget_before_any_lookup() {
-    let f = fixture("issuer-queue", 70, root(&phc()));
+    use std::time::{Duration, Instant};
+    let f = Arc::new(fixture("issuer-queue", 70, root(&phc())));
     *f.stand.hold.lock().unwrap() = true;
-    let answers = std::thread::scope(|s| {
-        let joins: Vec<_> = (0..LOGIN_QUEUE)
-            .map(|i| {
-                let f = &f;
-                s.spawn(move || f.login(&format!("queued-{i}"), PW).0)
-            })
-            .collect();
-        let start = std::time::Instant::now();
-        while f.product.queued() < LOGIN_QUEUE {
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(30),
-                "queue never filled"
-            );
-            std::thread::yield_now();
+    // harness: the queued logins run on DETACHED threads that report over a channel, so a login that never answers
+    // fails this test with the queue's state instead of hanging the test binary (the scoped join hung 2 of 4 combined
+    // runs on 14 Nov 2026; cause not yet known, so the failure message carries the state that would show it)
+    let state = |f: &Fixture| {
+        format!(
+            "queued={} stand (lookups, issues, probes)={:?} hashes={}",
+            f.product.queued(),
+            f.stand.counts(),
+            f.product.computed()
+        )
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, u16)>();
+    for i in 0..LOGIN_QUEUE {
+        let (f, tx) = (Arc::clone(&f), tx.clone());
+        drop(std::thread::spawn(move || {
+            let status = f.login(&format!("queued-{i}"), PW).0;
+            let _ = tx.send((i, status));
+        }));
+    }
+    drop(tx);
+    let start = Instant::now();
+    while f.product.queued() < LOGIN_QUEUE {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "harness: queue never filled; {}",
+            state(&f)
+        );
+        std::thread::yield_now();
+    }
+    let lookups = f.stand.counts().0;
+    let hashes = f.product.computed();
+    let (status, _, body) = f.login(USER, PW);
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (429, "ADM_PREAUTH_BUDGET"),
+        "{body}"
+    );
+    assert_eq!(
+        f.stand.counts().0,
+        lookups,
+        "no lookup for the refused login"
+    );
+    assert_eq!(f.product.computed(), hashes, "no hash");
+    f.stand.release();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut answers = vec![0u16; LOGIN_QUEUE];
+    for got in 0..LOGIN_QUEUE {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((i, status)) => answers[i] = status,
+            Err(e) => panic!(
+                "harness: {got}/{LOGIN_QUEUE} queued logins answered within 120 s of the release ({e}); {}; \
+                 answers so far {answers:?}",
+                state(&f)
+            ),
         }
-        let lookups = f.stand.counts().0;
-        let hashes = f.product.computed();
-        let (status, _, body) = f.login(USER, PW);
-        assert_eq!(
-            (status, detail(&body).as_str()),
-            (429, "ADM_PREAUTH_BUDGET"),
-            "{body}"
-        );
-        assert_eq!(
-            f.stand.counts().0,
-            lookups,
-            "no lookup for the refused login"
-        );
-        assert_eq!(f.product.computed(), hashes, "no hash");
-        f.stand.release();
-        joins
-            .into_iter()
-            .map(|j| j.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+    }
     assert_eq!(answers, vec![401; LOGIN_QUEUE]);
     assert_eq!(f.product.queued(), 0);
     let (status, _, body) = f.login(USER, PW);
