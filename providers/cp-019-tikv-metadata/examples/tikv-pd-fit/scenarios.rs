@@ -2629,12 +2629,15 @@ pub(crate) fn connect_and_run(
                 }
             }
         };
-        tokio::time::timeout(limit, all).await.unwrap_or_else(|_| {
-            vec![(
-                "timeout",
-                Err(format!("scenarios exceeded {} s", limit.as_secs())),
-            )]
-        })
+        // boxed: the scenario future outgrew clippy's large_futures bound when MetadataScope gained a field (S4.7 slice 5)
+        tokio::time::timeout(limit, Box::pin(all))
+            .await
+            .unwrap_or_else(|_| {
+                vec![(
+                    "timeout",
+                    Err(format!("scenarios exceeded {} s", limit.as_secs())),
+                )]
+            })
     })
 }
 

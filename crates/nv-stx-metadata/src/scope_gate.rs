@@ -238,11 +238,14 @@ pub struct ScopeGate {
     profile_admin: Vec<(u8, Vec<u8>)>,
     /// `RoleBindingAdmin` (S4.7 slice 5): each `0x43` row this transaction point-read, with its value and revision
     /// (`None`: absent), the base a revoke's compare-and-set must move from.
-    bindings: Vec<(Vec<u8>, Option<(NamespaceRoleBinding, u64)>)>,
+    bindings: Vec<(Vec<u8>, BindingSeen)>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
 const PROFILE_PARTITION: [u8; 2] = 0u16.to_be_bytes();
+
+/// A `0x43` row as this transaction read it: its body and revision, `None` when absent.
+type BindingSeen = Option<(NamespaceRoleBinding, u64)>;
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
 type CursorSeen = Option<(u64, u64)>;

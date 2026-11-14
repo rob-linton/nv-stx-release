@@ -71,8 +71,20 @@ const CP_023: &str = "cp-023";
 /// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
-    const PROVIDER: &[(u32, &str, &str)] =
-        &[(HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE)];
+    const PROVIDER: &[(u32, &str, &str)] = &[
+        (HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE),
+        // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            role_binding::OP_ROLE_BINDING_CREATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            role_binding::OP_ROLE_BINDING_REVOKE,
+        ),
+    ];
     const HOST: &[&str] = &[];
     match origin {
         Origin::Host => HOST.contains(&operation),
@@ -1206,6 +1218,8 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
+            role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
+            role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1285,6 +1299,9 @@ fn spawn(handler: ProductHandler) {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
 }
+
+// S4.7 slice 5: the role-binding create and revoke
+mod role_binding;
 
 #[cfg(test)]
 mod tests;

@@ -665,6 +665,31 @@ details_schema = "audit-event.v1.proto#MgtNamespaceSecurityProfileUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# `role_binding_created` / `role_binding_revoked` (S4.7 slice 5): a namespace role binding (SEAM-03 0x43) created or
+# revoked by the tenant's root over `POST /v1/namespaces/{namespace_id}/role-bindings` and
+# `.../role-binding-revocations`; CP-019 writes the row in the change's own transaction, with its NsPolicy bump and
+# idempotency record, as the security-profile update's. Never sampled. Actor the dispatch's principal, target the
+# binding (`resource_kind` "role_binding", its ID), `action` 95 / 96, origin http-cluster. No details message yet: the
+# subject and role are in the binding the target names. A revoke of a binding already revoked writes nothing and no
+# event.
+[[kind]]
+code           = 0x00070012
+name           = "mgt.namespace.role_binding_created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+[[kind]]
+code           = 0x00070013
+name           = "mgt.namespace.role_binding_revoked"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
