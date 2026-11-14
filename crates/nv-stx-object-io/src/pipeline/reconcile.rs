@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use nv_stx_errors::{ErrorKind, NvStxError, io, md};
+use nv_stx_errors::{ErrorKind, NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
     GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectVersionKey,
     PublicationMarkerKey, ScopePurpose, TxnOptions,
@@ -43,6 +43,10 @@ pub struct CommitTarget<'a> {
     pub key: &'a ObjectKey,
     /// The generation the commit published or removed.
     pub generation: InternalGenerationId,
+    /// (q79 C3b, lane nv-stx's ruling, condition 2) The chunks of an ANSWERED chunked PUT this commit is: an abandon
+    /// that writes its `Abandoned` marker emits their [`super::gc_handoff::Handoff::AnsweredStagedChunks`] in the same
+    /// transaction, so CP-017 retires them after the withdrawal. `None` for every other commit.
+    pub chunks: Option<&'a super::gc_handoff::AnsweredChunks>,
 }
 
 /// The settled outcome of one `CommitId`.
@@ -308,6 +312,30 @@ async fn attempt<Md: MetadataAuthority>(
                     expires_after_ns: 0,
                 },
             );
+            // q79 C3b: an answered chunked PUT's withdrawal hands its chunks to CP-017 in the same transaction
+            if let Some(ch) = target.chunks {
+                if ch.commit != commit_id {
+                    let _ = txn.rollback().await;
+                    return Err(NvStxError::builder(err::ERR_INTERNAL)
+                        .origin(ORIGIN)
+                        .build());
+                }
+                let queued =
+                    match ch.draft(ctx, commit_id, target.bucket, target.key, target.generation) {
+                        Some(ev) => txn.emit(ev).await.map(|_| ()),
+                        None => Err(NvStxError::builder(err::ERR_INTERNAL)
+                            .origin(ORIGIN)
+                            .build()),
+                    };
+                if let Err(e) = queued {
+                    let _ = txn.rollback().await;
+                    return if e.code() == md::MD_CONFLICT {
+                        Ok(Step::Again)
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
             *cas_sent = true;
             match txn.commit(Some(abandon)).await {
                 Ok(_) => Ok(Step::Done(Resolution::Withdrawn)),

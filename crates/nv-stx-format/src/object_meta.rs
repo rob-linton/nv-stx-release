@@ -107,6 +107,19 @@ const STATE_COMMITTED: u8 = 1;
 pub const TLV_CHUNK_LINK: u16 = 0x000A;
 const LINK_MAGIC: &[u8; 8] = b"NVXCLINK";
 const LINK_VERSION: u16 = 1;
+
+/// q79 C10: whether `tlvs` make a record part of a chained body, the records that carry
+/// [`crate::record::REQ_CHAINED`]: a `CHUNK_LINK` TLV, or an `OBJECT_META` TLV whose value is version 6 (read from
+/// its magic and version only; the value's own rules run where it is decoded).
+#[must_use]
+pub fn chained_tlvs(tlvs: &[crate::record::Tlv]) -> bool {
+    tlvs.iter().any(|t| {
+        t.typ == TLV_CHUNK_LINK
+            || (t.typ == TLV_OBJECT_META
+                && t.value.get(..8) == Some(MAGIC.as_slice())
+                && t.value.get(8..10) == Some(VERSION_V6.to_le_bytes().as_slice()))
+    })
+}
 /// The most chunks of one body: one ASSEMBLY root page's entries (`manifest::MAX_PAGE_ENTRIES`).
 pub const MAX_CHUNKS: u32 = 509;
 /// v6's chain section: `chunks`, the final chunk's two IDs and `prev`.

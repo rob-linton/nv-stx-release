@@ -2093,6 +2093,125 @@ async fn deny_a_version_that_is_not_released_releases_nothing() {
     assert_eq!(d.bytes, bytes);
 }
 
+// ---- S3.5 slice 2: a derived version is read only through its lineage (SEAM-16 INV-EXT-27)
+
+/// A well-formed DerivedArtifact `0x17` body naming `artifact`.
+fn lineage_body(artifact: [u8; 16]) -> nv_stx_metadata::records::derived_artifact::DerivedArtifact {
+    use nv_stx_metadata::records::derived_artifact::{
+        DependencyPolicy, DerivedArtifact, SourceDependency,
+    };
+    DerivedArtifact {
+        artifact_id: artifact.to_vec(),
+        sources: vec![SourceDependency {
+            bucket_id: vec![BUCKET; 16],
+            key: b"src".to_vec(),
+            generation: vec![0x52; 16],
+        }],
+        binding_id: vec![0x43; 16],
+        binding_generation: 1,
+        release_digest: vec![0x5E; 32],
+        config_digest: vec![0; 32],
+        hop_count: 1,
+        policy: DependencyPolicy::Dependent.code(),
+    }
+}
+
+/// DENY (condition 3): a version whose field 24 names a lineage is refused `EXT_LINEAGE_DENIED` (403) on GET, current
+/// and by generation, whatever its DerivedArtifact 0x17 row holds: no row, a row naming another artifact, and (until
+/// slice 3's LineageGuard) a well-formed row. Nothing is read, leased or released.
+/// PRESERVE: the same bytes as an ordinary version (no field 24) read back, before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_is_refused_by_its_lineage_and_releases_nothing() {
+    const ARTIFACT: [u8; 16] = [0x47; 16];
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 9);
+    let wr = put(&w, &ctx, BUCKET, b"derived", &bytes, &Opts::default());
+    let ordinary = |wr: &Written| {
+        version_body(
+            wr.generation,
+            EntryKind::Object,
+            Some(wr.root.clone()),
+            bytes.len() as u64,
+            Some(sha(&bytes)),
+        )
+    };
+    let vk = ObjectVersionKey {
+        bucket: bucket_id(BUCKET),
+        key: ObjectKey::from_wire_bytes(b"derived").unwrap(),
+        generation: wr.generation,
+    };
+    // PRESERVE: as an ordinary version it reads back
+    let d = drain(&mut open(&w, &ctx, &whole(b"derived")).await.unwrap()).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    // field 24 names the artifact
+    let mut derived = ordinary(&wr);
+    derived.lineage_ref = ARTIFACT.to_vec();
+    w.meta.put(&wr.scope, &vk, &derived);
+    let dak = nv_stx_metadata::authority::DerivedArtifactKey {
+        bucket: bucket_id(BUCKET),
+        key: ObjectKey::from_wire_bytes(b"derived").unwrap(),
+        generation: wr.generation,
+        artifact: nv_stx_types::id::DerivedArtifactId::from_bytes(ARTIFACT).unwrap(),
+    };
+    let by_generation = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let refused = |e: GetError, case: &str| {
+        assert!(matches!(e, GetError::LineageDenied), "{case}: {e:?}");
+        let e = e.into_error();
+        assert_eq!(e.code(), ext::EXT_LINEAGE_DENIED, "{case}");
+        // rendered 403: S3 AccessDenied (SEAM-20's one S3 renderer)
+        let s3 = nv_stx_errors::map::s3::to_s3(&e, nv_stx_errors::map::s3::S3Resource::Object);
+        assert_eq!((s3.code, s3.http), ("AccessDenied", 403), "{case}");
+    };
+    // DENY: no 0x17 row
+    refused(
+        open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
+        "missing",
+    );
+    refused(
+        open(&w, &ctx, &by_generation).await.unwrap_err(),
+        "missing, by generation",
+    );
+    // DENY: a row under this artifact's key that names another artifact
+    w.meta.put(&wr.scope, &dak, &lineage_body([0x48; 16]));
+    refused(
+        open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
+        "mismatched",
+    );
+    // DENY: a well-formed row, refused until slice 3's guard decides it
+    w.meta.put(&wr.scope, &dak, &lineage_body(ARTIFACT));
+    refused(
+        open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
+        "well-formed",
+    );
+    refused(
+        open(&w, &ctx, &by_generation).await.unwrap_err(),
+        "well-formed, by generation",
+    );
+    assert_eq!(
+        w.store.reads().len(),
+        reads,
+        "no record read for a derived version"
+    );
+    assert_eq!(
+        w.pool.stats().grants,
+        grants,
+        "no lease for a derived version"
+    );
+    // PRESERVE: back to an ordinary version (field 24 absent), the same bytes read back
+    w.meta.put(&wr.scope, &vk, &ordinary(&wr));
+    let d = drain(&mut open(&w, &ctx, &whole(b"derived")).await.unwrap()).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+}
+
 // ---- DENY: concealment (INV-ERR-06)
 
 /// DENY: an absent key, a current delete marker and a delete marker by generation are one concealed not-found.

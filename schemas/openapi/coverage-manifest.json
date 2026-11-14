@@ -165,9 +165,19 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "implemented-unqualified",
-      "operations": ["system.kms.admin_requests.create"],
-      "tests": ["ct_mgt_68_kms_relay_allow_cp023_relays_unchanged", "ct_mgt_68_kms_relay_deny_other_callers_before_the_body", "binary_agent_relay_carries_the_request_and_the_result_unchanged"],
-      "requirement_refs": ["COV API-B14"]
+      "operations": ["system.kms.admin_requests.create", "namespaces.security_profile.update"],
+      "tests": [
+        "ct_mgt_68_kms_relay_allow_cp023_relays_unchanged",
+        "ct_mgt_68_kms_relay_deny_other_callers_before_the_body",
+        "binary_agent_relay_carries_the_request_and_the_result_unchanged",
+        "ct_mgt_35_every_documented_operation_is_routed",
+        "a_cluster_product_dispatch_row_on_agent_mgmt_is_misdirected_before_any_handler",
+        "a_cluster_product_dispatch_row_on_the_cluster_listener_fails_closed",
+        "the_security_profile_row_is_a_cluster_product_dispatch",
+        "the_served_document_has_every_served_row_and_no_reserved_one"
+      ],
+      "requirement_refs": ["COV API-B14", "SEAM-17 §3.2 ProductDispatch", "SEAM-02 NamespaceSecurityProfile"],
+      "notes": "POST /v1/system/kms/admin-requests (system.kms.admin_requests.create, 4c slice 2d): the KMS card's agent relays it to nv-stx-kms over the SCC, CP-023 svc leaf only (CT-MGT-68); this row makes the feature implemented-unqualified. PATCH /v1/namespaces/{namespace_id}/security-profile (namespaces.security_profile.update, KMS 2e (ii-a2)): the first ProductDispatch row, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only. Registry, generator and router only: on agent.mgmt it is 421 MGT_AUTHORITY_MISMATCH before any handler; on agent.mgmt.cluster it fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing until a cluster verifier exists (OD-MGT-27), then 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (a later piece), so this operation stays planned and the served document omits it. encryption_default selected is refused 501 at the handler until a later slice. Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes."
     },
     {
       "feature_id": "API-B15",

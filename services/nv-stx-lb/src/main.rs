@@ -21,6 +21,9 @@ mod config;
 // INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build, the one a product
 // start loads (S1.23)
 mod admission;
+// WP-D3-17 L2: the lb's service decision from nv-stx-agent (`agent.svcadmit.local`), refreshed without a restart; the
+// provisioned file is the fallback in a dev-* trust domain only
+mod agent_admission;
 // S1.23 (XO ruling, 10 November 2026): the nvstx.log.v1 subscriber `main` installs first, every build
 mod log;
 // S6.29 (XO ruling): the soft open-file limit raised to the hard limit at start
@@ -121,6 +124,18 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
         ((i < n_exec).then_some(i), i.checked_sub(n_exec))
     } else {
         (Some(i), Some(i))
+    }
+}
+
+/// WP-D3-17 L2a review M1: a session's drain signal (`session::serve_exec`'s `drain`): the deadline its sender gives
+/// (the replaced session's decision's `not_after`); a sender dropped unsent never starts a drain.
+#[cfg(feature = "provider-cp-021")]
+async fn drain_on(
+    own: tokio::sync::oneshot::Receiver<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    match own.await {
+        Ok(at) => at,
+        Err(_) => std::future::pending().await,
     }
 }
 
@@ -346,6 +361,7 @@ fn listener_inputs(r: Result<serve::Inputs, serve::LoadError>) -> Result<serve::
 #[cfg(feature = "bed-file-identity")]
 fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let id = loaded(cfg, start.session.uids).map_err(|e| config_refused(&e))?;
+    let id = bed_identity(cfg, id)?;
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
     // E4b: one set of inputs per storage target (node)
@@ -402,9 +418,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         );
         return Err(session::EXIT_TEMPFAIL);
     }
-    let (id, anchors, bundle) =
-        admission::load_product(store, p.identity_clock, kernel_time::SYNC_CLOCK_SOURCE)
-            .map_err(|e| config_refused(&e))?;
+    let (id, anchors, bundle) = product_identity(cfg, store, p.identity_clock)?;
     let resolver = match admission::load_endpoint(store, p.identity_clock) {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -452,6 +466,118 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         #[cfg(feature = "provider-cp-021")]
         front,
     })
+}
+
+/// WP-D3-17 L2 (the XO's condition): no usable decision in a non-`dev-*` trust domain. The lb does not serve
+/// storage.rpc: one WARN and `STATUS=` naming [`agent_admission::MISSING_REASON`], then 75 (restarted: the agent may
+/// answer later), before any storage session.
+fn admission_missing(trust_domain: &str) -> u8 {
+    tracing::warn!(
+        reason = agent_admission::MISSING_REASON,
+        trust_domain,
+        "no service decision from the agent and the provisioned admission_result is accepted only in a dev-* trust \
+         domain: the lb does not serve storage.rpc (exit 75, restarted)"
+    );
+    if let Ok(n) = nv_stx_runtime::notify::Notifier::from_env()
+        && let Err(e) = n.status(&format!("not ready: {}", agent_admission::MISSING_REASON))
+    {
+        tracing::warn!(error = %e, "STATUS= cannot be sent");
+    }
+    session::EXIT_TEMPFAIL
+}
+
+/// WP-D3-17 L2, the bed's source of the lb's decision: the agent's when it serves one that passes every check
+/// (`Identity::adopt` on the loaded files' identity, the skew cap included), else the provisioned file, which the
+/// signers decoder already holds to a `dev-*` trust domain (SEAM-13 INV-ID-56; checked again here).
+#[cfg(feature = "bed-file-identity")]
+fn bed_identity(
+    cfg: &config::LbConfig,
+    file: admission::Identity,
+) -> Result<admission::Identity, u8> {
+    let served = agent_admission::AgentClient::new(
+        &cfg.runtime_dir,
+        std::sync::Arc::clone(&file.service_key),
+    )
+    .and_then(|mut c| c.fetch_at_start(agent_admission::START_WAIT, agent_admission::START_RETRY));
+    if let Some(bytes) = served {
+        match (file.clock)()
+            .ok_or("no time")
+            .and_then(|(now_ms, _)| file.adopt(&bytes, now_ms))
+        {
+            Ok(id) => {
+                tracing::info!(
+                    admission_generation = id.admission_ref.generation.get(),
+                    not_after_ms = id.not_after_ms,
+                    "the lb's service decision is the agent's (WP-D3-17)"
+                );
+                return Ok(id);
+            }
+            Err(rule) => tracing::warn!(
+                rule,
+                "the agent's service decision is refused; the provisioned file is the fallback (dev-* only)"
+            ),
+        }
+    }
+    // SEAM-13 INV-ID-56: the provisioned file bypasses the revocation bound, so it is a dev-* source only
+    if !nv_stx_identity::names::is_dev_trust_domain(&file.peers.trust_domain) {
+        return Err(admission_missing(&file.peers.trust_domain));
+    }
+    Ok(file)
+}
+
+/// WP-D3-17 L2, a product build's source of the lb's decision, in order:
+/// 1. the agent's, when the identity apart from its decision loads (`admission::load_product_base`) and the agent
+///    serves a decision that passes every check (`ProductBase::identity`, the skew cap included);
+/// 2. otherwise, in a non-`dev-*` trust domain: none ([`admission_missing`], 75, before any storage session);
+/// 3. otherwise the provisioned file (`admission::load_product`, its refusals as before L2: a base that does not load
+///    is refused there).
+#[cfg(not(feature = "bed-file-identity"))]
+fn product_identity(
+    cfg: &config::LbConfig,
+    store: &config::IdentityStore,
+    clock: admission::Clock,
+) -> Result<
+    (
+        admission::Identity,
+        Vec<nv_stx_identity::cert::TrustAnchor<'static>>,
+        nv_stx_identity::trust::VerifiedTrustBundle,
+    ),
+    u8,
+> {
+    let label = kernel_time::SYNC_CLOCK_SOURCE;
+    if let Ok((base, anchors, bundle)) = admission::load_product_base(store, clock, label) {
+        let served = agent_admission::AgentClient::new(&cfg.runtime_dir, base.service_key())
+            .and_then(|mut c| {
+                c.fetch_at_start(agent_admission::START_WAIT, agent_admission::START_RETRY)
+            });
+        if let Some(bytes) = served {
+            match clock()
+                .ok_or("no trusted time")
+                .and_then(|(now_ms, _)| base.identity(&bytes, now_ms))
+            {
+                Ok(id) => {
+                    tracing::info!(
+                        admission_generation = id.admission_ref.generation.get(),
+                        not_after_ms = id.not_after_ms,
+                        "the lb's service decision is the agent's (WP-D3-17)"
+                    );
+                    return Ok((id, anchors, bundle));
+                }
+                Err(rule) => tracing::warn!(rule, "the agent's service decision is refused"),
+            }
+        }
+        // SEAM-13 INV-ID-56: the provisioned file bypasses the revocation bound, so it is a dev-* source only
+        if !base.is_dev() {
+            return Err(admission_missing(base.trust_domain()));
+        }
+    }
+    let (id, anchors, bundle) =
+        admission::load_product(store, clock, label).map_err(|e| config_refused(&e))?;
+    // SEAM-13 INV-ID-56: the same rule on the file path's own bundle
+    if !nv_stx_identity::names::is_dev_trust_domain(&id.peers.trust_domain) {
+        return Err(admission_missing(&id.peers.trust_domain));
+    }
+    Ok((id, anchors, bundle))
 }
 
 /// The [`STORAGE_ACCOUNT`] uid (`lookup`), refused when the lookup fails closed or names this process's own uid
@@ -678,10 +804,25 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // stop reaches every session, META is spread over all of them, and a session lost after READY is
             // re-established in its place (below)
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            // the lb's stop, for every session
             let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
                 let _ = rx.wait_for(|s| *s).await;
             };
-            let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
+            // WP-D3-17 L2 (L2a review M1): each session also has its own drain signal (`drain_on`), so a session
+            // re-formed on a refreshed decision drains its predecessor alone; one whose sender is dropped never fires
+            let mut stoppers: Vec<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>> =
+                Vec::new();
+            let own_stop =
+                |stoppers: &mut Vec<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>>| {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    stoppers.push(Some(tx));
+                    drain_on(rx)
+                };
+            let (client, exec, task) = session::serve_exec(
+                ready,
+                stop_one(stop_rx.clone()),
+                own_stop(&mut stoppers),
+            );
             let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
             // D503: each META place with its storage target, so a call lost before any answer is retried on another node
             let mut metas = vec![(0, client)];
@@ -691,7 +832,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
             let mut tasks = vec![tokio::spawn(task)];
             for (target, r) in more {
-                let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                let (c, e, t) =
+                    session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
                 members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
                 metas.push((target, c));
                 tasks.push(tokio::spawn(t));
@@ -712,7 +854,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 metas = Vec::with_capacity(meta_only.len());
                 for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
-                    let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                    let (c, _exec, t) =
+                        session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
                     metas.push((target, c));
                     tasks.push(tokio::spawn(t));
                     task_target.push(target);
@@ -737,7 +880,26 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 Some(front),
                 &mut connections,
             );
-            let (me, ins, params) = (&id, &targets, &start.session);
+            let (ins, params) = (&targets, &start.session);
+            // WP-D3-17 L2: the lb's current identity; the agent poll replaces it with each refreshed decision
+            // (`agent_admission::refresh`), and every session formed after that (a re-form or a re-establish) uses it
+            let cur = std::sync::Arc::new(id);
+            let (id_tx, id_rx) = tokio::sync::mpsc::channel(1);
+            let refreshed = match agent_admission::AgentClient::new(
+                &cfg.runtime_dir,
+                std::sync::Arc::clone(&cur.service_key),
+            ) {
+                Some(c) => {
+                    tokio::spawn(agent_admission::refresh(c, std::sync::Arc::clone(&cur), id_tx));
+                    Some(id_rx)
+                }
+                None => {
+                    tracing::warn!("the lb's service key is not a P-256 key: its decision is never refreshed");
+                    None
+                }
+            };
+            // WP-D3-17 L2: per session, the not_after of the decision it was formed on (its drain never runs past it)
+            let mut formed_after = vec![cur.not_after_ms; tasks.len()];
             let stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
@@ -749,6 +911,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             //
             // D503 (S5.6 3a): every session of a node is passed over as soon as any one of them is seen ended, and each
             // ended session is re-established in its own loop, so one blocked attempt stalls no other (`supervise`).
+            // WP-D3-17 L2: on each refreshed decision the supervisor re-forms every session formed on an older one, in
+            // turn, make-before-break; the install below drains the session each replaces.
             let note = &notifier;
             let lb_places = LbPlaces {
                 pool: pool_places.clone(),
@@ -761,31 +925,65 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     tasks,
                     &task_target,
                     &lb_places,
-                    |i| {
+                    // WP-D3-17 L2: every session on an older identity is re-formed on the refreshed one
+                    supervise::Identities {
+                        cur,
+                        next: refreshed,
+                    },
+                    |i, me: std::sync::Arc<admission::Identity>| {
                         // a session with an exec place is re-formed as an exec session, a META-only one as META-only
                         let kind = if places(i, n_exec, !shared).0.is_some() {
                             session::SessionKind::Exec
                         } else {
                             session::SessionKind::Meta
                         };
-                        session::establish_as(
-                            me,
-                            task_target
-                                .get(i)
-                                .and_then(|t| ins.get(*t))
-                                .unwrap_or(inputs),
-                            params,
-                            kind,
-                        )
+                        let input = task_target
+                            .get(i)
+                            .and_then(|t| ins.get(*t))
+                            .unwrap_or(inputs);
+                        // WP-D3-17 L2: formed on the lb's current identity
+                        async move { session::establish_as(&me, input, params, kind).await }
                     },
-                    |i, r| {
+                    |i, me: &std::sync::Arc<admission::Identity>, r| {
                         let (exec_at, meta_at) = places(i, n_exec, !shared);
-                        let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                        // WP-D3-17 L2 (L2a review M1): the new session's own drain signal
+                        let (own_tx, own_rx) = tokio::sync::oneshot::channel();
+                        let (c, e, t) =
+                            session::serve_exec(r, stop_one(stop_rx.clone()), drain_on(own_rx));
+                        // SEAM-13 INV-ID-09: make-before-break: every new dispatch goes to the new session; the one
+                        // it replaces takes none from here on
                         if let Some(x) = exec_at {
                             pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
                         }
                         if let Some(m) = meta_at {
                             meta_places.replace(m, c);
+                        }
+                        // WP-D3-17 L2: the session it replaces, if it still runs (a re-form), drains (L2a review M1,
+                        // `streams::serve_draining`): it takes no new request, its open streams run to their own ends
+                        // however long they take (a long GET or PUT, a multipart Complete in flight), and once none is
+                        // open it sends GOAWAY and closes; only its decision's not_after bounds the drain (then
+                        // GOAWAY, and what is still open ends lost). A lost one's signal reaches nobody.
+                        let old_after = formed_after.get(i).copied().unwrap_or(0);
+                        if let Some(f) = formed_after.get_mut(i) {
+                            *f = me.not_after_ms;
+                        }
+                        let old_stop = stoppers.get_mut(i).and_then(|o| o.replace(own_tx));
+                        // SEAM-13 INV-ID-09: the drain's only bound is the old decision's not_after (no trusted
+                        // time: none)
+                        let bound = (me.clock)().map_or(std::time::Duration::ZERO, |(now, _)| {
+                            std::time::Duration::from_millis(old_after.saturating_sub(now))
+                        });
+                        if let Some(tx) = old_stop
+                            && tx.send(tokio::time::Instant::now() + bound).is_ok()
+                        {
+                            tracing::info!(
+                                session = i,
+                                admission_generation = me.admission_ref.generation.get(),
+                                drain_bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                                "storage session re-formed on the refreshed service decision (make-before-break); \
+                                 the old one drains until its streams end (bounded by its decision's not_after), then \
+                                 GOAWAY"
+                            );
                         }
                         tokio::spawn(t)
                     },

@@ -298,6 +298,7 @@ message AuditDetails {
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     MgtRecoveryResumed mgt_recovery_resumed = 458767;                 // 0x0007000F, SEAM-17
     MgtRecoveryJournalRebuilt mgt_recovery_journal_rebuilt = 458768;  // 0x00070010, SEAM-17
+    MgtNamespaceSecurityProfileUpdated mgt_namespace_security_profile_updated = 458769;  // 0x00070011, SEAM-17 (KMS 2e)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -417,6 +418,17 @@ message MgtRecoveryJournalRebuilt {
   uint64 unacknowledged_frames = 3;             // the whole frames that tail held (none was ever acknowledged)
   string key_id = 4;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
                                                 // recovery public key
+}
+
+// mgt.namespace.security_profile_updated (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
+// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings, provider,
+// key authority or security domain; the Idempotency-Key's fingerprint, never the key.
+message MgtNamespaceSecurityProfileUpdated {
+  MgtCommon common = 1;                         // required
+  uint64 from_version = 2;                      // the replaced version (0: the namespace had none)
+  uint64 to_version = 3;                        // from_version + 1
+  uint32 encryption_kind = 4;                   // 1 explicit none, 2 selected
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.

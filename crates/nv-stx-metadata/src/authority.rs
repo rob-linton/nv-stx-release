@@ -409,6 +409,9 @@ pub struct MetadataScope {
     /// (P9 9b-1) A `ClusterBootstrap` scope's CommitId, recorded in the row it writes (that row is its marker); `None`
     /// for every other scope.
     self_marked: Option<CommitId>,
+    /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor: the only actor whose Idempotency `0x0B` rows it may
+    /// read and insert (`None`: no `0x0B` row at all). `None` for every other scope.
+    profile_actor: Option<PrincipalId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -725,6 +728,7 @@ impl MetadataScope {
             deadline,
             operation: None,
             self_marked: Some(commit),
+            profile_actor: None,
         }
     }
 
@@ -755,6 +759,23 @@ impl MetadataScope {
         s
     }
 
+    /// (KMS 2e (ii-a2)) [`MetadataScope::for_test_namespace_profile`] with `actor` as its profile actor, as
+    /// [`MetadataScope::for_namespace_profile`] builds one: it may also read and insert `actor`'s Idempotency `0x0B`
+    /// rows and emit into the outbox ([`crate::scope_gate`]). `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_profile_as(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile(tenant, namespace, commit, deadline);
+        s.profile_actor = Some(actor);
+        s
+    }
+
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
     /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
     /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
@@ -775,6 +796,7 @@ impl MetadataScope {
             deadline: deadline.earliest(grant.deadline()),
             operation: None,
             self_marked: Some(grant.commit()),
+            profile_actor: None,
         }
     }
 
@@ -782,10 +804,17 @@ impl MetadataScope {
     /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope): the grant's tenant, namespace and
     /// epoch, no principal (the actor is the grant's storage instance), the grant's deadline (the dispatch's own, never
     /// later), and `commit` as its reconcile identity (the commit is self-marked, as the bootstrap scope's). The store
-    /// admits under it only the namespace's own `0xC0` rows: point gets, range reads and insert-if-absent writes
-    /// ([`crate::scope_gate`]).
+    /// admits under it only the namespace's own `0xC0` rows (point gets, range reads and insert-if-absent writes), and
+    /// (KMS 2e (ii-a2)) the mutation's own idempotency record and T1 audit row: `actor`'s Idempotency `0x0B` rows (get,
+    /// insert-if-absent) and the outbox partition 0 an `emit` writes ([`crate::scope_gate`]). `actor` is the
+    /// dispatch's principal, which the agent derived from the authenticated session (SEAM-17 §3.2.1 field 4); it only
+    /// narrows which `0x0B` rows the scope reaches, never what the grant admits.
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
-    pub fn for_namespace_profile(grant: NamespaceProfileGrant, commit: CommitId) -> Self {
+    pub fn for_namespace_profile(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
         let s = grant.scope();
         let mut scope = Self::build(
             ScopeParts {
@@ -800,6 +829,7 @@ impl MetadataScope {
             None,
         );
         scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
         scope
     }
 
@@ -825,6 +855,7 @@ impl MetadataScope {
             deadline: p.deadline,
             operation,
             self_marked: None,
+            profile_actor: None,
         }
     }
 
@@ -845,6 +876,11 @@ impl MetadataScope {
     /// (P9 9b-1) A `ClusterBootstrap` scope's CommitId, which the row it writes records; `None` for every other scope.
     pub fn self_marked_commit(&self) -> Option<&CommitId> {
         self.self_marked.as_ref()
+    }
+    /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor, whose Idempotency `0x0B` rows alone it reaches; `None`
+    /// for every other scope.
+    pub fn profile_actor(&self) -> Option<&PrincipalId> {
+        self.profile_actor.as_ref()
     }
 
     /// The `(tenant, namespace)` header of a namespace scope.
@@ -1614,7 +1650,27 @@ macro_rules! publication_record {
 }
 
 publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
-publication_record!(ObjectVersion, ObjectVersionKey, FAMILY_OBJECT_VERSION);
+impl Record for ObjectVersion {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_VERSION;
+    const SCHEMA_ID: u16 = <ObjectVersion as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = ObjectVersionKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage travels with field 24, so a reader that predates the field refuses
+        // a derived version instead of serving it as an ordinary one; an ordinary version's header is unchanged
+        ObjectVersion::required_caps(self)
+    }
+}
+
 publication_record!(
     ObjectVersionOrder,
     ObjectVersionOrderKey,
@@ -2217,6 +2273,61 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The DerivedArtifact family tag (§3.4.4 `0x17`; SEAM-16 §3.17; S3.5 slice 2).
+pub const FAMILY_DERIVED_ARTIFACT: u8 = 0x17;
+
+/// DerivedArtifact `0x17` key (§3.4.4): `(bucket_id, key:esc, generation, artifact_id)`, the derived output version's
+/// own object and generation and the `DerivedArtifactId` its ObjectVersion field 24 names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedArtifactKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+    pub artifact: nv_stx_types::id::DerivedArtifactId,
+}
+
+impl ReadSetKey for DerivedArtifactKey {
+    const FAMILY: u8 = FAMILY_DERIVED_ARTIFACT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?
+            .id(self.artifact.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(DerivedArtifactKey);
+
+impl Record for crate::records::derived_artifact::DerivedArtifact {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DERIVED_ARTIFACT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::derived_artifact::DERIVED_ARTIFACT_SCHEMA_VERSION;
+    type Key = DerivedArtifactKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::derived_artifact::DERIVED_ARTIFACT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9's rule, the body names the artifact it is stored under (the key's last 16 bytes), so a
+        // version's lineage_ref never finds another output's lineage row
+        let id: [u8; 16] = self
+            .artifact_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("artifact_id is not 16 bytes"))?;
+        Ok(key.ends_with(&id))
+    }
+}
+
 /// The NamespaceSecurityProfile family tag (§3.4.4 `0xC0`; SEAM-02 §3.9).
 pub const FAMILY_NAMESPACE_SECURITY_PROFILE: u8 = 0xC0;
 
@@ -2292,6 +2403,61 @@ pub fn namespace_security_profile_range(
     let start = scope.key(FAMILY_NAMESPACE_SECURITY_PROFILE)?.finish()?;
     let end = crate::key::strinc(&start)?;
     Ok(crate::key::KeyRange { start, end })
+}
+
+/// The namespace-domain Idempotency family tag (§3.4.4 `0x0B`; SEAM-17 §3.6, SEAM-20 §3.16).
+pub const FAMILY_IDEMPOTENCY: u8 = 0x0B;
+
+/// Idempotency `0x0B` key (§3.4.4): `(actor_id:id128, idem_key:esc)`. KMS 2e (ii-a2) writes `idem_key` as the lowercase
+/// hex of the SEAM-20 key fingerprint ([`crate::records::idempotency::idem_key_of`]), never the key itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdempotencyRecordKey {
+    pub actor_id: [u8; 16],
+    pub idem_key: String,
+}
+
+impl ReadSetKey for IdempotencyRecordKey {
+    const FAMILY: u8 = FAMILY_IDEMPOTENCY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // the key is 16-128 bytes of [A-Za-z0-9._~-] (SEAM-17 §3.6, SEAM-20 §3.16), and a fingerprint's hex is 16
+        if !(16..=128).contains(&self.idem_key.len())
+            || !self
+                .idem_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        {
+            return Err(MdCodecError::KeyMalformed("idempotency idem_key is malformed").into());
+        }
+        k.id(&self.actor_id)?.esc(self.idem_key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(IdempotencyRecordKey);
+
+impl Record for crate::records::idempotency::IdempotencyRecord {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_IDEMPOTENCY;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION;
+    type Key = IdempotencyRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<IdempotencyRecordKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body's actor and fingerprint are its key's, so a record stored under another actor or
+        // key is refused, never replayed for this one
+        let (actor_id, idem_key) = self.key_fields()?;
+        Ok(Some(IdempotencyRecordKey { actor_id, idem_key }))
+    }
 }
 
 /// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
@@ -4293,6 +4459,9 @@ pub struct VersionRecordView {
     /// B4: the object's whole bytes when the version carries them inline (ObjectVersion field 22; then
     /// `manifest_root` is `None` and `payload_sha256` is `Some`), else `None`.
     pub inline_payload: Option<Vec<u8>>,
+    /// S3.5 slice 2: ObjectVersion field 24, the `DerivedArtifactId` of a derived output's lineage row; `None` for an
+    /// ordinary version. A reader serves a version with `Some` only through its lineage check (SEAM-16 INV-EXT-27).
+    pub lineage: Option<nv_stx_types::id::DerivedArtifactId>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
@@ -4947,6 +5116,8 @@ snapshot_record!(
     ManifestPageBody,
     RecordDirectoryEntry,
     object_tags::ObjectTags,
+    // S3.5 slice 2: a GET of a derived version reads its lineage row in the version's snapshot (SEAM-16 INV-EXT-27)
+    crate::records::derived_artifact::DerivedArtifact,
 );
 
 // S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
@@ -5164,6 +5335,7 @@ fn version_view(
         content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
         committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
         user_metadata: metadata_pairs(kind, &v.user_metadata),
+        lineage: v.lineage(),
         inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
         manifest_root: v.manifest_root,
         owner_tenant: *owner_tenant,

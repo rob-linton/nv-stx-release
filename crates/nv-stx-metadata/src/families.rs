@@ -102,9 +102,11 @@ pub const GROUPED: [u8; 7] = [0x11, 0x12, 0x16, 0x19, 0x20, 0x22, 0x81];
 /// The families a ReadLease row may lease (SEAM-03 §3.4.4 `0x1A`; `md_registry.py` checks the document's list).
 /// ObjectTags `0x15` since #1662 (CP-019 leases it: every held GET reads its version's tag row). StripeDescriptor
 /// `0x25` since S4.12 (code first; the document's list follows in the daily docs PR): a GET of an erasure-coded object
-/// reads its stripe's descriptor, so without it no such GET's reads were leasable.
-pub const READ_LEASED: [u8; 12] = [
-    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x25, 0x45, 0x81,
+/// reads its stripe's descriptor, so without it no such GET's reads were leasable. DerivedArtifact `0x17` since S3.5
+/// slice 3a (code first; the document's list follows in the daily docs PR): a GET of a derived version reads its
+/// lineage row in the version's snapshot (SEAM-16 INV-EXT-27), so the allowed read stays leasable.
+pub const READ_LEASED: [u8; 13] = [
+    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x17, 0x20, 0x22, 0x25, 0x45, 0x81,
 ];
 
 /// One registry row.
@@ -437,6 +439,23 @@ mod tests {
         tags.id(&X).unwrap().esc(b"a/b").id(&T).unwrap();
         assert_eq!(
             validate_key(&lease_of(&tags.finish().unwrap()))
+                .unwrap()
+                .1
+                .name,
+            "ReadLease"
+        );
+        // ALLOW (S3.5 slice 3a): the lease row of a DerivedArtifact 0x17 lineage row, which a derived version's GET reads
+        let mut lineage = ns(0x17);
+        lineage
+            .id(&X)
+            .unwrap()
+            .esc(b"a/b")
+            .id(&T)
+            .unwrap()
+            .id(&X)
+            .unwrap();
+        assert_eq!(
+            validate_key(&lease_of(&lineage.finish().unwrap()))
                 .unwrap()
                 .1
                 .name,

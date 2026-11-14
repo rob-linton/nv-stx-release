@@ -1,0 +1,35 @@
+# Author manifest (SEAM-16 §3.4.1) of CP-001 object notifications (S4.23, WP-D3-23 slice 1); `nv-stx-plugin pack`
+# derives the full manifest.json from it, and the bucket_binding settings schema from src/main.rs's #[config] Settings.
+[package]
+name      = "nv-stx-cp-001-notifications"
+version   = "0.1.0"
+publisher = "dev-local"        # a registered publisher handle for a signed release (SEAM-19 §3.14)
+class     = "bucket-plugin"
+sdk-abi   = "1"                # nvwk/1
+entry     = "bin/nv-stx-cp-001-notifications"
+
+# The object.committed observer: optional, it runs after the PUT is acknowledged and never vetoes it (SEAM-16
+# INV-EXT-24).
+[hooks]
+"object.committed" = { bundle = "observe", required = false }
+
+# Capabilities gate host methods (SEAM-16 §3.14): one counter (0x000A) per committed object and one log line (0x000B)
+# per built event. Egress (egress:https-webhook-v1) arrives with the delivery slice.
+[capabilities."log.emit"]
+version = "1"
+reason  = "one bounded log line, the event id and body length, per notification event built"
+
+[capabilities."metric.emit"]
+version = "1"
+reason  = "counts of the committed objects that produced an event and of those the key filter skipped"
+
+# The approved metrics (SEAM-16 §3.12.4): the binding's approved set is exactly this list.
+[[metrics]]
+name = "events_matched"
+kind = "counter"
+help = "committed objects whose key passed the binding's filter and produced a notification event"
+
+[[metrics]]
+name = "events_skipped"
+kind = "counter"
+help = "committed objects whose key the binding's filter skipped"

@@ -66,6 +66,10 @@ mod devmode;
 // development root over agent.svcadmit.local.
 mod service_admission;
 
+// WP-D3-17 L1: the card's device attestation loop (OpenChallenge, evidence, SubmitEvidence with MK) and the held
+// device decision L2 reads.
+mod attest;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]

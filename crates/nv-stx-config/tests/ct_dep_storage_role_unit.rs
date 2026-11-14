@@ -217,7 +217,7 @@ fn ct_dep_storage_role_unit_holds_no_capability_and_carries_no_budget() {
 
 /// The unit runs as the release's own account, never root, and that account is exactly the sysusers `u` line. The one
 /// group line is nvstx-lb, the group of `/run/nv-stx/storage`, so a storage-only card still creates that directory;
-/// storage is never made a member of it (no `m` line).
+/// storage is never made a member of it; its one `m` line is nvstx-svcadmit (WP-D3-17 L2a).
 #[test]
 fn ct_dep_storage_role_unit_runs_as_nvstx_storage_matching_its_sysusers_line() {
     let unit = unit_lines(&read(UNIT), false);
@@ -233,8 +233,18 @@ fn ct_dep_storage_role_unit_runs_as_nvstx_storage_matching_its_sysusers_line() {
     assert_eq!(g.len(), 1, "one group line: {users:?}");
     assert_eq!((g[0][1].as_str(), g[0][2].as_str()), ("nvstx-lb", "-"));
     assert!(
-        users.iter().all(|r| matches!(r[0].as_str(), "u" | "g")),
-        "no membership or other lines: {users:?}"
+        users
+            .iter()
+            .all(|r| matches!(r[0].as_str(), "u" | "g" | "m")),
+        "no other lines: {users:?}"
+    );
+    // WP-D3-17 L2a (review H1): exactly one membership, nvstx-svcadmit (the core's group of agent.svcadmit.local), so
+    // storage can fetch its admission decision from the agent; never nvstx-lb or any other group
+    let m: Vec<&Vec<String>> = users.iter().filter(|r| r[0] == "m").collect();
+    assert_eq!(m.len(), 1, "one membership line: {users:?}");
+    assert_eq!(
+        (m[0][1].as_str(), m[0][2].as_str()),
+        ("nvstx-storage", "nvstx-svcadmit")
     );
 }
 
