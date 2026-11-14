@@ -1551,6 +1551,44 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
     }
 }
 
+/// q121 (XO order of 13 November 2026): `data_read_advice` takes the architecture default when absent (`sequential` on
+/// aarch64, `none` elsewhere). ALLOW: `none` and `sequential` load as given, with the read mode unchanged. DENY: any
+/// other word, or a wrongly typed value, refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
+    use nv_stx_cp_014_xfs_store::data_io::{ReadAdvice, ReadMode};
+    let d = parse_t(&file(values("ra-default"), ROLE)).expect("the default config starts");
+    let want = if cfg!(target_arch = "aarch64") {
+        ReadAdvice::Sequential
+    } else {
+        ReadAdvice::None
+    };
+    assert_eq!(d.data_io.read_advice, want);
+    for (word, advice) in [
+        ("none", ReadAdvice::None),
+        ("sequential", ReadAdvice::Sequential),
+    ] {
+        let mut v = values("ra-set");
+        v[DATA_READ_ADVICE_KEY] = json!(word);
+        let c = parse_t(&file(v, ROLE)).expect(word);
+        assert_eq!(c.data_io.read_advice, advice, "{word}");
+        assert_eq!(c.data_io.read_mode, ReadMode::Buffered, "{word}");
+    }
+    for bad in ["Sequential", "random", "noreuse", "", "seq"] {
+        let mut v = values("ra-bad");
+        v[DATA_READ_ADVICE_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(e.to_string(), "`data_read_advice`: none or sequential");
+    }
+    for bad in [json!(1), json!(true)] {
+        let mut v = values("ra-type-bad");
+        v[DATA_READ_ADVICE_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.

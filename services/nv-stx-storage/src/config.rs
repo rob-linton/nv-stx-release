@@ -198,6 +198,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_zero_ahead_off: bool,
+    /// q121 ([`DATA_READ_ADVICE_KEY`]; XO order of 13 November 2026): the file advice every GET segment reader takes at
+    /// open, `none` or `sequential`. Absent: CP-014's architecture default (`sequential` on aarch64, `none` elsewhere).
+    /// `data-path` builds only (every other build: unknown key, exit 78); any other word refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_advice: Option<String>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -423,6 +429,11 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 
+/// q121: the key of the GET segment readers' file advice (`none` or `sequential`; the architecture default when
+/// absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_ADVICE_KEY: &str = "data_read_advice";
+
 /// S6.29 q121: the key of the PUT size gate (0 off, else 4 MiB to 5 GiB; the engine default when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_OBJECT_BYTES_KEY: &str = "data_direct_min_object_bytes";
@@ -455,9 +466,10 @@ fn data_io(
     direct_min_bytes: Option<u64>,
     write_direct: Option<bool>,
     zero_ahead_off: bool,
+    read_advice: Option<&str>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
-        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
+        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -465,6 +477,10 @@ fn data_io(
         Some(w) => {
             ReadMode::parse(w).ok_or(field(DATA_READ_MODE_KEY, "buffered, dontneed or direct"))?
         }
+    };
+    let read_advice = match read_advice {
+        None => d.read_advice,
+        Some(w) => ReadAdvice::parse(w).ok_or(field(DATA_READ_ADVICE_KEY, "none or sequential"))?,
     };
     let direct_min_bytes = match direct_min_bytes {
         None => d.direct_min_bytes,
@@ -482,6 +498,7 @@ fn data_io(
         direct_min_bytes,
         write_direct: write_direct.unwrap_or(d.write_direct),
         zero_ahead: !zero_ahead_off,
+        read_advice,
     })
 }
 
@@ -2239,6 +2256,7 @@ fn parse_inner(
             v.data_direct_min_bytes,
             v.data_write_direct,
             v.data_zero_ahead_off,
+            v.data_read_advice.as_deref(),
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,

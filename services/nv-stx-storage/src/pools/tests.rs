@@ -375,21 +375,19 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
 
 /// The sizes (§2 task 8): the slot is the PUT path's record size, derived; on the card 192 slots of it (D9-4c: 32
 /// streams, each reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB;
-/// on a generic host (q114) 288 slots for 48 streams, 1152 MiB; 4 read runtime workers; 16 store reads in flight.
+/// on a big generic host (q114, [`get_pool_for`]`(true)`) 288 slots for 48 streams, 1152 MiB; 4 read runtime workers;
+/// 16 store reads in flight.
 #[test]
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
     assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
     assert_eq!(GET_READAHEAD, 4);
     assert_eq!(GET_READ.readahead, GET_READAHEAD);
-    let (slots, bytes, streams) = if cfg!(feature = "generic") {
-        (288, 1152 << 20, 48)
-    } else {
-        (192, 768 << 20, 32)
-    };
-    assert_eq!(GET_POOL.slots, slots);
-    assert_eq!(GET_POOL_BYTES, bytes);
-    assert_eq!(GET_READ.max_streams, streams);
+    assert_eq!(GET_POOL.slots, 192);
+    assert_eq!(GET_POOL_BYTES, 768 << 20);
+    assert_eq!(GET_READ.max_streams, 32);
+    assert_eq!(get_pool_for(true).slots, 288);
+    assert_eq!(get_read_for(true).max_streams, 48);
     assert_eq!(READ_WORKERS.get(), 4);
     assert_eq!(GET_READ.read_workers, 16);
 }
@@ -407,16 +405,17 @@ fn the_get_read_stages_declare_workers_plus_streams() {
         decode: std::sync::Arc::new(StageMeter::new()),
         emit: std::sync::Arc::new(StageMeter::new()),
     };
-    let declared: Vec<u32> = m
-        .sources(&GET_READ)
-        .iter()
-        .map(|s| s.concurrency.get())
-        .collect();
-    let streams = if cfg!(feature = "generic") { 48 } else { 32 };
-    assert_eq!(
-        declared,
-        vec![16 + streams, 2 + streams, 1 + streams, 1 + streams]
-    );
+    for (read, streams) in [(GET_READ, 32), (get_read_for(true), 48)] {
+        let declared: Vec<u32> = m
+            .sources(&read)
+            .iter()
+            .map(|s| s.concurrency.get())
+            .collect();
+        assert_eq!(
+            declared,
+            vec![16 + streams, 2 + streams, 1 + streams, 1 + streams]
+        );
+    }
 }
 
 // ---- logging --------------------------------------------------------------------------------------------------
@@ -1435,19 +1434,68 @@ fn no_write_path_reaches_an_opened_pool() {
     }
 }
 
-/// q114 (operator decision, 12 November 2026: "48 on big hosts only"): a generic-host build (the `generic` feature)
-/// streams 48 concurrent GETs from a 288-slot (1152 MiB) pool and accepts 56 sessions, for the lb's 48 exec sessions and
-/// its 4 META-only ones; the BlueField card stays at 32 streams, 192 slots (768 MiB) and 40 sessions until a card A/B.
-/// Both profiles are pinned in every build, and this build to its own.
+/// q114 (operator decision, 12 November 2026: "48 on big hosts only"; panel wfa78699 M2): only a generic-host build on
+/// a host of the lb's big size class (≥ 96 CPUs and ≥ 700 GiB, #2188) streams 48 concurrent GETs from a 288-slot
+/// (1152 MiB) pool and accepts 56 sessions, for the lb's 48 exec sessions and its 4 META-only ones.
 #[test]
-fn the_generic_host_profile_streams_48_gets_and_the_card_32() {
-    assert_eq!((get_streams(true), get_streams(false)), (48, 32));
-    let generic = cfg!(feature = "generic");
-    assert_eq!(GET_STREAMS, if generic { 48 } else { 32 });
-    assert_eq!(GET_READ.max_streams, GET_STREAMS);
-    assert_eq!(GET_POOL.slots, if generic { 288 } else { 192 });
-    assert_eq!(GET_POOL_BYTES, if generic { 1152 << 20 } else { 768 << 20 });
-    assert_eq!(crate::acceptor::MAX_SESSIONS, if generic { 56 } else { 40 });
+fn allow_a_big_generic_host_streams_48_gets_from_1152_mib_and_holds_56_sessions() {
+    let gib = 1024 * 1024;
+    for (cpus, mem_kib) in [
+        (96, BIG_HOST_MIN_MEM_KIB),
+        (96, 755 * gib),
+        (192, 1500 * gib),
+    ] {
+        assert!(host_is_big(cpus, mem_kib), "{cpus} CPUs, {mem_kib} KiB");
+    }
+    assert_eq!(get_streams(true, true), 48);
+    assert_eq!(get_read_for(true).max_streams, 48);
+    assert_eq!(get_pool_for(true).slots, 288);
+    assert_eq!(
+        u64::from(get_pool_for(true).slots) * get_pool_for(true).slot_bytes,
+        1152 << 20
+    );
+    assert_eq!(crate::acceptor::max_sessions_for(true), 56);
+}
+
+/// q114, the other way: every smaller generic host (fewer than 96 CPUs or less than 700 GiB; an unreadable value counts
+/// as 0) and the BlueField card keep 32 streams, 192 slots (768 MiB) and 40 sessions: a small host never pays the
+/// 384 MiB larger pinned pool. This process's own start-time values are one of the two classes.
+#[test]
+fn deny_a_small_generic_host_or_the_card_never_gets_the_48_stream_pool() {
+    let gib = 1024 * 1024;
+    for (cpus, mem_kib) in [
+        (95, 768 * gib),
+        (96, BIG_HOST_MIN_MEM_KIB - 1),
+        (64, 128 * gib),
+        (0, 0),
+    ] {
+        assert!(!host_is_big(cpus, mem_kib), "{cpus} CPUs, {mem_kib} KiB");
+    }
+    assert_eq!(
+        (
+            get_streams(true, false),
+            get_streams(false, true),
+            get_streams(false, false)
+        ),
+        (32, 32, 32)
+    );
+    assert_eq!(GET_READ.max_streams, 32);
+    let small = get_read_for(false);
+    assert_eq!(
+        (small.max_streams, small.read_workers, small.readahead),
+        (32, GET_READ.read_workers, GET_READAHEAD)
+    );
+    assert_eq!(GET_POOL.slots, 192);
+    assert_eq!(GET_POOL_BYTES, 768 << 20);
+    assert_eq!(get_pool_for(false).slots, GET_POOL.slots);
+    assert_eq!(crate::acceptor::max_sessions_for(false), 40);
+    let big = big_generic_host();
+    assert_eq!(get_read().max_streams, if big { 48 } else { 32 });
+    assert_eq!(get_pool().slots, if big { 288 } else { 192 });
+    assert_eq!(crate::acceptor::max_sessions(), if big { 56 } else { 40 });
+    if !cfg!(feature = "generic") {
+        assert!(!big, "a card build is never sized as a big generic host");
+    }
 }
 
 // ---- C0 (q79 note 2 review M1): no reclaimer while a configured pool is not open --------------------------------
@@ -1605,4 +1653,67 @@ async fn c0_another_nodes_unconfigured_row_still_lets_this_node_start() {
         r.statuses
     );
     assert_eq!(hosted.load(Ordering::SeqCst), 1);
+}
+
+// ---- q121 data_read_advice: the config readback --------------------------------------------------------------
+
+/// q121 (XO order of 13 November 2026): the "storage data I/O mode" INFO line, the readback the A/B kits match, names
+/// the advice the pools take: each word as configured, and the architecture default (`sequential` on aarch64, `none`
+/// elsewhere) when the key is absent. The oracle is the logged text, not the value passed in.
+#[cfg(feature = "provider-cp-014")]
+#[test]
+fn q121_the_data_io_info_line_names_the_read_advice() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice};
+
+    /// The advice word the one INFO line logged for `io`.
+    fn logged_advice(io: &DataIo) -> String {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let w = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(sub, || log_data_io(io));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("storage data I/O mode").count(), 1, "{text}");
+        let at = text
+            .find("read_advice=")
+            .expect("the line names read_advice")
+            + "read_advice=".len();
+        text[at..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_owned()
+    }
+
+    for (advice, word) in [
+        (ReadAdvice::Sequential, "sequential"),
+        (ReadAdvice::None, "none"),
+    ] {
+        let io = DataIo {
+            read_advice: advice,
+            ..DataIo::default()
+        };
+        assert_eq!(logged_advice(&io), word, "{advice:?}");
+    }
+    let want = if cfg!(target_arch = "aarch64") {
+        "sequential"
+    } else {
+        "none"
+    };
+    assert_eq!(logged_advice(&DataIo::default()), want, "absent key");
 }

@@ -661,7 +661,7 @@ fn every_large_record_lane_issues_a_receipt_only_after_its_own_covering_sync() {
 ///   sync, and it reads back.
 #[test]
 fn a_direct_hinted_batch_issues_no_receipt_before_its_covering_sync() {
-    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice, ReadMode};
     use nv_stx_encoded_store::store::WriteIo;
     let o = owner(0xD6);
     let pool = Pool::new(&o);
@@ -673,6 +673,8 @@ fn a_direct_hinted_batch_issues_no_receipt_before_its_covering_sync() {
         write_direct: false,
         // no background zeroing: the only syncs are the ones this test counts
         zero_ahead: false,
+        // q121: no reader advice; this test counts syncs, not reads
+        read_advice: ReadAdvice::None,
     });
     let rep = Representation {
         representation_version: 1,
