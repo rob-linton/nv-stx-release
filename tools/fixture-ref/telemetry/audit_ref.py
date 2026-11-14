@@ -938,9 +938,10 @@ K_RECOVERY_JOURNAL_REBUILT, RECOVERY_JOURNAL_REBUILD = 0x00070010, 88  # WP-D1-1
 # KMS 2e (ii-a2): PATCH /v1/namespaces/{namespace_id}/security-profile's T1 record, action 93 (SEAM-17 MGT audit_code)
 K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 # S2.7 task 3 slice 1 (nv-stx3's SEAM-18 allocation of 14 November 2026): a bucket owner's plugin binding create (T1,
-# namespace stream, action 94) and a tenant root's tenant installation create (T2, administrative stream, action 95)
-K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 94
-K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 95
+# namespace stream, action 95) and a tenant root's tenant installation create (T2, administrative stream, action 96);
+# 94 is dev.faults.disarm_all_at_start's on main
+K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 95
+K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 96
 PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
