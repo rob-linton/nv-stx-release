@@ -79,7 +79,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::scope::NamespaceScope;
 
-use super::binding_gate::{Plan, committed_plan_in};
+use super::binding_gate::{Bound, Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs, Lease};
@@ -209,6 +209,9 @@ pub(crate) struct CommittedEvent {
     pub(crate) generation: [u8; 16],
     /// (WP-D2-05 slice 1) The version's bucket, as its event names it: the one bucket a derived output may go to.
     pub(crate) bucket_id: BucketId,
+    /// (S4.23 slice 1b) The bucket's binding the delivery runs under, with its settings; `None` when the bucket has no
+    /// binding records (the bed's list decides, and the port's own key and `{}` settings serve it).
+    pub(crate) binding: Option<Arc<Bound>>,
 }
 
 /// What one delivery came to.
@@ -1732,7 +1735,7 @@ async fn read_page<T: GuardedTxn + Send>(
     .await?;
     let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
-    let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();
+    let mut plans: HashMap<[u8; 16], (Plan, Option<Arc<Bound>>)> = HashMap::new();
     let mut events = Vec::with_capacity(rows.events.len());
     let mut times = Vec::with_capacity(rows.events.len());
     let mut first_bucket = None;
@@ -1767,11 +1770,12 @@ async fn read_page<T: GuardedTxn + Send>(
             }
         };
         // part 2: a read failure fails the page, so its events are held and read again (never guessed, INV-EXT-18)
-        let plan = match plans.get(c.bucket.as_bytes()) {
-            Some(p) => *p,
+        let (plan, binding) = match plans.get(c.bucket.as_bytes()) {
+            Some(p) => p.clone(),
             None => {
-                let p = committed_plan_in(t, c.bucket, package).await?;
-                plans.insert(*c.bucket.as_bytes(), p);
+                let (p, b) = committed_plan_in(t, c.bucket, package).await?;
+                let p = (p, b.map(Arc::new));
+                plans.insert(*c.bucket.as_bytes(), p.clone());
                 p
             }
         };
@@ -1805,6 +1809,7 @@ async fn read_page<T: GuardedTxn + Send>(
                     user_metadata,
                     generation: *c.generation.as_bytes(),
                     bucket_id: c.bucket,
+                    binding,
                 },
             )),
         ));
@@ -1973,6 +1978,18 @@ pub(crate) trait Observe: Send + Sync {
         deadline: Duration,
         lease: Option<&dyn JobLease>,
     ) -> Result<(), ExtError>;
+
+    /// (S4.23 slice 1b) As [`Self::observe`], on the worker of the binding `key` names, launched with its settings
+    /// `config`.
+    fn observe_bound(
+        &self,
+        key: &nv_stx_extension::supervisor::WorkerKey,
+        config: &nv_stx_extension::supervisor::BindingConfigOffer,
+        hook: nv_stx_extension_api::hooks::HookId,
+        object: nv_stx_extension::supervisor::ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn JobLease>,
+    ) -> Result<(), ExtError>;
 }
 
 #[cfg(feature = "dev-worker")]
@@ -1987,6 +2004,20 @@ impl<L: nv_stx_extension::supervisor::WorkerLauncher> Observe
         lease: Option<&dyn JobLease>,
     ) -> Result<(), ExtError> {
         nv_stx_extension::supervisor::SupervisedGate::observe(self, hook, object, deadline, lease)
+    }
+
+    fn observe_bound(
+        &self,
+        key: &nv_stx_extension::supervisor::WorkerKey,
+        config: &nv_stx_extension::supervisor::BindingConfigOffer,
+        hook: nv_stx_extension_api::hooks::HookId,
+        object: nv_stx_extension::supervisor::ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn JobLease>,
+    ) -> Result<(), ExtError> {
+        nv_stx_extension::supervisor::SupervisedGate::observe_bound(
+            self, key, config, hook, object, deadline, lease,
+        )
     }
 }
 
@@ -2037,11 +2068,29 @@ impl WorkerDeliver {
             content_type: &ev.content_type,
             user_metadata: &md,
         };
-        delivered(
-            self.worker
-                .observe(self.hook, object, Self::DEADLINE, lease)
-                .map(|()| None),
-        )
+        // S4.23 slice 1b: under the bucket's own binding, its worker launched with the binding's settings (`{}` for a
+        // configless one); a bucket with no records keeps the port's own key
+        let r = match ev.binding.as_deref() {
+            Some(b) => {
+                let key = nv_stx_extension::supervisor::WorkerKey {
+                    binding: b.binding,
+                    generation: b.generation,
+                    digest: self.package,
+                };
+                let config = b.settings.clone().map_or_else(
+                    nv_stx_extension::supervisor::BindingConfigOffer::default,
+                    |settings_json| nv_stx_extension::supervisor::BindingConfigOffer {
+                        settings_json,
+                    },
+                );
+                self.worker
+                    .observe_bound(&key, &config, self.hook, object, Self::DEADLINE, lease)
+            }
+            None => self
+                .worker
+                .observe(self.hook, object, Self::DEADLINE, lease),
+        };
+        delivered(r.map(|()| None))
     }
 }
 

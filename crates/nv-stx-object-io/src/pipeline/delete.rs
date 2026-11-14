@@ -47,7 +47,7 @@ use nv_stx_types::id::{
 use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
-use super::gc_handoff::{self, Handoff};
+use super::gc_handoff::{self, AnsweredChunks, Handoff};
 use super::publication::{PUBLISH_CONFLICT_RETRIES, RECORD_FORMAT_VERSION, fenced_bucket, sha256};
 use super::removed_event;
 use super::versioning::{DeleteDisposition, PublicVersion, VersionPolicy, delete_disposition};
@@ -84,6 +84,11 @@ pub struct DeleteRequest<'a> {
     /// (S6.23 D2-2) The IDs of each withdrawal's `io.object.withdrawn` audit event, parallel to `withdraw` (same length,
     /// same order): each withdrawal commits with its audit event.
     pub withdraw_ids: &'a [WithdrawalIds],
+    /// (q79 C3b, lane nv-stx's ruling, condition 2) The chunks of each ANSWERED chunked PUT in `withdraw`, matched by
+    /// commit (at most one each; every commit named must be in `withdraw`): its withdrawal emits their
+    /// [`Handoff::AnsweredStagedChunks`] in the DELETE's transaction, so CP-017 retires them after it. Empty for every
+    /// other caller.
+    pub withdraw_chunks: &'a [AnsweredChunks],
     /// S4.6 slice 2: the bound version-lifecycle provider; `None` when none is bound (only an unversioned bucket is
     /// served).
     pub versioning: Option<&'a dyn VersionPolicy>,
@@ -109,6 +114,33 @@ pub struct WithdrawalIds {
     pub audit_event_id: AuditEventId,
     /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022).
     pub outbox_event_id: OutboxEventId,
+    /// q79 C8c (nv-stx's SEAM-05 ruling (b)): for a given-up Complete, its upload and the ID of the `gc.handoff`
+    /// (`CompletionRemoved`) that wakes the upload's reclaim gate in the withdrawal's own transaction, so the gate drops
+    /// the hold the withdrawal's `Abandoned` marker settled. `None` for a PUT.
+    pub wake: Option<(UploadId, OutboxEventId)>,
+}
+
+/// q79 C8c: the reclaim gate's wake for withdrawal `p` (a given-up Complete of an upload), committed under `commit`.
+fn wake_of(
+    ctx: &RequestContext,
+    commit: CommitId,
+    now_ns: i64,
+    bucket: BucketId,
+    key: &ObjectKey,
+    p: &Pending,
+) -> Result<Option<OutboxEventDraft>, NvStxError> {
+    let Some((upload, id)) = p.ids.wake else {
+        return Ok(None);
+    };
+    let h = Handoff::CompletionRemoved {
+        bucket,
+        key: key.clone(),
+        generation: p.generation,
+        upload,
+    };
+    gc_handoff::draft(ctx, id, commit, now_ns, &h)
+        .map(Some)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))
 }
 
 /// S6.23 D2-2: `ids` must pair one-to-one with `list`; a caller that mints a different number is a wiring fault, refused
@@ -124,6 +156,26 @@ fn paired(
         withdrawals = list.len(),
         audit_ids = ids.len(),
         "io.delete: the withdrawals and their audit IDs differ in number; nothing is withdrawn"
+    );
+    Err(refuse(err::ERR_INTERNAL))
+}
+
+/// (q79 C3b) Every [`AnsweredChunks`] names a commit of `list`, at most once; otherwise a wiring fault, refused before
+/// any transaction.
+fn chunks_paired(
+    list: &[(CommitId, InternalGenerationId)],
+    chunks: &[AnsweredChunks],
+) -> Result<(), NvStxError> {
+    let mut seen = std::collections::HashSet::new();
+    if chunks
+        .iter()
+        .all(|c| seen.insert(c.commit) && list.iter().any(|(w, _)| *w == c.commit))
+    {
+        return Ok(());
+    }
+    tracing::error!(
+        chunked = chunks.len(),
+        "io.delete: a chunked withdrawal names no listed commit, or one twice; nothing is withdrawn"
     );
     Err(refuse(err::ERR_INTERNAL))
 }
@@ -787,6 +839,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
     }
     paired(req.withdraw, req.withdraw_ids)?;
+    chunks_paired(req.withdraw, req.withdraw_chunks)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
     let head_key = ObjectHeadKey {
@@ -889,10 +942,31 @@ async fn withdraw_given_up<T: GuardedTxn>(
         txn_commit: req.commit_id,
         withdrawn_by: Some(req.commit_id),
     };
-    for p in still_absent(txn, req.bucket, req.key, req.withdraw, req.withdraw_ids).await? {
+    for p in still_absent(
+        txn,
+        req.bucket,
+        req.key,
+        req.withdraw,
+        req.withdraw_ids,
+        req.withdraw_chunks,
+    )
+    .await?
+    {
         // S6.23 D2-2 (SEAM-05 E11, SEAM-18 T1): the withdrawal's `io.object.withdrawn` record, in this transaction,
         // so the marker and its audit record commit together or not at all; a skipped (settled) commit has none
         events.push(withdrawn_audit::draft(&by, &p)?);
+        // q79 C3b: an answered chunked PUT's withdrawal hands its chunks to CP-017 in the same transaction
+        if let Some(ev) = p.chunks_draft(req.ctx, req.commit_id, req.bucket, req.key)? {
+            events.push(ev);
+        }
+        events.extend(wake_of(
+            req.ctx,
+            req.commit_id,
+            req.now_ns,
+            req.bucket,
+            req.key,
+            &p,
+        )?);
         txn.withdraw(p.marker)?;
     }
     Ok(())
@@ -908,6 +982,27 @@ pub(crate) struct Pending {
     pub(crate) ids: WithdrawalIds,
     /// Its withdrawal marker.
     pub(crate) marker: MarkerPut,
+    /// (q79 C3b) Its chunks, when it is an answered chunked PUT.
+    pub(crate) chunks: Option<AnsweredChunks>,
+}
+
+impl Pending {
+    /// (q79 C3b) The `gc.handoff` of its chunks in the transaction committing as `txn_commit`, if it has chunks.
+    fn chunks_draft(
+        &self,
+        ctx: &RequestContext,
+        txn_commit: CommitId,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<OutboxEventDraft>, NvStxError> {
+        self.chunks
+            .as_ref()
+            .map(|c| {
+                c.draft(ctx, txn_commit, bucket, key, self.generation)
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))
+            })
+            .transpose()
+    }
 }
 
 /// Each entry of `list` (paired with `ids`) whose marker is still absent, in order; a settled commit (its marker exists)
@@ -918,6 +1013,7 @@ async fn still_absent<T: GuardedTxn>(
     key: &ObjectKey,
     list: &[(CommitId, InternalGenerationId)],
     ids: &[WithdrawalIds],
+    chunks: &[AnsweredChunks],
 ) -> Result<Vec<Pending>, NvStxError> {
     let mut out = Vec::new();
     for (&(commit, generation), &ids) in list.iter().zip(ids) {
@@ -934,6 +1030,7 @@ async fn still_absent<T: GuardedTxn>(
             generation,
             ids,
             marker: MarkerPut::withdrawal_of(bucket, key.clone(), commit, generation),
+            chunks: chunks.iter().find(|c| c.commit == commit).cloned(),
         });
     }
     Ok(out)
@@ -953,6 +1050,8 @@ pub struct WithdrawRequest<'a> {
     pub withdraw: &'a [(CommitId, InternalGenerationId)],
     /// (S6.23 D2-2) The IDs of each withdrawal's `io.object.withdrawn` audit event, parallel to `withdraw`.
     pub withdraw_ids: &'a [WithdrawalIds],
+    /// (q79 C3b) As [`DeleteRequest::withdraw_chunks`].
+    pub withdraw_chunks: &'a [AnsweredChunks],
     /// When the DELETE runs (the audit and outbox events' advisory time; never a decision, SEAM-06 INV-LK-31).
     pub now_ns: i64,
 }
@@ -999,6 +1098,7 @@ pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
     }
     paired(req.withdraw, req.withdraw_ids)?;
+    chunks_paired(req.withdraw, req.withdraw_chunks)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
     let mut withdrawn = Vec::new();
@@ -1023,7 +1123,16 @@ async fn withdraw_batch<Md: MetadataAuthority>(
     let mut retries = 0u32;
     loop {
         let mut txn = begin(md, scope, req.ctx).await?;
-        let pending = match still_absent(&mut txn, req.bucket, req.key, batch, ids).await {
+        let pending = match still_absent(
+            &mut txn,
+            req.bucket,
+            req.key,
+            batch,
+            ids,
+            req.withdraw_chunks,
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => {
                 let _ = txn.rollback().await;
@@ -1057,13 +1166,24 @@ async fn withdraw_batch<Md: MetadataAuthority>(
         };
         let mut withdrawn = vec![first.commit];
         let mut events = Vec::new();
-        let mut queued = withdrawn_audit::draft(&by, &first).map(|ev| events.push(ev));
+        // q79 C3b: each answered chunked PUT's withdrawal hands its chunks to CP-017 in this transaction
+        // q79 C8c: and a given-up Complete's withdrawal wakes its upload's reclaim gate
+        let txn_commit = first.commit;
+        let wake = |p: &Pending| wake_of(req.ctx, txn_commit, req.now_ns, req.bucket, req.key, p);
+        let mut queued = withdrawn_audit::draft(&by, &first)
+            .map(|ev| events.push(ev))
+            .and_then(|()| first.chunks_draft(req.ctx, txn_commit, req.bucket, req.key))
+            .map(|h| events.extend(h))
+            .and_then(|()| wake(&first).map(|w| events.extend(w)));
         let own = first.marker;
         if queued.is_ok() {
             for p in rest {
                 withdrawn.push(p.commit);
                 queued = withdrawn_audit::draft(&by, &p)
                     .map(|ev| events.push(ev))
+                    .and_then(|()| p.chunks_draft(req.ctx, txn_commit, req.bucket, req.key))
+                    .map(|h| events.extend(h))
+                    .and_then(|()| wake(&p).map(|w| events.extend(w)))
                     .and_then(|()| txn.withdraw(p.marker));
                 if queued.is_err() {
                     break;

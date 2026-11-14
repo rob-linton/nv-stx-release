@@ -2325,6 +2325,7 @@ fn q90_node_window_rows_round_trip_and_scan_only_the_scope() {
         buckets: vec![vec![0x30; 16]],
         epoch: 1,
         seen: 0,
+        features: 0,
     };
     let write = |s: &MetadataScope, n: u8, mark: u64| {
         let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();

@@ -51,6 +51,42 @@ pub enum UploadState {
 /// The most completions (and, separately, holds) one upload records (q87 MP2).
 pub const MAX_UPLOAD_COMPLETIONS: usize = 16;
 
+/// q79 C8c (nv-stx's SEAM-05 ruling of 13 November 2026): the most part attempts one held upload records for CP-017
+/// to re-hand off once its last hold drops. Past it an attempt is not recorded (a counted, bounded leak, never a retire).
+pub const MAX_HELD_ATTEMPTS: usize = 64;
+/// [`HeldAttempt::kind`] of a part's staged leaf pages (`gc.handoff` kind 7).
+pub const HELD_ATTEMPT_STAGED_PAGES: u32 = 7;
+/// [`HeldAttempt::kind`] of a part manifest a re-upload replaced (`gc.handoff` kind 8).
+pub const HELD_ATTEMPT_REPLACED: u32 = 8;
+
+/// q79 C8c: a part attempt CP-017 met while its upload held a given-up ordered Complete, left in place and recorded
+/// here, on the upload it belongs to (attribution by construction), so the gate re-hands it off when the last hold
+/// drops. Kind 7 carries the staging lease and the leaf count (pages 1..=`leaves`); kind 8 the root's SHA-256.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HeldAttempt {
+    /// [`HELD_ATTEMPT_STAGED_PAGES`] or [`HELD_ATTEMPT_REPLACED`].
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// 1..=10,000.
+    #[prost(uint32, tag = "2")]
+    pub part_number: u32,
+    /// The part manifest (a non-zero 16-byte ID).
+    #[prost(bytes = "vec", tag = "3")]
+    pub manifest_id: Vec<u8>,
+    /// The handoff's generation (a non-zero 16-byte ID).
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
+    /// Kind 7: the part's staging lease (a non-zero 16-byte ID); empty for kind 8.
+    #[prost(bytes = "vec", tag = "5")]
+    pub staging_lease: Vec<u8>,
+    /// Kind 7: the leaf count, 1..=509; 0 for kind 8.
+    #[prost(uint32, tag = "6")]
+    pub leaves: u32,
+    /// Kind 8: the SHA-256 of the replaced manifest's root (32 bytes); empty for kind 7.
+    #[prost(bytes = "vec", tag = "7")]
+    pub root_sha256: Vec<u8>,
+}
+
 /// q87 MP2: one published (or publishing) Complete of an upload: its version and its pinned ASSEMBLY root. The
 /// upload-level reclaim gate keeps the parts of the completion that is the key's current head.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -142,6 +178,57 @@ pub struct MultipartUpload {
     /// q87 MP2: given-up acked Completes (at most [`MAX_UPLOAD_COMPLETIONS`]), any state.
     #[prost(message, repeated, tag = "21")]
     pub holds: Vec<UploadHold>,
+    /// q79 C8c: part attempts CP-017 left in place while the upload was held (at most [`MAX_HELD_ATTEMPTS`], unique by
+    /// kind, part number and manifest), re-handed off when the last hold drops; empty without a hold having been met.
+    /// A binary older than this field drops it on a rewrite of the row: a leak on rollback only, never a retire.
+    #[prost(message, repeated, tag = "22")]
+    pub held_attempts: Vec<HeldAttempt>,
+}
+
+impl HeldAttempt {
+    /// Whole for its kind: kind 7 names a staging lease and 1..=509 leaves and no root digest; kind 8 a 32-byte root
+    /// digest and no lease or leaves; both a part number in 1..=10,000 and non-zero manifest and generation IDs.
+    fn check(&self) -> Result<(), MdCodecError> {
+        in_range(
+            self.part_number,
+            u32::from(MIN_PART_NUMBER),
+            u32::from(MAX_PART_NUMBER),
+            "held attempt part_number outside 1..=10,000",
+        )?;
+        id(
+            &self.manifest_id,
+            "held attempt manifest_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.generation,
+            "held attempt generation is not a 16-byte non-zero id",
+        )?;
+        match self.kind {
+            HELD_ATTEMPT_STAGED_PAGES => {
+                id(
+                    &self.staging_lease,
+                    "held attempt staging_lease is not a 16-byte non-zero id",
+                )?;
+                if self.leaves == 0 || self.leaves > 509 || !self.root_sha256.is_empty() {
+                    return Err(bad(
+                        "held staged pages: leaves outside 1..=509 or a root digest",
+                    ));
+                }
+            }
+            HELD_ATTEMPT_REPLACED => {
+                if self.root_sha256.len() != 32
+                    || !self.staging_lease.is_empty()
+                    || self.leaves != 0
+                {
+                    return Err(bad(
+                        "held replaced part: no 32-byte root digest, or a lease or leaves",
+                    ));
+                }
+            }
+            _ => return Err(bad("held attempt kind is not 7 or 8")),
+        }
+        Ok(())
+    }
 }
 
 impl MultipartUpload {
@@ -234,6 +321,18 @@ impl Body for MultipartUpload {
             id(&h.commit_id, "hold commit_id is not a 16-byte non-zero id")?;
             if h.order_ts == 0 {
                 return Err(bad("hold order_ts is 0"));
+            }
+        }
+        // SEAM-03 INV-MD-38: q79 C8c, each held attempt is whole for its kind and listed once; never read as a default
+        if self.held_attempts.len() > MAX_HELD_ATTEMPTS {
+            return Err(bad("more than 64 held attempts"));
+        }
+        for (i, a) in self.held_attempts.iter().enumerate() {
+            a.check()?;
+            if self.held_attempts.iter().take(i).any(|b| {
+                (b.kind, b.part_number, &b.manifest_id) == (a.kind, a.part_number, &a.manifest_id)
+            }) {
+                return Err(bad("a held attempt is listed twice"));
             }
         }
         Ok(())

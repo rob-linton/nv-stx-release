@@ -933,6 +933,7 @@ impl DerivedSink {
             outbox_event_id,
             handoff_event_id,
             staged_event_id: None,
+            answered: false,
             // the output's own event is written derived (v2): the feed never dispatches it, every other consumer reads it
             committed_event_id: Some(committed),
             // SEAM-21 INV-ADM-02: the decision read above (`None`: an unlimited bucket, nothing counted)

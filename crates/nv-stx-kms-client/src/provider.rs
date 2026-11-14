@@ -8,9 +8,10 @@
 //! [`MAX_SESSIONS`] at a time. [`KmsProvider::status`] reports whether the last connect and `HELLO` succeeded, with the
 //! SEAM-15 §3.23 status values ([`DataKmsStatus`]).
 //!
-//! Nothing requests key material in this slice: no CP-011 consumer exists and the client has no locked arena (OD-KEY-07),
-//! so every key-using request of the kernel is refused ([`crate::KeyProviderHandle::admit`]). [`KmsProvider::acquire`]
-//! asks for a lease's identifiers only. A session that cannot be opened fails closed with
+//! [`KmsProvider::acquire`] asks for a lease's identifiers only. Slice 2a (WP-M0-20 task 4c):
+//! [`KmsProvider::issue_dek_batch`] and [`KmsProvider::unwrap_deks`] bring pool-mode DEKs into the provider's locked
+//! [`DekArena`], built on the first DEK request. No CP-011 consumer uses them yet (slice 2b), so the kernel's key-using
+//! requests are still refused ([`crate::KeyProviderHandle::admit`]). A session that cannot be opened fails closed with
 //! [`KeyError::AuthorityUnavailable`]: never another authority, mode or the raw path (SEAM-15 INV-KEY-03).
 //!
 //! Every call is blocking and runs under one lock (one request at a time across scopes). Reconnects are not paced yet
@@ -18,19 +19,22 @@
 //! 600 s (§3.24); both are later slices.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use nv_stx_identity::decision::DecisionMode;
+use nv_stx_kms_proto::keyref::KeyDomain;
 use nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN;
 /// The proto codes [`ProviderHello`] names, re-exported so a service that holds a provider links only this client
 /// (SEAM-01 §3.6: storage's artifact links `nv-stx-kms-client`).
 pub use nv_stx_kms_proto::messages::{NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION};
 pub use nv_stx_kms_proto::registry::{KeyPurpose, KmsClientRole};
 use nv_stx_locks::MonotonicClock;
-use nv_stx_types::id::{InstanceId, NodeId};
+use nv_stx_types::id::{BucketEncryptionProfileId, InstanceId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 
 use crate::lease::{Lease, LeaseRequest};
+use crate::pool::{DekBatch, UnwrapRequest, Unwrapped};
+use crate::secret::DekArena;
 use crate::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
 use crate::{DataKmsStatus, KeyError, Unavailable};
 
@@ -135,7 +139,14 @@ pub struct KmsProvider {
     sessions: Mutex<BTreeMap<NamespaceScope, KmsSession>>,
     /// The outcome of the last connect and `HELLO`; [`DataKmsStatus::Acquiring`] before the first.
     last: Mutex<DataKmsStatus>,
+    /// The locked arena every DEK of this provider lands in, built on the first DEK request (none before: a provider
+    /// that never asks for a key holds no locked pages).
+    arena: OnceLock<DekArena>,
 }
+
+/// DEK slots of a provider's arena: 4 096 DEKs (128 KiB locked), the SEAM-15 §3.16 read-cache bound per namespace,
+/// shared here by every scope of the provider (pooled write DEKs included).
+pub const DEK_ARENA_SLOTS: usize = 4096;
 
 impl core::fmt::Debug for KmsProvider {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -167,7 +178,73 @@ impl KmsProvider {
             hello,
             sessions: Mutex::new(BTreeMap::new()),
             last: Mutex::new(DataKmsStatus::Acquiring),
+            arena: OnceLock::new(),
         }
+    }
+
+    /// The provider's arena, built on first use (fail closed: no arena, no DEK request).
+    fn arena(&self) -> Result<&DekArena, ClientError> {
+        if let Some(a) = self.arena.get() {
+            return Ok(a);
+        }
+        let built = DekArena::new(DEK_ARENA_SLOTS).map_err(|e| {
+            tracing::warn!(error = %e, "data-KMS: the locked DEK arena could not be built; no DEK is requested");
+            ClientError::Key(KeyError::SecretMemory)
+        })?;
+        Ok(self.arena.get_or_init(|| built))
+    }
+
+    /// `IssueDekBatch` on `domain`'s scope (opening its session first if needed): `count` single-use DEKs for `bep`
+    /// and record suite `suite`, each with its envelope values, in the provider's locked arena ([`KmsSession::issue_dek_batch`]).
+    /// A session the call leaves unusable is closed, and the next call opens a new one.
+    ///
+    /// # Errors
+    /// [`ClientError::Key`] with [`KeyError::AuthorityUnavailable`] when the session cannot be opened, or
+    /// [`KeyError::SecretMemory`] when the arena cannot be built or is full; otherwise the session's errors.
+    pub fn issue_dek_batch(
+        &self,
+        domain: KeyDomain,
+        bep: BucketEncryptionProfileId,
+        suite: u16,
+        count: u16,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<DekBatch, ClientError> {
+        let arena = self.arena()?;
+        let scope = domain.scope();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        let r = session.issue_dek_batch(domain, bep, suite, count, trace_context, clock, arena);
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r
+    }
+
+    /// `UnwrapDeks` on `domain`'s scope: one DEK (in the provider's locked arena) or refusal status per item, in
+    /// order ([`KmsSession::unwrap_deks`]).
+    ///
+    /// # Errors
+    /// As [`KmsProvider::issue_dek_batch`].
+    pub fn unwrap_deks(
+        &self,
+        domain: KeyDomain,
+        items: &[UnwrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<Unwrapped>, ClientError> {
+        let arena = self.arena()?;
+        let scope = domain.scope();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        let r = session.unwrap_deks(domain, items, trace_context, arena);
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r
     }
 
     /// The data-KMS status: whether the last connect and `HELLO` succeeded.

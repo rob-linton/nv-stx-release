@@ -911,9 +911,13 @@ pub(crate) fn with_exec_streams<T>(
             .await
             .expect("harness: a Ready session");
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let (client, exec, task) = serve_exec(ready, async move {
-            let _ = stop_rx.await;
-        });
+        let (client, exec, task) = serve_exec(
+            ready,
+            async move {
+                let _ = stop_rx.await;
+            },
+            std::future::pending(),
+        );
         let task = tokio::spawn(task);
         let out = body(client, exec).await;
         let _ = stop_tx.send(());
@@ -2425,5 +2429,202 @@ mod session_share {
                 refused: 0
             }
         );
+    }
+}
+
+// ---- WP-D3-17 L2a review M1: a session replaced on a refreshed decision drains to empty, bounded by its not_after ----
+
+/// Envelope `n` of the drain tests (each its own request id; the stream layer does not read it).
+fn drain_envelope(n: u8) -> Zeroizing<Vec<u8>> {
+    lookup_envelope(n)
+}
+
+/// L2a review M1, ALLOW (scaled timings): a session told to drain (`serve_exec`'s `drain`, as `main::reform` does once
+/// the pool and META hold its successor) with its bound (the old decision's `not_after`) 10 s away keeps every open
+/// stream to its end, however long storage holds it: a long GET (opened before the rollover; storage holds its answer,
+/// then sends 3 window EVENTs and the terminal RESPONSE), a long PUT (opened before; its upload windows are sent while
+/// the session drains, then storage answers) and a multipart Complete in flight at the rollover (its Dispatch opened
+/// after the drain began, by the request that already held the session, as a Complete's follows its ReserveCredits).
+/// Storage holds all three 1.5 s past the drain signal (scaled for the old 30 s cut, which cut a stream at any length);
+/// each ends with its own terminal RESPONSE, never `Lost` (no ambiguous outcome). Only then, with no stream open and
+/// no handle left, the session sends GOAWAY and ends `Stopped`, well before its bound.
+#[test]
+fn l2a_m1_a_replaced_session_drains_its_open_streams_to_their_end_then_goaway() {
+    let (c, storage) = case("m1-drain");
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let golden = Answer::Golden("meta-response-credential-answer");
+    let script = Script {
+        batch: 3,
+        release: Some(release_rx),
+        ..Script::meta(&storage, vec![Answer::Events(3), golden, golden])
+    };
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let (out, held, took) = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("harness: a Ready session");
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<tokio::time::Instant>();
+        let (client, _exec, task) = serve_exec(ready, std::future::pending(), async move {
+            drain_rx.await.expect("harness: the drain signal")
+        });
+        let task = tokio::spawn(task);
+        let mut get = client
+            .open(drain_envelope(1), true)
+            .await
+            .expect("GET open");
+        let put = client
+            .open(drain_envelope(2), false)
+            .await
+            .expect("PUT open");
+        // the rollover: the successor holds the places; this one drains, bounded 10 s on
+        let bound = tokio::time::Instant::now() + Duration::from_secs(10);
+        drain_tx.send(bound).expect("harness: drain");
+        let started = std::time::Instant::now();
+        let mut complete = client
+            .open(drain_envelope(3), true)
+            .await
+            .expect("the in-flight Complete's Dispatch opens on the session its request holds");
+        drop(client);
+        // the PUT's upload windows while the session drains
+        put.send_event(Zeroizing::new(vec![0xD0, 0]), false)
+            .await
+            .expect("PUT window 0");
+        put.send_event(Zeroizing::new(vec![0xD0, 1]), true)
+            .await
+            .expect("PUT window 1");
+        // storage holds every answer 1.5 s past the drain signal
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        release_tx.send(()).expect("harness: release");
+        let mut put = put;
+        let mut ends = Vec::new();
+        let mut get_events = 0;
+        for (what, s) in [
+            ("GET", &mut get),
+            ("PUT", &mut put),
+            ("Complete", &mut complete),
+        ] {
+            let end = loop {
+                match s.recv().await {
+                    Ok(streams::Inbound::Event { .. }) => get_events += 1,
+                    Ok(streams::Inbound::Response { end, .. }) => break Ok(end),
+                    Ok(streams::Inbound::Cancel { .. }) => break Err(format!("{what}: CANCEL")),
+                    Err(e) => break Err(format!("{what}: {e:?}")),
+                }
+            };
+            ends.push(end);
+        }
+        drop((get, put, complete));
+        let held = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("drained well before its bound")
+            .expect("harness: the session task");
+        ((ends, get_events), held, started.elapsed())
+    });
+    let r = h.join().expect("harness: the acceptor thread");
+    let (ends, get_events) = out;
+    assert_eq!(
+        ends,
+        vec![Ok(true), Ok(true), Ok(true)],
+        "the long GET, the long PUT and the in-flight Complete each end with their own terminal RESPONSE"
+    );
+    assert_eq!(
+        get_events, 3,
+        "the GET's windows, all after the drain signal"
+    );
+    assert!(
+        took >= Duration::from_millis(1_500),
+        "the streams outlived the drain signal by 1.5 s: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(10),
+        "closed when empty, not at the bound: {took:?}"
+    );
+    assert_eq!(held, Held::Stopped, "drained, then stopped");
+    assert!(r.goaway, "GOAWAY once drained");
+    assert_eq!(r.meta.len(), 3, "the three requests reached storage");
+    assert_eq!(
+        r.lb_events,
+        vec![(vec![0xD0, 0], false), (vec![0xD0, 1], true)],
+        "the PUT's windows sent while draining reached storage"
+    );
+}
+
+/// L2a review M1, DENY (the bound): the drain never outlives the replaced session's decision. With its `not_after` 300
+/// ms after the drain signal and storage holding the GET's answer 2 s, the session sends GOAWAY at the bound and ends
+/// `Stopped`, and the stream still open ends `Lost` (storage refuses that decision's dispatches from then on anyway).
+/// PRESERVE: a session that is never told to drain keeps the same held stream open past the bound (the previous test's
+/// GOAWAY is the drain's, not a timer's).
+#[test]
+fn l2a_m1_the_drain_is_bounded_by_the_old_decision_s_not_after() {
+    for drain in [true, false] {
+        let (c, storage) = case(if drain { "m1-bound" } else { "m1-nodrain" });
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let script = Script {
+            release: Some(release_rx),
+            ..Script::meta(&storage, vec![Answer::Events(1)])
+        };
+        let h = acceptor::spawn(&c.inputs.path, storage, script);
+        let (got, held) = rt().block_on(async {
+            let ready = establish(&c.me, &c.inputs, &params(10_000))
+                .await
+                .expect("harness: a Ready session");
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<tokio::time::Instant>();
+            let (client, _exec, task) = serve_exec(
+                ready,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                async move {
+                    match drain_rx.await {
+                        Ok(at) => at,
+                        Err(_) => std::future::pending().await,
+                    }
+                },
+            );
+            let task = tokio::spawn(task);
+            let mut get = client.open(drain_envelope(1), true).await.expect("open");
+            if drain {
+                drain_tx
+                    .send(tokio::time::Instant::now() + Duration::from_millis(300))
+                    .expect("harness: drain");
+            } else {
+                drop(drain_tx);
+            }
+            let got = tokio::time::timeout(Duration::from_secs(1), get.recv()).await;
+            let got = match got {
+                Ok(Ok(_)) => "a frame",
+                Ok(Err(streams::Ending::Lost)) => "lost",
+                Ok(Err(_)) => "another ending",
+                Err(_) => "still open",
+            };
+            let _ = release_tx.send(());
+            if !drain {
+                // the stream still answers in full once storage releases it
+                let mut frames = 0;
+                while let Ok(f) = get.recv().await {
+                    frames += 1;
+                    if matches!(f, streams::Inbound::Response { .. }) {
+                        break;
+                    }
+                }
+                assert_eq!(frames, 2, "PRESERVE: its event and terminal RESPONSE");
+            }
+            drop((get, client));
+            let _ = stop_tx.send(());
+            let held = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the session task ends")
+                .expect("harness: the session task");
+            (got, held)
+        });
+        let r = h.join().expect("harness: the acceptor thread");
+        if drain {
+            assert_eq!(got, "lost", "DENY: the stream open at the bound ends lost");
+        } else {
+            assert_eq!(got, "still open", "PRESERVE: no drain, no cut");
+        }
+        assert_eq!(held, Held::Stopped);
+        assert!(r.goaway, "GOAWAY at the bound, or at the stop");
     }
 }

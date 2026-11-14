@@ -60,8 +60,9 @@ use std::time::{Duration, Instant};
 use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::dev_root::{DevRoot, DevRootError, NONCE_LEN};
 use nv_stx_identity::svcadmit::{
-    HEADER_LEN, IssueReply, IssueRequest, Kind, MAX_REQUEST_BODY, NonceReply, NonceRequest,
-    ReadError, RefusalCode, decode_canonical, encode_frame, parse_header,
+    AdmissionParamsRequest, HEADER_LEN, IssueReply, IssueRequest, Kind, MAX_REQUEST_BODY,
+    NonceReply, NonceRequest, ReadError, RefusalCode, ServiceDecisionReply, ServicePop,
+    decode_canonical, encode_frame, parse_header,
 };
 #[cfg(test)]
 use nv_stx_identity::svcadmit::{MAX_REPLY_BODY, RefusalBody, VERSION};
@@ -76,6 +77,7 @@ use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::DeploymentRole;
 
 use crate::accounts::PasswdEntry;
+use crate::attest::service::{HOSTED_ROLES, ServiceDecisions};
 use crate::devmode::{DevMode, RootRefusal};
 
 #[cfg(test)]
@@ -121,6 +123,22 @@ pub(crate) const SUPERVISED_UNITS: [SupervisedUnit; 1] = [SupervisedUnit {
     account: "nvstx-kms",
     role: ServiceRole::Kms,
 }];
+
+/// The units whose services fetch their service decision here (WP-D3-17 L2a, the `AdmissionParams`/`ServicePop`
+/// exchange; SEAM-19 §3.2 process catalogue, §3.4 accounts): the roles of `crate::attest::service::HOSTED_ROLES`. A
+/// separate table from [`SUPERVISED_UNITS`]: such a peer is never issued a development leaf here.
+pub(crate) const ADMISSION_UNITS: [SupervisedUnit; 2] = [
+    SupervisedUnit {
+        unit: "nv-stx-storage.service",
+        account: "nvstx-storage",
+        role: ServiceRole::Storage,
+    },
+    SupervisedUnit {
+        unit: "nv-stx-lb.service",
+        account: "nvstx-lb",
+        role: ServiceRole::Lb,
+    },
+];
 
 /// The supervised unit `uid` runs, from `entries` (`/etc/passwd`) and `table`, or `None`. Fail closed: the uid must be
 /// exactly one passwd entry, that entry's name must be listed once in the file, and exactly one unit of `table` may run
@@ -170,8 +188,13 @@ impl UnitSource {
     }
 
     fn unit_of(&self, uid: u32) -> Option<SupervisedUnit> {
+        self.unit_in(uid, &SUPERVISED_UNITS)
+    }
+
+    /// The unit of `table` `uid` runs (a test's fixed map ignores `table`).
+    fn unit_in(&self, uid: u32, table: &[SupervisedUnit]) -> Option<SupervisedUnit> {
         match self {
-            UnitSource::Passwd(path) => unit_of_uid(&Self::entries(path)?, &SUPERVISED_UNITS, uid),
+            UnitSource::Passwd(path) => unit_of_uid(&Self::entries(path)?, table, uid),
             #[cfg(test)]
             UnitSource::Fixed(map) => {
                 let mut m = map.iter().filter(|(u, _)| *u == uid);
@@ -199,9 +222,14 @@ impl UnitSource {
 
     /// Whether any [`SUPERVISED_UNITS`] account is installed (the socket's enabling condition).
     fn any_installed(&self) -> bool {
+        self.any_in(&SUPERVISED_UNITS)
+    }
+
+    /// Whether any account of `table` is installed (a test's fixed map ignores `table`).
+    fn any_in(&self, table: &[SupervisedUnit]) -> bool {
         match self {
             UnitSource::Passwd(path) => Self::entries(path).is_some_and(|entries| {
-                SUPERVISED_UNITS
+                table
                     .iter()
                     .any(|u| entries.iter().any(|e| e.name == u.account))
             }),
@@ -349,6 +377,8 @@ pub(crate) struct LocalIssuer {
     units: UnitSource,
     /// The kernel's overflow uid: what `SO_PEERCRED` reports for a peer whose uid is not mapped here.
     overflow_uid: u32,
+    /// WP-D3-17 L2a: the [`ADMISSION_UNITS`] peers and the decisions they fetch; `None` serves no service decision.
+    admission: Option<(UnitSource, Arc<ServiceDecisions>)>,
 }
 
 impl fmt::Debug for LocalIssuer {
@@ -371,7 +401,93 @@ impl LocalIssuer {
             node,
             units,
             overflow_uid: ids.overflow,
+            admission: None,
         })
+    }
+
+    /// This issuer also serving the hosted roles' service decisions (WP-D3-17 L2a) to the peers `units` maps.
+    pub(crate) fn with_admission(mut self, units: UnitSource, d: Arc<ServiceDecisions>) -> Self {
+        self.admission = Some((units, d));
+        self
+    }
+
+    /// The [`ADMISSION_UNITS`] unit of the peer `uid`, or `None` (root and the overflow uid never).
+    pub(crate) fn admission_unit(&self, uid: u32) -> Option<SupervisedUnit> {
+        if uid == 0 || uid == self.overflow_uid {
+            return None;
+        }
+        let (units, _) = self.admission.as_ref()?;
+        units
+            .unit_in(uid, &ADMISSION_UNITS)
+            .filter(|u| HOSTED_ROLES.contains(&u.role))
+    }
+
+    /// The service-admission exchange (module doc of `nv_stx_identity::svcadmit`), the reply of the step that ended it,
+    /// or `None` to close silently.
+    fn admission_exchange(
+        &self,
+        s: &mut UnixStream,
+        unit: SupervisedUnit,
+        deadline: Instant,
+    ) -> Option<Vec<u8>> {
+        let refuse = |c: RefusalCode| {
+            tracing::debug!(
+                f.unit = unit.unit,
+                f.role = unit.role.code(),
+                code = c.as_str(),
+                "agent.svcadmit.local: no service decision served"
+            );
+            c.frame()
+        };
+        let (_, decisions) = self.admission.as_ref()?;
+        match read_frame(
+            s,
+            deadline,
+            &[Kind::AdmissionParamsRequest],
+            MAX_REQUEST_BODY,
+        ) {
+            Ok((_, body)) if decode_canonical::<AdmissionParamsRequest>(&body).is_some() => {}
+            Ok(_) | Err(ReadError::Malformed) => return refuse(RefusalCode::Malformed),
+            Err(ReadError::Closed) => return None,
+        }
+        // SEAM-13 INV-ID-17: a development service decision is served only in Development, with the root Ready
+        if let Err(r) = self.dev.dev_root() {
+            return refuse(Refusal::of_root(r).wire());
+        }
+        let params = match decisions.params() {
+            Ok(p) => p,
+            Err(c) => return refuse(c),
+        };
+        write_reply(s, &encode_frame(Kind::AdmissionParams, &params)?).ok()?;
+        let pop = match read_frame(s, deadline, &[Kind::ServicePop], MAX_REQUEST_BODY) {
+            Ok((_, body)) => match decode_canonical::<ServicePop>(&body) {
+                Some(p) => p,
+                None => return refuse(RefusalCode::Malformed),
+            },
+            Err(ReadError::Malformed) => return refuse(RefusalCode::Malformed),
+            Err(ReadError::Closed) => return None,
+        };
+        // SEAM-13 INV-ID-17: checked at both requests, as the leaf exchange is (L2a review M4): a disable between the
+        // parameters and the offer refuses the offer, which never reaches the loop
+        if let Err(r) = self.dev.dev_root() {
+            return refuse(Refusal::of_root(r).wire());
+        }
+        // SEAM-13 INV-ID-14: only the role's public key and proof reach the agent; its private key never does
+        match decisions.offer(unit.role, &pop) {
+            Ok(decision) => encode_frame(Kind::ServiceDecision, &ServiceDecisionReply { decision }),
+            Err(c) => refuse(c),
+        }
+    }
+
+    /// One accepted connection of a service-admission peer.
+    pub(crate) fn admission_connection(&self, mut s: UnixStream, unit: SupervisedUnit) {
+        let deadline = Instant::now()
+            .checked_add(EXCHANGE_DEADLINE)
+            .unwrap_or_else(Instant::now);
+        if let Some(reply) = self.admission_exchange(&mut s, unit, deadline) {
+            let _ = write_reply(&mut s, &reply);
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
     }
 
     /// The supervised unit of the peer `uid` (module doc, "Peer → unit → role").
@@ -604,6 +720,26 @@ pub(crate) fn dispatch(
 ) -> Option<std::thread::JoinHandle<()>> {
     // SEAM-12 INV-NET-39: the peer is the kernel's SO_PEERCRED of this connection, sealed at accept, never a field
     let uid = cred.uid();
+    // WP-D3-17 L2a: a hosted role's unit fetches its service decision (never a development leaf)
+    if issuer.unit_for(uid).is_err()
+        && let Some(unit) = issuer.admission_unit(uid)
+    {
+        let Some(slot) = Slot::take(slots) else {
+            refuse_now(stream, Refusal::Busy);
+            return None;
+        };
+        let issuer = Arc::clone(issuer);
+        return std::thread::Builder::new()
+            .name("nvstx-svcadmit-conn".to_owned())
+            .spawn(move || {
+                issuer.admission_connection(stream, unit);
+                drop(slot);
+            })
+            .map_err(|e| {
+                tracing::warn!(error = %e, "agent.svcadmit.local: the connection thread did not start");
+            })
+            .ok();
+    }
     let unit = match issuer.unit_for(uid) {
         Ok(u) => u,
         Err(e) => {
@@ -657,9 +793,15 @@ pub(crate) fn serve(l: &UnixListenerHandle, issuer: &Arc<LocalIssuer>) {
 
 /// Starts the listener on its own thread (module doc, "Socket"). `None` (logged) when no supervised unit is installed,
 /// or the group, the process ids or the bind are unavailable: nothing is issued.
-pub(crate) fn start(runtime_dir: &Path, dev: Arc<DevMode>, node: NodeId) -> Option<PathBuf> {
+pub(crate) fn start(
+    runtime_dir: &Path,
+    dev: Arc<DevMode>,
+    node: NodeId,
+    decisions: Option<Arc<ServiceDecisions>>,
+) -> Option<PathBuf> {
     let units = UnitSource::Passwd(PathBuf::from(PASSWD));
-    if !units.any_installed() {
+    let admission = decisions.filter(|_| units.any_in(&ADMISSION_UNITS));
+    if !units.any_installed() && admission.is_none() {
         tracing::info!(
             "agent.svcadmit.local: no supervised unit's account is installed; the socket is not bound"
         );
@@ -676,8 +818,11 @@ pub(crate) fn start(runtime_dir: &Path, dev: Arc<DevMode>, node: NodeId) -> Opti
             return None;
         }
     };
-    let issuer = match LocalIssuer::new(dev, node, units) {
-        Ok(i) => Arc::new(i),
+    let issuer = match LocalIssuer::new(dev, node, units.clone()) {
+        Ok(i) => Arc::new(match admission {
+            Some(d) => i.with_admission(units, d),
+            None => i,
+        }),
         Err(e) => {
             tracing::warn!(error = %e, "agent.svcadmit.local: no issuer; no development leaf is issued");
             return None;

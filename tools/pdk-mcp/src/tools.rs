@@ -1,13 +1,15 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly ten tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
+//! Exactly twelve tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
 //! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
 //! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
-//! console never reaches a card for them, and no tool builds, captures, bootstraps, runs or performs anything on a
-//! card. `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool
-//! is read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
+//! console never reaches a card for them, and none builds, captures, bootstraps, runs or performs anything on a card.
+//! `dev_faults_create` and `dev_faults_remove` are the two that reach a card: the console relays them to the card's
+//! `dev.faults.arm` and `dev.faults.disarm` (SEAM-17 §3.18.5 `D/faults`), arming or disarming a failpoint fault there.
+//! `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool is
+//! read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
 //! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
 //! the adapter passes can start with `-`.
@@ -75,6 +77,32 @@ const MAX_RUN_CARDS: usize = 16;
 const MAX_RUN_SECONDS: u64 = 1800;
 /// The console's `HeartbeatSource` names.
 const HEARTBEATS: [&str; 2] = ["driver", "session"];
+/// `console dev faults create`'s bounds (the CLI's, which are the console's `nv-stx-console-proto` `envelope.rs`
+/// `MAX_FAILPOINT_LEN`, `MAX_FAILPOINT_PART_LEN`, `MAX_FAULT_NAME_LEN`, `MAX_P_FRACTION_DIGITS` and `FAULT_*`).
+const MAX_FAILPOINT_LEN: usize = 128;
+const MAX_FAILPOINT_PART_LEN: usize = 64;
+const MAX_FAULT_NAME_LEN: usize = 64;
+const MAX_P_FRACTION_DIGITS: usize = 6;
+const FAULT_DELAY_MS: std::ops::RangeInclusive<u32> = 1..=60_000;
+const FAULT_REORDER_WINDOW: std::ops::RangeInclusive<u32> = 1..=1024;
+const FAULT_NTH: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+const FAULT_AFTER_MS: std::ops::RangeInclusive<u32> = 1..=3_600_000;
+const FAULT_MAX_HITS: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+const FAULT_EXPIRES_MS: std::ops::RangeInclusive<u32> = 1..=3_600_000;
+/// A failpoint: three dot-separated parts of 1-64 `[a-z0-9_]`, each a letter first (and 1-128 bytes in all).
+const FAILPOINT_PATTERN: &str =
+    r"^[a-z][a-z0-9_]{0,63}\.[a-z][a-z0-9_]{0,63}\.[a-z][a-z0-9_]{0,63}$";
+/// A fault's target service: 1-64 of `[a-z0-9._@-]`, a letter first.
+const SERVICE_PATTERN: &str = "^[a-z][a-z0-9._@-]{0,63}$";
+/// A fault's target instance: the console's 1-64 of `[a-z0-9._-]`, narrowed so it never starts with `-`.
+const INSTANCE_PATTERN: &str = "^[a-z0-9._][a-z0-9._-]{0,63}$";
+/// The CLI's `--fault-action` word (the numeric ranges are checked as well).
+const ACTION_PATTERN: &str = "^(delay:[1-9][0-9]{0,4}|error:[A-Z][A-Z0-9_]{0,63}|exhaust_budget:[a-z0-9._-]{1,64}|\
+                              reorder:[1-9][0-9]{0,3}|kill_process|drop_connection|withhold_destination|crash)$";
+/// The CLI's `--fault-trigger` word (the numeric ranges, `p` above 0 and the seed within `u64`, are checked as well).
+const TRIGGER_PATTERN: &str = r"^(always|nth:[1-9][0-9]{0,6}|probability:(0\.[0-9]{1,6}|1(\.0{1,6})?):(0|[1-9][0-9]{0,19})|after:[1-9][0-9]{0,6})$";
+/// The console's `FaultCleanup` names.
+const CLEANUPS: [&str; 2] = ["auto", "on_session_stop"];
 
 /// The arguments a tool takes besides `profile`, and how they become argv.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,10 +112,10 @@ enum Args {
     /// `op_id` (required) and `wait_s` (optional): `operations show <op_id> [--wait=<n>]`.
     Operation,
     /// `session_id` (required): `console dev sessions show|stop <ds>` and `console dev
-    /// os-actions|artifacts|bundles|core-bootstraps|builds|runs list <ds>`.
+    /// os-actions|artifacts|bundles|core-bootstraps|builds|runs|faults list <ds>`.
     Session,
-    /// `session_id` and `seq` (required): `console dev bundles|core-bootstraps|builds|runs show <ds> <seq>` and
-    /// `console dev builds|runs cancel <ds> <seq>`.
+    /// `session_id` and `seq` (required): `console dev bundles|core-bootstraps|builds|runs|faults show <ds> <seq>`,
+    /// `console dev builds|runs cancel <ds> <seq>` and `console dev faults remove <ds> <seq>`.
     SessionSeq,
     /// `session_id` and `artifact_digest` (required): `console dev artifacts show <ds> <digest>`.
     SessionDigest,
@@ -104,6 +132,9 @@ enum Args {
     /// `console dev runs submit <ds> --scenario … --seed … [--run-card …]… [--heartbeat …] [--heartbeat-timeout …]
     /// [--run-cap …]`.
     RunSubmit,
+    /// `console dev faults create <ds> --failpoint … --fault-card … --fault-service … [--fault-instance …]
+    /// --fault-action … --fault-trigger … --fault-max-hits … --fault-expires … [--fault-cleanup …]`.
+    FaultCreate,
     /// `cards`, `workspace`, `operations` (required), `endpoints` and `ttl_s` (optional): `console dev sessions create
     /// --card … --workspace … --operations a,b [--endpoint-allow …]… [--ttl …]`.
     Create,
@@ -168,6 +199,19 @@ impl Args {
                 "heartbeat_timeout_s",
                 "run_cap_s",
             ],
+            Self::FaultCreate => &[
+                "profile",
+                "session_id",
+                "failpoint",
+                "card",
+                "service",
+                "instance",
+                "action",
+                "trigger",
+                "max_hits",
+                "expires_ms",
+                "cleanup",
+            ],
         }
     }
 }
@@ -186,6 +230,9 @@ enum Effect {
     /// Adds a record keyed by its value and changes nothing else; a repeat answers the first record and writes nothing
     /// (`dev_artifacts_record`: the console answers a digest the session already holds with its first record).
     RecordOnce,
+    /// Arms a fault on a card through the console, which then fails, delays or kills what passes its failpoint; a
+    /// repeat arms another (`dev_faults_create`).
+    Arm,
 }
 
 /// One tool: its MCP name, its fixed description, the `nv-stxctl` words it runs and the arguments it takes.
@@ -510,6 +557,58 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                       console-authority profile. A lost answer is an error with kind outcome_unknown (exit 12): run \
                       dev_runs_show to see.",
         words: &["console", "dev", "runs", "cancel"],
+        args: Args::SessionSeq,
+        effect: Effect::Stop,
+    },
+    ToolSpec {
+        name: "dev_faults_create",
+        description: "WRITES. Runs `nv-stxctl console dev faults create <session_id> --failpoint <a.b.c> --fault-card \
+                      <nd_…> --fault-service <svc> [--fault-instance <inst>] --fault-action <action> --fault-trigger \
+                      <trigger> --fault-max-hits <max_hits> --fault-expires <expires_ms> [--fault-cleanup \
+                      auto|on_session_stop] --output json` (POST /dev/v1/sessions/{session_id}/faults on the PDK \
+                      console): ARMS a fault on a card. The console relays it to the card's dev.faults.arm, and the \
+                      armed failpoint then delays, fails, kills, drops, withholds, reorders or crashes what passes it \
+                      until max_hits or expires_ms ends it. Each call arms another fault. Needs a console-authority \
+                      profile. A session not permitted faults, or a card the session did not pin, is \
+                      permission_denied (exit 4); a session that is not the caller's, stopped or expired, is not_found \
+                      (exit 5); the session's 256-fault cap is ERR_LIMIT_EXCEEDED (exit 2). A lost answer is an error \
+                      with kind outcome_unknown (exit 12): the fault may have been armed, so run dev_faults_list \
+                      before creating it again.",
+        words: &["console", "dev", "faults", "create"],
+        args: Args::FaultCreate,
+        effect: Effect::Arm,
+    },
+    ToolSpec {
+        name: "dev_faults_list",
+        description: "Runs `nv-stxctl console dev faults list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/faults on the PDK console): the faults of one of the caller's \
+                      development sessions; another administrator's session, or none, is not_found (exit 5). Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "faults", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_faults_show",
+        description: "Runs `nv-stxctl console dev faults show <session_id> <seq> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/faults/{seq} on the PDK console): one fault; another \
+                      administrator's session, or a seq naming no fault, is not_found (exit 5). Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "faults", "show"],
+        args: Args::SessionSeq,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_faults_remove",
+        description: "WRITES. Runs `nv-stxctl console dev faults remove <session_id> <seq> --output json` (DELETE \
+                      /dev/v1/sessions/{session_id}/faults/{seq} on the PDK console): DISARMS a fault. The console \
+                      relays it to the card's dev.faults.disarm and answers the removed fault; a repeat answers the \
+                      same record. A fault whose arm is still in flight is ERR_FAILED_PREREQUISITE (exit 9); a \
+                      session that is not \
+                      the caller's, stopped or expired, or a seq naming no fault, is not_found (exit 5). Needs a \
+                      console-authority profile. A lost answer is an error with kind outcome_unknown (exit 12): run \
+                      dev_faults_show to see.",
+        words: &["console", "dev", "faults", "remove"],
         args: Args::SessionSeq,
         effect: Effect::Stop,
     },
@@ -931,12 +1030,108 @@ impl ToolSpec {
                 );
                 &["session_id", "scenario", "seed"]
             }
+            Args::FaultCreate => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "failpoint".to_owned(),
+                    json!({
+                        "type": "string",
+                        "pattern": FAILPOINT_PATTERN,
+                        "maxLength": MAX_FAILPOINT_LEN,
+                        "description": "The failpoint (--failpoint), <domain>.<step>.<point>: three parts of 1-64 \
+                                        [a-z0-9_], each starting with a letter, 1-128 bytes in all.",
+                    }),
+                );
+                props.insert(
+                    "card".to_owned(),
+                    id_schema(
+                        "nd_",
+                        "node ID of a card the session pinned (--fault-card),",
+                    ),
+                );
+                props.insert(
+                    "service".to_owned(),
+                    pattern_schema(
+                        SERVICE_PATTERN,
+                        "The target service on the card (--fault-service): 1-64 of [a-z0-9._@-], starting with a \
+                         letter.",
+                    ),
+                );
+                props.insert(
+                    "instance".to_owned(),
+                    pattern_schema(
+                        INSTANCE_PATTERN,
+                        "The target instance (--fault-instance): 1-64 of [a-z0-9._-], not starting with -; absent \
+                         targets the service as a whole.",
+                    ),
+                );
+                props.insert(
+                    "action".to_owned(),
+                    pattern_schema(
+                        ACTION_PATTERN,
+                        "What the fault does (--fault-action), one word: delay:<ms> (1-60000), error:<CODE> \
+                         ([A-Z][A-Z0-9_]{0,63}), exhaust_budget:<resource> (1-64 of [a-z0-9._-]), reorder:<window> \
+                         (1-1024), kill_process, drop_connection, withhold_destination or crash.",
+                    ),
+                );
+                props.insert(
+                    "trigger".to_owned(),
+                    pattern_schema(
+                        TRIGGER_PATTERN,
+                        "When it fires (--fault-trigger), one word: always, nth:<n> (1-1000000), \
+                         probability:<p>:<seed> (p a decimal above 0 and at most 1 with up to 6 fraction digits, seed \
+                         a decimal from 0 to 18446744073709551615) or after:<ms> (1-3600000).",
+                    ),
+                );
+                props.insert(
+                    "max_hits".to_owned(),
+                    json!({
+                        "type": "integer",
+                        "minimum": FAULT_MAX_HITS.start(),
+                        "maximum": FAULT_MAX_HITS.end(),
+                        "description": "The fault ends after this many hits (--fault-max-hits), 1 to 1000000.",
+                    }),
+                );
+                props.insert(
+                    "expires_ms".to_owned(),
+                    json!({
+                        "type": "integer",
+                        "minimum": FAULT_EXPIRES_MS.start(),
+                        "maximum": FAULT_EXPIRES_MS.end(),
+                        "description": "The fault ends this many milliseconds after it is armed (--fault-expires), 1 \
+                                        to 3600000.",
+                    }),
+                );
+                props.insert(
+                    "cleanup".to_owned(),
+                    json!({
+                        "type": "string",
+                        "enum": CLEANUPS,
+                        "description": "When the console disarms it (--fault-cleanup): auto or on_session_stop; absent \
+                                        leaves the console's default, auto.",
+                    }),
+                );
+                &[
+                    "session_id",
+                    "failpoint",
+                    "card",
+                    "service",
+                    "action",
+                    "trigger",
+                    "max_hits",
+                    "expires_ms",
+                ]
+            }
         };
         let (read_only, destructive, idempotent) = match self.effect {
             Effect::Read => (true, false, true),
             Effect::Create | Effect::Record => (false, false, false),
             Effect::RecordOnce => (false, false, true),
             Effect::Stop => (false, true, true),
+            Effect::Arm => (false, true, false),
         };
         json!({
             "name": self.name,
@@ -1041,6 +1236,7 @@ impl ToolSpec {
             Args::CoreBootstrapRecord => core_bootstrap_record_argv(args, &mut argv)?,
             Args::BuildRequest => build_request_argv(args, &mut argv)?,
             Args::RunSubmit => run_submit_argv(args, &mut argv)?,
+            Args::FaultCreate => fault_create_argv(args, &mut argv)?,
         }
         Ok((argv, wait))
     }
@@ -1437,6 +1633,226 @@ fn valid_scenario(s: &str) -> bool {
     (1..=MAX_SCENARIO_LEN).contains(&s.len())
         && s.split_once('/')
             .is_some_and(|(code, name)| part(code) && part(name))
+}
+
+/// Checks `console dev faults create`'s arguments to the CLI's forms (its `create`, which applies the console's
+/// `valid_failpoint`, `valid_service`, `valid_instance`, `valid_error_code`, `valid_probability` and `FAULT_*` bounds)
+/// and appends `<ds> --failpoint <f> --fault-card <nd> --fault-service <s> [--fault-instance <i>] --fault-action <a>
+/// --fault-trigger <t> --fault-max-hits <n> --fault-expires <ms> [--fault-cleanup <c>]`, each option's value as the one
+/// word after it. The CLI builds the same `FaultRequest` body from them; the integers are JSON integers, never floats
+/// or strings, and go out as plain decimal digits.
+fn fault_create_argv(
+    args: &Map<String, Value>,
+    argv: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    let ds = session_arg(args)?;
+    let failpoint = string_arg(
+        args,
+        "failpoint",
+        valid_failpoint,
+        "failpoint must be <domain>.<step>.<point>: three parts of 1-64 [a-z0-9_], each starting with a letter, \
+         1-128 bytes in all",
+    )?
+    .ok_or("failpoint is required")?;
+    let card = string_arg(
+        args,
+        "card",
+        |s| valid_id("nd_", s),
+        "card must be the canonical nd_ text form (nd_ and 26 base32 digits)",
+    )?
+    .ok_or("card is required")?;
+    let service = string_arg(
+        args,
+        "service",
+        valid_service,
+        "service must be 1-64 of [a-z0-9._@-], starting with a letter",
+    )?
+    .ok_or("service is required")?;
+    let instance = string_arg(
+        args,
+        "instance",
+        |s| !s.starts_with('-') && valid_instance(s),
+        "instance must be 1-64 of [a-z0-9._-], not starting with -",
+    )?;
+    let action = string_arg(
+        args,
+        "action",
+        valid_action,
+        "action must be delay:<1-60000>, error:<CODE>, exhaust_budget:<resource>, reorder:<1-1024>, kill_process, \
+         drop_connection, withhold_destination or crash",
+    )?
+    .ok_or("action is required")?;
+    let trigger = string_arg(
+        args,
+        "trigger",
+        valid_trigger,
+        "trigger must be always, nth:<1-1000000>, probability:<p>:<seed> (p above 0 and at most 1 with up to 6 \
+         fraction digits, seed a decimal u64) or after:<1-3600000>",
+    )?
+    .ok_or("trigger is required")?;
+    let max_hits = fault_u32(
+        args.get("max_hits"),
+        &FAULT_MAX_HITS,
+        "max_hits must be an integer from 1 to 1000000",
+    )?
+    .ok_or("max_hits is required")?;
+    let expires = fault_u32(
+        args.get("expires_ms"),
+        &FAULT_EXPIRES_MS,
+        "expires_ms must be an integer from 1 to 3600000",
+    )?
+    .ok_or("expires_ms is required")?;
+    let cleanup = match args.get("cleanup") {
+        None => None,
+        Some(Value::String(c)) => Some(
+            CLEANUPS
+                .into_iter()
+                .find(|k| *k == c.as_str())
+                .ok_or("cleanup must be auto or on_session_stop")?,
+        ),
+        Some(_) => return Err("cleanup must be auto or on_session_stop"),
+    };
+    argv.push(ds.to_owned());
+    argv.extend(["--failpoint".to_owned(), failpoint.to_owned()]);
+    argv.extend(["--fault-card".to_owned(), card.to_owned()]);
+    argv.extend(["--fault-service".to_owned(), service.to_owned()]);
+    if let Some(i) = instance {
+        argv.extend(["--fault-instance".to_owned(), i.to_owned()]);
+    }
+    argv.extend(["--fault-action".to_owned(), action.to_owned()]);
+    argv.extend(["--fault-trigger".to_owned(), trigger.to_owned()]);
+    argv.extend(["--fault-max-hits".to_owned(), max_hits.to_string()]);
+    argv.extend(["--fault-expires".to_owned(), expires.to_string()]);
+    if let Some(c) = cleanup {
+        argv.extend(["--fault-cleanup".to_owned(), c.to_owned()]);
+    }
+    Ok(())
+}
+
+/// An integer fault bound: `None` when absent, the fixed `bad` message unless it is a JSON integer within `range`.
+fn fault_u32(
+    v: Option<&Value>,
+    range: &std::ops::RangeInclusive<u32>,
+    bad: &'static str,
+) -> Result<Option<u32>, &'static str> {
+    match v {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| range.contains(n))
+            .map(Some)
+            .ok_or(bad),
+    }
+}
+
+/// The console's and the CLI's `valid_failpoint`: three dot-separated parts, each 1-64 bytes of `[a-z0-9_]` starting
+/// with a letter, 1-128 bytes in all.
+fn valid_failpoint(s: &str) -> bool {
+    let part = |p: &str| {
+        (1..=MAX_FAILPOINT_PART_LEN).contains(&p.len())
+            && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let mut parts = s.split('.');
+    (1..=MAX_FAILPOINT_LEN).contains(&s.len())
+        && matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), Some(c), None) if part(a) && part(b) && part(c)
+        )
+}
+
+/// The console's `fault_name`: 1-64 bytes, the first passing `first` and every byte `rest`.
+fn fault_name(s: &str, first: impl Fn(u8) -> bool, rest: impl Fn(u8) -> bool) -> bool {
+    (1..=MAX_FAULT_NAME_LEN).contains(&s.len())
+        && s.bytes().next().is_some_and(first)
+        && s.bytes().all(rest)
+}
+
+/// `[a-z0-9._-]`.
+fn fault_name_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// The console's `valid_service`: 1-64 bytes of `[a-z0-9._@-]` starting with a letter.
+fn valid_service(s: &str) -> bool {
+    fault_name(
+        s,
+        |b| b.is_ascii_lowercase(),
+        |b| fault_name_byte(b) || b == b'@',
+    )
+}
+
+/// The console's `valid_instance` (also an `exhaust_budget` resource): 1-64 bytes of `[a-z0-9._-]`.
+fn valid_instance(s: &str) -> bool {
+    fault_name(s, fault_name_byte, fault_name_byte)
+}
+
+/// The console's `valid_error_code`: `[A-Z][A-Z0-9_]{0,63}`.
+fn valid_error_code(s: &str) -> bool {
+    fault_name(
+        s,
+        |b| b.is_ascii_uppercase(),
+        |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_',
+    )
+}
+
+/// The console's `valid_probability`: `^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$` and strictly above 0.
+fn valid_probability(p: &str) -> bool {
+    let (int, frac) = match p.split_once('.') {
+        None => (p, None),
+        Some((i, f)) => (i, Some(f)),
+    };
+    let digits = |f: &str| {
+        (1..=MAX_P_FRACTION_DIGITS).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())
+    };
+    match (int, frac) {
+        ("0", Some(f)) => digits(f) && f.bytes().any(|b| b != b'0'),
+        ("1", None) => true,
+        ("1", Some(f)) => digits(f) && f.bytes().all(|b| b == b'0'),
+        _ => false,
+    }
+}
+
+/// A canonical decimal: digits only, no sign, no leading zero unless it is `0` itself.
+fn canonical_decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+}
+
+/// A canonical decimal `u32` within `range` (the CLI's `bounded`).
+fn bounded(s: &str, range: &std::ops::RangeInclusive<u32>) -> bool {
+    canonical_decimal(s) && s.parse::<u32>().is_ok_and(|n| range.contains(&n))
+}
+
+/// The CLI's `--fault-action` word: `delay:<ms>`, `error:<CODE>`, `exhaust_budget:<resource>`, `reorder:<window>` or a
+/// bare `kill_process`, `drop_connection`, `withhold_destination` or `crash`. None starts with `-`.
+fn valid_action(w: &str) -> bool {
+    match w.split_once(':') {
+        None => matches!(
+            w,
+            "kill_process" | "drop_connection" | "withhold_destination" | "crash"
+        ),
+        Some(("delay", ms)) => bounded(ms, &FAULT_DELAY_MS),
+        Some(("error", code)) => valid_error_code(code),
+        Some(("exhaust_budget", r)) => valid_instance(r),
+        Some(("reorder", window)) => bounded(window, &FAULT_REORDER_WINDOW),
+        Some(_) => false,
+    }
+}
+
+/// The CLI's `--fault-trigger` word: `always`, `nth:<n>`, `probability:<p>:<seed>` (the seed a canonical decimal `u64`)
+/// or `after:<ms>`. None starts with `-`.
+fn valid_trigger(w: &str) -> bool {
+    match w.split_once(':') {
+        None => w == "always",
+        Some(("nth", n)) => bounded(n, &FAULT_NTH),
+        Some(("probability", rest)) => rest.split_once(':').is_some_and(|(p, seed)| {
+            valid_probability(p) && canonical_decimal(seed) && seed.parse::<u64>().is_ok()
+        }),
+        Some(("after", ms)) => bounded(ms, &FAULT_AFTER_MS),
+        Some(_) => false,
+    }
 }
 
 /// Checks `console dev os-actions report`'s arguments to the CLI's forms (the unit narrowed so it never starts with
