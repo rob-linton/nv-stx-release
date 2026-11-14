@@ -17,7 +17,9 @@
 //! after a `PutObject` line come one child line per step class the request ran, in storage's child form
 //! (`services/nv-stx-storage/src/exec/spans.rs`): `parent_span_id` is the lb's root span, the class's calls fold into
 //! one line (`calls`, `failed`, `start_unix_ns` of the first call, `duration_ns` summed over the calls), and no child
-//! carries a field the root line lacks beyond the class, the counts and the timing. The classes, each named by the
+//! carries a field the root line lacks beyond the class, the counts and the timing, except `lb.authz`'s
+//! `policy_generation` (S2.10 c; SEAM-18 §3.14: the namespace policy generation an allowed decision was made at,
+//! written by `nv_stx_telemetry::explain::SpanAttr`; a GET's inline form carries no attribute). The classes, each named by the
 //! call site that times it:
 //! - `lb.authn`: authentication as a whole (the grant, SigV4 `verify`, a mismatch's one refetch), which holds
 //!   `lb.sigv4` (CP-021's `verify` alone, CPU only) and the first grant's `meta.lookup_credential` on a cache miss;
@@ -72,6 +74,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nv_stx_telemetry::TraceFlags;
+use nv_stx_telemetry::explain::SpanAttr;
 use nv_stx_telemetry::sampling::Sampler;
 use nv_stx_types::id::RequestId;
 
@@ -163,15 +166,33 @@ pub(crate) struct Child {
     pub(crate) duration: Duration,
     pub(crate) calls: u32,
     pub(crate) failed: u32,
+    /// The class's one attribute (S2.10 c, module doc): `lb.authz`'s policy generation. A fold keeps the first call's.
+    pub(crate) attr: Option<SpanAttr>,
+}
+
+/// [`fold_with`] with no attribute.
+#[cfg(test)]
+fn fold(v: &mut Vec<Child>, op: &'static str, first: Instant, took: Duration, ok: bool) {
+    fold_with(v, op, first, took, ok, None);
 }
 
 /// Folds one timed call of class `op` into `v`: into its class's line, or a new line while fewer than [`CHILD_OPS`]
 /// classes are held.
-fn fold(v: &mut Vec<Child>, op: &'static str, first: Instant, took: Duration, ok: bool) {
+fn fold_with(
+    v: &mut Vec<Child>,
+    op: &'static str,
+    first: Instant,
+    took: Duration,
+    ok: bool,
+    attr: Option<SpanAttr>,
+) {
     if let Some(have) = v.iter_mut().find(|c| c.op == op) {
         have.calls = have.calls.saturating_add(1);
         have.duration = have.duration.saturating_add(took);
         have.failed = have.failed.saturating_add(u32::from(!ok));
+        if have.attr.is_none() {
+            have.attr = attr;
+        }
     } else if v.len() < CHILD_OPS {
         v.push(Child {
             op,
@@ -179,6 +200,7 @@ fn fold(v: &mut Vec<Child>, op: &'static str, first: Instant, took: Duration, ok
             duration: took,
             calls: 1,
             failed: u32::from(!ok),
+            attr,
         });
     }
 }
@@ -223,19 +245,28 @@ impl Timer {
 
     /// Records the step as class `op`, failed unless `ok`.
     pub(crate) fn end(self, op: &'static str, ok: bool) {
+        self.end_with(op, ok, None);
+    }
+
+    /// [`Timer::end`] with the class's one attribute (S2.10 c; `None` writes none).
+    pub(crate) fn end_with(self, op: &'static str, ok: bool, attr: Option<SpanAttr>) {
         let Some(first) = self.0 else { return };
         let took = first.elapsed();
-        let _ = OPEN.try_with(|o| fold(&mut o.borrow_mut(), op, first, took, ok));
+        let _ = OPEN.try_with(|o| fold_with(&mut o.borrow_mut(), op, first, took, ok, attr));
     }
 }
 
 /// One child line (no newline): class `c` of `request`, under the lb's root span, starting at `start_unix_ns`.
 pub(crate) fn child_line(request: &RequestId, c: &Child, start_unix_ns: u64) -> String {
     let hex = |b: &[u8]| -> String { b.iter().map(|b| format!("{b:02x}")).collect() };
+    let mut attr = String::new();
+    if let Some(a) = c.attr {
+        a.push_json(&mut attr);
+    }
     format!(
         "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"lb\",\"request_id\":\"{}\",\"trace_id\":\"{}\",\
          \"parent_span_id\":\"{}\",\"op\":\"{}\",\"start_unix_ns\":{start_unix_ns},\"duration_ns\":{},\"calls\":{},\
-         \"failed\":{},\"status\":\"{}\"}}",
+         \"failed\":{},\"status\":\"{}\"{attr}}}",
         request.to_text(),
         hex(request.as_bytes()),
         hex(&crate::pipeline::root_span_id(request)),
@@ -499,6 +530,7 @@ mod tests {
             duration: Duration::from_millis(ms),
             calls: 1,
             failed: 0,
+            attr: None,
         }
     }
 
@@ -543,6 +575,31 @@ mod tests {
         assert!(child_line(&rid(), &c, 7).ends_with(",\"failed\":1,\"status\":\"FAILED\"}"));
     }
 
+    /// S2.10 c: `lb.authz`'s policy generation rides on its line (a fold keeps the first call's), in the form the
+    /// explanation reads; a class without one carries no such key.
+    #[test]
+    fn an_authz_line_carries_its_policy_generation() {
+        let t0 = Instant::now();
+        let mut v = Vec::new();
+        let generation = Some(SpanAttr::PolicyGeneration(5));
+        fold_with(
+            &mut v,
+            "lb.authz",
+            t0,
+            Duration::from_millis(1),
+            true,
+            generation,
+        );
+        fold_with(&mut v, "lb.authz", t0, Duration::from_millis(1), true, None);
+        fold(&mut v, "lb.sigv4", t0, Duration::from_millis(1), true);
+        let j = |c: &Child| -> serde_json::Value {
+            serde_json::from_str(&child_line(&rid(), c, 7)).unwrap()
+        };
+        assert_eq!(j(&v[0])["policy_generation"], 5);
+        assert_eq!(j(&v[0])["calls"], 2);
+        assert!(j(&v[1]).get("policy_generation").is_none());
+    }
+
     /// R4: a GET's classes ride inside its root line as `[calls, duration_ns]` (`failed` appended only when non-zero),
     /// and a cache-hit GET's line stays within the spool budget: 2,810 GETs a minute (the R4 w01 c1 rate) at this size
     /// fit in the 2 MiB a span file holds right after its rotation.
@@ -554,6 +611,7 @@ mod tests {
             duration: Duration::from_nanos(ns),
             calls,
             failed,
+            attr: None,
         };
         let root = line(
             &rid(),
@@ -694,6 +752,7 @@ mod tests {
                 duration: Duration::from_millis(1),
                 calls: 1,
                 failed: 0,
+                attr: None,
             },
             Child {
                 op: "exec.finish",
@@ -701,6 +760,7 @@ mod tests {
                 duration: Duration::from_millis(2),
                 calls: 1,
                 failed: 0,
+                attr: None,
             },
         ];
         std::thread::sleep(Duration::from_millis(6));

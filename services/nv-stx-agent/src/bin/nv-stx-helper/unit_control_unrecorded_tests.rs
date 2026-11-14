@@ -236,6 +236,14 @@ impl JournalSource for Epoch {
     fn installations(&mut self) -> Result<Fold, Refusal> {
         Ok(Fold::default())
     }
+
+    /// A provider request never reads the role records.
+    fn role_activations(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<u16, nv_stx_config::role_activation::RoleFold>, Refusal>
+    {
+        panic!("harness: a provider request read the RoleActivation records");
+    }
 }
 
 fn rec(b: &Bed) -> Rec {
@@ -559,7 +567,8 @@ fn ct_dep_40_another_unit_or_op_is_refused() {
     }
     let b = bed();
     let mut v = start();
-    v["action"]["instance_token"] = serde_json::json!("tok");
+    // a well-formed §3.7 token (the parser refuses any other), still refused for a provider unit
+    v["action"]["instance_token"] = serde_json::json!("5e".repeat(32));
     put(&b, &v);
     denied(&b, "instance_token");
 }

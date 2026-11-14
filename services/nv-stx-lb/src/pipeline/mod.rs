@@ -1374,7 +1374,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
-        authz_timer.end("lb.authz", decided.is_ok());
+        // S2.10 c: an allowed decision names the namespace policy generation it was made at
+        authz_timer.end_with(
+            "lb.authz",
+            decided.is_ok(),
+            decided.as_ref().ok().map(|d| {
+                nv_stx_telemetry::explain::SpanAttr::PolicyGeneration(
+                    d.view.policy_generation.get(),
+                )
+            }),
+        );
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),

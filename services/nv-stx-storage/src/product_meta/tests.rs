@@ -999,28 +999,92 @@ mod start_order {
         cfg
     }
 
+    /// WP-D3-17 L2: storage's decision as the agent serves it for `store`: the store's production decision re-signed by
+    /// the member with a 10-minute lifetime (within the service TTL cap), bound to the store's leaf.
+    fn served_for(w: &World, store: &IdentityStore) -> Vec<u8> {
+        served_until(w, store, TD, NOW_MS + 600_000)
+    }
+
+    /// L2a review M3: a decision the agent serves that product start refuses for its TTL cap alone: valid in every other
+    /// check, its `not_after` 1 ms past `SERVICE_TTL_MAX_MS` + `SERVICE_TTL_SKEW_SLACK_MS` ahead of the start's clock
+    /// (the cap is 3 days, so a day-long decision is within it).
+    fn served_over_cap(w: &World, store: &IdentityStore, td: &str) -> Vec<u8> {
+        use nv_stx_identity::decision::ttl::{SERVICE_TTL_MAX_MS, SERVICE_TTL_SKEW_SLACK_MS};
+        served_until(
+            w,
+            store,
+            td,
+            NOW_MS + SERVICE_TTL_MAX_MS + SERVICE_TTL_SKEW_SLACK_MS + 1,
+        )
+    }
+
+    /// Storage's production decision in trust domain `td`, bound to `store`'s leaf, issued 1 s before `NOW_MS` and valid
+    /// until `not_after_ms`, signed by the member.
+    fn served_until(w: &World, store: &IdentityStore, td: &str, not_after_ms: u64) -> Vec<u8> {
+        let pem = fs::read(&store.service_cert_chain).unwrap();
+        let leaf = nv_stx_identity::cert::pem_certificates(&pem).unwrap()[0]
+            .as_ref()
+            .to_vec();
+        let mut d = w.decision(leaf_spki_sha256(&leaf).unwrap());
+        d.common.trust_domain = td.to_owned();
+        if nv_stx_identity::names::is_dev_trust_domain(td) {
+            // a dev-* domain carries development decisions only (the codec refuses a production one there)
+            d.common.mode = DecisionMode::Development;
+        }
+        d.common.issued_at_ms = NOW_MS - 1000;
+        d.common.not_after_ms = not_after_ms;
+        sign_decision(&d, |tbs| {
+            w.member
+                .sign(&SystemRandom::new(), tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        })
+        .unwrap()
+    }
+
+    /// The product prestart of `cfg` over `store` (a `prod` domain), with storage's decision delivered by a fake agent
+    /// serving `served` on a socket outside `cfg.runtime_dir` (WP-D3-17 L2: in a non-dev domain the decision comes from
+    /// the agent; the provisioned file is the fallback in a dev-* domain only).
     fn prestart(
         cfg: &StorageConfig,
         store: &IdentityStore,
         account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+        served: Vec<u8>,
     ) -> Result<crate::serve::ProductReady, StartError> {
+        let dir = store.key_store.parent().unwrap();
+        let agent = crate::svcadmit_client::fake::FakeAgent::start(
+            dir,
+            "agent.sock",
+            TD,
+            NodeId::from_bytes(NODE).unwrap(),
+            [0xD1; 16],
+            Ok(served),
+        );
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap()
-            .block_on(product_prestart(cfg, store, at_now, account))
+            .block_on(product_prestart(
+                cfg,
+                store,
+                at_now,
+                account,
+                Some(&agent.socket),
+            ))
     }
 
     fn empty(dir: &std::path::Path) -> bool {
         fs::read_dir(dir).unwrap().next().is_none()
     }
 
-    /// S1.23 P3b, DENY: an identity refusal is 78 and writes nothing: storage's admission decision replaced by garbage
-    /// refuses at `product_start::check` step 2, before the catalog (its floor file is never created) and before any
-    /// socket file (the runtime directory stays empty); a refused start never reaches READY, which follows the bind.
-    /// The same holds for a missing `[topology]`, a missing lb account and an lb account that is storage's own uid,
-    /// each refused (78) after the identity check and before the META host is dialled.
+    /// S1.23 P3b, DENY: an identity refusal is 78 and writes nothing: storage's service certificate chain replaced by
+    /// garbage (beside a usable agent-served decision) refuses at `product_start::check` step 2, before the catalog (its
+    /// floor file is never created) and before any socket file (the runtime directory stays empty); a refused start
+    /// never reaches READY, which follows the bind. A garbage decision served by the agent refuses at the same step
+    /// and writes nothing either, but as 75 (L2a review M3: a refused served decision is retryable, never 78). The same
+    /// holds for a missing `[topology]`, a missing lb account and an lb account that is storage's own uid, each refused
+    /// (78) after the identity check and before the META host is dialled.
     #[test]
     fn p3b_an_identity_refusal_is_78_and_writes_nothing() {
         let w = World::new("p3b-id");
@@ -1028,10 +1092,25 @@ mod start_order {
         let cfg = start_cfg(&w, "id");
         let floor = cfg.catalog.as_ref().unwrap().floor.clone();
         let mut bad = store.clone();
+        bad.service_cert_chain = w.dir.join("garbage-chain.pem");
+        fs::write(&bad.service_cert_chain, b"not a chain").unwrap();
+        let e = prestart(&cfg, &bad, lb_account, served_for(&w, &store))
+            .err()
+            .expect("refused");
+        assert_eq!(e.exit_code(), 78, "{e}");
+        assert!(e.to_string().contains("product identity refused"), "{e}");
+        assert!(e.to_string().contains("service_cert_chain"), "{e}");
+        assert!(!floor.exists(), "the catalog floor was written");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        // WP-D3-17 L2: the agent serves garbage (in a prod domain the decision comes from the agent): 75, nothing written
+        let mut bad = store.clone();
         bad.admission_result = w.dir.join("garbage-decision");
         fs::write(&bad.admission_result, b"not a decision").unwrap();
-        let e = prestart(&cfg, &bad, lb_account).err().expect("refused");
-        assert_eq!(e.exit_code(), 78, "{e}");
+        let e = prestart(&cfg, &bad, lb_account, b"not a decision".to_vec())
+            .err()
+            .expect("refused");
+        assert!(matches!(e, StartError::AdmissionMissing(_)), "{e}");
+        assert_eq!(e.exit_code(), 75, "{e}");
         assert!(e.to_string().contains("product identity refused"), "{e}");
         assert!(!floor.exists(), "the catalog floor was written");
         assert!(empty(&cfg.runtime_dir), "something was written");
@@ -1042,7 +1121,9 @@ mod start_order {
             ("no account", &cfg, no_account),
             ("own uid", &cfg, own_account),
         ] {
-            let e = prestart(c, &store, account).err().expect(what);
+            let e = prestart(c, &store, account, served_for(&w, &store))
+                .err()
+                .expect(what);
             assert_eq!(e.exit_code(), 78, "{what}: {e}");
             assert!(empty(&c.runtime_dir), "{what}: something was written");
         }
@@ -1060,7 +1141,9 @@ mod start_order {
         let cfg = start_cfg(&w, "pd");
         let p = crate::product_start::check(&store, cfg.catalog.as_ref(), at_now).unwrap();
         assert!(p.meta.is_some(), "step 6 holds the META identity");
-        let e = prestart(&cfg, &store, lb_account).err().expect("refused");
+        let e = prestart(&cfg, &store, lb_account, served_for(&w, &store))
+            .err()
+            .expect("refused");
         assert_eq!(e.exit_code(), 70, "{e}");
         assert!(e.to_string().starts_with("META host"), "{e}");
         assert!(empty(&cfg.runtime_dir), "something was written");
@@ -1118,16 +1201,242 @@ mod start_order {
             ),
             ("no catalog", no_catalog),
         ] {
-            let e = prestart(&cfg, &store, lb_account).err().expect(what);
+            let e = prestart(&cfg, &store, lb_account, served_for(&w, &store))
+                .err()
+                .expect(what);
             assert_eq!(e.exit_code(), 78, "{what}: {e}");
             assert!(e.to_string().contains("holders[]"), "{what}: {e}");
             assert!(empty(&cfg.runtime_dir), "{what}: something was written");
         }
         // ALLOW: this node's row passes the check; the start goes on to the dial
         let cfg = start_cfg(&w, "h-row");
-        let e = prestart(&cfg, &store, lb_account).err().expect("no PD");
+        let e = prestart(&cfg, &store, lb_account, served_for(&w, &store))
+            .err()
+            .expect("no PD");
         assert_eq!(e.exit_code(), 70, "{e}");
         assert!(e.to_string().starts_with("META host"), "{e}");
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// The product prestart of `cfg` over `store` with the agent's socket at `agent` (where nothing may listen).
+    fn prestart_on(
+        cfg: &StorageConfig,
+        store: &IdentityStore,
+        agent: Option<&std::path::Path>,
+    ) -> Result<crate::serve::ProductReady, StartError> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(product_prestart(cfg, store, at_now, lb_account, agent))
+    }
+
+    /// WP-D3-17 L2, the XO's condition (a provisioned `admission_result` bypasses the agent's revocation-checked renewal,
+    /// so it is never a production source). DENY: a `prod` bundle with its provisioned Production decision and no agent
+    /// answering (a socket where nothing listens, and no socket at all) is refused 75 naming
+    /// `service_admission_storage_missing`, before anything is written; so is an agent-served decision whose
+    /// `not_after` is past the TTL cap (1 ms past it: 75 with the same readiness reason, L2a review M3, never the
+    /// unrestarted 78). ALLOW: the
+    /// same start with the agent serving a 10-minute decision passes the identity step and reaches the dial (70), and the
+    /// identity holds the agent's decision, not the file's.
+    #[test]
+    fn l2_a_prod_start_takes_its_decision_from_the_agent_never_the_file() {
+        let w = World::new("l2-gate");
+        let store = with_rings(&w, w.store("g", true, &w.meta_ca), "g");
+        let cfg = start_cfg(&w, "g");
+        let nowhere = w.dir.join("no-agent.sock");
+        for agent in [Some(nowhere.as_path()), None] {
+            let e = prestart_on(&cfg, &store, agent)
+                .err()
+                .expect("no agent, prod");
+            assert!(matches!(e, StartError::AdmissionMissing(_)), "{e}");
+            assert_eq!(e.exit_code(), 75, "{e}");
+            assert!(
+                e.to_string()
+                    .contains(crate::serve::ADMISSION_MISSING_REASON),
+                "{e}"
+            );
+            assert!(empty(&cfg.runtime_dir), "something was written");
+        }
+        let over_cap = served_over_cap(&w, &store, TD);
+        let e = prestart(&cfg, &store, lb_account, over_cap)
+            .err()
+            .expect("over the cap");
+        assert!(matches!(e, StartError::AdmissionMissing(_)), "{e}");
+        assert_eq!(e.exit_code(), 75, "{e}");
+        assert!(e.to_string().contains("TTL cap"), "{e}");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        // ALLOW
+        let served = served_for(&w, &store);
+        let e = prestart(&cfg, &store, lb_account, served.clone())
+            .err()
+            .expect("no PD");
+        assert_eq!(e.exit_code(), 70, "{e}");
+        assert!(e.to_string().starts_with("META host"), "{e}");
+        let start =
+            crate::product_start::check_with(&store, cfg.catalog.as_ref(), at_now, Some(&served))
+                .unwrap();
+        let held = start.identity.held().current();
+        assert!(held.served(), "the agent's decision is held");
+        assert_eq!(held.not_after_ms(), NOW_MS + 600_000);
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// WP-D3-17 L2, the rule itself (`serve::product_served`). DENY: a `prod` bundle with no agent is refused. ALLOW: the
+    /// same store under a `dev-*` bundle uses its provisioned file (`None`: the identity load reads the file), with or
+    /// without an agent socket configured.
+    #[test]
+    fn l2_the_provisioned_file_is_a_source_only_in_a_dev_domain() {
+        let w = World::new("l2-dev");
+        let store = w.store("d", true, &w.meta_ca);
+        let nowhere = w.dir.join("no-agent.sock");
+        assert!(matches!(
+            crate::serve::product_served(&store, Some(&nowhere)),
+            Err(StartError::AdmissionMissing(_))
+        ));
+        let mut dev = w.content(true);
+        dev.trust_domain = "dev-0123456789abcdef".to_owned();
+        fs::write(&store.trust_bundle, w.root.sign_bundle(&dev).unwrap()).unwrap();
+        assert!(matches!(
+            crate::serve::product_served(&store, Some(&nowhere)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            crate::serve::product_served(&store, None),
+            Ok(None)
+        ));
+        let _ = fs::remove_dir_all(&w.dir);
+    }
+
+    /// `store` moved into the `dev-*` trust domain `td`: its bundle, its leaf (re-issued for the same key with a `td`
+    /// URI) and its provisioned decision (re-signed by the member), with no meta-plane credential (the meta leaf names
+    /// the `prod` domain), so a start that passes the identity step returns before any dial.
+    fn into_dev(w: &World, mut s: IdentityStore, td: &str) -> IdentityStore {
+        let mut content = w.content(true);
+        content.trust_domain = td.to_owned();
+        fs::write(&s.trust_bundle, w.root.sign_bundle(&content).unwrap()).unwrap();
+        let spki = FileKeyStore::open(&s.key_store)
+            .unwrap()
+            .public_key_spki(KEY_NAME)
+            .unwrap();
+        let cluster = ClusterId::from_bytes(CLUSTER).unwrap().to_text();
+        let node = NodeId::from_bytes(NODE).unwrap().to_text();
+        let leaf = w
+            .svc_ca
+            .issue_leaf(
+                pki::p256_point(&spki).unwrap(),
+                "storage",
+                Some(&format!("nvstx://{td}/{cluster}/node/{node}/role/storage")),
+                NOW_S - 300,
+                NOW_S + 86_400,
+            )
+            .unwrap();
+        fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();
+        let mut d = w.decision(leaf_spki_sha256(&leaf).unwrap());
+        d.common.trust_domain = td.to_owned();
+        // a dev-* domain carries development decisions only (the codec refuses a production one there)
+        d.common.mode = DecisionMode::Development;
+        let signed = sign_decision(&d, |tbs| {
+            w.member
+                .sign(&SystemRandom::new(), tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        })
+        .unwrap();
+        fs::write(&s.admission_result, signed).unwrap();
+        s.meta = None;
+        s
+    }
+
+    /// The product prestart of `cfg` over `store` with a fake agent for domain `td` serving `served`, and how many
+    /// exchanges the agent answered (so a test knows the served path ran).
+    fn prestart_served(
+        cfg: &StorageConfig,
+        store: &IdentityStore,
+        td: &str,
+        served: Vec<u8>,
+    ) -> (Result<crate::serve::ProductReady, StartError>, usize) {
+        let dir = store.key_store.parent().unwrap();
+        let agent = crate::svcadmit_client::fake::FakeAgent::start(
+            dir,
+            "agent-m3.sock",
+            td,
+            NodeId::from_bytes(NODE).unwrap(),
+            [0xD1; 16],
+            Ok(served),
+        );
+        let r = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(product_prestart(
+                cfg,
+                store,
+                at_now,
+                lb_account,
+                Some(&agent.socket),
+            ));
+        // the agent counts an exchange just after its answer is written: give its thread a bounded moment
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while agent.served() == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (r, agent.served())
+    }
+
+    /// L2a review M3: a served decision that product start refuses (here one whose `not_after` is 1 ms past the TTL cap,
+    /// valid in every other check) is never the unrestarted 78. DENY: in a `prod` domain it is 75 naming
+    /// `service_admission_storage_missing`, and nothing is written. PRESERVE: a usable served decision beside another
+    /// input's refusal (no secret rings) is still 78, so a configuration error does not restart forever. ALLOW: in a
+    /// `dev-*` domain the same refused decision falls back to the provisioned file and the start passes (the held
+    /// decision is the file's, not served).
+    #[test]
+    fn l2_m3_a_refused_served_decision_is_75_in_prod_and_the_file_in_dev() {
+        let w = World::new("l2-m3");
+        // DENY: prod
+        let store = with_rings(&w, w.store("p", true, &w.meta_ca), "p");
+        let cfg = start_cfg(&w, "p");
+        let over_cap = served_over_cap(&w, &store, TD);
+        let (r, n) = prestart_served(&cfg, &store, TD, over_cap);
+        assert!(n >= 1, "the agent served the decision");
+        let e = r.err().expect("a refused served decision in prod");
+        assert!(matches!(e, StartError::AdmissionMissing(_)), "{e}");
+        assert_eq!(e.exit_code(), 75, "{e}");
+        assert_ne!(e.exit_code(), 78, "{e}");
+        assert!(
+            e.to_string()
+                .contains(crate::serve::ADMISSION_MISSING_REASON),
+            "{e}"
+        );
+        assert!(e.to_string().contains("TTL cap"), "{e}");
+        assert!(empty(&cfg.runtime_dir), "something was written");
+        // PRESERVE: a configuration refusal beside a usable served decision stays 78
+        let bare = w.store("c", true, &w.meta_ca);
+        let cfg_c = start_cfg(&w, "c");
+        let (r, n) = prestart_served(&cfg_c, &bare, TD, served_for(&w, &bare));
+        assert!(n >= 1, "the agent served the decision");
+        let e = r.err().expect("no rings");
+        assert!(matches!(e, StartError::Config(_)), "{e}");
+        assert_eq!(e.exit_code(), 78, "{e}");
+        assert!(e.to_string().contains("secret_rings"), "{e}");
+        // ALLOW: dev-*
+        let td = "dev-0123456789abcdef";
+        let dev = with_rings(&w, into_dev(&w, w.store("d", true, &w.meta_ca), td), "d");
+        let cfg_d = start_cfg(&w, "d");
+        let (r, n) = prestart_served(&cfg_d, &dev, td, served_over_cap(&w, &dev, td));
+        assert!(n >= 1, "the agent served the decision");
+        let ready = match r {
+            Ok(ready) => ready,
+            Err(e) => panic!("dev fallback refused: {e} ({})", e.exit_code()),
+        };
+        let held = ready.start.identity.held().current();
+        assert!(
+            !held.served(),
+            "the provisioned file is held, not the served decision"
+        );
+        assert_eq!(held.not_after_ms(), NOW_MS + 86_400_000);
         let _ = fs::remove_dir_all(&w.dir);
     }
 }
