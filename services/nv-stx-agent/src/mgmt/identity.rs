@@ -41,7 +41,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 
 use crate::bootstrap_store::Journal;
-use crate::identity_floors::{JournalFloorStore, Keys};
+use crate::identity_floors::{JournalFloorStore, Keys, Settled};
 use crate::journal::store::{PersistError, Store};
 use crate::mgmt::core_audit::{self, CoreAuditError};
 
@@ -257,6 +257,26 @@ pub(crate) fn start(
                 Store::open_agent(root, node).map_err(|e| journal_err(&e))?,
             ));
             let dyn_journal: Arc<Mutex<dyn Journal>> = journal.clone();
+            // SEAM-13 §3.5 (the co-owner's Q3 ruling): an MK recovery rotation a crash interrupted is settled before the
+            // floors are folded: its durable batch promotes the staged key, otherwise the orphan is destroyed
+            let settled = {
+                let j = journal
+                    .lock()
+                    .map_err(|_| IdentityError::Floors(FloorError::Unavailable))?;
+                crate::identity_floors::settle_staged_mk(j.frames(), &keys)
+                    .map_err(IdentityError::Floors)?
+            };
+            match settled {
+                Settled::Nothing => {}
+                Settled::Promoted => tracing::warn!(
+                    "identity: an MK recovery rotation interrupted after its batch was durable: the new MK replaced \
+                     the old one at start"
+                ),
+                Settled::Discarded => tracing::warn!(
+                    "identity: an MK recovery rotation interrupted before its batch was durable: the orphan new key \
+                     was destroyed; the old MK and floors stand"
+                ),
+            }
             let fs_ = JournalFloorStore::open(dyn_journal, keys.clone())
                 .map_err(IdentityError::Floors)?;
             let floors = fs_.load().map_err(IdentityError::Floors)?;

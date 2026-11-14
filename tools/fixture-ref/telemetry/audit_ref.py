@@ -971,6 +971,8 @@ K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, a
 # local.development.requalify from the XO's number register (15 November 2026)
 K_DEV_REQUALIFY = 0x000A000B
 LOCAL_DEVELOPMENT_REQUALIFY = 102
+K_ID_MK_ROTATED = 0x00050001
+LOCAL_IDENTITY_ROTATE_MK = 103
 # WP-D0-10 task 2: the core-upgrade routes' J1 records, in the batch of their 0x8041 record; actions 82 =
 # system.upgrades.create and 78 = system.upgrades.start (SEAM-17 MGT audit_code; SEAM-17 owner ruling: create 77->82,
 # 77 taken by #1909)
@@ -1392,6 +1394,13 @@ def goldens():
               request_id=b"", claim_class=3, mode={"production": {}},
               target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
     g["kind-dev-mode-requalify"] = ev
+    # S5.5 slice 2: the MK recovery rotation by node-root in its Recovery batch (0x8010, 0x8013), stamped production,
+    # action 103, target the node's identity
+    ev = base(82, K_ID_MK_ROTATED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_IDENTITY_ROTATE_MK,
+              request_id=b"", claim_class=3, mode={"production": {}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_identity"})
+    g["kind-id-recovery-mk-rotated"] = ev
     # MASTER_PLAN §9.4.19 task 1 (ruling R3): POST /v1/system/console-bindings by a node.admin session, in the register
     # batch; the binding as the target, action 10 = system.console_bindings.create, the idempotency digest, details
     # without the URL's path or query or any trust digest

@@ -22,6 +22,7 @@
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
     DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED, DEV_MODE_REQUALIFY,
+    ID_RECOVERY_MK_ROTATED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
@@ -45,8 +46,13 @@ pub(crate) const ACTION_DISABLE: u32 = 6;
 /// SEAM-17 MGT audit_code 102, `local.development.requalify` (`POST /local/v1/development/requalify`; the XO's number
 /// register, 15 November 2026).
 pub(crate) const ACTION_REQUALIFY: u32 = 102;
+/// SEAM-17 MGT audit_code 103, `local.identity.rotate_mk` (`POST /local/v1/identity/rotate-mk`; the XO's number
+/// register, 15 November 2026).
+pub(crate) const ACTION_ROTATE_MK: u32 = 103;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "node_mode";
+/// The target's `resource_kind` of the `MK` rotation.
+const RESOURCE_KIND_IDENTITY: &str = "node_identity";
 /// The source's `service`, the agent's `svc`.
 const SOURCE_SERVICE: &str = "agent";
 
@@ -81,6 +87,8 @@ pub(crate) enum DevEvent<'a> {
     /// The requalification (SEAM-19 §3.21): `Production` persisted from `ProductionIneligible` with its `0x8050` v2
     /// record, at the same epoch.
     Requalified,
+    /// The `MK` recovery rotation (SEAM-13 §3.5): `id.recovery.mk_rotated`, in the batch of its `0x8010` and `0x8013`.
+    MkRotated,
     /// A refusal: `action` is the route's audit_code, `reason` the SEAM-20 code it was refused with, `development` the
     /// epoch when the node is in `Development` (else the stamp is `production`).
     Refused {
@@ -136,6 +144,12 @@ pub(crate) fn event(
         DevEvent::Requalified => (
             DEV_MODE_REQUALIFY,
             ACTION_REQUALIFY,
+            Outcome::Succeeded(proto::Succeeded {}),
+            Mode::Production(proto::Production {}),
+        ),
+        DevEvent::MkRotated => (
+            ID_RECOVERY_MK_ROTATED,
+            ACTION_ROTATE_MK,
             Outcome::Succeeded(proto::Succeeded {}),
             Mode::Production(proto::Production {}),
         ),
@@ -200,7 +214,12 @@ pub(crate) fn event(
         actor: Some(proto::Actor { actor: Some(actor) }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
-            resource_kind: RESOURCE_KIND.into(),
+            resource_kind: if matches!(e, DevEvent::MkRotated) {
+                RESOURCE_KIND_IDENTITY
+            } else {
+                RESOURCE_KIND
+            }
+            .into(),
             resource_id: vec![],
         }),
         action,

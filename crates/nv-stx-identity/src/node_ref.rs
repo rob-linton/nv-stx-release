@@ -388,6 +388,44 @@ impl SignedNodeIdentityRef {
     }
 }
 
+impl VerifiedNodeIdentityRef {
+    /// The pre-rotation floors records `frames` (`(seq, payload_version, payload)`, every `0x8013` frame before this
+    /// rotation, in sequence order), decoded, when they are exactly the history this record signed: their
+    /// [`history_digest`] is `prior_history_sha256` and the last one is `prior_floors` byte for byte. Their MACs are
+    /// under the old `MK` and are not checked: the new `MK`'s signature over the digest authenticates them. A caller
+    /// whose history lost frames to compaction cannot call this (the digest no longer matches); it has the carried
+    /// floors alone.
+    ///
+    /// # Errors
+    /// [`FloorError::Damaged`] for an activation record (no history), a digest that differs, a last record that is not
+    /// the carried floors, or a record that does not decode.
+    pub fn attested_history(&self, frames: &[(u64, u16, &[u8])]) -> Res<Vec<IdentityFloors>> {
+        let Some(p) = &self.record.prior else {
+            return Err(FloorError::Damaged("an activation record signs no history"));
+        };
+        // SEAM-13 INV-ID-12: the old history is trusted only as the new MK signed it (the rotated-history fold)
+        if history_digest(frames.iter().map(|(s, _, b)| (*s, *b)))? != p.prior_history_sha256 {
+            return Err(FloorError::Damaged(
+                "the floors before the rotation are not the history the rotation signed",
+            ));
+        }
+        if frames.last().map(|(_, _, b)| *b) != Some(p.prior_floors.as_slice()) {
+            return Err(FloorError::Damaged(
+                "the last floors before the rotation are not the carried floors",
+            ));
+        }
+        frames
+            .iter()
+            .map(|(_, v, b)| {
+                if *v != crate::floors::PAYLOAD_VERSION {
+                    return Err(FloorError::Damaged("payload_version is not 1"));
+                }
+                IdentityFloors::decode_carried(b)
+            })
+            .collect()
+    }
+}
+
 /// [`HISTORY_LABEL`] ‖ 0x00 ‖ (`u64_be(seq)` ‖ `u32_be(len)` ‖ payload)* over `frames` in the order given (the caller
 /// gives sequence order).
 ///

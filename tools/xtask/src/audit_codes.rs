@@ -98,6 +98,8 @@ pub const CODES: &[(u32, &str)] = &[
     (96, "namespaces.role_bindings.revoke"),
     // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (97-101 are other lanes')
     (102, "local.development.requalify"),
+    // S5.5 slice 2: the XO's number register, 15 November 2026
+    (103, "local.identity.rotate_mk"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
