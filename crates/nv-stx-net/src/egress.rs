@@ -16,7 +16,7 @@
 //!   opens one connection per call.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_types::CredentialRef;
 use nv_stx_types::generation::ConfigGeneration;
@@ -544,6 +544,33 @@ pub fn connect(
     resolver: &dyn Resolve,
     now_unix_ms: u64,
 ) -> Result<(TcpStream, EgressPermit), NetError> {
+    dial(grant, target, policy, resolver, now_unix_ms, None)
+}
+
+/// [`connect`] that dials nothing at or past `deadline` (S4.23: a broker egress inside a worker's invocation): each
+/// authorized address is tried for at most [`CONNECT_TIMEOUT`] and never past `deadline`.
+///
+/// # Errors
+/// As [`connect`]; [`NetError::EgressUnreachable`] also when `deadline` came before a connection.
+pub fn connect_until(
+    grant: &EgressGrant,
+    target: &Target,
+    policy: &dyn EgressPolicy,
+    resolver: &dyn Resolve,
+    now_unix_ms: u64,
+    deadline: Instant,
+) -> Result<(TcpStream, EgressPermit), NetError> {
+    dial(grant, target, policy, resolver, now_unix_ms, Some(deadline))
+}
+
+fn dial(
+    grant: &EgressGrant,
+    target: &Target,
+    policy: &dyn EgressPolicy,
+    resolver: &dyn Resolve,
+    now_unix_ms: u64,
+    deadline: Option<Instant>,
+) -> Result<(TcpStream, EgressPermit), NetError> {
     if grant.expires_at.is_some_and(|t| now_unix_ms >= t) {
         return Err(NetError::EgressDenied {
             reason: EgressDenial::Expired,
@@ -571,7 +598,14 @@ pub fn connect(
             Err(e) => return Err(e),
         };
         tried = true;
-        if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        let wait = match deadline {
+            None => CONNECT_TIMEOUT,
+            Some(d) => match d.saturating_duration_since(Instant::now()) {
+                r if r.is_zero() => return Err(NetError::EgressUnreachable),
+                r => r.min(CONNECT_TIMEOUT),
+            },
+        };
+        if let Ok(s) = TcpStream::connect_timeout(&addr, wait) {
             return Ok((s, permit));
         }
     }
@@ -806,6 +840,26 @@ mod tests {
         );
         assert!(accepted(&l));
         assert_eq!(g.redirect(), Err(NetError::EgressRedirectDenied));
+    }
+
+    /// S4.23 (DENY): `connect_until` dials nothing once its deadline has passed, though the address is authorized;
+    /// (ALLOW) with time left it connects as `connect` does.
+    #[test]
+    fn connect_until_dials_nothing_past_its_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (d, t) = host(port);
+        let r = stub(&["127.0.0.1"]);
+        let g = grant(d).loopback_for_test();
+        let past = Instant::now();
+        assert_eq!(
+            connect_until(&g, &t, &ProductionPolicy, &r, 2, past).map(|_| ()),
+            Err(NetError::EgressUnreachable)
+        );
+        assert!(!accepted(&l));
+        let soon = Instant::now() + Duration::from_secs(5);
+        assert!(connect_until(&g, &t, &ProductionPolicy, &r, 2, soon).is_ok());
+        assert!(accepted(&l));
     }
 
     /// CT-NET-19 unit (S4.22 S2b-2): the E-10 grant's identity is (generation, sink name), and its literal-IP server

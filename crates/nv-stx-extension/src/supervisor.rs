@@ -59,6 +59,10 @@ pub struct WorkerKey {
     pub generation: u64,
     /// The SHA-256 of the release the binding pins.
     pub digest: [u8; 32],
+    /// (S4.23 piece B) The binding's namespace, as the request or event it serves names it: what a launcher's host
+    /// grant scopes the worker's egress to (SEAM-16 INV-EXT-15). `None` for a fixed development key, which has no
+    /// namespace and so is granted no egress.
+    pub namespace: Option<[u8; 16]>,
 }
 
 /// The committed object an `object.committed` observer is invoked on (S3.4; SEAM-16 `CommittedInput`).
@@ -427,7 +431,7 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
     // with the call, as `observe_bound`'s does, and the release is the gate's own (the plan checked it pins this one)
     fn metadata_gate_bound(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
@@ -442,6 +446,8 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
             binding: binding.binding,
             generation: binding.generation,
             digest,
+            // the PUT's own namespace, which the binding's bucket is in
+            namespace: Some(*ctx.scope().namespace.as_bytes()),
         };
         let config = binding
             .settings_json

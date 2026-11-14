@@ -80,8 +80,10 @@ dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
 # WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
 # (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
 # Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
-# nv-stx-extension/local-launch here only through a bed feature outside every release set.
-dev-worker = ["dev-gate", "nv-stx-extension/local-launch"]
+# nv-stx-extension/local-launch here only through a bed feature outside every release set. S4.23 piece B: it also
+# enables the broker's `webhook-egress`, so the worker unit's binding reaches the operator's webhook destinations
+# (`[dev_worker] capabilities`, `webhook_destination`).
+dev-worker = ["dev-gate", "nv-stx-extension/local-launch", "nv-stx-extension/webhook-egress"]
 # BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026; small-put-parity proposal §4 item 1): an eligible whole
 # PutObject is answered once its records are durable and its permit verdict (with the SEAM-14 re-run) passed, and its
 # unchanged publication then runs in the background. Implies bed-config-source. In neither `default` nor `generic`, and
