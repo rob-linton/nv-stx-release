@@ -307,7 +307,15 @@ impl XfsLifecycle {
         // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
         .with_segment_recycling(true)
         .with_data_io(self.data_io);
-        Ok(OpenPool { store, _lock: lock })
+        // OD-PF-16 (SEAM-04 §3.7): rolled lanes and lanes idle for 60 s are sealed off the PUT path
+        let store = Arc::new(store);
+        let sealer =
+            XfsStore::spawn_sealer(&store, crate::store::SEAL_SWEEP, crate::store::SEAL_IDLE)?;
+        Ok(OpenPool {
+            store,
+            _sealer: sealer,
+            _lock: lock,
+        })
     }
 }
 
@@ -362,9 +370,11 @@ impl PoolLifecycle for XfsLifecycle {
     }
 }
 
-/// An opened pool: the store, and the `LOCK` fd whose `flock` is released when this is dropped.
+/// An opened pool: the store, its sealer (OD-PF-16), and the `LOCK` fd whose `flock` is released when this is dropped.
+/// Fields drop in order: the sealer is stopped and joined before the lock is released.
 pub struct OpenPool {
-    store: XfsStore,
+    store: Arc<XfsStore>,
+    _sealer: crate::store::Sealer,
     _lock: OwnedFd,
 }
 

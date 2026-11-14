@@ -16,6 +16,9 @@
 //!   buffered in every mode.
 //! - `data_write_dontneed` (on by default): after a batch's covering `fdatasync` returned OK, and before its receipts,
 //!   the batch's span is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
+//! - `data_read_advice` ([`ReadAdvice`]; q121, XO order of 13 November 2026): `sequential` advises every segment reader
+//!   `SEQUENTIAL` at open in the page-cache read modes; `none` gives no advice. Absent, the build's architecture decides
+//!   ([`ReadAdvice::platform_default`]: `sequential` on aarch64, `none` elsewhere).
 //!
 //! - `data_write_direct` (S6.27 c); on by default since Rob's correction of 13 November 2026, "bypass page cache"
 //!   meaning PUTs): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
@@ -88,6 +91,50 @@ impl ReadMode {
     }
 }
 
+/// The file advice a segment reader takes at open (`data_read_advice`), for the page-cache read modes (`buffered` and
+/// `dontneed`; never `direct`, which bypasses readahead). Linux applies `SEQUENTIAL` to the open file: twice the
+/// device's readahead window for every read through that descriptor. Nothing on disk, no order, sync or receipt
+/// changes, and a failed advice is ignored and counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadAdvice {
+    /// No advice: the kernel's default readahead.
+    None,
+    /// `POSIX_FADV_SEQUENTIAL` on every segment reader.
+    Sequential,
+}
+
+impl ReadAdvice {
+    /// Every advice, in config-word order.
+    pub const ALL: [ReadAdvice; 2] = [ReadAdvice::None, ReadAdvice::Sequential];
+
+    /// The config word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReadAdvice::None => "none",
+            ReadAdvice::Sequential => "sequential",
+        }
+    }
+
+    /// The advice with this exact config word.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<ReadAdvice> {
+        Self::ALL.into_iter().find(|a| a.as_str() == word)
+    }
+
+    /// The default for the build's architecture: `sequential` on aarch64, `none` elsewhere. The rwx3 GET A/B
+    /// (`evidence/runs/rwx3-get-readahead-ab-20261113/`, XO order of 13 November 2026) measured sequential faster on
+    /// arm64 cold 1 GiB GETs at c32; x86 takes the device readahead instead (`read_ahead_kb`, a separate change).
+    #[must_use]
+    pub const fn platform_default() -> ReadAdvice {
+        if cfg!(target_arch = "aarch64") {
+            ReadAdvice::Sequential
+        } else {
+            ReadAdvice::None
+        }
+    }
+}
+
 /// The smallest `data_direct_min_bytes`: one direct I/O page.
 pub const DIRECT_MIN_BYTES_FLOOR: u64 = 4096;
 /// The largest `data_direct_min_bytes`: 64 MiB.
@@ -109,6 +156,9 @@ pub struct DataIo {
     /// lane's zero-ahead off ([`crate::zero_ahead`]), for the on/off A/B on the card. On by default; nothing else
     /// changes (a record's own `fdatasync` still precedes its receipt either way).
     pub zero_ahead: bool,
+    /// `data_read_advice`: the advice every segment reader takes at open ([`ReadAdvice::platform_default`] when
+    /// absent).
+    pub read_advice: ReadAdvice,
 }
 
 impl Default for DataIo {
@@ -122,6 +172,7 @@ impl Default for DataIo {
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
             write_direct: true,
             zero_ahead: true,
+            read_advice: ReadAdvice::platform_default(),
         }
     }
 }
@@ -139,6 +190,8 @@ pub struct DataIoStats {
     pub write_dontneed_batches: u64,
     /// Failed advice calls (ignored).
     pub fadvise_errors: u64,
+    /// Segment readers advised `SEQUENTIAL` at open (`data_read_advice`).
+    pub sequential_readers: u64,
     /// The pool is latched to buffered reads.
     pub direct_refused: bool,
     /// The direct I/O alignment in use (0 until the first direct open).
@@ -189,6 +242,7 @@ pub(crate) struct PoolIo {
     dontneed_reads: AtomicU64,
     write_batches: AtomicU64,
     fadvise_errors: AtomicU64,
+    sequential_readers: AtomicU64,
     /// S6.27 c): the write side's own latch, set for the pool's life on the first refused direct open or write.
     write_refused: AtomicBool,
     /// Test hook ([`crate::store::XfsStore::refuse_direct_writes_for_tests`]): the next direct write is refused.
@@ -231,6 +285,7 @@ impl PoolIo {
             dontneed_reads: AtomicU64::new(0),
             write_batches: AtomicU64::new(0),
             fadvise_errors: AtomicU64::new(0),
+            sequential_readers: AtomicU64::new(0),
             write_refused: AtomicBool::new(false),
             inject_write_refusal: AtomicBool::new(false),
             direct_write_opens: AtomicU64::new(0),
@@ -320,6 +375,19 @@ impl PoolIo {
         };
     }
 
+    /// `data_read_advice`: advises a segment reader just opened on `fd`, whole file, when the pool's advice is
+    /// `sequential` and its read mode goes through the page cache; an error is ignored and counted.
+    pub(crate) fn advise_reader(&self, fd: BorrowedFd<'_>) {
+        if self.cfg.read_advice != ReadAdvice::Sequential || self.cfg.read_mode == ReadMode::Direct
+        {
+            return;
+        }
+        match fadvise(fd, 0, None, Advice::Sequential) {
+            Ok(()) => self.sequential_readers.fetch_add(1, Ordering::Relaxed),
+            Err(_) => self.fadvise_errors.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
     /// `DONTNEED` over `[start, end)` of a batch whose covering `fdatasync` returned OK; an error is ignored and
     /// counted.
     pub(crate) fn advise_written(&self, r: Result<(), Errno>) {
@@ -336,6 +404,7 @@ impl PoolIo {
             dontneed_reads: self.dontneed_reads.load(Ordering::Relaxed),
             write_dontneed_batches: self.write_batches.load(Ordering::Relaxed),
             fadvise_errors: self.fadvise_errors.load(Ordering::Relaxed),
+            sequential_readers: self.sequential_readers.load(Ordering::Relaxed),
             direct_refused: self.refused.load(Ordering::Acquire),
             dio_align: self.align.load(Ordering::Acquire),
             dio_align_reported: self.align_reported.load(Ordering::Acquire),
@@ -787,6 +856,30 @@ mod tests {
         assert_eq!(DataIo::default().direct_min_bytes, 1 << 20);
     }
 
+    /// q121 (XO order of 13 November 2026): `data_read_advice` defaults by architecture, `sequential` on aarch64 and
+    /// `none` elsewhere; its words parse exactly.
+    #[test]
+    fn the_read_advice_defaults_by_architecture_and_parses_exactly() {
+        let want = if cfg!(target_arch = "aarch64") {
+            ReadAdvice::Sequential
+        } else {
+            ReadAdvice::None
+        };
+        assert_eq!(DataIo::default().read_advice, want);
+        assert_eq!(ReadAdvice::platform_default(), want);
+        for a in ReadAdvice::ALL {
+            assert_eq!(ReadAdvice::parse(a.as_str()), Some(a));
+        }
+        assert_eq!(
+            ReadAdvice::parse("sequential"),
+            Some(ReadAdvice::Sequential)
+        );
+        assert_eq!(ReadAdvice::parse("none"), Some(ReadAdvice::None));
+        for w in ["", "Sequential", "SEQUENTIAL", "random", "noreuse", "seq"] {
+            assert_eq!(ReadAdvice::parse(w), None, "{w}");
+        }
+    }
+
     #[test]
     fn below_the_threshold_and_on_a_latched_pool_a_read_is_buffered() {
         let io = PoolIo::new(
@@ -796,6 +889,7 @@ mod tests {
                 direct_min_bytes: 8192,
                 write_direct: false,
                 zero_ahead: true,
+                read_advice: ReadAdvice::None,
             },
             [0xD1; 16],
         );

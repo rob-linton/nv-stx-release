@@ -38,7 +38,9 @@ use std::task::{Context, Poll, Waker};
 
 use common::*;
 use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir, segment_path};
-use nv_stx_cp_014_xfs_store::store::{BaselineRepr, SegmentIdSource, XfsStore, XfsStoreConfig};
+use nv_stx_cp_014_xfs_store::store::{
+    BaselineRepr, SEAL_IDLE, SegmentIdSource, XfsStore, XfsStoreConfig,
+};
 use nv_stx_encoded_store::store::{
     EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, RelocateRecord,
     RelocationPlan, Representation, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
@@ -62,6 +64,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::repr;
 use nv_stx_types::repr::ReprTag;
+use std::os::fd::AsFd;
 
 const DIGEST: [u8; 32] = [0xAD; 32];
 const CAPABILITY: [u8; 16] = [0xCA; 16];
@@ -2283,7 +2286,7 @@ mod recycling {
 /// every read is the bytes the test wrote; the store's stats only show which path ran.
 mod data_io_modes {
     use super::*;
-    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice, ReadMode};
 
     const MIN: u64 = 4096;
     const MARK: u8 = 0xEE;
@@ -2295,6 +2298,50 @@ mod data_io_modes {
             direct_min_bytes: MIN,
             write_direct: false,
             zero_ahead: true,
+            read_advice: ReadAdvice::None,
+        }
+    }
+
+    /// q121 `data_read_advice`: `sequential` advises each segment reader once at open in `buffered` and `dontneed`
+    /// (whole, ranged and sealed reads alike), never in `direct`; `none` never advises. Every read stays byte-exact.
+    /// The oracle of each count is the number of reads the test made (one reader per read).
+    #[test]
+    fn q121_sequential_advice_advises_every_page_cache_reader_once_and_none_never() {
+        for advice in ReadAdvice::ALL {
+            for mode in ReadMode::ALL {
+                let pool = pool_with(AllocationState::Active);
+                let st = store_io(
+                    &pool,
+                    ALIGN,
+                    DataIo {
+                        read_advice: advice,
+                        ..io(mode, false)
+                    },
+                );
+                let sc = scope(&OWNER, rw());
+                let d = OWNER.security_domain_id;
+                let small = pattern(1, 3000);
+                let big = pattern(2, (1 << 20) + 77);
+                let rs = block_on(st.write_records(
+                    &sc,
+                    batch(&[
+                        record(1, d, &small, &[profile_context()]),
+                        record(2, d, &big, &[profile_context()]),
+                    ]),
+                ))
+                .unwrap();
+                assert_eq!(read_all(&st, &sc, &rs[0]), small, "{advice:?} {mode:?}");
+                assert_eq!(read_all(&st, &sc, &rs[1]), big, "{advice:?} {mode:?}");
+                check_range(&st, &sc, &rs[1], &big, 12_345, 100_000);
+                sealed(&st, &sc, &rs[1], &big);
+                let s = st.data_io_stats();
+                let want = match (advice, mode) {
+                    (ReadAdvice::Sequential, ReadMode::Buffered | ReadMode::DontNeed) => 4,
+                    _ => 0,
+                };
+                assert_eq!(s.sequential_readers, want, "{advice:?} {mode:?}: {s:?}");
+                assert_eq!(s.fadvise_errors, 0, "{advice:?} {mode:?}: {s:?}");
+            }
         }
     }
 
@@ -2664,6 +2711,7 @@ mod data_io_modes {
                 direct_min_bytes: DIRECT_MIN,
                 write_direct,
                 zero_ahead: true,
+                read_advice: ReadAdvice::None,
             }
         }
 
@@ -3292,4 +3340,184 @@ fn relocation_copies_verified_records_into_a_new_segment_keeping_their_identity(
         2,
         "a source that does not verify is never copied"
     );
+}
+
+/// OD-PF-16: a store whose segments hold `target` bytes.
+fn store_target(pool: &Pool, target: u64) -> XfsStore {
+    XfsStore::new(
+        pool.root.try_clone().unwrap(),
+        XfsStoreConfig {
+            node: NodeId::from_bytes(NODE).unwrap(),
+            pool_id: OWNER.pool_id,
+            flush_profile: FlushProfile::DevelopmentUnqualified,
+            qualification: Qualification::DevelopmentOnly,
+            provider_digest: ArtifactDigest(DIGEST),
+            record_alignment: ALIGN,
+            check_block_size: CHECK_BLOCK,
+            target_size_bytes: target,
+            first_segment_generation: 1,
+        },
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(RawCodes),
+    )
+}
+
+/// OD-PF-16: the record IDs a sealed segment's seal names, decoded from the file with the format crate alone (the
+/// oracle is independent of the lane that wrote the seal): the seal block ends the file, the seal index record sits
+/// where it says and is a verified kind-5 record, and `verify_seal` accepts header, block and index together.
+fn sealed_records(pool: &Pool, segment: &[u8; 16]) -> Vec<[u8; 16]> {
+    use nv_stx_format::record::{TRAILER_LEN, verify_payload, verify_trailer};
+    use nv_stx_format::segment::{
+        decode_seal_block, decode_seal_index, decode_segment_header, verify_seal,
+    };
+    let bytes = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, segment))).unwrap();
+    let len = bytes.len();
+    let h = decode_segment_header(&bytes[..4096], DecodeOptions::default()).unwrap();
+    let b = decode_seal_block(&bytes[len - 4096..]).expect("the file ends with a seal block");
+    let at = b.seal_index_offset as usize;
+    let rec = &bytes[at..at + b.seal_index_span as usize];
+    let d = decode_record_prefix(rec, &RawCodes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.header.kind, RecordKind::SegmentSealIndex);
+    let t: &[u8; TRAILER_LEN] = rec[rec.len() - TRAILER_LEN..].try_into().unwrap();
+    let tr = verify_trailer(&d.header, d.prefix_crc, t).unwrap();
+    let payload = &rec[d.prefix_len..d.prefix_len + d.header.stored_length as usize];
+    verify_payload(&d, &tr, payload).unwrap();
+    let sha = |x: &[u8]| -> [u8; 32] {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, x)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    let ix = decode_seal_index(payload, &sha).unwrap();
+    verify_seal(&h, &b, &ix, len as u64).unwrap();
+    ix.entries.iter().map(|e| e.record_id).collect()
+}
+
+/// S4.3 (1), OD-PF-16 (SEAM-04 §3.7): a lane that fills seals and the store keeps accepting writes. ALLOW: the third
+/// record does not fit the first segment, so it lands on a second one; the sealer seals the full one (not the open
+/// one), whose seal names exactly its two records and ends the file; both still read back, the reclaim scan reads it
+/// clean with the same records, and later writes keep landing.
+#[test]
+fn s43_a_full_lane_seals_and_writes_go_on() {
+    let pool = pool_with(AllocationState::Active);
+    // a 16 KiB record spans 20 KiB at a 4 KiB alignment: the header block and two records fill 45,056 bytes
+    let st = store_target(&pool, 4096 + 2 * 20_480);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let ps: Vec<Vec<u8>> = (0..4).map(|i| pattern(40 + i, 16_384)).collect();
+    let mut rs = Vec::new();
+    for (i, p) in ps.iter().take(3).enumerate() {
+        let recs = [record(400 + i as u64, OWNER.security_domain_id, p, &tlvs)];
+        rs.push(
+            block_on(st.write_records(&sc, batch(&recs)))
+                .unwrap()
+                .remove(0),
+        );
+    }
+    let full = rs[0].locator.segment_id;
+    assert_eq!(rs[1].locator.segment_id, full);
+    assert_ne!(
+        rs[2].locator.segment_id, full,
+        "the third record rolled over"
+    );
+    assert_eq!(
+        st.seal_lanes_blocking(SEAL_IDLE).unwrap(),
+        1,
+        "only the rolled lane"
+    );
+    assert_eq!(
+        sealed_records(&pool, &full),
+        vec![*rs[0].record_id.as_bytes(), *rs[1].record_id.as_bytes()]
+    );
+    for (r, p) in rs.iter().zip(&ps) {
+        assert_eq!(&read_all(&st, &sc, r), p);
+    }
+    let scan = nv_stx_cp_014_xfs_store::lane::scan_segment(
+        pool.fd(),
+        &OWNER.allocation_id,
+        &full,
+        &RawCodes,
+    )
+    .unwrap();
+    assert!(scan.clean, "a sealed segment ends cleanly at its seal");
+    assert_eq!(scan.records.len(), 2);
+    // the store keeps accepting writes
+    let recs = [record(403, OWNER.security_domain_id, &ps[3], &tlvs)];
+    let r = block_on(st.write_records(&sc, batch(&recs)))
+        .unwrap()
+        .remove(0);
+    assert_eq!(r.locator.segment_id, rs[2].locator.segment_id);
+    assert_eq!(&read_all(&st, &sc, &r), &ps[3]);
+    assert_eq!(
+        st.seal_lanes_blocking(SEAL_IDLE).unwrap(),
+        0,
+        "nothing else to seal"
+    );
+}
+
+/// OD-PF-16: an idle lane is sealed and the next write opens a fresh segment. ALLOW: with an idle bound of zero the
+/// open lane is sealed (its record still reads back) and the next write lands on a new segment. DENY: a CRC-valid seal
+/// block naming another segment is not accepted, so the reclaim scan is not clean and never frees it.
+#[test]
+fn s43_an_idle_lane_seals_and_a_damaged_seal_is_never_clean() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let (p0, p1) = (pattern(50, 9000), pattern(51, 9000));
+    let r0 = block_on(st.write_records(
+        &sc,
+        batch(&[record(500, OWNER.security_domain_id, &p0, &tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    assert_eq!(
+        st.seal_lanes_blocking(std::time::Duration::ZERO).unwrap(),
+        1
+    );
+    let seg = r0.locator.segment_id;
+    assert_eq!(sealed_records(&pool, &seg), vec![*r0.record_id.as_bytes()]);
+    assert_eq!(&read_all(&st, &sc, &r0), &p0);
+    let r1 = block_on(st.write_records(
+        &sc,
+        batch(&[record(501, OWNER.security_domain_id, &p1, &tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    assert_ne!(
+        r1.locator.segment_id, seg,
+        "a sealed segment takes no record"
+    );
+    assert_eq!(&read_all(&st, &sc, &r1), &p1);
+    // DENY: a CRC-valid seal block naming another segment (written so by a sealing writer: unsupported, §3.7)
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    let bytes = std::fs::read(&path).unwrap();
+    let mut b = nv_stx_format::segment::decode_seal_block(&bytes[bytes.len() - 4096..]).unwrap();
+    b.segment_id = [0xEE; 16];
+    let image = nv_stx_format::segment::encode_seal_block(&b).unwrap();
+    let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(bytes.len() as u64 - 4096)).unwrap();
+    f.write_all(&image).unwrap();
+    drop(f);
+    let scan = nv_stx_cp_014_xfs_store::lane::scan_segment(
+        pool.fd(),
+        &OWNER.allocation_id,
+        &seg,
+        &RawCodes,
+    )
+    .unwrap();
+    assert!(
+        !scan.clean,
+        "a damaged seal is unsupported, never a clean end"
+    );
+    assert!(matches!(
+        nv_stx_cp_014_xfs_store::lane::sealed_tail(
+            std::fs::File::open(&path).unwrap().as_fd(),
+            &scan.header,
+            bytes.len() as u64,
+            &RawCodes
+        )
+        .unwrap(),
+        nv_stx_cp_014_xfs_store::lane::SealedTail::Unsupported(_)
+    ));
 }

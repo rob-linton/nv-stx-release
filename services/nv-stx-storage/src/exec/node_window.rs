@@ -18,7 +18,9 @@
 //!   merged silently; the process's epoch is the stored one plus 1.
 //! - **Start:** nothing is rewritten before the crash replay finished ([`NodeWindows::ready`]); then every namespace
 //!   of the bed source is settled ([`NodeWindows::settle`]): a row the crashed process left listing buckets is
-//!   rewritten without them, so they stop holding readers elsewhere.
+//!   rewritten without them, so they stop holding readers elsewhere. S6.23 restart replay: a bucket holding an
+//!   answered PUT the replay left unpublished for a later start stays listed, its mark held
+//!   ([`NodeWindows::hold_replayed`]), so no other node serves or deletes around it before it lands.
 //!
 //! - **The barrier** (q90 Q3, [`NodeWindows::hold_for`]): another node's read, DELETE, Complete or DeleteBucket of a
 //!   bucket waits while this node's row lists it and has not settled past the request's arrival, then is refused
@@ -73,6 +75,9 @@ pub(crate) const LEASE: Duration = Duration::from_millis(500);
 pub(crate) const MARGIN: Duration = Duration::from_millis(500);
 /// q90 Q4: the handshake's re-read interval.
 pub(crate) const POLL: Duration = Duration::from_millis(10);
+/// S6.23 restart replay: the floor of a held bucket ([`NodeWindows::hold_replayed`]). Its write's order is not known as
+/// a TSO here (a carrier's stamp may predate A2), so the row's mark stays at the least value the body allows.
+pub(crate) const HELD_FLOOR: u64 = 1;
 
 /// q90 Q4 (XO plan-check F3): the clock of the read lease and the handshake. CLOCK_BOOTTIME keeps counting through a
 /// suspend or a VM pause, so a resumed node never believes a stale lease is live.
@@ -254,6 +259,9 @@ pub(crate) struct NodeWindows {
     dirty: AtomicBool,
     /// The crash replay finished: rows may be rewritten.
     ready: AtomicBool,
+    /// S6.23 restart replay: buckets of answered PUTs this start's replay left unpublished ([`Self::hold_replayed`]),
+    /// and of live ones a writer lock refused ([`Self::hold_refused`]).
+    replay_held: Mutex<BTreeSet<BucketId>>,
     two_sync: AtomicU64,
     refusals: AtomicU64,
     clock: Arc<dyn WindowClock>,
@@ -301,6 +309,7 @@ impl NodeWindows {
             rows: Mutex::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            replay_held: Mutex::new(BTreeSet::new()),
             two_sync: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             clock,
@@ -330,6 +339,66 @@ impl NodeWindows {
     /// One-sync writes that took two-sync because their bucket could not be listed.
     pub(crate) fn two_sync_count(&self) -> u64 {
         self.two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S6.23 restart replay (set before [`Self::ready`]): `buckets` hold answered PUTs the start's replay left
+    /// unpublished for a later start (`bench_replay::LeftUnpublished`). For the life of this process every row write
+    /// counts each one its row lists as pending with floor [`HELD_FLOOR`], so the row keeps it listed (the settle and
+    /// the ticks never drop it) and its mark never passes the held
+    /// write's order: another node's read, DELETE, lock change or DeleteBucket of the bucket waits and is refused,
+    /// never served around the write or committed before it lands. A bucket no row lists is never added (it was
+    /// listed before its stamp, so the crashed process's row lists it).
+    pub(crate) fn hold_replayed(&self, buckets: BTreeSet<BucketId>) {
+        if !buckets.is_empty() {
+            tracing::warn!(
+                buckets = buckets.len(),
+                "S6.23 restart replay: answered PUTs the start's replay left unpublished keep their buckets listed in \
+                 this node's window rows (other nodes wait on them, then refuse) until a later start publishes them"
+            );
+        }
+        // added to, never replacing, what a live refusal held ([`Self::hold_refused`])
+        self.replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(buckets);
+    }
+
+    /// S6.23 (review MED-3, raised to HIGH): a writer lock refused the live publication of an answered PUT of `bucket`
+    /// (`BenchAck::hold_lock_refused`, before its place is released). The bucket joins the held set of
+    /// [`Self::hold_replayed`] for the life of this process: the row that lists it keeps it listed with its mark held,
+    /// until a later start publishes the write.
+    pub(crate) fn hold_refused(&self, bucket: BucketId) {
+        let added = self
+            .replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(bucket);
+        if added {
+            tracing::warn!(
+                bucket = ?bucket,
+                "S6.23: a writer lock refused an answered PUT's live publication; its bucket stays listed in this \
+                 node's window rows (other nodes wait on it, then refuse) until a later start publishes it"
+            );
+        }
+    }
+
+    /// The pending places among `asked` (`pending`'s), with every held bucket ([`Self::hold_replayed`]) among them at
+    /// [`HELD_FLOOR`].
+    fn busy_in(
+        &self,
+        pending: &dyn PendingPlaces,
+        asked: &BTreeSet<BucketId>,
+    ) -> (BTreeSet<BucketId>, Option<u64>) {
+        let (mut busy, mut floor) = pending.pending_in(asked);
+        let held = self
+            .replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for b in held.intersection(asked) {
+            busy.insert(*b);
+            floor = Some(HELD_FLOOR);
+        }
+        (busy, floor)
     }
 
     /// The crash replay finished: from now on rows are rewritten.
@@ -748,13 +817,13 @@ impl NodeWindows {
         // and waits for this write on the rows' mutex
         let (busy, floor) = if drop {
             let mut fast = self.listed_fast();
-            let (busy, floor) = pending.pending_in(&asked);
+            let (busy, floor) = self.busy_in(pending, &asked);
             if let Some(f) = fast.get_mut(ns) {
                 f.retain(|b| busy.contains(b));
             }
             (busy, floor)
         } else {
-            pending.pending_in(&asked)
+            self.busy_in(pending, &asked)
         };
         let buckets = if drop {
             busy
