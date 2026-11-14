@@ -86,5 +86,51 @@ class Record(unittest.TestCase):
         self.assertIn("does not match its recorded digest", mq.qualify_record_problem(self.store, BID, HEAD))
 
 
+class FakeBuilder:
+    """Answers `sha256sum` and `cat` like the builder; `served` lets a test alter the bytes in transit."""
+
+    class R:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout = rc, out
+
+    def __init__(self, lib, served=None):
+        self.lib, self.served = lib, lib if served is None else served
+
+    def ssh(self, cmd, check=True):
+        if self.lib is None:
+            return self.R(1, b"")
+        if cmd.startswith("sha256sum "):
+            return self.R(0, f"{bq.hashlib.sha256(self.lib).hexdigest()}  {cmd.split()[1]}\n".encode())
+        return self.R(0, self.served)
+
+
+class FetchLib(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name) / "lib"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_library_is_staged_with_the_builders_digest(self):
+        lib = b"\x7fELF" + bytes(range(256)) * 4
+        lines = bq.fetch_lib(FakeBuilder(lib), "/w/build-doca/" + bq.DOCA_LIB, self.out)
+        self.assertEqual((self.out / bq.DOCA_LIB).read_bytes(), lib)
+        sha = bq.hashlib.sha256(lib).hexdigest()
+        self.assertEqual((self.out / f"{bq.DOCA_LIB}.sha256").read_text(), f"{sha}  {bq.DOCA_LIB}\n")
+        self.assertIn(sha, lines[0])
+
+    def test_altered_bytes_are_refused_and_nothing_is_staged(self):
+        lib = b"\x7fELF" + b"a" * 64
+        with self.assertRaises(SystemExit):
+            bq.fetch_lib(FakeBuilder(lib, served=lib[:-1]), "/w/build-doca/" + bq.DOCA_LIB, self.out)
+        self.assertFalse((self.out / bq.DOCA_LIB).exists())
+
+    def test_an_absent_library_is_reported_not_staged(self):
+        lines = bq.fetch_lib(FakeBuilder(None), "/w/build-doca/" + bq.DOCA_LIB, self.out)
+        self.assertIn("absent", lines[0])
+        self.assertFalse(self.out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
