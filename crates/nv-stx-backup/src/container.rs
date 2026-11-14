@@ -1,0 +1,470 @@
+//! The `NXBK` common container (SEAM-24 §3.10.2): the frame every repository and export object is stored in, and the
+//! Merkle root of §3.10.3. S4.18 (WP-D3-18) task 3, the codec half: deterministic bytes (a repeated write of one key is
+//! byte-identical, INV-BAK-22) and a decode that refuses every byte §3.10.2 refuses and detects corruption through
+//! `header_crc32c` and the `object_sha256` trailer.
+//!
+//! Layout (all integers big-endian): `magic` "NXBK", `object_kind` u8, `format_major` u8 (1), `format_minor` u16 (0),
+//! `header_len` u16 (80..=4,096), `flags` u16, `tenant_id` [16], `namespace_id` [16], `repository_id` [16] (the
+//! `export_id` for kinds 10-12), `checkpoint_seq` u64, `encryption_code` u16, `required_caps_count` u16 and the caps,
+//! `ext_len` u32 and the TLVs, `header_crc32c` u32 over the header's preceding bytes; then the body; then
+//! `object_sha256` over every preceding stored byte.
+//!
+//! Rules this codec decides (each fail-closed; stated where §3.10.2 leaves the choice open):
+//! - `header_len` is exactly the header's content: no padding, so one container has one encoding.
+//! - The tenant, namespace and repository (or export) IDs are never zero (INV-BAK-27).
+//! - `encryption_code` is `0x0201` (explicit none) or `0x0203` (`aes-256-gcm-seg-v1`); `0x0000`, another family or
+//!   an unknown code is refused, never read as none (INV-BAK-09). `flags` bit 0 is set exactly when the code is not
+//!   `0x0201`, and TLV `0x0001` (`backup_dek_envelope`) is present exactly when it is set.
+//! - `flags` bit 1 (signed trailer): its trailer layout arrives with the manifest (§3.11), so until then a container
+//!   carrying it is refused, never decoded without its signature. Every other flag bit is zero.
+//! - `required_caps`: no capability is registered yet, so any listed capability is unknown and refused
+//!   (INV-BAK-09, [ARCH] MVP §4 L333).
+//! - TLVs are strictly ascending by type (one encoding, no duplicate). Known types: `0x0001` `backup_dek_envelope`
+//!   and `0x0002` `part_mode` (one byte, 1 `Full` or 2 `Delta`, kind 4 only). The confidential range
+//!   `0x8000..=0x8FFF` is refused by this baseline build, and so is any other type.
+//!
+//! The SHA-256 is the caller's (`sha256`): this crate has no crypto dependency, as nv-stx-format and nv-stx-metadata
+//! take theirs (aws-lc-rs is the workspace's crypto provider, SEAM-01 INV-WS-10). The body is opaque here: a kind's
+//! body codec, and the AEAD of an encrypted body, are their own slices.
+
+use nv_stx_format::crc32c::crc32c;
+use nv_stx_types::id::{Id128, NamespaceId, TenantId};
+
+/// `magic`: "NXBK".
+pub const NXBK_MAGIC: [u8; 4] = *b"NXBK";
+/// `format_major` this codec reads and writes (a new major is a new `v2/` repository prefix, §5).
+pub const FORMAT_MAJOR: u8 = 1;
+/// `format_minor` this codec writes; it reads minor 0 only (no minor change is defined).
+pub const FORMAT_MINOR: u16 = 0;
+/// The smallest header: the 72 fixed bytes, an empty caps list, `ext_len` 0 and the CRC.
+pub const HEADER_LEN_MIN: usize = 80;
+/// The largest header.
+pub const HEADER_LEN_MAX: usize = 4096;
+/// `flags` bit 0: the body is AEAD ciphertext.
+pub const FLAG_BODY_ENCRYPTED: u16 = 1 << 0;
+/// `flags` bit 1: the object carries a signed trailer (layout with §3.11's manifest; refused until then).
+pub const FLAG_SIGNED_TRAILER: u16 = 1 << 1;
+/// SEAM-02 §3.11 encryption family: explicit `none`.
+pub const ENCRYPTION_NONE: u16 = 0x0201;
+/// SEAM-02 §3.11 encryption family: `aes-256-gcm-seg-v1`.
+pub const ENCRYPTION_AES_256_GCM_SEG_V1: u16 = 0x0203;
+/// TLV `backup_dek_envelope` (the wrapped DEK, key version and wrap algorithm of an encrypted body).
+pub const TLV_BACKUP_DEK_ENVELOPE: u16 = 0x0001;
+/// TLV `part_mode` of a snapshot part: 1 `Full`, 2 `Delta`.
+pub const TLV_PART_MODE: u16 = 0x0002;
+/// The TLV types reserved for the confidential layer (freshness anchor, recipient).
+pub const TLV_CONFIDENTIAL: core::ops::RangeInclusive<u16> = 0x8000..=0x8FFF;
+/// The empty Merkle root's preimage (§3.10.3).
+pub const MERKLE_EMPTY_PREIMAGE: &[u8] = b"NXBK-empty";
+
+const FIXED: usize = 72;
+
+/// `object_kind` (§3.10.2); any other value is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectKind {
+    /// 1 RepositoryDescriptor.
+    Repository = 1,
+    /// 2 BackupManifest.
+    Manifest = 2,
+    /// 3 Segment.
+    Segment = 3,
+    /// 4 SnapshotPart.
+    SnapshotPart = 4,
+    /// 5 InventoryPart.
+    InventoryPart = 5,
+    /// 6 DataRecord.
+    DataRecord = 6,
+    /// 7 LedgerEntry.
+    LedgerEntry = 7,
+    /// 8 Seal.
+    Seal = 8,
+    /// 9 SyncSegment.
+    SyncSegment = 9,
+    /// 10 Export header.
+    ExportHeader = 10,
+    /// 11 Export object.
+    ExportObject = 11,
+    /// 12 Export manifest.
+    ExportManifest = 12,
+}
+
+impl ObjectKind {
+    /// The kind of a stored `object_kind` byte, `None` for any other value.
+    #[must_use]
+    pub const fn from_u8(b: u8) -> Option<Self> {
+        Some(match b {
+            1 => Self::Repository,
+            2 => Self::Manifest,
+            3 => Self::Segment,
+            4 => Self::SnapshotPart,
+            5 => Self::InventoryPart,
+            6 => Self::DataRecord,
+            7 => Self::LedgerEntry,
+            8 => Self::Seal,
+            9 => Self::SyncSegment,
+            10 => Self::ExportHeader,
+            11 => Self::ExportObject,
+            12 => Self::ExportManifest,
+            _ => return None,
+        })
+    }
+}
+
+/// One `ext` TLV.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tlv {
+    /// Its type.
+    pub ty: u16,
+    /// Its value (at most `u16::MAX` bytes).
+    pub value: Vec<u8>,
+}
+
+/// An `NXBK` header, without the derived fields (`magic`, the format version, `header_len`, the counts and the CRC).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerHeader {
+    /// What the object is.
+    pub kind: ObjectKind,
+    /// `flags`; bit 0 must agree with `encryption_code`.
+    pub flags: u16,
+    /// The source tenant.
+    pub tenant: TenantId,
+    /// The source namespace.
+    pub namespace: NamespaceId,
+    /// The repository (kinds 1-9) or the export (kinds 10-12).
+    pub subject: Id128,
+    /// The checkpoint sequence, 0 when not applicable.
+    pub checkpoint_seq: u64,
+    /// SEAM-02 §3.11 encryption code of the body.
+    pub encryption_code: u16,
+    /// Capabilities a reader must hold (none is registered yet).
+    pub required_caps: Vec<u16>,
+    /// The `ext` TLVs, strictly ascending by type.
+    pub ext: Vec<Tlv>,
+}
+
+/// A whole `NXBK` object: its header and its (opaque) body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    /// The header.
+    pub header: ContainerHeader,
+    /// The body bytes, stored as given (ciphertext when bit 0 is set).
+    pub body: Vec<u8>,
+}
+
+/// Why a container was not encoded or decoded. Nothing is returned that the caller may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContainerError {
+    /// Fewer bytes than a header, its stated length and the trailer need.
+    Truncated,
+    /// `magic` is not "NXBK".
+    BadMagic,
+    /// `object_kind` is not 1..=12.
+    UnknownKind(u8),
+    /// `format_major` is not 1, or `format_minor` not 0.
+    UnsupportedFormat { major: u8, minor: u16 },
+    /// `header_len` is outside 80..=4,096 or is not the header's exact length.
+    BadHeaderLen(usize),
+    /// A flag bit other than 0 is set (bit 1's trailer is refused until §3.11), or bit 0 disagrees with the code.
+    BadFlags(u16),
+    /// A tenant, namespace or repository (export) ID is zero.
+    ZeroId,
+    /// `encryption_code` is not `0x0201` or `0x0203`.
+    UnknownEncryption(u16),
+    /// A required capability is listed (none is known).
+    UnknownCapability(u16),
+    /// The TLVs are not strictly ascending, a value overruns, a known TLV's value is malformed or sits on the wrong
+    /// kind, or `backup_dek_envelope` disagrees with the encryption bit.
+    BadExt,
+    /// A TLV of the confidential range, which this baseline build neither writes nor reads.
+    ConfidentialTlv(u16),
+    /// A TLV type this build does not know.
+    UnknownTlv(u16),
+    /// `header_crc32c` does not match the header.
+    HeaderCrc,
+    /// `object_sha256` does not match the stored bytes.
+    ObjectDigest,
+    /// The object would exceed a length its fields can state.
+    TooLarge,
+}
+
+impl core::fmt::Display for ContainerError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "NXBK container refused: {self:?}")
+    }
+}
+
+impl std::error::Error for ContainerError {}
+
+// SEAM-24 INV-BAK-09: the code, the encryption bit and the DEK envelope agree, and nothing unknown reads as none
+fn check_header(h: &ContainerHeader) -> Result<(), ContainerError> {
+    if h.flags & !(FLAG_BODY_ENCRYPTED | FLAG_SIGNED_TRAILER) != 0
+        || h.flags & FLAG_SIGNED_TRAILER != 0
+    {
+        return Err(ContainerError::BadFlags(h.flags));
+    }
+    let encrypted = match h.encryption_code {
+        ENCRYPTION_NONE => false,
+        ENCRYPTION_AES_256_GCM_SEG_V1 => true,
+        other => return Err(ContainerError::UnknownEncryption(other)),
+    };
+    if (h.flags & FLAG_BODY_ENCRYPTED != 0) != encrypted {
+        return Err(ContainerError::BadFlags(h.flags));
+    }
+    if let Some(&cap) = h.required_caps.first() {
+        return Err(ContainerError::UnknownCapability(cap));
+    }
+    let mut prev: Option<u16> = None;
+    let mut envelope = false;
+    for t in &h.ext {
+        if prev.is_some_and(|p| p >= t.ty) {
+            return Err(ContainerError::BadExt);
+        }
+        prev = Some(t.ty);
+        if u16::try_from(t.value.len()).is_err() {
+            return Err(ContainerError::BadExt);
+        }
+        match t.ty {
+            TLV_BACKUP_DEK_ENVELOPE => envelope = true,
+            TLV_PART_MODE => {
+                if h.kind != ObjectKind::SnapshotPart || !matches!(t.value.as_slice(), [1] | [2]) {
+                    return Err(ContainerError::BadExt);
+                }
+            }
+            ty if TLV_CONFIDENTIAL.contains(&ty) => {
+                return Err(ContainerError::ConfidentialTlv(ty));
+            }
+            ty => return Err(ContainerError::UnknownTlv(ty)),
+        }
+    }
+    if envelope != encrypted {
+        return Err(ContainerError::BadExt);
+    }
+    Ok(())
+}
+
+/// Encodes `c` into its one byte form: the header with its CRC32C, the body, then the SHA-256 (`sha256`) of both.
+///
+/// # Errors
+/// Any [`ContainerError`] the decoder would raise on the result (the writer refuses what a reader refuses), or
+/// `TooLarge` when the header passes 4,096 bytes.
+pub fn encode(
+    c: &Container,
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> Result<Vec<u8>, ContainerError> {
+    let h = &c.header;
+    check_header(h)?;
+    let ext_len: usize = h.ext.iter().map(|t| 4 + t.value.len()).sum();
+    let header_len = FIXED + 2 * h.required_caps.len() + 4 + ext_len + 4;
+    if header_len > HEADER_LEN_MAX {
+        return Err(ContainerError::TooLarge);
+    }
+    let (Ok(hl), Ok(caps), Ok(el)) = (
+        u16::try_from(header_len),
+        u16::try_from(h.required_caps.len()),
+        u32::try_from(ext_len),
+    ) else {
+        return Err(ContainerError::TooLarge);
+    };
+    let mut out = Vec::with_capacity(header_len + c.body.len() + 32);
+    out.extend_from_slice(&NXBK_MAGIC);
+    out.push(h.kind as u8);
+    out.push(FORMAT_MAJOR);
+    out.extend_from_slice(&FORMAT_MINOR.to_be_bytes());
+    out.extend_from_slice(&hl.to_be_bytes());
+    out.extend_from_slice(&h.flags.to_be_bytes());
+    out.extend_from_slice(h.tenant.as_bytes());
+    out.extend_from_slice(h.namespace.as_bytes());
+    out.extend_from_slice(h.subject.as_bytes());
+    out.extend_from_slice(&h.checkpoint_seq.to_be_bytes());
+    out.extend_from_slice(&h.encryption_code.to_be_bytes());
+    out.extend_from_slice(&caps.to_be_bytes());
+    for cap in &h.required_caps {
+        out.extend_from_slice(&cap.to_be_bytes());
+    }
+    out.extend_from_slice(&el.to_be_bytes());
+    for t in &h.ext {
+        out.extend_from_slice(&t.ty.to_be_bytes());
+        let len = u16::try_from(t.value.len()).map_err(|_| ContainerError::BadExt)?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&t.value);
+    }
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&c.body);
+    let digest = sha256(&out);
+    out.extend_from_slice(&digest);
+    Ok(out)
+}
+
+fn be16(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+/// Decodes and verifies one stored object: the trailer digest (`sha256`) over every preceding byte, then the header's
+/// CRC32C, then every field rule of the module doc.
+///
+/// # Errors
+/// The first rule the bytes break, as a [`ContainerError`]; a corrupted object is `ObjectDigest` or `HeaderCrc`.
+pub fn decode(
+    bytes: &[u8],
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> Result<Container, ContainerError> {
+    if bytes.len() < HEADER_LEN_MIN + 32 {
+        return Err(ContainerError::Truncated);
+    }
+    // SEAM-24 INV-BAK-22: the stored bytes are exactly what was written, or nothing is read from them
+    let (stored, trailer) = bytes.split_at(bytes.len() - 32);
+    if sha256(stored) != trailer {
+        return Err(ContainerError::ObjectDigest);
+    }
+    if stored[..4] != NXBK_MAGIC {
+        return Err(ContainerError::BadMagic);
+    }
+    let kind = ObjectKind::from_u8(stored[4]).ok_or(ContainerError::UnknownKind(stored[4]))?;
+    let (major, minor) = (stored[5], be16(stored, 6));
+    if major != FORMAT_MAJOR || minor != FORMAT_MINOR {
+        return Err(ContainerError::UnsupportedFormat { major, minor });
+    }
+    let header_len = usize::from(be16(stored, 8));
+    if !(HEADER_LEN_MIN..=HEADER_LEN_MAX).contains(&header_len) {
+        return Err(ContainerError::BadHeaderLen(header_len));
+    }
+    if stored.len() < header_len {
+        return Err(ContainerError::Truncated);
+    }
+    let header = &stored[..header_len];
+    let crc_at = header_len - 4;
+    let crc = u32::from_be_bytes([
+        header[crc_at],
+        header[crc_at + 1],
+        header[crc_at + 2],
+        header[crc_at + 3],
+    ]);
+    if crc32c(&header[..crc_at]) != crc {
+        return Err(ContainerError::HeaderCrc);
+    }
+    let flags = be16(header, 10);
+    let id = |at: usize| -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&header[at..at + 16]);
+        b
+    };
+    // SEAM-24 INV-BAK-27: one tenant and one namespace, never zero
+    let tenant = TenantId::from_bytes(id(12)).map_err(|_| ContainerError::ZeroId)?;
+    let namespace = NamespaceId::from_bytes(id(28)).map_err(|_| ContainerError::ZeroId)?;
+    let subject = Id128::from_bytes(id(44)).map_err(|_| ContainerError::ZeroId)?;
+    let checkpoint_seq = u64::from_be_bytes(
+        header[60..68]
+            .try_into()
+            .map_err(|_| ContainerError::Truncated)?,
+    );
+    let encryption_code = be16(header, 68);
+    let caps = usize::from(be16(header, 70));
+    let mut at = FIXED;
+    if at + 2 * caps + 4 > crc_at {
+        return Err(ContainerError::BadHeaderLen(header_len));
+    }
+    let required_caps: Vec<u16> = (0..caps).map(|i| be16(header, at + 2 * i)).collect();
+    at += 2 * caps;
+    let ext_len = usize::try_from(u32::from_be_bytes(
+        header[at..at + 4]
+            .try_into()
+            .map_err(|_| ContainerError::Truncated)?,
+    ))
+    .map_err(|_| ContainerError::BadHeaderLen(header_len))?;
+    at += 4;
+    // one encoding: the TLVs end exactly at the CRC, with no padding
+    if at.checked_add(ext_len) != Some(crc_at) {
+        return Err(ContainerError::BadHeaderLen(header_len));
+    }
+    let mut ext = Vec::new();
+    while at < crc_at {
+        if at + 4 > crc_at {
+            return Err(ContainerError::BadExt);
+        }
+        let ty = be16(header, at);
+        let len = usize::from(be16(header, at + 2));
+        at += 4;
+        if at + len > crc_at {
+            return Err(ContainerError::BadExt);
+        }
+        ext.push(Tlv {
+            ty,
+            value: header[at..at + len].to_vec(),
+        });
+        at += len;
+    }
+    let h = ContainerHeader {
+        kind,
+        flags,
+        tenant,
+        namespace,
+        subject,
+        checkpoint_seq,
+        encryption_code,
+        required_caps,
+        ext,
+    };
+    check_header(&h)?;
+    Ok(Container {
+        header: h,
+        body: stored[header_len..].to_vec(),
+    })
+}
+
+/// Why a Merkle root was not computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MerkleError {
+    /// The leaves are not strictly ascending (§3.10.3 builds over the sorted list; a duplicate is not a list of
+    /// distinct entries).
+    NotSorted,
+}
+
+/// The §3.10.3 Merkle root over `leaves`, which must be strictly ascending: leaf = `SHA-256(0x00 ‖ entry)`, node =
+/// `SHA-256(0x01 ‖ left ‖ right)`, an odd node promoted to the next level unchanged, and the empty root
+/// `SHA-256("NXBK-empty")`.
+///
+/// # Errors
+/// `NotSorted` when the leaves are not strictly ascending.
+pub fn merkle_root(
+    leaves: &[&[u8]],
+    sha256: &dyn Fn(&[u8]) -> [u8; 32],
+) -> Result<[u8; 32], MerkleError> {
+    if leaves.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(MerkleError::NotSorted);
+    }
+    if leaves.is_empty() {
+        return Ok(sha256(MERKLE_EMPTY_PREIMAGE));
+    }
+    let mut level: Vec<[u8; 32]> = leaves
+        .iter()
+        .map(|e| {
+            let mut pre = Vec::with_capacity(1 + e.len());
+            pre.push(0x00);
+            pre.extend_from_slice(e);
+            sha256(&pre)
+        })
+        .collect();
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [l, r] => {
+                    let mut pre = [0u8; 65];
+                    pre[0] = 0x01;
+                    pre[1..33].copy_from_slice(l);
+                    pre[33..].copy_from_slice(r);
+                    sha256(&pre)
+                }
+                [odd] => *odd,
+                _ => unreachable!("chunks(2) yields one or two"),
+            })
+            .collect();
+    }
+    Ok(level[0])
+}
+
+#[cfg(test)]
+#[path = "container_tests.rs"]
+mod tests;

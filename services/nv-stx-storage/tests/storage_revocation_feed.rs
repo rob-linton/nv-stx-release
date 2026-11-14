@@ -10,8 +10,14 @@
 //! - DENY: after the lb is re-admitted (a new key), its old decision is refused at HELLO with `ID_ADMISSION_REVOKED`.
 //!   The same decision was admitted before the re-admission, so the refusal is the feed's.
 //! - ALLOW: the new decision is admitted (Ready, a PING answered).
-//! - DENY: with the verifier gone and the feed older than `max_staleness_s`, a new session is refused with
-//!   `ID_REVOCATION_FEED_STALE`; PRESERVE: a session that was Ready before keeps answering.
+//! - WP-D3-17 L2b (operator ruling q122: a feed outage never stops the cluster; this half asserted
+//!   `ID_REVOCATION_FEED_STALE` before the ruling). With the verifier gone for several `max_staleness_s` periods:
+//!   ALLOW: a new session with the current, unrevoked decision is admitted, and the alert is raised (the readiness
+//!   reason `revocation_feed_stale` on `STATUS=` and a WARN in the log); DENY: the revocation applied before the
+//!   outage stays enforced (the old decision is still `ID_ADMISSION_REVOKED`); PRESERVE: a session that was Ready
+//!   before keeps answering.
+//! - RECOVERY: the verifier restarts on the same address with the same member key; the feed client reconnects on its
+//!   own and the alert clears from `STATUS=`, with no manual step; the current decision is still admitted.
 //!
 //! Time on both sides is the bed system clock: storage's `bed_system_clock` is the named stand-in for SEAM-06 trusted
 //! time (SEAM-13 §3.15a's bed-only exception).
@@ -608,24 +614,39 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
     .unwrap();
     let run_file = dir.join("verifier.run");
     let vlog = dir.join("verifier.log");
-    let mut verifier = Proc(Some(
-        Command::new(build_verifier())
-            .args(["serve", "--dir"])
-            .arg(dir.join("dev-root"))
-            .arg("--node")
-            .arg(host.node.to_text())
-            .args(["--listen", "127.0.0.1:0", "--associations"])
-            .arg(&assoc)
-            .arg("--run-file")
-            .arg(&run_file)
-            .args(["--heartbeat-ms", "200"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&vlog).unwrap())
-            .spawn()
-            .unwrap(),
-    ));
-    let run = read_run_file(&run_file, &mut verifier, &vlog);
+    let verifier_exe = build_verifier();
+    // `serve` on `listen`, its member key in the scratch dir (drawn at the first start, read at the L2b restart)
+    let spawn_verifier = |listen: &str| {
+        let _ = std::fs::remove_file(&run_file);
+        let mut p = Proc(Some(
+            Command::new(&verifier_exe)
+                .args(["serve", "--dir"])
+                .arg(dir.join("dev-root"))
+                .arg("--node")
+                .arg(host.node.to_text())
+                .args(["--listen", listen, "--associations"])
+                .arg(&assoc)
+                .arg("--run-file")
+                .arg(&run_file)
+                .arg("--member-key")
+                .arg(dir.join("member.key"))
+                .args(["--heartbeat-ms", "200"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&vlog)
+                        .unwrap(),
+                )
+                .spawn()
+                .unwrap(),
+        ));
+        let run = read_run_file(&run_file, &mut p, &vlog);
+        (p, run)
+    };
+    let (verifier, run) = spawn_verifier("127.0.0.1:0");
 
     // Provisioning from the verifier: the device decision, then storage's and the lb's service admissions, asked by
     // the card's agent identity.
@@ -736,23 +757,21 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
         tail(&slog)
     );
     let rpc = dir.join("run/storage/rpc.sock");
-    let stale = id::ID_REVOCATION_FEED_STALE.get();
     let revoked = id::ID_ADMISSION_REVOKED.get();
 
-    // PRESERVE: once the first snapshot is applied (a new session is refused as stale until then, rule 3), the lb's
-    // current decision is admitted, and that session stays Ready.
-    let first = hello_until(
-        &rpc,
-        &lb1,
-        &bundle_pem,
-        &signers,
-        |h| matches!(h, Hello::Refused(FAILED, c) if *c == stale),
-        "fresh feed",
-    );
-    let existing1 = match first {
+    // PRESERVE: the lb's current decision is admitted, and that session stays Ready (L2b: before the first apply too,
+    // since a never-read feed is stale, an alert and never a refusal); the first apply clears the alert from STATUS=
+    let existing1 = match hello(&rpc, &lb1, &bundle_pem, &signers) {
         Hello::Ready(i) => i,
-        Hello::Refused(s, c) => panic!("lb1 refused ({s}, {c}) on a fresh feed:\n{}", tail(&slog)),
+        Hello::Refused(s, c) => panic!("lb1 refused ({s}, {c}):\n{}", tail(&slog)),
     };
+    wait_status(
+        &notify,
+        |s| !s.contains(STALE_REASON),
+        WAIT,
+        "without the stale alert once the feed is read",
+        &slog,
+    );
 
     // Re-admission: a new key for the lb; the verifier's feed revokes every earlier (node, lb) decision.
     let lb2 = lb_of(
@@ -786,19 +805,105 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
     let Hello::Ready(existing2) = hello(&rpc, &lb2, &bundle_pem, &signers) else {
         panic!("the re-admitted lb must be admitted:\n{}", tail(&slog));
     };
-    // (the old decision's Ready session is (a2)'s: rule 2's GOAWAY on revoke is not in this slice)
+    // (the old decision's Ready session: storage's per-Dispatch check refuses its next Dispatch, L2b; this harness
+    // speaks no Dispatch, so that half is the acceptor's unit tests)
     drop(existing1);
 
-    // Stale: the verifier goes away; once the last applied message is older than max_staleness_s, rule 3 holds.
+    // Stale (L2b, q122): the verifier goes away for several max_staleness_s periods
+    drain(&notify);
+    let (addr, member_id) = (run.addr, run.member_id);
     drop(verifier);
-    std::thread::sleep(Duration::from_millis(MAX_STALENESS_S * 1000 + 1500));
-    // DENY: a new session, even with the current decision.
-    match hello(&rpc, &lb2, &bundle_pem, &signers) {
-        Hello::Refused(FAILED, c) if c == stale => {}
-        Hello::Refused(s, c) => panic!("expected ID_REVOCATION_FEED_STALE, got ({s}, {c})"),
-        Hello::Ready(_) => panic!("a new session on a stale feed must be refused"),
+    // the alert: STATUS= names the readiness reason once the feed is older than the threshold
+    wait_status(
+        &notify,
+        |s| s.contains(STALE_REASON),
+        Duration::from_secs(MAX_STALENESS_S + 5),
+        "with the stale alert",
+        &slog,
+    );
+    std::thread::sleep(Duration::from_millis(MAX_STALENESS_S * 1000 * 3));
+    // ALLOW: a new session with the current, unrevoked decision is admitted on the stale feed
+    let Hello::Ready(stale_session) = hello(&rpc, &lb2, &bundle_pem, &signers) else {
+        panic!(
+            "an unexpired, unrevoked decision must be admitted on a stale feed:\n{}",
+            tail(&slog)
+        );
+    };
+    stale_session.conn.ping(11);
+    // DENY: the revocation applied before the outage stays enforced while stale
+    match hello(&rpc, &lb1, &bundle_pem, &signers) {
+        Hello::Refused(FAILED, c) if c == revoked => {}
+        Hello::Refused(s, c) => panic!("expected ID_ADMISSION_REVOKED while stale, got ({s}, {c})"),
+        Hello::Ready(_) => {
+            panic!("a revocation already applied must stay enforced on a stale feed")
+        }
     }
     // PRESERVE: the session that was Ready before still answers.
     existing2.conn.ping(9);
     assert!(st.alive(), "storage is still serving");
+    // the WARN carries the same reason in the log (one per crossing, never per request)
+    let log = std::fs::read_to_string(&slog).unwrap_or_default();
+    assert!(
+        log.contains(STALE_REASON),
+        "the stale WARN names the readiness reason:\n{}",
+        tail(&slog)
+    );
+
+    // RECOVERY: the same verifier restarts on the same address with the same member key; the feed client reconnects on
+    // its own (within its retry interval) and the alert clears, with no manual step
+    let (_again, run2) = spawn_verifier(&addr.to_string());
+    assert_eq!((run2.addr, run2.member_id), (addr, member_id));
+    wait_status(
+        &notify,
+        |s| !s.contains(STALE_REASON),
+        WAIT,
+        "without the stale alert after the verifier restart",
+        &slog,
+    );
+    let Hello::Ready(after) = hello(&rpc, &lb2, &bundle_pem, &signers) else {
+        panic!(
+            "the current decision must be admitted after recovery:\n{}",
+            tail(&slog)
+        );
+    };
+    after.conn.ping(13);
+    assert!(st.alive(), "storage is still serving");
+}
+
+/// The readiness reason storage's `STATUS=` names while its feed is stale.
+const STALE_REASON: &str = "revocation_feed_stale";
+
+/// Reads the notify socket until it is empty (one 100 ms read timeout).
+fn drain(notify: &UnixDatagram) {
+    let mut buf = [0u8; 4096];
+    while notify.recv(&mut buf).is_ok() {}
+}
+
+/// Reads `STATUS=` lines from the notify socket until one satisfies `want`, within `within`.
+fn wait_status(
+    notify: &UnixDatagram,
+    want: impl Fn(&str) -> bool,
+    within: Duration,
+    what: &str,
+    slog: &Path,
+) {
+    let deadline = Instant::now() + within;
+    let mut buf = [0u8; 4096];
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        if let Ok(n) = notify.recv(&mut buf) {
+            for l in String::from_utf8_lossy(&buf[..n]).lines() {
+                if let Some(s) = l.strip_prefix("STATUS=") {
+                    if want(s) {
+                        return;
+                    }
+                    s.clone_into(&mut last);
+                }
+            }
+        }
+    }
+    panic!(
+        "no STATUS= {what} within {within:?}; last: {last}\n{}",
+        tail(slog)
+    );
 }
