@@ -266,46 +266,7 @@ async fn put_fed_held(
         assert!(ready.ec().is_none());
         assert_eq!(on(ready.receipts()), vec![[0x90; 16]; 3]);
     }
-    let sha = *ready.sha256();
-    let commit = CommitId::from_bytes([0x61; 16]).unwrap();
-    let verdict = ready
-        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
-        .unwrap();
-    let md = Mem::default();
-    publish(
-        &md,
-        &PublishRequest {
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
-            commit_id: commit,
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
-            receipts: ready.receipts(),
-            inline: ready.inline(),
-            etag: b"\"e\"".to_vec(),
-            committed_at_ns: 1,
-            placement_generation: 1,
-            chunks: &[],
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            retention: Default::default(),
-            ec: ready.ec(),
-            release: None,
-        },
-    )
-    .await
-    .unwrap();
+    let md = publish_ready(&ctx, &req, &ready).await;
     // the published rows: a stripe's descriptor verbatim and six member entries, or none of either
     let descriptors = md.rows_of::<StripeDescriptorBody>();
     let entries = md.rows_of::<RecordDirectoryEntry>();
@@ -335,6 +296,53 @@ async fn put_fed_held(
         );
     }
     (md, req)
+}
+
+/// [`publish`] of the finished PUT `ready` of `req` into a fresh [`Mem`] (fixed event IDs: one publication per `Mem`).
+async fn publish_ready(
+    ctx: &nv_stx_types::context::RequestContext,
+    req: &PutRequest,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+) -> Mem {
+    let sha = *ready.sha256();
+    let commit = CommitId::from_bytes([0x61; 16]).unwrap();
+    let verdict = ready.verdict(commit, [0x5A; 16], req.len, &sha).unwrap();
+    let md = Mem::default();
+    publish(
+        &md,
+        &PublishRequest {
+            tso_ordered: false,
+            ctx,
+            put: req,
+            verdict: &verdict,
+            commit_id: commit,
+            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            receipts: ready.receipts(),
+            inline: ready.inline(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: 1,
+            placement_generation: 1,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            writer: None,
+            quota: None,
+            retention: Default::default(),
+            ec: ready.ec(),
+            release: None,
+        },
+    )
+    .await
+    .unwrap();
+    md
 }
 
 /// A GET engine over `md`'s rows and `bed`'s drives, with the test coder injected (as `ExecHost` injects the host's).
@@ -1282,4 +1290,271 @@ async fn q79_a_held_4_2_put_keeps_its_parity_and_reads_with_two_data_pools_lost(
     }
     let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 2])).await;
     refused("[0, 1, 2]", &got, e);
+}
+
+// ---- SEAM-05 INV-IO-40: an erasure-coded PUT is never written plain for want of gather budget ---------------------
+
+/// 1 MiB and 12345 bytes: one 4+2 stripe of four records of `ceil(SMALL / 4)` bytes, small enough to run many at once.
+const SMALL: usize = (1 << 20) + 12345;
+
+/// The gather budget one 4+2 PUT of `SMALL` bytes takes from a budget that serves both its halves: its batch beyond its
+/// first record (3 records, at `begin`) and its 2 parity buffers (at `set_ec`), or all 5 at `set_ec`.
+const SMALL_STRIPE_BUDGET: u64 = 5 * SMALL.div_ceil(4) as u64;
+
+/// `SMALL` bytes of [`body_of`], each byte offset by `tag`, so concurrent PUTs store different bodies.
+fn small_body(tag: u8) -> Vec<u8> {
+    body_of(SMALL).into_iter().map(|b| b ^ tag).collect()
+}
+
+/// A 4+2 session for a PUT of `req` on `bed` (home pool 0) against `budget`, before its EC plan.
+fn ec_session<'b>(
+    bed: &'b Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    req: &PutRequest,
+    budget: &'static nv_stx_object_io::pipeline::put::GatherBudget,
+) -> PutSession<'b, DriveSet<XfsStore>> {
+    let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
+    let limits = ec_limits(req.len, 4, &EngineLimits::DEFAULT).unwrap();
+    PutSession::begin_with(
+        ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+        budget,
+    )
+    .unwrap()
+}
+
+/// The storage EC plan under `ec_layout = "4+2"` with the test coder, member `i` on pool `i`.
+fn ec_plan_of<'b>(
+    bed: &'b Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+) -> nv_stx_object_io::pipeline::ec::EcPlan<'b> {
+    let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
+    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
+        .unwrap()
+        .unwrap();
+    crate::exec::ec::plan(&setup, &*bed.set, &scopes, 0, 1).unwrap()
+}
+
+/// Feeds `body` in 1 MiB windows and finishes the session.
+async fn feed(
+    mut s: PutSession<'_, DriveSet<XfsStore>>,
+    body: &[u8],
+    tag: u8,
+) -> nv_stx_object_io::pipeline::put::PutReady {
+    let mut ids = EcIds(Ids(tag, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut ids).await.unwrap();
+    }
+    s.finish().unwrap()
+}
+
+/// A coded PUT's oracle, from its own receipts and rows: its 4 data records on pools 0..4 and its 2 parity records on
+/// pools 4 and 5 (one record per pool), and a 4+2 descriptor of the provisional scheme over the whole body.
+fn assert_coded(ready: &nv_stx_object_io::pipeline::put::PutReady, len: usize, what: &str) {
+    let on = |rs: &[DurabilityReceipt]| -> Vec<DriveId> {
+        rs.iter().map(|r| r.locator.pool_id).collect()
+    };
+    assert_eq!(
+        on(ready.receipts()),
+        (0..4u8).map(|i| [0x90 + i; 16]).collect::<Vec<_>>(),
+        "{what}: the data records"
+    );
+    let rows = ready
+        .ec()
+        .unwrap_or_else(|| panic!("{what}: acknowledged without its stripe"));
+    assert_eq!(on(rows.parity()), vec![[0x94; 16], [0x95; 16]], "{what}");
+    let d = decode_stripe_descriptor(rows.descriptor()).unwrap();
+    assert_eq!(
+        (d.coding_scheme, d.k, d.m, d.members.len()),
+        (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2, 6),
+        "{what}"
+    );
+    assert_eq!(d.stripe_data_length, len as u64, "{what}");
+}
+
+/// SEAM-05 INV-IO-40 (XO and SEAM-05 owner ruling). DENY: a 4+2 PUT whose stripe finds no gather budget (a budget of 0
+/// bytes) waits its bounded time and is refused `IO_ADMISSION_REJECTED`, which renders S3 `503 SlowDown` and which the
+/// storage PUT route answers FAILED with that code; it is never written plain. Nothing is on any pool by CP-014's own
+/// scan, and the session writes and finishes nothing more, so no head or version can be published. PRESERVE: any other
+/// refusal of the plan is still the route's `ERR_INTERNAL`. Falsification: the old `EcPlain::NoBudget` fallback answers
+/// `Ok(false)` and the body lands plain on pool 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ec_a_put_without_gather_budget_waits_bounded_then_is_refused_slowdown_never_plain() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    use nv_stx_object_io::pipeline::put::{EC_BUDGET_WAIT, GatherBudget};
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let bed = bed("ec-no-budget");
+    let ctx = ctx();
+    let body = small_body(0);
+    let req = put_req(SMALL as u64, b"ec-no-budget");
+    let mut s = ec_session(&bed, &ctx, &req, &EMPTY);
+    let at = std::time::Instant::now();
+    let bound = ctx
+        .deadline()
+        .remaining(at)
+        .map_or(Duration::ZERO, |r| r.min(EC_BUDGET_WAIT));
+    assert!(
+        bound >= Duration::from_millis(500),
+        "harness: the context leaves the wait room to run ({bound:?})"
+    );
+    let e = tokio::task::block_in_place(|| s.set_ec(&ctx, ec_plan_of(&bed, &ctx)))
+        .expect_err("no gather budget: refused, never written plain");
+    let waited = at.elapsed();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_ADMISSION_REJECTED);
+    assert!(
+        waited + Duration::from_millis(50) >= bound,
+        "it waited for budget ({waited:?} of {bound:?})"
+    );
+    assert!(
+        waited < EC_BUDGET_WAIT + Duration::from_secs(1),
+        "the wait is bounded ({waited:?})"
+    );
+    let s3 = to_s3(&e, S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("SlowDown", 503));
+    let f = crate::exec::route_put::ec_refusal(&e);
+    assert_eq!(
+        (f.status, f.error.code()),
+        (
+            nv_stx_rpc::status::RpcStatus::Failed,
+            nv_stx_errors::io::IO_ADMISSION_REJECTED
+        )
+    );
+    let other = crate::exec::route_put::ec_refusal(&NvStxError::builder(err::ERR_INTERNAL).build());
+    assert_eq!(
+        other.error.code(),
+        err::ERR_INTERNAL,
+        "PRESERVE: a host bug"
+    );
+    // the refused session takes no byte and publishes nothing
+    assert!(!s.erasure_coded());
+    let mut ids = EcIds(Ids(0x30, 0));
+    assert!(s.write(&body[..1 << 20], &mut ids).await.is_err());
+    assert!(s.finish().is_err(), "no PutReady, so no head or version");
+    for (i, p) in on_pools(&bed).await.iter().enumerate() {
+        assert!(
+            p.is_empty(),
+            "pool {i} holds {} records of a refused PUT",
+            p.len()
+        );
+    }
+}
+
+/// SEAM-05 INV-IO-40. ALLOW: with exactly one stripe's gather budget, a 4+2 PUT is coded (four data and two parity
+/// records, one per pool, by CP-014's own scan; one StripeDescriptor row published) and reads back exact, whole and with
+/// two pools lost; its session returns the budget, so a second PUT against the same budget is coded too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ec_a_put_with_gather_budget_is_coded_and_reads_back() {
+    use nv_stx_object_io::pipeline::put::GatherBudget;
+    static ONE: GatherBudget = GatherBudget::new(SMALL_STRIPE_BUDGET);
+    let bed = bed("ec-budget");
+    let ctx = ctx();
+    for (n, key) in [&b"ec-budget-1"[..], &b"ec-budget-2"[..]]
+        .into_iter()
+        .enumerate()
+    {
+        let tag = 0x31 + u8::try_from(n).unwrap();
+        let body = small_body(tag);
+        let req = put_req(SMALL as u64, key);
+        let mut s = ec_session(&bed, &ctx, &req, &ONE);
+        assert!(tokio::task::block_in_place(|| s.set_ec(&ctx, ec_plan_of(&bed, &ctx))).unwrap());
+        let ready = feed(s, &body, tag).await;
+        assert_coded(&ready, SMALL, "the PUT with budget");
+        for (i, p) in on_pools(&bed).await.iter().enumerate() {
+            assert_eq!(p.len(), n + 1, "pool {i}: one record per coded PUT");
+        }
+        let md = publish_ready(&ctx, &req, &ready).await;
+        assert_eq!(md.rows_of::<StripeDescriptorBody>().len(), 1);
+        let engine = engine(&bed, md);
+        reads_back(&bed, &engine, &req, &body, "the coded PUT").await;
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 4])).await;
+        assert!(e.is_none() && got == body, "two pools lost: {e:?}");
+    }
+}
+
+/// SEAM-05 INV-IO-40 under load. 24 concurrent 4+2 PUTs, each on its own session thread as storage runs them, against a
+/// budget of one stripe (24 times over-subscribed; the product's 384 MiB budget is over-subscribed the same way by
+/// 64 concurrent 16 MiB PUTs, the counted A/B run that wrote 21.7 % of its bodies plain). All take their plan at once
+/// (a barrier after `begin`). Every PUT is coded or refused `IO_ADMISSION_REJECTED`, none is plain: by CP-014's own scan
+/// every pool holds exactly one record per acknowledged PUT, the acknowledged PUTs' member `i` on pool `i`, and each
+/// publishes one StripeDescriptor row and reads back exact. The wait works: only one stripe fits the budget at a time,
+/// so every acknowledgement after the first came out of the wait, and there are several.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ec_concurrent_puts_beyond_the_gather_budget_are_coded_or_refused_never_plain() {
+    use nv_stx_object_io::pipeline::put::GatherBudget;
+    static ONE: GatherBudget = GatherBudget::new(SMALL_STRIPE_BUDGET);
+    const PUTS: u8 = 24;
+    let bed = bed("ec-budget-load");
+    let barrier = std::sync::Barrier::new(usize::from(PUTS));
+    let outcomes: Vec<_> = tokio::task::block_in_place(|| {
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..PUTS)
+                .map(|i| {
+                    let (bed, barrier) = (&bed, &barrier);
+                    sc.spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let ctx = ctx();
+                        let tag = 0x40 + i;
+                        let key = format!("ec-load-{i}");
+                        let req = put_req(SMALL as u64, key.as_bytes());
+                        let body = small_body(tag);
+                        let mut s = ec_session(bed, &ctx, &req, &ONE);
+                        barrier.wait();
+                        match s.set_ec(&ctx, ec_plan_of(bed, &ctx)) {
+                            Ok(true) => {
+                                let ready = rt.block_on(feed(s, &body, tag));
+                                Ok((ctx, req, body, ready))
+                            }
+                            Ok(false) => panic!("PUT {i} was written plain under the EC layout"),
+                            Err(e) => {
+                                assert!(s.finish().is_err(), "a refused session finishes nothing");
+                                Err(e.code())
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    });
+    let mut acked = Vec::new();
+    for o in outcomes {
+        match o {
+            Ok(a) => acked.push(a),
+            Err(code) => assert_eq!(code, nv_stx_errors::io::IO_ADMISSION_REJECTED),
+        }
+    }
+    assert!(
+        acked.len() >= 2,
+        "PUTs that waited for budget were acknowledged ({} of {PUTS})",
+        acked.len()
+    );
+    let pools = on_pools(&bed).await;
+    for (i, p) in pools.iter().enumerate() {
+        assert_eq!(
+            p.len(),
+            acked.len(),
+            "pool {i}: one record per acknowledged PUT, nothing plain"
+        );
+    }
+    for (ctx, req, body, ready) in &acked {
+        assert_coded(ready, SMALL, "an acknowledged PUT");
+        let members: Vec<RecordId> = ready
+            .receipts()
+            .iter()
+            .chain(ready.ec().unwrap().parity())
+            .map(|r| r.record_id)
+            .collect();
+        kept(&pools, &members, "an acknowledged PUT");
+        let md = publish_ready(ctx, req, ready).await;
+        assert_eq!(md.rows_of::<StripeDescriptorBody>().len(), 1);
+        reads_back(&bed, &engine(&bed, md), req, body, "an acknowledged PUT").await;
+    }
 }
