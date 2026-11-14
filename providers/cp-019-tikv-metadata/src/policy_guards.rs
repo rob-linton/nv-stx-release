@@ -163,6 +163,10 @@ impl Deferred {
     }
 
     /// A lock request with a first key was sent (its keys included these).
+    ///
+    /// (key-on L2) Any non-empty `ahead_keys` call marks it, so a caller that lock_aheads an unrelated key before
+    /// declaring its guard falls back to declare-time checking: correct, but its guard keys are then locked after that
+    /// request, losing the before-the-outbox-head order. The publication always declares before its one lock request.
     pub(crate) fn mark_taken(&mut self) {
         self.taken = true;
     }

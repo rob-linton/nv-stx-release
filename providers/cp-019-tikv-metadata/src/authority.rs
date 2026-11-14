@@ -2761,6 +2761,34 @@ fn ahead_order(
 struct LockedGuardReads<'t, 'a> {
     txn: &'t mut TikvTxn<'a>,
     header: Vec<u8>,
+    /// (key-on L1) `apply`'s check of a set declared before the lock request: every key it reads was locked by that
+    /// request, so a key not held is refused ([`held_answer`]) and nothing is ever locked after the outbox head.
+    held_only: bool,
+}
+
+/// (key-on L1) The answer of a [`LockedGuardReads`] point read from the keys this transaction holds: `Some` with the
+/// value its locking read returned for a held key; `None` for a key not held when `held_only` is off (the caller then
+/// locks it, the declare-time path).
+///
+/// # Errors
+/// `ERR_INTERNAL` for a key not held when `held_only` is on: `apply`'s check read a key its lock request did not lock.
+fn held_answer(
+    locked: &std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+    key: &[u8],
+    held_only: bool,
+) -> Result<Option<Option<Vec<u8>>>, MdError> {
+    if let Some(held) = locked.get(key) {
+        return Ok(Some(held.clone()));
+    }
+    if held_only {
+        // SEAM-03 OD-MD-06: never a lock after the outbox head; the guard keys were all in the lock request
+        tracing::error!(
+            code = "ERR_INTERNAL",
+            "cp-019: a PolicyGuards read at apply was not in the lock request; refused, nothing committed"
+        );
+        return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+    }
+    Ok(None)
 }
 
 /// (S3.5 key-on item 7) The namespace `Guard::PolicyGuards` keys are built under, and the key prefix
@@ -2800,6 +2828,9 @@ fn admit_guard_key(header: &[u8], gate: &ScopeGate, key: &[u8]) -> Result<(), Md
 impl PolicySnapshot for LockedGuardReads<'_, '_> {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         admit_guard_key(&self.header, &self.txn.gate, &key)?;
+        if let Some(held) = held_answer(&self.txn.locked, &key, self.held_only)? {
+            return Ok(held);
+        }
         self.txn.read_raw(key, true).await
     }
 
@@ -3143,7 +3174,8 @@ impl TikvTxn<'_> {
         }
         // SEAM-14 INV-AUZ-28: (key-on M2) a PolicyGuards declared before the lock request is checked here, before the
         // commit request, from the values that request (or the batch above) locked: every key the check reads is held,
-        // so `LockedGuardReads` answers from `locked` with no request. A refusal returns before the commit, effect
+        // so `LockedGuardReads` answers from `locked` with no request (`held_only`: a key not held is refused, never
+        // locked after the outbox head; key-on L1). A refusal returns before the commit, effect
         // none (the caller's abort rolls the locks back), never MD_AMBIGUOUS_COMMIT
         let pending = self.policy.take_sets();
         if !pending.is_empty() {
@@ -3153,6 +3185,7 @@ impl TikvTxn<'_> {
                     &mut LockedGuardReads {
                         txn: self,
                         header: header.clone(),
+                        held_only: true,
                     },
                     &ns,
                     &set,
@@ -3552,7 +3585,11 @@ impl GuardedTxn for TikvTxn<'_> {
                 // SEAM-14 INV-AUZ-28: the decision's guard records are read locked in this transaction, so a revoke
                 // committed before a read refuses and one racing it conflicts
                 crate::lb_adapter::policy_guards::check_policy_guards(
-                    &mut LockedGuardReads { txn: self, header },
+                    &mut LockedGuardReads {
+                        txn: self,
+                        header,
+                        held_only: false,
+                    },
                     &ns,
                     &set,
                     expected_digest,

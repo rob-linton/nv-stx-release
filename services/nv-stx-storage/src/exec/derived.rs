@@ -400,9 +400,10 @@ fn owner_denied(index: usize) -> PublishFailure {
 /// current source, `s3:GetObjectVersion` for any other. Also returns the sources' greatest hop count.
 ///
 /// # Errors
-/// `EXT_LINEAGE_DENIED`: no selection or one that does not decode, a source with no snapshot (the owner is no active
-/// member, or the bucket is not the namespace's active one), a bucket that ever held a folder, a source version that is
-/// gone, or any deny. Retried, nothing published: a selected provider not admitted, or an evaluator that gives no
+/// `EXT_LINEAGE_DENIED`: an owner whose membership is not from a stored PrincipalMirror row
+/// ([`OwnerReadFacts::owner_mirror_stored`]), no selection or one that does not decode, a source with no snapshot (the
+/// owner is no active member, or the bucket is not the namespace's active one), a bucket that ever held a folder, a
+/// source version that is gone, or any deny. Retried, nothing published: a selected provider not admitted, or an evaluator that gives no
 /// decision (`AUZ_EVALUATOR_UNAVAILABLE`).
 pub(crate) fn owner_may_read(
     owner: PrincipalId,
@@ -413,6 +414,16 @@ pub(crate) fn owner_may_read(
     if read.facts.sources.len() != sources.len() {
         tracing::error!("exec: the owner read answered another number of sources; refused");
         return Err(refused(err::ERR_INTERNAL));
+    }
+    // SEAM-14 INV-AUZ-28: (S3.5 key-on item (a)) the owner's PrincipalMirror guard is re-read locked at the commit, so
+    // a membership from a stand-in (no stored row) could never commit; refused for good here, before any evaluator
+    if !read.facts.owner_mirror_stored {
+        tracing::warn!(
+            code = "EXT_LINEAGE_DENIED",
+            "exec: a derived output's binding owner has no stored PrincipalMirror row in the namespace; refused, \
+             nothing published"
+        );
+        return Err(refused(ext::EXT_LINEAGE_DENIED));
     }
     let choice = choose_evaluator(read.facts.authz_selection.as_ref().map(|s| s.to_cbe_vec()).as_deref())
         .map_err(|_| {

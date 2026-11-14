@@ -550,6 +550,7 @@ fn read_facts(
 ) -> OwnerReadFacts {
     OwnerReadFacts {
         authz_selection: Some(selection),
+        owner_mirror_stored: true,
         sources: sources
             .iter()
             .map(|(b, _, _)| OwnerSourceFacts {
@@ -823,19 +824,40 @@ fn admitting(evaluator: Arc<Counting>) -> AuthzProviders {
 /// not the namespace check's: `EXT_LINEAGE_DENIED` from `lineage_of`, which `publish` runs before the pool is first
 /// touched, so no derived version and no `0x17` row exist; the refusal is logged with the source's index and the code
 /// only, never the key or bucket. ALLOW: the same owner's source `photos/1.jpg` gives a record; and with no CP-018
-/// admitted the same namespace is retried (fail closed, never owner-only), with nothing built.
+/// admitted the same namespace is retried (fail closed, never owner-only), with nothing built. S3.5 key-on item (a):
+/// the owner's membership is its stored PrincipalMirror row (allow); from the fixture's stand-in only, the same source
+/// is refused `EXT_LINEAGE_DENIED` before any evaluator (deny).
 #[cfg(feature = "provider-cp-018")]
 #[test]
 fn s35_deny_a_source_the_owner_may_not_read_and_allow_one_it_may() {
     use crate::meta_serve::search_cp018_tests as fx;
+    use nv_stx_metadata::authority::NamespaceKey as _;
     let rt = fx::runtime();
-    let store = fx::store();
     let guards = fx::fixture();
     let scope = fx::scope();
     let reader = fx::p(fx::READER);
+    // S3.5 key-on item (a): the owner's stored PrincipalMirror row (the fixture's stand-in generation), which the
+    // publication's PrincipalMirror guard re-reads; the bare fixture store holds a stand-in only
+    let mut store = fx::store();
+    let mirror_key = nv_stx_metadata::authority::PrincipalMirrorKey { principal: reader }
+        .encode_in(&scope)
+        .unwrap();
+    let mirror = nv_stx_metadata::records::principal_mirror::PrincipalMirror::new(
+        &reader,
+        4,
+        PrincipalKind::LocalUser,
+        nv_stx_types::principal::PrincipalHome::Tenant(scope.tenant),
+        true,
+    );
+    let mirror_value =
+        nv_stx_cp_019_tikv_metadata::record_value::encode_owned(&scope, &mirror_key, &mirror)
+            .unwrap();
+    store.insert(mirror_key, mirror_value);
     let admitted = crate::meta_serve::cp018_providers(fx::release());
     let generation = [0x77; 16];
-    let decide = |key: &'static [u8], admitted: Option<&AuthzProviders>| {
+    let decide_in = |store: &nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+                     key: &'static [u8],
+                     admitted: Option<&AuthzProviders>| {
         let sources = [(fx::bucket_id(), key, generation)];
         let asked = [OwnerSource {
             bucket: fx::bucket_id(),
@@ -843,12 +865,13 @@ fn s35_deny_a_source_the_owner_may_not_read_and_allow_one_it_may() {
             generation: InternalGenerationId::from_bytes(generation).unwrap(),
         }];
         let facts = rt
-            .block_on(read_owner_sources(&store, &guards, &scope, &reader, &asked))
+            .block_on(read_owner_sources(store, &guards, &scope, &reader, &asked))
             .unwrap();
         assert!(facts.sources[0].snapshot.is_some(), "a real snapshot");
         assert!(facts.sources[0].current);
         assert_eq!(facts.sources[0].hop, Some(0));
-        captured_log(|| {
+        let stored = facts.owner_mirror_stored;
+        let (got, log) = captured_log(|| {
             lineage_of(
                 Some(&LineageBinding::dev_gate(ext().release_digest, 1, reader)),
                 &scope,
@@ -862,8 +885,23 @@ fn s35_deny_a_source_the_owner_may_not_read_and_allow_one_it_may() {
                 ext().release_digest,
                 &mut OsEntropy::new(),
             )
-        })
+        });
+        (stored, got, log)
     };
+    let decide = |key: &'static [u8], admitted: Option<&AuthzProviders>| {
+        let (stored, got, log) = decide_in(&store, key, admitted);
+        assert!(stored, "the owner's membership is its stored mirror row");
+        (got, log)
+    };
+    // S3.5 key-on item (a) DENY: the same owner and source with a stand-in membership only (no stored mirror row) is
+    // refused for good before any evaluator, never left to fail the commit's PrincipalMirror re-read
+    let (stored, standin, log) = decide_in(&fx::store(), b"photos/1.jpg", Some(&admitted));
+    assert!(!stored, "the bare fixture store holds no mirror row");
+    assert_eq!(
+        standin,
+        Err(PublishFailure::Refused(ext::EXT_LINEAGE_DENIED))
+    );
+    assert!(log.contains("no stored PrincipalMirror row"), "{log}");
     let (denied, log) = decide(b"secret/1", Some(&admitted));
     assert_eq!(
         denied,
@@ -937,6 +975,10 @@ fn s35_the_owner_read_is_decided_per_source_and_fails_closed() {
     assert_eq!(run(&f, &ev), denied);
     let mut f = read_facts(&src, selected.clone(), owner(), 0);
     f.authz_selection = None;
+    assert_eq!(run(&f, &ev), denied);
+    // S3.5 key-on item (a): the owner's membership from a stand-in, no stored PrincipalMirror row
+    let mut f = read_facts(&src, selected.clone(), owner(), 0);
+    f.owner_mirror_stored = false;
     assert_eq!(run(&f, &ev), denied);
     assert_eq!(ev.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -1167,8 +1209,9 @@ fn s35_owner_guards_refuse_a_missing_snapshot_and_a_split_generation() {
     );
 }
 
-/// Key-on L1 (nv-stx5's #2342 owner read): a pair of a kind the publication cannot re-check (a folder, a credential)
-/// refuses the whole set `ERR_FEATURE_DISABLED`; it is never dropped. The same facts without it are carried (allow).
+/// Key-on L1 (nv-stx5's #2342 owner read): a pair of a kind the publication cannot re-check (a folder, a credential,
+/// and each administrative kind: `SystemMirror`, `Principal`, `Tenant`, `System`; #2369 LOW) refuses the whole set
+/// `ERR_FEATURE_DISABLED`; it is never dropped. The same facts without it are carried (allow).
 #[test]
 fn s35_owner_guards_refuse_a_kind_the_commit_cannot_recheck() {
     let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
@@ -1181,6 +1224,13 @@ fn s35_owner_guards_refuse_a_kind_the_commit_cannot_recheck() {
         PolicyGuardKey::Credential {
             credential: nv_stx_types::id::CredentialId::from_bytes([0x7C; 16]).unwrap(),
         },
+        // the administrative kinds (nv-stx5's #2369 LOW)
+        PolicyGuardKey::SystemMirror,
+        PolicyGuardKey::Principal {
+            principal: tid(0x0D),
+        },
+        PolicyGuardKey::Tenant { tenant: tid(0x1E) },
+        PolicyGuardKey::System,
     ];
     for extra in uncarried {
         let mut facts = allowing(&src);

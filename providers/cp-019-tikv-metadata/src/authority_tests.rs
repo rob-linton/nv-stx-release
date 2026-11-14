@@ -1881,3 +1881,56 @@ fn locked_guard_reads_admit_only_this_namespaces_policy_stripe_point_reads() {
     }
     assert!(ns0.starts_with(&header), "the prefix is the builder's");
 }
+
+/// (S3.5 key-on L1, nv-stx5's #2360 owner read) `apply`'s PolicyGuards check (`held_only`) answers only from the keys
+/// its lock request locked: a held key, present or absent, is answered with the value locked (allow); a key not held is
+/// `ERR_INTERNAL` before any store call, never a lock after the outbox head (deny). The declare-time path (`held_only`
+/// off) answers a held key the same and leaves a key not held to its locking read.
+#[test]
+fn apply_time_guard_reads_answer_only_held_keys() {
+    use nv_stx_metadata::authority::{PolicyStripeKey, PrincipalMirrorKey, StripeScope};
+    let s = scope(1, 2);
+    let ns0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    let owner = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    let unheld = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0x10; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    let locked: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> = [
+        (ns0.clone(), Some(b"stripe0".to_vec())),
+        (owner.clone(), None),
+    ]
+    .into_iter()
+    .collect();
+    for held_only in [true, false] {
+        assert_eq!(
+            held_answer(&locked, &ns0, held_only).map_err(|e| e.code()),
+            Ok(Some(Some(b"stripe0".to_vec())))
+        );
+        assert_eq!(
+            held_answer(&locked, &owner, held_only).map_err(|e| e.code()),
+            Ok(Some(None)),
+            "a held absent key answers absent"
+        );
+    }
+    assert_eq!(
+        held_answer(&locked, &unheld, true).map_err(|e| e.code()),
+        Err(err::ERR_INTERNAL),
+        "apply never locks a key its lock request did not"
+    );
+    assert_eq!(
+        held_answer(&locked, &unheld, false).map_err(|e| e.code()),
+        Ok(None),
+        "the declare-time path locks it"
+    );
+}

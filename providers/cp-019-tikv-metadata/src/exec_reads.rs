@@ -841,6 +841,10 @@ pub struct OwnerReadFacts {
     /// The namespace's persisted authorization selection (its stand-in's); `None` when none is held (refused).
     pub authz_selection:
         Option<nv_stx_types::profile::Selection<nv_stx_types::profile::ProviderRef>>,
+    /// (S3.5 key-on item (a)) The owner's facts were read from its stored PrincipalMirror `0x05` row in this snapshot;
+    /// `false` when they came from a [`GuardStandIns`] stand-in (no stored row: the publication's `PrincipalMirror`
+    /// guard has nothing to re-read) or the stored row failed its checks.
+    pub owner_mirror_stored: bool,
     /// One per asked source, in order.
     pub sources: Vec<OwnerSourceFacts>,
 }
@@ -877,11 +881,11 @@ pub async fn read_owner_sources<S: PolicyStateStore, G: GuardStandIns>(
     .await?;
     // SEAM-14 INV-AUZ-13: the owner acts in the namespace only as an Active member of it, homed in its tenant; a mirror
     // row that fails its checks is no membership (as the broker's search admission reads it)
-    let facts = match super::stored_facts(&mut *snap, scope, owner).await {
-        Ok(Some(f)) => Some(f),
-        Ok(None) => stand_ins.principal_facts(scope, owner),
+    let (facts, owner_mirror_stored) = match super::stored_facts(&mut *snap, scope, owner).await {
+        Ok(Some(f)) => (Some(f), true),
+        Ok(None) => (stand_ins.principal_facts(scope, owner), false),
         Err(e) if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH => {
-            None
+            (None, false)
         }
         Err(e) => return Err(e),
     };
@@ -928,6 +932,7 @@ pub async fn read_owner_sources<S: PolicyStateStore, G: GuardStandIns>(
     }
     Ok(OwnerReadFacts {
         authz_selection,
+        owner_mirror_stored,
         sources: out,
     })
 }
