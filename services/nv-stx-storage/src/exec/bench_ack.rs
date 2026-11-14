@@ -2514,6 +2514,24 @@ pub(crate) fn publish_settled_with(
     settle_with(publisher, rt, job, budget, pause).map(|_| ())
 }
 
+/// S6.23 restart replay: [`publish_settled`] for the start's replay, except that a writer lock's refusal over an absent
+/// marker (the job dropped, nothing written) answers the lock's code as an error. The replay then counts the answered
+/// PUT as left unpublished, never as published, so its segments stay off the replay floor and every later start
+/// replays it, as the alarm says (`super::bench_replay`'s publish step).
+///
+/// # Errors
+/// As [`publish_settled`]; the writer lock's code ([`writer_lock_refusal`]) for a refusal over an absent marker.
+pub(crate) fn publish_replayed(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+) -> Result<(), NvStxError> {
+    match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
+        Settled::Committed | Settled::Superseded => Ok(()),
+        Settled::LockRefused(code) => Err(NvStxError::builder(code).build()),
+    }
+}
+
 /// How [`settle_with`] settled a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settled {
@@ -2530,7 +2548,7 @@ enum Settled {
 /// S6.25 slice 1 (note 1): whether `e` is a refusal of the publication's `Guard::NoWriterLock` (SEAM-06 §3.9 rows 9-13,
 /// `WriterLock::publish_refusal`'s codes). `LK_LOCK_HELD` and `LK_LOCK_ORPHANED` are `backoff`, so without this an
 /// answered PUT under a lock would be retried without end ([`transient`]).
-fn writer_lock_refusal(e: &NvStxError) -> bool {
+pub(crate) fn writer_lock_refusal(e: &NvStxError) -> bool {
     use nv_stx_errors::lk;
     let c = e.code();
     c == lk::LK_LOCK_HELD
