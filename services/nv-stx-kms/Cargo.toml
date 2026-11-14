@@ -81,6 +81,12 @@ required-features = ["dev-admission-signers"]
 name = "kms_admin_scc"
 required-features = ["dev-admission-signers"]
 
+# WP-M0-20 task 4c slice 2b: test tooling, a running development serve with pool DEKs for nv-stx-storage's
+# `provider-cp-011` end-to-end test (which builds it nested); never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "kms_pool_bed"
+required-features = ["dev-admission-signers"]
+
 [lints]
 workspace = true
 

@@ -67,6 +67,7 @@
 //! part of this widening.
 
 pub mod exact;
+pub mod settings;
 
 use exact::{
     Bound, ExactDecimal, MAX_NUMERIC_TOKEN_CHARS, NumberKind, NumericConstraint, NumericSpec, Step,

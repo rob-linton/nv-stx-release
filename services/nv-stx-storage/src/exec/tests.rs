@@ -4847,6 +4847,172 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// S4.23 slice 1c, the product path: a bucket whose records bind a `put.admit` gate of this release runs the PUT's
+    /// gate on the worker of that binding, launched with its stored settings (never the fixed dev key and `{}`); two
+    /// active gates of the release refuse the PUT, with no launch.
+    #[cfg(feature = "dev-worker")]
+    mod bound_binding {
+        use super::*;
+        use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+        use crate::exec::put_admit::admit;
+        use nv_stx_extension::supervisor::{
+            BindingConfigOffer, LiveWorker, SupervisedGate, WorkerKey, WorkerLauncher,
+        };
+        use nv_stx_metadata::authority::{
+            MetadataScope, PluginBindingKey, Record, RecordKey, ScopePurpose,
+        };
+        use nv_stx_metadata::records::plugin_binding::{
+            BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+        };
+        use nv_stx_types::id::BindingId;
+
+        const D: [u8; 32] = [0xD1; 32];
+
+        struct W;
+        impl LiveWorker for W {
+            fn digest(&self) -> [u8; 32] {
+                D
+            }
+            fn pid(&self) -> i32 {
+                9
+            }
+            fn gate(
+                &mut self,
+                _: HookId,
+                _: MetadataView<'_>,
+                _: Duration,
+            ) -> Result<GateOutcome, ExtError> {
+                Ok(GateOutcome::Continue)
+            }
+            fn kill(&mut self) {}
+        }
+        type Launches = Arc<Mutex<Vec<(WorkerKey, Vec<u8>)>>>;
+        struct L(Launches);
+        impl WorkerLauncher for L {
+            fn launch(
+                &self,
+                key: &WorkerKey,
+                config: &BindingConfigOffer,
+            ) -> Result<Box<dyn LiveWorker>, ExtError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*key, config.settings_json.clone()));
+                Ok(Box::new(W))
+            }
+        }
+
+        /// The PUT's bucket with a binding-set head row and one active `put.admit` gate of release `D` per `ids`, each
+        /// with `settings`.
+        fn bound(ids: &[u8], settings: &[u8]) -> Mem {
+            let ctx = put_ctx();
+            let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+            let mem = Mem::default();
+            let mut head = Vec::new();
+            BindingSetHead {
+                binding_set_generation: 1,
+            }
+            .encode_body(&mut head)
+            .unwrap();
+            let bucket = tid(BUCKET);
+            mem.rows.lock().unwrap().insert(
+                PluginBindingKey::head(bucket).encode(&scope).unwrap(),
+                (1, head),
+            );
+            for id in ids {
+                let b = PluginBinding {
+                    binding_id: vec![*id; 16],
+                    generation: 1,
+                    bucket_id: raw(BUCKET).to_vec(),
+                    installation_id: vec![0x55; 16],
+                    installation_generation: 1,
+                    release_digest: D.to_vec(),
+                    schema_digest: vec![0xCD; 32],
+                    desired_state: DesiredState::Enabled as i32,
+                    disable_mode: 0,
+                    effective_state: EffectiveState::Active as i32,
+                    reason: 0,
+                    subscriptions: vec![Subscription {
+                        hook: 1,
+                        mode: HookMode::Sync as i32,
+                        required: true,
+                        deadline_ms: 2_000,
+                    }],
+                    order: u32::from(*id),
+                    settings: Some(settings.to_vec()),
+                };
+                let mut body = Vec::new();
+                b.encode_body(&mut body).unwrap();
+                let k =
+                    PluginBindingKey::binding(bucket, BindingId::from_bytes([*id; 16]).unwrap(), 1)
+                        .unwrap();
+                mem.rows
+                    .lock()
+                    .unwrap()
+                    .insert(k.encode(&scope).unwrap(), (1, body));
+            }
+            mem
+        }
+
+        fn gate() -> (SupervisedGate<L>, Launches) {
+            let launches = Launches::default();
+            let key = WorkerKey {
+                binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+                generation: 1,
+                digest: D,
+            };
+            (SupervisedGate::new(L(launches.clone()), key), launches)
+        }
+
+        #[test]
+        fn s423_a_bound_put_admit_runs_on_its_bindings_worker_with_its_settings() {
+            let (g, launches) = gate();
+            let mem = bound(&[1], br#"{"mode":"enforce"}"#);
+            assert_eq!(
+                block_on(admit(
+                    &g,
+                    Some(D),
+                    false,
+                    None,
+                    &mem,
+                    &put_ctx(),
+                    &target(true)
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                *launches.lock().unwrap(),
+                vec![(
+                    WorkerKey {
+                        binding: [1; 16],
+                        generation: 1,
+                        digest: D,
+                    },
+                    br#"{"mode":"enforce"}"#.to_vec()
+                )]
+            );
+            // DENY: two active gates of the release on the bucket refuse the PUT; nothing is launched
+            let (g, launches) = gate();
+            let mem = bound(&[1, 2], b"{}");
+            assert_eq!(
+                block_on(admit(
+                    &g,
+                    Some(D),
+                    false,
+                    None,
+                    &mem,
+                    &put_ctx(),
+                    &target(true)
+                )),
+                Err((
+                    RpcStatus::Failed,
+                    nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+                ))
+            );
+            assert!(launches.lock().unwrap().is_empty());
+        }
+    }
+
     /// WP-D1-07 task 3, interim (the XO's order on #1331's MED, 8 November 2026): the PutObject arm's gate step with
     /// the bed's bucket list, through the bucket name read from the stored `BucketRecord` (the in-memory metadata
     /// double holds a real encoded record under the PUT's own scope). A listed bucket's PUT goes through `put.admit`

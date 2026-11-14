@@ -698,6 +698,67 @@ fn the_grant_needs_a_synchronised_clock_and_lives_at_most_the_cap() {
     assert_eq!(reads.get(), 3);
 }
 
+/// WP-D3-17 L2b coverage (operator ruling q122) at the mint `ProductHandler::live` feeds: `live` now passes storage's
+/// own-admission answer as `admitted_now().ok()` (before L2b a stale feed answered `ERR_DEPENDENCY_UNAVAILABLE` there).
+/// The answer itself on a stale feed (admitted; `Expired`/`Revoked` refused) is
+/// `acceptor::product_tests::l2b_stale_feed_never_extends_an_expired_decision_and_the_own_admission_follows_its_entries`;
+/// `live` reads the namespace through a TiKV-backed authority, so this test drives the mint with the view `live`
+/// builds from each answer.
+/// - DENY: no admission (`None`: expired, revoked or invalid) mints no grant, concealed (`ERR_CONCEALED_NOT_FOUND`),
+///   never `ERR_DEPENDENCY_UNAVAILABLE`, though the namespace is present and the clock and deadline are good.
+/// - ALLOW pair: the same view with the admission mints the grant for the namespace.
+#[test]
+fn l2b_a_refused_own_admission_mints_no_grant_concealed_and_an_admitted_one_mints() {
+    use crate::own_admission::NotAdmitted;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    for why in [
+        NotAdmitted::Expired,
+        NotAdmitted::Revoked,
+        NotAdmitted::Invalid,
+    ] {
+        // what `live` makes of the probe's refusal
+        let answer: Result<nv_stx_types::context::AdmissionRef, NotAdmitted> = Err(why);
+        let admission = answer.ok();
+        let live = |s| -> Result<ProfileLive, ErrorCode> {
+            Ok(ProfileLive {
+                admission,
+                ..admitted_live(s)
+            })
+        };
+        assert_eq!(
+            grant_for(
+                grant_scope(),
+                1_800_000_002_000,
+                clock(now, 0),
+                live,
+                &local
+            )
+            .unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{why:?}"
+        );
+    }
+    // ALLOW pair
+    let answer: Result<nv_stx_types::context::AdmissionRef, NotAdmitted> = Ok(local.admission);
+    let admission = answer.ok();
+    let live = |s| -> Result<ProfileLive, ErrorCode> {
+        Ok(ProfileLive {
+            admission,
+            ..admitted_live(s)
+        })
+    };
+    let g = grant_for(
+        grant_scope(),
+        1_800_000_002_000,
+        clock(now, 0),
+        live,
+        &local,
+    )
+    .unwrap();
+    assert_eq!(g.scope(), grant_scope());
+}
+
 // KMS 2e (ii-a2) piece 2b: the dispatch's principal (field 4) and idempotency binding (field 9), the T1 audit event
 // CP-019 commits in the version's transaction, and the AuditRef the 2xx carries.
 
@@ -731,8 +792,12 @@ fn profile_request() -> DispatchRequest {
         binding_digest: vec![0xd1; 32],
         actor_key_digest: vec![0xa7; 32],
     });
+    r.principal_state_generation = PSG;
     r
 }
+
+/// The Principal `0x04` state generation the agent verified the session at (field 14).
+const PSG: u64 = 7;
 
 /// ALLOW: a request with both fields is admitted with the principal and binding as sent. DENY: field 4 or 9 absent,
 /// a principal that is not a SEAM-02 `PrincipalContext`, a 7-byte fingerprint, a short or all-zero digest are each
@@ -749,13 +814,18 @@ fn kms2e_ii_a2_a_profile_update_needs_its_principal_and_idempotency_binding() {
             fingerprint: FP,
             digest: [0xd1; 32],
             actor_key_digest: Some([0xa7; 32]),
+            principal_state_generation: PSG,
         }
     );
     // ALLOW: actor_key_digest is optional (absent: the event's idempotency_digest stays unset)
     let mut r = profile_request();
     r.idempotency.as_mut().unwrap().actor_key_digest = vec![];
     assert_eq!(update_input(&r).unwrap().caller.actor_key_digest, None);
-    let deny: [(&str, Mutation); 9] = [
+    let deny: [(&str, Mutation); 10] = [
+        // (ruling D) field 14 absent: CP-019's owner check has no generation to compare
+        ("principal_state_generation 0", |r| {
+            r.principal_state_generation = 0
+        }),
         ("no principal", |r| r.principal = None),
         ("no idempotency", |r| r.idempotency = None),
         ("principal kind unset", |r| {
@@ -1092,4 +1162,28 @@ fn kms2e_ii_a2_a_replay_answers_byte_identically_and_a_concurrent_loser_may_retr
         problem(&reused)["detail_code"],
         "ERR_IDEMPOTENCY_KEY_REUSED"
     );
+}
+
+/// (ruling C) CP-019's owner check refuses with one `AUZ_DENIED` whatever failed (not the root, a moved generation, a
+/// tenant or principal not Active, a row absent or undecodable): storage answers it as the concealed 403, never a 5xx,
+/// with no AuditRef; the success beside it still carries one.
+#[test]
+fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let denied = profile_answer(
+        Err(nv_stx_errors::NvStxError::builder(nv_stx_errors::auz::AUZ_DENIED).build()),
+        grant_scope(),
+        &RID,
+        commit,
+    );
+    assert_eq!(
+        (denied.status, detail_code(&denied).as_str()),
+        (403, "AUZ_DENIED")
+    );
+    assert!(denied.audit_ref.is_empty());
+    assert_eq!(denied.etag_revision, None);
+    // PRESERVE
+    let ok = profile_answer(Ok(updated(false)), grant_scope(), &RID, commit);
+    assert_eq!(ok.status, 200);
+    assert!(!ok.audit_ref.is_empty());
 }

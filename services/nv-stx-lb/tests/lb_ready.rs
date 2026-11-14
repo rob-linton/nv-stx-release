@@ -678,6 +678,12 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
     );
     // (c): lb.s3 was bound before READY=1 was sent
     TcpStream::connect(c.addr()).expect("lb.s3 accepts at READY");
+    // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): the bed's dev-* identity has no [identity.feed] here, so the
+    // first STATUS= after READY names the advisory revocation_feed_unconfigured beside "serving" (never a refusal)
+    assert_eq!(
+        c.message(Duration::from_secs(5)).as_deref(),
+        Some("STATUS=serving; advisories: revocation_feed_unconfigured")
+    );
     let get = exchange(
         &c,
         ServerName::try_from(NAME).expect("name"),
@@ -790,10 +796,14 @@ fn a_session_lost_after_ready_is_75() {
     }
     assert!(c.ready(&mut lb, START_WAIT), "READY=1 first");
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 75);
-    assert_eq!(
-        c.message(Duration::from_millis(200)),
-        None,
-        "no STOPPING=1 for a lost session"
+    // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): the bed's dev-* identity without [identity.feed] may have
+    // sent its advisory STATUS= after READY before the session was lost; nothing else, and never STOPPING=1
+    let after: Vec<String> = std::iter::from_fn(|| c.message(Duration::from_millis(200))).collect();
+    assert!(
+        after
+            .iter()
+            .all(|m| m == "STATUS=serving; advisories: revocation_feed_unconfigured"),
+        "no STOPPING=1 for a lost session: {after:?}"
     );
     assert_eq!(c.storage_report().finish_verified, Some(true));
 }
@@ -978,7 +988,11 @@ fn a_storage_outage_past_the_degraded_point_is_answered_503_and_served_again_wit
         .position(|m| m.starts_with("STATUS=degraded"))
         .unwrap_or_else(|| panic!("STATUS= reports degraded: {notes:?}"));
     assert!(
-        notes[degraded..].iter().any(|m| m == "STATUS=serving"),
+        // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): the bed's dev-* identity has no [identity.feed] here,
+        // so its STATUS= carries the advisory revocation_feed_unconfigured beside "serving"
+        notes[degraded..]
+            .iter()
+            .any(|m| m == "STATUS=serving; advisories: revocation_feed_unconfigured"),
         "STATUS= reports serving again after degraded: {notes:?}"
     );
     sigterm(&lb);

@@ -522,6 +522,25 @@ fn drive_plan<'a>(
     }
 }
 
+/// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
+/// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
+/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+fn reclaim_scope(
+    allocations: &[Allocation],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+) -> Option<StoreScope> {
+    let s = ctx.scope();
+    let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
+    // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
+    let ops = if a.gate.current().is_ok() {
+        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
+    } else {
+        StoreOps::RECLAIM
+    };
+    scope_of(a, ctx, capability, ops)
+}
+
 /// The kernel store scope of `ctx` over `allocations` for a read or reclaim: its own namespace's allocation, under
 /// `capability`. Never a WRITE scope: a write goes through [`DataPath::write_scope`] and its placement.
 fn store_scope(
@@ -697,6 +716,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// `data-path`, and both DELETE arms read the list through [`withdraw_list`] in every build (the XO's S6.23 HIGH of
     /// 12 November 2026: a product DELETE withdraws too).
     given_up: Arc<super::bench_replay::GivenUp>,
+    /// S6.23 restart replay: the buckets of answered PUTs the start's replay left unpublished for a later start, emptied
+    /// at each attempt; a cluster node's window rows keep them listed ([`super::bench_replay::LeftUnpublished`]).
+    left_unpublished: Arc<super::bench_replay::LeftUnpublished>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -957,6 +979,7 @@ impl<S: ExecSource> ExecHost<S> {
             index: None,
             bench: None,
             given_up: Arc::default(),
+            left_unpublished: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
@@ -1339,6 +1362,8 @@ impl<S: ExecSource> ExecHost<S> {
             rt: self.rt.clone(),
         });
         let windows = Arc::new(NodeWindows::new(node, port));
+        // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
+        windows.hold_replayed(self.left_unpublished.take());
         windows.ready();
         bench.set_window(Arc::clone(&windows));
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
@@ -1491,6 +1516,7 @@ impl<S: ExecSource> ExecHost<S> {
                 }),
                 link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
+                left: Arc::clone(&self.left_unpublished),
             };
             let found = metas.len();
             let holds = Unpublished::of(&metas);
@@ -1524,9 +1550,9 @@ impl<S: ExecSource> ExecHost<S> {
                     refused = n.refused,
                     quarantined = n.quarantined,
                     segments = scanned.len(),
-                    "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, or a bucket not \
-                     Active) or quarantined; their segments stay off the replay floor and every start replays them \
-                     again"
+                    "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
+                     Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
+                     start replays them again"
                 );
             }
             tracing::warn!(
@@ -1823,6 +1849,8 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
             let (scopes, upto) = super::bench_ack::replay_until_done(
                 |quarantine| {
+                    // S6.23: only the attempt that succeeds names the buckets it left unpublished
+                    self.left_unpublished.clear();
                     std::thread::scope(|s| {
                         s.spawn(|| {
                             // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
@@ -1939,6 +1967,12 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
         if let Some(ec) = &self.ec {
             engine.set_parity_coder(Arc::clone(&ec.coder));
+        }
+        // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
+        // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
+        #[cfg(feature = "provider-cp-011")]
+        if matches!(self.keys, KeyProviderHandle::Present(_)) {
+            engine.set_record_opener(Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone())));
         }
         let _ = self.data.set(DataPath {
             engine,
@@ -2574,7 +2608,8 @@ fn settle_floor(
 /// PUT took a ticket, and before the close, so after the wait every carrier in them is settled. Only then are they added
 /// to their allocation's floor. A wait that runs out, or a write that fails, keeps them for the next pass; a process
 /// that stops first leaves them to the next start's scan. With no bench state no PUT carries an OBJECT_META, so
-/// nothing is waited for.
+/// nothing is waited for. S6.23: a namespace with an answered PUT a writer lock refused after its answer settled but
+/// unpublished ([`super::bench_ack::BenchAck::floor_holds`]) adds nothing to its floor for the rest of the process.
 ///
 /// S6.27 (SEAM-04 owner's Q2): every pool keeps its own floor: each pool's closed segments are taken from that pool and
 /// settled on its own allocations (`per_pool[i]` is pool `i` of `drives`), never one floor for the set.
@@ -2622,6 +2657,16 @@ fn spawn_replay_floor(
                         if segs.is_empty() {
                             continue;
                         }
+                        // S6.23 (review MED-3, raised to HIGH): a writer lock refused an answered PUT of this
+                        // namespace after its answer; its ticket was released, but its carrier is unpublished. The
+                        // namespace's segments never join the floor in this process (dropped from the pass, not kept),
+                        // so the next start's replay reads and publishes it
+                        if bench
+                            .as_ref()
+                            .is_some_and(|b| b.floor_holds(&a.tenant, &a.namespace))
+                        {
+                            continue;
+                        }
                         let held = replay_read_scope(a, cap)
                             .is_ok_and(|read| settle_floor(open.store(), &read, &segs, "serving"));
                         if !held {
@@ -2662,7 +2707,7 @@ fn spawn_reclaimer(
                         .filter_map(|allocations| {
                             Some((
                                 store_scope(allocations, ctx, cap, StoreOps::READ)?,
-                                store_scope(allocations, ctx, cap, StoreOps::RECLAIM)?,
+                                reclaim_scope(allocations, ctx, cap)?,
                             ))
                         })
                         .collect()

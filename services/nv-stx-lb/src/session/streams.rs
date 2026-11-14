@@ -74,6 +74,9 @@ pub(crate) enum OpenError {
     TooLarge,
     /// The session ended before the request was sent.
     Lost,
+    /// (WP-D3-17 L2b) Storage's admission decision of this session is revoked by the feed ([`super::PeerGate`]):
+    /// nothing was sent.
+    NotAdmitted,
 }
 
 impl OpenError {
@@ -344,6 +347,8 @@ pub(crate) struct Client {
     /// How many consumed events' credits a [`Stream`] gathers before it returns them (`machine::credit_batch` of the
     /// agreed `initial_event_credits`).
     credit_batch: u32,
+    /// (WP-D3-17 L2b) The revocation check of storage's decision, run before every request is sent (with a feed).
+    gate: Option<Arc<super::PeerGate>>,
 }
 
 impl core::fmt::Debug for Client {
@@ -409,6 +414,10 @@ impl Client {
         answer_within: Option<Duration>,
         poll: bool,
     ) -> Result<Stream, OpenError> {
+        // SEAM-13 INV-ID-11: (WP-D3-17 L2b) the lb checks its storage peer before it dispatches; O(1), no I/O
+        if self.gate.as_ref().is_some_and(|g| g.check().is_err()) {
+            return Err(OpenError::NotAdmitted);
+        }
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Open {
@@ -452,6 +461,7 @@ impl Client {
                 features,
                 request_cap,
                 credit_batch: 1,
+                gate: None,
             },
             Box::new(queue),
         )
@@ -481,9 +491,52 @@ impl Client {
                 features,
                 request_cap: nv_stx_rpc::exec::FRAME_BODY_MAX,
                 credit_batch: 1,
+                gate: None,
             },
             seen,
         )
+    }
+}
+
+/// WP-D3-17 L2b (MED 2): a client held to `gate` on a session task the test plays ([`GatedQueue`]), for the product
+/// build's session tests.
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+impl Client {
+    pub(crate) fn test_gated(gate: Arc<super::PeerGate>) -> (Client, GatedQueue) {
+        let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
+        (
+            Client {
+                commands,
+                features: FeatureSet::default(),
+                request_cap: nv_stx_rpc::exec::FRAME_BODY_MAX,
+                credit_batch: 1,
+                gate: Some(gate),
+            },
+            GatedQueue(queue),
+        )
+    }
+}
+
+/// The session task's end of [`Client::test_gated`]: what reached it.
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+pub(crate) struct GatedQueue(mpsc::Receiver<Command>);
+
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+impl GatedQueue {
+    /// Whether a request reached the session task within 10 s (it is answered `Lost`, so the open returns).
+    pub(crate) async fn opened(&mut self) -> bool {
+        match tokio::time::timeout(Duration::from_secs(10), self.0.recv()).await {
+            Ok(Some(Command::Open { reply, .. })) => {
+                let _ = reply.send(Err(OpenError::Lost));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether nothing reached the session task.
+    pub(crate) fn nothing_sent(&mut self) -> bool {
+        self.0.try_recv().is_err()
     }
 }
 
@@ -713,6 +766,7 @@ pub(crate) fn serve_draining(
         features: r.negotiated.features,
         request_cap: r.request_cap(),
         credit_batch: nv_stx_rpc::machine::credit_batch(r.negotiated.limits.initial_event_credits),
+        gate: r.gate.clone(),
     };
     (client, run(r, queue, stop, drain))
 }
