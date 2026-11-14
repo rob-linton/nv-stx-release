@@ -1361,7 +1361,7 @@ fn lane_fanout_at_the_default_four_lanes_turns_over_all_four_and_wraps() {
     }
 }
 
-/// Bed A/B `bench_large_record_lanes`, PRESERVE: the default store (one large-record lane), and a store that fans out
+/// Storage's `large_record_lanes`, PRESERVE: the default store (one large-record lane), and a store that fans out
 /// only small records, keep every large-record batch of one key on one lane (one segment), as before the knob.
 #[test]
 fn large_record_lanes_default_keeps_every_large_batch_of_a_key_on_one_lane() {
@@ -1397,7 +1397,7 @@ fn large_record_lanes_default_keeps_every_large_batch_of_a_key_on_one_lane() {
     }
 }
 
-/// Bed A/B `bench_large_record_lanes` at N = 2 and N = 4 (with two small-record lanes):
+/// Storage's `large_record_lanes` at N = 2 and N = 4 (with two small-record lanes):
 /// - Consecutive large-record batches of one key take N distinct lanes in turn (distinct segment IDs) and wrap (batch
 ///   i and i + N share a segment), interleaved small batches notwithstanding: the two classes keep their own turns.
 /// - PRESERVE: the interleaved small-record batches still alternate over their two lanes, unshifted by the large ones
@@ -1501,7 +1501,7 @@ fn large_record_lanes_spread_large_batches_over_n_lanes_without_moving_small_or_
     }
 }
 
-/// Bed A/B `bench_large_record_lanes`: the count is clamped to 1..=`MAX_LARGE_RECORD_LANES`, as the small-record one.
+/// Storage's `large_record_lanes`: the count is clamped to 1..=`MAX_LARGE_RECORD_LANES`, as the small-record one.
 #[test]
 fn large_record_lanes_are_clamped_to_one_through_the_maximum() {
     use nv_stx_cp_014_xfs_store::store::MAX_LARGE_RECORD_LANES;

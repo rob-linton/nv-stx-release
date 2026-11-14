@@ -182,7 +182,8 @@ pub struct XfsStore {
     streams: Mutex<HashMap<[u8; 16], Vec<StreamSegment>>>,
     /// D36 lane fan-out: lanes per key for small-record batches (1: no fan-out).
     small_record_lanes: u8,
-    /// Bed A/B (`[metadata] bench_large_record_lanes`): lanes per key for large-record batches (1: none, the default).
+    /// Storage's `[metadata] large_record_lanes`: lanes per key for large-record batches (1: none, this type's
+    /// default; storage's default is 4).
     large_record_lanes: u8,
     /// Round-robin over those lanes, one turn counter per key (its slot-0 form) and class (`[small, large]`), so the
     /// two classes never shift each other's turn: a store-wide counter would let keys that alternate pin each key to
@@ -333,7 +334,7 @@ impl XfsStore {
         self
     }
 
-    /// Bed A/B (`[metadata] bench_large_record_lanes`, bed builds only): spreads each key's large-record batches (a
+    /// Storage's `[metadata] large_record_lanes` (default 4, d2-p6ab A/B): spreads each key's large-record batches (a
     /// record over [`FANOUT_MAX_PAYLOAD`], no stream) over `n` lanes in turn, with a turn counter of their own (the
     /// small-record turn never moves it). Each lane is its own segment with its own lock, zero-ahead and `fdatasync`,
     /// and one batch stays one append and one sync on one lane, so SEAM-04 INV-PF-11 holds per lane as for the
@@ -674,8 +675,8 @@ impl XfsStore {
                 None => groups.push((key, vec![i])),
             }
         }
-        // D36 lane fan-out: a small-record group takes the next of its key's small-record lanes, and (bed A/B,
-        // `bench_large_record_lanes`) a large-record group the next of its large-record lanes; its records stay
+        // D36 lane fan-out: a small-record group takes the next of its key's small-record lanes, and (storage's
+        // `large_record_lanes`) a large-record group the next of its large-record lanes; its records stay
         // together, so one group is still one append and one sync on one lane (SEAM-04 INV-PF-11 per lane)
         if (self.small_record_lanes > 1 || self.large_record_lanes > 1) && stream.is_none() {
             let mut turns = self.next_slot.lock().map_err(|_| poisoned_lock())?;

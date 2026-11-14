@@ -1506,7 +1506,7 @@ fn the_floor_lists_only_closed_segments_that_exist() {
     assert_eq!(scan.skipped, 0);
 }
 
-/// Bed A/B `bench_large_record_lanes` (N = 2), crash and restart: six acknowledged large 1-sync carriers (each over
+/// Storage's `large_record_lanes` (N = 2), crash and restart: six acknowledged large 1-sync carriers (each over
 /// `FANOUT_MAX_PAYLOAD`) alternate over the key's two large-record lanes. The store is then dropped with both segments
 /// open, unsealed and never closed (what a killed process leaves; only the zero-ahead is let settle so the image is
 /// stable). A fresh store's start scan finds every acknowledged carrier exactly once, with the receipt the write

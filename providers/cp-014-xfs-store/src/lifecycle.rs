@@ -133,7 +133,8 @@ pub struct XfsLifecycle {
     /// D36 lane fan-out: [`XfsStore::with_small_record_lanes`] for every store this lifecycle opens (1: none);
     /// `None` takes the opened pool's media-class default ([`crate::store::default_small_record_lanes`]).
     small_record_lanes: Option<u8>,
-    /// Bed A/B: [`XfsStore::with_large_record_lanes`] for every store this lifecycle opens; `None` is 1 (no fan-out).
+    /// [`XfsStore::with_large_record_lanes`] for every store this lifecycle opens; `None` is 1 (no fan-out). Storage
+    /// always sets it from its `[metadata] large_record_lanes` key (default 4).
     large_record_lanes: Option<u8>,
     /// S6.29: [`XfsStore::with_data_io`] for every store this lifecycle opens (default: buffered, no write advice).
     data_io: DataIo,
@@ -167,12 +168,18 @@ impl XfsLifecycle {
         self
     }
 
-    /// Bed A/B (`[metadata] bench_large_record_lanes`): every store this lifecycle opens spreads large-record batches
-    /// over `n` lanes per key ([`XfsStore::with_large_record_lanes`]). Without it each store keeps one.
+    /// Storage's `[metadata] large_record_lanes`: every store this lifecycle opens spreads large-record batches over
+    /// `n` lanes per key ([`XfsStore::with_large_record_lanes`]). Without it each store keeps one.
     #[must_use]
     pub fn with_large_record_lanes(mut self, n: u8) -> Self {
         self.large_record_lanes = Some(n);
         self
+    }
+
+    /// The large-record lanes per key every store this lifecycle opens is given: the configured count, else 1.
+    #[must_use]
+    pub fn large_record_lanes(&self) -> u8 {
+        self.large_record_lanes.unwrap_or(1)
     }
 
     /// Test hook: back to the media-class default (the test lifecycle starts at one lane).
@@ -316,7 +323,7 @@ impl XfsLifecycle {
             self.small_record_lanes
                 .unwrap_or_else(|| crate::store::default_small_record_lanes(d.media_class)),
         )
-        .with_large_record_lanes(self.large_record_lanes.unwrap_or(1))
+        .with_large_record_lanes(self.large_record_lanes())
         // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
         .with_segment_recycling(true)
         .with_data_io(self.data_io);

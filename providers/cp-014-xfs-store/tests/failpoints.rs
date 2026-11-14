@@ -548,7 +548,7 @@ fn every_fanned_out_lane_issues_a_receipt_only_after_its_own_covering_sync() {
     failpoints::disarm(o.pool_id);
 }
 
-/// Bed A/B `bench_large_record_lanes` keeps SEAM-04 INV-PF-11 on every large-record lane: with two large-record lanes
+/// Storage's `large_record_lanes` keeps SEAM-04 INV-PF-11 on every large-record lane: with two large-record lanes
 /// per key, large PUTs (each over `FANOUT_MAX_PAYLOAD`) take the two lanes in turn.
 /// - DENY: both lanes' syncs fail (the point armed for two hits): both PUTs are refused with `PF_FLUSH_FAILED` and no
 ///   receipt, each failure its own lane's (the point fires exactly twice, no sync retried), two segments.
