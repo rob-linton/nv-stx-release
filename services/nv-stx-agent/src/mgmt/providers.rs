@@ -1977,7 +1977,7 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             .running_release(instance)
             .ok_or(RouteFailure::NotSent)?;
         let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
-        super::cluster_dispatch::dispatch_on(session, &digest, request, relay)
+        super::cluster_dispatch::dispatch_on(session, &digest, role, request, relay)
     }
 }
 

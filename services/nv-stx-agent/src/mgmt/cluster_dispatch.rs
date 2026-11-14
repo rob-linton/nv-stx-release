@@ -37,7 +37,9 @@ use nv_stx_mgmt_api::dispatch::{
     ScopeRef,
 };
 use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteClass, RouteSpec};
-use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
+use nv_stx_mgmt_api::scc::{
+    HOST_METHOD_METADATA_DISPATCH, HOST_METHOD_REPOSITORY_GET, HandlerRole, ProviderOrigin,
+};
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
 use nv_stx_types::id::{NamespaceId, RequestId};
@@ -90,6 +92,80 @@ pub(crate) trait RouteHandler: Send + Sync {
     ) -> Result<DispatchResponse, RouteFailure>;
 }
 
+/// The host methods one routed `DISPATCH` lists (S4.18 B3a): `0x0102` `repository.get` only on CP-005's session
+/// (role `backup`) and only inside a `namespaces.backups.verify` dispatch; `0x0101` `metadata.dispatch` for every other
+/// dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
+pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
+    // SEAM-16 INV-EXT-80 (the B3a plan item 2): the repository read exists only for CP-005's open verify
+    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUPS_VERIFY {
+        &[dispatch::METHOD_REPOSITORY_GET]
+    } else {
+        &[dispatch::METHOD_METADATA_DISPATCH]
+    }
+}
+
+/// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
+/// [`dispatch::REPOSITORY_GET_MAX_KEY_BYTES`] bytes of printable ASCII, no leading or trailing `/`, no empty, `.` or
+/// `..` segment and no `\`. Storage holds the table itself and the kernel the byte-exact repository prefix; this is
+/// the agent's first stop only.
+pub(crate) fn repository_key_ok(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= dispatch::REPOSITORY_GET_MAX_KEY_BYTES
+        && key.bytes().all(|c| c.is_ascii_graphic() && c != b'\\')
+        && key
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// The B3a checks of a nested `repository.get` past the caller fields, before anything is sent: the chain is the open
+/// dispatch's byte for byte (else a protocol violation, the session closed); the request is `backup.repository.get`
+/// (else a violation); its body names a 32-hex `dest_id`, a `RepositoryId` and a key of §3.10.1's shape (else
+/// `ERR_MALFORMED_MESSAGE`, nothing sent). `None` when it may be relayed.
+fn repository_get_refusal(body: &[u8], own_chain: &[Vec<u8>]) -> Option<NestedAnswer> {
+    // the B3a inner-hop ruling: target_chain must equal the outer's byte for byte
+    let same_chain = dispatch::target_chain_fields(body).is_ok_and(|c| {
+        c.len() == own_chain.len() && c.iter().zip(own_chain).all(|(a, b)| *a == b.as_slice())
+    });
+    if !same_chain {
+        tracing::warn!("cluster dispatch: a repository read for another target; session closed");
+        return Some(NestedAnswer::Violation(
+            "a nested repository read for another target",
+        ));
+    }
+    let Ok(request) = dispatch::decode_request(body) else {
+        return Some(NestedAnswer::Violation(
+            "a repository read that does not decode",
+        ));
+    };
+    if request.operation != dispatch::OPERATION_REPOSITORY_GET {
+        return Some(NestedAnswer::Violation(
+            "repository.get naming another operation",
+        ));
+    }
+    let shape_ok = serde_json::from_slice::<RepositoryGetBody>(&request.body).is_ok_and(|b| {
+        b.dest_id.len() == 32
+            && b.dest_id
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && nv_stx_types::id::RepositoryId::parse_text(&b.repository_id).is_ok()
+            && repository_key_ok(&b.key)
+    });
+    if !shape_ok {
+        tracing::info!("cluster dispatch: a repository read with a malformed body; nothing sent");
+        return Some(NestedAnswer::Respond(Err("ERR_MALFORMED_MESSAGE")));
+    }
+    None
+}
+
+/// The `repository.get` body (B3a plan item 1): the Destination, the repository and the repository-relative key.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepositoryGetBody {
+    dest_id: String,
+    repository_id: String,
+    key: String,
+}
+
 /// How long the agent waits for one routed `DISPATCH_RESULT` (SEAM-17 §3.2.1's default 30 s deadline).
 pub(crate) const ROUTE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -101,6 +177,7 @@ pub(crate) const ROUTE_DEADLINE: std::time::Duration = std::time::Duration::from
 pub(crate) fn dispatch_on(
     s: &mut nv_stx_extension_api::provider_channel::host::HostSession,
     digest: &[u8; 32],
+    role: ProviderRole,
     request: &DispatchRequest,
     relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
 ) -> Result<DispatchResponse, RouteFailure> {
@@ -118,7 +195,10 @@ pub(crate) fn dispatch_on(
         [0; 32],
     )
     .map_err(|_| RouteFailure::NotSent)?;
-    let methods = [(family, dispatch::METHOD_METADATA_DISPATCH)];
+    let methods: Vec<(u16, u16)> = host_methods_for(role, &request.operation)
+        .iter()
+        .map(|m| (family, *m))
+        .collect();
     let mut serve = |n: NestedRequest<'_>| relay(digest, n);
     let host_methods = HostMethods {
         methods: &methods,
@@ -246,8 +326,25 @@ impl ClusterDispatch {
             own.idempotency.to_vec(),
             own.principal_state_generation,
         );
+        // S4.18 B3a: the open dispatch's chain, raw, for the repository read's byte-for-byte comparison
+        let own_chain: Vec<Vec<u8>> = dispatch::target_chain_fields(&encoded)
+            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+        let verify_open =
+            host_methods_for(role, &outer.operation).contains(&dispatch::METHOD_REPOSITORY_GET);
         let storage = Arc::clone(&self.storage);
         let mut relay = move |digest: &[u8; 32], n: NestedRequest<'_>| -> NestedAnswer {
+            let repository_get = n.method == dispatch::METHOD_REPOSITORY_GET;
+            // SEAM-16 INV-EXT-80: the read exists only on CP-005's session inside an open verify (never listed
+            // otherwise; a session that sends it anyway broke the method's contract)
+            if repository_get && !verify_open {
+                tracing::warn!(
+                    "cluster dispatch: repository.get outside an open verify; session closed"
+                );
+                return NestedAnswer::Violation("repository.get outside a verify dispatch");
+            }
             // The SEAM-16 §3.19.5 inner hop (coordinator ruling (2), nv-stx7's ruling D): before any byte goes out
             let Ok(f) = dispatch::inner_hop_fields(n.body) else {
                 tracing::warn!("cluster dispatch: the handler's nested request does not decode");
@@ -269,12 +366,29 @@ impl ClusterDispatch {
             let Ok(id) = <[u8; 16]>::try_from(f.request_id) else {
                 return NestedAnswer::Violation("a nested request without its ID");
             };
+            if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
+                return answer;
+            }
             let origin = ProviderOrigin {
-                provider_code: HOST_METHOD_METADATA_DISPATCH,
+                provider_code: if repository_get {
+                    HOST_METHOD_REPOSITORY_GET
+                } else {
+                    HOST_METHOD_METADATA_DISPATCH
+                },
                 provider: instance.to_owned(),
                 release_digest: digest.to_vec(),
             };
             match storage.forward(HandlerRole::Metadata, &id, n.body, origin) {
+                // B3a plan item 1: an object over the reply bound is refused, never truncated
+                Ok(answer)
+                    if repository_get
+                        && answer.body.len() > dispatch::REPOSITORY_GET_MAX_REPLY_BYTES =>
+                {
+                    tracing::warn!(
+                        "cluster dispatch: a repository object over the reply bound; refused"
+                    );
+                    NestedAnswer::Respond(Err("ERR_LIMIT_EXCEEDED"))
+                }
                 Ok(answer) => NestedAnswer::Respond(Ok(answer.encode_to_vec())),
                 Err(SccFailure::Busy | SccFailure::NotSent) => {
                     NestedAnswer::Respond(Err("ERR_DEPENDENCY_UNAVAILABLE"))

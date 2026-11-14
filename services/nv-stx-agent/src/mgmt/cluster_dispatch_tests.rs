@@ -156,6 +156,8 @@ struct Handler {
     calls: Mutex<usize>,
     /// The role of each dispatch.
     roles: Mutex<Vec<ProviderRole>>,
+    /// The host method each nested request names (S4.18 B3a: `0x0102` for the repository read tests).
+    method: u16,
 }
 
 impl RouteHandler for Handler {
@@ -175,7 +177,7 @@ impl RouteHandler for Handler {
             .unwrap();
             let n = NestedRequest {
                 family: 0,
-                method: dispatch::METHOD_METADATA_DISPATCH,
+                method: self.method,
                 body,
                 deadline: Duration::from_secs(5),
                 ids,
@@ -258,6 +260,7 @@ fn run_with(
         relayed: Mutex::new(Vec::new()),
         calls: Mutex::new(0),
         roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
     });
     let s = Arc::new(Storage {
         forwards: Mutex::new(Vec::new()),
@@ -375,6 +378,7 @@ fn kms2e_ii_a2_the_answer_needs_its_audit_reference() {
                 relayed: Mutex::new(Vec::new()),
                 calls: Mutex::new(0),
                 roles: Mutex::new(Vec::new()),
+                method: dispatch::METHOD_METADATA_DISPATCH,
             }),
             Arc::new(Storage {
                 forwards: Mutex::new(Vec::new()),
@@ -555,6 +559,7 @@ fn s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin() {
             relayed: Mutex::new(Vec::new()),
             calls: Mutex::new(0),
             roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
         });
         let s = Arc::new(Storage {
             forwards: Mutex::new(Vec::new()),
@@ -589,4 +594,235 @@ fn s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin() {
         assert_eq!(*h.calls.lock().unwrap(), 0);
         assert!(s.forwards.lock().unwrap().is_empty());
     }
+}
+
+/// A row like the test's, of class `ProductDispatch(role)` and operation `op` (the verify row is not in the registry
+/// yet: these tests drive the relay's rules on a stand-in row).
+fn row_as(role: ProviderRole, op: &'static str) -> &'static RouteSpec {
+    Box::leak(Box::new(RouteSpec {
+        class: RouteClass::ProductDispatch { role },
+        operation: nv_stx_mgmt_api::route::OperationName(op),
+        ..*row()
+    }))
+}
+
+/// CP-005's nested `repository.get` for `outer`: the open dispatch's caller fields and chain, op
+/// `backup.repository.get`, and `body`.
+fn repository_get_of(outer: &DispatchRequest, body: &str) -> DispatchRequest {
+    DispatchRequest {
+        request_id: outer.request_id.clone(),
+        operation: dispatch::OPERATION_REPOSITORY_GET.into(),
+        target_chain: outer.target_chain.clone(),
+        principal: outer.principal.clone(),
+        idempotency: outer.idempotency.clone(),
+        body: body.as_bytes().to_vec(),
+        deadline_unix_ms: outer.deadline_unix_ms,
+        principal_state_generation: outer.principal_state_generation,
+        ..DispatchRequest::default()
+    }
+}
+
+fn get_body(key: &str) -> String {
+    let repo = nv_stx_types::id::RepositoryId::from_bytes([0xB2; 16])
+        .unwrap()
+        .to_text();
+    format!(
+        r#"{{"dest_id":"{}","repository_id":"{repo}","key":"{key}"}}"#,
+        "d5".repeat(16)
+    )
+}
+
+/// Runs one dispatch of `row` whose handler sends `nested` as host method `method`; storage answers `answer`.
+fn run_nested(
+    row: &'static RouteSpec,
+    method: u16,
+    nested: Vec<u8>,
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>, Arc<Storage>) {
+    let h = Arc::new(Handler {
+        nested: vec![nested],
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(answer),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    let p = params();
+    let mut i = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
+    i.row = row;
+    (d.run(&session(), &i, &rid()), h, s)
+}
+
+/// The outer dispatch of `row` as `run` builds it.
+fn outer_for(row: &'static RouteSpec) -> DispatchRequest {
+    let p = params();
+    let mut i = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
+    i.row = row;
+    outer_request(&session(), &i, &rid(), 0).unwrap()
+}
+
+/// S4.18 B3a (plan item 2): `0x0102` is listed only on CP-005's session (role `backup`) inside a
+/// `namespaces.backups.verify` dispatch. DENY: the verify operation on another role, and every other backup operation.
+#[test]
+fn s418_b3a_repository_get_is_listed_only_inside_cp005s_verify() {
+    use nv_stx_mgmt_api::dispatch::{METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET};
+    assert_eq!(
+        host_methods_for(ProviderRole::Backup, "namespaces.backups.verify"),
+        &[METHOD_REPOSITORY_GET]
+    );
+    for (role, op) in [
+        (ProviderRole::ProductAdmin, "namespaces.backups.verify"),
+        (ProviderRole::Backup, "namespaces.backup_policies.create"),
+        (
+            ProviderRole::ProductAdmin,
+            "namespaces.security_profile.update",
+        ),
+    ] {
+        assert_eq!(
+            host_methods_for(role, op),
+            &[METHOD_METADATA_DISPATCH],
+            "{role:?} {op}"
+        );
+    }
+}
+
+/// S4.18 B3a (plan item 6 "0x0102 under a non-verify DISPATCH"; "target_chain changed"). ALLOW: inside CP-005's
+/// verify, a read carrying the open dispatch's caller and chain is relayed under origin `(0x0102, "cp-005", digest)`.
+/// DENY (protocol violation, nothing relayed): the same read under the backup-policy create, and inside the verify a
+/// read whose chain names another namespace, the chain reordered, or another operation.
+#[test]
+fn s418_b3a_repository_get_relays_only_the_open_verifys_own_target() {
+    let verify = row_as(ProviderRole::Backup, "namespaces.backups.verify");
+    let outer = outer_for(verify);
+    let good = repository_get_of(&outer, &get_body("ckpt/0000000000000001.mf"));
+    let (r, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        good.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(bytes, &good.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0102);
+    assert_eq!(origin.provider, "cp-005");
+    drop(f);
+    // under the create, never relayed
+    let create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    let under_create = repository_get_of(&outer_for(create), &get_body("repository"));
+    let (_, h, s) = run_nested(
+        create,
+        dispatch::METHOD_REPOSITORY_GET,
+        under_create.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    // inside the verify: another namespace, the chain reordered, another operation
+    let mut other_ns = good.clone();
+    other_ns.target_chain[1].id = vec![0x99; 16];
+    let mut reordered = good.clone();
+    reordered.target_chain.reverse();
+    let mut other_op = good.clone();
+    other_op.operation = "metadata.backup_policy.create".into();
+    for (why, bad) in [
+        ("another namespace", other_ns),
+        ("reordered chain", reordered),
+        ("another operation", other_op),
+    ] {
+        let (_, h, s) = run_nested(
+            verify,
+            dispatch::METHOD_REPOSITORY_GET,
+            bad.encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{why}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{why}");
+    }
+}
+
+/// S4.18 B3a (plan item 6 "a bad key (agent)", "an over-bound reply"). DENY, nothing sent, `ERR_MALFORMED_MESSAGE`:
+/// keys outside §3.10.1's shape (empty, absolute, `..`, `.`, `//`, a trailing `/`, a backslash, a space, over 512
+/// bytes), a `dest_id` that is not 32 lowercase hex, a repository that is not a `RepositoryId`, an unknown field.
+/// DENY: storage's answer over the 256 KiB reply bound is `ERR_LIMIT_EXCEEDED`, never truncated. ALLOW: 512 bytes.
+#[test]
+fn s418_b3a_repository_get_refuses_bad_reads_before_the_scc() {
+    let verify = row_as(ProviderRole::Backup, "namespaces.backups.verify");
+    let outer = outer_for(verify);
+    let long = "a".repeat(513);
+    let mut bodies: Vec<String> = [
+        "",
+        "/repository",
+        "../x",
+        "ckpt/./x",
+        "a//b",
+        "ckpt/",
+        "a\\b",
+        "a b",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|k| get_body(k))
+    .collect();
+    bodies.push(get_body("repository").replace(&"d5".repeat(16), &"D5".repeat(16)));
+    bodies.push(get_body("repository").replace("br_", "bp_"));
+    bodies.push(get_body("repository").replace("\"key\"", "\"extra\":1,\"key\""));
+    for body in bodies {
+        let (_, h, s) = run_nested(
+            verify,
+            dispatch::METHOD_REPOSITORY_GET,
+            repository_get_of(&outer, &body).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Err("ERR_MALFORMED_MESSAGE"))]
+            ),
+            "{body}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{body}");
+    }
+    assert!(repository_key_ok(&"a".repeat(512)));
+    let over = DispatchResponse {
+        status: 200,
+        body: vec![0; dispatch::REPOSITORY_GET_MAX_REPLY_BYTES + 1],
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    let (_, h, _) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        repository_get_of(&outer, &get_body("repository")).encode_to_vec(),
+        over,
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Err("ERR_LIMIT_EXCEEDED"))]
+    ));
 }
