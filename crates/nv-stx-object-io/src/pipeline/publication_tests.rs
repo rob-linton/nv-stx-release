@@ -933,6 +933,7 @@ impl Case {
             retention: Default::default(),
             writer: None,
             ec: None,
+            copies: None,
             release: None,
         }
     }

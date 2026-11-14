@@ -117,11 +117,34 @@ pub(crate) fn installed_coder(provider: &EcProviderConfig) -> Result<Arc<dyn Par
     cabi::load(provider)
 }
 
+/// Rob q125 (XO ruling of 14 November 2026): PD's `replication.max-replicas`, read at the PUT's decision time, never
+/// from configuration. Under an EC layout a body inline in its version row (B4) counts as protected only when TiKV
+/// keeps at least `m + 1` replicas of it; below that, or unknown, the body is not inlined and is written as `m + 1`
+/// pool copies (`exec::ec::limits`). Tests inject a fixed count.
+pub(crate) trait PdReplicas: Send + Sync {
+    /// PD's `max-replicas`; `None` when it cannot be read.
+    fn max_replicas(&self) -> Option<u64>;
+}
+
+/// The reader a node has today: neither the vendored TiKV client (its PD client has no replication-config call) nor any
+/// client in this process reads PD's `/pd/api/v1/config/replicate`, so the count is unknown and an inline body under
+/// an EC layout is written as `m + 1` pool copies (fail safe: never counted as protected without the count).
+#[derive(Debug, Default)]
+pub(crate) struct UnreadPdReplicas;
+
+impl PdReplicas for UnreadPdReplicas {
+    fn max_replicas(&self) -> Option<u64> {
+        None
+    }
+}
+
 /// The EC layout with its coder, as the exec server takes it ([`crate::exec::serve::ExecHost::with_ec`]).
 #[derive(Clone)]
 pub(crate) struct EcSetup {
     pub(crate) layout: EcLayout,
     pub(crate) coder: Arc<dyn ParityCoder>,
+    /// Rob q125: PD's `max-replicas` reader ([`PdReplicas`]); [`UnreadPdReplicas`] unless a test injects one.
+    pub(crate) replicas: Arc<dyn PdReplicas>,
 }
 
 impl core::fmt::Debug for EcSetup {
@@ -183,7 +206,11 @@ pub(crate) fn setup(
             coder.scheme()
         ));
     }
-    Ok(Some(EcSetup { layout, coder }))
+    Ok(Some(EcSetup {
+        layout,
+        coder,
+        replicas: Arc::new(UnreadPdReplicas),
+    }))
 }
 
 #[cfg(test)]
