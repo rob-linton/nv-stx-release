@@ -1,0 +1,251 @@
+//! F1 (EX-D0-04 generic host: `service_user_missing` for `nvstx-cp023`): a provider release brings its own account
+//! (SEAM-19 §3.4, §3.2 account rule) as `data/sysusers.d/nv-stx-provider.conf`, which InstallRelease checks and hands
+//! to `systemd-sysusers`.
+//!
+//! The oracle of "which accounts" is the helper's own refusing code: every row of `INTERIM_PROVIDER_UNITS` (the units
+//! UnitControl starts) needs the account `interim_provider_service_account` names, checked by
+//! `accounts::service_account`, the function that refused on the generic host. The shipped fragments are read from
+//! `packaging/providers/`, and the groups each account joins are the seam's accounts table, written out here (not
+//! read from the helper's ceiling table). The `systemd-sysusers` stand-in applies only `u` and `m` lines to a passwd
+//! and group text; every DENY is paired with a PRESERVE on the same bed.
+
+use super::*;
+use crate::accounts::{parse_group, parse_passwd, service_account};
+use nv_stx_config::bootstrap::{
+    INTERIM_PROVIDER_UNITS, interim_provider_entrypoint, interim_provider_service_account,
+};
+use nv_stx_config::core_layout::{FragmentRule, parse_sysusers};
+
+/// The fragment's path in a release, spelled out.
+const FRAGMENT: &str = "data/sysusers.d/nv-stx-provider.conf";
+
+/// SEAM-19 §3.4's accounts table, written out: each provider account and its supplementary groups.
+const SEAM_ACCOUNTS: [(&str, &[&str]); 2] = [
+    ("nvstx-cp023", &["nvstx-mdadmin"]),
+    ("nvstx-authnreference", &[]),
+];
+
+/// A card's account files before any provider release: the core's agent and groups (prepare's output).
+const BASE_PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
+                           nvstx-agent:x:990:990::/var/lib/nv-stx/agent:/usr/sbin/nologin\n";
+const BASE_GROUP: &str = "root:x:0:\nnvstx-agent:x:990:\nnvstx-mdadmin:x:991:nvstx-agent\n";
+
+/// The shipped fragment of `instance`'s release.
+fn shipped(instance: &str) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../packaging/providers/{instance}/sysusers.d/nv-stx-provider.conf"
+    ));
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Stages a provider release with `instance`'s compiled entrypoint, carrying `fragment` when given.
+fn stage_with(b: &Bed, instance: &str, fragment: Option<&[u8]>) -> ArtifactDigest {
+    let ep = interim_provider_entrypoint(instance).unwrap();
+    let mut fs = files(ep);
+    if let Some(f) = fragment {
+        fs.push((FRAGMENT, f.to_vec(), "0444"));
+    }
+    let m = manifest("provider", "product-service-provider", ep, &fs);
+    stage_as(b, &m, &fs)
+}
+
+/// Records the calls; on `Sysusers` it applies the installed file's `u` and `m` lines, as `systemd-sysusers` would.
+struct Sysusers {
+    dir: PathBuf,
+    calls: Vec<Call>,
+    passwd: String,
+    group: String,
+}
+
+impl Sysusers {
+    fn new(b: &Bed) -> Self {
+        Self {
+            dir: b.dir.clone(),
+            calls: Vec::new(),
+            passwd: BASE_PASSWD.to_owned(),
+            group: BASE_GROUP.to_owned(),
+        }
+    }
+
+    /// The members of `group`, or `None` when it does not exist.
+    fn members(&self, group: &str) -> Option<Vec<String>> {
+        parse_group(&self.group)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.name == group)
+            .map(|g| g.members)
+    }
+}
+
+impl Systemctl for Sysusers {
+    fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
+        self.calls.push(call);
+        let argv = call.argv();
+        assert_eq!(argv.len(), 2, "{argv:?}");
+        assert_eq!(argv[0], "/usr/bin/systemd-sysusers");
+        let text = std::fs::read_to_string(self.dir.join(argv[1].trim_start_matches('/'))).unwrap();
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            match f[0] {
+                "u" => {
+                    self.passwd
+                        .push_str(&format!("{}:x:989:989::/:/usr/sbin/nologin\n", f[1]));
+                    self.group.push_str(&format!("{}:x:989:\n", f[1]));
+                }
+                "m" => {
+                    let mut out = String::new();
+                    for l in self.group.lines() {
+                        out.push_str(l);
+                        if l.starts_with(&format!("{}:", f[2])) {
+                            out.push_str(if l.ends_with(':') { "" } else { "," });
+                            out.push_str(f[1]);
+                        }
+                        out.push('\n');
+                    }
+                    self.group = out;
+                }
+                other => panic!("the stand-in applies u and m lines only, not {other}"),
+            }
+        }
+        Ok(ChildStatus::Exited(0))
+    }
+}
+
+fn run_sys(b: &Bed, id: &str, action: &Value, sys: &mut dyn Systemctl) -> Result<Done, Refusal> {
+    put(b, id, action);
+    drain_queue_with(&b.host, sys, &mut Epoch(3), &mut NoFailpoints)
+}
+
+/// The helper's account check, as UnitControl runs it, on the stand-in's files.
+fn account_check(s: &Sysusers, user: &'static str, group: &'static str) -> Result<(), String> {
+    service_account(
+        &parse_passwd(&s.passwd).unwrap(),
+        &parse_group(&s.group).unwrap(),
+        user,
+        group,
+    )
+    .map(|_| ())
+    .map_err(|e| e.rule.to_owned())
+}
+
+/// The oracle test (i) and ALLOW (iii): for every unit the helper may start, the account it requires is missing on a
+/// fresh card (`service_user_missing`, F1), and after InstallRelease of that instance's release carrying the shipped
+/// fragment, `systemd-sysusers` has run on the installed file and the same check passes, with the account in exactly
+/// the seam table's groups.
+#[test]
+fn ct_dep_40_every_account_the_helper_requires_comes_with_its_releases_shipped_fragment() {
+    assert!(!INTERIM_PROVIDER_UNITS.is_empty());
+    for row in &INTERIM_PROVIDER_UNITS {
+        let (user, group) = interim_provider_service_account(row.instance).unwrap_or_else(|| {
+            panic!(
+                "{}: UnitControl refuses a row with no account",
+                row.instance
+            )
+        });
+        let Some(&(_, groups)) = SEAM_ACCOUNTS.iter().find(|(a, _)| *a == user) else {
+            panic!("{user}: not in the seam's accounts table");
+        };
+        let b = bed();
+        let mut s = Sysusers::new(&b);
+        assert_eq!(
+            account_check(&s, user, group),
+            Err("service_user_missing".to_owned()),
+            "{user}: a fresh card has no provider account"
+        );
+        let d = stage_with(&b, row.instance, Some(&shipped(row.instance)));
+        executed(&b, &op(1), run_sys(&b, &op(1), &install(&d), &mut s));
+        assert_eq!(s.calls, [Call::Sysusers(d)], "{user}");
+        assert_eq!(
+            Call::Sysusers(d).argv(),
+            [
+                "/usr/bin/systemd-sysusers".to_owned(),
+                format!("/var/lib/nv-stx/releases/{}/{FRAGMENT}", hex(&d.0))
+            ]
+        );
+        assert_eq!(account_check(&s, user, group), Ok(()), "{user}");
+        for g in [
+            "nvstx-admin",
+            "nvstx-recovery",
+            "nvstx-mdadmin",
+            "nvstx-svcadmit",
+        ] {
+            let member = s.members(g).is_some_and(|m| m.iter().any(|x| x == user));
+            assert_eq!(member, groups.contains(&g), "{user} in {g}");
+        }
+        // the installed file is the shipped bytes, root 0444
+        let installed = release(&b, &d).join(FRAGMENT);
+        assert_eq!(std::fs::read(&installed).unwrap(), shipped(row.instance));
+        assert_eq!(perm(&installed), 0o444);
+        // (iv) the core fragment's check is unchanged: it still refuses a provider account
+        assert_eq!(
+            parse_sysusers(&shipped(row.instance)).unwrap_err().rule,
+            FragmentRule::UnknownAccount,
+            "{user}: the core fragment never declares a provider account"
+        );
+    }
+}
+
+/// DENY (ii): a fragment declaring another user, a pinned id, a group outside the account's ceiling, another
+/// instance's account, a `g` line or a home is refused and `systemd-sysusers` never runs; PRESERVE: the shipped
+/// fragment on the same bed runs it once.
+#[test]
+fn ct_dep_40_a_release_fragment_beyond_its_own_account_is_refused() {
+    let cases: [(&str, &str); 7] = [
+        ("u nvstx-agent - - - -\n", "unknown_account"),
+        ("u root - - - -\n", "unknown_account"),
+        ("u nvstx-cp023 991 - - -\n", "id_pinned"),
+        (
+            "u nvstx-cp023 - - - -\nm nvstx-cp023 nvstx-admin\n",
+            "unknown_account",
+        ),
+        ("u nvstx-authnreference - - - -\n", "unknown_account"),
+        ("u nvstx-cp023 - - - -\ng nvstx-evil -\n", "line_type"),
+        ("u nvstx-cp023 - - /root -\n", "home"),
+    ];
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    for (n, (text, rule)) in (1u32..).zip(cases) {
+        let d = stage_with(&b, "cp-023", Some(text.as_bytes()));
+        let r = run_sys(&b, &op(n), &install(&d), &mut s);
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", rule);
+        assert!(s.calls.is_empty(), "{text:?}: systemd-sysusers ran");
+    }
+    // the authn-reference release may not create the cp-023 account either
+    let d = stage_with(&b, "authn-reference", Some(&shipped("cp-023")));
+    let r = run_sys(&b, &op(20), &install(&d), &mut s);
+    refused(&b, &op(20), r, "DEP_HELPER_REFUSED", "unknown_account");
+    assert!(s.calls.is_empty());
+    // PRESERVE
+    let d = stage_with(&b, "cp-023", Some(&shipped("cp-023")));
+    executed(&b, &op(21), run_sys(&b, &op(21), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::Sysusers(d)]);
+}
+
+/// DENY (ii), manifest half: a fragment in a release whose instance has no account the helper starts (cp-020), or in a
+/// plugin release, is refused before anything is written; PRESERVE: the same release without the fragment installs
+/// and runs nothing.
+#[test]
+fn ct_dep_40_a_fragment_outside_a_provider_with_an_account_writes_nothing() {
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    let d = stage_with(&b, "cp-020", Some(&shipped("cp-023")));
+    let r = run_sys(&b, &op(1), &install(&d), &mut s);
+    refused(&b, &op(1), r, "DEP_HELPER_REFUSED", "no service account");
+    no_release(&b, &d);
+    let ep = interim_provider_entrypoint("cp-023").unwrap();
+    let mut fs = files(ep);
+    fs.push((FRAGMENT, shipped("cp-023"), "0444"));
+    let m = manifest("plugin", "processing-worker", ep, &fs);
+    let d = stage_as(&b, &m, &fs);
+    let r = run_sys(&b, &op(2), &install(&d), &mut s);
+    refused(&b, &op(2), r, "DEP_HELPER_REFUSED", "provider release");
+    no_release(&b, &d);
+    assert!(s.calls.is_empty());
+    // PRESERVE: no fragment, no account step
+    let d = stage_with(&b, "cp-020", None);
+    executed(&b, &op(3), run_sys(&b, &op(3), &install(&d), &mut s));
+    assert!(s.calls.is_empty());
+}
