@@ -2536,6 +2536,239 @@ impl Record for crate::records::cluster_session::PrincipalRecord {
     }
 }
 
+/// (S1.18 issuer codecs) The administrative ProductRealm family tag (§3.4.6 row `0x03`, tuple `realm_id`, System).
+pub const FAMILY_PRODUCT_REALM: u8 = 0x03;
+/// (S1.18 issuer codecs) The administrative PrincipalByLoginName family tag (§3.4.6 row `0x05`, tuple
+/// `realm_id ‖ login_name:esc`, System; nv-stx5's SEAM-03 ruling Q1 of 13 November 2026).
+pub const FAMILY_PRINCIPAL_BY_LOGIN_NAME: u8 = 0x05;
+/// (S1.18 issuer codecs) The administrative LocalCredential family tag (§3.4.6 row `0x25`, tuple
+/// `principal_id ‖ credential_id`, under the principal's home).
+pub const FAMILY_LOCAL_CREDENTIAL: u8 = 0x25;
+
+/// The latched tenant of a `ClusterBootstrap` scope whose grant carries one (P9 9b-3's tenant-rows scope): the one
+/// scope that builds a local account key in this slice. nv-stx5's SEAM-03 ruling Q1 and the XO's of 13 November 2026:
+/// 9b-3 writes the root's `0x03` and `0x05` at System and its `0x25` at `Tenant(t)`, `t` the latched tenant. The S1.18
+/// account lookup and session issue purposes widen this when they land.
+fn account_rows_tenant(scope: &MetadataScope) -> Option<&TenantId> {
+    if scope.purpose == ScopePurpose::ClusterBootstrap
+        && scope.domain == DomainClass::Administrative
+        && scope.namespace.is_none()
+    {
+        scope.tenant.as_ref()
+    } else {
+        None
+    }
+}
+
+/// ProductRealm `0x03` key: System administrative scope, `01 20 00 03 ‖ realm_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductRealmKey {
+    pub realm_id: [u8; 16],
+}
+
+impl ProductRealmKey {
+    /// The key bytes, with no scope check: a store read or write goes through [`RecordKey::encode`].
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for an all-zero realm.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
+        let mut k = KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_PRODUCT_REALM)?;
+        k.id(&self.realm_id)?;
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for ProductRealmKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1) only the tenant-rows bootstrap scope names a realm row here
+        if account_rows_tenant(scope).is_none() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        self.key_bytes()
+    }
+}
+
+/// PrincipalByLoginName `0x05` key: System administrative scope, `01 20 00 05 ‖ realm_id ‖ esc(login)`. `login` is the
+/// canonical login name's bytes (`nv_stx_auth::local::canonical_login`, the node realm's normaliser, applied before
+/// this key is built), stored byte for byte. A login name is never logged: `Debug` shows its length only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginNameKey {
+    pub realm_id: [u8; 16],
+    pub login: Vec<u8>,
+}
+
+impl core::fmt::Debug for LoginNameKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-14 INV-AUZ-41: (nv-stx5's ruling Q1) a login name never reaches a log
+        f.debug_struct("LoginNameKey")
+            .field("realm_id", &self.realm_id)
+            .field("login_len", &self.login.len())
+            .finish()
+    }
+}
+
+impl LoginNameKey {
+    /// The key bytes (key-layout.v1.toml family `0x05`, `realm_id:id128`, `login_name:esc`), with no scope check: a
+    /// store read or write goes through [`RecordKey::encode`]. The error names no login byte.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for an all-zero realm or an empty login; `MD_BOUND_EXCEEDED` above the key bound.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
+        if self.login.is_empty() {
+            return Err(MdCodecError::KeyMalformed("login name is empty").into());
+        }
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::System,
+            FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+        )?;
+        k.id(&self.realm_id)?.esc(&self.login);
+        Ok(k.finish()?)
+    }
+
+    /// The key [`LoginNameKey::key_bytes`] encoded: a System-scope `0x05` key, a non-zero realm and a non-empty,
+    /// terminated login, with no trailing byte.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for any other bytes.
+    pub fn decode(key: &[u8]) -> Result<Self, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        if h.domain != DomainClass::Administrative
+            || h.admin_scope != Some(crate::key::AdminScope::System)
+            || h.family != FAMILY_PRINCIPAL_BY_LOGIN_NAME
+        {
+            return Err(MdCodecError::KeyMalformed("not a system PrincipalByLoginName key").into());
+        }
+        let realm_id = r.id()?;
+        let login = r.esc()?;
+        r.finish()?;
+        if login.is_empty() {
+            return Err(MdCodecError::KeyMalformed("login name is empty").into());
+        }
+        Ok(Self { realm_id, login })
+    }
+}
+
+impl RecordKey for LoginNameKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1: 9b-3 writes 0x05 at System) only the tenant-rows bootstrap
+        // scope names a login-name row here
+        if account_rows_tenant(scope).is_none() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        self.key_bytes()
+    }
+}
+
+/// LocalCredential `0x25` key: under the principal's home, `01 20 01 ‖ tenant ‖ 25 ‖ principal_id ‖ credential_id`
+/// (or `01 20 00 25 ‖ …` for a System home).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalCredentialKey {
+    pub home: Option<TenantId>,
+    pub principal: PrincipalId,
+    pub credential: CredentialId,
+}
+
+impl LocalCredentialKey {
+    /// The key bytes, with no scope check: a store read or write goes through [`RecordKey::encode`].
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the key codec.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
+        let admin = match self.home {
+            None => crate::key::AdminScope::System,
+            Some(t) => crate::key::AdminScope::Tenant(*t.as_bytes()),
+        };
+        let mut k = KeyBuf::administrative(admin, FAMILY_LOCAL_CREDENTIAL)?;
+        k.id(self.principal.as_bytes())?
+            .id(self.credential.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for LocalCredentialKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S1.18; the XO's ruling: the root's 0x25 at Tenant(t)) only the tenant-rows bootstrap
+        // scope names a credential row, and only under its own latched tenant, taken from the scope
+        if account_rows_tenant(scope).is_none_or(|t| self.home.as_ref() != Some(t)) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        self.key_bytes()
+    }
+}
+
+impl Record for crate::records::local_account::ProductRealmBody {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_PRODUCT_REALM;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::local_account::LOCAL_ACCOUNT_SCHEMA_VERSION;
+    type Key = ProductRealmKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, a realm row is read only under its own realm_id
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let realm_id = <[u8; 16]>::try_from(self.realm_id.as_slice())
+            .map_err(|_| MdCodecError::ValueMalformed("realm_id"))?;
+        Ok(Some(ProductRealmKey { realm_id }))
+    }
+}
+
+impl Record for crate::records::local_account::LoginNameEntry {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_PRINCIPAL_BY_LOGIN_NAME;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::local_account::LOCAL_ACCOUNT_SCHEMA_VERSION;
+    type Key = LoginNameKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-38: the body names neither its realm nor its login, so R9 is the key's form: a System-scope 0x05
+    // key with a realm and a login; the value binds its principal, which the account lookup checks against the 0x25 row
+    // (nv-stx5's ruling Q1: 0x25.principal_id == entry.principal_id and 0x04.home == entry.home)
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        Ok(LoginNameKey::decode(key).is_ok())
+    }
+}
+
+impl Record for crate::records::local_account::LocalCredentialBody {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_LOCAL_CREDENTIAL;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::local_account::LOCAL_ACCOUNT_SCHEMA_VERSION;
+    type Key = LocalCredentialKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-38: R9, a credential row is read only under its own principal_id and credential_id; the body does
+    // not name the home, which the §3.5 owner stamp binds to the key's scope (INV-MD-05)
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        if h.domain != DomainClass::Administrative || h.family != FAMILY_LOCAL_CREDENTIAL {
+            return Ok(false);
+        }
+        let principal = r.id()?;
+        let credential = r.id()?;
+        r.finish()?;
+        Ok(principal.as_slice() == self.principal_id.as_slice()
+            && credential.as_slice() == self.credential_id.as_slice())
+    }
+}
+
 /// SEAM-24 §3.12.1 (XO ruling (ii) condition 2, 9 November 2026): the one typed writer of a BackupKeyDependency `0x0B`
 /// row. It writes `dep` at `k` and, in the same transaction, puts the namespace's BackupCoverage as accepted: a row
 /// already accepted keeps its `first_accepted_seq` (the first stays the first, never lowered), and an absent or
@@ -5912,3 +6145,7 @@ pub trait ReadSnapshot: Send {
 #[cfg(test)]
 #[path = "authority_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "authority_local_account_tests.rs"]
+mod local_account_tests;

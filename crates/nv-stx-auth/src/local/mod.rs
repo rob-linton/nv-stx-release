@@ -78,6 +78,18 @@ impl LoginName {
     }
 }
 
+/// The login-name normaliser of every local realm (SEAM-14 §3.3; nv-stx7's S1.18 ruling: a product realm compares
+/// login names exactly as the node realm does): exactly [`LoginName::new`], one function, so a product realm's
+/// PrincipalByLoginName `0x05` key is built from these bytes and compared byte for byte after it. Nothing is folded or
+/// trimmed; a name outside the grammar is refused. The error names no byte of the input: a login name is never
+/// logged and never in an error message.
+///
+/// # Errors
+/// [`AuthError::InvalidInput`].
+pub fn canonical_login(s: &str) -> Result<LoginName, AuthError> {
+    LoginName::new(s)
+}
+
 impl fmt::Debug for LoginName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "LoginName({})", self.0)
@@ -564,5 +576,56 @@ mod tests {
         // nobody exceeds the two permits
         assert!(!may_take(&st(HASH_PERMITS, 0), false));
         assert!(!may_take(&st(HASH_PERMITS, 1), true));
+    }
+
+    /// S1.18 (nv-stx7's ruling: the product realm's normaliser is the node realm's): `canonical_login` and
+    /// `LoginName::new` agree on every input. PRESERVE: accepted names come back byte for byte (no folding or
+    /// trimming). DENY: each refused name is refused by both, with the same error, which names no input byte.
+    #[test]
+    fn s118_canonical_login_is_the_node_realm_normaliser() {
+        let longest = "a".repeat(64);
+        let accepted = [
+            "root",
+            "a",
+            "0",
+            "tenant-root.1",
+            "x_y",
+            "9.-_",
+            longest.as_str(),
+        ];
+        for s in accepted {
+            let c = canonical_login(s).unwrap();
+            assert_eq!(c, LoginName::new(s).unwrap());
+            assert_eq!(c.as_str().as_bytes(), s.as_bytes());
+        }
+        let too_long = "a".repeat(65);
+        let refused = [
+            "",
+            "Root",
+            "ROOT",
+            " root",
+            "root ",
+            ".root",
+            "-root",
+            "_root",
+            "ro ot",
+            "root\0",
+            "r\u{f6}ot",
+            "root@x",
+            "ro/ot",
+            too_long.as_str(),
+        ];
+        for s in refused {
+            let c = canonical_login(s).unwrap_err();
+            let n = LoginName::new(s).unwrap_err();
+            assert_eq!(c, n, "{s:?}");
+            assert_eq!(c, AuthError::InvalidInput);
+            if !s.is_empty() {
+                assert!(
+                    !format!("{c:?} {c}").contains(s),
+                    "the error names the input"
+                );
+            }
+        }
     }
 }
