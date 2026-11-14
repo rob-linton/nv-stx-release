@@ -22,10 +22,12 @@
 //!   (b)) before anything is written. Access only (nv-stx7's ruling Q6): the access, idle and absolute deadlines are all
 //!   `now + MAX_CLUSTER_ACCESS_MS`, from storage's qualified time; no refresh hash. A refused issue (any of the checks)
 //!   writes nothing and answers [`Issue::Refused`], one answer for every cause. The commit is self-marked with the
-//!   scope's CommitId (a standalone `0x16` marker is keyed under a namespace header, which this administrative system
-//!   scope has none of); its reconcile identity is the `0x29` row of the agent's token hash. A commit conflict is
-//!   [`Issue::Conflict`], which the caller settles with [`replay`]; an ambiguous commit is the store's
-//!   `MD_AMBIGUOUS_COMMIT`.
+//!   scope's CommitId, and the Session `0x28` row records that CommitId in its `commit_id` (nv-stx5's ruling (b) of 14
+//!   November 2026): the `0x28` row, written in the same transaction as its `0x29`, is the issue's reconcile row, so no
+//!   standalone `0x16` PublicationMarker is written (one is keyed under a namespace header, which this administrative
+//!   system scope has none of). A `0x28` row whose `commit_id` is not the scope's CommitId is never queued. A commit
+//!   conflict is [`Issue::Conflict`], which the caller settles with [`replay`]; an ambiguous commit is the store's
+//!   `MD_AMBIGUOUS_COMMIT`, reconciled by that CommitId.
 //! - **Owed** (in the PR body): the in-transaction T1 audit row of `mgt.session.created` (nv-stx3's ruling 1). The
 //!   administrative-domain audit families (`0x20` AuditEvent, `0x21` AuditHead, SEAM-03 §3.4.6) have no body schema,
 //!   writer or gate admission yet; their schema IDs are nv-stx's to grant. Until then the issue commits no audit row.
@@ -46,7 +48,7 @@ use nv_stx_metadata::records::cluster_session::{
 use nv_stx_metadata::records::local_account::{
     CREDENTIAL_ACTIVE, LocalCredentialBody, LoginNameEntry, ProductRealmBody, REALM_ACTIVE,
 };
-use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, TenantId};
+use nv_stx_types::id::{ClusterId, CommitId, CredentialId, PrincipalId, TenantId};
 
 /// What a lookup found: the credential, the principal, and the principal's home (the `0x05` entry's; `None` is System).
 #[derive(Clone, PartialEq, Eq)]
@@ -301,12 +303,13 @@ pub async fn session_issue<A: MetadataAuthority>(
     req: &IssueRequest,
 ) -> Result<Issue, MdError> {
     // SEAM-03 INV-MD-02: only the grant's issue scope writes a session, and its commit is self-marked
-    if scope.purpose() != ScopePurpose::ClusterSessionIssue || scope.self_marked_commit().is_none()
-    {
+    let (ScopePurpose::ClusterSessionIssue, Some(commit)) =
+        (scope.purpose(), scope.self_marked_commit().copied())
+    else {
         return Err(violation());
-    }
+    };
     let mut txn = authority.begin(scope, issue_options(scope)).await?;
-    let session = match stage_issue(&mut txn, req).await {
+    let session = match stage_issue(&mut txn, req, &commit).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             let _ = txn.rollback().await;
@@ -317,7 +320,8 @@ pub async fn session_issue<A: MetadataAuthority>(
             return Err(e);
         }
     };
-    // SEAM-20 INV-ERR-13: the commit is self-marked (the scope's CommitId); an undetermined one is MD_AMBIGUOUS_COMMIT
+    // SEAM-20 INV-ERR-13: the commit is self-marked (the scope's CommitId, which the 0x28 row records); an undetermined
+    // one is MD_AMBIGUOUS_COMMIT, reconciled by that CommitId
     match txn.commit(None).await {
         Ok(_) => Ok(Issue::Issued(Box::new(session))),
         // SEAM-03 INV-MD-16: (nv-stx5's ruling Q3 (d)) an existing 0x28 or 0x29 refuses the insert, never overwritten
@@ -331,6 +335,7 @@ pub async fn session_issue<A: MetadataAuthority>(
 async fn stage_issue<T: GuardedTxn>(
     txn: &mut T,
     req: &IssueRequest,
+    commit: &CommitId,
 ) -> Result<Option<ClusterSessionRecord>, MdError> {
     const OP: &str = "session_issue";
     // SEAM-03 INV-MD-16: (SEAM-14 §3.4, nv-stx7's ruling Q2) the credential re-read for update in this transaction:
@@ -400,6 +405,8 @@ async fn stage_issue<T: GuardedTxn>(
         revoke_reason: 0,
         restriction: 0,
         mapped_groups: Vec::new(),
+        // nv-stx5's ruling (b): the issue scope's storage-minted CommitId; this row is the issue's reconcile row
+        commit_id: commit.as_bytes().to_vec(),
     };
     let index = CredentialHashIndexRecord {
         credential_kind: u32::from(KIND_ACCESS_TOKEN),
@@ -424,13 +431,9 @@ async fn stage_issue<T: GuardedTxn>(
         return Ok(None);
     }
     // SEAM-03 INV-MD-16: (nv-stx5's ruling Q3 (a), (d)) inserts if absent, never overwrites
-    txn.put_if_revision(
-        &ClusterSessionKey {
-            session_id: req.session_id,
-        },
-        &session,
-        None,
-    )?;
+    if !insert_session(txn, req.session_id, &session, commit)? {
+        return Ok(None);
+    }
     txn.put_if_revision(
         &CredentialHashIndexKey {
             credential_kind: KIND_ACCESS_TOKEN,
@@ -440,6 +443,28 @@ async fn stage_issue<T: GuardedTxn>(
         None,
     )?;
     Ok(Some(session))
+}
+
+/// Queues the Session `0x28` insert, only if the row records `commit` (the issue scope's CommitId): `Ok(false)`, with
+/// nothing queued, for a row with no commit identity or another one.
+fn insert_session<T: GuardedTxn>(
+    txn: &mut T,
+    session_id: CredentialId,
+    session: &ClusterSessionRecord,
+    commit: &CommitId,
+) -> Result<bool, MdError> {
+    // SEAM-03 INV-MD-16: (nv-stx5's ruling (b)) the 0x28 row is the issue's reconcile row: it names exactly the
+    // CommitId the commit is self-marked with, or it is not written
+    if !session.records_commit(commit) {
+        alarm(
+            "session_issue",
+            "0x28",
+            "the session does not record the issue's CommitId",
+        );
+        return Ok(false);
+    }
+    txn.put_if_revision(&ClusterSessionKey { session_id }, session, None)?;
+    Ok(true)
 }
 
 /// Settles an [`Issue::Conflict`] (nv-stx's ruling Q4: a retry under the same idempotency key replays the stored ID,

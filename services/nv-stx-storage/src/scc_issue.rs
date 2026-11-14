@@ -172,7 +172,8 @@ pub(crate) fn answer_issue<D: IssueDeps>(
     match issue_body(deps, origin, request) {
         Ok(Issued::Body(body)) => ok(body),
         // SEAM-20 INV-ERR-13: an unknown outcome carries its reconcile identity: the issue's self-marked CommitId
-        // (operator audience; the agent answers its caller a plain 503), the 0x29 row of the token hash its record
+        // (operator audience; the agent answers its caller a plain 503), which the Session 0x28 row records (nv-stx5's
+        // ruling (b))
         Ok(Issued::Unknown(commit)) => {
             tracing::warn!(op = "session_issue", code = %err::ERR_OUTCOME_UNKNOWN, "SCC cluster issuer refused");
             let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
@@ -267,7 +268,8 @@ fn issue_body<D: IssueDeps>(
                 }
             }
         }
-        // SEAM-20 INV-ERR-13: the outcome is unknown; the agent answers 503 and the 0x29 row of its hash settles it
+        // SEAM-20 INV-ERR-13: the outcome is unknown; the agent answers 503. The reconcile is `commit`, the same
+        // CommitId this scope was built with and CP-019 wrote into the 0x28 row (nv-stx5's ruling (b))
         Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => return Ok(Issued::Unknown(commit)),
         Err(e) => {
             tracing::warn!(code = %e.code(), "SCC session issue: the store did not commit");

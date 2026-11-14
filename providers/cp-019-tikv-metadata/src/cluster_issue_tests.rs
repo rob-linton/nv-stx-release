@@ -12,7 +12,8 @@
 //!   `Err`, never a miss; a stale credential generation, a credential not Active, a principal not Active or absent, or
 //!   another home refuses the issue and writes nothing; an existing `0x29` or `0x28` refuses the commit and is never
 //!   overwritten (`Conflict`, settled by `replay` for the same principal only); an ambiguous commit is
-//!   `MD_AMBIGUOUS_COMMIT`, reconciled through the `0x29` row; another scope reads nothing.
+//!   `MD_AMBIGUOUS_COMMIT` naming the issue scope's CommitId, which the `0x28` row records (nv-stx5's ruling (b)); a
+//!   `0x28` row with no or another CommitId is never queued; another scope reads nothing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -638,6 +639,16 @@ fn s118_issue_writes_exactly_the_session_and_its_index_in_one_commit() {
         );
         assert!(s.refresh_hash.is_empty() && s.prior_refresh.is_empty());
         assert_eq!(s.state, STATE_ACTIVE);
+        // nv-stx5's ruling (b): the row records the issue scope's CommitId, the one its commit is self-marked with
+        assert_eq!(
+            s.commit_id,
+            issue_scope()
+                .self_marked_commit()
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        );
+        assert!(s.records_commit(&commit(0x31)));
 
         // the verifier's reader finds the very session written (the chain binds)
         let got = block_on(crate::cluster_session::resolve(
@@ -649,6 +660,70 @@ fn s118_issue_writes_exactly_the_session_and_its_index_in_one_commit() {
         .unwrap()
         .expect("the issued session resolves");
         assert_eq!(got.session, *s);
+        assert_eq!(got.session.commit_id, commit(0x31).as_bytes().to_vec());
+    }
+}
+
+/// nv-stx5's ruling (b). DENY: on the issue write path, a `0x28` row with no commit identity or another CommitId than
+/// the issue scope's is never queued (and an all-zero or wrong-length one is refused by the body check before any
+/// write). ALLOW: the row recording the scope's CommitId is queued.
+#[test]
+fn s118_the_session_row_must_record_the_issue_commit() {
+    let store = Store::account(Some(TENANT));
+    let scope = issue_scope();
+    let own = *scope.self_marked_commit().unwrap();
+    let sid = CredentialId::from_bytes(SID).unwrap();
+    let mut txn = block_on(store.begin(&scope, issue_options(&scope))).unwrap();
+    let row = |commit_id: Vec<u8>| ClusterSessionRecord {
+        commit_id,
+        ..session_like()
+    };
+    for (what, commit_id) in [
+        ("no commit identity", Vec::new()),
+        ("another CommitId", commit(0x32).as_bytes().to_vec()),
+    ] {
+        assert!(
+            !insert_session(&mut txn, sid, &row(commit_id), &own).unwrap(),
+            "{what}"
+        );
+        assert!(txn.writes.is_empty(), "{what}: nothing queued");
+    }
+    for (what, commit_id) in [
+        ("an all-zero CommitId", vec![0; 16]),
+        ("a 15-byte CommitId", vec![0x31; 15]),
+    ] {
+        let e = txn
+            .put_if_revision(
+                &ClusterSessionKey { session_id: sid },
+                &row(commit_id),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(e.code(), md::MD_VALUE_MALFORMED, "{what}");
+        assert!(txn.writes.is_empty(), "{what}: nothing queued");
+    }
+    assert!(insert_session(&mut txn, sid, &row(own.as_bytes().to_vec()), &own).unwrap());
+    assert_eq!(txn.writes.len(), 1);
+}
+
+/// A well-formed session row for `SID` (the commit identity is the caller's).
+fn session_like() -> ClusterSessionRecord {
+    ClusterSessionRecord {
+        session_id: SID.to_vec(),
+        principal_id: PID.to_vec(),
+        home_tenant_id: TENANT.to_vec(),
+        cluster_id: CLUSTER.to_vec(),
+        realm_id: REALM.to_vec(),
+        aal: 1,
+        factors: 1,
+        auth_time_ms: T0,
+        principal_state_generation: 7,
+        access_hash: HASH.to_vec(),
+        access_expires_at_ms: T0 + 60_000,
+        idle_expires_at_ms: T0 + 60_000,
+        absolute_expires_at_ms: T0 + 60_000,
+        state: STATE_ACTIVE,
+        ..ClusterSessionRecord::default()
     }
 }
 
@@ -767,18 +842,30 @@ fn s118_an_existing_row_conflicts_and_is_replayed_never_overwritten() {
     assert_eq!(*store.rows.lock().unwrap(), stored, "nothing overwritten");
 }
 
-/// DENY: an ambiguous commit is `MD_AMBIGUOUS_COMMIT`, never an issue or a refusal. Its reconcile identity is the `0x29`
-/// row of the token hash: here the commit landed, and `replay` finds it.
+/// DENY: an ambiguous commit is `MD_AMBIGUOUS_COMMIT`, never an issue or a refusal. It names the issue scope's CommitId
+/// (`ReconcileRef::Commit`), the very one the `0x28` row records (nv-stx5's ruling (b)): here the commit landed, and
+/// `replay` finds that row through the `0x29` of the token hash.
 #[test]
 fn s118_an_ambiguous_commit_is_an_error_reconciled_through_the_index() {
     let store = Store::account(Some(TENANT));
     store.ambiguous.store(true, Ordering::SeqCst);
     let e = issue(&store, &request(Some(TENANT))).unwrap_err();
     assert_eq!(e.code(), md::MD_AMBIGUOUS_COMMIT);
+    let own = commit(0x31);
+    assert_eq!(
+        e.reconcile(),
+        Some(&nv_stx_errors::ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*own.as_bytes()),
+        })
+    );
     let s = block_on(replay(&store, &read_scope(), &request(Some(TENANT))))
         .unwrap()
         .expect("the landed commit is found through its 0x29 row");
     assert_eq!(s.session_id, SID.to_vec());
+    assert!(
+        s.records_commit(&own),
+        "the 0x28 row names the reconcile's CommitId"
+    );
 }
 
 /// DENY: a store failure is the store's error and writes nothing; a scope that is not the self-marked issue scope (the

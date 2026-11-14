@@ -33,9 +33,9 @@ use nv_stx_auth::cluster_session::wire;
 use nv_stx_errors::NvStxError;
 use nv_stx_kernel::authority::LocalService;
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, LocalCredentialKey, LoginNameKey, MarkerPut, MdError,
-    MetadataAuthority, ObjectSelector, PrincipalKey, ProductRealmKey, ReadSnapshot, ReadTs, Record,
-    RecordKey, SnapshotRecord, TxnOptions, VersionRecordView, Versioned,
+    ClusterSessionKey, CommitOutcome, GuardedTxn, LocalCredentialKey, LoginNameKey, MarkerPut,
+    MdError, MetadataAuthority, ObjectSelector, PrincipalKey, ProductRealmKey, ReadSnapshot,
+    ReadTs, Record, RecordKey, SnapshotRecord, TxnOptions, VersionRecordView, Versioned,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::local_account::{
@@ -65,6 +65,8 @@ const CLUSTER: [u8; 16] = [0x09; 16];
 const SID: [u8; 16] = [
     0x3C, 0x91, 0x5E, 0x07, 0xD2, 0x48, 0xAF, 0x13, 0x6B, 0xC4, 0x29, 0x8E, 0x75, 0xF0, 0x1A, 0xB7,
 ];
+/// The CommitId the deps mint for every issue scope.
+const ISSUE_COMMIT: [u8; 16] = [0x31; 16];
 const T0: u64 = 1_800_000_000_000;
 const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA";
 /// Storage's qualified reading: `[T0 - 20, T0 + 20]` ms, `Qualified`.
@@ -331,6 +333,31 @@ impl Deps {
         .unwrap();
         MetadataScope::for_cluster_account_lookup(g)
     }
+    /// The stored Session `0x28` row of the first minted session ID (its key encoded under a real session-read grant's
+    /// scope, as the verifier reads it).
+    fn stored_session(&self) -> ClusterSessionRecord {
+        let live = AdmissionLive {
+            local: self.local,
+            admission: Some(self.local.admission),
+        };
+        let g = nv_stx_kernel::authority::mint_cluster_session_read_grant(
+            &live,
+            &self.local,
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(5)),
+        )
+        .unwrap();
+        let key = ClusterSessionKey {
+            session_id: CredentialId::from_bytes(SID).unwrap(),
+        }
+        .encode(&MetadataScope::for_cluster_session_read(g))
+        .unwrap();
+        let body = self.store.rows.lock().unwrap().get(&key).cloned();
+        <ClusterSessionRecord as Record>::decode_body(
+            &body.expect("the 0x28 row is stored"),
+            <ClusterSessionRecord as Record>::SCHEMA_VERSION,
+        )
+        .unwrap()
+    }
     fn put<R: Record>(&self, k: &R::Key, r: &R) {
         let key = k.encode(&self.key_scope()).unwrap();
         let mut body = Vec::new();
@@ -425,7 +452,7 @@ impl IssueDeps for Deps {
         sid[15] = sid[15].wrapping_add(u8::try_from(n).unwrap());
         Some((
             CredentialId::from_bytes(sid).unwrap(),
-            CommitId::from_bytes([0x31; 16]).unwrap(),
+            CommitId::from_bytes(ISSUE_COMMIT).unwrap(),
         ))
     }
 }
@@ -658,6 +685,8 @@ fn s118_issuer_an_issue_writes_two_rows_and_a_retry_replays() {
     assert!(!got.replayed);
     assert_eq!(d.row_count(), before + 2, "exactly the 0x28 and 0x29 rows");
     assert_eq!(d.store.commits.load(Ordering::SeqCst), 1);
+    // nv-stx5's ruling (b): the 0x28 row records the CommitId storage minted for this issue's scope
+    assert_eq!(d.stored_session().commit_id, ISSUE_COMMIT.to_vec());
 
     let r = send(
         &mut s,
@@ -763,6 +792,10 @@ fn s118_issuer_store_failure_ambiguity_and_no_cluster_are_503() {
     let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(p["reconcile"]["kind"], "commit");
     assert_eq!(p["effect"], "unknown");
+    // nv-stx5's ruling (b): the reconcile names the issue's CommitId, the very one the landed 0x28 row records
+    let own = CommitId::from_bytes(ISSUE_COMMIT).unwrap();
+    assert_eq!(p["reconcile"]["id"], own.to_text());
+    assert!(d.stored_session().records_commit(&own));
 
     let (l, mut d) = (launch(), Deps::new());
     d.seed_account(Some(TENANT));
