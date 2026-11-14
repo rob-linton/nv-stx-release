@@ -1016,9 +1016,17 @@ fn s118_realm_confirm_refuses_an_absent_inactive_or_faulty_row_and_creates_nothi
         RealmConfirm::BodyCheck,
     ));
 
+    // a value owner-stamped for the tenant-scope 0x03 key, stored at the System key (the encoder refuses a tenant
+    // stamp on a System key, so it is built for the key it was stamped for)
     let st = Store::default();
-    let k = realm_key();
-    st.put_raw(k.clone(), value_of(&k, TENANT, &realm()));
+    let mut tenant_key = nv_stx_metadata::key::KeyBuf::administrative(
+        nv_stx_metadata::key::AdminScope::Tenant(TENANT),
+        0x03,
+    )
+    .unwrap();
+    tenant_key.id(&REALM).unwrap();
+    let tenant_key = tenant_key.finish().unwrap();
+    st.put_raw(realm_key(), value_of(&tenant_key, TENANT, &realm()));
     cases.push((
         "a row stamped for a tenant owner",
         st,
