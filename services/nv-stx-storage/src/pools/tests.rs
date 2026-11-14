@@ -375,21 +375,19 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
 
 /// The sizes (§2 task 8): the slot is the PUT path's record size, derived; on the card 192 slots of it (D9-4c: 32
 /// streams, each reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB;
-/// on a generic host (q114) 288 slots for 48 streams, 1152 MiB; 4 read runtime workers; 16 store reads in flight.
+/// on a big generic host (q114, [`get_pool_for`]`(true)`) 288 slots for 48 streams, 1152 MiB; 4 read runtime workers;
+/// 16 store reads in flight.
 #[test]
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
     assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
     assert_eq!(GET_READAHEAD, 4);
     assert_eq!(GET_READ.readahead, GET_READAHEAD);
-    let (slots, bytes, streams) = if cfg!(feature = "generic") {
-        (288, 1152 << 20, 48)
-    } else {
-        (192, 768 << 20, 32)
-    };
-    assert_eq!(GET_POOL.slots, slots);
-    assert_eq!(GET_POOL_BYTES, bytes);
-    assert_eq!(GET_READ.max_streams, streams);
+    assert_eq!(GET_POOL.slots, 192);
+    assert_eq!(GET_POOL_BYTES, 768 << 20);
+    assert_eq!(GET_READ.max_streams, 32);
+    assert_eq!(get_pool_for(true).slots, 288);
+    assert_eq!(get_read_for(true).max_streams, 48);
     assert_eq!(READ_WORKERS.get(), 4);
     assert_eq!(GET_READ.read_workers, 16);
 }
@@ -407,16 +405,17 @@ fn the_get_read_stages_declare_workers_plus_streams() {
         decode: std::sync::Arc::new(StageMeter::new()),
         emit: std::sync::Arc::new(StageMeter::new()),
     };
-    let declared: Vec<u32> = m
-        .sources(&GET_READ)
-        .iter()
-        .map(|s| s.concurrency.get())
-        .collect();
-    let streams = if cfg!(feature = "generic") { 48 } else { 32 };
-    assert_eq!(
-        declared,
-        vec![16 + streams, 2 + streams, 1 + streams, 1 + streams]
-    );
+    for (read, streams) in [(GET_READ, 32), (get_read_for(true), 48)] {
+        let declared: Vec<u32> = m
+            .sources(&read)
+            .iter()
+            .map(|s| s.concurrency.get())
+            .collect();
+        assert_eq!(
+            declared,
+            vec![16 + streams, 2 + streams, 1 + streams, 1 + streams]
+        );
+    }
 }
 
 // ---- logging --------------------------------------------------------------------------------------------------

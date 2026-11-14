@@ -229,7 +229,7 @@ fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
         assert_eq!(c.lbs_per_storage, share);
         assert_eq!(
             Some(c.exec_sessions),
-            exec_sessions_for(share).map(|s| s.min(default_exec_sessions())),
+            exec_sessions_here(share).map(|s| s.min(default_exec_sessions())),
             "{share}"
         );
     }
@@ -247,7 +247,7 @@ fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
     // the bed's `exec_sessions` and the share: the smaller wins
     #[cfg(feature = "bed-file-identity")]
     for (exec_key, share) in [(8, 2), (32, 3), (1, 7), (20, 1)] {
-        let want = exec_key.min(exec_sessions_for(share).unwrap());
+        let want = exec_key.min(exec_sessions_here(share).unwrap());
         let mut v = values(&format!("share-exec-{exec_key}-{share}"));
         v["exec_sessions"] = json!(exec_key);
         v["lbs_per_storage"] = json!(share);
@@ -2063,6 +2063,38 @@ fn the_generic_host_profile_opens_48_exec_sessions_and_the_card_32() {
     // a product start opens this host's default pool (absent lbs_per_storage: 1)
     let c = parse_mapped(&file(values("profile-pool"), ROLE)).expect("valid");
     assert_eq!(c.exec_sessions, default_exec_sessions());
+}
+
+/// q114 (panel wfa78699 M2): nv-stx-storage now holds 56 sessions only on a big generic host and 40 on every smaller
+/// one, so the lb sizes each share by the same host class. ALLOW: a big generic host keeps the 56/48 shares. DENY: on a
+/// small host no share of 1-7 lbs (with their META-only sessions and the re-established slot) exceeds storage's 40.
+#[test]
+fn q114_lb_shares_fit_the_storage_sessions_of_this_host_class() {
+    // ALLOW: big generic host, the 56-session storage: one lb keeps its 48
+    assert_eq!(
+        exec_sessions_sized(1, storage_max_sessions(true), max_exec_sessions(true)),
+        Some(48)
+    );
+    // DENY: small host (40-session storage): every share's exec + META sessions fit, with one slot spare
+    for share in 1..=MAX_LBS_PER_STORAGE {
+        let exec =
+            exec_sessions_sized(share, storage_max_sessions(false), max_exec_sessions(false))
+                .expect("every share fits a small host");
+        let meta = if exec > 1 { META_SESSIONS } else { 0 };
+        assert!(
+            share * (exec + meta) < storage_max_sessions(false),
+            "share {share}: {exec} + {meta}"
+        );
+    }
+    // this process: its shares are its own class's
+    let big = big_generic_host();
+    assert_eq!(big, default_exec_sessions() == 48);
+    for share in 1..=MAX_LBS_PER_STORAGE {
+        assert_eq!(
+            exec_sessions_here(share),
+            exec_sessions_sized(share, storage_max_sessions(big), max_exec_sessions(big))
+        );
+    }
 }
 
 /// q114 (Rob: "48 on big hosts only"; option text "Raise to 48 for large generic hosts; the BF3 card stays at 32"):
