@@ -965,9 +965,10 @@ pub(crate) fn evaluator_for(
 #[cfg(feature = "provider-cp-018")]
 static CP018: std::sync::OnceLock<nv_stx_types::profile::ProviderRef> = std::sync::OnceLock::new();
 
-/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced). Bed
-/// builds only: a product build has no `authz` key and admits none (S1.23), so a namespace selecting CP-018 is 503.
-#[cfg(all(feature = "provider-cp-018", feature = "bed-file-identity"))]
+/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced). Every
+/// build with CP-018 linked (S1.17: the bed's and the product's start call it alike); with no `authz.cp018_provider` key
+/// nothing calls it, so none is admitted and a namespace selecting CP-018 is 503.
+#[cfg(feature = "provider-cp-018")]
 pub(crate) fn admit_cp018(release: nv_stx_types::profile::ProviderRef) -> bool {
     *CP018.get_or_init(|| release) == release
 }
@@ -1898,3 +1899,9 @@ impl NamespaceDecided {
             .map_err(accept_code)
     }
 }
+
+// S1.17: the CP-018 admission in every build with CP-018 linked, a product build's included (the bed's pipeline tests
+// are `tests.rs`)
+#[cfg(all(test, feature = "provider-cp-018"))]
+#[path = "authz_cp018_tests.rs"]
+mod cp018_tests;
