@@ -438,6 +438,28 @@ fn epoch_of(state: &State, node: &[u8; 16]) -> Option<u64> {
     state.epochs.read().ok()?.get(node).copied()
 }
 
+/// The key epoch an `MK` session acts at: its node's associated epoch, only while the pin the handshake authenticated
+/// is still an approved association. `None` (fail closed) when an approved rotation replaced the pin, or on a poisoned
+/// lock. [`reload_associations`] replaces the pins under the `epochs` write lock, so this read sees the pins and the
+/// epochs of one reload.
+fn mk_session_epoch(state: &State, pin: &MgmtPin) -> Option<u64> {
+    let epochs = state.epochs.read().ok()?;
+    session_epoch(&epochs, &state.callers.associations(), pin)
+}
+
+/// [`mk_session_epoch`] over the read state. (SEAM-13 §3.5) After an approved `MK` rotation the old `MK` is ignored:
+/// a session it opened before the approval gets no challenge and no decision, at either epoch.
+fn session_epoch(
+    epochs: &HashMap<[u8; 16], u64>,
+    current: &[MgmtPin],
+    pin: &MgmtPin,
+) -> Option<u64> {
+    if !current.contains(pin) {
+        return None;
+    }
+    epochs.get(pin.node_id.as_bytes()).copied()
+}
+
 /// Re-reads the administrator-approved associations (S5.5 slice 2: the out-of-band approval of an `MK` recovery
 /// rotation, SEAM-13 §3.5; the XO's MINOR (b), 15 November 2026). A node whose key epoch rose gets a `Node` feed entry
 /// revoking every decision below the new epoch, appended before the new fingerprint is accepted, so the old epoch's
@@ -865,8 +887,9 @@ struct Caller {
 
 /// What the session may call (SEAM-13 INV-ID-44).
 enum CallerKind {
-    /// An `MK` session, with its public point: `OpenChallenge` and `SubmitEvidence`.
-    Mk(Vec<u8>),
+    /// An `MK` session, with its public point and the pin its handshake matched: `OpenChallenge` and
+    /// `SubmitEvidence`, each only while that pin is still associated ([`mk_session_epoch`]).
+    Mk(Vec<u8>, MgmtPin),
     /// The card's `agent` leaf: `RequestServiceAdmission` and the feed.
     Agent,
     /// An `lb` or `storage` leaf (S4.17 (a1)): the feed only.
@@ -900,7 +923,7 @@ async fn connection(
                 let point = spki.get(spki.len().saturating_sub(65)..).ok_or("MK key")?;
                 Caller {
                     node: *pin.node_id.as_bytes(),
-                    kind: CallerKind::Mk(point.to_vec()),
+                    kind: CallerKind::Mk(point.to_vec(), pin),
                 }
             }
             Some(VerifierCaller::Agent(node)) => Caller {
@@ -939,17 +962,17 @@ async fn connection(
         let decoded = decode_body(&header, &body);
         let feed_reader = match &caller.kind {
             CallerKind::Agent | CallerKind::FeedReader => true,
-            CallerKind::Mk(_) => {
+            CallerKind::Mk(..) => {
                 decoded.as_ref().is_ok_and(mk_feed_method)
                     && mk_associated_now(&state, &caller.node)
             }
         };
         let reply = match (decoded, &caller.kind) {
-            (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_)) => {
-                open_challenge(&state, &caller, &r)
+            (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_, pin)) => {
+                open_challenge(&state, &caller, pin, &r)
             }
-            (Ok(Message::SubmitEvidence(r)), CallerKind::Mk(mk)) => {
-                submit_evidence(Arc::clone(&state), &caller, mk.clone(), r).await
+            (Ok(Message::SubmitEvidence(r)), CallerKind::Mk(mk, pin)) => {
+                submit_evidence(Arc::clone(&state), &caller, mk.clone(), pin, r).await
             }
             (Ok(Message::ServiceAdmission(r)), CallerKind::Agent) => {
                 request_service_admission(Arc::clone(&state), &caller, r).await
@@ -1086,9 +1109,14 @@ fn to_wire(c: &Challenge<VerifierTypes>) -> ChallengeWire {
     }
 }
 
-fn open_challenge(state: &State, caller: &Caller, r: &OpenChallengeRequest) -> Message {
-    // SEAM-13 INV-ID-44: a challenge only for the caller's own NodeId.
-    if r.node_id.as_slice() != caller.node.as_slice() {
+fn open_challenge(
+    state: &State,
+    caller: &Caller,
+    pin: &MgmtPin,
+    r: &OpenChallengeRequest,
+) -> Message {
+    // SEAM-13 INV-ID-44: a challenge only for the caller's own NodeId, and (§3.5) only while its MK is still associated.
+    if r.node_id.as_slice() != caller.node.as_slice() || mk_session_epoch(state, pin).is_none() {
         return refusal(IdCode::DeviceAssociationMismatch);
     }
     let Some(purpose) = ChallengePurpose::from_code(r.purpose) else {
@@ -1150,6 +1178,7 @@ async fn submit_evidence(
     state: Arc<State>,
     caller: &Caller,
     mk_point: Vec<u8>,
+    pin: &MgmtPin,
     r: SubmitEvidenceRequest,
 ) -> Message {
     let wire = BundleWire::from(r);
@@ -1164,7 +1193,8 @@ async fn submit_evidence(
     if m.node_id != caller.node {
         return refusal(IdCode::DeviceAssociationMismatch);
     }
-    let Some(key_epoch) = epoch_of(&state, &caller.node) else {
+    // (SEAM-13 §3.5) the epoch of the session's own MK: none once an approved rotation replaced it
+    let Some(key_epoch) = mk_session_epoch(&state, pin) else {
         return refusal(IdCode::DeviceAssociationMismatch);
     };
     // CT-ID-37: without an admitted time source no decision is issued, and the challenge is not consumed.
@@ -1979,5 +2009,30 @@ mod tests {
         let r = apply_associations(&a, &mut feed, &mut epochs, &[pin(fp2)], ids, [9; 16], 3_000);
         assert_eq!(r, Ok(vec![]));
         assert_eq!(feed.generation(), g);
+    }
+
+    /// S5.5 slice 2 (SEAM-13 §3.5, pilot review H1): a session the old `MK` opened before the approved rotation acts
+    /// at no epoch. DENY: the old pin after the reload (the node's epoch rose, the pin is gone). ALLOW: the new pin at
+    /// the new epoch, and the old pin before the reload.
+    #[test]
+    fn an_mk_session_acts_only_while_its_pin_is_associated() {
+        let node = NodeId::from_bytes([0x42; 16]).unwrap();
+        let pin = |b| MgmtPin {
+            node_id: node,
+            fingerprint: NodeFingerprint::from_bytes([b; 32]),
+        };
+        let (old, new) = (pin(1), pin(2));
+        let n = *node.as_bytes();
+        // before the approval: the old pin at epoch 1
+        let before: HashMap<[u8; 16], u64> = [(n, 1)].into();
+        assert_eq!(session_epoch(&before, &[old], &old), Some(1));
+        // after the approval: the new pin at epoch 2; the old session gets nothing
+        let after: HashMap<[u8; 16], u64> = [(n, 2)].into();
+        assert_eq!(session_epoch(&after, &[new], &new), Some(2));
+        assert_eq!(
+            session_epoch(&after, &[new], &old),
+            None,
+            "rotated: refused"
+        );
     }
 }

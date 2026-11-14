@@ -132,7 +132,8 @@ impl MkPinnedClientVerifier {
     }
 
     /// Replaces the associations for every later handshake (S5.5 slice 2: the security administrator's approval of a
-    /// rotated `MK`'s fingerprint, SEAM-13 §3.5). A session already established keeps the caller it authenticated.
+    /// rotated `MK`'s fingerprint, SEAM-13 §3.5). A session already established keeps the caller it authenticated;
+    /// the server re-checks an `MK` session's pin against [`Self::associations`] on each challenge and submission.
     pub fn set_associations(&self, associations: Vec<MgmtPin>) {
         // the value is replaced whole; a poisoned lock stays poisoned, so `pins` keeps refusing every caller
         let mut g = self
