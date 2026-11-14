@@ -7,7 +7,7 @@
 //! under the run leaf's verified `dev-*` domain, a [`DataPath`] over one real CP-014 pool (a plain-directory pool in the
 //! run directory, opened by CP-014's `bed_plain_dir` lifecycle and hosted by storage's own `GetHost`), the admitted
 //! CP-018 release and the dev-gate lineage binding owned by `READER`. The store holds the rows of the CP-018 search
-//! fixture (`meta_host::search_cp018_tests::store`: namespace selecting CP-018, `photos` with its bucket policy that
+//! fixture (`meta_serve::search_cp018_tests::store`: namespace selecting CP-018, `photos` with its bucket policy that
 //! denies `READER` `s3:GetObject` under `secret/`, the objects `photos/1.jpg` and `secret/1`), with `photos`
 //! unversioned, its NamespaceFence, an output DestinationGrant and a leased Job, written raw into TiKV.
 //!
@@ -125,7 +125,7 @@ use crate::exec::audit_sealer::AuditSealer;
 use crate::exec::bed_authority::ExecReads;
 use crate::exec::derived::{BetweenHook, DerivedSink, ExtensionRef, LineageBinding, bed_now_ms};
 use crate::exec::reclaim::Reclaimer;
-use crate::meta_host::search_cp018_tests as fx;
+use crate::meta_serve::search_cp018_tests as fx;
 use crate::meta_serve::SharedAuthority;
 use crate::pools::Host as _;
 
