@@ -469,8 +469,8 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
     {
         return Err(invalid());
     }
-    // SEAM-14 INV-AUZ-68 (S4.6, SEAM-06 §3.14.2): an ObjectDelete token is DELETE, or DELETE | RETENTION_BYPASS for a version
-    // DELETE whose GOVERNANCE bypass was allowed; the bypass bit never rides alone
+    // SEAM-14 INV-AUZ-68: (S4.6, SEAM-06 §3.14.2) an ObjectDelete token is DELETE, or DELETE | RETENTION_BYPASS for a
+    // version DELETE whose GOVERNANCE bypass was allowed; the bypass bit never rides alone
     if kind == CapKind::ObjectDelete
         && ops != CapOps::DELETE
         && ops != CapOps::DELETE.with(CapOps::RETENTION_BYPASS)

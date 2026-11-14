@@ -392,7 +392,7 @@ pub fn delete_result_document(quiet: bool, outcomes: &[KeyOutcome<'_>]) -> Vec<u
                 s.push_str("</Deleted>");
             }
             Some(e) => {
-                // SEAM-07 §3.12: a named version that is not there is NoSuchVersion, as for `?versionId=`
+                // S4.6 (SEAM-07 §3.12): a named version that is not there is NoSuchVersion, as for `?versionId=`
                 let resource = if o.version.is_some() {
                     S3Resource::Version
                 } else {

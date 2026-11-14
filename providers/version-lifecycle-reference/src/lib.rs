@@ -367,7 +367,7 @@ impl VersionLifecycleProvider for ReferenceVersioning {
         lock: Option<&[u8]>,
         bypass_governance: bool,
     ) -> Result<(), NvStxError> {
-        // SEAM-06 §3.14.2: the bypass lifts GOVERNANCE only, whatever its date; a hold ON and COMPLIANCE never yield
+        // S4.6 (SEAM-06 §3.14.2): the bypass lifts GOVERNANCE only, whatever its date; a hold ON and COMPLIANCE never yield
         match state_of(lock)? {
             (LegalHold::Off, Some(r))
                 if bypass_governance && r.mode == RetentionMode::Governance =>
