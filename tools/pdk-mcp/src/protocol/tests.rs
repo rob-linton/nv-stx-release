@@ -203,7 +203,7 @@ fn notifications_are_not_answered_and_ping_is() {
 }
 
 #[test]
-fn tools_list_is_exactly_the_32_tools_with_closed_schemas() {
+fn tools_list_is_exactly_the_33_tools_with_closed_schemas() {
     let r = drive(&no_child(), req(3, "tools/list", json!({})).as_bytes(), 1);
     let tools = r[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -242,15 +242,16 @@ fn tools_list_is_exactly_the_32_tools_with_closed_schemas() {
             "dev_faults_list",
             "dev_faults_show",
             "dev_faults_remove",
+            "dev_sessions_readiness",
         ]
     );
-    assert_eq!(tools.len(), 32);
-    // 20 read-only and twelve writes
+    assert_eq!(tools.len(), 33);
+    // 21 read-only and twelve writes
     let read_only = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == json!(true))
         .count();
-    assert_eq!((read_only, tools.len() - read_only), (20, 12));
+    assert_eq!((read_only, tools.len() - read_only), (21, 12));
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -736,6 +737,19 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
             "dev_sessions_show",
             json!({"session_id": DS}),
             &["--output", "json", "console", "dev", "sessions", "show", DS],
+        ),
+        (
+            "dev_sessions_readiness",
+            json!({"session_id": DS}),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "sessions",
+                "readiness",
+                DS,
+            ],
         ),
         (
             "dev_sessions_create",

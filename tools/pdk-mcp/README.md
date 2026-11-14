@@ -16,6 +16,7 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `platform_status` | `nv-stxctl --output json [--profile <p>] platform status` | no |
 | `dev_sessions_list` | `nv-stxctl --output json [--profile <p>] console dev sessions list` | no |
 | `dev_sessions_show` | `nv-stxctl --output json [--profile <p>] console dev sessions show <session_id>` | no |
+| `dev_sessions_readiness` | `nv-stxctl --output json [--profile <p>] console dev sessions readiness <session_id>` | no |
 | `dev_sessions_create` | `nv-stxctl --output json [--profile <p>] console dev sessions create --card <nd_…> [--card …] --workspace <ws> --operations <a,b,…> [--endpoint-allow <e>]… [--ttl <ttl_s>]` | yes: creates a development session |
 | `dev_sessions_stop` | `nv-stxctl --output json [--profile <p>] console dev sessions stop <session_id>` | yes: stops a development session |
 | `dev_os_actions_list` | `nv-stxctl --output json [--profile <p>] console dev os-actions list <session_id>` | no |
@@ -48,7 +49,7 @@ JSON-RPC error -32602 before anything runs. The child's argv is built only from 
 become an option.
 
 - `operations_show` takes `op_id` (the canonical `op_…` text form) and an optional `wait_s` from 1 to 3600.
-- `dev_sessions_show`, `dev_sessions_stop` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
+- `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_stop` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
   form. Every other `dev_*` tool except `dev_sessions_create` takes it too.
 - `dev_os_actions_report` takes four arguments, all required:
   - `session_id`: the canonical `ds_…` text form;

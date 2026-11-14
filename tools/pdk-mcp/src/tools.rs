@@ -612,6 +612,18 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         args: Args::SessionSeq,
         effect: Effect::Stop,
     },
+    // S2.15 parity: served last, so every earlier tool keeps its `tools/list` position
+    ToolSpec {
+        name: "dev_sessions_readiness",
+        description: "Runs `nv-stxctl console dev sessions readiness <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/readiness on the PDK console): each of the session's cards' five \
+                      readiness states (core installed, card registered, development enabled, development channel \
+                      authenticated, data stack ready), as the console sees them now; another administrator's \
+                      session, or none, is not_found (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "sessions", "readiness"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
 ];
 
 /// The `profile` property every tool takes: an `nv-stxctl` profile name.

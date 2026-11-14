@@ -107,6 +107,21 @@ fn each_dev_session_tool_builds_its_exact_argv() {
             &["--output", "json", "console", "dev", "sessions", "show", DS],
         ),
         (
+            "dev_sessions_readiness",
+            json!({"session_id": DS, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "readiness",
+                DS,
+            ],
+        ),
+        (
             "dev_sessions_stop",
             json!({"session_id": DS, "profile": "pdk"}),
             &[
@@ -297,10 +312,14 @@ fn injected_or_malformed_arguments_are_refused() {
 }
 
 /// DENY: a session ID that is an option, reshapes the path, is another kind, upper case, the wrong length, all zeros,
-/// missing or not a string, for show and stop alike. Paired with the ALLOW of the same tools above.
+/// missing or not a string, for show, readiness and stop alike. Paired with the ALLOW of the same tools above.
 #[test]
 fn bad_session_ids_are_refused() {
-    for name in ["dev_sessions_show", "dev_sessions_stop"] {
+    for name in [
+        "dev_sessions_show",
+        "dev_sessions_readiness",
+        "dev_sessions_stop",
+    ] {
         let t = find(name).unwrap();
         for id in [
             json!("-ds_0123456789abcdefghjkmnpqrs"),
@@ -662,8 +681,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 32 tool names, in `tools/list` order.
-const NAMES: [&str; 32] = [
+/// The 33 tool names, in `tools/list` order.
+const NAMES: [&str; 33] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -696,6 +715,7 @@ const NAMES: [&str; 32] = [
     "dev_faults_list",
     "dev_faults_show",
     "dev_faults_remove",
+    "dev_sessions_readiness",
 ];
 
 /// The twelve writing tools, in `tools/list` order.
@@ -714,12 +734,12 @@ const WRITERS: [&str; 12] = [
     "dev_faults_remove",
 ];
 
-/// The listing is exactly 32 tools with closed schemas: 20 read-only and the twelve dev writes, which are the only ones
+/// The listing is exactly 33 tools with closed schemas: 21 read-only and the twelve dev writes, which are the only ones
 /// not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
 fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (32, 12));
-    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 20);
+    assert_eq!((TOOLS.len(), WRITERS.len()), (33, 12));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 21);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS
@@ -2182,8 +2202,8 @@ fn each_faults_tool_builds_its_exact_argv() {
             "{name}"
         );
     }
-    // every faults tool has an exact-argv case above, and they are the last four served
-    assert_eq!(NAMES[28..], FAULT_TOOLS);
+    // every faults tool has an exact-argv case above, and they are the four served before dev_sessions_readiness
+    assert_eq!(NAMES[28..32], FAULT_TOOLS);
     for name in FAULT_TOOLS {
         assert!(cases.iter().any(|(n, _, _)| *n == name), "{name}");
     }

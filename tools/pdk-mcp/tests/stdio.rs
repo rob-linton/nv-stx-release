@@ -212,7 +212,7 @@ fn a_session_over_stdio_answers_each_request_on_its_own_line() {
     assert_eq!(code, Some(0));
     assert!(rest.is_empty(), "{rest:?}");
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 32);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 33);
     assert_eq!(lines[2]["id"], 3);
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(
@@ -605,6 +605,75 @@ fn the_real_nv_stxctl_maps_a_dropped_connection_to_transport_failure() {
         "the real CLI, run directly: {}",
         String::from_utf8_lossy(&direct.stderr)
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// S2.15 parity, end to end through the real CLI: `dev_sessions_readiness` with a console-authority profile runs the
+/// real `nv-stxctl --output json --profile c console dev sessions readiness <ds>` against a local listener that
+/// accepts each connection and closes it. Oracles independent of the adapter: the listener saw the CLI connect (the
+/// CLI's own parser took the verb and the session ID, and a usage error would exit 2 before any connection), and the
+/// adapter reports the CLI's exit 13 as transport_failure.
+#[test]
+fn the_real_nv_stxctl_runs_dev_sessions_readiness_up_to_the_network() {
+    let ctl = real_nv_stxctl();
+    let d = scratch("ready");
+    let (config, state, home) = (d.join("config"), d.join("state"), d.join("home"));
+    for dir in [&config.join("nv-stxctl"), &state.join("nv-stxctl"), &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&accepted);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(conn); // accept, then close: no TLS is ever spoken
+        }
+    });
+    std::fs::write(
+        config.join("nv-stxctl/config.toml"),
+        format!(
+            "version = 1\n\n[profiles.c]\nauthority = \"console\"\nendpoint = \"https://127.0.0.1:{port}\"\npin = \
+             \"sha256:{}\"\n",
+            "ab".repeat(32)
+        ),
+    )
+    .unwrap();
+    // the profile's token file, 0600 and the caller's own (a placeholder: the listener never reads a request)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(state.join("nv-stxctl/c.token"))
+        .unwrap()
+        .write_all(b"pdk-mcp-test-placeholder\n")
+        .unwrap();
+    let env: [(&str, &Path); 3] = [
+        ("HOME", home.as_path()),
+        ("XDG_CONFIG_HOME", config.as_path()),
+        ("XDG_STATE_HOME", state.as_path()),
+    ];
+    let mut s = Session::start(&ctl, &["--timeout", "60"], &env);
+    s.send(&call(
+        1,
+        "dev_sessions_readiness",
+        &json!({"profile": "c", "session_id": "ds_00000000000000000000000001"}),
+    ));
+    let r = s.recv(Duration::from_secs(90));
+    let (code, rest) = s.close(Duration::from_secs(10));
+    assert_eq!(code, Some(0));
+    assert!(rest.is_empty(), "{rest:?}");
+    let res = &r["result"];
+    let sc = &res["structuredContent"];
+    let text = res["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 1,
+        "the CLI never connected: it stopped before the network ({text})"
+    );
+    assert_eq!(sc["exit_code"], 13, "{text}");
+    assert_eq!(sc["kind"], "transport_failure", "{text}");
+    assert_eq!(res["isError"], true);
     let _ = std::fs::remove_dir_all(&d);
 }
 
