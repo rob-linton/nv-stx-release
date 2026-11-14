@@ -780,13 +780,18 @@ fn s4_17_kms_relay_deny_a_revoked_cp023_leaf_by_serial_or_node() {
     });
 }
 
-/// S4.17 DENY (SEAM-13 INV-ID-10, §3.16 rule 3): with no feed, or a feed not caught up, a valid CP-023 leaf is 503
-/// `ID_REVOCATION_FEED_STALE` (kind `freshness_unavailable`, retry with backoff) before the body, nothing reaches the
-/// SCC, and readiness names the reason. The real feed
-/// client before its first quorum snapshot (one voter that never answers) is stale too. ALLOW: the same leaf with a
-/// fresh feed relays and readiness carries no relay reason.
+/// S4.17, as changed by WP-D3-17 L2b (a ruled behaviour change, operator ruling q122; SEAM-13 INV-ID-10 as the XO
+/// approved it). This test asserted 503 for a stale feed too; its intent is kept for what still refuses:
+/// - DENY: with no feed configured or started, a valid CP-023 leaf is 503 `ID_REVOCATION_FEED_STALE` before the body,
+///   nothing reaches the SCC, and readiness names `kms_relay_identity_feed_unavailable`;
+/// - ALLOW (was DENY): a stale feed, and the real feed client before its first quorum snapshot (one voter that never
+///   answers), relay the same leaf, the relay is not closed, and readiness carries the advisory `revocation_feed_stale`
+///   in `data.advisories`, never in `data.reasons` (the SEAM-19 key owner's condition (a));
+/// - DENY: a stale feed that applied an entry revoking the leaf's serial still refuses it, 409 `ID_ADMISSION_REVOKED`,
+///   nothing relayed;
+/// - ALLOW: a fresh feed relays and readiness carries neither reason.
 #[test]
-fn s4_17_kms_relay_deny_no_feed_or_a_stale_feed() {
+fn s4_17_kms_relay_deny_no_feed_and_relay_on_a_stale_feed() {
     rt().block_on(async {
         let b0 = bed("stale-client");
         let held = source::start_feed(
@@ -807,43 +812,80 @@ fn s4_17_kms_relay_deny_no_feed_or_a_stale_feed() {
             b0.id.certified.cert[1].as_ref(),
         )
         .unwrap();
-        let cases: Vec<(&str, Option<RelayFeed>, &str)> = vec![
-            ("no feed", None, "kms_relay_identity_feed_unavailable"),
+        const STALE: &str = nv_stx_identity::revocation::watch::FEED_STALE_REASON;
+        const STALE_ADVISORY: nv_stx_config::readiness::AdvisoryCode =
+            nv_stx_identity::revocation::watch::FEED_STALE_ADVISORY;
+        // DENY: no feed
+        let b = bed("stale");
+        let rec = Recorder::new(Ok(b"ok".to_vec()));
+        let relay = KmsRelay::new(Some(b.trust()), rec.clone()).with_feed(None, STALENESS_MS);
+        assert_eq!(
+            relay.closed_reason(false),
+            Some("kms_relay_identity_feed_unavailable")
+        );
+        let (addr, h) = b.serve(Some(Arc::new(relay))).await;
+        let resp = ask(addr, b.pin(), Some(b.cp023()), &post(b"", 100_000, None)).await;
+        assert_eq!(problem(&resp), (503, "ID_REVOCATION_FEED_STALE".to_owned()));
+        assert!(rec.seen().is_empty());
+        let r = crate::mgmt::session::readiness_body(&h).unwrap();
+        assert!(
+            r.data
+                .reasons
+                .iter()
+                .any(|x| x == "kms_relay_identity_feed_unavailable"),
+            "{:?}",
+            r.data.reasons
+        );
+        // ALLOW (ruled change): a stale feed and the real client before its first snapshot relay, with the alert
+        let cases: Vec<(&str, RelayFeed)> = vec![
             (
                 "a stale feed",
-                Some(Arc::new(Feed {
+                Arc::new(Feed {
                     stale: true,
                     ..Feed::default()
-                })),
-                "kms_relay_identity_feed_stale",
+                }),
             ),
-            (
-                "the feed client before a snapshot",
-                Some(Arc::new(held)),
-                "kms_relay_identity_feed_stale",
-            ),
+            ("the feed client before a snapshot", Arc::new(held)),
         ];
-        for (who, feed, reason) in cases {
-            let b = bed("stale");
+        for (who, feed) in cases {
+            let b = bed("stale-relays");
             let rec = Recorder::new(Ok(b"ok".to_vec()));
-            let relay = KmsRelay::new(Some(b.trust()), rec.clone()).with_feed(feed, STALENESS_MS);
-            assert_eq!(relay.closed_reason(false), Some(reason), "{who}");
+            let relay =
+                KmsRelay::new(Some(b.trust()), rec.clone()).with_feed(Some(feed), STALENESS_MS);
+            assert_eq!(relay.closed_reason(false), None, "{who}: not closed");
+            assert_eq!(relay.alert_advisory(), Some(STALE_ADVISORY), "{who}");
             let (addr, h) = b.serve(Some(Arc::new(relay))).await;
-            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(b"", 100_000, None)).await;
-            assert_eq!(
-                problem(&resp),
-                (503, "ID_REVOCATION_FEED_STALE".to_owned()),
-                "{who}"
-            );
-            assert!(rec.seen().is_empty(), "{who}");
+            let resp = ask(addr, b.pin(), Some(b.cp023()), &post(&opaque(10), 10, None)).await;
+            assert_eq!(parse(&resp).0, 200, "{who}");
+            assert_eq!(rec.seen(), vec![opaque(10)], "{who}");
             let r = crate::mgmt::session::readiness_body(&h).unwrap();
+            // the SEAM-19 key owner's condition (a): an advisory, never a reason
+            assert_eq!(r.data.advisories, vec![STALE_ADVISORY], "{who}");
             assert!(
-                r.data.reasons.iter().any(|x| x == reason),
+                !r.data.reasons.iter().any(|x| x == STALE),
+                "{who}: {:?}",
+                r.data.reasons
+            );
+            assert!(
+                !r.data.reasons.iter().any(|x| x.starts_with("kms_relay_")),
                 "{who}: {:?}",
                 r.data.reasons
             );
         }
-        // ALLOW
+        // DENY: a revocation the stale feed applied is still enforced
+        let b = bed("stale-revoked");
+        let leaf = b.cp023();
+        let feed = Feed {
+            stale: true,
+            serials: vec![leaf_serial(leaf.cert[0].as_ref()).unwrap()],
+            ..Feed::default()
+        };
+        let rec = Recorder::new(Ok(b"ok".to_vec()));
+        let (addr, _h) = b.serve(relay_with(&b, Some(feed), rec.clone())).await;
+        let resp = ask(addr, b.pin(), Some(leaf), &post(b"", 100_000, None)).await;
+        assert_eq!(problem(&resp), (409, "ID_ADMISSION_REVOKED".to_owned()));
+        assert!(rec.seen().is_empty(), "nothing relayed");
+        // ALLOW: fresh, no reason
         let b = bed("stale-allow");
         let rec = Recorder::new(Ok(b"ok".to_vec()));
         let (addr, h) = b.serve(relay_over(&b, rec.clone())).await;
@@ -852,10 +894,14 @@ fn s4_17_kms_relay_deny_no_feed_or_a_stale_feed() {
         assert_eq!(rec.seen(), vec![opaque(10)]);
         let r = crate::mgmt::session::readiness_body(&h).unwrap();
         assert!(
-            !r.data.reasons.iter().any(|x| x.starts_with("kms_relay_")),
+            !r.data
+                .reasons
+                .iter()
+                .any(|x| x.starts_with("kms_relay_") || x == STALE),
             "{:?}",
             r.data.reasons
         );
+        assert!(r.data.advisories.is_empty(), "{:?}", r.data.advisories);
     });
 }
 
