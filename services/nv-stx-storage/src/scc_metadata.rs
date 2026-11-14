@@ -1213,6 +1213,9 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
         // SEAM-03 OD-MD-29: the verified catalog answers only for the asked [tenant, namespace], as for #2308's grant
+        // SEAM-03 INV-MD-61 OD-MD-36: namespace-to-tenant comes from the stand-in until NamespaceOwnership has a body
+        // and a writer (nv-stx5's ruling, 15 Nov 2026); no stand-in or a namespace newer than the catalog is concealed,
+        // never an allow and never generation 0
         self.stand_ins.namespace_authority(scope).is_some()
     }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {

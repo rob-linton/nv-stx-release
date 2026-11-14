@@ -361,6 +361,33 @@ fn s421_c4_an_absent_stripe_row_is_concealed_like_an_unknown_namespace() {
     );
 }
 
+/// nv-stx5's OD-MD-36 condition (b), 15 Nov 2026: with no stand-in loaded (the catalog knows no namespace), a namespace
+/// whose stripe row and the subject's namespace.admin binding are both stored is still concealed, before anything is
+/// read: rows in the store never stand in for the catalog's namespace-to-tenant fact.
+#[test]
+fn s421_od_md_36_no_stand_in_loaded_is_concealed_even_with_rows_stored() {
+    let (l, d) = (launch(), Deps::new());
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d.put_in(
+        &d.authz_scope(TENANT, NS_A),
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+        &PolicyStripe {
+            policy_generation: POLICY,
+        },
+    );
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Concealed
+    );
+    assert_eq!(d.counts(), (0, 0, 0), "nothing read without the catalog");
+}
+
 /// nv-stx5's condition 3: the echoed generation is NsPolicy stripe 0's value at each evaluate's own read, never kept
 /// from an earlier dispatch on the same session: a bump between two evaluates is answered at once.
 #[test]
