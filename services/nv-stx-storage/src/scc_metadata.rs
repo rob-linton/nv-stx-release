@@ -983,16 +983,11 @@ impl ProductHandler {
     /// The live view for `scope`, read now.
     ///
     /// # Errors
-    /// The registered code to answer: the revocation feed not installed or stale, or the namespace read failed
-    /// (`ERR_DEPENDENCY_UNAVAILABLE`, retryable).
+    /// The registered code to answer: the namespace read failed (`ERR_DEPENDENCY_UNAVAILABLE`, retryable). WP-D3-17 L2b
+    /// (q122): a stale or unread revocation feed is an alert, never a refusal, so it no longer answers here.
     fn live(&self, scope: nv_stx_types::NamespaceScope) -> Result<ProfileLive, ErrorCode> {
-        use crate::own_admission::NotAdmitted;
-        let admission = match self.own.admitted_now() {
-            Ok(a) => Some(a),
-            Err(NotAdmitted::FeedStale) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
-            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
-            Err(_) => None,
-        };
+        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
+        let admission = self.own.admitted_now().ok();
         let facts = self
             .rt
             .block_on(nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_exec_facts(
@@ -1200,13 +1195,9 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
-        use crate::own_admission::NotAdmitted;
-        let admission = match self.own.admitted_now() {
-            Ok(a) => Some(a),
-            Err(NotAdmitted::FeedStale) => return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
-            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
-            Err(_) => None,
-        };
+        // q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
+        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
+        let admission = self.own.admitted_now().ok();
         Ok(crate::scc_session::AdmissionLive {
             local: self.local,
             admission,

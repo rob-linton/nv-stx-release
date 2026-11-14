@@ -142,13 +142,9 @@ fn mint_commit() -> Result<nv_stx_types::id::CommitId, ErrorCode> {
 impl ProductHandler {
     /// This instance's admission as verified for this request (`None`: not admitted; the kernel refuses, concealed).
     fn admission_now(&self) -> Result<Option<nv_stx_types::context::AdmissionRef>, ErrorCode> {
-        use crate::own_admission::NotAdmitted;
-        match self.own.admitted_now() {
-            Ok(a) => Ok(Some(a)),
-            Err(NotAdmitted::FeedStale) => Err(err::ERR_DEPENDENCY_UNAVAILABLE),
-            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed)
-            Err(_) => Ok(None),
-        }
+        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant (concealed); since #2325 a
+        // stale feed is not a refusal of its own (the other dispatch arms read `admitted_now().ok()` the same way)
+        Ok(self.own.admitted_now().ok())
     }
 
     /// The grant for a read or a write of `tenant`'s document (`namespace` `None`) or a namespace's.
