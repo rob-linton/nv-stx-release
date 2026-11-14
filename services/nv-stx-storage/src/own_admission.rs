@@ -22,34 +22,23 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// The audience every service-peer decision lists (SEAM-13 §3.15a).
 pub(crate) const PEER_AUDIENCE: &str = "peers";
 
-/// Why a decision read against the revocation feed was refused.
-#[derive(Debug)]
-pub(crate) enum FeedChecked {
-    /// §3.16 rule 3: the feed holds no snapshot yet, or its last message is older than the bound.
-    Stale,
-    /// The decision itself, the feed's entries applied (`DecisionError::Revoked` for an installed entry).
-    Refused(DecisionError),
-}
-
-/// SEAM-13 §3.16 rule 3, then the feed's entries, on ONE clock reading `now_ms`: the acceptor's rule for the lb's
-/// decision, and [`admitted_at`]'s for storage's own.
+/// The decision under the feed's entries (`DecisionError::Revoked` for an applied entry): the acceptor's rule for the
+/// lb's decision, and [`admitted_at`]'s for storage's own.
+///
+/// WP-D3-17 L2b (operator ruling q122; SEAM-13 INV-ID-10 as the XO approved it): the feed's age is never a refusal. A
+/// stale feed, or one not read yet since this process started, is an alert (the feed watch's WARN, readiness reason and
+/// gauge); the decision is judged on its own `not_after` and on every entry already applied, which a stale feed never
+/// lifts.
 ///
 /// # Errors
-/// [`FeedChecked`].
+/// The decision's refusal.
 pub(crate) fn verify_with_feed(
     view: &RevocationView,
-    max_staleness_ms: u64,
-    now_ms: u64,
     bytes: &[u8],
     ctx: &VerifyContext<'_>,
-) -> Result<VerifiedDecision, FeedChecked> {
-    // SEAM-13 INV-ID-10: a feed not installed or not caught up refuses (fail closed), never admits on old knowledge
-    if view.is_fresh(now_ms, max_staleness_ms) {
-        view.verify_decision(bytes, ctx)
-            .map_err(FeedChecked::Refused)
-    } else {
-        Err(FeedChecked::Stale)
-    }
+) -> Result<VerifiedDecision, DecisionError> {
+    // SEAM-13 INV-ID-10: every applied entry is enforced whatever the feed's age; staleness alerts, never refuses
+    view.verify_decision(bytes, ctx)
 }
 
 /// Where [`admitted_at`]'s revocation knowledge comes from.
@@ -66,11 +55,8 @@ pub(crate) enum Revocation<'a> {
         )
     )]
     ById(&'a dyn Fn(&[u8; 16], u64) -> bool),
-    /// A configured feed's view and its §3.16 rule 3 bound ([`verify_with_feed`]).
-    Feed {
-        view: &'a RevocationView,
-        max_staleness_ms: u64,
-    },
+    /// A configured feed's view ([`verify_with_feed`]: its entries, whatever its age).
+    Feed { view: &'a RevocationView },
 }
 
 /// What the instance's own decision is verified against (storage's own trust inputs).
@@ -93,8 +79,6 @@ pub(crate) enum NotAdmitted {
     Expired,
     /// The revocation source covers it.
     Revoked,
-    /// A configured feed is not installed yet or is stale (§3.16 rule 3).
-    FeedStale,
     /// Any other refusal: the signature, the signers, the bound key, the role or an all-zero ID.
     Invalid,
 }
@@ -105,7 +89,6 @@ impl NotAdmitted {
         match self {
             Self::Expired => "expired",
             Self::Revoked => "revoked",
-            Self::FeedStale => "feed stale",
             Self::Invalid => "invalid",
         }
     }
@@ -143,24 +126,18 @@ pub(crate) fn admitted_at(
         DecisionError::Revoked => NotAdmitted::Revoked,
         _ => NotAdmitted::Invalid,
     };
-    let v =
-        match revocation {
-            // SEAM-13 INV-ID-56: no revocation feed configured (a bed has none unless S4.17 (a1) runs): the check is
-            // expiry and signature only
-            Revocation::NotConfigured | Revocation::ById(_) => {
-                verify_decision(decision_bytes, &ctx).map_err(refused)?
-            }
-            // SEAM-13 INV-ID-10: a revoked decision or a feed not installed or stale refuses (fail closed)
-            Revocation::Feed {
-                view,
-                max_staleness_ms,
-            } => verify_with_feed(view, max_staleness_ms, now_ms, decision_bytes, &ctx).map_err(
-                |e| match e {
-                    FeedChecked::Stale => NotAdmitted::FeedStale,
-                    FeedChecked::Refused(e) => refused(e),
-                },
-            )?,
-        };
+    let v = match revocation {
+        // SEAM-13 INV-ID-56: no revocation feed configured (a bed has none unless S4.17 (a1) runs): the check is
+        // expiry and signature only
+        Revocation::NotConfigured | Revocation::ById(_) => {
+            verify_decision(decision_bytes, &ctx).map_err(refused)?
+        }
+        // SEAM-13 INV-ID-10: an applied entry covering storage's own node or decision refuses, whatever the
+        // feed's age (L2b: a stale or unread feed is an alert, never a refusal)
+        Revocation::Feed { view } => {
+            verify_with_feed(view, decision_bytes, &ctx).map_err(refused)?
+        }
+    };
     if !v
         .decision
         .service

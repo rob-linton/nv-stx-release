@@ -41,6 +41,7 @@ use nv_stx_identity::decision::{DecisionKind, MemberKey, VerifyContext, verify_d
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::peer_binding::leaf_spki;
 use nv_stx_identity::revocation::client::{FeedVoter, VerifierSession};
+use nv_stx_identity::revocation::watch;
 use nv_stx_identity::service_peer::PEER_AUDIENCE;
 use nv_stx_identity::svcadmit::{AdmissionParams, RefusalCode, ServicePop};
 use nv_stx_identity::tls::verifier_api::{VerifierServerCheck, verifier_api_client_config};
@@ -229,6 +230,9 @@ struct Slot {
     revoked_at: Option<Option<u64>>,
     retry_at: u64,
     backoff: Option<Duration>,
+    /// (WP-D3-17 L2b, the SEAM-19 key owner's condition 3) The held decision's issued lifetime is not above
+    /// `identity.feed.max_staleness_s`.
+    lifetime_short: bool,
 }
 
 struct Inner {
@@ -269,6 +273,9 @@ pub(crate) struct ServiceLoop {
     pub(crate) timing: Timing,
     /// Unix ms.
     pub(crate) now_ms: fn() -> u64,
+    /// (WP-D3-17 L2b) `identity.feed.max_staleness_s` in milliseconds: each decision held is checked against it (the
+    /// SEAM-19 key owner's condition 3).
+    pub(crate) max_staleness_ms: u64,
 }
 
 /// The hosted roles' decisions: what `agent.svcadmit.local` serves and readiness reads; the loop stops on drop.
@@ -421,6 +428,18 @@ impl ServiceDecisions {
                 s.offer.as_ref()?;
                 reason_of(*r, s.cause?)
             })
+            .collect()
+    }
+
+    /// The readiness advisories (WP-D3-17 L2b, the SEAM-19 key owner's conditions 3 and (a): the lifetime check is an
+    /// advisory, never a reason): once, whichever held decision it is.
+    pub(crate) fn advisories(&self) -> Vec<nv_stx_config::readiness::AdvisoryCode> {
+        let g = self.shared.lock();
+        g.slots
+            .values()
+            .any(|s| s.lifetime_short && s.held.is_some())
+            .then_some(watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY)
+            .into_iter()
             .collect()
     }
 }
@@ -677,6 +696,13 @@ fn run(l: &ServiceLoop, shared: &Shared) {
                     );
                     // the next pass is at the renewal point, never later (the gate poll is minutes)
                     wake = wake.min(served.renew_at_ms);
+                    // WP-D3-17 L2b, the SEAM-19 key owner's condition 3: on every decision held (load or renewal)
+                    s.lifetime_short = watch::check_lifetime(
+                        l.max_staleness_ms,
+                        served.issued_at_ms,
+                        served.not_after_ms,
+                    )
+                    .is_some();
                     s.held = Some(Arc::new(served));
                     s.cause = None;
                     s.retry_at = 0;
@@ -826,5 +852,6 @@ pub(crate) fn open_with(
         trust,
         timing,
         now_ms: source::wall_ms,
+        max_staleness_ms: feed.max_staleness_s.saturating_mul(1000),
     }))
 }
