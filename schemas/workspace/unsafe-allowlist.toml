@@ -42,6 +42,10 @@ crate = [
   # the product QualifiedNow input: one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened, XO ruling on q89 A, 10 Nov 2026)
   # its own L1 crate (libc is [library], INV-WS-38), depended on by nv-stx-lb and nv-stx-storage only, so no core-only graph reaches it (INV-WS-09):
   { name = "nv-stx-kernel-clock",  policy = "restricted", modules = ["adjtimex"],       owner-seam = "SEAM-06", qualification = "CT-LK-*" },
+  # S6.27 (operator decision q116, 13 Nov 2026): nv-stx-storage's idle trim, one malloc_trim(0) through libc on glibc
+  # targets (nothing elsewhere). Its own L1 crate (libc is [library], INV-WS-38), depended on by nv-stx-storage only, so
+  # the service stays forbid(unsafe_code) and no core-only graph reaches it (INV-WS-09):
+  { name = "nv-stx-malloc-trim",   policy = "restricted", modules = ["trim"],           owner-seam = "SEAM-01", qualification = "nv-stx-malloc-trim tests" },
   # S6.27 b1 (XO ruling, 12 Nov 2026): nv-stx-lb's PUT-ETag MD5 block function, compiled for AVX2 and AVX-512 behind
   # #[target_feature] and called only after the run-time feature check; no intrinsic, pointer or asm. Its own L1 crate
   # so nv-stx-lb stays forbid(unsafe_code); the qualification is the crate's md-5 differential at every level the

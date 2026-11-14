@@ -2711,6 +2711,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-malloc-trim"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nv-stx-md5x"
 version = "0.1.0"
 dependencies = [
@@ -2988,6 +2995,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
  "nv-stx-cp-014-xfs-store",
  "nv-stx-cp-015-nvidia-transport",
@@ -3007,6 +3015,7 @@ dependencies = [
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
+ "nv-stx-malloc-trim",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",

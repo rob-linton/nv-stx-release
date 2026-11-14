@@ -15,6 +15,8 @@
 //! - **KMS relay.** [`may_relay_kms_admin`]: the agent relays `KmsAdmin` only to a KMS role that offered
 //!   [`CAP_KMS_ADMIN_V1`]. [`relay_kms_admin`] is the agent's whole session for one request over an
 //!   [`SccTransport`] the caller supplies: `Hello`, the checked `HelloAck`, one `KmsAdmin`, its `KmsAdminResult`.
+//! - **Host dispatch.** [`product_dispatch`] is the agent's own `ProductDispatch` of one `DispatchRequest` to a linked
+//!   handler over the same [`SccTransport`] (S1.18: the cluster session verifier's `internal.auz.session_resolve`).
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -23,6 +25,8 @@ use core::fmt;
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
 use prost::Message as _;
 
+mod host_dispatch;
+pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
 mod faults;
 pub use faults::{CAP_DEV_FAULTS_V1, FaultResult, FaultState, may_relay_dev_faults};
 #[cfg(feature = "dev-failpoints")]

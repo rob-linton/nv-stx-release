@@ -39,7 +39,9 @@ use nv_stx_s3::op::{
     RangeSpec, S3OperationId, VerifiedRequestEvidence,
 };
 use nv_stx_s3::sigv4::EndpointBindingRef;
-use nv_stx_types::context::{AccessClass, ObjectTarget, OperationCode, RequestContext};
+use nv_stx_types::context::{
+    AccessClass, EncryptionSummary, ObjectTarget, OperationCode, RequestContext,
+};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     InternalGenerationId, InternalGenerationKind, RequestKind, ScopedCapabilityKind,
@@ -52,6 +54,7 @@ use zeroize::Zeroizing;
 use super::authn::GrantFacts;
 use super::authz::{self, Decided};
 use super::exec::{DispatchParts, ExecClient, GetOut, INLINE_WINDOW, PutMetadata};
+use super::lineage::Caller;
 use super::relay::{
     Relay, VALIDATED_FRAMING_LENGTH, domain, envelope_scope, evidence, exec_err, issue_object, pins,
 };
@@ -111,6 +114,20 @@ fn at(stage: Stage) -> impl Fn(S3Error) -> Failed {
 
 fn internal(stage: Stage) -> Failed {
     (S3Error::code(err::ERR_INTERNAL), stage)
+}
+
+/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09; SEAM-07 §3.16): a copy whose source or destination bucket is encrypted is
+/// refused `ERR_UNSUPPORTED` (501 NotImplemented), after both decisions and before the source is resolved, read or
+/// written. Otherwise a copy out of an encrypted bucket would decrypt its records through the GET and write them as
+/// raw records, and a copy into one would reach a PUT or part path that does not reseal what it read. CopyObject and
+/// UploadPartCopy, either side, every pair of profiles.
+fn refuse_encrypted(src: &Side, dst: &Side) -> Result<(), Failed> {
+    let encrypted = |s: &Side| !matches!(s.decided.bucket.encryption.mode, EncryptionSummary::None);
+    // interim until re-seal copy: encrypted-to-encrypted is refused too, as is either side encrypted
+    if encrypted(src) || encrypted(dst) {
+        return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
+    }
+    Ok(())
 }
 
 /// A copy response's `LastModified`: the upper bound of the head's qualified time, in Unix milliseconds. An instant
@@ -200,6 +217,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let dst = self
             .copy_side(&c, S3OperationId::PutObject, dst_bucket, dst_key)
             .await?;
+        refuse_encrypted(&src, &dst)?;
         // the source version, pinned from metadata alone (a miss is NoSuchKey with no EXEC session, as a HEAD's)
         let plan = self
             .copy_source_plan(&c, &src)
@@ -267,6 +285,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let dst = self
             .copy_side(&c, S3OperationId::UploadPart, dst_bucket, dst_key)
             .await?;
+        refuse_encrypted(&src, &dst)?;
         let plan = self
             .copy_source_plan(&c, &src)
             .await
@@ -433,10 +452,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             close: false,
             before_accepted: None,
             resolved: None,
+            // S3.5 slice 3b-i: the copy's caller, whose rights a derived source's sources are decided on
+            caller: Some(Caller::new(c.endpoint, c.grant, c.restriction, &c.now)),
         };
         // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists
-        self.resolve_current(&r, &eh, scope, &c.source.key).await
+        let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
+        // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): a derived source is guarded before any read, the zero-length source (no
+        // read at all) included; CopyObject and UploadPartCopy both take this path
+        self.guard_lineage(&r, &plan).await?;
+        Ok(plan)
     }
 
     /// The bytes `[first, end)` of the source's pinned version, gathered whole (SEAM-05 INV-IO-28: one pinned

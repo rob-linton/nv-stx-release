@@ -855,6 +855,7 @@ mod tests {
                 now_ns: 0,
                 removed_event_id: None,
                 withdraw: &[],
+                withdraw_chunks: &[],
                 withdraw_ids: &[],
                 versioning: None,
                 marker_generation: None,

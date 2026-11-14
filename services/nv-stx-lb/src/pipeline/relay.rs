@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, ext, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -137,6 +137,10 @@ pub(crate) struct Relay<'r, 'p> {
     /// relay uses it and resolves nothing again (one snapshot, so no PUT in between can move the holder).
     /// `None`: the relay resolves as before (a single-target pool keeps B3's unresolved GET).
     pub(crate) resolved: Option<&'r Result<LbReadPlan, crate::meta::MetaError>>,
+    /// (S3.5 slice 3b-i) The caller a derived version's sources are authorized for ([`Pipeline::guard_lineage`]).
+    /// `None` only where no read is relayed (a DELETE, a DeleteObjects entry); a derived version's read with none is
+    /// refused (fail closed).
+    pub(crate) caller: Option<super::lineage::Caller<'r>>,
 }
 
 /// What a relay produced.
@@ -190,6 +194,26 @@ pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvid
 
 pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
+}
+
+/// S3.5 slice 3b-i: the origin of the `EXT_LINEAGE_DENIED` an unresolved GET answers when storage refused its unpinned
+/// read of a derived version (storage serves a derived version only to a read that pinned its generation, after the
+/// lb's [`Pipeline::guard_lineage`]). No response renders it; [`Pipeline::relay`] reads it and takes the resolved path.
+pub(crate) const UNPINNED_LINEAGE_ORIGIN: &str = "nv-stx-lb/relay.unpinned-lineage";
+
+/// The marked refusal [`UNPINNED_LINEAGE_ORIGIN`] names.
+fn unpinned_lineage() -> S3Error {
+    S3Error::new(
+        NvStxError::builder(ext::EXT_LINEAGE_DENIED)
+            .origin(UNPINNED_LINEAGE_ORIGIN)
+            .build(),
+    )
+}
+
+/// Whether `e` is [`unpinned_lineage`]: the only refusal [`Pipeline::relay`] answers by resolving and guarding.
+fn is_unpinned_lineage(e: &S3Error) -> bool {
+    e.error().code() == ext::EXT_LINEAGE_DENIED
+        && e.error().origin() == Some(UNPINNED_LINEAGE_ORIGIN)
 }
 
 /// B3 (SEAM-20 INV-ERR-06): the code an unresolved GET's refusal renders with. The worker answers an absent key, a
@@ -600,6 +624,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             // the request's own selector (main's `versionId=null`, SEAM-07 INV-S3-32): the relay reuses this plan, so it
             // is resolved exactly as the relay would resolve it
             let selector = self.adapter.normalize(r.p, r.ev)?.version;
+            // S3.5 slice 3b-i: a derived version's plan is guarded where the relay takes it (its resolved path, before
+            // the conditions and any capability), once per plan, never here as well
             self.resolve_version(r, &eh, scope, key_bytes, selector)
                 .await?
         } else {
@@ -649,6 +675,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             version,
             range: None,
             window_pages: 1,
+            // S3.5 slice 3a: this lb guards a lineage version's reads itself ([`Pipeline::guard_lineage`]), and its
+            // DELETE needs the plan, so CP-019 plans the version instead of refusing it
+            lineage_aware: true,
         }
     }
 
@@ -726,6 +755,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let plan = self
             .resolve_version(&r, &eh, scope, key_bytes, normalized.version)
             .await?;
+        // S3.5 slice 3b-i: a HEAD is answered from the plan alone, so storage's check never sees it: the lb's guard runs
+        self.guard_lineage(&r, &plan).await?;
         precondition(&normalized.conditions, &plan)?;
         let version = version_header(&plan, normalized.version);
         // LbReadPlan 15: the resolved version's stored user metadata
@@ -763,6 +794,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // SEAM-05 INV-IO-29: the answer discloses only what the resolved, released version's plan holds (its version)
         let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        // S3.5 slice 3b-i (3a review MED): a derived version's tags are read from the plan alone, so they are guarded
+        self.guard_lineage(&r, &plan).await?;
         let version = plan.public_version.map(|v| v.to_string());
         let tags = pairs(plan.tags.iter().map(|t| (&t.key, &t.value)));
         Ok(self.adapter.render_success(
@@ -801,8 +834,39 @@ impl<C: MonotonicClock> Pipeline<C> {
         let Some(key_bytes) = r.p.key() else {
             return Err(code(err::ERR_INTERNAL));
         };
-        self.relay_normalized(exec, r, normalized, key_bytes, body)
+        match self
+            .relay_normalized(exec, r, normalized, key_bytes, body)
             .await
+        {
+            // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): the current version is a derived one, which storage reads only
+            // pinned. Nothing reached the client: it is resolved (C2) and taken by the resolved path, whose guard decides
+            // its sources before any capability. Only an unresolved GET of the current version is marked, once
+            Err(e) if is_unpinned_lineage(&e) => {
+                let scope = *r.authority.scope();
+                let eh = MetaHeader {
+                    scope: envelope_scope(&scope, &r.decided.view),
+                    ..r.header.clone()
+                };
+                let resolved = Ok(self.resolve_current(&r, &eh, scope, key_bytes).await?);
+                let r = Relay {
+                    resolved: Some(&resolved),
+                    ..r
+                };
+                let normalized = self.adapter.normalize(r.p, r.ev)?;
+                let answered = self
+                    .relay_normalized(exec, r, normalized, key_bytes, body)
+                    .await;
+                // a pinned read is never marked; should one be, it is the plain refusal, never a second attempt
+                answered.map_err(|e| {
+                    if is_unpinned_lineage(&e) {
+                        code(ext::EXT_LINEAGE_DENIED)
+                    } else {
+                        e
+                    }
+                })
+            }
+            other => other,
+        }
     }
 
     /// E4b: [`Self::relay`] on the session [`Self::route`] picks from `pool` (one session for the whole relay, D9-4c),
@@ -1211,7 +1275,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             .bucket_versioning
             .is_some_and(|v| v != nv_stx_metadata::records::policy_state::Versioning::Unversioned);
         if get && versioned_bucket && unresolved_if_match.is_some() && r.resolved.is_none() {
-            self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let current = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            // S3.5 slice 3b-i: storage refuses an unpinned read of a derived version, so it is read pinned: `relay`
+            // resolves it again and the resolved path guards it
+            if current.lineage_ref.is_some() {
+                return Err(unpinned_lineage());
+            }
         }
         // E4b: a GET routed by its holder's plan (a multi-target pool) takes the resolved path with that plan
         let unresolved_if_match = unresolved_if_match.filter(|_| r.resolved.is_none());
@@ -1360,6 +1429,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                 (Ok(()), None) => Err(code(err::ERR_INTERNAL)),
                 // nothing on the connection yet: the worker's refusal renders as a resolved GET's would (a miss and a
                 // current delete marker are the one concealed NoSuchKey, IO_NOT_FOUND; 412; 416; 403 unreleased)
+                // S3.5 slice 3b-i: storage refused an unpinned read of a derived version before anything reached the
+                // client; `relay` resolves it, guards its sources and reads it pinned
+                (Err(e), _) if !started && e.code == ext::EXT_LINEAGE_DENIED => {
+                    Err(unpinned_lineage())
+                }
                 (Err(e), _) if !started => {
                     // SEAM-14 INV-AUZ-29: the worker found the decision's policy or a guard moved since it was read;
                     // the cached answer for this credential and bucket is dropped, and the request refused
@@ -1395,6 +1469,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .await?
                 }
             };
+            // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): before the conditions, the zero-length answer and any capability;
+            // every plan a GET reads pinned passes here, the one a route resolved included
+            self.guard_lineage(&r, &plan).await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =

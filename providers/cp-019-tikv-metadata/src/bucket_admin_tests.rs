@@ -84,6 +84,10 @@ pub(crate) struct Mem {
     pages: AtomicUsize,
     /// Point reads (`get`, `get_for_update`) through a transaction.
     reads: AtomicUsize,
+    /// (KMS 2e (ii-a2)) Each point read's key and whether it was locking (`get_for_update`), in order.
+    read_log: Mutex<Vec<(Vec<u8>, bool)>>,
+    /// (KMS 2e (ii-a2)) Guards a transaction asked to bind (every one is refused here).
+    guards: AtomicUsize,
 }
 
 impl Mem {
@@ -96,6 +100,14 @@ impl Mem {
     }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
+    }
+    /// Every point read so far: its key and whether it was locking.
+    pub(crate) fn read_log(&self) -> Vec<(Vec<u8>, bool)> {
+        self.read_log.lock().unwrap().clone()
+    }
+    /// How many guards transactions asked to bind.
+    pub(crate) fn guards(&self) -> usize {
+        self.guards.load(Ordering::SeqCst)
     }
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
@@ -175,9 +187,14 @@ pub(crate) struct MemTxn<'a> {
 }
 
 impl MemTxn<'_> {
-    fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+    fn read<R: Record>(&self, k: &R::Key, locked: bool) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
         let key = k.encode(&self.scope)?;
+        self.mem
+            .read_log
+            .lock()
+            .unwrap()
+            .push((key.clone(), locked));
         let bytes = self.mem.rows.lock().unwrap().get(&key).cloned();
         bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
@@ -239,7 +256,7 @@ impl GuardedTxn for MemTxn<'_> {
         1
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
-        self.read(k)
+        self.read(k, false)
     }
     // (S4.7) the identity-mapping listing's range read: the range's bounds under this scope, in key order
     async fn scan<R: Record>(
@@ -267,7 +284,7 @@ impl GuardedTxn for MemTxn<'_> {
         &mut self,
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        self.read(k)
+        self.read(k, true)
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         self.queue(k, Some(v), Expect::Any)
@@ -288,6 +305,7 @@ impl GuardedTxn for MemTxn<'_> {
         self.queue::<R>(k, None, Expect::Any)
     }
     async fn guard(&mut self, _g: nv_stx_metadata::authority::Guard) -> Result<(), MdError> {
+        self.mem.guards.fetch_add(1, Ordering::SeqCst);
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
     async fn get_fenced<R: Record>(
@@ -898,6 +916,7 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
             buckets: vec![vec![b; 16]],
             epoch: 1,
             seen: 0,
+            features: 0,
         };
         let owner = nv_stx_types::NamespaceScope {
             tenant: s.tenant_id().unwrap(),

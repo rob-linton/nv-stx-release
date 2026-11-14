@@ -18,13 +18,15 @@
 //!   a part of an unknown or closed request, a header (role, origin) that changes between parts, a total over 1 MiB +
 //!   64 KiB, more than 32 open. A part whose own `request_id` is malformed cannot be answered and is dropped (logged).
 //! - **Before any handler** (the SEAM-17 owners' ruling, 13 November 2026), in this order: the origin is present and well
-//!   formed (`check_origin`); the role is `metadata` (`authorization` is unsupported until its handler exists, never a
-//!   silent no-op; anything else a protocol violation); the request decodes and passes every field rule; its
-//!   `request_id` is the SCC part's; and the [allowlist](allowed), keyed by origin and deny by default, names its
-//!   operation. Each refusal is logged with the origin (code, provider, digest) and the operation, never the body.
+//!   formed (`check_origin`); the role is `metadata` or `authorization` (anything else a protocol violation); the request
+//!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is the one
+//!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`; every other is
+//!   `ERR_UNSUPPORTED`, never a silent no-op); and the role's allowlist ([`allowed`] for `metadata`,
+//!   `scc_session::allowed` for `authorization`), keyed by origin and deny by default, names its operation. Each refusal
+//!   is logged with the origin (code, provider, digest) and the operation, never the body.
 //! - **HelloAck**: role `Storage`, this pid, the launch's `NVSTX_INSTANCE_TOKEN` (read once at start, never logged), the
 //!   interim loaded-artifact digest (SHA-256 of this executable, as nv-stx-kms does until the SEAM-19 manifest digest
-//!   reaches the process), this release's version and `mgmt-handler.v1:metadata`.
+//!   reaches the process), this release's version, `mgmt-handler.v1:metadata` and `mgmt-handler.v1:authorization`.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -147,6 +149,7 @@ impl SccLaunch {
             instance_token: self.token.wire_bytes().to_vec(),
             loaded_artifact_digest: self.digest.to_vec(),
             release_version: env!("CARGO_PKG_VERSION").to_owned(),
+            // (S1.18 step 4) the Authorization role answers `internal.auz.session_resolve` (`scc_session`)
             capabilities: capabilities(),
         }
     }
@@ -160,12 +163,16 @@ fn capabilities() -> Vec<String> {
     {
         vec![
             HandlerRole::Metadata.capability(),
+            HandlerRole::Authorization.capability(),
             scc::CAP_DEV_FAULTS_V1.to_owned(),
         ]
     }
     #[cfg(not(feature = "dev-failpoints"))]
     {
-        vec![HandlerRole::Metadata.capability()]
+        vec![
+            HandlerRole::Metadata.capability(),
+            HandlerRole::Authorization.capability(),
+        ]
     }
 }
 
@@ -294,17 +301,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             }
         };
         let (code, provider, digest) = shown(&origin);
-        match HandlerRole::from_wire(role) {
-            Some(HandlerRole::Metadata) => {}
-            Some(HandlerRole::Authorization) => {
-                tracing::warn!(
-                    role,
-                    origin_code = code,
-                    provider,
-                    "SCC dispatch refused: no authorization handler"
-                );
-                return self.refuse(&a.request_id, err::ERR_UNSUPPORTED);
-            }
+        let handler_role = match HandlerRole::from_wire(role) {
+            Some(r @ (HandlerRole::Metadata | HandlerRole::Authorization)) => r,
             _ => {
                 tracing::warn!(
                     role,
@@ -314,7 +312,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                 );
                 return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
             }
-        }
+        };
         let request = match dispatch::decode_request(&a.encoded) {
             Ok(r) => r,
             Err(e) => {
@@ -337,7 +335,25 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             );
             return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
         }
-        if !allowed(&origin, &request.operation) {
+        // (S1.18 step 4) the Authorization role serves `internal.auz.session_resolve` alone; any other operation of the
+        // role is unsupported, never a silent no-op, whatever its origin
+        if handler_role == HandlerRole::Authorization
+            && !crate::scc_session::served(&request.operation)
+        {
+            tracing::warn!(
+                operation = %request.operation,
+                origin_code = code,
+                provider,
+                "SCC dispatch refused: an authorization operation storage does not serve"
+            );
+            return self.refuse(&a.request_id, err::ERR_UNSUPPORTED);
+        }
+        // each role's allowlist names its own operations only, so an operation never crosses roles
+        let admitted = match handler_role {
+            HandlerRole::Authorization => crate::scc_session::allowed(&origin, &request.operation),
+            _ => allowed(&origin, &request.operation),
+        };
+        if !admitted {
             tracing::warn!(
                 operation = %request.operation,
                 origin_code = code,
@@ -568,6 +584,9 @@ pub(crate) struct ProductHandler {
     /// This process's audit `boot_epoch` (the S1 spool's boot, >= 1); `None`: the spool did not open, and every update
     /// is refused before anything is read or written.
     boot_epoch: Option<u32>,
+    /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
+    /// qualified time.
+    time: crate::time_sampler::TimeHandle,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -665,11 +684,14 @@ struct Caller {
     /// SEAM-17 field 9.3, the agent's SEAM-18 `idempotency_digest`: copied into the audit event only, never a
     /// deduplication key or an authority input (nv-stx3's and nv-stx's rulings of 13 November 2026).
     actor_key_digest: Option<[u8; 32]>,
+    /// SEAM-17 field 14: the Principal `0x04` state generation the agent verified the cluster session at; CP-019's
+    /// owner check requires the row to be at exactly this generation (KMS 2e (ii-a2), nv-stx5's ruling D).
+    principal_state_generation: u64,
 }
 
-/// The request's [`Caller`], or `None` when field 4 or 9 is absent or breaks a rule (a principal that is not a SEAM-02
-/// `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
-/// `actor_key_digest` present but not 32 bytes).
+/// The request's [`Caller`], or `None` when field 4, 9 or 14 is absent or breaks a rule (a principal that is not a
+/// SEAM-02 `PrincipalContext`, a fingerprint other than 8 bytes, a digest other than 32 bytes or all zero, an
+/// `actor_key_digest` present but not 32 bytes, a principal state generation of 0).
 fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     let principal = request.principal.as_ref()?.to_domain()?.principal;
     let binding = request.idempotency.as_ref()?;
@@ -678,11 +700,16 @@ fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     if !binding.actor_key_digest_ok() {
         return None;
     }
+    // SEAM-14 INV-AUZ-62: 0 is "absent"; without the session's generation the owner check cannot run (ruling D)
+    if request.principal_state_generation == 0 {
+        return None;
+    }
     Some(Caller {
         principal,
         fingerprint,
         digest,
         actor_key_digest: binding.actor_key_digest(),
+        principal_state_generation: request.principal_state_generation,
     })
 }
 
@@ -972,6 +999,7 @@ impl ProductHandler {
         local: nv_stx_kernel::authority::LocalService,
         rt: tokio::runtime::Handle,
         boot_epoch: Option<u32>,
+        time: crate::time_sampler::TimeHandle,
     ) -> Self {
         Self {
             authority,
@@ -980,6 +1008,7 @@ impl ProductHandler {
             local,
             rt,
             boot_epoch,
+            time,
         }
     }
 
@@ -1112,6 +1141,7 @@ impl ProductHandler {
             committed_unix_ms: crate::exec::audit_s1::wall_ns()
                 .div_euclid(1_000_000)
                 .max(1),
+            principal_state_generation: caller.principal_state_generation,
         };
         let result = self.rt.block_on(
             nv_stx_cp_019_tikv_metadata::namespace_profile::update_namespace_profile(
@@ -1182,8 +1212,45 @@ fn profile_answer(
     }
 }
 
+// (S1.18 step 4) the product's inputs to one `internal.auz.session_resolve`: the same store, admission and runtime the
+// profile update uses, and the verified catalog's cluster
+impl crate::scc_session::SessionResolveDeps for ProductHandler {
+    type Authority = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    type Live = crate::scc_session::AdmissionLive;
+    fn authority(&self) -> &Self::Authority {
+        self.authority.authority()
+    }
+    fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
+        self.stand_ins.cluster()
+    }
+    fn local(&self) -> &nv_stx_kernel::authority::LocalService {
+        &self.local
+    }
+    fn time(&self) -> Option<nv_stx_auth::cluster_session::wire::ServedTime> {
+        // SEAM-14 OD-AUZ-05: (XO ruling TT-A1) the T2 Evaluator's qualified time, never the kernel or system clock
+        let (q, quality) = self.time.now().ok()?;
+        crate::scc_session::served_time(&q, quality)
+    }
+    fn live(&self) -> Result<Self::Live, ErrorCode> {
+        use crate::own_admission::NotAdmitted;
+        let admission = match self.own.admitted_now() {
+            Ok(a) => Some(a),
+            Err(NotAdmitted::FeedStale) => return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
+            Err(_) => None,
+        };
+        Ok(crate::scc_session::AdmissionLive {
+            local: self.local,
+            admission,
+        })
+    }
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        self.rt.block_on(f)
+    }
+}
+
 impl MetadataHandler for ProductHandler {
-    fn handle(&self, _origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
+    fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
         let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
             // decode_request checked it; never reached
             return DispatchResponse {
@@ -1195,7 +1262,11 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
-            // the allowlist names nothing else; a new entry needs its own arm here
+            // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
+            crate::scc_session::OP_SESSION_RESOLVE => {
+                crate::scc_session::answer(self, origin, &id, request)
+            }
+            // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
                     status: 501,
@@ -1217,6 +1288,7 @@ pub(crate) fn start(
     own: &Arc<crate::acceptor::OwnAdmission>,
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
+    time: crate::time_sampler::TimeHandle,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
@@ -1230,6 +1302,7 @@ pub(crate) fn start(
         local,
         tokio::runtime::Handle::current(),
         boot_epoch,
+        time,
     ));
 }
 

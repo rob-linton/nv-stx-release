@@ -1430,6 +1430,7 @@ fn node_window_rows_scan_one_per_node_and_refuse_a_misplaced_or_foreign_row() {
         buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
         epoch: 3,
         seen: 120,
+        features: 0,
     };
     let at = |s: &MetadataScope, n: u8| NodeWindowKey { node: node(n) }.encode(s).unwrap();
     let row =
@@ -1495,6 +1496,7 @@ fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_boun
             buckets: Vec::new(),
             epoch: 1,
             seen: 0,
+            features: 0,
         };
         let v = stored_record(&a, &key, &w, 0);
         (key, v)
@@ -1621,4 +1623,97 @@ fn record_entry_key_is_the_owners_group() {
             md::MD_VALUE_MALFORMED
         );
     }
+}
+
+/// S3.5 slice 2 (SEAM-03 INV-MD-39; the SEAM-03 owner's two-mismatch rule, mirroring md.binding-settings): on the
+/// store path an ObjectVersion's header requires `md.lineage` (SEAM-02 §3.12 0x0005) exactly when its body carries
+/// field 24 `lineage_ref`. `check_caps_rule` runs on every write (the commit) and every read (`decode_record`).
+/// PRESERVE: an ordinary version with no capability, and a lineage version with it, are written and read back.
+/// DENY: the capability without field 24, and field 24 without the capability, are both refused on write and on read.
+#[test]
+fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
+    use nv_stx_metadata::records::publication::{EntryKind, ManifestRootRef, Representation};
+    let a = scope(1, 2);
+    let key = ObjectVersionKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"photos/1.jpg").unwrap(),
+        generation: nv_stx_types::id::InternalGenerationId::from_bytes([0x44; 16]).unwrap(),
+    }
+    .encode(&a)
+    .unwrap();
+    let ordinary = ObjectVersion {
+        generation: vec![0x44; 16],
+        version_seq: 1,
+        public_version: 2,
+        kind: EntryKind::Object as i32,
+        commit_id: vec![0x33; 16],
+        committed_at_ns: 1,
+        logical_length: 5,
+        etag: b"\"e\"".to_vec(),
+        manifest_root: Some(ManifestRootRef {
+            manifest_id: vec![0x34; 16],
+            page_count: 1,
+            root_digest: vec![0x35; 32],
+            page_format_version: 1,
+        }),
+        representation: Some(Representation {
+            encryption_profile: vec![0x36; 16],
+            pipeline_digest_alg: 1,
+            pipeline_digest: vec![0x37; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        owner_principal: vec![6; 16],
+        ..Default::default()
+    };
+    let derived = ObjectVersion {
+        lineage_ref: vec![0x47; 16],
+        ..ordinary.clone()
+    };
+    // the writer's header: the body's own capabilities (`Record::required_caps`), or the ones a broken writer set
+    let stored = |v: &ObjectVersion, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<ObjectVersion>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // PRESERVE: what the writer sets (none for an ordinary version, md.lineage for a derived one) passes both paths
+    assert!(ordinary.required_caps().is_empty());
+    assert_eq!(derived.required_caps(), vec![LINEAGE_CAP]);
+    for v in [&ordinary, &derived] {
+        let (write, bytes) = stored(v, v.required_caps());
+        write.unwrap();
+        assert_eq!(
+            decode_record::<ObjectVersion>(&key, &bytes).unwrap().record,
+            *v
+        );
+    }
+    // DENY: md.lineage on an ordinary version, and field 24 without md.lineage (or under another capability only)
+    for (v, caps) in [
+        (&ordinary, vec![LINEAGE_CAP]),
+        (&derived, vec![]),
+        (&derived, vec![BINDING_SETTINGS_CAP]),
+    ] {
+        let (write, bytes) = stored(v, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<ObjectVersion>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // the broker implements md.lineage: it is a known capability, so a derived version is never refused as unknown
+    assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
 }

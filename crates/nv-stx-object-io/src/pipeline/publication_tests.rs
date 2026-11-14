@@ -924,6 +924,7 @@ impl Case {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2134,6 +2135,65 @@ fn deny_receipt_wiring_faults_publish_nothing() {
     }
 }
 
+/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09, INV-IO-11). ALLOW: an encrypted bucket's records sealed under its suite
+/// (AES-256-GCM v1) publish. DENY, each before any transaction: one raw record in that encrypted bucket (an encrypted
+/// object is never partly plaintext), a record sealed under another suite than the bucket's, and a sealed record in a
+/// raw bucket.
+#[test]
+fn sealed_records_publish_only_into_an_encrypted_bucket_of_their_suite() {
+    use nv_stx_types::context::{EncryptionSummary, PayloadSuite};
+    let gcm = DmReprTag {
+        code: 0x0202,
+        version: 1,
+    };
+    let mut b = bucket_ctx();
+    b.encryption.mode = EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(gcm).unwrap(),
+    };
+    let encrypted = context_with(b, TrustClass::TrustedInfrastructure);
+    let sealed = |c: &mut Case| {
+        for r in &mut c.receipts {
+            r.representation.encryption = gcm;
+        }
+    };
+    // ALLOW
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10, 20]);
+    sealed(&mut c);
+    assert!(run(&md, &encrypted, &c).is_ok());
+    // DENY
+    type Fault = fn(&mut Case);
+    let faults: [(&str, Fault); 2] = [
+        ("one raw record", |c| {
+            c.receipts[1].representation.encryption = DmReprTag {
+                code: 0x0201,
+                version: 1,
+            }
+        }),
+        ("another suite", |c| {
+            c.receipts[0].representation.encryption = DmReprTag {
+                code: 0x0202,
+                version: 2,
+            }
+        }),
+    ];
+    for (name, fault) in faults {
+        let md = Mem::default();
+        let mut c = Case::new(0x11, 0x61, &[10, 20]);
+        sealed(&mut c);
+        fault(&mut c);
+        let e = run(&md, &encrypted, &c).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert_eq!(counts(&md), (0, 0, 0, 0), "{name}");
+    }
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10, 20]);
+    sealed(&mut c);
+    let e = run(&md, &context(), &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL, "sealed into a raw bucket");
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+}
+
 /// D4 DENY (CT-IO-03, G3 failing alone): `If-None-Match: *` over a current head, an `If-Match` that differs, and an
 /// `If-Match` over an absent head each give `IO_PRECONDITION_FAILED` after one begin and write nothing.
 #[test]
@@ -2921,6 +2981,224 @@ fn deny_a_moved_fence_publishes_nothing() {
     assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
     assert_eq!(counts(&md), (1, 0, 0, 1), "only the seeded job row");
     assert_eq!(read_job(&md, &ctx), job_row());
+}
+
+// ---------------------------------------------------------------- S3.5 slice 2: the lineage row
+
+const ARTIFACT: [u8; 16] = [0x47; 16];
+
+/// A well-formed DerivedArtifact `0x17` body naming [`ARTIFACT`] and one source.
+pub(crate) fn lineage_row() -> nv_stx_metadata::records::derived_artifact::DerivedArtifact {
+    use nv_stx_metadata::records::derived_artifact::{
+        DependencyPolicy, DerivedArtifact, SourceDependency,
+    };
+    DerivedArtifact {
+        artifact_id: ARTIFACT.to_vec(),
+        sources: vec![SourceDependency {
+            bucket_id: vec![3; 16],
+            key: b"photos/src.jpg".to_vec(),
+            generation: vec![0x52; 16],
+        }],
+        binding_id: vec![0x43; 16],
+        binding_generation: 1,
+        release_digest: vec![0x5E; 32],
+        config_digest: vec![0; 32],
+        hop_count: 1,
+        policy: DependencyPolicy::Dependent.code(),
+    }
+}
+
+/// The 0x17 key of the derived version at `generation` (the case's bucket and key).
+pub(crate) fn lineage_key(generation: u8) -> nv_stx_metadata::authority::DerivedArtifactKey {
+    let v = version_key(generation);
+    nv_stx_metadata::authority::DerivedArtifactKey {
+        bucket: v.bucket,
+        key: v.key,
+        generation: v.generation,
+        artifact: nv_stx_types::id::DerivedArtifactId::from_bytes(ARTIFACT).unwrap(),
+    }
+}
+
+/// Makes the published version at `generation` a derived one, as a derived publication commits it: its field 24 names
+/// [`ARTIFACT`] (the row keeps its revision) and its DerivedArtifact 0x17 row is present. For the lifecycle tests.
+pub(crate) fn make_derived(md: &Mem, ctx: &RequestContext, generation: u8) {
+    let scope = scope(ctx);
+    let vk = version_key(generation).encode(&scope).unwrap();
+    let mut s = md.0.lock().unwrap();
+    let (body, revision) = s.rows.get(&vk).cloned().unwrap();
+    let mut v = ObjectVersion::decode_body(&body, ObjectVersion::SCHEMA_VERSION).unwrap();
+    v.lineage_ref = ARTIFACT.to_vec();
+    let mut body = Vec::new();
+    v.encode_body(&mut body).unwrap();
+    s.rows.insert(vk, (body, revision));
+    let lk = lineage_key(generation).encode(&scope).unwrap();
+    let mut row = Vec::new();
+    lineage_row().encode_body(&mut row).unwrap();
+    s.rows.insert(lk, (row, 1));
+}
+
+/// Whether the 0x17 row of the version at `generation` is present.
+pub(crate) fn has_lineage_row(md: &Mem, ctx: &RequestContext, generation: u8) -> bool {
+    read::<nv_stx_metadata::records::derived_artifact::DerivedArtifact>(
+        md,
+        ctx,
+        &lineage_key(generation),
+    )
+    .is_some()
+}
+
+/// [`ScriptJob`]'s fence check with a lineage (`None`: the default, no lineage).
+#[derive(Debug)]
+struct LineageJob {
+    script: ScriptJob,
+    lineage: Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact>,
+}
+
+impl LineageJob {
+    fn new(lineage: Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact>) -> Self {
+        Self {
+            script: ScriptJob {
+                fence: 3,
+                refuse_on: 0,
+                runs: Mutex::new(0),
+            },
+            lineage,
+        }
+    }
+}
+
+impl PublishJob for LineageJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        self.script.key()
+    }
+    fn grant(&self) -> DestinationGrantKey {
+        self.script.grant()
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&DestinationGrant>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
+        self.script.admit(row, grant, generation)
+    }
+    fn lineage(&self) -> Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact> {
+        self.lineage.clone()
+    }
+}
+
+/// ALLOW (S3.5 slice 2, condition 3; SEAM-16 §3.17): a derived publication with a lineage commits the version naming
+/// the artifact (field 24) and its DerivedArtifact 0x17 row in the one transaction that commits the job row, also
+/// across a conflict retry (each attempt writes both again or neither).
+#[test]
+fn s35_a_derived_version_and_its_lineage_row_commit_in_one_transaction() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let c = derived_case();
+    let job = LineageJob::new(Some(lineage_row()));
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(
+        *job.script.runs.lock().unwrap(),
+        2,
+        "one conflict, then one commit"
+    );
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).unwrap();
+    assert_eq!(v.record.lineage_ref, ARTIFACT.to_vec());
+    assert_eq!(
+        v.record.required_caps(),
+        vec![nv_stx_metadata::records::binding_settings::LINEAGE_CAP]
+    );
+    let row = read::<nv_stx_metadata::records::derived_artifact::DerivedArtifact>(
+        &md,
+        &ctx,
+        &lineage_key(0x11),
+    )
+    .unwrap();
+    assert_eq!(row.record, lineage_row());
+    assert_eq!(
+        read_job(&md, &ctx).output_generation,
+        c.put.generation.as_bytes().to_vec()
+    );
+}
+
+/// DENY (condition 3, one transaction): a lineage row already present at the version's 0x17 key (expected absent) fails
+/// the whole transaction: no version, no lineage written over the old row, and the job row as it was. The row and the
+/// version commit together or not at all.
+#[test]
+fn s35_deny_a_lineage_row_that_cannot_be_written_publishes_no_version() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    let mut stale = lineage_row();
+    stale.hop_count = 9;
+    let (k, v) = row(&ctx, &lineage_key(0x11), &stale);
+    md.0.lock().unwrap().rows.insert(k, (v, 1));
+    let c = derived_case();
+    let job = LineageJob::new(Some(lineage_row()));
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    // the expected-absent insert conflicts on every attempt: the publication's own conflict answer, never a success
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT, "{e:?}");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_none());
+    assert!(
+        read::<ObjectHead>(
+            &md,
+            &ctx,
+            &ObjectHeadKey {
+                bucket: c.put.bucket,
+                key: c.put.key.clone(),
+            }
+        )
+        .is_none()
+    );
+    assert_eq!(
+        read::<nv_stx_metadata::records::derived_artifact::DerivedArtifact>(
+            &md,
+            &ctx,
+            &lineage_key(0x11)
+        )
+        .unwrap()
+        .record,
+        stale
+    );
+    assert_eq!(read_job(&md, &ctx), job_row());
+}
+
+/// DENY (condition 7, writer OFF by default): a job that names no lineage (the trait's default, as every job built
+/// today) publishes an ordinary version: no field 24, no capability, no 0x17 row. PRESERVE: the version itself commits
+/// with its job row as before.
+#[test]
+fn s35_the_lineage_writer_is_off_by_default() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    let c = derived_case();
+    let job = ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    assert!(job.lineage().is_none(), "the default names no lineage");
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).unwrap();
+    assert!(v.record.lineage_ref.is_empty());
+    assert!(v.record.lineage().is_none());
+    assert!(v.record.required_caps().is_empty());
+    assert!(
+        read::<nv_stx_metadata::records::derived_artifact::DerivedArtifact>(
+            &md,
+            &ctx,
+            &lineage_key(0x11)
+        )
+        .is_none()
+    );
 }
 
 /// The storage job check's own fence-and-replay rule ([`admit_job_row`]), recording what it refused.
