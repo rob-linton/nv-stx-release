@@ -324,6 +324,11 @@ impl From<OpenError> for MetaError {
                 "the envelope is over max_frame_body",
             ),
             OpenError::Lost => MetaError::Lost(Ending::Lost),
+            // WP-D3-17 L2b: a revoked storage serves nothing more on this session; nothing was sent, as a draining one
+            OpenError::NotAdmitted => refused(
+                RpcStatus::Draining,
+                "storage's admission decision is revoked",
+            ),
         }
     }
 }
