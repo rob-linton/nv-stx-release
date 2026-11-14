@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use nv_stx_config::bootstrap::{Identity, IdentityInput};
 use nv_stx_identity::cert::dev_root::dev_cluster;
-use nv_stx_identity::decision::{DecisionKind, MemberKey, VerifyContext, verify_decision};
+use nv_stx_identity::decision::{
+    DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
+};
 use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle};
 use nv_stx_identity::evidence::wire::{ChallengeWire, decode_challenge};
 use nv_stx_identity::evidence::{ChallengePurpose, EvidenceFormat, EvidenceRequest, IdCode};
@@ -312,6 +314,8 @@ impl DecisionTrust {
             issued_at_ms: c.issued_at_ms,
             not_after_ms: c.not_after_ms,
             signer: v.signer,
+            key_epoch: c.key_epoch,
+            production: c.mode == DecisionMode::Production,
         })
     }
 }
@@ -331,6 +335,10 @@ pub(crate) struct DeviceDecision {
     pub(crate) not_after_ms: u64,
     /// The member whose key verified it.
     pub(crate) signer: [u8; 16],
+    /// The MK key epoch it was issued at (§3.10 key 8), checked at receipt against the floors' then.
+    pub(crate) key_epoch: u64,
+    /// A production decision (§3.10 key 20 `mode` = production); outside a `dev-*` domain every held one is.
+    pub(crate) production: bool,
 }
 
 impl fmt::Debug for DeviceDecision {

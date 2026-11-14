@@ -71,7 +71,7 @@ fn main() -> ExitCode {
     if let Some(argv) = argv.as_deref().filter(|a| explain::is_explain(a)) {
         return ExitCode::from(explain::cli(argv, &mut stdout, &mut stderr));
     }
-    // S1.8 task 2: `development enable|disable|status`, the local sockets only
+    // S1.8 task 2: `development enable|disable|status` (S5.5: `requalify`), the local sockets only
     if let Some(argv) = argv.as_deref().filter(|a| development::is_development(a)) {
         return match development::parse_argv(argv) {
             Ok(d) => ExitCode::from(development::run(&d, &mut stdout, &mut stderr)),

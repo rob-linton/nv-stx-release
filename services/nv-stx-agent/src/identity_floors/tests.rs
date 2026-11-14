@@ -394,6 +394,7 @@ fn mode_rec_of(mode: NodeMode, epoch: u64) -> DevelopmentModeRecord {
         development_epoch: DevelopmentEpoch::new(epoch).unwrap(),
         actor_uid: 0,
         actor_tty: None,
+        requalification: None,
     }
 }
 
@@ -434,8 +435,8 @@ fn a_v1_mode_record_drives_the_floor_and_no_longer_latches() {
     );
 }
 
-/// S1.8 task 7, ruling R1: an equal epoch is accepted only for the step `Disabling → ProductionIneligible`. The rule
-/// over every pair of modes; ALLOW: `advance_mode` writes that step and a restart reads it. DENY: every other
+/// S1.8 task 7, ruling R1: an equal epoch is accepted only for the step `Disabling → ProductionIneligible` (and, for a
+/// v2 requalification only, `ProductionIneligible → Production`; nv-stx3's v2 ruling). The rule over every pair of modes; ALLOW: `advance_mode` writes that step and a restart reads it. DENY: every other
 /// equal-epoch step and a lower epoch are a `DevelopmentEpoch` rollback, from `advance_mode` (nothing written) and
 /// from the reader at open (a replayed completion, an equal epoch after `Development`).
 #[test]
@@ -445,12 +446,34 @@ fn an_equal_epoch_is_accepted_only_to_complete_a_disable() {
     for p in NodeMode::ALL {
         for n in NodeMode::ALL {
             assert_eq!(
-                follows((p, e(3)), (n, e(3))),
+                follows((p, e(3)), (n, e(3)), false),
                 p == Disabling && n == ProductionIneligible,
                 "{p:?} -> {n:?}"
             );
-            assert!(!follows((p, e(3)), (n, e(2))), "{p:?} -> {n:?} lower");
-            assert!(follows((p, e(3)), (n, e(4))), "{p:?} -> {n:?} higher");
+            assert!(
+                !follows((p, e(3)), (n, e(2)), false),
+                "{p:?} -> {n:?} lower"
+            );
+            // DENY (CT-DEP-18): a v1 record never reaches Production, at any epoch
+            assert_eq!(
+                follows((p, e(3)), (n, e(4)), false),
+                n != Production,
+                "{p:?} -> {n:?} higher"
+            );
+            // a requalification (v2) is exactly ProductionIneligible -> Production at the same epoch
+            assert_eq!(
+                follows((p, e(3)), (n, e(3)), true),
+                p == ProductionIneligible && n == Production,
+                "{p:?} -> {n:?} requalify"
+            );
+            assert!(
+                !follows((p, e(3)), (n, e(4)), true),
+                "{p:?} -> {n:?} requalify higher"
+            );
+            assert!(
+                !follows((p, e(3)), (n, e(2)), true),
+                "{p:?} -> {n:?} requalify lower"
+            );
         }
     }
     let rollback = FloorError::Rollback {
@@ -518,7 +541,7 @@ fn an_equal_epoch_is_accepted_only_to_complete_a_disable() {
 #[test]
 fn an_unknown_mode_payload_version_still_latches_damaged() {
     let good = mode_rec::encode(&mode_rec_of(NodeMode::Development, 2)).unwrap();
-    for v in [0u16, 2, u16::MAX] {
+    for v in [0u16, 3, u16::MAX] {
         let (card, _) = Card::activated("mode-unknown-version");
         card.raw_append_v(DEVELOPMENT_MODE_RECORD, v, good.clone());
         assert_eq!(
@@ -529,6 +552,13 @@ fn an_unknown_mode_payload_version_still_latches_damaged() {
             "payload_version {v}"
         );
     }
+    // v2 is the requalification version: a v1 body (no key 5) under it does not decode
+    let (card, _) = Card::activated("mode-v1-body-as-v2");
+    card.raw_append_v(DEVELOPMENT_MODE_RECORD, 2, good.clone());
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("a 0x8050 mode record does not decode"))
+    );
     let (card, _) = Card::activated("mode-undecodable");
     card.raw_append(DEVELOPMENT_MODE_RECORD, vec![0xa0]);
     assert_eq!(
@@ -1192,4 +1222,303 @@ fn a_refused_core_enable_audit_record_writes_no_floors_either() {
         crate::mgmt::identity::IdentityError::Floors(FloorError::Unavailable).exit_code(),
         nv_stx_runtime::exit::INTERNAL
     );
+}
+
+// ---- S5.5 1b: the requalification (0x8050 v2) batch rules (nv-stx3's v2 ruling of 15 November 2026)
+
+/// A complete requalification at `rotated` key epoch: production at the disable's epoch 3.
+fn requalify_rec(rotated: u64) -> DevelopmentModeRecord {
+    use nv_stx_config::devmode::{FreshAdmission, Requalification};
+    DevelopmentModeRecord {
+        mode: NodeMode::Production,
+        development_epoch: DevelopmentEpoch::new(3).unwrap(),
+        actor_uid: 0,
+        actor_tty: None,
+        requalification: Some(Requalification {
+            dev_artifacts_removed: true,
+            verified_core_restored: true,
+            verified_providers_and_config_restored: true,
+            state_sanitized_or_reprovisioned: true,
+            rotated_key_epoch: KeyEpoch::new(rotated).unwrap(),
+            fresh_admission: Some(FreshAdmission {
+                admission_id: [0x5a; 16],
+                issued_at_ms: 1,
+                decision_sha256: [0xa5; 32],
+            }),
+        }),
+    }
+}
+
+fn frame_at(seq: u64, record_type: u16, flags: u16) -> Frame {
+    Frame {
+        flags,
+        seq,
+        record_type,
+        payload_version: 1,
+        payload: Vec::new(),
+    }
+}
+
+fn key_epoch(n: u64) -> KeyEpoch {
+    KeyEpoch::new(n).unwrap()
+}
+
+/// The disable's batch (floors 9, ProductionIneligible 10, audit 11) and the requalification's (floors 19, v2 20, audit
+/// 21), floors at key epochs 1 and 2.
+type History = (
+    Vec<Frame>,
+    Vec<(u64, DevelopmentModeRecord)>,
+    Vec<(u64, KeyEpoch)>,
+);
+
+fn requalify_history() -> History {
+    use nv_stx_journal::frame::FLAG_BATCH_START;
+    let audit = crate::journal::store::AUDIT_RECORD;
+    let frames = vec![
+        frame_at(9, RECORD_TYPE, FLAG_BATCH_START),
+        frame_at(10, DEVELOPMENT_MODE_RECORD, 0),
+        frame_at(11, audit, FLAG_BATCH_END),
+        frame_at(19, RECORD_TYPE, FLAG_BATCH_START),
+        frame_at(20, DEVELOPMENT_MODE_RECORD, 0),
+        frame_at(21, audit, FLAG_BATCH_END),
+    ];
+    let records = vec![
+        (10, mode_rec_of(NodeMode::ProductionIneligible, 3)),
+        (20, requalify_rec(2)),
+    ];
+    (frames, records, vec![(9, key_epoch(1)), (19, key_epoch(2))])
+}
+
+/// A `0x8002` snapshot tombstone of the floors family over `first..=last`, at its last seq.
+fn floors_tombstone(first: u64, last: u64) -> Frame {
+    use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE};
+    Frame {
+        flags: FLAG_SNAPSHOT | FLAG_TOMBSTONE,
+        seq: last,
+        record_type: tombstone::RECORD_TYPE,
+        payload_version: tombstone::PAYLOAD_VERSION,
+        payload: tombstone::encode(&tombstone::Tombstone {
+            family: RECORD_TYPE,
+            first_seq: first,
+            last_seq: last,
+            dropped: 2,
+        }),
+    }
+}
+
+/// ALLOW: the requalification sits in the batch of its floors, at their key epoch, above the disable's.
+/// DENY: every batch rule broken alone is damage.
+#[test]
+fn the_requalification_batch_rules_hold_and_each_break_is_damage() {
+    let (frames, records, epochs) = requalify_history();
+    assert_eq!(
+        check_requalifications(&frames, &records, &epochs, key_epoch(2)),
+        Ok(())
+    );
+    let damaged = |m: &'static str| Err(FloorError::Damaged(m));
+    // the batch's floors at another key epoch
+    assert_eq!(
+        check_requalifications(
+            &frames,
+            &records,
+            &[(9, key_epoch(1)), (19, key_epoch(3))],
+            key_epoch(3)
+        ),
+        damaged("a requalification's rotated_key_epoch is not its batch's key_epoch")
+    );
+    // no rotation since the disable
+    assert_eq!(
+        check_requalifications(
+            &frames,
+            &records,
+            &[(9, key_epoch(2)), (19, key_epoch(2))],
+            key_epoch(2)
+        ),
+        damaged("a requalification's credentials were not rotated since the disable")
+    );
+    // above the floors
+    assert_eq!(
+        check_requalifications(&frames, &records, &epochs, key_epoch(1)),
+        damaged("a requalification's rotated_key_epoch is above the identity floors")
+    );
+    let not_in_batch = damaged("a 0x8050 record is not in the batch of its 0x8013 floors");
+    // the floors at seq - 1 end their own batch
+    let mut f = frames.clone();
+    f[3].flags |= FLAG_BATCH_END;
+    assert_eq!(
+        check_requalifications(&f, &records, &epochs, key_epoch(2)),
+        not_in_batch,
+        "batch_end on the floors"
+    );
+    // another record type at seq - 1
+    let mut f = frames.clone();
+    f[3].record_type = crate::journal::store::AUDIT_RECORD;
+    assert_eq!(
+        check_requalifications(&f, &records, &epochs, key_epoch(2)),
+        not_in_batch,
+        "another type at seq - 1"
+    );
+    // a lost frame: nothing at seq - 1 and no tombstone covering it
+    let mut f = frames.clone();
+    f.remove(3);
+    assert_eq!(
+        check_requalifications(&f, &records, &epochs, key_epoch(2)),
+        not_in_batch,
+        "a gap with no compaction evidence"
+    );
+    // a tombstone of another family does not cover it
+    let mut t = floors_tombstone(1, 19);
+    t.payload = tombstone::encode(&tombstone::Tombstone {
+        family: DEVELOPMENT_MODE_RECORD,
+        first_seq: 1,
+        last_seq: 19,
+        dropped: 2,
+    });
+    f.push(t);
+    assert_eq!(
+        check_requalifications(&f, &records, &epochs, key_epoch(2)),
+        not_in_batch,
+        "another family's tombstone"
+    );
+}
+
+/// ALLOW (compaction-safe form): both floors frames compacted, a floors tombstone over their seqs; only what survives
+/// is checked. DENY: the rotated epoch above the surviving floors.
+#[test]
+fn a_compacted_requalification_checks_what_survives() {
+    let (frames, records, _) = requalify_history();
+    let mut f: Vec<Frame> = frames
+        .into_iter()
+        .filter(|x| x.record_type != RECORD_TYPE)
+        .collect();
+    f.push(floors_tombstone(9, 19));
+    assert_eq!(
+        check_requalifications(&f, &records, &[], key_epoch(2)),
+        Ok(())
+    );
+    assert_eq!(
+        check_requalifications(&f, &records, &[], key_epoch(1)),
+        Err(FloorError::Damaged(
+            "a requalification's rotated_key_epoch is above the identity floors"
+        ))
+    );
+}
+
+/// DENY on a real journal (the node of today, before the MK recovery rotation, slice 2): a complete requalification
+/// after a disable is refused before any write, both at the floors' key epoch (not rotated since the disable) and at
+/// any other (not the floors' key epoch). A v2 record off its step and a v1 record to Production are rollbacks.
+#[test]
+fn a_requalification_without_a_rotation_writes_nothing() {
+    use NodeMode::{Development, Disabling, ProductionIneligible};
+    let (card, _) = Card::activated("requalify-unrotated");
+    let rollback = Err(ModeWriteError::Floors(FloorError::Rollback {
+        field: FloorField::DevelopmentEpoch,
+    }));
+    card.with(card.keys(), |j, s| {
+        s.advance_mode(&mode_rec_of(Development, 2), &[]).unwrap();
+        s.advance_mode(&mode_rec_of(Disabling, 3), &[]).unwrap();
+        // a v2 record from Disabling: off its step
+        assert_eq!(s.advance_mode(&requalify_rec(1), &[]), rollback);
+        s.advance_mode(&mode_rec_of(ProductionIneligible, 3), &[])
+            .unwrap();
+        let before = frames_of(j);
+        assert_eq!(
+            s.advance_mode(&requalify_rec(1), &[]),
+            Err(ModeWriteError::Requalification(
+                "the credentials were not rotated since the disable"
+            ))
+        );
+        assert_eq!(
+            s.advance_mode(&requalify_rec(2), &[]),
+            Err(ModeWriteError::Requalification(
+                "rotated_key_epoch is not the identity floors' key_epoch"
+            ))
+        );
+        // DENY (CT-DEP-18): a v1 record to Production, at the same or a higher epoch
+        assert_eq!(
+            s.advance_mode(&mode_rec_of(NodeMode::Production, 3), &[]),
+            rollback
+        );
+        assert_eq!(
+            s.advance_mode(&mode_rec_of(NodeMode::Production, 4), &[]),
+            rollback
+        );
+        assert_eq!(
+            frames_of(j),
+            before,
+            "a refused requalification writes nothing"
+        );
+        assert_eq!(s.load().unwrap().mode, ProductionIneligible);
+    });
+}
+
+/// DENY at the reader: a v2 record appended by hand after the disable, with a floors record at Production written in
+/// its own batch before it, latches the reader damaged; it never reads as Production.
+#[test]
+fn a_hand_written_requalification_is_damage_at_open() {
+    use NodeMode::{Development, Disabling, ProductionIneligible};
+    let (card, _) = Card::activated("requalify-by-hand");
+    card.with(card.keys(), |_, s| {
+        s.advance_mode(&mode_rec_of(Development, 2), &[]).unwrap();
+        s.advance_mode(&mode_rec_of(Disabling, 3), &[]).unwrap();
+        s.advance_mode(&mode_rec_of(ProductionIneligible, 3), &[])
+            .unwrap();
+    });
+    let mut f = card.load().unwrap();
+    f.mode = NodeMode::Production;
+    card.raw_append(RECORD_TYPE, f.encode(&card.mac()).unwrap());
+    let rec = requalify_rec(f.key_epoch.get());
+    card.raw_append_v(
+        DEVELOPMENT_MODE_RECORD,
+        rec.payload_version(),
+        mode_rec::encode(&rec).unwrap(),
+    );
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged(
+            "a 0x8050 record is not in the batch of its 0x8013 floors"
+        ))
+    );
+}
+
+/// The batch order the requalification rules read (nv-stx3's v2 ruling, a pin): `advance_mode` writes the floors, then
+/// the mode record, then `also`, as one batch: the floors open it and only the last frame ends it.
+#[test]
+fn advance_mode_writes_floors_then_mode_record_then_audit_in_one_batch() {
+    use nv_stx_journal::frame::FLAG_BATCH_START;
+    let (card, _) = Card::activated("mode-batch-order");
+    card.with(card.keys(), |j, s| {
+        use crate::devmode::audit::{self, DevEvent, Peer};
+        let peer = Peer {
+            uid: 0,
+            gid: 0,
+            pid: 1,
+        };
+        let epoch = DevelopmentEpoch::new(2).unwrap();
+        let audit = audit::record(NODE, 1, peer, DevEvent::Enabled { epoch }).unwrap();
+        s.advance_mode(&mode_rec_of(NodeMode::Development, 2), &[audit])
+            .unwrap();
+        let g = j.lock().unwrap();
+        let frames = g.store.frames();
+        let tail = &frames[frames.len() - 3..];
+        assert_eq!(
+            tail.iter().map(|f| f.record_type).collect::<Vec<_>>(),
+            vec![
+                RECORD_TYPE,
+                DEVELOPMENT_MODE_RECORD,
+                crate::journal::store::AUDIT_RECORD
+            ]
+        );
+        assert_eq!(
+            tail[0].flags & (FLAG_BATCH_START | FLAG_BATCH_END),
+            FLAG_BATCH_START
+        );
+        assert_eq!(tail[1].flags & (FLAG_BATCH_START | FLAG_BATCH_END), 0);
+        assert_eq!(tail[2].flags & FLAG_BATCH_END, FLAG_BATCH_END);
+        assert_eq!(
+            tail[1].seq,
+            tail[0].seq + 1,
+            "the mode record follows its floors"
+        );
+    });
 }

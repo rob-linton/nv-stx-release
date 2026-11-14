@@ -84,7 +84,8 @@ impl NodeMode {
 /// [`NodeMode::Production`] (SEAM-19 §3.21 `Requalification`; MVP §3 L256; ADMIN §9.5 L344). The shape is the one the
 /// SEAM-19 co-owner agreed for `0x8050` payload v2 key 5 (14 November 2026): `rotated_key_epoch` is the `key_epoch` of
 /// the `0x8013` IdentityFloors written in the same batch, and `fresh_admission` binds the exact verifier decision.
-/// Persisting it is `payload_version` 2 ([`crate::devmode_record`] reads and writes v1 only until then).
+/// It is persisted as `0x8050` `payload_version` 2 key 5 ([`crate::devmode_record`]), complete, on the one
+/// `ProductionIneligible → Production` step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Requalification {
     /// Key 5.1: every development artifact and unsigned installation is removed.
@@ -141,6 +142,25 @@ pub enum RequalificationMissing {
     NoFreshAdmission,
     /// Key 5.6 issued at or before the disable began: not a fresh admission.
     AdmissionNotFresh,
+}
+
+impl RequalificationMissing {
+    /// The snake_case name a refusal and the status view carry (`params.reasons` of a refused requalification).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RequalificationMissing::NoRecord => "no_record",
+            RequalificationMissing::DevArtifactsPresent => "dev_artifacts_present",
+            RequalificationMissing::CoreNotRestored => "core_not_restored",
+            RequalificationMissing::ProvidersOrConfigNotRestored => {
+                "providers_or_config_not_restored"
+            }
+            RequalificationMissing::StateNotSanitized => "state_not_sanitized",
+            RequalificationMissing::CredentialsNotRotated => "credentials_not_rotated",
+            RequalificationMissing::NoFreshAdmission => "no_fresh_admission",
+            RequalificationMissing::AdmissionNotFresh => "admission_not_fresh",
+        }
+    }
 }
 
 /// Which requirements of `req` are unmet against `base`, in key order; empty means the record is complete. Pure and

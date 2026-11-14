@@ -21,7 +21,7 @@
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
-    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
+    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED, DEV_MODE_REQUALIFY,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
@@ -42,6 +42,9 @@ pub(crate) const ACTION_UNROUTED: u32 = 1;
 pub(crate) const ACTION_ENABLE: u32 = 5;
 /// SEAM-17 MGT audit_code 6, `local.development.disable` (`POST /local/v1/development/disable`).
 pub(crate) const ACTION_DISABLE: u32 = 6;
+/// SEAM-17 MGT audit_code 102, `local.development.requalify` (`POST /local/v1/development/requalify`; the XO's number
+/// register, 15 November 2026).
+pub(crate) const ACTION_REQUALIFY: u32 = 102;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "node_mode";
 /// The source's `service`, the agent's `svc`.
@@ -75,6 +78,9 @@ pub(crate) enum DevEvent<'a> {
         /// Resumed by the agent at start.
         by_agent: bool,
     },
+    /// The requalification (SEAM-19 §3.21): `Production` persisted from `ProductionIneligible` with its `0x8050` v2
+    /// record, at the same epoch.
+    Requalified,
     /// A refusal: `action` is the route's audit_code, `reason` the SEAM-20 code it was refused with, `development` the
     /// epoch when the node is in `Development` (else the stamp is `production`).
     Refused {
@@ -124,6 +130,12 @@ pub(crate) fn event(
         DevEvent::Ineligible { .. } => (
             DEV_MODE_INELIGIBLE,
             ACTION_DISABLE,
+            Outcome::Succeeded(proto::Succeeded {}),
+            Mode::Production(proto::Production {}),
+        ),
+        DevEvent::Requalified => (
+            DEV_MODE_REQUALIFY,
+            ACTION_REQUALIFY,
             Outcome::Succeeded(proto::Succeeded {}),
             Mode::Production(proto::Production {}),
         ),
