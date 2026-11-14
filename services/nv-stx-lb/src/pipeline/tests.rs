@@ -9752,6 +9752,113 @@ fn a_named_version_delete_is_decided_as_delete_object_version_and_removes_only_i
     );
 }
 
+/// [`exec_answers_with`] over a storage offering bit 22, also returning, per accepted decision, whether it carries an
+/// allowed GOVERNANCE bypass (the pipeline's probe).
+fn vdel_bypass(tag: &str, d: Double, heads: Vec<Vec<u8>>) -> (Vec<Answer>, Vec<bool>) {
+    let d = Arc::new(d);
+    let deleted = Arc::default();
+    let (c, storage) = case(tag);
+    let mut sc = delete_script(&storage, &d, Duration::ZERO, deleted, None);
+    sc.delete_version = true;
+    let ((a, bypass), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            let mut out = Vec::new();
+            for head in heads {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            let bypass = p.probe.bypass.lock().unwrap().clone();
+            (out, bypass)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    (a, bypass)
+}
+
+/// S4.6 (SEAM-06 §3.14.2; the XO's both halves at the lb), security-relevant: `x-amz-bypass-governance-retention:
+/// true` on a DELETE naming a version asks SEAM-14 for `s3:BypassGovernanceRetention` on the same snapshot, and only an
+/// allowed second decision lets the relay ask the kernel for `DELETE | RETENTION_BYPASS` (storage lifts a GOVERNANCE
+/// retention only for that bit; object-io's `a_governance_version_is_removed_only_with_the_bypass_and_compliance_never`).
+/// DENY: owner-only authorization never allows the bypass, so the header alone carries none; with CP-018 granting it, a
+/// version DELETE without the header carries none; a key DELETE with the header asks for none and is `501`.
+/// ALLOW: CP-018 granting the owner the action, a version DELETE with the header carries the bypass. Each version DELETE
+/// is still served (`204`; this storage double holds no retention).
+#[test]
+fn a_version_delete_asks_for_the_governance_bypass_only_with_the_header_and_the_permission() {
+    let v =
+        nv_stx_types::version::PublicVersionId::Versioned(nv_stx_types::version::VersionToken::of(
+            nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap(),
+        ))
+        .to_string();
+    let q = format!("versionId={v}");
+    const BYPASS: (&str, &str) = ("x-amz-bypass-governance-retention", "true");
+    let del = |q: &str, h: &[(&str, &str)]| {
+        signed_query_at("DELETE", NAME, "/own/k", q, h, OWNER_KEY, SECRET, 0)
+    };
+    // DENY: owner-only, header sent
+    let (a, bypass) = vdel_bypass(
+        "p-vdel-byp-owner",
+        world().serving_plan(),
+        vec![del(&q, &[BYPASS])],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(bypass, vec![false], "owner-only never allows the bypass");
+    // CP-018 granting the owner s3:BypassGovernanceRetention
+    assert!(authz::admit_cp018(double::cp018_release()));
+    let owner = nv_stx_types::id::PrincipalId::from_bytes(OWNER)
+        .unwrap()
+        .to_text();
+    let granted = || {
+        let mut w = world().serving_plan();
+        w.selection = Sel::Cp018;
+        w.policy_document = Some(
+            format!(
+                r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{owner}"}}],"actions":["s3:BypassGovernanceRetention"],"resources":[{{"prefix":""}}]}}]}}"#
+            )
+            .into_bytes(),
+        );
+        w
+    };
+    let (a, bypass) = vdel_bypass(
+        "p-vdel-byp-grant",
+        granted(),
+        vec![del(&q, &[BYPASS]), del(&q, &[])],
+    );
+    for (i, x) in a.iter().enumerate() {
+        assert_eq!(x.response.status, 204, "{i}: {}", s3_code(x));
+    }
+    assert_eq!(
+        bypass,
+        vec![true, false],
+        "ALLOW with the header and the permission; DENY without the header"
+    );
+    // DENY: a key DELETE with the header can lift nothing: decided without a bypass, then 501 at normalisation
+    let (a, bypass) = vdel_bypass("p-vdel-byp-key", granted(), vec![del("", &[BYPASS])]);
+    assert_refused(
+        &a[0],
+        501,
+        "NotImplemented",
+        "the bypass header on a key DELETE",
+    );
+    assert_eq!(
+        bypass,
+        vec![false],
+        "a key DELETE never asks for the bypass"
+    );
+}
+
 /// S4.6 slice 2, the XO's fail-closed rows on the lb: a DELETE storage answers with a delete marker is `204` with
 /// `x-amz-delete-marker: true` and the marker's version; a GET or HEAD whose current version is a marker is `404
 /// NoSuchKey` with `x-amz-delete-marker: true` and no body bytes.

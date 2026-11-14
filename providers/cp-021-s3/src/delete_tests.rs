@@ -74,6 +74,15 @@ fn the_head_needs_a_length_framed_body_and_exactly_one_digest() {
         .expect("checksum");
         assert!(matches!(a.digest, BodyDigest::Checksum(x, _) if x == alg));
     }
+    // PRESERVE (S4.6): the GOVERNANCE bypass header is accepted; the lb reads it and it acts only on version entries
+    delete_objects_args(&req(
+        len(),
+        vec![
+            (b"Content-MD5", MD5),
+            (b"x-amz-bypass-governance-retention", b"true"),
+        ],
+    ))
+    .expect("bypass header");
     // DENY: no digest, a malformed one, two of them, an algorithm not served
     for (headers, want) in [
         (vec![], codes::S3_DIGEST_MALFORMED),
@@ -95,10 +104,7 @@ fn the_head_needs_a_length_framed_body_and_exactly_one_digest() {
             codes::S3_HEADER_UNSUPPORTED,
         ),
         (
-            vec![
-                (b"content-md5", MD5),
-                (b"x-amz-bypass-governance-retention", b"true"),
-            ],
+            vec![(b"content-md5", MD5), (b"x-amz-mfa", b"serial 123456")],
             codes::S3_HEADER_UNSUPPORTED,
         ),
         (

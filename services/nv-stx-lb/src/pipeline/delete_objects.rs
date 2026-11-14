@@ -294,7 +294,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             // S4.6: an entry naming a version removes it permanently, so it is decided as `DELETE ?versionId=` is:
             // `s3:DeleteObjectVersion` (authz::action_for), never as a key DELETE
             version_selected: entry.version.is_some(),
-            bypass_requested: false,
+            // S4.6 (SEAM-06 §3.14.2): the request's bypass header, read by CP-021, asks for the GOVERNANCE bypass on each
+            // entry naming a version, decided per entry as `DELETE ?versionId=` is
+            bypass_requested: entry.version.is_some()
+                && nv_stx_cp_021_s3::retention::bypass_governance(b.p),
             windows: None,
         };
         // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe.

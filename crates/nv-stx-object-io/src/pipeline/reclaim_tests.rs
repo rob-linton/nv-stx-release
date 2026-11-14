@@ -342,6 +342,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1154,6 +1155,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1492,6 +1494,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1627,6 +1630,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1683,6 +1687,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1929,6 +1934,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             withdraw_ids: &[],
             withdraw_chunks: &[],
             marker_generation: None,
+            bypass_governance: false,
             versioning: None,
         },
     ))
@@ -1980,6 +1986,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             now_ns: T0 + 300,
             removed_event_id: None,
             marker_generation: None,
+            bypass_governance: false,
             versioning: None,
             withdraw: &[],
             withdraw_ids: &[],
@@ -2066,6 +2073,7 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
                 now_ns: T0 + 300,
                 removed_event_id: None,
                 marker_generation: None,
+                bypass_governance: false,
                 versioning: None,
                 withdraw: &[],
                 withdraw_ids: &[],
