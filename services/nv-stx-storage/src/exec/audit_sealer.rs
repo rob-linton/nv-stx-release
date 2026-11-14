@@ -741,9 +741,17 @@ impl AuditSealer {
                 Deadline::after(Instant::now(), STEP_DEADLINE),
             );
             let t = super::reserve_prof::stamp();
-            let (sealed, cpu) = super::reserve_prof::cpu_timed(
-                self.seal_partition(md, &scope, ns, bucket, p, hint),
-            )
+            // measurement-only: the seal's per-phase wall times, recording only with the stamp `t` (no further load)
+            let mut phases = super::reserve_prof::Phases::new(t);
+            let (sealed, cpu) = super::reserve_prof::cpu_timed(self.seal_partition(
+                md,
+                &scope,
+                ns,
+                bucket,
+                p,
+                hint,
+                &mut phases,
+            ))
             .await;
             super::reserve_prof::seal(
                 t,
@@ -754,6 +762,7 @@ impl AuditSealer {
                     Err(_) => super::reserve_prof::Seal::Failed,
                 },
             );
+            super::reserve_prof::phases(t, &phases, matches!(sealed, Ok(Sealed::Batch(..))));
             match sealed {
                 Ok(Sealed::Batch(n, last_order)) => {
                     run.batches = run.batches.saturating_add(1);
@@ -806,7 +815,12 @@ impl AuditSealer {
         }
     }
 
-    /// One seal of `partition` (module doc steps 1-4), reading from the skip `hint` when it still holds.
+    /// One seal of `partition` (module doc steps 1-4), reading from the skip `hint` when it still holds. The awaited
+    /// metadata calls are stamped into `ph` (measurement-only: `reserve_prof`'s seal-phase line; off, no clock read).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the seal's inputs, one each, and its measurement-only phases"
+    )]
     async fn seal_partition<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -815,11 +829,16 @@ impl AuditSealer {
         bucket: BucketId,
         partition: u16,
         hint: Option<(u64, u64)>,
+        ph: &mut super::reserve_prof::Phases,
     ) -> Result<Sealed, NvStxError> {
-        let mut t = md
+        use super::reserve_prof::Phase;
+        let s = ph.start();
+        let begun = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
-            .await?;
-        match self.queue_seal(&mut t, ns, partition, hint).await {
+            .await;
+        ph.end(Phase::Begin, s);
+        let mut t = begun?;
+        match self.queue_seal(&mut t, ns, partition, hint, ph).await {
             Ok(Queued::Batch(batch_seq, n, last_order)) => {
                 // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
                 let marker = PublicationMarker {
@@ -831,7 +850,10 @@ impl AuditSealer {
                     expires_after_ns: 0,
                 };
                 // D37 K1: a seal publishes no object; its marker stays at `0x16 commit_id`
-                commit_placed(t, MarkerPut::standalone, marker).await?;
+                let s = ph.start();
+                let committed = commit_placed(t, MarkerPut::standalone, marker).await;
+                ph.end(Phase::Commit, s);
+                committed?;
                 if let Some(fp) = self.failpoint {
                     fp.hit(SealFailpoint::AfterCommit);
                 }
@@ -845,15 +867,21 @@ impl AuditSealer {
                 Ok(Sealed::Batch(n, last_order))
             }
             Ok(Queued::Nothing) => {
+                let s = ph.start();
                 let _ = t.rollback().await;
+                ph.end(Phase::Rollback, s);
                 Ok(Sealed::Nothing)
             }
             Ok(Queued::Paused(acked, to)) => {
+                let s = ph.start();
                 let _ = t.rollback().await;
+                ph.end(Phase::Rollback, s);
                 Ok(Sealed::Paused(acked, to))
             }
             Err(e) => {
+                let s = ph.start();
                 let _ = t.rollback().await;
+                ph.end(Phase::Rollback, s);
                 Err(e)
             }
         }
@@ -870,14 +898,18 @@ impl AuditSealer {
         partition: u16,
         acked: u64,
         hint: Option<(u64, u64)>,
+        ph: &mut super::reserve_prof::Phases,
     ) -> Result<Result<OutboxClassPage, u64>, NvStxError> {
         let mut after = scan_from(acked, hint);
         let mut skipped = 0usize;
         loop {
             // SEAM-03 INV-MD-31: the broker answers only audit.required and how far it read
+            let s = ph.start();
             let page = t
                 .outbox_class_after(partition, after, MAX_OUTBOX_READ, EventClass::AuditRequired)
-                .await?;
+                .await;
+            ph.end(super::reserve_prof::Phase::Scan, s);
+            let page = page?;
             match scan_step(skipped, &page) {
                 Scan::Plan => return Ok(Ok(page)),
                 Scan::Next(next) => {
@@ -896,7 +928,9 @@ impl AuditSealer {
         (tenant, namespace): NsKey,
         partition: u16,
         hint: Option<(u64, u64)>,
+        ph: &mut super::reserve_prof::Phases,
     ) -> Result<Queued, NvStxError> {
+        use super::reserve_prof::Phase;
         let ck = OutboxConsumerKey {
             consumer_id: CONSUMER.into(),
             partition,
@@ -906,16 +940,22 @@ impl AuditSealer {
         // PUT at 64 KiB c1 (bed, 2141 of 2141 rollbacks). The cursor and the outbox are read unlocked first; with no
         // audit event after the cursor (or a pause) nothing is locked, written or committed. A cursor that moves on
         // only ever leaves fewer events after it, so a seal that finds none here would find none under the lock.
-        let seen = t.get::<OutboxConsumer>(&ck).await?;
+        let s = ph.start();
+        let seen = t.get::<OutboxConsumer>(&ck).await;
+        ph.end(Phase::Get, s);
+        let seen = seen?;
         let seen_acked = seen.as_ref().map_or(0, |c| c.record.acked_order);
-        let seen_page = match Self::scan(t, partition, seen_acked, hint).await? {
+        let seen_page = match Self::scan(t, partition, seen_acked, hint, ph).await? {
             Ok(page) if !page.events.is_empty() => page,
             Ok(_) => return Ok(Queued::Nothing),
             Err(to) => return Ok(Queued::Paused(seen_acked, to)),
         };
         // SEAM-03 INV-MD-16: the cursor row is locked before it is written, so two sealers of a partition serialise on
         // it; the plan is made from the locked cursor (the page read above is reused only if the cursor did not move)
-        let cursor = t.get_for_update::<OutboxConsumer>(&ck).await?;
+        let s = ph.start();
+        let cursor = t.get_for_update::<OutboxConsumer>(&ck).await;
+        ph.end(Phase::Lock, s);
+        let cursor = cursor?;
         let (acked, revision, fence) = cursor.as_ref().map_or((0, None, 1), |c| {
             (
                 c.record.acked_order,
@@ -926,7 +966,7 @@ impl AuditSealer {
         let events = if revision == seen.as_ref().map(|c| c.revision) {
             seen_page
         } else {
-            match Self::scan(t, partition, acked, hint).await? {
+            match Self::scan(t, partition, acked, hint, ph).await? {
                 Ok(page) => page,
                 Err(to) => return Ok(Queued::Paused(acked, to)),
             }
@@ -934,7 +974,10 @@ impl AuditSealer {
         if events.events.is_empty() {
             return Ok(Queued::Nothing);
         }
-        let prev = match t.last_audit_batch(STREAM_T1, partition).await? {
+        let s = ph.start();
+        let last = t.last_audit_batch(STREAM_T1, partition).await;
+        ph.end(Phase::Prev, s);
+        let prev = match last? {
             Some((k, body)) => {
                 let b = decode_batch(body.as_bytes())
                     .map_err(|_| internal("the newest batch does not decode"))?;
@@ -965,7 +1008,9 @@ impl AuditSealer {
             .and_then(|bytes| AuditBatchBody::new(bytes).ok())
             .ok_or_else(|| internal("the sealed batch does not fit one MD value"))?;
         // a batch is written once: a concurrent or replayed seal of the same batch_seq conflicts
-        t.put_if_revision(
+        // (measurement-only: the two writes are one `insert` sample, ended on either write's failure)
+        let s = ph.start();
+        let written = t.put_if_revision(
             &AuditBatchKey {
                 stream_kind: STREAM_T1,
                 partition,
@@ -973,11 +1018,15 @@ impl AuditSealer {
             },
             &body,
             None,
-        )?;
+        );
+        if written.is_err() {
+            ph.end(Phase::Insert, s);
+        }
+        written?;
         if let Some(fp) = self.failpoint {
             fp.hit(SealFailpoint::BeforeCommit);
         }
-        t.put_if_revision(
+        let written = t.put_if_revision(
             &ck,
             &OutboxConsumer {
                 consumer_id: CONSUMER.into(),
@@ -991,7 +1040,9 @@ impl AuditSealer {
                 bytes_acked: through(&events.events, last_order),
             },
             revision,
-        )?;
+        );
+        ph.end(Phase::Insert, s);
+        written?;
         Ok(Queued::Batch(batch_seq, n, last_order))
     }
 }
