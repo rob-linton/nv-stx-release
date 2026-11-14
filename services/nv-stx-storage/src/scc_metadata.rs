@@ -1162,13 +1162,9 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
-        use crate::own_admission::NotAdmitted;
-        let admission = match self.own.admitted_now() {
-            Ok(a) => Some(a),
-            Err(NotAdmitted::FeedStale) => return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
-            // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
-            Err(_) => None,
-        };
+        // q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
+        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
+        let admission = self.own.admitted_now().ok();
         Ok(crate::scc_session::AdmissionLive {
             local: self.local,
             admission,
