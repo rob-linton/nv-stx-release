@@ -5,7 +5,8 @@
 //! parser's canonical-text rules are the oracle. ALLOW: the allow fixtures (`unit_control`, and since S1.7
 //! `install_release` and `activate_generation`) validate and parse. DENY: an unknown member (top level and in
 //! `action`), another schema string, an unknown verb, a `staged_dir`, an uppercase digest, a negative or oversize
-//! generation and a target other than a hostable installation are refused by both.
+//! generation and a target other than a hostable installation or the `kms` role (every other role reserved, a role
+//! beside an installation, a `null` role) are refused by both.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -14,7 +15,8 @@
 )] // test crate; SEAM-01 §3.11
 
 use nv_stx_config::bootstrap::HOSTABLE_PROVIDERS;
-use nv_stx_config::helper::{HelperRequest, MAX_GENERATION, REQUEST_SCHEMA};
+use nv_stx_config::helper::{HelperRequest, MAX_GENERATION, REQUEST_SCHEMA, role_target_name};
+use nv_stx_config::role_activation::ACTIVATED_ROLES;
 use serde_json::{Value, json};
 
 /// The schema's digest pattern, the only `pattern` this validator evaluates.
@@ -149,10 +151,18 @@ fn ct_dep_40_the_schema_validates_the_allow_fixture_like_the_parser() {
     let (schema_ok, parsed) = both(&allow_fixture());
     assert_eq!(schema_ok, Ok(()));
     assert!(parsed);
-    // the optional instance_token is declared by both
+    // the optional instance_token is declared by both, as the 64 lowercase hex InstanceToken (SEAM-19 §3.7)
     let mut t = allow_fixture();
-    t["action"]["instance_token"] = json!("tok");
+    t["action"]["instance_token"] = json!("5e".repeat(32));
     assert_eq!(both(&t), (Ok(()), true));
+    // ... and a token of another length is refused by both
+    for bad in ["tok".to_owned(), "5e".repeat(31), "5e".repeat(33)] {
+        let mut t = allow_fixture();
+        t["action"]["instance_token"] = json!(bad);
+        let (schema_ok, parsed) = both(&t);
+        assert!(schema_ok.is_err(), "{bad}: the schema accepted it");
+        assert!(!parsed, "{bad}: the parser accepted it");
+    }
 }
 
 #[test]
@@ -211,9 +221,21 @@ fn ct_dep_40_the_schema_declares_exactly_the_parsers_members() {
         keys(&s["$defs"]["activate_generation"]["properties"]),
         ["artifact", "generation", "target", "verb"]
     );
+    let alts = s["$defs"]["activation_target"]["oneOf"].as_array().unwrap();
+    assert_eq!(alts.len(), 2);
+    assert_eq!(keys(&alts[0]["properties"]), ["installation"]);
+    assert_eq!(keys(&alts[1]["properties"]), ["role"]);
+    // the target enums are the parser's closed lists, in order; the generation bound is the parser's
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
     assert_eq!(
-        keys(&s["$defs"]["activation_target"]["properties"]),
-        ["installation"]
+        names(&alts[0]["properties"]["installation"]["enum"]),
+        HOSTABLE_PROVIDERS
     );
     assert_eq!(
         keys(&s["$defs"]["install_unit"]["properties"]),
@@ -234,14 +256,11 @@ fn ct_dep_40_the_schema_declares_exactly_the_parsers_members() {
             "tasks_max"
         ]
     );
-    // the target enum is the parser's closed list, in order; the generation bound is the parser's
-    let inst: Vec<&str> = s["$defs"]["activation_target"]["properties"]["installation"]["enum"]
-        .as_array()
-        .unwrap()
+    let roles: Vec<String> = ACTIVATED_ROLES
         .iter()
-        .map(|v| v.as_str().unwrap())
+        .map(|r| role_target_name(*r).to_owned())
         .collect();
-    assert_eq!(inst, HOSTABLE_PROVIDERS);
+    assert_eq!(names(&alts[1]["properties"]["role"]["enum"]), roles);
     assert_eq!(
         s["$defs"]["activate_generation"]["properties"]["generation"]["maximum"].as_u64(),
         Some(MAX_GENERATION)
@@ -278,6 +297,10 @@ fn ct_dep_40_both_new_verbs_validate_and_parse() {
         v["action"]["generation"] = json!(MAX_GENERATION);
         assert_eq!(both(&v), (Ok(()), true), "{inst}");
     }
+    // the kms role target (the co-owners' Q2 lift)
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"role": "kms"});
+    assert_eq!(both(&v), (Ok(()), true));
 }
 
 fn install_unit_fixture() -> Value {
@@ -370,6 +393,15 @@ fn ct_dep_40_both_new_verbs_refuse_the_same_shapes_as_the_parser() {
     let mut v = activate_fixture();
     v["action"]["target"] = json!({"role": "nv-stx-lb"});
     cases.push(("role target", v));
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"role": "lb"});
+    cases.push(("reserved role", v));
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"role": "kms", "installation": "cp-023"});
+    cases.push(("role and installation", v));
+    let mut v = activate_fixture();
+    v["action"]["target"] = json!({"role": null});
+    cases.push(("null role", v));
     let mut v = activate_fixture();
     v["action"]["target"] = json!({"installation": "cp-099"});
     cases.push(("off-list installation", v));

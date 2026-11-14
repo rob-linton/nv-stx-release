@@ -245,10 +245,11 @@ fn hello_ack_offers_the_metadata_handler() {
     let [ScBody::HelloAck(ack)] = a.as_slice() else {
         panic!("{a:?}")
     };
-    // The agent's own checks accept it as the storage role it launched, offering exactly the metadata handler.
+    // The agent's own checks accept it as the storage role it launched, offering exactly the metadata handler and (S1.18
+    // step 4) the authorization handler, which serves `internal.auz.session_resolve` alone (`scc_session` tests).
     let checked = check_hello_ack(&token(), Role::Storage, ack).unwrap();
     assert!(may_product_dispatch(&checked, HandlerRole::Metadata));
-    assert!(!may_product_dispatch(&checked, HandlerRole::Authorization));
+    assert!(may_product_dispatch(&checked, HandlerRole::Authorization));
     assert!(!may_product_dispatch(&checked, HandlerRole::S3Adapter));
     // Deny: an agent that launched another role, or holds another launch's token, refuses this ack.
     assert!(check_hello_ack(&token(), Role::Kms, ack).is_err());
@@ -730,8 +731,12 @@ fn profile_request() -> DispatchRequest {
         binding_digest: vec![0xd1; 32],
         actor_key_digest: vec![0xa7; 32],
     });
+    r.principal_state_generation = PSG;
     r
 }
+
+/// The Principal `0x04` state generation the agent verified the session at (field 14).
+const PSG: u64 = 7;
 
 /// ALLOW: a request with both fields is admitted with the principal and binding as sent. DENY: field 4 or 9 absent,
 /// a principal that is not a SEAM-02 `PrincipalContext`, a 7-byte fingerprint, a short or all-zero digest are each
@@ -748,13 +753,18 @@ fn kms2e_ii_a2_a_profile_update_needs_its_principal_and_idempotency_binding() {
             fingerprint: FP,
             digest: [0xd1; 32],
             actor_key_digest: Some([0xa7; 32]),
+            principal_state_generation: PSG,
         }
     );
     // ALLOW: actor_key_digest is optional (absent: the event's idempotency_digest stays unset)
     let mut r = profile_request();
     r.idempotency.as_mut().unwrap().actor_key_digest = vec![];
     assert_eq!(update_input(&r).unwrap().caller.actor_key_digest, None);
-    let deny: [(&str, Mutation); 9] = [
+    let deny: [(&str, Mutation); 10] = [
+        // (ruling D) field 14 absent: CP-019's owner check has no generation to compare
+        ("principal_state_generation 0", |r| {
+            r.principal_state_generation = 0
+        }),
         ("no principal", |r| r.principal = None),
         ("no idempotency", |r| r.idempotency = None),
         ("principal kind unset", |r| {
@@ -1248,4 +1258,28 @@ mod dev_faults {
         );
         assert_eq!(after.live(std::time::Instant::now()), 0);
     }
+}
+
+/// (ruling C) CP-019's owner check refuses with one `AUZ_DENIED` whatever failed (not the root, a moved generation, a
+/// tenant or principal not Active, a row absent or undecodable): storage answers it as the concealed 403, never a 5xx,
+/// with no AuditRef; the success beside it still carries one.
+#[test]
+fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let denied = profile_answer(
+        Err(nv_stx_errors::NvStxError::builder(nv_stx_errors::auz::AUZ_DENIED).build()),
+        grant_scope(),
+        &RID,
+        commit,
+    );
+    assert_eq!(
+        (denied.status, detail_code(&denied).as_str()),
+        (403, "AUZ_DENIED")
+    );
+    assert!(denied.audit_ref.is_empty());
+    assert_eq!(denied.etag_revision, None);
+    // PRESERVE
+    let ok = profile_answer(Ok(updated(false)), grant_scope(), &RID, commit);
+    assert_eq!(ok.status, 200);
+    assert!(!ok.audit_ref.is_empty());
 }

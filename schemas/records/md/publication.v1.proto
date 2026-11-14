@@ -99,7 +99,9 @@ message Representation {
 }
 
 // 0x0302, family 0x11. Fields 1-19 are the immutable core section; 20 is reserved for the core `published_under`;
-// 21 is the optional core `payload_sha256` (R19, 0.24); 64 is the optional provider attachment (R5, 0.20).
+// 21 is the optional core `payload_sha256` (R19, 0.24); 22 the inline payload (B4); 23 the optional upload link (q87
+// MP2); 24 the optional lineage link of a derived output (S3.5 slice 2); 64 is the optional provider attachment (R5,
+// 0.20).
 message ObjectVersion {
   bytes generation = 1;           // InternalGenerationId
   uint64 version_seq = 2;         // >= 1
@@ -125,6 +127,12 @@ message ObjectVersion {
                                   // kind OBJECT only; internal, never an S3 checksum
   bytes inline_payload = 22;      // B4: empty = absent; else the whole object, 1..=128 KiB, logical_length bytes;
                                   // kind OBJECT only, with manifest_root absent and payload_sha256 present
+  bytes upload_id = 23;           // q87 MP2: empty = absent; else the 16-byte UploadId whose Complete published this
+                                  // version, never all-zero; only with manifest_root
+  bytes lineage_ref = 24;         // S3.5 slice 2: empty = absent (an ordinary version); else the 16-byte
+                                  // DerivedArtifactId (SEAM-02 kind 0x0047) of the version's DerivedArtifact 0x17
+                                  // lineage row, never all-zero; kind OBJECT only. The value header requires
+                                  // md.lineage (SEAM-02 §3.12 0x0005) exactly when present (INV-MD-39)
   bytes provider_attachment = 64; // R5 (0.20): empty = absent, else one SEAM-02 ProviderAttachment, <= 1096 B
 }
 

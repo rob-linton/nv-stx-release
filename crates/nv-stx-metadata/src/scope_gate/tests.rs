@@ -72,6 +72,9 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
     (0xC0, Scan),
     (0xC0, Put),
 ];
+/// NamespaceProfileAdmin in the administrative domain (KMS 2e (ii-a2), nv-stx5's ruling B and the 0x04 read the owner
+/// check needs): TenantRecord 0x01 and Principal 0x04 point gets only (each pinned to one exact key by `ScopeGate`).
+const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
 
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
@@ -156,7 +159,11 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
                 ] {
-                    let want = domain == DomainClass::Namespace && allows.contains(&(family, op));
+                    let admin_reads = purpose == ScopePurpose::NamespaceProfileAdmin
+                        && domain == DomainClass::Administrative
+                        && NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op));
+                    let want = (domain == DomainClass::Namespace && allows.contains(&(family, op)))
+                        || admin_reads;
                     assert_eq!(
                         family_admitted(purpose, domain, family, op),
                         want,
@@ -180,6 +187,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + FEED_DELIVERY_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
+            + NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -713,7 +721,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 17] = [
+const EVERY_PURPOSE: [ScopePurpose; 18] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -731,6 +739,7 @@ const EVERY_PURPOSE: [ScopePurpose; 17] = [
     ScopePurpose::IdentityAdmin,
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
+    ScopePurpose::ClusterSessionRead,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -750,7 +759,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::ClusterBootstrap
         | ScopePurpose::IdentityAdmin
         | ScopePurpose::FolderSecurityAdmin
-        | ScopePurpose::NamespaceProfileAdmin => true,
+        | ScopePurpose::NamespaceProfileAdmin
+        | ScopePurpose::ClusterSessionRead => true,
     }
 }
 
@@ -775,8 +785,10 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
             same += 1;
         }
     }
-    // harness: both answers occur, so the comparison is not vacuous
-    assert_eq!(same, 16);
+    // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
+    // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
+    // answer alike for it too (nv-stx5's rider 5)
+    assert_eq!(same, 17);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -952,3 +964,110 @@ fn kms2e_ii_a2_profile_scope_reaches_its_own_idempotency_record_and_outbox_parti
     scope_violation(g.marker(&standalone()), "commit marker");
     scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
 }
+
+/// KMS 2e (ii-a2), nv-stx5's ruling B (and the Principal 0x04 read ruling C needs): a NamespaceProfileAdmin scope makes
+/// exactly two administrative point gets, each built from the verified scope. ALLOW: its own tenant's TenantRecord
+/// 0x01 and its own actor's Principal 0x04 under that tenant. DENY: another tenant's 0x01 (its key cannot even be built
+/// under this scope, and a forged key of that tenant is refused by the gate), another principal's 0x04, the actor homed
+/// at system scope, any other administrative family, a write to 0x01, and a scope without an actor reaching any 0x04.
+#[test]
+fn kms2e_ii_a2_profile_scope_gets_only_its_tenants_0x01_and_its_actors_0x04() {
+    use crate::authority::{FAMILY_TENANT_RECORD, PrincipalKey, TenantRecordKey};
+    use crate::key::{AdminScope, KeyBuf};
+    use crate::records::cluster_session::PrincipalRecord;
+    use crate::records::tenant_record::TenantRecord;
+    use nv_stx_types::id::{CommitId, PrincipalId};
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let commit = CommitId::from_bytes([0x77; 16]).unwrap();
+    let s =
+        MetadataScope::for_test_namespace_profile_as(tenant(), ns(2), commit, deadline(), actor);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own_tenant = TenantRecordKey { tenant: tenant() }.encode(&s).unwrap();
+    let own_actor = PrincipalKey {
+        home: Some(tenant()),
+        principal: actor,
+    }
+    .encode(&s)
+    .unwrap();
+    // ALLOW
+    g.get::<TenantRecord>(&own_tenant).unwrap();
+    g.get::<PrincipalRecord>(&own_actor).unwrap();
+    assert_eq!(own_tenant, {
+        let mut k = vec![];
+        k.extend(
+            KeyBuf::administrative(AdminScope::Tenant([1; 16]), FAMILY_TENANT_RECORD)
+                .unwrap()
+                .finish()
+                .unwrap(),
+        );
+        k
+    });
+    // DENY: another tenant's 0x01: not buildable under this scope, and its bytes are refused by the gate
+    let other = TenantId::from_bytes([2; 16]).unwrap();
+    scope_violation(
+        TenantRecordKey { tenant: other }.encode(&s).map(|_| ()),
+        "another tenant's 0x01 key",
+    );
+    let forged = KeyBuf::administrative(AdminScope::Tenant([2; 16]), FAMILY_TENANT_RECORD)
+        .unwrap()
+        .finish()
+        .unwrap();
+    scope_violation(
+        g.get::<TenantRecord>(&forged),
+        "another tenant's 0x01 bytes",
+    );
+    // DENY: another principal's 0x04 (not buildable, and refused by bytes); the actor at system home
+    let other_p = PrincipalId::from_bytes([0x5B; 16]).unwrap();
+    scope_violation(
+        PrincipalKey {
+            home: Some(tenant()),
+            principal: other_p,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another principal's 0x04 key",
+    );
+    let mut forged_p = KeyBuf::administrative(AdminScope::Tenant([1; 16]), 0x04).unwrap();
+    forged_p.id(other_p.as_bytes()).unwrap();
+    scope_violation(
+        g.get::<PrincipalRecord>(&forged_p.finish().unwrap()),
+        "another principal's 0x04 bytes",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: None,
+            principal: actor,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "the actor at system home",
+    );
+    // DENY: any other administrative family, and a write to 0x01 (also as a compare-and-set)
+    for family in [0x02u8, 0x03, 0x05, 0x06, 0x28, 0x29] {
+        assert!(
+            !family_admitted(
+                ScopePurpose::NamespaceProfileAdmin,
+                DomainClass::Administrative,
+                family,
+                Get
+            ),
+            "{family:#04x}"
+        );
+    }
+    let t = TenantRecord::default();
+    scope_violation(
+        g.put::<TenantRecord>(&own_tenant, &t, Some(None)),
+        "0x01 insert",
+    );
+    scope_violation(g.put::<TenantRecord>(&own_tenant, &t, None), "0x01 put");
+    scope_violation(g.delete::<TenantRecord>(&own_tenant), "0x01 delete");
+    // DENY: a profile scope with no actor reaches no 0x04 row
+    let no_actor = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let g0 = ScopeGate::new(&no_actor).unwrap();
+    scope_violation(g0.get::<PrincipalRecord>(&own_actor), "0x04 with no actor");
+    g0.get::<TenantRecord>(&own_tenant).unwrap();
+}
+
+// (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
+#[path = "tests_cluster_session.rs"]
+mod cluster_session;

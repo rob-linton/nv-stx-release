@@ -79,6 +79,23 @@ fn ns() -> NamespaceScope {
 
 /// A kernel-minted PUT context (the `windows` tests' builder), whose scope the sealer's maintenance scope copies.
 pub(crate) fn ctx() -> Arc<RequestContext> {
+    ctx_for(
+        ns(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    )
+}
+
+/// [`ctx`] in namespace `scope`, its bucket's encryption summary `encryption` (WP-M0-20 4c slice 2b: an encrypted
+/// bucket of a KMS fixture's namespace).
+pub(crate) fn ctx_for(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+) -> Arc<RequestContext> {
+    let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
         role: ServiceRole::Storage,
@@ -132,11 +149,7 @@ pub(crate) fn ctx() -> Arc<RequestContext> {
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
                 deduplication: Selection::None,
                 compression: Selection::None,
-                encryption: BucketEncryptionSummary {
-                    id: tid(0x0E),
-                    mode: EncryptionSummary::None,
-                    security_domain: tid(0x0F),
-                },
+                encryption,
             },
         }),
         object: Some(ObjectTarget::Unresolved {
@@ -200,6 +213,58 @@ pub(crate) struct Mem {
     rollbacks: AtomicUsize,
     /// Rollbacks of a transaction that took a locking read (on TiKV each is a `PessimisticRollback`, a raft write).
     locked_rollbacks: AtomicUsize,
+    /// How the double's transactions pace themselves ([`Pace`]; default: never pending, as before).
+    pace: Mutex<Pace>,
+    /// The pessimistic locks live transactions hold: key bytes -> the holding transaction (released when it ends,
+    /// also when it is dropped uncommitted).
+    locks: Mutex<std::collections::HashMap<Vec<u8>, u64>>,
+    /// Locking reads of a key another live transaction held: on TiKV the second would have waited; here it is counted,
+    /// the oracle that two seals of one partition overlapped.
+    clashes: AtomicUsize,
+    next_txn: std::sync::atomic::AtomicU64,
+}
+
+/// The double's pacing (concurrency tests only). `yields`: a locking read and a commit are each pending once before
+/// they finish, and a commit once more after it applied (so a dropped future can stop between the store's commit and
+/// its caller seeing it). `commit_delay`: a commit waits this long on tokio's clock before it applies (the metadata
+/// store's commit latency, under a paused clock in a test).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Pace {
+    pub(crate) yields: bool,
+    pub(crate) commit_delay: Option<Duration>,
+}
+
+/// Pending once (waking itself), then ready.
+#[derive(Default)]
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// The locks a transaction took, released when it ends (committed, rolled back or dropped).
+struct Hold<'a> {
+    mem: &'a Mem,
+    keys: Vec<Vec<u8>>,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut l) = self.mem.locks.lock() {
+            for k in &self.keys {
+                l.remove(k);
+            }
+        }
+    }
 }
 
 impl Mem {
@@ -239,6 +304,40 @@ impl Mem {
     /// Rollbacks that released a lock since the last call.
     pub(crate) fn locked_rollbacks(&self) -> usize {
         self.locked_rollbacks.swap(0, Ordering::SeqCst)
+    }
+    /// Sets the transactions' pacing.
+    pub(crate) fn set_pace(&self, pace: Pace) {
+        *self.pace.lock().unwrap() = pace;
+    }
+    fn pace(&self) -> Pace {
+        *self.pace.lock().unwrap()
+    }
+    /// Locking reads that met another live transaction's lock, since the last call.
+    pub(crate) fn clashes(&self) -> usize {
+        self.clashes.swap(0, Ordering::SeqCst)
+    }
+    /// Locks held now (0 once every transaction ended, committed, rolled back or dropped).
+    pub(crate) fn locks_held(&self) -> usize {
+        self.locks.lock().unwrap().len()
+    }
+    /// A publication's committed audit event at `order` of partition `p` and the partition's head row at `order + 1`,
+    /// as CP-019's commit writes both (the reserve's load reads the head).
+    pub(crate) fn publish_with_head(&self, s: &MetadataScope, p: u16, order: u64) {
+        use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+        use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+        self.publish(p, order);
+        let mut body = Vec::new();
+        OutboxPartitionHead {
+            next_order: order + 1,
+            last_event_id: vec![7; 16],
+            bytes_emitted: None,
+        }
+        .encode_body(&mut body)
+        .unwrap();
+        let key = OutboxPartitionHeadKey { partition: p }.encode(s).unwrap();
+        let mut rows = self.rows.lock().unwrap();
+        let rev = rows.get(&key).map_or(1, |(r, _)| r + 1);
+        rows.insert(key, (rev, body));
     }
     pub(crate) fn get<R: Record>(&self, s: &MetadataScope, k: &R::Key) -> Option<R> {
         let key = k.encode(s).unwrap();
@@ -281,6 +380,8 @@ pub(crate) struct MemTxn<'a> {
     emitted: Vec<(OutboxEventKey, OutboxEvent)>,
     /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it.
     gate: ScopeGate,
+    id: u64,
+    hold: Hold<'a>,
 }
 
 impl MetadataAuthority for Mem {
@@ -299,6 +400,7 @@ impl MetadataAuthority for Mem {
         _opts: TxnOptions,
     ) -> impl Future<Output = Result<MemTxn<'_>, MdError>> + Send {
         self.begins.fetch_add(1, Ordering::SeqCst);
+        let id = self.next_txn.fetch_add(1, Ordering::SeqCst);
         let t = ScopeGate::new(scope).map(|gate| MemTxn {
             mem: self,
             scope: scope.clone(),
@@ -308,6 +410,11 @@ impl MetadataAuthority for Mem {
             typed: vec![],
             gate,
             emitted: vec![],
+            id,
+            hold: Hold {
+                mem: self,
+                keys: vec![],
+            },
         });
         async move { t }
     }
@@ -365,8 +472,27 @@ impl GuardedTxn for MemTxn<'_> {
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
         self.locked = true;
+        if let Ok(key) = k.encode(&self.scope) {
+            let mut locks = self.mem.locks.lock().unwrap();
+            match locks.get(&key) {
+                Some(owner) if *owner != self.id => {
+                    self.mem.clashes.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(_) => {}
+                None => {
+                    locks.insert(key.clone(), self.id);
+                    self.hold.keys.push(key);
+                }
+            }
+        }
         let r = self.read(k);
-        async move { r }
+        let yields = self.mem.pace().yields;
+        async move {
+            if yields {
+                YieldOnce::default().await;
+            }
+            r
+        }
     }
     /// §3.7 `scan` over the committed rows, with the trait's bounds and limit rule (the double for storage callers'
     /// unit tests; the real-TiKV half is `tikv-pd-fit` S31).
@@ -713,7 +839,36 @@ impl GuardedTxn for MemTxn<'_> {
         self,
         marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
-        let r = (|| {
+        // applied when the future runs (after the pacing's wait), so a commit future dropped before then committed
+        // nothing, as a process that died with its commit in flight
+        let pace = self.mem.pace();
+        async move {
+            if let Some(d) = pace.commit_delay {
+                tokio::time::sleep(d).await;
+            }
+            if pace.yields {
+                YieldOnce::default().await;
+            }
+            let r = self.apply(marker);
+            if pace.yields {
+                YieldOnce::default().await;
+            }
+            r
+        }
+    }
+    async fn rollback(self) -> Result<(), MdError> {
+        self.mem.rollbacks.fetch_add(1, Ordering::SeqCst);
+        if self.locked {
+            self.mem.locked_rollbacks.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+impl MemTxn<'_> {
+    /// The commit: the reads' revisions checked, then every write, the marker and the emitted events applied at once.
+    fn apply(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        {
             // S6.25 (F) D3: the marker (0x16) through the purpose's gate
             if let Some(m) = &marker {
                 self.gate.marker(m)?;
@@ -757,15 +912,7 @@ impl GuardedTxn for MemTxn<'_> {
             }
             self.mem.commits.fetch_add(1, Ordering::SeqCst);
             Ok(CommitOutcome::Committed { commit_ts: 1 })
-        })();
-        async move { r }
-    }
-    async fn rollback(self) -> Result<(), MdError> {
-        self.mem.rollbacks.fetch_add(1, Ordering::SeqCst);
-        if self.locked {
-            self.mem.locked_rollbacks.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(())
     }
 }
 
@@ -958,4 +1105,376 @@ fn a_seal_with_nothing_to_seal_locks_nothing_and_one_with_work_still_seals() {
     assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
     assert_eq!(chain(&mem, &c, P), (2, vec![(1, 1, 1, 1), (2, 2, 2, 1)]));
     assert_eq!(mem.locked_rollbacks(), 0);
+}
+
+/// Partition `p`'s durable state is whole: its batches are numbered 1.. with no gap, each ranges on from the last
+/// (`first_order` = the previous `last_order` + 1, from 1), the cursor sits at the newest batch's end (0 with none),
+/// and every event the cursor passed is in exactly one batch (these partitions hold audit events only). Answers the
+/// cursor.
+fn assert_whole(mem: &Mem, c: &RequestContext, p: u16) -> u64 {
+    let (acked, batches) = chain(mem, c, p);
+    let mut next = 1u64;
+    for (i, (seq, first, last, n)) in batches.iter().enumerate() {
+        assert_eq!(
+            *seq,
+            i as u64 + 1,
+            "partition {p}: batch_seq gap or duplicate: {batches:?}"
+        );
+        assert_eq!(
+            *first, next,
+            "partition {p}: range gap or overlap: {batches:?}"
+        );
+        assert_eq!(
+            *n as u64,
+            last - first + 1,
+            "partition {p}: events missing: {batches:?}"
+        );
+        next = last + 1;
+    }
+    assert_eq!(
+        acked,
+        next - 1,
+        "partition {p}: the cursor is not at the chain's end: {batches:?}"
+    );
+    acked
+}
+
+/// Polls `f` until it is ready (the double's yields wake themselves).
+fn finish<F: Future>(mut f: core::pin::Pin<&mut F>) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+/// SEAM-03 condition (ii), the in-process half (the drain fix): while one pass's seal loops hold partitions 0-7, mid
+/// transaction (each pending at its locking read), a second pass finds them queued again and seals none of them (it
+/// queues them for later) but seals partition 9, which no loop holds. The double's lock table, an oracle the sealer
+/// does not read, sees no locking read of a cursor row another live transaction held, and every chain is whole with no
+/// duplicate batch. The positive control (`two_sealers_..._clash`) shows the same oracle does see an overlap.
+#[test]
+fn concurrent_passes_never_seal_one_partition_twice_at_once_and_every_chain_stays_whole() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    let sealer = primed(&mem, &c);
+    mem.set_pace(Pace {
+        yields: true,
+        commit_delay: None,
+    });
+    for p in 0..8u16 {
+        for order in 1..=3 {
+            mem.publish(p, order);
+        }
+        sealer.committed(&c, bucket(), p);
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut a = pin!(sealer.run_once(&mem));
+    assert!(
+        a.as_mut().poll(&mut cx).is_pending(),
+        "pass A is mid transaction"
+    );
+    assert_eq!(
+        mem.locks_held(),
+        8,
+        "pass A holds the eight cursor rows at once"
+    );
+    // more events arrive in the partitions A holds, and one in a partition no loop holds
+    for p in (0..8u16).chain([9]) {
+        mem.publish(p, if p == 9 { 1 } else { 4 });
+        sealer.committed(&c, bucket(), p);
+    }
+    let mut b = pin!(sealer.run_once(&mem));
+    let (mut ra, mut rb) = (None, None);
+    while ra.is_none() || rb.is_none() {
+        if rb.is_none()
+            && let Poll::Ready(r) = b.as_mut().poll(&mut cx)
+        {
+            rb = Some(r);
+        }
+        if ra.is_none()
+            && let Poll::Ready(r) = a.as_mut().poll(&mut cx)
+        {
+            ra = Some(r);
+        }
+    }
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(
+        mem.clashes(),
+        0,
+        "a cursor row was locked by two live seals"
+    );
+    assert_eq!(
+        (rb.batches, rb.events, rb.failed),
+        (1, 1, 0),
+        "B sealed partition 9 only"
+    );
+    assert_eq!(
+        (ra.events, ra.failed),
+        (32, 0),
+        "A sealed all 32 events of its partitions"
+    );
+    assert_eq!(
+        sealer.queued(ns),
+        (0..8).collect::<Vec<_>>(),
+        "B queued A's partitions again"
+    );
+    // the re-queued partitions find nothing left: no duplicate batch
+    let rc = finish(pin!(sealer.run_once(&mem)).as_mut());
+    assert_eq!((rc.batches, rc.failed), (0, 0));
+    for p in 0..8u16 {
+        assert_eq!(assert_whole(&mem, &c, p), 4);
+    }
+    assert_eq!(assert_whole(&mem, &c, 9), 1);
+    assert_eq!(mem.locks_held(), 0);
+}
+
+/// The positive control of the exclusion oracle, and condition (ii)'s cross-process half: two sealers (two processes)
+/// seal partition P at once. The double's lock table sees the second locking read of the cursor row while the first
+/// transaction holds it (on TiKV the second waits). The first commits; the second, whose locking read the double
+/// answered from before that commit, is refused as a whole (its plan meets a chain newer than its cursor, or its
+/// commit conflicts): nothing of it lands, and queued again it finds nothing. One batch, no duplicate.
+#[test]
+fn two_sealers_on_one_partition_clash_on_its_cursor_row_and_only_one_batch_lands() {
+    let (mem, c) = (Mem::default(), ctx());
+    let x = primed(&mem, &c);
+    let y = primed(&mem, &c);
+    mem.set_pace(Pace {
+        yields: true,
+        commit_delay: None,
+    });
+    for order in 1..=5 {
+        mem.publish(P, order);
+    }
+    x.committed(&c, bucket(), P);
+    y.committed(&c, bucket(), P);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fx = pin!(x.run_once(&mem));
+    let mut fy = pin!(y.run_once(&mem));
+    assert!(fx.as_mut().poll(&mut cx).is_pending());
+    assert!(fy.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(mem.clashes(), 1, "the oracle sees the overlap");
+    let rx = finish(fx);
+    let ry = finish(fy);
+    assert_eq!((rx.batches, rx.events, rx.failed), (1, 5, 0));
+    assert_eq!(
+        (ry.batches, ry.failed),
+        (0, 1),
+        "the second seal was refused as a whole"
+    );
+    assert_eq!(chain(&mem, &c, P), (5, vec![(1, 1, 5, 5)]));
+    let ry = finish(pin!(y.run_once(&mem)).as_mut());
+    assert_eq!((ry.batches, ry.failed), (0, 0));
+    assert_eq!(assert_whole(&mem, &c, P), 5);
+}
+
+/// The kill test's fixture: a sealer sealing 4 partitions at once, partitions 0-6 holding 2..=8 audit events and
+/// partition 7 holding 300 (two batches: the 256-event close), each with its head row, each event noted by the
+/// sealer's `committed` hook (an acked one-sync write is accounted in the reserve, known from its first sight).
+fn kill_fixture() -> (Mem, Arc<RequestContext>, AuditSealer, Vec<u64>) {
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY).with_inflight(4);
+    sealer.reserve().preload(0);
+    let counts: Vec<u64> = (0..8u64)
+        .map(|p| if p == 7 { 300 } else { p + 2 })
+        .collect();
+    for (p, n) in (0u16..).zip(&counts) {
+        for order in 1..=*n {
+            mem.publish_with_head(&s, p, order);
+            sealer.committed(&c, bucket(), p);
+        }
+    }
+    mem.set_pace(Pace {
+        yields: true,
+        commit_delay: None,
+    });
+    (mem, c, sealer, counts)
+}
+
+/// Kill test (the "no ack before the commit, never a loss window" rule; SEAM-03 conditions (i) and (iv)). The sealer
+/// seals four partitions at once, each seal pending at its lock, before its commit applies and after it applied, and
+/// the process dies (its pass dropped, every in-flight transaction abandoned) after each possible number of polls:
+/// between commits, with commits in flight, and with a commit applied but not yet seen by its seal. At every crash
+/// point the durable state is whole (no cursor past an unsealed event, no gap, no duplicate batch: the batch and its
+/// cursor landed together or not at all), no lock is left, and the crashed reserve acked no partition past its durable
+/// cursor. A restarted sealer, from the durable rows alone, then seals the rest: every acked event has its audit row,
+/// exactly once, every commit wrote its own marker (distinct commit IDs and generations), and its reserve reads 0.
+#[test]
+fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothing_uncommitted() {
+    // the polls a whole pass takes
+    let total = {
+        let (mem, _c, sealer, _) = kill_fixture();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut f = pin!(sealer.run_once(&mem));
+        let mut n = 0usize;
+        while f.as_mut().poll(&mut cx).is_pending() {
+            n += 1;
+        }
+        n
+    };
+    // two waves of four seal loops, each pending at its lock, before its commit applies and after it applied, and
+    // partition 7's second batch: at least six pending polls
+    assert!(total >= 6, "the fixture's pass yields ({total} polls)");
+    let mut landed_partly = 0;
+    #[cfg(feature = "bed-config-source")]
+    let mut applied_unseen = 0;
+    // every crash point, and (total + 1) the pass completed
+    for polls in 0..=total + 1 {
+        let (mem, c, sealer, counts) = kill_fixture();
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut f = pin!(sealer.run_once(&mem));
+            for _ in 0..polls {
+                if f.as_mut().poll(&mut cx).is_ready() {
+                    break;
+                }
+            }
+            // the crash: the pass and every transaction in it are dropped here
+        }
+        assert_eq!(mem.locks_held(), 0, "crash after {polls} polls left a lock");
+        let durable: Vec<u64> = (0..8u16).map(|p| assert_whole(&mem, &c, p)).collect();
+        if durable.iter().zip(&counts).any(|(d, n)| d > &0 && d < n) {
+            landed_partly += 1;
+        }
+        // no ack before the commit: the crashed process's reserve never acked past a durable cursor
+        #[cfg(feature = "bed-config-source")]
+        {
+            let ns = super::super::audit_reserve::ns_key(&c);
+            for (p, d) in (0u16..).zip(&durable) {
+                let part = sealer.reserve().part(ns, p).unwrap();
+                assert!(
+                    part.acked <= *d,
+                    "crash after {polls} polls: partition {p} acked {} > durable {d}",
+                    part.acked
+                );
+                // a commit applied that its seal never saw (the after-commit window)
+                if part.acked < *d {
+                    applied_unseen += 1;
+                }
+            }
+        }
+        drop(sealer);
+        // the restart: a new process, its reserve loaded from the rows, every partition queued at its first sight
+        mem.set_pace(Pace::default());
+        let restarted = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+        // the restarted reserve notes the namespace (Unknown, loaded on the first pass) and every partition is queued
+        restarted.reserve().note(&c, bucket());
+        restarted.kick(&c, bucket());
+        for _ in 0..4 {
+            if block_on(restarted.run_once(&mem)).batches == 0 {
+                break;
+            }
+        }
+        for (p, n) in (0u16..).zip(&counts) {
+            assert_eq!(
+                assert_whole(&mem, &c, p),
+                *n,
+                "crash after {polls} polls: partition {p}"
+            );
+            // every acked event's exact bytes, once, in order
+            let s = scope(&c);
+            let sealed: Vec<Vec<u8>> = (1..=64u64)
+                .filter_map(|batch_seq| {
+                    mem.get::<AuditBatchBody>(
+                        &s,
+                        &AuditBatchKey {
+                            stream_kind: STREAM_T1,
+                            partition: p,
+                            batch_seq,
+                        },
+                    )
+                })
+                .flat_map(|b| decode_batch(b.as_bytes()).unwrap().events)
+                .collect();
+            let want: Vec<Vec<u8>> = (1..=*n).map(|o| event(p, o).1.data).collect();
+            assert_eq!(
+                sealed, want,
+                "crash after {polls} polls: partition {p}'s audit rows"
+            );
+        }
+        // (iv): one marker per batch row, each with its own commit ID and generation
+        let batches: usize = (0..8u16).map(|p| chain(&mem, &c, p).1.len()).sum();
+        let markers = mem.markers.lock().unwrap();
+        assert_eq!(
+            markers.len(),
+            batches,
+            "crash after {polls} polls: a commit without its batch, or the reverse"
+        );
+        let ids: std::collections::BTreeSet<_> =
+            markers.iter().map(|m| m.body().commit_id.clone()).collect();
+        let gens: std::collections::BTreeSet<_> = markers
+            .iter()
+            .map(|m| m.body().generation.clone())
+            .collect();
+        assert_eq!((ids.len(), gens.len()), (batches, batches));
+        drop(markers);
+        #[cfg(feature = "bed-config-source")]
+        assert_eq!(
+            restarted
+                .reserve()
+                .unsealed(super::super::audit_reserve::ns_key(&c)),
+            Some(0)
+        );
+    }
+    assert!(
+        landed_partly > 0,
+        "no crash point fell between one partition's two commits"
+    );
+    #[cfg(feature = "bed-config-source")]
+    assert!(
+        applied_unseen > 0,
+        "no crash point fell after a commit applied and before its seal saw it"
+    );
+}
+
+/// The drain fix (b): a refusal's kick queues only the partitions the reserve reads unsealed events in. Partitions 3
+/// and 9 hold events nothing queued (the reserve learnt them from a reload); DENY: the kick queues those two, not all
+/// 256 (each other one was an empty seal), and the pass after it seals them in four transactions. ALLOW (fail-safe):
+/// with no reading (Unknown) a kick, and a commit at an unknown position, still queue every partition.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_refusal_kicks_only_the_partitions_with_unsealed_events() {
+    let (mem, c) = (Mem::default(), ctx());
+    let (s, ns) = (scope(&c), super::super::audit_reserve::ns_key(&c));
+    let sealer = primed(&mem, &c);
+    assert!(sealer.queued(ns).is_empty());
+    for order in 1..=2 {
+        mem.publish_with_head(&s, 3, order);
+    }
+    mem.publish_with_head(&s, 9, 1);
+    // the reserve learns them from a reload; nothing queues them
+    sealer.reserve().ambiguous(&c, bucket());
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (0, 0));
+    assert_eq!(sealer.reserve().unsealed(ns), Some(3));
+    assert!(sealer.queued(ns).is_empty());
+    assert_eq!(sealer.reserve().backlog(ns), Some(vec![3, 9]));
+    sealer.kick(&c, bucket());
+    assert_eq!(
+        sealer.queued(ns),
+        vec![3, 9],
+        "the kick queued only the backlog"
+    );
+    let _ = mem.counts();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 3, 0));
+    assert_eq!(
+        mem.counts().0,
+        4,
+        "two partitions: a batch and an empty look each"
+    );
+    assert_eq!(sealer.reserve().unsealed(ns), Some(0));
+    // nothing unsealed: a kick queues nothing
+    sealer.kick(&c, bucket());
+    assert!(sealer.queued(ns).is_empty());
+    // ALLOW: Unknown queues every partition, and so does a commit at an unknown position
+    sealer.reserve().ambiguous(&c, bucket());
+    sealer.kick(&c, bucket());
+    assert_eq!(sealer.queued(ns).len(), usize::from(PARTITIONS));
+    let _ = block_on(sealer.run_once(&mem));
+    assert!(sealer.queued(ns).is_empty());
+    sealer.committed_somewhere(&c, bucket());
+    assert_eq!(sealer.queued(ns).len(), usize::from(PARTITIONS));
 }

@@ -43,18 +43,33 @@
 //! actor reaches none), and outbox partition 0 as `emit` writes it (OutboxEvent `0x70` insert-if-absent, its
 //! OutboxPartitionHead `0x71` get and compare-and-set). Every other family, actor or partition, every range read but
 //! `0xC0`'s, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
+//! (KMS 2e (ii-a2); nv-stx5's ruling B of 14 November 2026) it also makes the owner check's two administrative point
+//! gets, each pinned to one exact key built from the verified scope: its own tenant's TenantRecord `0x01` and its own
+//! actor's Principal `0x04` under that tenant. No other administrative family or key, no range read, no write.
+//!
+//! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
+//! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
+//! `0x29` (system scope, credential kind 1, one SHA-256 digest), Session `0x28` (system scope, one session ID) and
+//! Principal `0x04` (system or a tenant's administrative scope, one principal ID) rows, each key exactly that tuple
+//! with no trailing byte. Every range read, put, delete, marker and unchecked operation, every other family, and every
+//! namespace, staging, infrastructure or deployment key is refused. The gate checks each key alone: the order of the
+//! three reads (`0x29`, then the `0x28` it names, then the `0x04` that row names) and the `0x04` read's home scope are
+//! enforced by CP-019's `cluster_session::resolve`, which takes the home scope only from the `0x28` row, never from
+//! the caller.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_IDEMPOTENCY, FAMILY_JOB,
-    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
+    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
+    FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
+    FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
+    FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
+    FAMILY_SESSION, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION,
+    MarkerPut, MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey,
+    Record, RecordKey, ScopePurpose, TenantRecordKey, Versioned,
 };
-use crate::key::{DomainClass, ScopeHeader, read_header};
+use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
+use crate::records::cluster_session::KIND_ACCESS_TOKEN;
 use crate::records::outbox::OutboxConsumer;
 
 /// What a typed operation does to a family.
@@ -81,6 +96,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::ClusterSessionRead
     )
 }
 
@@ -101,6 +117,22 @@ pub fn family_admitted(
         return domain == DomainClass::Administrative
             && family == FAMILY_CLUSTER_BOOTSTRAP
             && matches!(op, Get | Put);
+    }
+    if purpose == ScopePurpose::ClusterSessionRead {
+        // SEAM-03 INV-MD-02: (nv-stx5's ruling, conditions 3 and 4) the verifier's three administrative rows, point
+        // gets only: no range read, no write, no delete
+        return domain == DomainClass::Administrative
+            && matches!(
+                family,
+                FAMILY_CREDENTIAL_HASH_INDEX | FAMILY_SESSION | FAMILY_PRINCIPAL
+            )
+            && op == Get;
+    }
+    if purpose == ScopePurpose::NamespaceProfileAdmin && domain == DomainClass::Administrative {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
+        // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
+        // other administrative family, no range read, no write
+        return matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) && op == Get;
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -171,6 +203,10 @@ pub struct ScopeGate {
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
     /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
     profile_idem: Option<Vec<u8>>,
+    /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the exact administrative keys the owner check reads, each with its
+    /// family: the scope's tenant's TenantRecord `0x01` and, when the scope names an actor, that actor's Principal
+    /// `0x04` under the same tenant.
+    profile_admin: Vec<(u8, Vec<u8>)>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
@@ -226,6 +262,22 @@ impl ScopeGate {
             }
             _ => None,
         };
+        let mut profile_admin = Vec::new();
+        if let (ScopePurpose::NamespaceProfileAdmin, Some(tenant)) =
+            (scope.purpose(), scope.tenant_id())
+        {
+            profile_admin.push((
+                FAMILY_TENANT_RECORD,
+                TenantRecordKey { tenant }.encode(scope)?,
+            ));
+            if let Some(actor) = scope.profile_actor() {
+                let k = PrincipalKey {
+                    home: Some(tenant),
+                    principal: *actor,
+                };
+                profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+            }
+        }
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -233,6 +285,19 @@ impl ScopeGate {
             cursors: Vec::new(),
             wrote: false,
             profile_idem,
+            profile_admin,
+        })
+    }
+
+    /// Under `NamespaceProfileAdmin`, whether `key` of administrative `family` is exactly one of the owner check's
+    /// keys (`None` for any other family: not an administrative read of this purpose).
+    fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
+        (self.purpose == ScopePurpose::NamespaceProfileAdmin
+            && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+        .then(|| {
+            self.profile_admin
+                .iter()
+                .any(|(f, k)| *f == family && k.as_slice() == key)
         })
     }
 
@@ -255,6 +320,10 @@ impl ScopeGate {
             // SEAM-03 INV-MD-30: (KMS 2e (ii-a2)) the namespace-level partition 0 only: its head, its events
             FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            // (KMS 2e (ii-a2)) the owner check's two administrative rows, already pinned exactly by `own_key`
+            FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL => {
+                self.profile_admin_key(family, key) == Some(true)
+            }
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
@@ -266,6 +335,17 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
+        if let Some(exact) = self.profile_admin_key(family, key) {
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
+        if self.purpose == ScopePurpose::ClusterSessionRead {
+            return if exact_session_key(family, key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
@@ -431,7 +511,8 @@ impl ScopeGate {
             ScopePurpose::OutboxScan
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
-            | ScopePurpose::NamespaceProfileAdmin => Err(violation()),
+            | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::ClusterSessionRead => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -452,6 +533,31 @@ pub fn refuse_grant_scope(scope: &MetadataScope) -> Result<(), MdError> {
         return Err(violation());
     }
     Ok(())
+}
+
+/// Under `ClusterSessionRead`: `key` is exactly one row of `family` (module doc). A `0x29` key is the system scope's
+/// with credential kind 1 and one SHA-256 digest; a `0x28` key the system scope's with one session ID; a `0x04` key
+/// any administrative scope's with one principal ID. Nothing may follow the tuple, so no key names a range or prefix.
+/// Which `0x04` home is read, and that it follows the `0x28` row, is CP-019's resolve's to enforce (it takes the home
+/// only from that row), not this per-key check's.
+// SEAM-03 INV-MD-02: (nv-stx5's ruling, condition 4) exact gets only; a forged or widened key never reaches the store
+fn exact_session_key(family: u8, key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    if h.domain != DomainClass::Administrative || h.family != family || h.record_family != family {
+        return false;
+    }
+    let system = h.admin_scope == Some(AdminScope::System);
+    let tuple = match family {
+        FAMILY_CREDENTIAL_HASH_INDEX => {
+            system && r.byte().is_ok_and(|k| k == KIND_ACCESS_TOKEN) && r.digest_sha256().is_ok()
+        }
+        FAMILY_SESSION => system && r.id().is_ok(),
+        FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
+        _ => false,
+    };
+    tuple && r.finish().is_ok()
 }
 
 /// The cursor body of a `0x72` record, through its own codec (`None` for any other record or a body that fails it).

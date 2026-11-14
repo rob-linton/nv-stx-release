@@ -30,6 +30,11 @@ pub const ENCRYPTION_NONE: u16 = 0x0201;
 pub const REQ_ENCRYPTED: u32 = 1 << 0;
 pub const REQ_COMPRESSED: u32 = 1 << 1;
 pub const REQ_EC_FRAGMENT: u32 = 1 << 2;
+/// q79 C10 (XO must-fix, 14 November 2026): the record belongs to a chained body, a `CHUNK_LINK` link record or the
+/// version 6 `OBJECT_META` carrier ending the chain. A reader that does not know the bit (every build before C10, and
+/// any build without `object-meta`) refuses the record as an unknown required feature bit, so a rollback neither
+/// replays nor serves part of a chained body.
+pub const REQ_CHAINED: u32 = 1 << 3;
 pub const REQ_CONFIDENTIAL_PROFILE: u32 = 1 << 31;
 pub const OPT_DEDUP_ELIGIBLE: u32 = 1 << 0;
 
@@ -435,8 +440,24 @@ fn validate(
         }
         return Err(FormatError::ProfileUnsupported("CONFIDENTIAL_PROFILE"));
     }
-    if req & !(REQ_ENCRYPTED | REQ_COMPRESSED | REQ_EC_FRAGMENT) != 0 {
+    // q79 C10: REQ_CHAINED is known only with `object-meta`, the feature that reads the chained TLVs
+    let known = REQ_ENCRYPTED
+        | REQ_COMPRESSED
+        | REQ_EC_FRAGMENT
+        | if cfg!(feature = "object-meta") {
+            REQ_CHAINED
+        } else {
+            0
+        };
+    if req & !known != 0 {
         return Err(FormatError::Unsupported("unknown required feature bit"));
+    }
+    // SEAM-04 INV-PF-25: the CHAINED bit and the record's TLVs agree, or the record is refused (q79 C10)
+    #[cfg(feature = "object-meta")]
+    if (req & REQ_CHAINED != 0) != crate::object_meta::chained_tlvs(&h.tlvs) {
+        return Err(FormatError::Unsupported(
+            "CHAINED bit disagrees with the record's TLVs",
+        ));
     }
     if req & REQ_EC_FRAGMENT != 0 {
         return Err(FormatError::Unsupported(
@@ -616,6 +637,53 @@ pub fn encode_record_prefix_into(
         .ok_or(torn("prefix"))?
         .copy_from_slice(&crc.to_le_bytes());
     Ok(crc)
+}
+
+/// The label every record AAD starts with (SEAM-04 §3.11).
+pub const AAD_LABEL: [u8; 12] = *b"NVSTX-AAD-v1";
+/// The AAD's fixed part: the label and the twelve fields before the IN_AAD TLVs (SEAM-04 §3.11).
+pub const AAD_FIXED_LEN: usize = 110;
+
+/// The canonical associated data of an encrypted record (SEAM-04 §3.11), from its header, into `out` (cleared and
+/// refilled, so a warm buffer allocates nothing): the label, `header_format_version`, `representation_version`,
+/// `record_kind`, the tenant, namespace, security domain and record IDs, `logical_length`, `stored_length`, the six
+/// representation codes and versions, then `type u16 ‖ length u32 ‖ value` of every TLV with IN_AAD, in header order.
+/// The physical fields (allocation, segment generation, record sequence, staging lease) and every TLV without IN_AAD
+/// (AEAD_PARAMS, WRAPPED_DEK, SEGMENT_BINDING) are left out, so relocation and same-profile rewrap keep the
+/// ciphertext. The writer builds it from the header it is about to write and the reader from the header it decoded,
+/// so both sides compute it with this one function. Pure: no key, nonce or payload byte is read.
+///
+/// # Errors
+/// `LengthOverflow` for a TLV value longer than `u32::MAX`.
+pub fn record_aad_into(h: &RecordHeaderV1, out: &mut Vec<u8>) -> Result<(), FormatError> {
+    // SEAM-04 INV-PF-19: physical fields and WRAPPED_DEK stay out of the AAD; record identity and lengths are in it
+    out.clear();
+    out.extend_from_slice(&AAD_LABEL);
+    for x in [HEADER_FORMAT_V1, h.representation_version, h.kind.code()] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for id in [&h.tenant, &h.namespace, &h.security_domain, &h.record_id] {
+        out.extend_from_slice(id);
+    }
+    out.extend_from_slice(&h.logical_length.to_le_bytes());
+    out.extend_from_slice(&h.stored_length.to_le_bytes());
+    for x in [
+        h.chunking_code,
+        h.chunking_version,
+        h.compression_code,
+        h.compression_version,
+        h.encryption_code,
+        h.encryption_version,
+    ] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for t in h.tlvs.iter().filter(|t| t.flags & TLV_IN_AAD != 0) {
+        let len = u32::try_from(t.value.len()).map_err(|_| FormatError::LengthOverflow("TLV"))?;
+        out.extend_from_slice(&t.typ.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&t.value);
+    }
+    Ok(())
 }
 
 pub(crate) struct Cur<'a> {

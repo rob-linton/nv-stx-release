@@ -61,7 +61,7 @@ use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
     EncodedStore, MAX_READ_WINDOW, ReadRequest, StoreOps, StoreScope, StoredRange, VerifiedBlocks,
 };
-use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
+use nv_stx_errors::{ErrorCode, NvStxError, dm, err, ext, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::{crc32c_combine, crc32c_of_blocks};
 use nv_stx_format::locator::decode_locator;
@@ -91,6 +91,7 @@ use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
 use super::engine::{GetRequest, ReadRange, VersionSelector, admit_get, bind_store_scope};
 use super::read::{ReadConfig, ReadMeters, ReadPath, ReadRefused, ReadStream, start_read_path};
+use super::seal::{OpenError, RecordOpener};
 
 /// Where the GET's metadata snapshot comes from: every [`MetadataAuthority`] (CP-019 in nv-stx-storage), through its
 /// §3.7b `read_snapshot` at a fresh timestamp. A small seam of object-io's own, so its tests can serve snapshots
@@ -241,6 +242,10 @@ pub enum Integrity {
     /// rebuilt fragment that fails its recorded CRC32C, or a stripe of another tenant or namespace. No byte of the failed
     /// window is released.
     Stripe,
+    /// WP-M0-20 4c slice 2b: an encrypted record did not open: its tag, AAD (record identity, lengths, codes,
+    /// PROFILE_CONTEXT or KEY_CONTEXT) or envelope did not authenticate, or the KMS refused its envelope. No byte of the
+    /// record is released (SEAM-15 INV-KEY-28).
+    Sealed,
 }
 
 /// A GET's typed failure. [`GetError::into_error`] maps it to a registered code at the boundary (SEAM-20 INV-ERR-02).
@@ -250,6 +255,11 @@ pub enum GetError {
     NotFound,
     /// The version's release state is not `Released` (`None`: it has no release row). Nothing is released.
     NotReleased(Option<ReleaseState>),
+    /// (S3.5 slice 3b-i; SEAM-16 INV-EXT-27) A derived version (ObjectVersion field 24 `lineage_ref`) whose lineage is
+    /// not cleared: read unpinned (as the key's current version), or its DerivedArtifact `0x17` row is absent, names
+    /// another artifact or is unreadable, or a source the row names is missing, itself derived or not Released. Nothing
+    /// is released: fail closed.
+    LineageDenied,
     /// The range is empty or reaches past the object (refused, never truncated; INV-DM-21).
     InvalidRange,
     Unsupported(Unsupported),
@@ -270,6 +280,9 @@ pub enum GetError {
     Metadata(NvStxError),
     /// A store failure (its registered `PF_*` code).
     Store(NvStxError),
+    /// WP-M0-20 4c slice 2b: an encrypted record's key could not be had (no key provider, the KMS unreachable or
+    /// refusing the session); the opener's error. Fail closed, never plaintext (SEAM-15 INV-KEY-03).
+    Key(NvStxError),
     /// A broken internal invariant (never reachable from a request).
     Internal,
     /// A window of this GET was lost to a panic in the read path (a stage worker or the emitter), contained there: the
@@ -287,7 +300,11 @@ impl GetError {
     /// The registered error for this failure.
     pub fn into_error(self) -> NvStxError {
         match self {
-            Self::Scope(e) | Self::Snapshot(e) | Self::Metadata(e) | Self::Store(e) => e,
+            Self::Scope(e)
+            | Self::Snapshot(e)
+            | Self::Metadata(e)
+            | Self::Store(e)
+            | Self::Key(e) => e,
             other => NvStxError::builder(boundary_code(&other)).build(),
         }
     }
@@ -310,6 +327,9 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         // SEAM-05 INV-IO-49: an unreleased version (pending, denied or with no release row) releases nothing; the
         // registered code (SEAM-05 0.5 §6, ordinal 23, kind not_released, S3 403 InvalidObjectState)
         GetError::NotReleased(_) => io::IO_NOT_RELEASED,
+        // SEAM-16 INV-EXT-27: a derived object whose lineage is not cleared (ext.v1.toml ordinal 19, permission_denied,
+        // S3 403 AccessDenied)
+        GetError::LineageDenied => ext::EXT_LINEAGE_DENIED,
         GetError::InvalidRange => dm::DM_RANGE_INVALID,
         // stated, fail-closed limits: staged and assembly manifests, transformed records, a record longer than the
         // slot (SEAM-04 0.12 §3.17), a covering window the read window cannot hold
@@ -321,7 +341,9 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         GetError::NotLocal => err::ERR_NOT_AVAILABLE,
         // before the first byte a snapshot bound is answered with its registered MD code as is
         GetError::Snapshot(e) => e.code(),
-        GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
+        GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) | GetError::Key(e) => {
+            e.code()
+        }
         GetError::Internal => err::ERR_INTERNAL,
         // SEAM-20 INV-ERR-32: a contained panic in request work, with no success
         GetError::PanicContained => err::ERR_PANIC_CONTAINED,
@@ -346,6 +368,115 @@ fn reported(e: GetError, generation: &InternalGenerationId, record: Option<&[u8;
         );
     }
     e
+}
+
+/// (S3.5 slice 3b-i; SEAM-16 INV-EXT-27, INV-EXT-28) The metadata half of a derived version's read (`lineage_ref` set),
+/// in the GET's own snapshot, before any record read, lease or byte. Defence in depth beside nv-stx-lb's guard, which
+/// alone decides each source against the caller's rights (storage decides no per-source authorization):
+/// - an unpinned read (the key's current version, resolved here) is refused: the lb resolves a derived version and
+///   guards its sources before it reads it, so it reads it pinned to its generation (an unresolved GET that meets one
+///   is refused, and the lb then resolves, guards and reads it pinned);
+/// - the version's DerivedArtifact `0x17` row is present and names the version's own artifact;
+/// - every source the row names exists in this namespace (the row names none: INV-EXT-28) as an object version at its
+///   exact generation, is not itself derived (no transitive guard yet: fail closed), and its release row is Released.
+///
+/// A snapshot bound, and a concealed miss of the row, keep their own answer; any other failure (a row or source row the
+/// store refuses, for example one stored under another artifact; a source missing) is the lineage refusal. Logged with
+/// the generation and the reason only, never a key.
+async fn lineage_check<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    req: &GetRequest,
+    generation: InternalGenerationId,
+    artifact: nv_stx_types::id::DerivedArtifactId,
+) -> Result<(), GetError> {
+    use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
+    use nv_stx_metadata::records::publication::{EntryKind, ObjectVersion};
+    let refused = |reason: &'static str| {
+        tracing::warn!(
+            err.code = "EXT_LINEAGE_DENIED",
+            err.kind = "permission_denied",
+            generation = ?generation,
+            reason,
+            "io.get: derived version refused by its lineage; nothing is released"
+        );
+        GetError::LineageDenied
+    };
+    if matches!(req.version, VersionSelector::Current) {
+        return Err(refused("unpinned read of a derived version"));
+    }
+    let row = snap
+        .get::<DerivedArtifact>(&nv_stx_metadata::authority::DerivedArtifactKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation,
+            artifact,
+        })
+        .await;
+    let row = match row {
+        Ok(Some(r)) => r.record,
+        Ok(None) => return Err(refused("no lineage row")),
+        Err(e) => match md(e) {
+            e @ (GetError::NotFound | GetError::Snapshot(_)) => return Err(e),
+            _ => return Err(refused("lineage row unreadable")),
+        },
+    };
+    // SEAM-03 INV-MD-38: the row must name the artifact the version names
+    if row.artifact() != Some(artifact) {
+        return Err(refused("lineage row names another artifact"));
+    }
+    for s in &row.sources {
+        let ids = (
+            <[u8; 16]>::try_from(s.bucket_id.as_slice())
+                .ok()
+                .and_then(|b| nv_stx_types::id::BucketId::from_bytes(b).ok()),
+            nv_stx_types::name::ObjectKey::from_wire_bytes(&s.key).ok(),
+            <[u8; 16]>::try_from(s.generation.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok()),
+        );
+        let (Some(bucket), Some(key), Some(source)) = ids else {
+            return Err(refused("a lineage source out of shape"));
+        };
+        // a snapshot bound keeps its answer; any other failure, a concealed miss included, is the source's refusal
+        let version = snap
+            .get::<ObjectVersion>(&nv_stx_metadata::authority::ObjectVersionKey {
+                bucket,
+                key: key.clone(),
+                generation: source,
+            })
+            .await;
+        let version = match version {
+            Ok(Some(v)) => v.record,
+            Ok(None) => return Err(refused("a lineage source does not exist")),
+            Err(e) => match md(e) {
+                e @ GetError::Snapshot(_) => return Err(e),
+                _ => return Err(refused("a lineage source unreadable")),
+            },
+        };
+        if EntryKind::try_from(version.kind) != Ok(EntryKind::Object) {
+            return Err(refused("a lineage source is not an object version"));
+        }
+        if !version.lineage_ref.is_empty() {
+            return Err(refused("a lineage source is itself derived"));
+        }
+        let release = snap
+            .get::<VersionReleaseRow>(&VersionReleaseRowKey {
+                bucket,
+                key,
+                generation: source,
+            })
+            .await;
+        // SEAM-05 INV-IO-49: a source that is not Released releases nothing, so neither does what was derived from it
+        match release {
+            Ok(Some(r)) if r.record.state().ok() == Some(ReleaseState::Released) => {}
+            Ok(_) => return Err(refused("a lineage source is not Released")),
+            Err(e) => match md(e) {
+                e @ GetError::Snapshot(_) => return Err(e),
+                _ => return Err(refused("a lineage source's release row unreadable")),
+            },
+        }
+    }
+    Ok(())
 }
 
 fn md(e: NvStxError) -> GetError {
@@ -382,9 +513,23 @@ fn repr_code(t: Option<&nv_stx_metadata::records::record_directory::ReprTag>) ->
     t.and_then(|t| u16::try_from(t.code).ok())
 }
 
+/// Whether `repr` is a sealed record this build can open (WP-M0-20 4c slice 2b): an encryption suite of the SEAM-02
+/// encryption family with no compression and raw framing, read only when the engine holds a [`RecordOpener`].
+fn sealed_repr(repr: &RecordRepr) -> bool {
+    let [family, _] = repr.encryption.to_be_bytes();
+    repr.encryption != RecordRepr::NONE.encryption
+        && family == 0x02
+        && repr.compression == RecordRepr::NONE.compression
+        && repr.chunking == RecordRepr::NONE.chunking
+}
+
 /// The expected values of one record, from the RecordDirectoryEntry this GET's snapshot read (SEAM-09 §3.4 rule (b)).
-/// The only producer of [`ExpectedRecord`]; its one input is the directory entry.
-fn expected_from_directory(entry: &RecordDirectoryEntry) -> Result<ExpectedRecord, GetError> {
+/// The only producer of [`ExpectedRecord`]; its one input is the directory entry (and whether the engine can open a
+/// sealed record at all).
+fn expected_from_directory(
+    entry: &RecordDirectoryEntry,
+    can_open: bool,
+) -> Result<ExpectedRecord, GetError> {
     let dir = || GetError::Integrity(Integrity::DirectoryMismatch);
     let record_id: [u8; 16] = entry.record_id.as_slice().try_into().map_err(|_| dir())?;
     let security_domain: [u8; 16] = entry
@@ -398,8 +543,9 @@ fn expected_from_directory(entry: &RecordDirectoryEntry) -> Result<ExpectedRecor
         compression: repr_code(rep.compression.as_ref()).ok_or_else(dir)?,
         chunking: repr_code(rep.chunking.as_ref()).ok_or_else(dir)?,
     };
-    // SEAM-05 INV-IO-11: a record is read only by the representation recorded on it; only all-none is served here
-    if repr != RecordRepr::NONE {
+    // SEAM-05 INV-IO-11: a record is read only by the representation recorded on it; all-none is served here, and a
+    // sealed record only through the engine's opener (a build without one refuses it, never reads it as raw)
+    if repr != RecordRepr::NONE && !(can_open && sealed_repr(&repr)) {
         return Err(GetError::Unsupported(Unsupported::Representation));
     }
     Ok(ExpectedRecord {
@@ -546,6 +692,10 @@ struct Window {
         allow(dead_code, reason = "read only by the ec-provisional rebuild")
     )]
     degraded: bool,
+    /// WP-M0-20 4c slice 2b: `Some` exactly for a sealed record, which is read whole into a private buffer, checked
+    /// against the directory, opened by this opener (tag verified first) and only then copied into the lease and
+    /// narrowed to the part sent ([`fetch_sealed`]).
+    opener: Option<Arc<dyn RecordOpener>>,
 }
 
 /// S4.12 slice 1: a planned read's stripe and member index (cargo feature `ec-provisional`).
@@ -567,11 +717,119 @@ async fn fetch_checked<S: EncodedStore>(
     pool: &HostPool,
     win: Window,
 ) -> Result<Served, GetError> {
+    if win.opener.is_some() {
+        return fetch_sealed(store, pool, win).await;
+    }
     #[cfg(feature = "ec-provisional")]
     if win.ec.is_some() {
         return ec::fetch_or_rebuild(store, pool, win).await;
     }
     fetch(store, pool, win).await.and_then(verify_now)
+}
+
+/// Zeroes `buf` before it is freed (a sealed record's private plaintext copy). This crate forbids `unsafe`, so the fill
+/// is kept by handing the buffer to `black_box` after a compiler fence rather than by volatile stores.
+fn wipe(buf: &mut [u8]) {
+    buf.fill(0);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    core::hint::black_box(&*buf);
+}
+
+/// WP-M0-20 4c slice 2b (SEAM-15 §3.8 GET sequence; SEAM-05 R5-R6, INV-IO-12): one sealed record's window. The whole
+/// stored record is read into a private buffer (never a lease, so no ciphertext or unauthenticated byte can be handed
+/// out); the returned header must name the directory's record, security domain, length and representation, and the
+/// bytes must have the directory's `payload_crc32c` (the store also verified its blocks and trailer). Then the opener
+/// unwraps the record's DEK and opens it in place, verifying the tag over the SEAM-04 §3.11 AAD of that header before
+/// any byte is used. Only then is the window's part copied into a lease of this request, which the sealed verifier
+/// checks against the CRC-32C of exactly those plaintext bytes (as an inline body's lease is, SEAM-09 INV-TR-45), and
+/// narrowed. The private buffer is wiped on every path.
+async fn fetch_sealed<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    win: Window,
+) -> Result<Served, GetError> {
+    if !win.live.load(Ordering::Acquire) {
+        return Err(GetError::Backpressure);
+    }
+    let opener = win.opener.clone().ok_or(GetError::Internal)?;
+    let report = |k: Integrity| {
+        reported(
+            GetError::Integrity(k),
+            &win.generation,
+            Some(&win.expected.facts.record_id),
+        )
+    };
+    let stored = win.expected.facts.stored_length;
+    let n = usize::try_from(stored).map_err(|_| GetError::Internal)?;
+    let mut buf = vec![0u8; n];
+    let out = async {
+        let rec = store
+            .read_record(&win.store_scope, win.req, &mut buf)
+            .await
+            .map_err(GetError::Store)?;
+        // SEAM-05 INV-IO-12: the store returned the whole record the directory names, before it is opened
+        if header_facts(&rec.header) != win.expected.facts
+            || rec.verified
+                != (StoredRange {
+                    start: 0,
+                    len: stored,
+                })
+            || u64::try_from(rec.payload.len()).ok() != Some(stored)
+        {
+            return Err(report(Integrity::WindowMismatch));
+        }
+        let actual = nv_stx_format::crc32c::crc32c(rec.payload);
+        if actual != win.expected.payload_crc32c {
+            return Err(report(Integrity::Record(VerifyError::Crc {
+                block: None,
+                expected: win.expected.payload_crc32c,
+                actual,
+            })));
+        }
+        let header = rec.header;
+        // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
+        opener
+            .open(&win.ctx, &header, rec.payload)
+            .map_err(|e| match e {
+                OpenError::Authentication => report(Integrity::Sealed),
+                OpenError::Key(e) => GetError::Key(e),
+            })?;
+        let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
+        let end = start
+            .checked_add(usize::try_from(win.len).map_err(|_| GetError::Internal)?)
+            .ok_or(GetError::Internal)?;
+        let part = rec.payload.get(start..end).ok_or(GetError::Internal)?;
+        // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
+        let mut lease = match &win.slot {
+            Some((slots, index)) => grant_granted_slot(slots, *index, &win)?,
+            None => pool
+                .grant(&win.ctx, win.exec)
+                .map_err(|_| GetError::Backpressure)?,
+        };
+        lease
+            .write(part)
+            .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+        let len = u64::try_from(part.len()).map_err(|_| GetError::Internal)?;
+        let facts = RecordFacts {
+            record_id: win.expected.facts.record_id,
+            security_domain: win.expected.facts.security_domain,
+            stored_length: len,
+            repr: RecordRepr::NONE,
+        };
+        let check = RecordCheck {
+            directory: facts,
+            payload_crc32c: nv_stx_format::crc32c::crc32c(part),
+            range: CheckRange::Whole,
+        };
+        // SEAM-05 INV-IO-12: the opened bytes go on only as the verifier's output
+        let lease = lease
+            .into_verified(&facts, &check)
+            .map_err(|(_l, e)| report(Integrity::Record(e)))?;
+        Ok(Served { lease, wire: None })
+    }
+    .await;
+    wipe(&mut buf);
+    out
 }
 
 /// A record read into a lease, not yet verified.
@@ -1055,6 +1313,9 @@ pub struct GetEngine<M> {
     /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
     /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
     coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
+    /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
+    /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
+    opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -1125,6 +1386,8 @@ struct PlannedRead {
     whole: Option<(Arc<WholePieces>, usize)>,
     /// S4.12 slice 1: the record's stripe and member index (see [`Window::ec`]).
     ec: EcRef,
+    /// WP-M0-20 4c slice 2b: an encrypted record, read whole and opened by the engine's opener (see [`Window::opener`]).
+    sealed: bool,
 }
 
 /// S6.9: the whole-record check of a record read in read-window pieces. Each piece is verified against its own table
@@ -1252,6 +1515,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
+            opener: std::sync::OnceLock::new(),
         }
     }
 
@@ -1259,6 +1523,12 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// whether this call set it.
     pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// WP-M0-20 4c slice 2b: injects the opener every GET of an encrypted bucket's records opens them with (storage's
+    /// `provider-cp-011` build). Set once; whether this call set it.
+    pub fn set_record_opener(&self, opener: Arc<dyn RecordOpener>) -> bool {
+        self.opener.set(opener).is_ok()
     }
 
     /// The read path's stage meters (SEAM-18 §3.12.1).
@@ -1468,27 +1738,37 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.ended = true;
             return Ok(session);
         }
+        let opener = self.opener.get().cloned();
         session.windows = plan
             .reads
             .into_iter()
             .zip(chosen)
             .zip(degraded)
-            .map(|((p, store_scope), degraded)| Window {
-                ctx: Arc::clone(&ctx),
-                store_scope,
-                exec,
-                generation: plan.meta.generation,
-                req: p.req,
-                expected: p.expected,
-                start: p.start,
-                len: p.len,
-                live: Arc::clone(&session.live),
-                whole: p.whole,
-                slot: None,
-                ec: p.ec,
-                degraded,
+            .map(|((p, store_scope), degraded)| {
+                // planning marks a record sealed only when the engine holds an opener (`expected_from_directory`)
+                let opener = if p.sealed {
+                    Some(opener.clone().ok_or(GetError::Internal)?)
+                } else {
+                    None
+                };
+                Ok(Window {
+                    ctx: Arc::clone(&ctx),
+                    store_scope,
+                    exec,
+                    generation: plan.meta.generation,
+                    req: p.req,
+                    expected: p.expected,
+                    start: p.start,
+                    len: p.len,
+                    live: Arc::clone(&session.live),
+                    whole: p.whole,
+                    slot: None,
+                    ec: p.ec,
+                    degraded,
+                    opener,
+                })
             })
-            .collect();
+            .collect::<Result<_, GetError>>()?;
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
         let stream = self.path.open(plan.meta.generation).map_err(|r| match r {
             ReadRefused::Backpressure => GetError::Backpressure,
@@ -1615,6 +1895,11 @@ impl<M: SnapshotSource> GetEngine<M> {
         // SEAM-05 INV-IO-49: a version that is not Released releases nothing: no read, no lease, no byte
         if state != ReleaseState::Released {
             return Err(GetError::NotReleased(Some(state)));
+        }
+        // S3.5 slice 3b-i (SEAM-16 INV-EXT-27): a derived version is read only pinned and only through its lineage, in
+        // this snapshot, before any record read, lease or byte
+        if let Some(artifact) = view.lineage {
+            lineage_check(&mut snap, req, generation, artifact).await?;
         }
         // S4.6: the version's tag count, from its ObjectTags 0x15 row in the same snapshot (absent: none)
         let tag_count = snap
@@ -2012,8 +2297,9 @@ impl<M: SnapshotSource> GetEngine<M> {
         reads: &mut Vec<PlannedRead>,
     ) -> Result<(), GetError> {
         let dir = || GetError::Integrity(Integrity::DirectoryMismatch);
-        let expected = expected_from_directory(entry)?;
-        // plan M1: the leaf and the directory agree on the record; for all-none, logical bytes are stored bytes
+        let expected = expected_from_directory(entry, self.opener.get().is_some())?;
+        // plan M1: the leaf and the directory agree on the record; for all-none, logical bytes are stored bytes (and for
+        // AES-256-GCM too: the tag travels in AEAD_PARAMS, so the ciphertext is as long as the plaintext)
         if expected.facts.record_id != leaf.record_id
             || leaf.record_logical_length != entry.logical_length
             || entry.logical_length != entry.stored_length
@@ -2041,6 +2327,20 @@ impl<M: SnapshotSource> GetEngine<M> {
             locator,
             range,
         };
+        // WP-M0-20 4c slice 2b: a sealed record opens only whole (its tag covers every byte), so any part of it is one
+        // whole read, opened, then narrowed to the part (never a block window of ciphertext)
+        if sealed_repr(&expected.facts.repr) {
+            reads.push(PlannedRead {
+                req: req(None),
+                expected,
+                start,
+                len,
+                whole: None,
+                ec: None,
+                sealed: true,
+            });
+            return Ok(());
+        }
         if start == 0 && len == entry.stored_length {
             // S6.9: a whole record longer than the read window is read in read-window pieces, so each piece's later
             // passes (verify, send, release) find it in cache (64 MiB GET c32, x86: storage 1.205 → 1.022 s/GiB). Only
@@ -2054,6 +2354,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     len,
                     whole: None,
                     ec: None,
+                    sealed: false,
                 });
                 return Ok(());
             }
@@ -2076,6 +2377,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     len: n,
                     whole: Some((Arc::clone(&pieces), i)),
                     ec: None,
+                    sealed: false,
                 });
                 s = s.checked_add(n).ok_or(GetError::Internal)?;
             }
@@ -2104,6 +2406,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 len: piece.len,
                 whole: None,
                 ec: None,
+                sealed: false,
             });
             s = next;
         }

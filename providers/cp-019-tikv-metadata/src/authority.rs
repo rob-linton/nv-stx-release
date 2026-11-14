@@ -52,11 +52,11 @@ use nv_stx_errors::{NvStxError, err, lk, md};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
-    AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_PLUGIN_BINDING, Guard, GuardedTxn,
-    HeadCondition, IndexDefinitionKey, MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority,
-    MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector, ObjectVersionKey,
-    OutboxEventKey, Record, RecordKey, ScanKey, ScanRows, ScopedRange, TxnOptions,
-    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
+    AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_OBJECT_VERSION, FAMILY_PLUGIN_BINDING,
+    Guard, GuardedTxn, HeadCondition, IndexDefinitionKey, MAX_OUTBOX_READ, MarkerPut, MdError,
+    MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
+    ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey, ScanRows, ScopedRange,
+    TxnOptions, VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
     check_outbox_run, check_scan_limit, check_withdrawal, conflict, feed_gap, heads_after_range,
     index_definitions_after_range, outbox_after_range, outbox_leading_gap,
 };
@@ -64,7 +64,9 @@ use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
-use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, check_caps};
+use nv_stx_metadata::records::binding_settings::{
+    BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
+};
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
@@ -77,6 +79,7 @@ use nv_stx_metadata::records::policy_state::{
 };
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, decode_object_head,
+    lineage_field_present,
 };
 use nv_stx_metadata::scope_gate::{ScopeGate, refuse_grant_scope};
 use nv_stx_metadata::value::{
@@ -1079,6 +1082,17 @@ fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
     // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
     // refuses the record instead of running a binding without its settings (C2 condition 1)
     check_caps(&header.required_caps, has_settings)?;
+    // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
+    // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
+    let has_lineage = if header.family == FAMILY_OBJECT_VERSION
+        && header.schema_id
+            == <ObjectVersion as nv_stx_metadata::records::publication::Body>::SCHEMA_ID
+    {
+        Some(lineage_field_present(body)?)
+    } else {
+        None
+    };
+    check_lineage_caps(&header.required_caps, has_lineage)?;
     Ok(())
 }
 
@@ -1560,7 +1574,7 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
 /// name (§3.5; INV-MD-39): `md.binding-settings` (C2). A record requiring any other code is unreadable here, never
 /// stripped or downgraded.
-pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP];
+pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP];
 
 /// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
 #[cfg(feature = "bed-config-source")]
@@ -2646,6 +2660,7 @@ impl MetadataAuthority for TikvAuthority {
             content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
             committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
             user_metadata: nv_stx_metadata::authority::metadata_pairs(kind, &v.user_metadata),
+            lineage: v.lineage(),
             inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),

@@ -2093,6 +2093,346 @@ async fn deny_a_version_that_is_not_released_releases_nothing() {
     assert_eq!(d.bytes, bytes);
 }
 
+// ---- S3.5 slice 2: a derived version is read only through its lineage (SEAM-16 INV-EXT-27)
+
+/// A well-formed DerivedArtifact `0x17` body naming `artifact`.
+fn lineage_body(artifact: [u8; 16]) -> nv_stx_metadata::records::derived_artifact::DerivedArtifact {
+    use nv_stx_metadata::records::derived_artifact::{
+        DependencyPolicy, DerivedArtifact, SourceDependency,
+    };
+    DerivedArtifact {
+        artifact_id: artifact.to_vec(),
+        sources: vec![SourceDependency {
+            bucket_id: vec![BUCKET; 16],
+            key: b"src".to_vec(),
+            generation: vec![0x52; 16],
+        }],
+        binding_id: vec![0x43; 16],
+        binding_generation: 1,
+        release_digest: vec![0x5E; 32],
+        config_digest: vec![0; 32],
+        hop_count: 1,
+        policy: DependencyPolicy::Dependent.code(),
+    }
+}
+
+/// DENY (condition 3): a version whose field 24 names a lineage is refused `EXT_LINEAGE_DENIED` (403) on GET, current
+/// and by generation, when its DerivedArtifact 0x17 row does not clear it: no row, a row naming another artifact, and
+/// (slice 3b-i) a well-formed row naming a source that does not exist; read unpinned (current), it is refused whatever
+/// the row holds. Nothing is read, leased or released.
+/// PRESERVE: the same bytes as an ordinary version (no field 24) read back, before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_is_refused_by_its_lineage_and_releases_nothing() {
+    const ARTIFACT: [u8; 16] = [0x47; 16];
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 9);
+    let wr = put(&w, &ctx, BUCKET, b"derived", &bytes, &Opts::default());
+    let ordinary = |wr: &Written| {
+        version_body(
+            wr.generation,
+            EntryKind::Object,
+            Some(wr.root.clone()),
+            bytes.len() as u64,
+            Some(sha(&bytes)),
+        )
+    };
+    let vk = ObjectVersionKey {
+        bucket: bucket_id(BUCKET),
+        key: ObjectKey::from_wire_bytes(b"derived").unwrap(),
+        generation: wr.generation,
+    };
+    // PRESERVE: as an ordinary version it reads back
+    let d = drain(&mut open(&w, &ctx, &whole(b"derived")).await.unwrap()).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    // field 24 names the artifact
+    let mut derived = ordinary(&wr);
+    derived.lineage_ref = ARTIFACT.to_vec();
+    w.meta.put(&wr.scope, &vk, &derived);
+    let dak = nv_stx_metadata::authority::DerivedArtifactKey {
+        bucket: bucket_id(BUCKET),
+        key: ObjectKey::from_wire_bytes(b"derived").unwrap(),
+        generation: wr.generation,
+        artifact: nv_stx_types::id::DerivedArtifactId::from_bytes(ARTIFACT).unwrap(),
+    };
+    let by_generation = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let refused = |e: GetError, case: &str| {
+        assert!(matches!(e, GetError::LineageDenied), "{case}: {e:?}");
+        let e = e.into_error();
+        assert_eq!(e.code(), ext::EXT_LINEAGE_DENIED, "{case}");
+        // rendered 403: S3 AccessDenied (SEAM-20's one S3 renderer)
+        let s3 = nv_stx_errors::map::s3::to_s3(&e, nv_stx_errors::map::s3::S3Resource::Object);
+        assert_eq!((s3.code, s3.http), ("AccessDenied", 403), "{case}");
+    };
+    // DENY: no 0x17 row
+    refused(
+        open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
+        "missing",
+    );
+    refused(
+        open(&w, &ctx, &by_generation).await.unwrap_err(),
+        "missing, by generation",
+    );
+    // DENY: a row under this artifact's key that names another artifact
+    w.meta.put(&wr.scope, &dak, &lineage_body([0x48; 16]));
+    refused(
+        open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
+        "mismatched",
+    );
+    refused(
+        open(&w, &ctx, &by_generation).await.unwrap_err(),
+        "mismatched, by generation",
+    );
+    // DENY: a well-formed row whose one source (BUCKET "src" at 0x52..) does not exist
+    w.meta.put(&wr.scope, &dak, &lineage_body(ARTIFACT));
+    refused(
+        open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
+        "well-formed",
+    );
+    refused(
+        open(&w, &ctx, &by_generation).await.unwrap_err(),
+        "well-formed, by generation",
+    );
+    assert_eq!(
+        w.store.reads().len(),
+        reads,
+        "no record read for a derived version"
+    );
+    assert_eq!(
+        w.pool.stats().grants,
+        grants,
+        "no lease for a derived version"
+    );
+    // PRESERVE: back to an ordinary version (field 24 absent), the same bytes read back
+    w.meta.put(&wr.scope, &vk, &ordinary(&wr));
+    let d = drain(&mut open(&w, &ctx, &whole(b"derived")).await.unwrap()).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+}
+
+/// S3.5 slice 3b-i: a derived version at `wr` (field 24 = `artifact`) whose 0x17 row names `sources` (exact versions).
+fn derive(w: &World, wr: &Written, bytes: &[u8], artifact: [u8; 16], sources: &[&Written]) {
+    use nv_stx_metadata::records::derived_artifact::SourceDependency;
+    let mut v = version_body(
+        wr.generation,
+        EntryKind::Object,
+        Some(wr.root.clone()),
+        bytes.len() as u64,
+        Some(sha(bytes)),
+    );
+    v.lineage_ref = artifact.to_vec();
+    let key = ObjectKey::from_wire_bytes(&wr.key).unwrap();
+    w.meta.put(
+        &wr.scope,
+        &ObjectVersionKey {
+            bucket: bucket_id(wr.bucket),
+            key: key.clone(),
+            generation: wr.generation,
+        },
+        &v,
+    );
+    let mut row = lineage_body(artifact);
+    row.sources = sources
+        .iter()
+        .map(|s| SourceDependency {
+            bucket_id: bucket_id(s.bucket).as_bytes().to_vec(),
+            key: s.key.clone(),
+            generation: s.generation.as_bytes().to_vec(),
+        })
+        .collect();
+    row.sources.sort_by(|a, b| {
+        (&a.bucket_id, &a.key, &a.generation).cmp(&(&b.bucket_id, &b.key, &b.generation))
+    });
+    w.meta.put(
+        &wr.scope,
+        &nv_stx_metadata::authority::DerivedArtifactKey {
+            bucket: bucket_id(wr.bucket),
+            key,
+            generation: wr.generation,
+            artifact: nv_stx_types::id::DerivedArtifactId::from_bytes(artifact).unwrap(),
+        },
+        &row,
+    );
+}
+
+/// ALLOW (slice 3b-i, SEAM-16 INV-EXT-27): a derived version read pinned to its generation, whose 0x17 row names its
+/// own artifact and two sources that exist and are Released, reads back whole and by range.
+/// DENY beside it: the same version read unpinned (as the key's current version) is refused, nothing read or leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_allow_a_derived_version_with_released_sources_reads_pinned() {
+    const ARTIFACT: [u8; 16] = [0x49; 16];
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 11);
+    let src_a = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"src/a",
+        &data(3_000, 12),
+        &Opts::default(),
+    );
+    let src_b = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"src/b",
+        &data(4_000, 13),
+        &Opts::default(),
+    );
+    let wr = put(&w, &ctx, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&src_a, &src_b]);
+    let pinned = |range| {
+        get_req(
+            BUCKET,
+            b"derived",
+            VersionSelector::Generation(wr.generation),
+            range,
+        )
+    };
+    // ALLOW: whole, by generation
+    let d = drain(&mut open(&w, &ctx, &pinned(None)).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    // ALLOW: a range, by generation
+    let r = pinned(range(100, 5_100));
+    let d = drain(&mut open(&w, &ctx, &r).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[100..5_100]);
+    // DENY: unpinned, the lb never reads a derived version this way
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let e = open(&w, &ctx, &whole(b"derived")).await.unwrap_err();
+    assert!(matches!(e, GetError::LineageDenied), "unpinned: {e:?}");
+    assert_eq!(w.store.reads().len(), reads, "no record read when unpinned");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when unpinned");
+}
+
+/// DENY (slice 3b-i, SEAM-16 INV-EXT-28; SEAM-03 owner's condition 2(ii)): a derived version of namespace A whose row
+/// names a source that exists, Released, only in namespace B (the same bucket id, key and generation bytes) is refused
+/// `EXT_LINEAGE_DENIED`: the GET's snapshot is A's, so B's source is the missing source it reads as; nothing is read or
+/// leased. PRESERVE: the same source written in A, the derived version reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_whose_source_is_in_another_namespace() {
+    const ARTIFACT: [u8; 16] = [0x4C; 16];
+    let w = world();
+    let a = context(NS_A, BUCKET);
+    let b = context(NS_B, BUCKET);
+    let bytes = data(25_000, 16);
+    let src_bytes = data(3_000, 17);
+    let foreign = put(&w, &b, BUCKET, b"src/x", &src_bytes, &Opts::default());
+    let wr = put(&w, &a, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&foreign]);
+    let pinned = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let e = open(&w, &a, &pinned).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::LineageDenied),
+        "foreign source: {e:?}"
+    );
+    assert_eq!(e.into_error().code(), ext::EXT_LINEAGE_DENIED);
+    assert_eq!(w.store.reads().len(), reads, "no record read when refused");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when refused");
+    // PRESERVE: a source of A's own
+    let own = put(&w, &a, BUCKET, b"src/x", &src_bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&own]);
+    let d = drain(&mut open(&w, &a, &pinned).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (slice 3b-i, SEAM-05 INV-IO-49 through SEAM-16 INV-EXT-27): a derived version whose source is not Released
+/// (each non-Released state, and no release row), or whose source is itself derived, is refused `EXT_LINEAGE_DENIED`
+/// by generation; nothing is read or leased.
+/// PRESERVE: the source Released again, the derived version reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_whose_source_is_not_released() {
+    const ARTIFACT: [u8; 16] = [0x4A; 16];
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 14);
+    let src_bytes = data(3_000, 15);
+    let src = put(&w, &ctx, BUCKET, b"src/a", &src_bytes, &Opts::default());
+    let wr = put(&w, &ctx, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&src]);
+    let pinned = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let refused = |e: GetError, case: &str| {
+        assert!(matches!(e, GetError::LineageDenied), "{case}: {e:?}");
+        assert_eq!(e.into_error().code(), ext::EXT_LINEAGE_DENIED, "{case}");
+    };
+    for code in [
+        ReleaseStateCode::Pending,
+        ReleaseStateCode::Denied,
+        ReleaseStateCode::Indeterminate,
+        ReleaseStateCode::Error,
+        ReleaseStateCode::Expired,
+    ] {
+        release(&w, &src, code);
+        refused(
+            open(&w, &ctx, &pinned).await.unwrap_err(),
+            &format!("source {code:?}"),
+        );
+    }
+    // DENY: the source has no release row at all
+    w.meta.remove::<VersionReleaseRow>(
+        &src.scope,
+        &VersionReleaseRowKey {
+            bucket: bucket_id(src.bucket),
+            key: ObjectKey::from_wire_bytes(&src.key).unwrap(),
+            generation: src.generation,
+        },
+    );
+    refused(
+        open(&w, &ctx, &pinned).await.unwrap_err(),
+        "source with no release row",
+    );
+    // DENY: the source Released but itself derived (no transitive guard: fail closed)
+    release(&w, &src, ReleaseStateCode::Released);
+    derive(&w, &src, &src_bytes, [0x4B; 16], &[&wr]);
+    refused(
+        open(&w, &ctx, &pinned).await.unwrap_err(),
+        "source itself derived",
+    );
+    assert_eq!(w.store.reads().len(), reads, "no record read when refused");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when refused");
+    // PRESERVE: an ordinary, Released source again, the derived version reads back
+    w.meta.put(
+        &src.scope,
+        &ObjectVersionKey {
+            bucket: bucket_id(src.bucket),
+            key: ObjectKey::from_wire_bytes(&src.key).unwrap(),
+            generation: src.generation,
+        },
+        &version_body(
+            src.generation,
+            EntryKind::Object,
+            Some(src.root.clone()),
+            src_bytes.len() as u64,
+            Some(sha(&src_bytes)),
+        ),
+    );
+    let d = drain(&mut open(&w, &ctx, &pinned).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
 // ---- DENY: concealment (INV-ERR-06)
 
 /// DENY: an absent key, a current delete marker and a delete marker by generation are one concealed not-found.
@@ -4604,6 +4944,254 @@ async fn s6_27_deny_read_scopes_that_are_not_the_requests_own() {
     assert!(matches!(e, GetError::NotLocal), "{e:?}");
     assert!(w.store.reads().is_empty(), "no read");
     assert_eq!(w.pool.stats().grants, 0, "no lease");
+}
+
+// ---- WP-M0-20 4c slice 2b: sealed (encrypted) records through the injected opener
+
+/// The SEAM-02 `aes-256-gcm` record suite code.
+const SEALED_SUITE: u16 = 0x0202;
+/// The KEY_CONTEXT value every test record carries.
+const TEST_KEY_CONTEXT: [u8; 40] = [0x4B; 40];
+
+/// A test opener with no cryptography: what is under test is the GET path's order (directory checks, open before any
+/// byte, narrowing, failure mapping), not an AEAD (CP-011's, in nv-stx-storage). A record's payload is its plaintext
+/// XOR 0x5A, and it "authenticates" only when its KEY_CONTEXT is the test's and its AEAD_PARAMS begin with the CRC-32C
+/// of its SEAM-04 §3.11 AAD followed by its plaintext, so any change to an AAD field or to KEY_CONTEXT is refused.
+#[derive(Default)]
+struct XorOpener {
+    key_error: bool,
+    opens: AtomicUsize,
+}
+
+fn xor_tag(header: &RecordHeaderV1, plain: &[u8]) -> [u8; 4] {
+    let mut aad = Vec::new();
+    nv_stx_format::record::record_aad_into(header, &mut aad).unwrap();
+    aad.extend_from_slice(plain);
+    crc32c(&aad).to_le_bytes()
+}
+
+impl RecordOpener for XorOpener {
+    fn open(
+        &self,
+        _ctx: &RequestContext,
+        header: &RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), OpenError> {
+        use nv_stx_format::record::{TLV_AEAD_PARAMS, TLV_KEY_CONTEXT};
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        if self.key_error {
+            buf.fill(0);
+            return Err(OpenError::Key(
+                NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build(),
+            ));
+        }
+        let tlv = |typ| header.tlvs.iter().find(|t| t.typ == typ);
+        for b in buf.iter_mut() {
+            *b ^= 0x5A;
+        }
+        let ok = match (tlv(TLV_KEY_CONTEXT), tlv(TLV_AEAD_PARAMS)) {
+            (Some(k), Some(a)) => {
+                k.value == TEST_KEY_CONTEXT && a.value[..4] == xor_tag(header, buf)
+            }
+            _ => false,
+        };
+        if !ok {
+            buf.fill(0);
+            return Err(OpenError::Authentication);
+        }
+        Ok(())
+    }
+}
+
+/// Rewrites every record of `wr` (published by [`put`] from `bytes` in records of `o.record` bytes) as a sealed record:
+/// header with the suite's code, the ENCRYPTED bit and its three key TLVs, payload the [`XorOpener`]'s ciphertext, and a
+/// directory entry naming the suite and the ciphertext's CRC (as a sealed PUT's receipt would).
+fn seal_written(w: &World, ctx: &RequestContext, wr: &Written, bytes: &[u8], o: &Opts) {
+    use nv_stx_format::record::{
+        REQ_ENCRYPTED, TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK,
+        Tlv,
+    };
+    let n = ctx.scope().namespace.as_bytes()[0];
+    for (record, plain) in wr.records.iter().zip(bytes.chunks(o.record)) {
+        let mut recs = w.store.recs.lock().unwrap();
+        let rec = recs.get_mut(record).unwrap();
+        let mut h = rec.header.clone();
+        h.required_features = REQ_ENCRYPTED;
+        h.encryption_code = SEALED_SUITE;
+        h.tlvs = vec![Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: TEST_KEY_CONTEXT.to_vec(),
+        }];
+        let mut aead = vec![0u8; 32];
+        aead[..4].copy_from_slice(&xor_tag(&h, plain));
+        h.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: aead,
+        });
+        h.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 72],
+        });
+        let sealed: Vec<u8> = plain.iter().map(|b| b ^ 0x5A).collect();
+        *rec = StoredRec::new(rec.tenant, rec.namespace, rec.allocation, h, sealed.clone());
+        drop(recs);
+        let mut entry = directory_entry(*record, &sealed, n, o.compression);
+        if let Some(r) = entry.representation.as_mut() {
+            r.encryption = Some(ReprTag {
+                code: u32::from(SEALED_SUITE),
+                version: 0,
+            });
+        }
+        w.meta.put(&wr.scope, &wr.dir(*record), &entry);
+    }
+}
+
+/// ALLOW (SEAM-15 §3.8 GET sequence; SEAM-05 INV-IO-11): with an opener injected, a sealed object reads back as its
+/// plaintext whole (the whole-object digest verified over the opened bytes), as a sub-record range and as a range
+/// across two records; each record is opened once per read, whole, never as a block window. PRESERVE: a raw object on
+/// the same engine reads as before and never reaches the opener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_sealed_object_reads_back_as_its_plaintext_through_the_opener() {
+    let w = world();
+    let opener = Arc::new(XorOpener::default());
+    assert!(w.engine.set_record_opener(Arc::clone(&opener) as _));
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 41);
+    let o = Opts::default();
+    let wr = put(&w, &ctx, BUCKET, b"sealed", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let mut s = open(&w, &ctx, &whole(b"sealed")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert_eq!(opener.opens.load(Ordering::Relaxed), 3);
+    for (a, b) in [(100, 5_100), (9_000, 11_000)] {
+        let req = get_req(BUCKET, b"sealed", VersionSelector::Current, range(a, b));
+        let mut s = open(&w, &ctx, &req).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{a}..{b}: {:?}", d.failure);
+        assert_eq!(d.bytes, &bytes[a as usize..b as usize], "{a}..{b}");
+    }
+    let opened = opener.opens.load(Ordering::Relaxed);
+    let raw = data(12_000, 42);
+    put(&w, &ctx, BUCKET, b"raw", &raw, &o);
+    let mut s = open(&w, &ctx, &whole(b"raw")).await.unwrap();
+    assert_eq!(drain(&mut s).await.bytes, raw);
+    assert_eq!(
+        opener.opens.load(Ordering::Relaxed),
+        opened,
+        "a raw record makes no key call"
+    );
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY (SEAM-05 INV-IO-11; the default build): an engine with no opener refuses a sealed record's representation
+/// before any read or lease, never serving the ciphertext as if it were raw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_sealed_object_without_an_opener_is_refused_before_any_read() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(12_000, 43);
+    let o = Opts::default();
+    let wr = put(&w, &ctx, BUCKET, b"sealed", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let e = open(&w, &ctx, &whole(b"sealed")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::Representation)),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+}
+
+/// DENY (SEAM-15 INV-KEY-28; SEAM-05 INV-IO-12): a sealed record whose AAD (here its namespace field) or KEY_CONTEXT was
+/// changed after sealing does not open: `IO_INTEGRITY_FAILURE` and no byte of it; a flipped ciphertext byte is refused
+/// by the directory CRC before the opener runs; an opener that has no key fails the GET closed with its own code. Each
+/// paired with the unchanged object reading back (PRESERVE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_tampered_sealed_record_releases_no_byte() {
+    use nv_stx_format::record::TLV_KEY_CONTEXT;
+    let w = world();
+    let opener = Arc::new(XorOpener::default());
+    w.engine.set_record_opener(Arc::clone(&opener) as _);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(9_000, 44);
+    let o = Opts::default();
+    type Tamper = fn(&mut StoredRec);
+    let tampers: [(&[u8], Tamper); 2] = [
+        (b"aad", |r| r.header.namespace[0] ^= 1),
+        (b"key-context", |r| {
+            r.header
+                .tlvs
+                .iter_mut()
+                .find(|t| t.typ == TLV_KEY_CONTEXT)
+                .unwrap()
+                .value[0] ^= 1;
+        }),
+    ];
+    for (key, tamper) in tampers {
+        let wr = put(&w, &ctx, BUCKET, key, &bytes, &o);
+        seal_written(&w, &ctx, &wr, &bytes, &o);
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        assert_eq!(
+            drain(&mut s).await.bytes,
+            bytes,
+            "PRESERVE before the change"
+        );
+        tamper(
+            w.store
+                .recs
+                .lock()
+                .unwrap()
+                .get_mut(&wr.records[0])
+                .unwrap(),
+        );
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.bytes.is_empty(), "{key:?}: no byte of the record");
+        assert_eq!(integrity(&d.failure), Some(Integrity::Sealed), "{key:?}");
+        assert_eq!(
+            d.failure.unwrap().into_error().code(),
+            io::IO_INTEGRITY_FAILURE
+        );
+    }
+    let wr = put(&w, &ctx, BUCKET, b"flip", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let before = opener.opens.load(Ordering::Relaxed);
+    w.store.flip(&wr.records[0], 10);
+    let mut s = open(&w, &ctx, &whole(b"flip")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.bytes.is_empty());
+    assert!(
+        matches!(integrity(&d.failure), Some(Integrity::Record(_))),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(
+        opener.opens.load(Ordering::Relaxed),
+        before,
+        "refused before the opener"
+    );
+    // no key: the opener's own code, nothing released
+    let w = world();
+    w.engine.set_record_opener(Arc::new(XorOpener {
+        key_error: true,
+        ..XorOpener::default()
+    }));
+    let wr = put(&w, &ctx, BUCKET, b"nokey", &bytes, &o);
+    seal_written(&w, &ctx, &wr, &bytes, &o);
+    let mut s = open(&w, &ctx, &whole(b"nokey")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.bytes.is_empty());
+    let e = d.failure.unwrap();
+    assert!(matches!(e.cause(), GetError::Key(_)), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(w.pool.stats().in_use, 0);
 }
 
 // ---- q79 C7: a part over 16 records (leaf pages of its own manifest under an Interior root)

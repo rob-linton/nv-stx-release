@@ -16,8 +16,8 @@ use nv_stx_types::generation::{
     ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId, PrincipalId,
-    ProducerId, UploadId,
+    BucketId, DerivedArtifactId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId,
+    PrincipalId, ProducerId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
@@ -449,6 +449,9 @@ pub struct ResolveRead {
     pub range: Option<ByteRange>,
     /// 1..=16.
     pub window_pages: u16,
+    /// S3.5 slice 3a (field 7): the caller guards a lineage version's GET, HEAD and COPY source itself. `false` (a
+    /// caller from before the field) has CP-019 refuse such a version with `EXT_LINEAGE_DENIED` instead of planning it.
+    pub lineage_aware: bool,
 }
 
 impl core::fmt::Debug for ResolveRead {
@@ -461,6 +464,7 @@ impl core::fmt::Debug for ResolveRead {
             .field("version", &self.version)
             .field("range", &self.range)
             .field("window_pages", &self.window_pages)
+            .field("lineage_aware", &self.lineage_aware)
             .finish()
     }
 }
@@ -1227,6 +1231,66 @@ pub struct LbReadPlan {
     /// The version's ObjectTags `0x15` set (S4.6, field 16), as stored: empty for none, else 1..=10 tags ascending by key
     /// ([`crate::records::object_tags::tag_set_rule`]).
     pub tags: Vec<TagEntry>,
+    /// S3.5 slice 3a (field 17): ObjectVersion field 24, the `DerivedArtifactId` of a derived output's lineage row;
+    /// `None` for an ordinary version and always for a delete marker. A reader never serves a version with `Some`
+    /// (GET, HEAD, COPY source) until its lineage check passes (SEAM-16 INV-EXT-27); a DELETE is not a read.
+    pub lineage_ref: Option<DerivedArtifactId>,
+    /// S3.5 slice 3b-i (field 18): the sources of the DerivedArtifact `0x17` row `lineage_ref` names, as CP-019 found
+    /// them in this plan's snapshot (each existing and Released), at most [`LINEAGE_SOURCES_MAX`]; empty for an ordinary
+    /// version. Never present without `lineage_ref`. A plan with `lineage_ref` and no sources comes from a CP-019 before
+    /// the field, and the lb refuses it (fail closed).
+    pub lineage_sources: Vec<LineageSource>,
+}
+
+/// SEAM-16 §3.17: a lineage names at most 64 sources (the DerivedArtifact row's own bound).
+pub const LINEAGE_SOURCES_MAX: usize = crate::records::derived_artifact::MAX_SOURCES;
+
+/// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) The largest encoded `LbReadPlan` an adapter answers: SEAM-08's META-1
+/// carriage bound `nv_stx_rpc::meta::MAX_LB_READ_PLAN` (126 KiB), restated here because this crate has no nv-stx-rpc
+/// edge (SEAM-01 §3.3); nv-stx-lb, which links both, asserts the two are equal. A plan encoded past it is refused, never
+/// truncated (CT-MD-65 shows the largest valid plan, 102,503 bytes, fits).
+pub const LB_READ_PLAN_ENCODED_MAX: usize = 126 * 1_024;
+
+/// One source of a derived version (`LbReadPlan` field 18): an exact version of an object in the plan's own namespace
+/// (SEAM-16 INV-EXT-28: the row names no namespace). Customer data: `Debug` shows the bucket ID and lengths only.
+#[derive(Clone, Eq, PartialEq)]
+pub struct LineageSource {
+    /// The source's bucket, a bucket of the plan's namespace.
+    pub bucket: BucketId,
+    /// That bucket's name in the plan's snapshot (the SEAM-07 §3.9.1 rule), so the lb can read its policy state as a
+    /// direct GetObject of the source does (`ReadPolicyState` names a bucket by name).
+    pub bucket_name: Vec<u8>,
+    /// The exact object key (SEAM-02 `ObjectKey`, 1..=1,024 bytes of UTF-8).
+    pub key: Vec<u8>,
+    /// The source's public version ID (SEAM-02 external form, never the internal generation); `None` when the source
+    /// is its key's current version, so the lb evaluates `s3:GetObject`, else `s3:GetObjectVersion`.
+    pub version_id: Option<PublicVersionId>,
+}
+
+impl core::fmt::Debug for LineageSource {
+    // SEAM-03 INV-MD-34: a bucket name and an object key are customer data; only their lengths are rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LineageSource")
+            .field("bucket", &self.bucket)
+            .field("bucket_name_len", &self.bucket_name.len())
+            .field("key_len", &self.key.len())
+            .field("versioned", &self.version_id.is_some())
+            .finish()
+    }
+}
+
+impl LineageSource {
+    /// The shape: a bucket name under the SEAM-07 §3.9.1 rule and a SEAM-02 `ObjectKey`.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ResolveRead";
+        if !bucket_name_ok(&self.bucket_name) {
+            return Err(ShapeReject::shape(OP, "a lineage source's bucket name"));
+        }
+        if nv_stx_types::name::ObjectKey::from_wire_bytes(&self.key).is_err() {
+            return Err(ShapeReject::shape(OP, "a lineage source's key"));
+        }
+        Ok(())
+    }
 }
 
 /// One S3 tag of an `LbReadPlan` (field 16). Customer data: `Debug` shows only the two lengths.
@@ -1267,6 +1331,8 @@ impl core::fmt::Debug for LbReadPlan {
             .field("content_type_len", &self.content_type.len())
             .field("user_metadata", &self.user_metadata)
             .field("tags", &self.tags)
+            .field("lineage_ref", &self.lineage_ref)
+            .field("lineage_sources", &self.lineage_sources)
             .finish()
     }
 }
@@ -1326,6 +1392,10 @@ impl LbReadPlan {
                 if !self.tags.is_empty() {
                     return Err(ShapeReject::shape(OP, "a delete marker with tags"));
                 }
+                // SEAM-03 INV-MD-38: S3.5 slice 3a, only an object has a lineage link (ObjectVersion's own rule)
+                if self.lineage_ref.is_some() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with lineage_ref"));
+                }
             }
         }
         // SEAM-02 INV-DM-42: one encoding per value; the null version is the absent field, never an explicit Null
@@ -1350,6 +1420,21 @@ impl LbReadPlan {
             )
             .map_err(|why| ShapeReject::shape(OP, why))?;
         }
+        // SEAM-16 INV-EXT-27: S3.5 slice 3b-i, sources only with the lineage link they belong to (so never on a delete
+        // marker), and at most the row's 64. The link without sources is a valid plan of an older CP-019, which the lb
+        // refuses as it reads it (fail closed), so it is not refused here
+        if !self.lineage_sources.is_empty() && self.lineage_ref.is_none() {
+            return Err(ShapeReject::shape(
+                OP,
+                "lineage sources without lineage_ref",
+            ));
+        }
+        if self.lineage_sources.len() > LINEAGE_SOURCES_MAX {
+            return Err(ShapeReject::shape(OP, "more than 64 lineage sources"));
+        }
+        self.lineage_sources
+            .iter()
+            .try_for_each(LineageSource::check_shape)?;
         self.pages.iter().try_for_each(PageSummary::check_shape)
     }
 }

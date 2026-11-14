@@ -12,7 +12,7 @@
 //!
 //! **Crash residual (no journal yet, OD-ID-03).** The log is memory only. A restart loses the entries already
 //! published: a consumer that applied them keeps them (`RevocationView` never removes an entry), but a fresh consumer's
-//! snapshot misses them until the decisions they revoked expire (24 h at most) or the next re-admission of that
+//! snapshot misses them until the decisions they revoked expire (72 h at most, `decision::ttl`) or the next re-admission of that
 //! `(node, role)` revokes them again. A crash never leaves a `(node, role)` with no live lineage: the old decision stays
 //! valid until a new one exists.
 
@@ -129,6 +129,53 @@ impl FeedLog {
         self.generation
     }
 
+    /// Test only: appends `subject` at a freshly drawn generation (the hooks below).
+    #[cfg(test)]
+    fn test_append(&mut self, subject: Subject, now_ms: u64) {
+        let g = self.draw(now_ms);
+        self.append(RevocationEntry {
+            id: [0xA7; 16],
+            subject,
+            // no verifier route revokes yet: the only registered reason code
+            reason: nv_stx_identity::revocation::REASON_SUPERSEDED,
+            effective_generation: g,
+            effective_from_ms: now_ms,
+            issued_by: [0xA7; 16],
+        });
+    }
+}
+
+/// WP-D3-17 L2a test-only revoke hook (`cfg(test)` only, never in a build): a `Node` entry for `node`, bounded below
+/// `below_key_epoch` when given, as an administrator's revocation would append it once a route exists.
+#[cfg(test)]
+pub(crate) fn test_revoke_node(
+    log: &mut FeedLog,
+    node: &[u8; 16],
+    below_key_epoch: Option<u64>,
+    now_ms: u64,
+) {
+    log.test_append(
+        Subject::Node {
+            node_id: *node,
+            below_key_epoch,
+        },
+        now_ms,
+    );
+}
+
+/// The test-only hook's lineage twin: a `DeviceDecision` entry for device `lineage`, every generation below the next.
+#[cfg(test)]
+pub(crate) fn test_revoke_lineage(log: &mut FeedLog, lineage: &[u8; 16], now_ms: u64) {
+    log.test_append(
+        Subject::DeviceDecision {
+            admission_id: *lineage,
+            below_generation: u64::MAX,
+        },
+        now_ms,
+    );
+}
+
+impl FeedLog {
     fn message(&self, base: u64, entries: Vec<RevocationEntry>, now_ms: u64) -> RevocationFeed {
         RevocationFeed {
             cluster_id: self.cluster_id,

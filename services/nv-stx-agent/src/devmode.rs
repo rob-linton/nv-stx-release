@@ -529,13 +529,6 @@ impl DevMode {
     ///
     /// # Errors
     /// As [`DevMode::dev_root`].
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "WP-D3-17 L2: RequestServiceAdmission per hosted role presents this identity; L1's device attestation uses MK (crate::attest)"
-        )
-    )]
     pub(crate) fn agent_identity(&self) -> Result<Arc<AgentIdentity>, RootRefusal> {
         // SEAM-13 INV-ID-17: the agent's dev-* identity exists only in Development, with the root that issued it
         let _root = self.dev_root()?;
