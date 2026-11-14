@@ -15,6 +15,9 @@
 //!   (malformed); a `prior_binding` naming another console, a transfer (`ERR_FEATURE_PLANNED`, not served yet); a
 //!   recovery approved by an administrator without `console:devices.recover` (`CON_OWNER_CONFLICT`, the authorization
 //!   left pending and the registration untouched).
+//! - DENY (the row is pinned at approve): an approval of the same-`MK` row never redeems as a recovery. The registered
+//!   key asks with `recovery` and a high epoch, approved as same-`MK`; a recovery to a third `MK` lands first; the first
+//!   redeem is refused with `CON_OWNER_CONFLICT` and the registration is untouched.
 //! - PRESERVE (main's behaviour): a plain `console_pairing` of the registered node under another `MK`, with or without
 //!   `recovery`, is created and refused at approve with `CON_OWNER_CONFLICT`.
 
@@ -512,6 +515,91 @@ fn a_recovery_reauthorization_keeps_the_binding_and_every_case_the_row_does_not_
             (g, 3, 2, 2)
         );
         assert_eq!(after.binding_id.as_deref(), Some(cb.as_str()));
+
+        // DENY (the row is pinned at approve): MK B asks again with recovery and a high epoch; approve decides the same-MK
+        // row (no console:devices.recover check, no old fingerprint shown). A recovery to a third MK lands before the
+        // redeem, so the record now reads "different MK": the first approval must not redeem as that recovery
+        let (st, body) = ask(post(
+            AUTHS,
+            None,
+            &create(
+                &fresh,
+                &identity,
+                5,
+                Some(prior(&this, &identity, g)),
+                Some(true),
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v = val(&body);
+        let (dz1, dc1) = (
+            v["device_authorization_id"].as_str().unwrap().to_owned(),
+            v["device_code"].as_str().unwrap().to_owned(),
+        );
+        let (st, body) = ask(post(
+            &format!("{AUTHS}/{dz1}/approve"),
+            Some(&admin),
+            &approval(&fresh),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let (st, body) = ask(post(
+            AUTHS,
+            None,
+            &create(
+                &impostor,
+                &identity,
+                3,
+                Some(prior(&this, &identity, g)),
+                Some(true),
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v = val(&body);
+        let (dz2, dc2) = (
+            v["device_authorization_id"].as_str().unwrap().to_owned(),
+            v["device_code"].as_str().unwrap().to_owned(),
+        );
+        let (st, body) = ask(post(
+            &format!("{AUTHS}/{dz2}/approve"),
+            Some(&admin),
+            &approval(&impostor),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let (st, body) = ask(post(
+            &format!("{AUTHS}/{dz2}/redeem"),
+            None,
+            &impostor.redeem(&dz2, &dc2, 1),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["credential_generation"], 4);
+        let moved = snapshot(&console, &card.node).0.unwrap();
+        assert_eq!(
+            (moved.mk_spki_hex.as_str(), moved.key_epoch),
+            (hex(impostor.spki()).as_str(), 3)
+        );
+        let (_, out) = ask(post(
+            &format!("{AUTHS}/{dz1}/redeem"),
+            None,
+            &fresh.redeem(&dz1, &dc1, 1),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(code(&out), "CON_OWNER_CONFLICT", "{out}");
+        assert_eq!(
+            snapshot(&console, &card.node).0.unwrap(),
+            moved,
+            "the registration is untouched"
+        );
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

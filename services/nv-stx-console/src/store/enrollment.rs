@@ -91,6 +91,12 @@ pub(crate) struct DeviceAuthorization {
     /// the JSON while 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) key_epoch: u64,
+    /// The §3.4.3 row approve decided for a re-authorization: true when it was the "different `MK`" recovery row, which
+    /// approve checked against `console:devices.recover` with both fingerprints shown. Redeem refuses a row that differs
+    /// from it (the record moved in between), so an approval never redeems under a row nobody approved. Left out of
+    /// the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) approved_as_recovery: bool,
 }
 
 /// One registered device.

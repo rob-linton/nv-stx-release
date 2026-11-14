@@ -863,6 +863,7 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         reauthorization: reauthorization.is_some(),
         recovery: req.recovery,
         key_epoch: req.key_epoch,
+        approved_as_recovery: false,
     };
     // con.enrollment.requested (audit code 56): actor anonymous (the card is not authenticated to the console here),
     // target the card; IDs and the key fingerprint only, never the user code or the device_code
@@ -1264,10 +1265,12 @@ pub(crate) async fn approve(
                     return Err(con::CON_OWNER_CONFLICT);
                 }
             }
+            let mut approved_as_recovery = false;
             if a.reauthorization {
                 // §3.4.3, the record as it is now; a recovery also needs the approver's console:devices.recover, else
                 // CON_OWNER_CONFLICT as for every case the row does not allow, nothing written
                 if reauthorize(e.device(&a.node_id), a)? == Reauthorization::Recovery {
+                    approved_as_recovery = true;
                     match may_recover {
                         Some(true) => {}
                         Some(false) => {
@@ -1346,6 +1349,7 @@ pub(crate) async fn approve(
                 state: AuthState::Approved,
                 delegated_actions: delegated.clone(),
                 approved_by: Some(by.clone()),
+                approved_as_recovery,
                 ..a.clone()
             };
             let view = authorization_view(&approved, e);
@@ -1584,6 +1588,17 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                     let previous = e.device(&a.node_id);
                     // §3.4.3 against the record as it is now (approve checked the approver's console:devices.recover)
                     let row = reauthorize(previous, a)?;
+                    // the row must be the one approve decided: a same-key approval never redeems as a recovery (no
+                    // devices.recover check, no old fingerprint shown) and a recovery approval never as a same-key one
+                    if (row == Reauthorization::Recovery) != a.approved_as_recovery {
+                        tracing::warn!(
+                            f.device_authorization_id = %a.id,
+                            f.node_id = %a.node_id,
+                            f.refusal = "row_changed_since_approve",
+                            "console: re-authorization refused at redeem (CON_OWNER_CONFLICT)"
+                        );
+                        return Err(con::CON_OWNER_CONFLICT);
+                    }
                     let Some(d) = previous else {
                         return Err(con::CON_OWNER_CONFLICT);
                     };
