@@ -31,6 +31,14 @@
 //!    then the parent `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree;
 //!    `native-deps` is not 64 hex digits either, so the reader never takes it for a release (it opens only the name
 //!    an `active` link gives, and refuses any name that is not a digest).
+//! 7. a release whose manifest lists `core_layout::RELEASE_SYSUSERS` (SEAM-19 §3.4: the release brings its own
+//!    account) must be a provider release listing it 0444, whose entrypoints name exactly one instance of the compiled
+//!    `INTERIM_PROVIDER_ENTRYPOINTS`, and that instance must have a §3.2 account (user = group) and a group ceiling in
+//!    the compiled tables; this is checked from the manifest before step 3, so a refusal writes nothing. After step 6
+//!    (or a verified existing tree) the installed fragment is read beneath the release, with no symlink, and held to
+//!    `parse_release_sysusers` for that account and ceiling. A fragment refused there leaves the inert tree in place
+//!    (a re-run refuses it the same way, and no account means no start). The caller (`unit_control.rs`) then runs
+//!    `systemd-sysusers` on the installed file.
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
@@ -100,7 +108,11 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 
-use nv_stx_config::bootstrap::interim_provider_entrypoint;
+use nv_stx_config::bootstrap::{
+    INTERIM_PROVIDER_ENTRYPOINTS, interim_provider_account_groups, interim_provider_entrypoint,
+    interim_provider_service_account,
+};
+use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_release_sysusers};
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
@@ -767,15 +779,86 @@ struct Dest<'a> {
     shown: String,
 }
 
+/// What InstallRelease did: its detail, and whether the installed release carries a checked `sysusers.d` fragment
+/// that the caller applies next (module doc, step 7).
+#[derive(Debug)]
+pub(crate) struct Installed {
+    pub(crate) detail: String,
+    pub(crate) sysusers: bool,
+}
+
+/// The one account a release's fragment may declare, derived from the verified manifest and the compiled tables.
+struct Account {
+    instance: &'static str,
+    user: &'static str,
+    groups: &'static [&'static str],
+}
+
+/// Step 7's manifest half: `None` when the manifest lists no fragment.
+fn fragment_account(m: &PinnedManifest) -> Result<Option<Account>, Refusal> {
+    let Some(f) = m.files().iter().find(|f| f.path == RELEASE_SYSUSERS) else {
+        return Ok(None);
+    };
+    // §3.4 and the §3.2 account rule: only a provider release brings an account, and only its own instance's
+    if m.kind() != ArtifactKind::Provider || f.mode != FileMode::ReadOnly {
+        return Err(Refusal::refused(format!(
+            "{RELEASE_SYSUSERS} is admitted only as a 0444 file of a provider release"
+        )));
+    }
+    let named: Vec<&'static str> = INTERIM_PROVIDER_ENTRYPOINTS
+        .iter()
+        .filter(|(_, e)| {
+            let bin = format!("bin/{e}");
+            m.entrypoints().iter().any(|x| x.path == bin)
+        })
+        .map(|&(i, _)| i)
+        .collect();
+    let [instance] = named[..] else {
+        return Err(Refusal::refused(format!(
+            "a release with {RELEASE_SYSUSERS} names {} provider instances by its entrypoints, not exactly one",
+            named.len()
+        )));
+    };
+    match (
+        interim_provider_service_account(instance),
+        interim_provider_account_groups(instance),
+    ) {
+        (Some((user, group)), Some(groups)) if user == group => Ok(Some(Account {
+            instance,
+            user,
+            groups,
+        })),
+        _ => Err(Refusal::refused(format!(
+            "{instance} has no service account its release may create"
+        ))),
+    }
+}
+
+/// Step 7's fragment half: the installed `releases/<leaf>/`[`RELEASE_SYSUSERS`] declares exactly `a`'s account.
+fn check_fragment(releases: &OwnedFd, leaf: &str, a: &Account) -> Result<(), Refusal> {
+    let what = format!("releases/{leaf}/{RELEASE_SYSUSERS}");
+    let tree = openat(releases, leaf, dir_flags(), Mode::empty()).map_err(|e| errno(&what, e))?;
+    let fd = fsview::open_file(&tree, RELEASE_SYSUSERS).map_err(|e| errno(&what, e))?;
+    let bytes = fsview::read_bounded(fd, MAX_FRAGMENT_BYTES).map_err(|e| errno(&what, e))?;
+    parse_release_sysusers(&bytes, a.user, a.groups).map_err(|e| {
+        Refusal::refused(format!(
+            "{what} is not {}'s account {} ({e})",
+            a.instance, a.user
+        ))
+    })?;
+    Ok(())
+}
+
 /// InstallRelease (module doc).
 pub(crate) fn install_release(
     root: &OwnedFd,
     o: &Owners,
     artifact: &ArtifactDigest,
     ports: &mut dyn InstallPorts,
-) -> Result<String, Refusal> {
+) -> Result<Installed, Refusal> {
     let m = installable(root, artifact, o)?;
     let exp = expect(&m)?;
+    let account = fragment_account(&m)?;
     let state = state_dir(root, o)?;
     let releases = dir_at(&state, "releases", o.root_uid)?;
     if m.kind() == ArtifactKind::NativeDependency {
@@ -788,7 +871,12 @@ pub(crate) fn install_release(
             leaf: rid,
             shown: format!("releases/{NATIVE_DEPS}/{name}/{rid}"),
         };
-        return install_tree(root, &m, &exp, &dest, o, ports);
+        // a native-dependency is never a provider, so `fragment_account` has refused a fragment already
+        let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
+        return Ok(Installed {
+            detail,
+            sysusers: false,
+        });
     }
     let name = hex(&artifact.0);
     let dest = Dest {
@@ -796,7 +884,14 @@ pub(crate) fn install_release(
         leaf: &name,
         shown: format!("releases/{name}"),
     };
-    install_tree(root, &m, &exp, &dest, o, ports)
+    let detail = install_tree(root, &m, &exp, &dest, o, ports)?;
+    if let Some(a) = &account {
+        check_fragment(&releases, &name, a)?;
+    }
+    Ok(Installed {
+        detail,
+        sysusers: account.is_some(),
+    })
 }
 
 /// InstallRelease's steps 3 to 6 (module doc) into `dest`.

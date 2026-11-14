@@ -17,12 +17,21 @@
 //! The `sysusers.d` subset is `g`, `u` and `m` lines for the five §3.4 names, every id field `-`. The one `u` line
 //! is `nvstx-agent`, with home [`AGENT_HOME`] and shell `-`; its GECOS may be a quoted string. A `g` line names one
 //! of [`AGENT_GROUPS`] (or the agent's own group), and an `m` line adds `nvstx-agent` to one of [`AGENT_GROUPS`].
+//!
+//! A provider release's own `sysusers.d` fragment ([`RELEASE_SYSUSERS`], §3.4 "every other account comes with the
+//! release that uses it") has a narrower subset, [`parse_release_sysusers`]: one `u` line for the account the caller
+//! derived from the verified manifest, `m` lines of that account into the groups the caller allows, nothing else.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 /// The core `sysusers.d` fragment, as installed by the core-only package (SEAM-19 §3.4, §3.9; 0.24).
 pub const SYSUSERS_FRAGMENT: &str = "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf";
+
+/// A provider release's `sysusers.d` fragment, relative to its release tree (a `data/**` file, SEAM-16 §3.5): the
+/// account its provider process runs as (SEAM-19 §3.2 account rule, §3.4). `nv-stx-helper`'s InstallRelease applies
+/// it; `cargo xtask package-provider` packs it.
+pub const RELEASE_SYSUSERS: &str = "data/sysusers.d/nv-stx-provider.conf";
 
 /// The core `tmpfiles.d` fragment, as installed by the core-only package (SEAM-19 §3.9; 0.24).
 pub const TMPFILES_FRAGMENT: &str = "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf";
@@ -172,7 +181,7 @@ pub enum FragmentRule {
     Specifier,
     /// A quote where none is allowed, or an unterminated or embedded quote.
     Quote,
-    /// A line type other than the subset's (`d`; or `g`, `u`, `m`).
+    /// A line type other than the subset's (`d`; or `g`, `u`, `m`; or `u`, `m` in a release's fragment).
     LineType,
     /// The wrong number of fields for the line type.
     FieldCount,
@@ -196,11 +205,12 @@ pub enum FragmentRule {
     Age,
     /// A root-owned listed path under a listed path that root does not own.
     RootUnderNonRootParent,
-    /// A `sysusers.d` name outside the five the core may declare, or in the wrong position.
+    /// A `sysusers.d` name outside the five the core may declare, or in the wrong position; in a release's fragment,
+    /// a user other than the release's own account or a group the caller does not allow it.
     UnknownAccount,
     /// A `sysusers.d` id field other than `-`.
     IdPinned,
-    /// The `u` line's home is not [`AGENT_HOME`].
+    /// The `u` line's home is not the account's: [`AGENT_HOME`] in the core fragment, `-` in a release's.
     Home,
     /// The `u` line's shell is not `-`.
     Shell,
@@ -536,5 +546,86 @@ pub fn parse_sysusers(bytes: &[u8]) -> Result<SysusersSpec, FragmentError> {
         groups,
         user,
         memberships,
+    })
+}
+
+/// A provider release's parsed `sysusers.d` fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAccount {
+    /// The one `u` line's account; always the caller's.
+    pub name: String,
+    /// The GECOS description, if the line gives one (quotes removed); `None` for `-`.
+    pub gecos: Option<String>,
+    /// The groups the `m` lines add the account to, in file order.
+    pub groups: Vec<String>,
+}
+
+/// Parses a provider release's `sysusers.d` fragment ([`RELEASE_SYSUSERS`]; SEAM-19 §3.2 account rule, §3.4).
+///
+/// `account` is the release's own §3.2 account and `allowed` the supplementary groups §3.4's table gives it; the
+/// caller derives both from the verified manifest and its compiled tables, never from the fragment. The subset: one
+/// `u` line, `u <account> - <"GECOS"|-> - -` (no pinned id, no home, the default shell; the account's primary group
+/// is the one of its name that the line creates), and `m <account> <group>` lines with `group` in `allowed`, each
+/// at most once. Any other user, group, line type (a `g` line included) or field is refused.
+///
+/// # Errors
+/// [`FragmentError`] naming the first line that breaks a rule; line 0 for the size, the encoding or a missing `u`
+/// line.
+pub fn parse_release_sysusers(
+    bytes: &[u8],
+    account: &str,
+    allowed: &[&str],
+) -> Result<ReleaseAccount, FragmentError> {
+    let mut user: Option<Option<String>> = None;
+    let mut groups: Vec<String> = Vec::new();
+    for (number, fields) in lines(bytes)? {
+        let at = |rule| refuse(number, rule);
+        match fields.first().map(|f| (f.text, f.quoted)) {
+            Some(("u", false)) => {
+                let [_, name, id, gecos, home, shell] = exact::<6>(&fields).map_err(at)?;
+                if plain(&name).map_err(at)? != account {
+                    return Err(at(FragmentRule::UnknownAccount));
+                }
+                id_is_dash(&id).map_err(at)?;
+                let gecos = match gecos {
+                    Field {
+                        text: "-",
+                        quoted: false,
+                    } => None,
+                    Field { text, quoted: true } => Some(text.to_owned()),
+                    Field { quoted: false, .. } => return Err(at(FragmentRule::Quote)),
+                };
+                if plain(&home).map_err(at)? != "-" {
+                    return Err(at(FragmentRule::Home));
+                }
+                if plain(&shell).map_err(at)? != "-" {
+                    return Err(at(FragmentRule::Shell));
+                }
+                if user.replace(gecos).is_some() {
+                    return Err(at(FragmentRule::Duplicate));
+                }
+            }
+            Some(("m", false)) => {
+                let [_, member, group] = exact::<3>(&fields).map_err(at)?;
+                let group = plain(&group).map_err(at)?;
+                if plain(&member).map_err(at)? != account || !allowed.contains(&group) {
+                    return Err(at(FragmentRule::UnknownAccount));
+                }
+                if groups.iter().any(|g| g == group) {
+                    return Err(at(FragmentRule::Duplicate));
+                }
+                groups.push(group.to_owned());
+            }
+            _ => return Err(at(FragmentRule::LineType)),
+        }
+    }
+    let gecos = user.ok_or(FragmentError {
+        line: 0,
+        rule: FragmentRule::UserMissing,
+    })?;
+    Ok(ReleaseAccount {
+        name: account.to_owned(),
+        gecos,
+        groups,
     })
 }
