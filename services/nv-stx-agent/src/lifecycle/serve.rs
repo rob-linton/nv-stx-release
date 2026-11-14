@@ -714,7 +714,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // journal-decided instance the provider set supervises (cp-023, cp-020) is the provider set's; any other
     // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
-    mgmt::unit_requests::start(
+    let unit_control = mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id)
             .with_dropins(preset_dropins),
         unit_plan,
@@ -836,13 +836,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // WP-M0-20 task 4c slice 2d (SEAM-17 §3.21.3): on a KMS card (the KMS unit's account installed, as for
     // agent.svcadmit.local) agent.mgmt serves the KmsAdmin relay. S4.17: its anchors come from node.toml's
     // [identity.store] (the signed bundle at or above the 0x8013 floor, read only) and its revocation knowledge from
-    // [identity.feed]; either missing or refused only closes the relay, never the start (kms_relay::source). No launch
-    // token is held until the role supervisor launches the KMS (503)
-    let kms_relay = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+    // [identity.feed]; either missing or refused only closes the relay, never the start (kms_relay::source). The launch
+    // token is the one the agent's KMS launch below holds on the shared SCC; none before that launch ran (503)
+    let kms_scc = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
     .role_installed(nv_stx_types::ServiceRole::Kms)
     .then(|| {
+        std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/kms/supervisor.sock"),
+        ))
+    });
+    let kms_relay = kms_scc.as_ref().map(|scc| {
         let floors = node.floors.clone();
         let relay = mgmt::kms_relay::source::open(
             mgmt::kms_relay::source::Inputs {
@@ -857,9 +862,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 keys: std::sync::Arc::clone(&node.keys),
                 mk_cert: node.certified.cert.get(1).map(|c| c.as_ref().to_vec()),
             },
-            std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
-                runtime_dir.join("supervisor/kms/supervisor.sock"),
-            )),
+            std::sync::Arc::clone(scc) as std::sync::Arc<dyn mgmt::kms_relay::KmsScc>,
         );
         tracing::info!(
             route = mgmt::kms_relay::ADMIN_REQUESTS_PATH,
@@ -876,6 +879,34 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
+    // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
+    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
+    if let Some(scc) = &kms_scc {
+        let mode = devmode.clone();
+        let launcher = mgmt::kms_launch::KmsLauncher {
+            scc: std::sync::Arc::clone(scc),
+            journal: node.journal.clone(),
+            helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
+            disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            node: node.node_id,
+            epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("kms-launch".into())
+            .spawn(move || {
+                if let Some(t) = unit_control {
+                    let _ = t.join();
+                }
+                drop(launcher.start());
+            });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "kms launch: the launch thread did not start; nothing launched");
+        }
+    } else {
+        drop(unit_control);
+    }
     // WP-D3-17 L1: on every card with an [identity] table, the device attestation loop dials the [identity.feed]
     // members with MK and holds the card's device decision for L2. Like the relay it never fails the start: an unusable
     // input closes it with a WARN and a readiness reason (crate::attest)

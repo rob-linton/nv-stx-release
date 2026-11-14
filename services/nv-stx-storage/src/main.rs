@@ -96,6 +96,9 @@ mod ec;
 // WP-M0-20 task 4c slice 1: `[kms]`, storage's data-KMS key provider over kms.local, built where the exec server is
 #[cfg(feature = "data-path")]
 mod kms;
+// WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
+#[cfg(feature = "provider-cp-011")]
+mod cp011;
 mod serve;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
 // build with a data path (the bed's metadata source and the product start alike)
@@ -147,6 +150,9 @@ fn main() -> ExitCode {
     #[cfg(feature = "bed-config-source")]
     log::install(&pools::spool::LOG);
     log::startup();
+    // measurement-only: the reserve drain profile's knob, read once (off: nothing recorded, no thread)
+    #[cfg(feature = "data-path")]
+    exec::reserve_prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }

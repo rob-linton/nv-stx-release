@@ -1356,6 +1356,125 @@ fn only_a_policy_state_answer_may_exceed_64_kib() {
     );
 }
 
+/// S3.5 slice 3b-i (SEAM-08 §3.3, SEAM-16 INV-EXT-27): a `ResolveRead` stream's RESPONSE may reach 128 KiB, so a
+/// derived version's `LbReadPlan` with its 64 lineage sources (102,503 bytes in the worst case, CT-MD-65) fits one
+/// frame. ALLOW: the worst case and exactly 128 KiB on a `ResolveRead` stream. DENY, from the header alone: 128 KiB + 1
+/// there, and the same 102,503-byte plan on a `ListObjects` stream (the allowance is the stream's request kind, never
+/// the body's); and on a session that agreed only a 64 KiB `max_frame_body`, any `ResolveRead` response over 64 KiB
+/// (its header refused by the session's decode limits; exactly 64 KiB is taken).
+#[test]
+fn a_resolve_read_plan_may_reach_128_kib_and_no_further() {
+    use nv_stx_rpc::exec::{FRAME_BODY_MAX, RESOLVE_READ_BODY_MAX, response_body_max, service};
+    use nv_stx_rpc::meta::method as meta_method;
+    use proto::response_envelope;
+    assert_eq!(
+        response_body_max(service::META, meta_method::RESOLVE_READ),
+        RESOLVE_READ_BODY_MAX
+    );
+    assert_eq!(RESOLVE_READ_BODY_MAX, 128 * 1024);
+    assert_eq!(
+        response_body_max(service::EXEC, meta_method::RESOLVE_READ),
+        FRAME_BODY_MAX,
+        "the same method number on another service"
+    );
+    let ready = || {
+        let mut s = Session::new(Side::Initiator, CFG, 0);
+        assert!(frame(&mut s, FrameType::HelloAck, 0, 0, b"", 1).is_empty());
+        s.send_finish(vec![0x30; 72]).unwrap();
+        let mut n = negotiated(8, 4, FeatureSet::EMPTY);
+        n.limits.max_frame_body = 1 << 20;
+        s.hello_verified(n, 2).unwrap();
+        assert_eq!(s.phase(), Phase::Ready);
+        s
+    };
+    let plan = |n: usize| {
+        proto::ResponseEnvelope {
+            status: RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: Some(response_envelope::Body::LbReadPlan(vec![0x5A; n])),
+        }
+        .encode_to_vec()
+    };
+    let max = usize::try_from(RESOLVE_READ_BODY_MAX).unwrap();
+    let at_max = (max - 16..max)
+        .map(plan)
+        .find(|e| e.len() == max)
+        .expect("a plan envelope of exactly 128 KiB");
+    let rr = |s: &mut Session| {
+        s.open_stream_for(service::META, meta_method::RESOLVE_READ)
+            .unwrap()
+    };
+    for (what, body) in [("worst case", plan(102_503)), ("at 128 KiB", at_max)] {
+        let mut s = ready();
+        let id = rr(&mut s);
+        let got = frame(&mut s, FrameType::Response, END_STREAM, id, &body, 3);
+        assert!(got.is_empty(), "ALLOW {what}: {got:?}");
+        assert_eq!(s.phase(), Phase::Ready, "{what}");
+    }
+    let mut s = ready();
+    let id = rr(&mut s);
+    let h = FrameHeader::new(
+        FrameType::Response,
+        END_STREAM,
+        id,
+        RESOLVE_READ_BODY_MAX + 1,
+        s.decode_limits(),
+    )
+    .expect("within the agreed 1 MiB");
+    assert!(closed_with(
+        &s.on_frame(h, &[], 3),
+        RpcStatus::ProtocolViolation
+    ));
+    let mut s = ready();
+    let id = s
+        .open_stream_for(service::META, meta_method::LIST_OBJECTS)
+        .unwrap();
+    assert!(closed_with(
+        &frame(
+            &mut s,
+            FrameType::Response,
+            END_STREAM,
+            id,
+            &plan(102_503),
+            3
+        ),
+        RpcStatus::ProtocolViolation
+    ));
+    // DENY (SEAM-08 owner's condition, 14 November 2026): a session that agreed only 64 KiB takes no ResolveRead
+    // response over 64 KiB. The allowance raises the stream's bound, never the agreed max_frame_body: the header is
+    // refused by the session's own decode limits (what the lb's reader decodes with) before any body byte
+    let ready_64k = || {
+        let mut s = Session::new(Side::Initiator, CFG, 0);
+        assert!(frame(&mut s, FrameType::HelloAck, 0, 0, b"", 1).is_empty());
+        s.send_finish(vec![0x30; 72]).unwrap();
+        let mut n = negotiated(8, 4, FeatureSet::EMPTY);
+        n.limits.max_frame_body = FRAME_BODY_MAX;
+        s.hello_verified(n, 2).unwrap();
+        assert_eq!(s.phase(), Phase::Ready);
+        s
+    };
+    let at_64k = (65_536 - 16..=65_536)
+        .map(plan)
+        .find(|e| e.len() == 65_536)
+        .expect("a plan envelope of exactly 64 KiB");
+    let mut s = ready_64k();
+    let id = rr(&mut s);
+    let limits = s.decode_limits();
+    // PRESERVE: exactly 64 KiB is taken
+    let h = FrameHeader::new(FrameType::Response, END_STREAM, id, 65_536, limits)
+        .expect("64 KiB within the agreed 64 KiB");
+    assert!(s.on_frame(h, &at_64k, 3).is_empty(), "ALLOW at 64 KiB");
+    for len in [65_537, 102_503, RESOLVE_READ_BODY_MAX] {
+        let mut s = ready_64k();
+        let id = rr(&mut s);
+        assert!(
+            FrameHeader::new(FrameType::Response, END_STREAM, id, len, s.decode_limits()).is_err(),
+            "DENY a {len}-byte ResolveRead response on a 64 KiB session"
+        );
+    }
+}
+
 /// A GET window event of `len` bytes, encoded as storage sends it.
 fn window_event(len: usize) -> Vec<u8> {
     proto::exec::StreamEvent {

@@ -600,6 +600,372 @@ fn s35_a_lineage_version_is_refused_unless_lineage_aware_and_planned_for_delete(
     assert_eq!(p.lineage_ref, None);
 }
 
+// ---- S3.5 slice 3b-i: a derived version's plan carries the sources its lineage row names (SEAM-16 INV-EXT-27) -----
+
+/// The derived version's `lineage_ref` (and its row's `artifact_id`).
+const ARTIFACT: [u8; 16] = [0x51; 16];
+/// The second source's bucket, a bucket of namespace A beside [`bucket`].
+const SRC_BUCKET: [u8; 16] = [0x5D; 16];
+
+/// One lineage source as the store holds it.
+#[derive(Clone)]
+struct Src {
+    owner: NamespaceScope,
+    bucket: BucketId,
+    key: &'static [u8],
+    generation: InternalGenerationId,
+    /// The key's head names this version as current; otherwise another generation.
+    current: bool,
+    /// `None`: no version record.
+    stored: bool,
+    /// The release row's state code; `None`: no row.
+    release_state: Option<i32>,
+    public_kind: PublicVersionKind,
+    /// ObjectVersion field 24 of the source itself.
+    lineage: Vec<u8>,
+}
+
+/// Source 1: `src/a.jpg` in [`bucket`], its key's current version. Source 2: `raw/b.tif` in [`SRC_BUCKET`], a
+/// noncurrent Versioned version. Both Released, in namespace A.
+fn sources() -> Vec<Src> {
+    let s = |bucket, key, g, current| Src {
+        owner: a(),
+        bucket,
+        key,
+        generation: gen_(g),
+        current,
+        stored: true,
+        release_state: Some(1),
+        public_kind: PublicVersionKind::Versioned,
+        lineage: Vec::new(),
+    };
+    vec![
+        s(bucket(), b"src/a.jpg", 0x81, true),
+        s(
+            BucketId::from_bytes(SRC_BUCKET).unwrap(),
+            b"raw/b.tif",
+            0x82,
+            false,
+        ),
+    ]
+}
+
+/// A BucketRecord of namespace `owner` for `b`, named `name`.
+fn put_bucket_record(m: &mut MemPolicyStore, owner: &NamespaceScope, b: BucketId, name: &[u8]) {
+    use nv_stx_metadata::records::policy_state::BucketState;
+    use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+    use nv_stx_types::id::{BucketEncryptionProfileId, SecurityDomainId};
+    use nv_stx_types::profile::Selection;
+    use nv_stx_types::{BucketContext, BucketEncryptionSummary, Cbe as _, EncryptionSummary};
+    let context = BucketContext {
+        bucket: b,
+        bucket_generation: BucketGeneration::new(5).unwrap(),
+        pipeline_generation: PipelineGeneration::new(2).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: BucketEncryptionProfileId::from_bytes([0x0E; 16]).unwrap(),
+            mode: EncryptionSummary::None,
+            security_domain: SecurityDomainId::from_bytes([0x0C; 16]).unwrap(),
+        },
+    };
+    put(
+        m,
+        owner,
+        BucketRecordKey { bucket: b }.encode_in(owner).unwrap(),
+        &BucketRecord {
+            bucket_id: b.as_bytes().to_vec(),
+            name: name.to_vec(),
+            owner_principal: vec![0x0F; 16],
+            created_at_ns: 1,
+            versioning: Versioning::Enabled as i32,
+            encryption_profile: vec![0x0E; 16],
+            pipeline_generation: 2,
+            bucket_policy_generation: 9,
+            state: BucketState::Active as i32,
+            context: context.to_cbe_vec(),
+            provider_attachment: Vec::new(),
+            folders_ever: false,
+        },
+    );
+}
+
+/// A well-formed DerivedArtifact body naming `artifact` and `srcs` (sorted, as the row's check requires).
+fn lineage_row(artifact: [u8; 16], srcs: &[Src]) -> DerivedArtifact {
+    use nv_stx_metadata::records::derived_artifact::{DependencyPolicy, SourceDependency};
+    let mut sources: Vec<SourceDependency> = srcs
+        .iter()
+        .map(|s| SourceDependency {
+            bucket_id: s.bucket.as_bytes().to_vec(),
+            key: s.key.to_vec(),
+            generation: s.generation.as_bytes().to_vec(),
+        })
+        .collect();
+    sources.sort_by(|x, y| {
+        (&x.bucket_id, &x.key, &x.generation).cmp(&(&y.bucket_id, &y.key, &y.generation))
+    });
+    DerivedArtifact {
+        artifact_id: artifact.to_vec(),
+        sources,
+        binding_id: vec![0x43; 16],
+        binding_generation: 1,
+        release_digest: vec![0x5E; 32],
+        config_digest: vec![0; 32],
+        hop_count: 1,
+        policy: DependencyPolicy::Dependent.code(),
+    }
+}
+
+/// The derived object at [`KEY`] (generation 0x77, field 24 = [`ARTIFACT`]), its lineage row `row` (stored under
+/// [`ARTIFACT`]'s key; `None`: no row), the sources `srcs` and both buckets' records in namespace A.
+fn derived_store(row: Option<DerivedArtifact>, srcs: &[Src]) -> MemPolicyStore {
+    let mut o = object(a());
+    o.lineage = ARTIFACT.to_vec();
+    let mut m = store_with(&[o]);
+    put_bucket_record(&mut m, &a(), bucket(), b"bed-goal1");
+    put_bucket_record(
+        &mut m,
+        &a(),
+        BucketId::from_bytes(SRC_BUCKET).unwrap(),
+        b"raw-photos",
+    );
+    if let Some(row) = row {
+        put(
+            &mut m,
+            &a(),
+            DerivedArtifactKey {
+                bucket: bucket(),
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                generation: gen_(0x77),
+                artifact: DerivedArtifactId::from_bytes(ARTIFACT).unwrap(),
+            }
+            .encode_in(&a())
+            .unwrap(),
+            &row,
+        );
+    }
+    for s in srcs {
+        let key = ObjectKey::from_wire_bytes(s.key).unwrap();
+        let o = &s.owner;
+        let head_current = if s.current { s.generation } else { gen_(0x83) };
+        put(
+            &mut m,
+            o,
+            ObjectHeadKey {
+                bucket: s.bucket,
+                key: key.clone(),
+            }
+            .encode_in(o)
+            .unwrap(),
+            &ObjectHead {
+                current: head_current.as_bytes().to_vec(),
+                current_kind: EntryKind::Object as i32,
+                last_version_seq: 3,
+                summary: Some(nv_stx_metadata::records::publication::HeadSummary {
+                    logical_length: 5,
+                    etag: vec![],
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                    tso_ordered: false,
+                }),
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                payload_inline: true,
+                ..Default::default()
+            },
+        );
+        if s.stored {
+            put(
+                &mut m,
+                o,
+                ObjectVersionKey {
+                    bucket: s.bucket,
+                    key: key.clone(),
+                    generation: s.generation,
+                }
+                .encode_in(o)
+                .unwrap(),
+                &ObjectVersion {
+                    generation: s.generation.as_bytes().to_vec(),
+                    version_seq: 2,
+                    public_version: s.public_kind as i32,
+                    kind: EntryKind::Object as i32,
+                    commit_id: vec![0x98; 16],
+                    committed_at_ns: 1_762_000_000_123_456_789,
+                    logical_length: 5,
+                    etag: b"\"s1\"".to_vec(),
+                    representation: Some(Representation {
+                        encryption_profile: vec![0x36; 16],
+                        pipeline_digest_alg: 1,
+                        pipeline_digest: vec![0x37; 32],
+                        record_format_version: 1,
+                    }),
+                    policy_generation: 4,
+                    placement_generation: 9,
+                    owner_principal: vec![6; 16],
+                    payload_sha256: sha(b"hello").to_vec(),
+                    inline_payload: b"hello".to_vec(),
+                    lineage_ref: s.lineage.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(release_state) = s.release_state {
+            put(
+                &mut m,
+                o,
+                VersionReleaseRowKey {
+                    bucket: s.bucket,
+                    key,
+                    generation: s.generation,
+                }
+                .encode_in(o)
+                .unwrap(),
+                &VersionReleaseRow {
+                    release_state,
+                    required_receipts: vec![],
+                    binding_set_generation: 1,
+                    changed_at_ns: 1,
+                },
+            );
+        }
+    }
+    m
+}
+
+/// The lb's request for the derived object: lineage-aware, `selector`.
+fn aware(selector: PublicVersionSelector) -> ResolveRead {
+    let mut r = req();
+    r.version = selector;
+    r.lineage_aware = true;
+    r
+}
+
+/// S3.5 slice 3b-i, ALLOW (security-relevant, SEAM-16 INV-EXT-27): a derived version whose row names its artifact and
+/// whose two sources exist and are Released is planned with both sources, in the row's order, each with its bucket's
+/// name from namespace A's records. The source that is its key's current version carries no version ID (the lb reads it
+/// as `s3:GetObject`); the noncurrent one carries its SEAM-02 public version ID, the Versioned token of its generation
+/// (`s3:GetObjectVersion`), never the generation's own form. The current and a named selector plan alike; an unaware
+/// caller is still refused (3a). PRESERVE: an ordinary version's plan has no source.
+#[test]
+fn s35_allow_a_derived_versions_plan_carries_its_released_sources() {
+    let fx = fixture();
+    let srcs = sources();
+    for selector in [
+        PublicVersionSelector::Current,
+        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+    ] {
+        let ad = adapter(
+            &fx,
+            derived_store(Some(lineage_row(ARTIFACT, &srcs)), &srcs),
+        );
+        let p = ask(&ad, &lb(), &aware(selector)).expect("ALLOW");
+        assert_eq!(p.lineage_ref.map(|l| *l.as_bytes()), Some(ARTIFACT));
+        assert_eq!(
+            p.lineage_sources,
+            vec![
+                LineageSource {
+                    bucket: bucket(),
+                    bucket_name: b"bed-goal1".to_vec(),
+                    key: b"src/a.jpg".to_vec(),
+                    version_id: None,
+                },
+                LineageSource {
+                    bucket: BucketId::from_bytes(SRC_BUCKET).unwrap(),
+                    bucket_name: b"raw-photos".to_vec(),
+                    key: b"raw/b.tif".to_vec(),
+                    version_id: Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x82)))),
+                },
+            ],
+            "{selector:?}"
+        );
+        let mut unaware = aware(selector);
+        unaware.lineage_aware = false;
+        assert_eq!(
+            ask(&ad, &lb(), &unaware).map(|p| p.generation),
+            Err(nv_stx_errors::ext::EXT_LINEAGE_DENIED),
+            "DENY the unaware caller still: {selector:?}"
+        );
+    }
+    // a noncurrent null version is named `null`
+    let mut srcs = sources();
+    srcs[1].public_kind = PublicVersionKind::Null;
+    let ad = adapter(
+        &fx,
+        derived_store(Some(lineage_row(ARTIFACT, &srcs)), &srcs),
+    );
+    let p = ask(&ad, &lb(), &aware(PublicVersionSelector::Current)).unwrap();
+    assert_eq!(p.lineage_sources[1].version_id, Some(PublicVersionId::Null));
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let p = ask(&ad, &lb(), &aware(PublicVersionSelector::Current)).unwrap();
+    assert!(p.lineage_sources.is_empty(), "PRESERVE an ordinary version");
+}
+
+/// S3.5 slice 3b-i, DENY (security-relevant, SEAM-16 INV-EXT-27/28): each failure of the lineage in the plan's snapshot
+/// plans the derived version with `lineage_ref` and no source, which the lb refuses on every read (403
+/// `EXT_LINEAGE_DENIED`) while its DELETE keeps the plan: no row; a row naming another artifact; a source whose version
+/// does not exist; a source that exists only in another namespace (the row names none, so it is read in this one only);
+/// a source not Released (Pending, Denied, and no release row); a source that is itself derived. Paired with the ALLOW
+/// above on the same fixture.
+#[test]
+fn s35_deny_a_derived_version_whose_lineage_fails_is_planned_with_no_source() {
+    let fx = fixture();
+    let check = |what: &str, row: Option<DerivedArtifact>, srcs: Vec<Src>| {
+        let ad = adapter(&fx, derived_store(row, &srcs));
+        for selector in [
+            PublicVersionSelector::Current,
+            PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+        ] {
+            let p = ask(&ad, &lb(), &aware(selector)).expect("the plan, for a DELETE");
+            assert_eq!(
+                (
+                    p.lineage_ref.map(|l| *l.as_bytes()),
+                    p.lineage_sources.len()
+                ),
+                (Some(ARTIFACT), 0),
+                "DENY {what}: {selector:?}"
+            );
+        }
+    };
+    let ok = sources();
+    check("no row", None, ok.clone());
+    check(
+        "a row naming another artifact",
+        Some(lineage_row([0x48; 16], &ok)),
+        ok.clone(),
+    );
+    let mut missing = sources();
+    missing[1].stored = false;
+    check(
+        "a source that does not exist",
+        Some(lineage_row(ARTIFACT, &ok)),
+        missing,
+    );
+    let mut foreign = sources();
+    foreign[1].owner = b();
+    check(
+        "a source in another namespace",
+        Some(lineage_row(ARTIFACT, &ok)),
+        foreign,
+    );
+    for (what, state) in [
+        ("a Pending source", Some(2)),
+        ("a Denied source", Some(3)),
+        ("a source with no release row", None),
+    ] {
+        let mut s = sources();
+        s[0].release_state = state;
+        check(what, Some(lineage_row(ARTIFACT, &s)), s);
+    }
+    let mut derived = sources();
+    derived[0].lineage = vec![0x52; 16];
+    check(
+        "a source that is itself derived",
+        Some(lineage_row(ARTIFACT, &derived)),
+        derived,
+    );
+}
+
 /// S4.6: ALLOW, the version's ObjectTags `0x15` row comes back as `LbReadPlan` field 16, in stored order, and an
 /// untagged version answers none. DENY: a row whose body names another version (another generation) under this
 /// version's key is refused malformed, never answered as this version's tags.
@@ -2485,4 +2851,58 @@ fn a_null_selector_on_a_legacy_head_resolves_only_on_a_never_versioned_bucket() 
         ask(&ad, &lb(), &moved),
         Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED)
     );
+}
+
+/// S3.5 slice 3b-i (SEAM-03 owner's condition 2(iii)): the "planned with no source" warning is rate-limited per reason.
+/// A burst of 1,000 occurrences of one reason within the window emits one line (suppressed 0); another reason in the
+/// same burst has its own line; after the window the reason's next line carries the 1,000 it suppressed (the burst's
+/// 999 and one more late in the window), and the count starts again.
+#[test]
+fn s35_a_burst_of_one_lineage_reason_warns_once_per_second_with_its_suppressed_count() {
+    use std::time::{Duration, Instant};
+    let w = super::LineageWarn::new();
+    let t0 = Instant::now();
+    let emitted = (0..1_000u64)
+        .filter_map(|i| w.note("no lineage row", t0 + Duration::from_micros(i)))
+        .collect::<Vec<_>>();
+    assert_eq!(emitted, vec![0], "one line for the burst");
+    assert_eq!(
+        w.note(
+            "a lineage source is not Released",
+            t0 + Duration::from_millis(1)
+        ),
+        Some(0),
+        "another reason has its own line"
+    );
+    assert_eq!(
+        w.note("no lineage row", t0 + Duration::from_millis(999)),
+        None,
+        "still within the window"
+    );
+    assert_eq!(
+        w.note("no lineage row", t0 + super::LineageWarn::EVERY),
+        Some(1_000),
+        "the next line carries what was suppressed"
+    );
+    assert_eq!(
+        w.note("no lineage row", t0 + super::LineageWarn::EVERY * 2),
+        Some(0),
+        "and the count starts again"
+    );
+}
+
+/// S3.5 slice 3b-i (SEAM-03 owner's condition 3): an encoded plan at the META-1 carriage bound is answered whole; one
+/// byte past it is refused `MD_BOUND_EXCEEDED` (a typed `limit_exceeded`), never truncated.
+#[test]
+fn s35_a_plan_encoded_past_the_meta_1_bound_is_refused_never_truncated() {
+    use nv_stx_metadata::lb_adapter::LB_READ_PLAN_ENCODED_MAX;
+    let at = vec![0x5A; LB_READ_PLAN_ENCODED_MAX];
+    assert_eq!(
+        super::bounded_plan(at.clone()).unwrap(),
+        at,
+        "ALLOW at the bound, whole"
+    );
+    let e = super::bounded_plan(vec![0x5A; LB_READ_PLAN_ENCODED_MAX + 1]).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_BOUND_EXCEEDED);
+    assert_eq!(e.kind(), nv_stx_errors::ErrorKind::LimitExceeded);
 }
