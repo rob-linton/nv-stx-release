@@ -177,6 +177,117 @@ fn fail_closed_without_a_stand_in_a_tenant_mirror_or_an_admitted_provider() {
     assert_eq!(e.code(), md::MD_QUORUM_UNAVAILABLE);
 }
 
+fn policy_ask(who: u8, policy: u8) -> PolicyAsk {
+    PolicyAsk {
+        scope: ns_a(),
+        principal: principal(who),
+        principal_state_generation: PSG,
+        policy: crate::test_doubles::backup_read::policy_id(policy),
+    }
+}
+
+fn get_policy(m: &MemPolicyStore, a: &PolicyAsk) -> Result<Option<PolicyView>, MdError> {
+    let fx = fixture(None, true);
+    run(read_backup_policy(m, &&fx, a))
+}
+
+/// S4.18 B3a (nv-stx's verify-ids ruling, condition 2). ALLOW: the tenant's root gets its own policy's Destination and
+/// repository.
+#[test]
+fn allow_the_root_gets_its_own_policys_destination_and_repository() {
+    let v = get_policy(&world(), &policy_ask(OWNER, POLICY))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.dest_id, DEST);
+    assert_eq!(v.repository, repository());
+    assert_eq!(v.destination.dest_id, DEST.to_vec());
+    assert_eq!(v.destination.backup_profile, vec![1]);
+}
+
+/// S4.18 B3a (condition 2). DENY, each the one concealed `None`: a policy ID of namespace B asked in A (B holds
+/// `0xB3` only), an unknown policy ID, a member that is not the root, a stale session generation, a policy whose
+/// Destination is missing or another provider's.
+#[test]
+fn deny_another_namespaces_policy_a_missing_one_and_a_non_owner_are_concealed() {
+    let mut m = world();
+    crate::test_doubles::backup_read::put_policy(
+        &mut m,
+        &crate::test_doubles::backup_read::ns_b(),
+        0xB3,
+        DEST_B,
+        0xB2,
+    );
+    assert!(get_policy(&m, &policy_ask(OWNER, 0xB3)).unwrap().is_none());
+    assert!(get_policy(&m, &policy_ask(OWNER, 0xB4)).unwrap().is_none());
+    assert!(
+        get_policy(&m, &policy_ask(OTHER, POLICY))
+            .unwrap()
+            .is_none()
+    );
+    let stale = PolicyAsk {
+        principal_state_generation: PSG + 1,
+        ..policy_ask(OWNER, POLICY)
+    };
+    assert!(get_policy(&m, &stale).unwrap().is_none());
+    let mut d = destination(DEST, vec![1]);
+    d.owner_provider = "cp-006".into();
+    let k = destination_key(&ns_a(), DEST);
+    m.insert(
+        k.clone(),
+        crate::record_value::encode_owned(&ns_a(), &k, &d).unwrap(),
+    );
+    assert!(
+        get_policy(&m, &policy_ask(OWNER, POLICY))
+            .unwrap()
+            .is_none()
+    );
+    m.remove(&k);
+    assert!(
+        get_policy(&m, &policy_ask(OWNER, POLICY))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// S4.18 B3a (condition 2, R3). FAIL CLOSED: no namespace stand-in is `AUZ_DEPENDENCY_UNAVAILABLE`, quorum loss
+/// `MD_QUORUM_UNAVAILABLE`; never a concealed `None`.
+#[test]
+fn the_policy_get_fails_closed_without_a_stand_in_or_quorum() {
+    let c = PolicyAsk {
+        scope: NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x24; 16]).unwrap(),
+            ..ns_a()
+        },
+        ..policy_ask(OWNER, POLICY)
+    };
+    let e = get_policy(&world(), &c).unwrap_err();
+    assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    let mut m = world();
+    m.set_down(true);
+    let e = get_policy(&m, &policy_ask(OWNER, POLICY)).unwrap_err();
+    assert_eq!(e.code(), md::MD_QUORUM_UNAVAILABLE);
+}
+
+/// S4.18 B3a (nv-stx's verify-ids ruling, condition 4: the race). The get names the policy's Destination and
+/// repository; the policy is then deleted; a repository read echoing those IDs is refused (the concealed `None`),
+/// because the read re-checks a live policy of the namespace at its own snapshot and never trusts the echoed IDs.
+#[test]
+fn deny_a_policy_deleted_after_the_get_refuses_the_read() {
+    let mut m = world();
+    let got = get_policy(&m, &policy_ask(OWNER, POLICY)).unwrap().unwrap();
+    let echoed = BackupReadAsk {
+        dest_id: got.dest_id,
+        repository: got.repository,
+        ..ask(OWNER)
+    };
+    assert!(read(&m, None, true, &echoed).unwrap().is_some());
+    m.remove(&crate::test_doubles::backup_read::policy_key(
+        &ns_a(),
+        POLICY,
+    ));
+    assert!(read(&m, None, true, &echoed).unwrap().is_none());
+}
+
 #[test]
 fn a_bucket_the_root_does_not_own_is_an_owner_only_deny() {
     let mut m = world();

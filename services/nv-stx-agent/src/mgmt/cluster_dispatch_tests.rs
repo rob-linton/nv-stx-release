@@ -705,16 +705,17 @@ fn with_input<T>(row: &'static RouteSpec, f: impl FnOnce(&RouteInput<'_>) -> T) 
     }
 }
 
-/// S4.18 B3a (plan item 2): `0x0102` is listed only on CP-005's session (role `backup`) inside a
-/// `namespaces.backup_policies.verify` dispatch, the registry row's own operation. DENY: the verify operation on another
-/// role, the retired draft name `namespaces.backups.verify`, and every other backup operation.
+/// S4.18 B3a (plan item 2; nv-stx's verify-ids ruling, condition 3): `0x0102` is listed only on CP-005's session (role
+/// `backup`) inside a `namespaces.backup_policies.verify` dispatch, the registry row's own operation, beside `0x0101`
+/// for the policy read. DENY: the verify operation on another role, the retired draft name `namespaces.backups.verify`,
+/// and every other backup operation list `0x0101` only.
 #[test]
 fn s418_b3a_repository_get_is_listed_only_inside_cp005s_verify() {
     use nv_stx_mgmt_api::dispatch::{METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET};
     let verify = verify_row();
     assert_eq!(
         host_methods_for(ProviderRole::Backup, verify.operation.0),
-        &[METHOD_REPOSITORY_GET]
+        &[METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET]
     );
     for (role, op) in [
         (
@@ -1007,4 +1008,81 @@ fn s418_b3a_a_restricted_session_dispatches_nothing() {
     let (d, h) = mk();
     assert!(with_input(verify, |i| d.run(&session(), i, &rid())).is_ok());
     assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// CP-005's nested `metadata.dispatch` of `op` for `outer`: the open dispatch's caller fields and chain.
+fn metadata_of(outer: &DispatchRequest, op: &str) -> DispatchRequest {
+    let policy = nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+        .unwrap()
+        .to_text();
+    DispatchRequest {
+        operation: op.into(),
+        body: format!(r#"{{"policy_id":"{policy}"}}"#).into_bytes(),
+        ..repository_get_of(outer, "")
+    }
+}
+
+/// S4.18 B3a (nv-stx's CP-005 verify-ids ruling, condition 3). ALLOW: inside CP-005's verify a nested `0x0101`
+/// `metadata.backup_policy.get` with the open dispatch's caller is relayed byte for byte under origin
+/// `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): any other `0x0101` operation inside the verify
+/// (the policy create, the profile update, an unknown one), and the policy get outside a verify (under the create).
+#[test]
+fn s418_b3a_inside_verify_the_only_metadata_operation_is_the_policy_get() {
+    let verify = verify_row();
+    let outer = outer_for(verify);
+    let get = metadata_of(&outer, dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (r, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_METADATA_DISPATCH,
+        get.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(bytes, &get.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0101);
+    assert_eq!(origin.provider, "cp-005");
+    drop(f);
+    for op in [
+        "metadata.backup_policy.create",
+        "metadata.namespace_security_profile.update",
+        "metadata.backup_policy.list",
+    ] {
+        let (_, h, s) = run_nested(
+            verify,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer, op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{op}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+    // the policy get outside a verify
+    let create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    let under_create = metadata_of(&outer_for(create), dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (_, h, s) = run_nested(
+        create,
+        dispatch::METHOD_METADATA_DISPATCH,
+        under_create.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
 }

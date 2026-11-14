@@ -21,6 +21,10 @@
 //!    R4 guard set `NsPolicy{0}`, `PrincipalMirror(p)`, `TenantMirror`, `BucketPolicy(b)`. A missing tenant mirror or
 //!    an evaluator that is not admitted or gives no decision is `AUZ_DEPENDENCY_UNAVAILABLE`; the decision itself,
 //!    deny included, is the caller's to accept (the kernel's `accept_owner_read_decision`).
+//!
+//! [`read_backup_policy`] is storage's `metadata.backup_policy.get` (nv-stx's CP-005 verify-ids ruling (A)): the same
+//! port, owner check and Destination rule over one policy row, read-only. Step 3 above runs again at every read, so a
+//! policy deleted after the get is refused at the read (ruling condition 4).
 
 use core::num::NonZeroU64;
 use core::str::FromStr as _;
@@ -32,8 +36,8 @@ use nv_stx_auth::decision::{
 };
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::{
-    BucketNameKey, DestinationKey, FAMILY_BACKUP_RECORD, FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD,
-    MdError, NamespaceKey as _,
+    BackupPolicyKey, BucketNameKey, DestinationKey, FAMILY_BACKUP_RECORD, FAMILY_PRINCIPAL,
+    FAMILY_TENANT_RECORD, MdError, NamespaceKey as _,
 };
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
@@ -42,7 +46,7 @@ use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecor
 use nv_stx_metadata::records::destination::{Destination, OWNER_PROVIDER, PURPOSE_E11_BACKUP};
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::context::BucketContext;
-use nv_stx_types::id::{PrincipalId, RepositoryId};
+use nv_stx_types::id::{BackupPolicyId, PrincipalId, RepositoryId};
 use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::principal::PrincipalHome;
 use nv_stx_types::{Cbe as _, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
@@ -109,15 +113,20 @@ fn record_fault(e: &MdError) -> bool {
     .contains(&e.code())
 }
 
-/// Step 4: whether `ask.principal` is the tenant's Active root, Active at the verified state generation and homed in
-/// the tenant, read in this snapshot.
-async fn is_owner<P: PolicySnapshot>(snap: &mut P, ask: &BackupReadAsk) -> Result<bool, MdError> {
-    let tenant = ask.scope.tenant;
+/// Step 4: whether `principal` is the tenant's Active root, Active at the verified state generation
+/// `principal_state_generation` and homed in the tenant of `scope`, read in this snapshot.
+async fn is_owner<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    principal: PrincipalId,
+    principal_state_generation: u64,
+) -> Result<bool, MdError> {
+    let tenant = scope.tenant;
     let admin = AdminScope::Tenant(*tenant.as_bytes());
     // SEAM-03 INV-MD-02: the tenant comes from the pinned chain, never the request body; two exact keys only
     let tenant_key = KeyBuf::administrative(admin, FAMILY_TENANT_RECORD)?.finish()?;
     let mut principal_key = KeyBuf::administrative(admin, FAMILY_PRINCIPAL)?;
-    principal_key.id(ask.principal.as_bytes())?;
+    principal_key.id(principal.as_bytes())?;
     let principal_key = principal_key.finish()?;
     let t = match read_record::<TenantRecord, _>(snap, tenant_key).await {
         Ok(t) => t,
@@ -129,14 +138,14 @@ async fn is_owner<P: PolicySnapshot>(snap: &mut P, ask: &BackupReadAsk) -> Resul
         Err(e) if record_fault(&e) => return Ok(false),
         Err(e) => return Err(e),
     };
-    let actor = ask.principal.as_bytes().as_slice();
+    let actor = principal.as_bytes().as_slice();
     // SEAM-14 INV-AUZ-62 OD-AUZ-30: the #2308 owner check, read-only: the Active tenant's root, Active at the
     // generation its session was verified at, homed in that tenant; nothing else
     Ok(matches!((&t, &p), (Some(t), Some(p))
         if t.state == TENANT_ACTIVE
             && t.root_principal.as_slice() == actor
             && p.state == PRINCIPAL_ACTIVE
-            && p.state_generation == ask.principal_state_generation
+            && p.state_generation == principal_state_generation
             && p.principal_id.as_slice() == actor
             && p.home_tenant_id.as_slice() == tenant.as_bytes().as_slice()))
 }
@@ -225,7 +234,14 @@ where
     if !policy_names(&mut snap, ask).await? {
         return Ok(None);
     }
-    if !is_owner(&mut snap, ask).await? {
+    if !is_owner(
+        &mut snap,
+        scope,
+        ask.principal,
+        ask.principal_state_generation,
+    )
+    .await?
+    {
         tracing::info!(
             "md.broker: backup read: the caller is not this tenant's active root; concealed"
         );
@@ -325,6 +341,104 @@ where
         key,
         guards,
         decision,
+    }))
+}
+
+/// What one `metadata.backup_policy.get` names (S4.18 B3a, nv-stx's verify-ids ruling (A)): the pinned namespace, the
+/// verified owner and the session's state generation, and the policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyAsk {
+    /// The verify dispatch's pinned `[tenant, namespace]`.
+    pub scope: NamespaceScope,
+    /// The dispatch's verified principal (SEAM-17 field 4).
+    pub principal: PrincipalId,
+    /// The Principal `0x04` state generation its session was verified at (SEAM-17 field 14; never 0).
+    pub principal_state_generation: u64,
+    /// The BackupPolicy `0xB0` kind `0x01` row's ID.
+    pub policy: BackupPolicyId,
+}
+
+/// The policy's IDs and its Destination row, as one snapshot read them. The caller renders only the Destination's
+/// public profile (it decodes the SEAM-24 profile bytes, which MD never parses).
+#[derive(Clone, Debug)]
+pub struct PolicyView {
+    /// The Destination `0x0E` row the policy names.
+    pub dest_id: [u8; 16],
+    /// The policy's one repository.
+    pub repository: RepositoryId,
+    /// The Destination row (cp-005's, E-11, of this namespace).
+    pub destination: Destination,
+}
+
+/// Reads the policy `ask.policy` of `ask.scope` for its owner in **one** snapshot (S4.18 B3a, nv-stx's verify-ids
+/// ruling (A) conditions 1 and 2), read-only: the namespace stand-in (none: `AUZ_DEPENDENCY_UNAVAILABLE`, D2); the
+/// #2308 owner check ([`is_owner`]); the BackupPolicy row under the scope's own key (another namespace's policy is not
+/// under it); the Destination it names, cp-005's E-11 row of this namespace. `Ok(None)` is the one concealed answer for
+/// every refusal: a missing policy, another namespace's, a non-owner, a stale session generation, a Destination missing
+/// or held by anyone else.
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a row that does not decode; the
+/// store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss).
+pub async fn read_backup_policy<S, G>(
+    store: &S,
+    stand_ins: &G,
+    ask: &PolicyAsk,
+) -> Result<Option<PolicyView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let scope = &ask.scope;
+    // SEAM-03 OD-MD-36 (D2): without the namespace's stand-in nothing is read; never a default view
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: backup policy get: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-14 INV-AUZ-62: the owner check first, so a non-owner reads no row of the namespace (nv-stx3: concealed)
+    if !is_owner(
+        &mut snap,
+        scope,
+        ask.principal,
+        ask.principal_state_generation,
+    )
+    .await?
+    {
+        tracing::info!(
+            "md.broker: backup policy get: the caller is not this tenant's active root; concealed"
+        );
+        return Ok(None);
+    }
+    // SEAM-03 INV-MD-05: another namespace's policy is not under this key; the same answer as none
+    let key = BackupPolicyKey { policy: ask.policy }.encode_in(scope)?;
+    let Some(policy) = read_record::<BackupPolicy, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    let (Ok(dest_id), Ok(repository)) = (
+        <[u8; 16]>::try_from(policy.dest_id.as_slice()),
+        <[u8; 16]>::try_from(policy.repository_id.as_slice()),
+    ) else {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    };
+    let repository =
+        RepositoryId::from_bytes(repository).map_err(|_| code(md::MD_VALUE_MALFORMED))?;
+    let dest_key = DestinationKey { dest_id }.encode_in(scope)?;
+    let Some(destination) = read_record::<Destination, _>(&mut snap, dest_key).await? else {
+        return Ok(None);
+    };
+    // SEAM-24 §3.9: the cp-005 provider's E-11 grant only
+    if destination.owner_kind != OWNER_PROVIDER
+        || destination.owner_provider != BACKUP_PROVIDER
+        || destination.purpose != PURPOSE_E11_BACKUP
+        || destination.dest_id.as_slice() != dest_id.as_slice()
+    {
+        return Ok(None);
+    }
+    Ok(Some(PolicyView {
+        dest_id,
+        repository,
+        destination,
     }))
 }
 

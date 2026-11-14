@@ -21,7 +21,9 @@
 //! - **Non-mutating rows** (S4.18 B3a, the verify row: idempotency `not_applicable`). No field 9 is filled (no key is
 //!   read or bound), the inner hop carries none either, the 2xx needs no `audit_ref`, and an unanswered dispatch is
 //!   `EXT_PROVIDER_UNAVAILABLE` (nothing to reconcile). A path parameter outside the chain (`policy_id`) rides as field
-//!   6. A restricted session dispatches nothing (`AUZ_DENIED`; SEAM-14 §3.8 check 6).
+//!   6. A restricted session dispatches nothing (`AUZ_DENIED`; SEAM-14 §3.8 check 6). Inside the verify, CP-005's scope
+//!   is exactly `0x0101` `metadata.backup_policy.get` and `0x0102` `repository.get`; another `0x0101` operation there,
+//!   or that read outside a verify, is a violation and nothing is relayed (nv-stx's verify-ids ruling, condition 3).
 //! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag, and a mutation's must carry an
 //!   `audit_ref` (SEAM-17 INV-MGT-12): a 2xx without one is `ERR_OUTCOME_UNKNOWN`. Any other status is the handler's problem
 //!   document as it is. A dispatch that never left is 503 `EXT_PROVIDER_UNAVAILABLE`; one whose effect is unknown is
@@ -97,16 +99,28 @@ pub(crate) trait RouteHandler: Send + Sync {
     ) -> Result<DispatchResponse, RouteFailure>;
 }
 
-/// The host methods one routed `DISPATCH` lists (S4.18 B3a): `0x0102` `repository.get` only on CP-005's session
-/// (role `backup`) and only inside a `namespaces.backup_policies.verify` dispatch; `0x0101` `metadata.dispatch` for
-/// every other dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
+/// The host methods one routed `DISPATCH` lists (S4.18 B3a): on CP-005's session (role `backup`) inside a
+/// `namespaces.backup_policies.verify` dispatch, `0x0101` `metadata.dispatch` for the one operation
+/// [`verify_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition 3);
+/// `0x0101` alone for every other dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing
+/// is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
     // SEAM-16 INV-EXT-80 (the B3a plan item 2): the repository read exists only for CP-005's open verify
     if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
-        &[dispatch::METHOD_REPOSITORY_GET]
+        &[
+            dispatch::METHOD_METADATA_DISPATCH,
+            dispatch::METHOD_REPOSITORY_GET,
+        ]
     } else {
         &[dispatch::METHOD_METADATA_DISPATCH]
     }
+}
+
+/// Whether a nested `metadata.dispatch` naming `operation` may be relayed (nv-stx's CP-005 verify-ids ruling,
+/// condition 3): inside an open verify only `metadata.backup_policy.get`, and that operation nowhere else; every other
+/// operation outside a verify is the allowlists' to judge, as before.
+pub(crate) fn verify_metadata_op_ok(verify_open: bool, operation: &str) -> bool {
+    (operation == dispatch::OPERATION_BACKUP_POLICY_GET) == verify_open
 }
 
 /// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
@@ -388,6 +402,21 @@ impl ClusterDispatch {
             };
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
+            }
+            // nv-stx's CP-005 verify-ids ruling, condition 3: inside a verify the scope is the one policy read (and
+            // 0x0102); that read exists nowhere else. Anything else broke the method's contract: nothing is relayed
+            if !repository_get {
+                let op_ok = dispatch::decode_request(n.body)
+                    .is_ok_and(|r| verify_metadata_op_ok(verify_open, &r.operation));
+                if !op_ok {
+                    tracing::warn!(
+                        verify_open,
+                        "cluster dispatch: a metadata.dispatch outside the open dispatch's scope; session closed"
+                    );
+                    return NestedAnswer::Violation(
+                        "a metadata.dispatch outside the open dispatch's scope",
+                    );
+                }
             }
             let origin = ProviderOrigin {
                 provider_code: if repository_get {

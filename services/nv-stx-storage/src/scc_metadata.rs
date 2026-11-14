@@ -79,6 +79,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backup_policy::CP_005,
             backup_policy::OP_BACKUP_POLICY_CREATE,
         ),
+        // (S4.18 B3a; nv-stx's verify-ids ruling (A)) the policy's IDs, read-only and owner-checked, relayed by CP-005
+        // only (the agent relays it only inside an open verify)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            policy_get::CP_005,
+            dispatch::OPERATION_BACKUP_POLICY_GET,
+        ),
         // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
         #[cfg(feature = "dev-gate")]
         (
@@ -1246,6 +1253,7 @@ impl MetadataHandler for ProductHandler {
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
+            dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             #[cfg(feature = "dev-gate")]
             dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
@@ -1330,6 +1338,7 @@ fn spawn(handler: ProductHandler) {
 }
 
 pub(crate) mod backup_policy;
+pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod repository_get;
 
