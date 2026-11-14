@@ -933,8 +933,8 @@ K_RECOVERY_JOURNAL_REBUILT, RECOVERY_JOURNAL_REBUILD = 0x00070010, 88  # WP-D1-1
 # KMS 2e (ii-a2): PATCH /v1/namespaces/{namespace_id}/security-profile's T1 record, action 93 (SEAM-17 MGT audit_code)
 K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
-# §3.19), action 94 (the route's SEAM-17 audit_code, provisional: renumbered if another route lands 94 first)
-K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 94
+# §3.19), action 95 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start)
+K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 95
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1531,7 +1531,7 @@ def goldens():
     g["kind-mgt-namespace-security-profile-updated"] = ev
     # S4.18 B4: CP-019 creates a namespace's backup policy and its DevelopmentLoopback Destination for POST
     # /v1/namespaces/{namespace_id}/backup-policies: two T1 records in the create's own transaction, outbox partition 0;
-    # actor the dispatch's principal, target the namespace, action 94, origin http-cluster
+    # actor the dispatch's principal, target the namespace, action 95, origin http-cluster
     policy_id, repository_id = bytes.fromhex("62700000000000000000000000000081"), bytes.fromhex("62720000000000000000000000000081")
     dest_id, egress_grant = bytes.fromhex("64650000000000000000000000000081"), bytes.fromhex("65670000000000000000000000000081")
     for n, kind, resource_kind, rid, member, details in (

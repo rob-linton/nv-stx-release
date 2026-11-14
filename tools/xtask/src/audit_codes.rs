@@ -94,6 +94,7 @@ pub const CODES: &[(u32, &str)] = &[
     (92, "dev.sessions.faults.remove"),
     (93, "namespaces.security_profile.update"),
     (94, "dev.faults.disarm_all_at_start"),
+    (95, "namespaces.backup_policies.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

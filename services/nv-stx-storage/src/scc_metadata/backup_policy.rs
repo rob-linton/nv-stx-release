@@ -45,8 +45,8 @@ pub(crate) const CP_005: &str = nv_stx_cp_019_tikv_metadata::backup_policy::BACK
 
 /// The route's registry operation (SEAM-17 API-B21), recorded in the idempotency record and the audit details.
 const POLICY_OPERATION: &str = "namespaces.backup_policies.create";
-/// The route's registry `audit_code` (PROVISIONAL until the route row lands, B4 step 6).
-const POLICY_ACTION: u32 = 94;
+/// The route's registry `audit_code` (SEAM-17 §3.2 MGT operation codes; xtask audit_codes CODES).
+const POLICY_ACTION: u32 = 95;
 /// The destination kind v1 qualifies.
 const KIND_LOOPBACK: &str = "development_loopback";
 /// The Destination's per-request limits: a single PUT up to the profile's multipart threshold, a read of the same

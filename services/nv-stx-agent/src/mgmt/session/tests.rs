@@ -1032,7 +1032,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
     // before authentication)
-    assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
+    // 2 = S4.18 B4's POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
+    // expectations (1 + 1)
+    assert_eq!(dispatch.len(), 2, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

@@ -466,6 +466,36 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
     }
 }
 
+/// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
+/// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
+/// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.
+#[test]
+fn s418_b4_a_create_row_needs_no_if_match_but_still_a_key() {
+    const CREATE: &str = "/v1/namespaces/ns_01h00000000000000000000035/backup-policies";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", CREATE).unwrap();
+    assert_eq!(row.revision, RevisionRule::None);
+    let body: &[u8] = br#"{"destination":{"kind":"development_loopback","bucket":"bak","prefix":""},"interval_s":300,"verify_every_s":1}"#;
+    let make = |if_match, key| RouteInput {
+        row,
+        path: CREATE,
+        params: &p,
+        if_match,
+        idempotency_key: key,
+        body,
+    };
+    let bare = outer_request(&session(), &make(Ok(None), Ok(Some(KEY))), &rid()).unwrap();
+    assert_eq!(bare.operation, "namespaces.backup_policies.create");
+    assert_eq!(bare.if_match, None);
+    let stray =
+        outer_request(&session(), &make(Ok(Some("\"r7\"")), Ok(Some(KEY))), &rid()).unwrap();
+    assert_eq!(stray.if_match, None);
+    assert_eq!(stray.idempotency, bare.idempotency);
+    assert_eq!(
+        outer_request(&session(), &make(Ok(None), Ok(None)), &rid()).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+}
+
 /// S4.18 B4: the row's role picks the provider. ALLOW: a `backup` row is dispatched with role `backup` and its nested
 /// request is relayed under origin `(0x0101, "cp-005", the session's digest)`; a `product_admin` row keeps `cp-023`.
 /// DENY: a row of a role no hosted provider serves here (`metadata`, `rack_telemetry`) is `ERR_FEATURE_PLANNED`
