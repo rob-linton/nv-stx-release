@@ -817,15 +817,48 @@ padding). The fixed part is 156 bytes:
 Then v1's variable parts in v1's order (`etag`, `key`, `content_type`, `principal`, the metadata entries), then per
 tag `key_len u16` (1..=128), `value_len u16` (0..=256), `key`, `value`, in the PUT's order, then the records.
 
+Versions 3 to 6 (1.0, 15 November 2026: as built on main, `nv_stx_format::object_meta`; each is v2 with the named
+section inserted after `tag_count`, and v2's variable parts follow in v2's order) [PROPOSED]:
+
+**Value layout v3** (q87 MP1, a one-sync UploadPart on one node; XO GO of 10 November 2026). `version` = 3, then the
+part section (26 bytes plus the checksum): `upload_id[16]` (the upload's SEAM-02 canonical bytes, never all zero),
+`part_number u32` (1..=10,000), `checksum_alg u32` (the part's verified checksum algorithm, a SEAM-08 code; 0 = none),
+`checksum_len u16` (0..=64, and 0 when `checksum_alg` is 0), then `checksum`, the value the lb matched, kept for the
+Complete to compare. A v3 value is an UploadPart's: `key` is the upload's key, and the replay commits the part row,
+never a head.
+
+**Value layout v4** (q87 MP2b, a one-sync CompleteMultipartUpload). `version` = 4, then the complete section,
+`upload_id[16]` (never all zero). The record carrying it is the Complete's ASSEMBLY root page (`carrier` = 1): `sha256`
+is that page's SHA-256, `manifest_id` its manifest and `logical_length` the assembled object's length. A v4 value never
+carries a part section.
+
+**Value layout v5** (q79 slice 1, a multi-record one-sync body; ruling of 13 November 2026). `version` = 5 and
+`carrier` = 2: the record carrying the TLV is the body's last data record, and the body is the earlier records'
+payloads, then the carrier's. `record_count` (1..=15) counts the earlier records. After `tag_count` comes one
+`sections` byte: bit 0 means a v3 part section follows (an UploadPart over 4 MiB); every other bit is zero. The record
+list at the end holds, per earlier record in body order, `record_id[16] ‖ locator[80] ‖ sha256[32]`, the last being
+the record's payload digest that the replay checks on read-back. A v5 value never carries a v4 complete section.
+
+**Value layout v6** (q79 C1, a chunked one-sync body of more than 16 records). `version` = 6 and `carrier` = 2, on the
+body's final record. `record_count` (0..=15) counts the final chunk's earlier records (0: the final chunk is the
+carrier alone). After the `sections` byte comes the chain section (164 bytes): `chunks u32` (2..=509, one ASSEMBLY root
+page's entries; the final chunk is chunk `chunks − 1`), the final chunk's kernel-minted `commit_id[16]` and
+`manifest_id[16]` (never all zero), and `prev` (128 bytes, never all zero), the `record_id ‖ locator ‖ sha256` entry of
+chunk `chunks − 2`'s link record; then v5's optional part section. A v6 value lists no segment set: every locator
+names its segment. Every earlier chunk's last record carries a `CHUNK_LINK` TLV (§3.9 `0x000A`) instead, and each link
+record and the v6 carrier set required bit 3 `CHAINED` (§3.10). The replay walks a v6 body backwards one link at a time, checking
+each link's `chunk_index`, until chunk 0.
+
 | Rule | Tag |
 |---|---|
-| The value is at most 7936 bytes (`MAX_OBJECT_META_LEN`: the 8,192-byte header less the 192-byte fixed header, PROFILE_CONTEXT (48) and this TLV's own 8-byte header, rounded down to 8) in both versions | [PROPOSED] |
-| A decoder accepts version 1 (no audit fields, an empty tag set) and version 2; any other version is `PF_FORMAT_UNSUPPORTED` | [PROPOSED]; enforces INV-PF-04 |
+| The value is at most 7936 bytes (`MAX_OBJECT_META_LEN`: the 8,192-byte header less the 192-byte fixed header, PROFILE_CONTEXT (48) and this TLV's own 8-byte header, rounded down to 8) in every version | [PROPOSED] |
+| A decoder accepts version 1 (no audit fields, an empty tag set) and versions 2 to 6; any other version is `PF_FORMAT_UNSUPPORTED`. Versions 1 to 4 decode byte for byte as before v5 existed (`golden_v1_to_v4_values_decode_byte_for_byte`) | [PROPOSED]; enforces INV-PF-04 |
+| `carrier` 0 and 1 are versions 1 to 4 only, and `carrier` 2 is versions 5 and 6 only; anything else, a `sections` bit other than bit 0, a v5 `record_count` of 0, a v6 `chunks` outside 2..=509, or a zero upload, chunk or earlier-record ID is `PF_FORMAT_UNSUPPORTED` | [PROPOSED] (1.0, 15 November 2026: as built); enforces INV-PF-04 |
 | The value decodes whole or not at all: any field out of its bounds (including `tag_count` over 10, a tag `key_len` of 0 or over 128, a `value_len` over 256), an all-zero v2 ID, a short value or bytes left over is `PF_FORMAT_UNSUPPORTED`. A damaged tag section never yields an accepted value with an empty or partial tag set | [PROPOSED]; enforces INV-PF-04 |
 | The codec applies no tag-set dedup or order rule; the lb refuses a duplicate key at admission, and the publication applies SEAM-03's tag-set rule | [PROPOSED] |
-| The writer writes v2 whenever it holds the audit fields; a tag set needs v2. A PUT whose v2 value would exceed the bound takes the two-sync path, with its tags and audit event published in the commit; it is never refused for size | [PROPOSED] |
+| The writer writes v2 whenever it holds the audit fields; a tag set needs v2. A PUT whose v2 value would exceed the bound takes the two-sync path, with its tags and audit event published in the commit; it is never refused for size. (As built, 15 November 2026:) the writer picks v6 for a chain section, else v5 for earlier records, else v4 for a complete section, else v3 for a part section, else v2 or v1; versions 3 to 6 need the v2 audit fields | [PROPOSED] |
 | The one-sync form is written only for an unencrypted bucket (`encryption = none`); the fields it holds are the ones SEAM-03's object version records hold, in the object's own namespace segment (INV-PF-06) | [PROPOSED] |
-| The current writer writes only `carrier` = 1. `carrier` = 0 (a commit record of the retired two-sync arm) still decodes; the replay refuses an unpublished one as the record's own content (`IO_INTEGRITY_FAILURE`), so it is quarantined after three attempts | [PROPOSED] |
+| The current writer writes `carrier` = 1 (versions 1 to 4) and `carrier` = 2 (versions 5 and 6, q79). `carrier` = 0 (a commit record of the retired two-sync arm) still decodes; the replay refuses an unpublished one as the record's own content (`IO_INTEGRITY_FAILURE`), so it is quarantined after three attempts | [PROPOSED] |
 
 **Start replay of carriers** (SEAM-05 owns reconciliation; this records what the PF scan hands it) [PROPOSED]: the
 start's scan lists every committed OBJECT_META carrier. A carrier whose OBJECT_META does not decode stops that start
@@ -999,11 +1032,26 @@ with the manifest and record checks (CONF §5.2 L200; MVP §18 L1325). [ARCH] Ex
 repair bandwidth are qualified, not assumed (CONF §12 L417); this seam fixes no DOCA buffer-size or matrix fact
 (qualify in M0, DOCA 3.5.0098 on the dev card, D26).
 
-[PROPOSED] **Protected group**: one or more *complete* record spans of one namespace and one security domain,
-concatenated, zero-padded to `k × fragment_length`, split into `k` data fragments plus `m` parity fragments. Each
-fragment is persisted as a record of kind 3 in a lane-class-4 segment on a distinct node. Because member records keep
-their own headers and checksums, a reader of one member record fetches only the data fragment(s) covering its span,
-verifies the record framing, and needs no reconstruction when healthy.
+[PROPOSED] **Protected group** (1.0, 15 November 2026: corrected to the code on main, S4.12 slices 1-2, cargo
+feature `ec-provisional`, XO approval of 12 November 2026; `nv-stx-object-io` `pipeline::ec` and `pipeline::put_ec`,
+`nv-stx-format::stripe`): EC codes record *payloads*, not record spans; record framing (prefix, block table, trailer)
+is never coded. A stripe is one whole-object PUT whose body cuts into exactly `k` data records of one namespace and
+one security domain, every one but the last carrying exactly `fragment_length` payload bytes (the stripe's record size
+`rs = ceil(len / k)`, at most the engine's record size) and the last 1..=`fragment_length`. The coder computes `m`
+parity payloads of `fragment_length` bytes over the `k` data payloads, the last one zero-padded to `fragment_length`
+for the computation only; it is written unpadded. Each of the `k + m` fragments is its own ordinary raw data record
+(kind 1, PROFILE_CONTEXT its only TLV, a kind-1 locator) in a lane-class-2 segment, on `k + m` distinct pools, and
+the stripe is acknowledged only when all `k + m` records are durable. The code is systematic, so a healthy GET reads
+the data records exactly as plain records and needs no reconstruction; a GET whose data record is lost or corrupt
+rebuilds it from any `k` of the stripe's fragments. The descriptor's members are the `k` data then `m` parity records
+in fragment order, `group_offset` = `fragment_index × fragment_length`, `span` = the payload length (`fragment_length`
+for every parity member), `fragment_crc32c` over the payload as written, `stripe_data_length` = the object's logical
+length, `group_sha256` = the SHA-256 of the object's body and `stripe_generation` = 1. Not written on main: kind-3
+fragment records, the EC_FRAGMENT TLV, lane-class-4 segments, fragments on distinct nodes, and stripes over encrypted
+security domains; a body this slice does not cover (more or fewer than `k` records, inline, one-sync, a stream lane,
+a multipart part) is written plain. The only coding scheme is `0x8001` (software Cauchy over GF(2^8)/0x11D,
+`coding_matrix_version` 1, OD-PF-14 provisional, generic-host only, replaceable at M2); any other code is
+`PF_FORMAT_UNSUPPORTED`.
 
 EC_FRAGMENT TLV value (56 B): `stripe_id[16] coding_scheme u16 coding_matrix_version u16 k u8 m u8 fragment_index u8
 reserved u8 stripe_data_length u64 fragment_length u64 stripe_generation u64 topology_generation u64`.
@@ -1016,7 +1064,10 @@ namespace_id[16] security_domain_id[16] stripe_generation u64 topology_generatio
 fragment_length u64 member_count u32 reserved u32`, then members `record_id[16] group_offset u64 span u32 reserved u32`,
 then fragments `fragment_index u8 reserved[3] fragment_crc32c u32`, then `group_sha256[32]`, then `crc32c`.
 When the security domain is encrypted, an authentication tag over the descriptor is appended under a key purpose
-defined by SEAM-15 [ARCH] (MVP §10 L639).
+defined by SEAM-15 [ARCH] (MVP §10 L639). As built on main (S4.12): the descriptor is version 1, little-endian,
+`member_count` = `k + m` (at most 255), stored only as the SEAM-03 StripeDescriptor `0x25` value (`schema_id`
+`0x0402`) in the PUT's publication transaction, never as a record, and with no authentication tag (raw domains only)
+[PROPOSED].
 
 [ARCH] For a fresh 4+2 stripe, intended protection is acknowledged only after all six fragments are durable on
 independent nodes and metadata publication succeeds (MVP §11 L770). [ARCH] Replication-to-EC conversion validates new
