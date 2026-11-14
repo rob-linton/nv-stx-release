@@ -788,6 +788,7 @@ pub(crate) async fn product_prestart(
     store: &crate::config::IdentityStore,
     clock: crate::acceptor::Clock,
     lb_account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    time_status: &Arc<crate::time_status::TimeStatus>,
     agent: Option<&Path>,
 ) -> Result<ProductReady, StartError> {
     // WP-D3-17 L2 (step 0): storage's decision from the agent, or the provisioned file in a dev-* domain only
@@ -966,12 +967,14 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 let e = e.with_bench(bench);
+                let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
                     &scc_own,
                     service,
                     e.s1_boot(),
+                    time,
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
@@ -1105,6 +1108,7 @@ async fn start_and_serve(
                 store,
                 crate::product_start::synced_clock,
                 nv_stx_net::proc_ids::read_account_uid,
+                &time_status,
                 Some(&agent),
             )
             .await
@@ -1320,6 +1324,8 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            // S6.29 q121: the PUT size gate (absent: the engine default)
+            .with_direct_min_object_bytes(cfg.direct_min_object_bytes)
             // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
             .with_stripe(cfg.bed_stripe)
             // S5.13 spans v2 follow-up: the span file's rotation size (absent: 2 MiB)
