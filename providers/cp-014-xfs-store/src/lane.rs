@@ -912,7 +912,10 @@ impl Lane {
         let file_len = block_at
             .checked_add(u64::try_from(block.len()).map_err(|_| overflow())?)
             .ok_or_else(overflow)?;
+        // the seal index record is durable before the seal block is written: a crash never leaves a valid seal block
+        // over index bytes that did not reach the medium (no loss window; the block, if present, names a whole index)
         let io = write_all_at(self.seg.as_fd(), &rec, sealed_length)
+            .and_then(|()| fdatasync(&self.seg))
             .and_then(|()| write_all_at(self.seg.as_fd(), &block, block_at))
             .and_then(|()| ftruncate(&self.seg, file_len))
             .and_then(|()| fdatasync(&self.seg));
@@ -1495,6 +1498,10 @@ pub enum SealedTail {
     /// A verified seal (`verify_seal` over the header, the seal block and the seal index record): the log of records
     /// ends at this offset, where the seal index record starts.
     Sealed(u64),
+    /// A seal block whose probe holds over a seal index record that fails its own framing as torn: a seal a crash
+    /// interrupted (defence: the sealer syncs the index before the block). Not sealed, but the log of synced records
+    /// ends at this offset, cleanly: no acknowledged record is lost or withheld.
+    IndexTorn(u64),
     /// A seal block whose probe holds, but whose seal index or cross-checks do not: written so by a sealing writer, so
     /// unsupported, never torn; the segment is reported and left alone (§3.19).
     Unsupported(nv_stx_errors::ErrorCode),
@@ -1557,30 +1564,46 @@ pub fn sealed_tail(
     }
     let mut rec = vec![0u8; usize::try_from(span).map_err(|_| overflow())?];
     read_exact_at(seg, &mut rec, b.seal_index_offset)?;
-    let check = || -> Result<(), NvStxError> {
-        let d = nv_stx_format::record::decode_record_prefix(&rec, reg, DecodeOptions::default())?;
+    // the seal index record's own framing failing as torn (prefix, trailer or payload CRC): the bytes did not all reach
+    // the medium. The block names the end of the synced records, so the log ends there (never a refusal: no
+    // acknowledged record is withheld); the sealer syncs the index before it writes the block, so this is defence only
+    let framing = |e: NvStxError| {
+        let code = e.code();
+        if code == pf::PF_TORN_RECORD || code == pf::PF_CHECKSUM_MISMATCH {
+            SealedTail::IndexTorn(b.seal_index_offset)
+        } else {
+            SealedTail::Unsupported(code)
+        }
+    };
+    let check = || -> Result<(), SealedTail> {
+        let d = nv_stx_format::record::decode_record_prefix(&rec, reg, DecodeOptions::default())
+            .map_err(|e| framing(e.into()))?;
         if d.header.kind != RecordKind::SegmentSealIndex || !h.owns_record(&d.header) {
-            return Err(mismatch("seal index record of another kind or owner"));
+            return Err(unsupported(mismatch(
+                "seal index record of another kind or owner",
+            )));
         }
         let t: &[u8; TRAILER_LEN] = rec
             .get(rec.len().saturating_sub(TRAILER_LEN)..)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(overflow)?;
-        let tr = verify_trailer(&d.header, d.prefix_crc, t)?;
+            .ok_or_else(|| unsupported(overflow()))?;
+        let tr = verify_trailer(&d.header, d.prefix_crc, t).map_err(|e| framing(e.into()))?;
         let end = usize::try_from(d.header.stored_length)
             .ok()
             .and_then(|n| d.prefix_len.checked_add(n))
             .filter(|e| *e <= rec.len().saturating_sub(TRAILER_LEN))
-            .ok_or_else(overflow)?;
-        let payload = rec.get(d.prefix_len..end).ok_or_else(overflow)?;
-        verify_payload(&d, &tr, payload)?;
-        let ix = decode_seal_index(payload, &sha256)?;
-        verify_seal(h, &b, &ix, len)?;
+            .ok_or_else(|| unsupported(overflow()))?;
+        let payload = rec
+            .get(d.prefix_len..end)
+            .ok_or_else(|| unsupported(overflow()))?;
+        verify_payload(&d, &tr, payload).map_err(|e| framing(e.into()))?;
+        let ix = decode_seal_index(payload, &sha256).map_err(|e| unsupported(e.into()))?;
+        verify_seal(h, &b, &ix, len).map_err(|e| unsupported(e.into()))?;
         Ok(())
     };
     Ok(match check() {
         Ok(()) => SealedTail::Sealed(b.seal_index_offset),
-        Err(e) => unsupported(e),
+        Err(t) => t,
     })
 }
 
@@ -1641,7 +1664,7 @@ pub fn scan_segment(
     // leaves the scan not clean, so the segment is never reclaimed (§3.7, §3.19)
     let len = match sealed_tail(seg.as_fd(), &header, len, reg)? {
         SealedTail::Open => len,
-        SealedTail::Sealed(log_end) => log_end,
+        SealedTail::Sealed(log_end) | SealedTail::IndexTorn(log_end) => log_end,
         SealedTail::Unsupported(_) => {
             return Ok(SegmentScan {
                 header,
@@ -1682,6 +1705,11 @@ pub fn scan_segment(
         // SEAM-04 INV-PF-09: this segment's owner and generation, and in a recycled one its binding (INV-PF-18)
         if !header.owns_record(h) {
             clean = header.is_recycled() && !bound_to(&buf, &header.segment_id);
+            break;
+        }
+        // OD-PF-16: this segment's seal index record ends the log (written only after a sync covering every record),
+        // also when a crash left its seal block unwritten or its payload torn
+        if h.kind == RecordKind::SegmentSealIndex {
             break;
         }
         let span = u64::try_from(d.prefix_len)
@@ -1974,7 +2002,7 @@ pub fn scan_segment_for_replay_quarantining(
     // reader cannot accept is reported at the seal block and the segment left alone (§3.7, §3.19 step 3)
     let len = match sealed_tail(seg.as_fd(), &header, len, reg)? {
         SealedTail::Open => len,
-        SealedTail::Sealed(log_end) => log_end,
+        SealedTail::Sealed(log_end) | SealedTail::IndexTorn(log_end) => log_end,
         SealedTail::Unsupported(code) => {
             return Ok(stop(ReplayEnd::Unsupported {
                 offset: len
@@ -2018,7 +2046,7 @@ pub fn scan_segment_for_replay_quarantining(
             break;
         }
         match examined {
-            Examined::ZerosToEof => break,
+            Examined::ZerosToEof | Examined::SealIndex => break,
             Examined::Complete {
                 end: rec_end,
                 record_id,
@@ -2138,6 +2166,9 @@ fn ends_recycled_log(e: &Examined) -> bool {
 enum Examined {
     /// Every byte from here to EOF is zero (the zero-ahead tail): the end of the log.
     ZerosToEof,
+    /// This segment's seal index record (OD-PF-16): the end of the log, whatever follows it (a seal block, or the
+    /// remains of a seal a crash interrupted).
+    SealIndex,
     /// A record verified whole: CRC-valid prefix of this segment's owner, span inside the file, trailer and (for a
     /// carrier) payload. `carrier` is its OBJECT_META carrier, if it is one.
     Complete {
@@ -2237,6 +2268,11 @@ impl Prober<'_> {
                     .filter(|e| *e <= self.len),
                 record_id: Some(h.record_id),
             });
+        }
+        // OD-PF-16: this segment's seal index record (CRC-valid prefix, this owner) ends the log, whole or torn: the
+        // sealer writes it only after a sync covering every record, so nothing after it is a record
+        if h.kind == RecordKind::SegmentSealIndex {
+            return Ok(Examined::SealIndex);
         }
         let Ok(span) = span else {
             return Ok(Examined::Unsupported {
@@ -3350,6 +3386,55 @@ mod tests {
         assert_eq!(e.code(), pf::PF_NO_CAPACITY, "a sealed lane is closed");
         drop(lane);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// OD-PF-16, crash points inside the seal (XO: never a loss window): each state a power cut can leave between the
+    /// seal index record and the seal block, emulated on a sealed lane's file, is read by the replay scan as a clean end
+    /// after the two acknowledged records, never refused, and by the reclaim scan as clean; both records still read.
+    /// 0: the index synced, the block never written (zeros there). 1: the block written over index bytes that never
+    /// reached the medium (defence: the sealer syncs the index first). 2: the block torn half-way.
+    #[cfg(feature = "object-meta")]
+    #[test]
+    fn od_pf_16_a_crash_inside_the_seal_never_refuses_the_segment() {
+        for state in 0..3u8 {
+            let mut f = group_fixture(&format!("seal-crash-{state}"));
+            let small = vec![0x5Au8; 64 << 10];
+            let a = put_durable(&mut f, 0xA1, &small);
+            let b = put_durable(&mut f, 0xA2, &small);
+            let len = f.lane.seal(&RawCodes, [0x5E; 16]).unwrap();
+            let (ix, block_at) = (span_end(&b), len - 4096);
+            match state {
+                0 => za_write_at(&f, &[0u8; 4096], block_at),
+                1 => za_write_at(&f, &vec![0u8; usize::try_from(block_at - ix).unwrap()], ix),
+                _ => za_write_at(&f, &[0xABu8; 2048], block_at + 2048),
+            }
+            let GroupFixture { dir, lane, .. } = f;
+            drop(lane);
+            let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
+            let rep = scan_segment_for_replay(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+            assert_eq!(rep.end, ReplayEnd::Clean, "state {state}");
+            assert_eq!(rep.records, 2, "state {state}");
+            let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+            assert!(scan.clean, "state {state}");
+            assert_eq!(za_ids(&scan), vec![[0xA1; 16], [0xA2; 16]], "state {state}");
+            let reader = SegmentReader::open(root.as_fd(), &ZA_SEG, &za_owner()).unwrap();
+            let mut scratch = ReadScratch::default();
+            for r in [a, b] {
+                let mut out = vec![0u8; small.len()];
+                reader
+                    .read_range(
+                        &r.locator,
+                        &r.record_id,
+                        0,
+                        &mut out,
+                        &RawCodes,
+                        &mut scratch,
+                    )
+                    .unwrap();
+                assert_eq!(out, small, "state {state}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// DENY (SEAM-04 owner's ruling for the reclaim scan, 7 Nov 2026): a torn record (the first bytes of its prefix

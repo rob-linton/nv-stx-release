@@ -3411,8 +3411,8 @@ fn s43_a_full_lane_seals_and_writes_go_on() {
 }
 
 /// OD-PF-16: an idle lane is sealed and the next write opens a fresh segment. ALLOW: with an idle bound of zero the
-/// open lane is sealed (its record still reads back) and the next write lands on a new segment. DENY: a seal whose
-/// index bytes were changed after sealing is not accepted, so the reclaim scan is not clean and never frees it.
+/// open lane is sealed (its record still reads back) and the next write lands on a new segment. DENY: a CRC-valid seal
+/// block naming another segment is not accepted, so the reclaim scan is not clean and never frees it.
 #[test]
 fn s43_an_idle_lane_seals_and_a_damaged_seal_is_never_clean() {
     let pool = pool_with(AllocationState::Active);
@@ -3444,17 +3444,15 @@ fn s43_an_idle_lane_seals_and_a_damaged_seal_is_never_clean() {
         "a sealed segment takes no record"
     );
     assert_eq!(&read_all(&st, &sc, &r1), &p1);
-    // DENY: one byte of the seal index entry array changed (its digest and record CRCs no longer hold)
+    // DENY: a CRC-valid seal block naming another segment (written so by a sealing writer: unsupported, §3.7)
     let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
     let bytes = std::fs::read(&path).unwrap();
-    let b = nv_stx_format::segment::decode_seal_block(&bytes[bytes.len() - 4096..]).unwrap();
-    let ix_at = b.seal_index_offset as usize;
-    let d = decode_record_prefix(&bytes[ix_at..], &RawCodes, DecodeOptions::default()).unwrap();
+    let mut b = nv_stx_format::segment::decode_seal_block(&bytes[bytes.len() - 4096..]).unwrap();
+    b.segment_id = [0xEE; 16];
+    let image = nv_stx_format::segment::encode_seal_block(&b).unwrap();
     let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    // the first entry's record_id: past the 80-byte seal index header
-    let at = (ix_at + d.prefix_len + 80) as u64;
-    f.seek(SeekFrom::Start(at)).unwrap();
-    f.write_all(&[bytes[at as usize] ^ 0xFF]).unwrap();
+    f.seek(SeekFrom::Start(bytes.len() as u64 - 4096)).unwrap();
+    f.write_all(&image).unwrap();
     drop(f);
     let scan = nv_stx_cp_014_xfs_store::lane::scan_segment(
         pool.fd(),
