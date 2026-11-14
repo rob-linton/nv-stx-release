@@ -18,7 +18,7 @@ use nv_stx_format::object_meta::ObjectMetaV1;
 use nv_stx_metadata::authority::{
     MetadataScope, ObjectHeadKey, ObjectVersionKey, OutboxEventDraft, ScopePurpose,
 };
-use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectHead, ObjectVersion};
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::reconcile::MarkerState;
@@ -33,7 +33,7 @@ use super::{BUCKET, gen_id, job_of, live, meta, tid};
 use crate::exec::audit_sealer::run_tests::{Mem, block_on};
 use crate::exec::bench_ack::{Job, object_meta_gate, publish_answered};
 use crate::exec::bench_replay::{
-    EventIds, Head, LeftUnpublished, Quarantine, RecoveryLive, ReplayPort, Replayed,
+    EventIds, GivenUp, Head, LeftUnpublished, Quarantine, RecoveryLive, ReplayPort, Replayed,
     floor_may_advance, replay_namespace_quarantining,
 };
 use crate::exec::node_window::NodeWindows;
@@ -53,6 +53,8 @@ struct Proc<'a> {
     /// The head read answers "no head" (a read that raced a newer publication of another node).
     stale_head: bool,
     left: LeftUnpublished,
+    /// S6.23 (review M4): the process's kept-write registry, where both DELETE arms read their withdraw list.
+    given_up: GivenUp,
 }
 
 impl<'a> Proc<'a> {
@@ -62,6 +64,7 @@ impl<'a> Proc<'a> {
             lock: None,
             stale_head: false,
             left: LeftUnpublished::default(),
+            given_up: GivenUp::default(),
         }
     }
 }
@@ -96,21 +99,38 @@ impl Publish for Proc<'_> {
 
     async fn marker(
         &self,
-        _: &RequestContext,
-        _: &PutRequest,
+        ctx: &RequestContext,
+        put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<MarkerState, NvStxError> {
-        let committed = self
+        // S6.23 (review M4): a DELETE's withdrawal (its `Abandoned` marker row), read as the product reads markers;
+        // the double keeps a committed transaction's own marker in `markers`, read below
+        let product = crate::exec::route_put::MdPublisher(
+            self.mem,
+            None,
+            None,
+            None,
+            None,
+            None,
+            nv_stx_kernel::resources::metering::Metering::Disabled,
+        );
+        if Publish::marker(&product, ctx, put, commit_id).await? == MarkerState::Abandoned {
+            return Ok(MarkerState::Abandoned);
+        }
+        // a transaction's own marker: a publication's `Committed`, or (S6.23 M4) the blind DELETE's withdrawal, which
+        // commits under its first withdrawn commit's `Abandoned` marker
+        let outcome = self
             .mem
             .markers
             .lock()
             .unwrap()
             .iter()
-            .any(|m| m.key().commit() == commit_id);
-        Ok(if committed {
-            MarkerState::Committed
-        } else {
-            MarkerState::Absent
+            .find(|m| m.key().commit() == commit_id)
+            .map(|m| m.body().outcome);
+        Ok(match outcome {
+            None => MarkerState::Absent,
+            Some(o) if o == MarkerOutcome::Abandoned as i32 => MarkerState::Abandoned,
+            Some(_) => MarkerState::Committed,
         })
     }
 }
@@ -150,6 +170,22 @@ impl ReplayPort for Proc<'_> {
 
     fn left_unpublished(&self, bucket: BucketId) {
         self.left.note(bucket);
+    }
+
+    // as `MdReplay` notes them (the replay's quarantine and context-refusal branches, then its writer-lock refusal)
+    fn given_up(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
+    ) {
+        self.given_up.note(bucket, key, commit, generation, upload);
+    }
+
+    fn kept(&self, job: &Job) {
+        self.given_up.note_kept(job);
     }
 
     fn audit_quarantine(&self, _: &RequestContext, _: OutboxEventDraft) -> Result<(), NvStxError> {
@@ -600,4 +636,301 @@ fn s623_a_live_writer_lock_refusal_stays_off_the_floor_and_the_restart_replays_i
         Some((gen_id(1), commit_of(1))),
         "the acked k1 reads back"
     );
+}
+
+/// Harness: BUCKET's record (unversioned, Active), as CreateBucket writes it; the key DELETE refuses without it.
+fn unversioned_bucket(mem: &Mem, ctx: &RequestContext) {
+    use nv_stx_metadata::authority::{
+        BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, TxnOptions, commit_placed,
+    };
+    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    use nv_stx_types::Cbe;
+    let bucket: BucketId = tid(BUCKET);
+    let sc = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    block_on(async {
+        let mut t = mem
+            .begin(&sc, TxnOptions::publication(sc.deadline()))
+            .await
+            .unwrap();
+        t.put(
+            &BucketRecordKey { bucket },
+            &BucketRecord {
+                bucket_id: bucket.as_bytes().to_vec(),
+                name: b"photos".to_vec(),
+                owner_principal: vec![0x50; 16],
+                created_at_ns: 1,
+                versioning: Versioning::Unversioned as i32,
+                encryption_profile: super::bucket_ctx(BUCKET).encryption.id.as_bytes().to_vec(),
+                pipeline_generation: 1,
+                bucket_policy_generation: 1,
+                state: BucketState::Active as i32,
+                context: super::bucket_ctx(BUCKET).to_cbe_vec(),
+                provider_attachment: Vec::new(),
+                folders_ever: false,
+            },
+        )
+        .unwrap();
+        commit_placed(
+            t,
+            MarkerPut::standalone,
+            PublicationMarker {
+                commit_id: vec![0x67; 16],
+                outcome: MarkerOutcome::Committed as i32,
+                bucket_id: bucket.as_bytes().to_vec(),
+                key: Vec::new(),
+                generation: vec![0x67; 16],
+                expires_after_ns: 0,
+            },
+        )
+        .await
+        .unwrap();
+    });
+}
+
+/// X's own DELETE of `key` (the writer lock's holder, on X), through the product arms' commits over the shared store,
+/// each with the withdraw list both arms read (`serve::withdraw_list` over the process's registry): the key DELETE
+/// (`serve::delete_commit`) of the current version `head`, or with no head the blind DELETE's withdrawal
+/// (`serve::withdraw_commit`; nothing listed, no transaction, as `withdraw_only`). On success the list is forgotten, as
+/// both arms do. Answers how many commits the DELETE listed.
+fn x_deletes(
+    mem: &Mem,
+    given_up: &GivenUp,
+    ctx: &RequestContext,
+    key: &[u8],
+    head: Option<InternalGenerationId>,
+) -> usize {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use crate::exec::serve::{delete_commit, withdraw_commit, withdraw_list};
+    use nv_stx_object_io::pipeline::delete::{DeleteRequest, WithdrawRequest, WithdrawalIds};
+    let bucket: BucketId = tid(BUCKET);
+    let key = ObjectKey::from_wire_bytes(key).unwrap();
+    let withdraw = withdraw_list(given_up, bucket, &key);
+    let ids: Vec<WithdrawalIds> = (0..withdraw.len())
+        .map(|i| {
+            let n = 0x80 + u8::try_from(i).unwrap() * 2;
+            WithdrawalIds {
+                audit_event_id: tid(n),
+                outbox_event_id: tid(n + 1),
+                wake: None,
+            }
+        })
+        .collect();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    // the records' time (an all-zero time is refused)
+    let now_ns = 1_762_000_000_000_000_000;
+    match head {
+        Some(generation) => {
+            let reclaim = Reclaimer::new(Duration::from_secs(60), crate::stamp::tests::ANY);
+            delete_commit(
+                mem,
+                rt.handle(),
+                None,
+                &reclaim,
+                &sealer,
+                [0x5A; 16],
+                &DeleteRequest {
+                    ctx,
+                    bucket,
+                    key: &key,
+                    generation,
+                    commit_id: tid(0x65),
+                    handoff_event_id: tid(0x66),
+                    removed_event_id: None,
+                    now_ns,
+                    withdraw: &withdraw,
+                    withdraw_ids: &ids,
+                    withdraw_chunks: &[],
+                    versioning: None,
+                    marker_generation: None,
+                },
+            )
+            .expect("the key DELETE commits");
+        }
+        None if withdraw.is_empty() => {}
+        None => {
+            withdraw_commit(
+                mem,
+                rt.handle(),
+                &sealer,
+                &WithdrawRequest {
+                    ctx,
+                    bucket,
+                    key: &key,
+                    withdraw: &withdraw,
+                    withdraw_ids: &ids,
+                    withdraw_chunks: &[],
+                    now_ns,
+                },
+            )
+            .expect("the blind DELETE's withdrawal commits");
+        }
+    }
+    given_up.withdrawn(bucket, &key, &withdraw);
+    withdraw.len()
+}
+
+/// S6.23 DENY (review M4, the resurrection window): an acknowledged DELETE on the node that keeps a refused write is
+/// never undone by a later start. X answered k1 (W, order 100) and crashed; its restart's replay meets a writer lock on
+/// k1, so W is kept for a later start. The lock's holder then DELETEs k1 on X, and the DELETE is answered. Twice: k1 has
+/// no current version (the blind DELETE), and k1 has an older one (Y's, order 50: the key DELETE removes it). Before
+/// this slice nothing was withdrawn, and the next start, with the lock released, published W over the DELETE (no head:
+/// `HeadOlderThan` lets it through) and k1 came back (the blind variant runs first: in this double a publication after a
+/// same-key key DELETE answers `IO_PUBLISH_CONFLICT`, which the replay waits out for its conflict budget instead). Now
+/// the DELETE withdraws W in its own transaction (its `Abandoned` marker): the next start reads that marker and never
+/// publishes W, and k1 stays deleted. A DeleteBucket of BUCKET was refused while W was kept, and passes once the DELETE
+/// withdrew it.
+#[test]
+fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_restart() {
+    use crate::exec::serve::kept_bucket_gate;
+    for older in [false, true] {
+        let mem = Mem::default();
+        let scope = live().scope;
+        let map = x_crashes_with_bucket_listed(scope);
+        let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+        unversioned_bucket(&mem, &reader.ctx);
+        let head = older.then(|| {
+            // Y's older k1 (order 50), current before X's crash
+            ReplayPort::publish(&Proc::new(&mem), &job_of(meta(BUCKET, b"k1", 9, 50))).unwrap();
+            assert_eq!(
+                read_back(&mem, &reader, b"k1"),
+                Some((gen_id(9), commit_of(9)))
+            );
+            InternalGenerationId::from_bytes(gen_id(9)).unwrap()
+        });
+        // X restarts under a writer lock on k1: W is kept for a later start
+        let locked = Proc {
+            lock: Some(lk::LK_LOCK_HELD),
+            ..Proc::new(&mem)
+        };
+        let r = replay(&locked, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 10);
+        assert_eq!((r.published, r.refused), (0, 1), "older {older}");
+        let held = start_window(&map, &locked, scope);
+        // (checked last, after the restart's outcome) a DeleteBucket of BUCKET now
+        let delete_bucket = kept_bucket_gate(&locked.given_up, tid(BUCKET));
+        // the lock holder's DELETE of k1 on X, answered
+        let listed = x_deletes(&mem, &locked.given_up, &reader.ctx, b"k1", head);
+        assert_eq!(read_back(&mem, &reader, b"k1"), None, "older {older}");
+        drop(held);
+        // X crashes; the lock is released; the restart replays W's carrier
+        let x3 = Proc::new(&mem);
+        let r = replay(&x3, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 20);
+        assert_eq!(
+            read_back(&mem, &reader, b"k1"),
+            None,
+            "older {older}: the acknowledged DELETE was undone: the kept write came back (replay {r:?})"
+        );
+        assert_eq!((r.published, r.withdrawn), (0, 1), "older {older}");
+        assert!(
+            mem.rows_of::<ObjectVersion>()
+                .iter()
+                .all(|v| v.generation != gen_id(1).to_vec()),
+            "older {older}: no version of W"
+        );
+        assert_eq!(listed, 1, "older {older}: the DELETE listed W");
+        assert!(
+            locked
+                .given_up
+                .of(tid(BUCKET), &ObjectKey::from_wire_bytes(b"k1").unwrap())
+                .is_empty()
+        );
+        assert_eq!(
+            delete_bucket.unwrap_err().code(),
+            nv_stx_errors::md::MD_BUCKET_NOT_EMPTY,
+            "older {older}: a DeleteBucket while W was kept would have dropped it"
+        );
+        assert!(kept_bucket_gate(&locked.given_up, tid(BUCKET)).is_ok());
+    }
+}
+
+/// S6.23 DENY (review M4), the live arm: a writer lock refuses k1's live publication after its answer
+/// (`publish_answered`), so the write is kept for the next start; the lock holder's blind DELETE of k1 on the same node
+/// withdraws it (the refusal was noted before the place was released), and the restart, the lock released, never
+/// publishes it: k1 stays deleted.
+#[test]
+fn s623_m4_an_own_delete_withdraws_a_live_lock_refusal() {
+    let mem = Mem::default();
+    let given_up = Arc::new(GivenUp::default());
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    ack.set_given_up(Arc::clone(&given_up));
+    let ticket = ack.admit(tid(BUCKET), b"k1").unwrap();
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    let locked = Proc {
+        lock: Some(lk::LK_LOCK_HELD),
+        ..Proc::new(&mem)
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    publish_answered(&locked, rt.handle(), &job, &ack).expect("Ok: the client has its answer");
+    ack.finish(&ticket);
+    assert_eq!(ack.answered_publications_lock_refused(), 1);
+    assert_eq!(read_back(&mem, &job, b"k1"), None, "nothing written");
+    let listed = x_deletes(&mem, &given_up, &job.ctx, b"k1", None);
+    // X crashes; the lock is released; the restart replays k1's carrier (its namespace kept off the floor)
+    let x2 = Proc::new(&mem);
+    let r = replay(&x2, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 20);
+    assert_eq!(
+        read_back(&mem, &job, b"k1"),
+        None,
+        "the acknowledged DELETE was undone (replay {r:?})"
+    );
+    assert_eq!((listed, r.published, r.withdrawn), (1, 0, 1));
+}
+
+/// S6.23 ALLOW (review M4): a kept write that no DELETE of its key withdrew is still published at the next start. X's
+/// restart keeps k1 (a writer lock); X's own DELETE of ANOTHER key (k2, with a current version) commits and withdraws
+/// nothing of k1; the lock released, the next start publishes k1 under its own generation and commit, it reads back,
+/// and k2 stays deleted. A DeleteBucket of another bucket is not refused for BUCKET's kept write.
+#[test]
+fn s623_m4_a_kept_write_no_delete_withdrew_is_published_at_the_next_start() {
+    use crate::exec::serve::kept_bucket_gate;
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = x_crashes_with_bucket_listed(scope);
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    unversioned_bucket(&mem, &reader.ctx);
+    ReplayPort::publish(&Proc::new(&mem), &job_of(meta(BUCKET, b"k2", 9, 50))).unwrap();
+    let locked = Proc {
+        lock: Some(lk::LK_LOCK_HELD),
+        ..Proc::new(&mem)
+    };
+    let r = replay(&locked, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 10);
+    assert_eq!((r.published, r.refused), (0, 1));
+    let k1 = ObjectKey::from_wire_bytes(b"k1").unwrap();
+    let w = (
+        CommitId::from_bytes(commit_of(1)).unwrap(),
+        InternalGenerationId::from_bytes(gen_id(1)).unwrap(),
+    );
+    assert_eq!(locked.given_up.of(tid(BUCKET), &k1), vec![w]);
+    assert!(kept_bucket_gate(&locked.given_up, tid(0x77)).is_ok());
+    let held = start_window(&map, &locked, scope);
+    // X's own DELETE of k2
+    let k2_reader = job_of(meta(BUCKET, b"k2", 9, 50));
+    let listed = x_deletes(
+        &mem,
+        &locked.given_up,
+        &k2_reader.ctx,
+        b"k2",
+        Some(InternalGenerationId::from_bytes(gen_id(9)).unwrap()),
+    );
+    assert_eq!(listed, 0, "k1's write is not k2's DELETE's");
+    assert_eq!(read_back(&mem, &k2_reader, b"k2"), None);
+    assert_eq!(locked.given_up.of(tid(BUCKET), &k1), vec![w], "still kept");
+    drop(held);
+    // the lock released: the next start publishes k1
+    let x3 = Proc::new(&mem);
+    let r = replay(&x3, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 20);
+    assert_eq!((r.published, r.withdrawn), (1, 0));
+    assert_eq!(
+        read_back(&mem, &reader, b"k1"),
+        Some((gen_id(1), commit_of(1)))
+    );
+    assert_eq!(read_back(&mem, &k2_reader, b"k2"), None);
 }

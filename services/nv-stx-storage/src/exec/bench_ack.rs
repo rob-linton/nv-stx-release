@@ -292,6 +292,10 @@ pub(crate) struct BenchAck {
     /// (`super::audit_reserve`); set once by the exec host (`ExecHost::with_bench`). Unset: no reserve check (tests
     /// of the bench path alone).
     sealer: std::sync::OnceLock<Arc<super::audit_sealer::AuditSealer>>,
+    /// S6.23 (review M4): the exec host's registry of answered PUTs kept unpublished for a later start
+    /// (`bench_replay::GivenUp`), where a live writer-lock refusal is noted for its key's DELETE on this node; set once
+    /// by the exec host (`ExecHost::with_bench`), in every build. Unset: nothing noted (tests of the bench path alone).
+    given_up: std::sync::OnceLock<Arc<super::bench_replay::GivenUp>>,
     /// SEAM-21 slice 2 R6 (flag F1: per process, so one storage node's in-process admissions are not seen by
     /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
     /// runs holding it ([`Self::quota_gate`]).
@@ -1205,6 +1209,12 @@ impl BenchAck {
         }
     }
 
+    /// S6.23 (review M4): the exec host's kept-write registry, where [`Self::hold_lock_refused`] notes a live writer-lock
+    /// refusal for its key's DELETE. Set once, before any PUT is served.
+    pub(crate) fn set_given_up(&self, given_up: Arc<super::bench_replay::GivenUp>) {
+        let _ = self.given_up.set(given_up);
+    }
+
     /// q90 Q2: this node's window rows; listing runs in [`BenchPut::start`] from now on. Set once, at the start, after
     /// the crash replay.
     #[cfg(feature = "bed-config-source")]
@@ -1483,6 +1493,12 @@ impl BenchAck {
         self.lock()
             .floor_held
             .insert((*scope.tenant.as_bytes(), *scope.namespace.as_bytes()));
+        // SEAM-05 INV-IO-44: S6.23 (review M4), noted before the ticket is released, so a DELETE of the key on this
+        // node (its read barrier waits for the ticket) withdraws it with the DELETE and the next start never publishes
+        // it over that DELETE
+        if let Some(g) = self.given_up.get() {
+            g.note_kept(job);
+        }
         #[cfg(feature = "bed-config-source")]
         if let Some(w) = self.window.get() {
             w.hold_refused(job.put.bucket);

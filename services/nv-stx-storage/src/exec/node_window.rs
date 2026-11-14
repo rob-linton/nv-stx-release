@@ -20,7 +20,9 @@
 //!   of the bed source is settled ([`NodeWindows::settle`]): a row the crashed process left listing buckets is
 //!   rewritten without them, so they stop holding readers elsewhere. S6.23 restart replay: a bucket holding an
 //!   answered PUT the replay left unpublished for a later start stays listed, its mark held
-//!   ([`NodeWindows::hold_replayed`]), so no other node serves or deletes around it before it lands.
+//!   ([`NodeWindows::hold_replayed`]), so no other node serves or deletes around it before it lands. One row has one
+//!   mark, so from then on that row lists no other bucket's new write (it takes two-sync,
+//!   [`NodeWindows::held_elsewhere`]): only the held bucket stays unsettled for other nodes.
 //!
 //! - **The barrier** (q90 Q3, [`NodeWindows::hold_for`]): another node's read, DELETE, Complete or DeleteBucket of a
 //!   bucket waits while this node's row lists it and has not settled past the request's arrival, then is refused
@@ -248,6 +250,8 @@ enum Listing {
     Confirmed,
     Unconfirmed,
     Failed,
+    /// S6.23 (review M1): the row holds another bucket ([`NodeWindows::held_elsewhere`]); nothing written.
+    Held,
 }
 
 /// This node's NodeWindow rows (one per namespace it writes one-sync in).
@@ -262,6 +266,13 @@ pub(crate) struct NodeWindows {
     /// S6.23 restart replay: buckets of answered PUTs this start's replay left unpublished ([`Self::hold_replayed`]),
     /// and of live ones a writer lock refused ([`Self::hold_refused`]).
     replay_held: Mutex<BTreeSet<BucketId>>,
+    /// S6.23 (review M1): the namespaces whose row lists a held bucket ([`Self::held_elsewhere`]), learned at the
+    /// row's load and at each of its writes; never emptied (a hold lasts for the life of the process).
+    held_rows: Mutex<HashSet<NamespaceScope>>,
+    /// `held_rows` is not empty: only then does a listing check take its mutex.
+    held_rows_any: AtomicBool,
+    /// S6.23 (review M1): one-sync writes sent to two-sync because their namespace's row holds another bucket.
+    held_two_sync: AtomicU64,
     two_sync: AtomicU64,
     refusals: AtomicU64,
     clock: Arc<dyn WindowClock>,
@@ -310,6 +321,9 @@ impl NodeWindows {
             dirty: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             replay_held: Mutex::new(BTreeSet::new()),
+            held_rows: Mutex::new(HashSet::new()),
+            held_rows_any: AtomicBool::new(false),
+            held_two_sync: AtomicU64::new(0),
             two_sync: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             clock,
@@ -382,10 +396,11 @@ impl NodeWindows {
         }
     }
 
-    /// The pending places among `asked` (`pending`'s), with every held bucket ([`Self::hold_replayed`]) among them at
-    /// [`HELD_FLOOR`].
+    /// The pending places among `asked` (`pending`'s, of `ns`'s row), with every held bucket ([`Self::hold_replayed`])
+    /// among them at [`HELD_FLOOR`]; a row that keeps one is noted as held ([`Self::held_elsewhere`]).
     fn busy_in(
         &self,
+        ns: &NamespaceScope,
         pending: &dyn PendingPlaces,
         asked: &BTreeSet<BucketId>,
     ) -> (BTreeSet<BucketId>, Option<u64>) {
@@ -394,11 +409,82 @@ impl NodeWindows {
             .replay_held
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut kept = false;
         for b in held.intersection(asked) {
             busy.insert(*b);
             floor = Some(HELD_FLOOR);
+            kept = true;
+        }
+        drop(held);
+        if kept {
+            self.note_held_row(ns);
         }
         (busy, floor)
+    }
+
+    /// S6.23 (review M1): `ns`'s row lists a held bucket, so its mark stays at [`HELD_FLOOR`] for the life of the
+    /// process; from now on only held buckets are listed in it ([`Self::held_elsewhere`]).
+    fn note_held_row(&self, ns: &NamespaceScope) {
+        let added = self
+            .held_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(*ns);
+        if added {
+            self.held_rows_any.store(true, Ordering::Release);
+            tracing::warn!(
+                namespace = %ns.namespace,
+                "S6.23: this node's window row of a namespace holds a bucket (an answered PUT kept unpublished for a \
+                 later start); one-sync writes of the namespace's other buckets take two-sync, so only the held bucket \
+                 stays unsettled for other nodes"
+            );
+        }
+    }
+
+    /// S6.23 (review M1): whether a one-sync write of `bucket` in `ns` must not be listed: `ns`'s row lists a held
+    /// bucket and `bucket` is not one. One row has one mark, and a held bucket keeps it at [`HELD_FLOOR`] (every reader
+    /// of every bucket the row lists waits, [`NodeWindow::holds`]), so a bucket listed there would stay unsettled for
+    /// other nodes for as long as it has pending writes. Unlisted, its write takes two-sync (published before its
+    /// answer), its earlier places drain and the next rewrite drops it, so other nodes serve it again.
+    fn held_elsewhere(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
+        if !self.held_rows_any.load(Ordering::Acquire) {
+            return false;
+        }
+        let held_row = self
+            .held_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(ns);
+        held_row
+            && !self
+                .replay_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&bucket)
+    }
+
+    /// Whether `row`'s listing names a held bucket.
+    fn lists_held(&self, row: &Row) -> bool {
+        let held = self
+            .replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !held.is_empty() && row.listed.iter().any(|b| held.contains(b))
+    }
+
+    /// Counts (and logs, first and every 100th) a one-sync write sent to two-sync by [`Self::held_elsewhere`].
+    fn held_two_sync(&self) {
+        self.two_sync.fetch_add(1, Ordering::Relaxed);
+        let n = self
+            .held_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::warn!(
+                held_two_sync = n,
+                "S6.23: a one-sync write of a namespace whose window row holds another bucket takes two-sync"
+            );
+        }
     }
 
     /// The crash replay finished: from now on rows are rewritten.
@@ -420,6 +506,12 @@ impl NodeWindows {
         bucket: BucketId,
         pending: &dyn PendingPlaces,
     ) -> bool {
+        // S6.23 (review M1): before the fast path (a bucket confirmed before the hold would pass it for as long as it
+        // keeps pending writes), a row holding another bucket lists nothing new
+        if self.ready.load(Ordering::Acquire) && self.held_elsewhere(ns, bucket) {
+            self.held_two_sync();
+            return false;
+        }
         // q90 Q4b: a confirmed bucket passes without the rows' mutex, which a refresh holds across its TiKV write
         // (bed counters, 10 Nov: 2.3 ms mean wait per PUT at c32). The caller took its place first (`BenchPut::start`),
         // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`)
@@ -438,6 +530,10 @@ impl NodeWindows {
                 // outside the rows' mutex: the wait never holds this node's row writes
                 Listing::Unconfirmed => self.handshake(ns, bucket),
                 Listing::Failed => false,
+                Listing::Held => {
+                    self.held_two_sync();
+                    return false;
+                }
             };
         if !listed {
             let n = self
@@ -465,6 +561,17 @@ impl NodeWindows {
             asked.elapsed(),
         );
         let row = rows.entry(*ns).or_default();
+        if !row.loaded && self.load(ns, row).is_err() {
+            return Listing::Failed;
+        }
+        // S6.23 (review M1): a row the crashed process left (or this one wrote) listing a held bucket lists no other
+        // bucket's new write ([`Self::held_elsewhere`])
+        if self.lists_held(row) {
+            self.note_held_row(ns);
+            if self.held_elsewhere(ns, bucket) {
+                return Listing::Held;
+            }
+        }
         let found = |row: &Row| {
             if row.confirmed.contains(&bucket) {
                 self.listed_fast().entry(*ns).or_default().insert(bucket);
@@ -817,13 +924,13 @@ impl NodeWindows {
         // and waits for this write on the rows' mutex
         let (busy, floor) = if drop {
             let mut fast = self.listed_fast();
-            let (busy, floor) = self.busy_in(pending, &asked);
+            let (busy, floor) = self.busy_in(ns, pending, &asked);
             if let Some(f) = fast.get_mut(ns) {
                 f.retain(|b| busy.contains(b));
             }
             (busy, floor)
         } else {
-            self.busy_in(pending, &asked)
+            self.busy_in(ns, pending, &asked)
         };
         let buckets = if drop {
             busy
