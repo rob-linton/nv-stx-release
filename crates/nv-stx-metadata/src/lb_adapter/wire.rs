@@ -243,6 +243,9 @@ pub mod pb {
         /// S4.7: the caller's mapping, read only beside a present folder.
         #[prost(message, optional, tag = "10")]
         pub caller_mapping: Option<CallerSidMapping>,
+        /// S4.7 slice 3: the caller's active NamespaceRoleBinding bodies (schema 0x0E01), each verbatim.
+        #[prost(bytes = "vec", repeated, tag = "11")]
+        pub role_bindings: Vec<Vec<u8>>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -1221,6 +1224,14 @@ pub fn encode_policy_state_answer(
         bucket_has_folders: a.bucket_has_folders,
         folders: a.folders.iter().map(folder_to_pb).collect(),
         caller_mapping: a.caller_mapping.as_ref().map(caller_to_pb),
+        role_bindings: a
+            .role_bindings
+            .iter()
+            .map(|b| {
+                crate::records::publication::encode_body(b)
+                    .map_err(|_| ShapeReject::shape(OP_POLICY, "a role binding breaks its rules"))
+            })
+            .collect::<Result<_, _>>()?,
     }))
 }
 
@@ -1389,6 +1400,21 @@ pub fn decode_policy_state_answer(
             .map(folder_from_pb)
             .collect::<Result<_, _>>()?,
         caller_mapping: w.caller_mapping.as_ref().map(caller_from_pb).transpose()?,
+        // SEAM-03 INV-MD-38: (S4.7 slice 3) the count first, then every body under its own rules
+        role_bindings: if w.role_bindings.len() > super::ROLE_BINDINGS_ANSWERED_MAX {
+            return Err(reject(
+                OP_POLICY,
+                "more role bindings than one answer carries",
+            ));
+        } else {
+            w.role_bindings
+                .iter()
+                .map(|b| {
+                    crate::records::publication::decode_body(b)
+                        .map_err(|_| reject(OP_POLICY, "a role binding does not decode"))
+                })
+                .collect::<Result<_, _>>()?
+        },
     };
     a.check_against(request)?;
     Ok(a)

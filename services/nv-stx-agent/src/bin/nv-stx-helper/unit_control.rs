@@ -10,7 +10,8 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
-//!    (`nv-stx-kms.service` only; [`authorize_role`]): `Start` and `Restart` need an `instance_token` (the §3.7
+//!    (`nv-stx-kms.service`, and `nv-stx-storage.service` under the interim [`Activation::NotYet`] rule below;
+//!    [`authorize_role`]): `Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
@@ -18,7 +19,10 @@
 //!    A start or restart's `journal_seq` must also name the role's current `active` `RoleActivation` record (its last
 //!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
 //!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
-//!    `activating` record never authorizes a start. Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
+//!    `activating` record never authorizes a start. A row marked [`Activation::NotYet`] (storage, interim, SEAM-19
+//!    §3.6; nv-stx3's option (B)) skips only that record binding: it needs `install::role_eligible` instead, its
+//!    `journal_seq` binds nothing, each launch is logged at warn, and every activation verb naming it is refused before
+//!    any journal read. Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
 //!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
@@ -58,7 +62,9 @@
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
+//! `install.rs`. An installed provider release that carries its `sysusers.d` fragment, which `install.rs` has checked,
+//! then gets `/usr/bin/systemd-sysusers <that installed file>` (SEAM-19 §3.4), the way `prepare` applies the core's.
+//! An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
 //! `RoleActivation` record, `activating` with the request's artifact ([`authorize_role_activation`]); its generation is
 //! the one written. `install_unit` (S1.4 (a)) checks the epoch the same way and then writes the unit's preset drop-in
 //! (`preset_dropin.rs`). Steps 1-3 and 6 are shared.
@@ -79,7 +85,7 @@ use nv_stx_config::bootstrap::{
     INTERIM_RELEASES_DIR, InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap,
     interim_provider_service_account, interim_provider_unit,
 };
-use nv_stx_config::core_layout::AGENT_HOME;
+use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::NEVER_ENTERED;
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
@@ -151,20 +157,52 @@ pub(crate) struct RoleUnit {
     /// The account the shipped unit runs as (its `User=`, SEAM-19 §3.4): `install::activate_role` activates the role
     /// only on a node whose `/etc/passwd` holds it (the interim role-eligibility signal, see `install::role_eligible`).
     pub(crate) account: &'static str,
+    /// Whether a start or restart is bound to the role's journalled activation ([`Activation`]); compiled here only.
+    pub(crate) activation: Activation,
 }
 
-/// The role units a `UnitControl` may name: `nv-stx-kms.service` only (KMS launch token, slice (a)). Adding a role is
-/// a later, reviewed row.
-pub(crate) const ROLE_UNITS: &[RoleUnit] = &[RoleUnit {
-    unit: "nv-stx-kms.service",
-    role: "kms",
-    entrypoint: "nv-stx-kms",
-    env_file: "nv-stx-kms.service.env",
-    service_role: ServiceRole::Kms,
-    kind: ArtifactKind::KmsService,
-    class: ExecutionClass::KmsService,
-    account: "nvstx-kms",
-}];
+/// How a role unit's start or restart is bound to the host journal (nv-stx3's option (B), 14 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activation {
+    /// The role's releases are activated through `ActivateGeneration`, and a start or restart's `journal_seq` must name
+    /// its current `active` `RoleActivation` record ([`current_activation`]).
+    Required,
+    /// Interim (SEAM-19 §3.6): no activation route exists for the role yet. A start or restart keeps every other
+    /// check (token, admitted release, persisted epoch, `install::role_eligible`) and skips only
+    /// [`current_activation`]; every activation verb naming the role is refused before any journal read or write.
+    NotYet,
+}
+
+/// The role units a `UnitControl` may name (KMS launch token, slice (a); the storage launch token). Adding a role is a
+/// later, reviewed row.
+pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
+    RoleUnit {
+        unit: "nv-stx-kms.service",
+        role: "kms",
+        entrypoint: "nv-stx-kms",
+        env_file: "nv-stx-kms.service.env",
+        service_role: ServiceRole::Kms,
+        kind: ArtifactKind::KmsService,
+        class: ExecutionClass::KmsService,
+        account: "nvstx-kms",
+        activation: Activation::Required,
+    },
+    // The storage role (packaging/storage/systemd/nv-stx-storage.service: `User=nvstx-storage`, `ExecStart=` below
+    // `roles/storage/active/bin/nv-stx-storage`; the account from packaging/storage/sysusers.d/nv-stx-storage.conf).
+    // `NotYet` is interim (SEAM-19 §3.6): it is removed, and this row becomes `Required`, when storage joins
+    // `nv_stx_config::role_activation::ACTIVATED_ROLES` through a real storage activation or upgrade route.
+    RoleUnit {
+        unit: "nv-stx-storage.service",
+        role: "storage",
+        entrypoint: "nv-stx-storage",
+        env_file: "nv-stx-storage.service.env",
+        service_role: ServiceRole::Storage,
+        kind: ArtifactKind::DataService,
+        class: ExecutionClass::DataService,
+        account: "nvstx-storage",
+        activation: Activation::NotYet,
+    },
+];
 
 /// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
 pub(crate) fn role_unit(unit: &str) -> Option<&'static RoleUnit> {
@@ -186,7 +224,8 @@ const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
 /// The role unit's runtime drop-in naming its launch environment file.
 pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
 
-/// The fixed systemctl calls, each on a unit of a compiled row; nothing else is ever run.
+/// The fixed calls: systemctl, each on a unit of a compiled row, and systemd-sysusers on an installed release's own
+/// fragment; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     DaemonReload,
@@ -198,25 +237,36 @@ pub(crate) enum Call {
     StartRole(&'static RoleUnit),
     RestartRole(&'static RoleUnit),
     StopRole(&'static RoleUnit),
+    /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
+    Sysusers(ArtifactDigest),
 }
 
 impl Call {
-    /// The argv, program first: only compiled unit names, never a request value (so never an instance token).
-    pub(crate) fn argv(self) -> Vec<&'static str> {
+    /// The argv, program first: compiled unit names and, for `Sysusers`, the installed release's fixed path built from
+    /// its digest; never a request value (so never an instance token).
+    pub(crate) fn argv(self) -> Vec<String> {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect();
         match self {
-            Self::DaemonReload => vec![SYSTEMCTL, "daemon-reload"],
-            Self::StartSocket(u) => vec![SYSTEMCTL, "start", u.socket],
-            Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
-            Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
-            Self::TryRestartService(u) => vec![SYSTEMCTL, "try-restart", u.service],
-            Self::StartRole(u) => vec![SYSTEMCTL, "start", u.unit],
-            Self::RestartRole(u) => vec![SYSTEMCTL, "restart", u.unit],
-            Self::StopRole(u) => vec![SYSTEMCTL, "stop", u.unit],
+            Self::DaemonReload => v(&[SYSTEMCTL, "daemon-reload"]),
+            Self::StartSocket(u) => v(&[SYSTEMCTL, "start", u.socket]),
+            Self::StopSocket(u) => v(&[SYSTEMCTL, "stop", u.socket]),
+            Self::StopService(u) => v(&[SYSTEMCTL, "stop", u.service]),
+            Self::TryRestartService(u) => v(&[SYSTEMCTL, "try-restart", u.service]),
+            Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
+            Self::RestartRole(u) => v(&[SYSTEMCTL, "restart", u.unit]),
+            Self::StopRole(u) => v(&[SYSTEMCTL, "stop", u.unit]),
+            Self::Sysusers(d) => vec![
+                SYSTEMD_SYSUSERS.to_owned(),
+                format!(
+                    "{INTERIM_RELEASES_DIR}/{}/{RELEASE_SYSUSERS}",
+                    nv_stx_package::digest::hex(&d.0)
+                ),
+            ],
         }
     }
 }
 
-/// Runs systemctl. Production runs the fixed argv; tests record the calls.
+/// Runs the fixed calls. Production runs the fixed argv; tests record the calls.
 pub(crate) trait Systemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal>;
 }
@@ -240,9 +290,11 @@ pub(crate) struct SystemSystemctl;
 impl Systemctl for SystemSystemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         // INV-DEP-34 helper: a fixed argv by absolute path, env_clear, stdin /dev/null, no shell
-        run_bounded(&call.argv(), SYSTEMCTL_TIMEOUT)
+        let argv = call.argv();
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_bounded(&argv, SYSTEMCTL_TIMEOUT)
             .map(|o| o.status)
-            .map_err(|e| Refusal::transient(format!("systemctl: {e:?}")))
+            .map_err(|e| Refusal::transient(format!("{argv:?}: {e:?}")))
     }
 }
 
@@ -957,8 +1009,10 @@ fn authorize_unrecorded(
 /// [`ROLE_UNITS`]; `Start` or `Restart` with an instance token, `expected_release` equal to the role's admitted release
 /// (`roles/<role>/active`, §3.9) and the persisted epoch; `Stop` with no token and nothing else: it reads no journal and
 /// checks neither the epoch nor `expected_release`, so a role unit can always be stopped (the co-owners' Stop
-/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. A start or restart's
-/// `journal_seq` must name the role's current `active` `RoleActivation` record ([`current_activation`]).
+/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. A start or restart of an
+/// [`Activation::Required`] row must have a `journal_seq` naming the role's current `active` `RoleActivation` record
+/// ([`current_activation`]); an [`Activation::NotYet`] row (storage, interim) instead needs `install::role_eligible`,
+/// its `journal_seq` binds nothing, and the launch is logged once at warn.
 pub(crate) fn authorize_role(
     h: &Host,
     agent: &AgentIds,
@@ -1026,7 +1080,29 @@ pub(crate) fn authorize_role(
     }
     // a stale expected_development_epoch is refused (§3.6 helper rules)
     persisted_epoch(req, journal)?;
-    current_activation(h, agent, req, row, &release, journal)?;
+    match row.activation {
+        Activation::Required => current_activation(h, agent, req, row, &release, journal)?,
+        Activation::NotYet => {
+            // nv-stx3's option (B): no activation record binds this start, so the role-eligibility signal that the
+            // activation would have checked is checked here, and only the activation binding is skipped
+            let owners = Owners {
+                root_uid: h.root_uid,
+                root_gid: h.root_gid,
+                agent_uid: agent.uid,
+            };
+            install::role_eligible(&h.root, &owners, row)?;
+            tracing::warn!(
+                svc = "agent",
+                instance = "nv-stx-helper",
+                origin = "core",
+                role = row.role,
+                activation = "not journalled (interim)",
+                f.unit = row.unit,
+                f.op = op.as_str(),
+                "drain-queue: role launch without a journalled activation (SEAM-19 §3.6 interim)"
+            );
+        }
+    }
     Ok(Plan::RoleLaunch {
         unit: row,
         restart,
@@ -1100,6 +1176,19 @@ fn current_activation(
     Ok(())
 }
 
+/// The row of `role` if an activation verb may name it: an activated role (the co-owners' Q2 lift: kms only; the parser
+/// already refused every other role, checked again here) whose compiled row is [`Activation::Required`]. Reads no
+/// journal, so an [`Activation::NotYet`] row is refused before any journal read or write (nv-stx3's option (B)).
+fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
+    role_row(role)
+        .filter(|r| r.activation == Activation::Required && role_activation::activated(role))
+        .ok_or_else(|| {
+            Refusal::refused(format!(
+                "role {role:?} is reserved: only kms is activated (an interim role has no activation)"
+            ))
+        })
+}
+
 /// The authority of `ActivateGeneration` for a role (the co-owners' Q2 lift; ruling 2): an activated role with a
 /// compiled row, and at the request's `journal_seq` the role's latest `RoleActivation` record, `activating`, with the
 /// request's `artifact`. Returns the row and the record's generation, which `install::activate_role` writes.
@@ -1109,12 +1198,7 @@ fn authorize_role_activation(
     artifact: &ArtifactDigest,
     journal: &mut dyn JournalSource,
 ) -> Result<(&'static RoleUnit, u64), Refusal> {
-    // the co-owners' Q2 lift: kms only (the parser already refused every other role; checked again here)
-    let row = role_row(role)
-        .filter(|_| role_activation::activated(role))
-        .ok_or_else(|| {
-            Refusal::refused(format!("role {role:?} is reserved: only kms is activated"))
-        })?;
+    let row = activatable_role(role)?;
     let seq = req.journal_seq;
     let folds = journal.role_activations()?;
     let Some(last) = folds.get(&role.code()).map(|f| &f.last) else {
@@ -1400,7 +1484,7 @@ pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Ref
     match s? {
         ChildStatus::Exited(0) => Ok(()),
         other => Err(Refusal::transient(format!(
-            "systemctl {:?} ended {other:?}",
+            "{:?} ended {other:?}",
             call.argv()
         ))),
     }
@@ -1532,8 +1616,17 @@ fn act(
         HelperAction::UnitControl { .. } => {
             authorize(h, agent, req, journal).and_then(|plan| execute(h, &plan, sys))
         }
-        HelperAction::InstallRelease { artifact } => epoch_current(req, journal)
-            .and_then(|()| install::install_release(&h.root, &owners, artifact, ports)),
+        HelperAction::InstallRelease { artifact } => {
+            epoch_current(req, journal)?;
+            let done = install::install_release(&h.root, &owners, artifact, ports)?;
+            if !done.sysusers {
+                return Ok(done.detail);
+            }
+            // §3.4: the release's own account, from its installed and checked fragment, by a fixed program and path
+            let call = Call::Sysusers(*artifact);
+            ran(sys.run(call), call)?;
+            Ok(format!("{}; its service account applied", done.detail))
+        }
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),
             artifact,
@@ -1545,7 +1638,8 @@ fn act(
             target: ActivationTarget::Role(role),
             artifact,
             generation,
-        } => epoch_current(req, journal)
+        } => activatable_role(*role)
+            .and_then(|_| epoch_current(req, journal))
             .and_then(|()| authorize_role_activation(req, *role, artifact, journal))
             .and_then(|(row, next)| {
                 install::activate_role(&h.root, &owners, row, artifact, *generation, next, ports)

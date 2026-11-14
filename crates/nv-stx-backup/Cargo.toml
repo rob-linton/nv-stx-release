@@ -13,6 +13,13 @@ workspace = true
 # `RepositoryId` (L0 edge, SEAM-01 §3.3).
 [dependencies]
 nv-stx-types = { workspace = true }
+# SEAM-24 §3.10.2 `header_crc32c`: the workspace's one CRC32C (L1 edge, SEAM-01 §3.3; SEAM-04 OD-PF-02).
+nv-stx-format = { workspace = true }
+
+# Test-only: the container tests take SHA-256 from aws-lc-rs, the workspace crypto provider (SEAM-01 INV-WS-10). The
+# library takes the digest from the caller and has no crypto dependency, as nv-stx-format and nv-stx-metadata.
+[dev-dependencies]
+aws-lc-rs = { workspace = true }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-24"]

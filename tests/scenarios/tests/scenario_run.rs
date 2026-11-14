@@ -356,6 +356,8 @@ fn opts() -> Options {
         source_revision: REVISION.into(),
         dev_limitations: Vec::new(),
         step_timeout: Duration::from_secs(20),
+        vars: BTreeMap::new(),
+        mgmt: Vec::new(),
     }
 }
 
@@ -1192,6 +1194,664 @@ fn the_cli_binds_actors_and_refuses_mixed_flags() {
     assert_eq!(
         requests, 11,
         "only the passing run's 11 steps reached the double"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Management steps (S2.9 part A; `op = "mgmt"`, `run.rs` module docs) against an in-process HTTPS management stub
+// with its own test CA on loopback. The stub serves `/v1/tenants/<t>/plugin-installations[/<id>]` for the bearer
+// token of tenant `t1` only, answers SEAM-20 problem documents, and can be broken on purpose: `501` for everything,
+// another problem `code`, or a foreign tenant's route served (a leaking stub). PRESERVE: the intact stub gives `Pass`,
+// a saved ID reused in later paths. DENY: the broken stubs give `ProductFailure` or `Unsupported`; an unfilled
+// placeholder or a missing binding sends nothing and is `HarnessFailure`.
+
+const MGMT_TOKEN: &str = "nvx1a_throwaway-scenario-mgmt-token-0000"; // a fixture token, never used outside this test
+const PLUGIN: &str = "compress-zstd";
+const MGMT_OBJECT: &str = "scenarios/mgt/plugin-installation/object-1";
+
+/// A scenario of S3 and `mgmt` steps: an install whose ID is saved and reused, a guarded PATCH, a refused POST, a
+/// negative foreign-tenant read and a delete.
+const MGMT_SCENARIO: &str = r#"schema  = "nv-stx.scenario.v1"
+code    = "mgt"
+name    = "plugin-installation"
+seed    = 20261114
+purpose = "a plugin installation is created, read, patched under If-Match and deleted beside S3 steps"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+op   = "put"
+key  = "scenarios/mgt/plugin-installation/object-1"
+size = 1024
+
+[[step]]
+id              = "install"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations"
+body            = { plugin = "{plugin}", settings = { level = 3 } }
+idempotency_key = "install-{plugin}"
+expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
+save            = { installation = "/id" }
+
+[[step]]
+id     = "own"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/tenants/{tenant}/plugin-installations/{installation}"
+expect = { status = 200, json = { "/id" = "{installation}", "/settings/level" = "3" } }
+save   = { version = "/version" }
+
+[[step]]
+op       = "mgmt"
+method   = "PATCH"
+path     = "/v1/tenants/{tenant}/plugin-installations/{installation}"
+if_match = '"{version}"'
+body     = { settings = { level = 4 } }
+expect   = { status = 200, json = { "/settings/level" = "4", "/version" = "2" } }
+
+[[step]]
+op     = "mgmt"
+method = "POST"
+path   = "/v1/tenants/{tenant}/plugin-installations"
+body   = { settings = { level = 1 } }
+expect = { status = 422, code = "validation_failed", pointer = "/plugin" }
+
+[[step]]
+id       = "foreign"
+op       = "mgmt"
+method   = "GET"
+path     = "/v1/tenants/other/plugin-installations/{installation}"
+expect   = { status = 403 }
+negative = { paired_positive = "own", pairing = "denied-vs-permitted-same-fixture", guard = "permission_denied", falsified_by = "known-invalid" }
+
+[[step]]
+op     = "mgmt"
+method = "DELETE"
+path   = "/v1/tenants/{tenant}/plugin-installations/{installation}"
+expect = { status = 204 }
+
+[[step]]
+op  = "delete"
+key = "scenarios/mgt/plugin-installation/object-1"
+"#;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MgmtFaults {
+    /// Answer everything `501 feature_not_installed`.
+    not_implemented: bool,
+    /// Every problem document carries this `code` instead of its own.
+    code_override: Option<&'static str>,
+    /// Serve another tenant's route to `t1`'s token (a leaking stub).
+    foreign_allowed: bool,
+}
+
+/// One request the stub served.
+#[derive(Debug, Clone)]
+struct MgmtReq {
+    method: String,
+    target: String,
+    idempotency_key: Option<String>,
+    if_match: Option<String>,
+    body: Option<serde_json::Value>,
+}
+
+struct MgmtStub {
+    tls: Arc<rustls::ServerConfig>,
+    faults: MgmtFaults,
+    log: Mutex<Vec<MgmtReq>>,
+    /// id -> (plugin, settings, version).
+    installs: Mutex<BTreeMap<String, (String, serde_json::Value, u64)>>,
+}
+
+/// A SEAM-20 problem document with `code` and, when given, one field error at `pointer`.
+fn problem(status: u16, code: &str, pointer: Option<&str>) -> (u16, Option<serde_json::Value>) {
+    let mut p = serde_json::json!({
+        "type": format!("urn:nv-stx:problem:{code}"), "title": "t", "status": status, "code": code,
+        "detail": "d", "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz", "retry": { "class": "no" }, "effect": "none",
+    });
+    if let Some(ptr) = pointer {
+        p["field_errors"] = serde_json::json!([{
+            "code": "MGT_FIELD_INVALID", "field_id": "plugin", "pointer": ptr, "schema_digest": "sha256:0",
+            "constraint": "required", "correction": "name a plugin",
+        }]);
+    }
+    (status, Some(p))
+}
+
+fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_json::Value>) {
+    use serde_json::{Value, json};
+    if !bearer_ok {
+        return problem(401, "unauthenticated", None);
+    }
+    if d.faults.not_implemented {
+        return problem(501, "feature_not_installed", None);
+    }
+    let parts: Vec<&str> = q.target.split('/').collect();
+    let [
+        "",
+        "v1",
+        "tenants",
+        tenant,
+        "plugin-installations",
+        ref rest @ ..,
+    ] = parts[..]
+    else {
+        return problem(404, "not_found", None);
+    };
+    if tenant != "t1" && !d.faults.foreign_allowed {
+        return problem(403, "permission_denied", None);
+    }
+    let view = |id: &str, (plugin, settings, version): &(String, Value, u64)| json!({ "id": id, "plugin": plugin, "settings": settings, "version": version });
+    let mut m = d.installs.lock().unwrap();
+    match (q.method.as_str(), rest) {
+        ("POST", []) => {
+            let Some(plugin) = q
+                .body
+                .as_ref()
+                .and_then(|b| b.get("plugin"))
+                .and_then(Value::as_str)
+            else {
+                return problem(422, "validation_failed", Some("/plugin"));
+            };
+            let settings = q.body.as_ref().and_then(|b| b.get("settings")).cloned();
+            let id = format!("pi-{}", m.len() + 1);
+            let e = (plugin.to_owned(), settings.unwrap_or(json!({})), 1);
+            let v = view(&id, &e);
+            m.insert(id, e);
+            (201, Some(v))
+        }
+        ("GET", [id]) => match m.get(*id) {
+            Some(e) => (200, Some(view(id, e))),
+            None => problem(404, "not_found", None),
+        },
+        ("PATCH", [id]) => match m.get_mut(*id) {
+            None => problem(404, "not_found", None),
+            Some(e) if q.if_match.as_deref() != Some(format!("\"{}\"", e.2).as_str()) => {
+                problem(412, "precondition_failed", None)
+            }
+            Some(e) => {
+                if let Some(s) = q.body.as_ref().and_then(|b| b.get("settings")) {
+                    e.1 = s.clone();
+                }
+                e.2 += 1;
+                (200, Some(view(id, e)))
+            }
+        },
+        ("DELETE", [id]) => match m.remove(*id) {
+            Some(_) => (204, None),
+            None => problem(404, "not_found", None),
+        },
+        _ => problem(404, "not_found", None),
+    }
+}
+
+async fn mgmt_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut c: BufStream<S>,
+    d: &MgmtStub,
+) -> std::io::Result<()> {
+    let Some(raw) = http1::read_head(&mut c).await? else {
+        return Ok(());
+    };
+    let req = http1::parse_request(&raw)?;
+    let mut body = Vec::new();
+    let fr = http1::framing(&req.headers, false)?;
+    http1::read_body(&mut c, fr, 1 << 20, |b| body.extend_from_slice(b)).await?;
+    let h = |n: &str| http1::header(&req.headers, n).map(str::to_owned);
+    let q = MgmtReq {
+        method: req.method.clone(),
+        target: req.target.clone(),
+        idempotency_key: h("idempotency-key"),
+        if_match: h("if-match"),
+        body: serde_json::from_slice(&body).ok(),
+    };
+    let bearer_ok = h("authorization") == Some(format!("Bearer {MGMT_TOKEN}"));
+    d.log.lock().unwrap().push(q.clone());
+    let (status, mut doc) = mgmt_route(d, &q, bearer_ok);
+    if let (Some(code), Some(p)) = (d.faults.code_override, doc.as_mut())
+        && !(200..300).contains(&status)
+    {
+        p["code"] = serde_json::Value::from(code);
+    }
+    let bytes = doc
+        .map(|v| serde_json::to_vec(&v).unwrap())
+        .unwrap_or_default();
+    let ct = if (200..300).contains(&status) {
+        "application/json"
+    } else {
+        "application/problem+json"
+    };
+    http1::write_head(
+        &mut c,
+        &format!("HTTP/1.1 {status} X"),
+        &[
+            ("content-type".into(), ct.into()),
+            ("content-length".into(), bytes.len().to_string()),
+        ],
+    )
+    .await?;
+    c.write_all(&bytes).await?;
+    c.flush().await
+}
+
+/// Starts the stub on `b`'s runtime: (stub, its CA, its binding for the implicit actor, its URL).
+fn mgmt_stub(
+    b: &Bed,
+    faults: MgmtFaults,
+) -> (
+    Arc<MgmtStub>,
+    CertificateDer<'static>,
+    run::MgmtBinding,
+    String,
+) {
+    let (ca, chain, key) = pki();
+    let stub = Arc::new(MgmtStub {
+        tls: tls::server(chain, key).unwrap(),
+        faults,
+        log: Mutex::new(Vec::new()),
+        installs: Mutex::new(BTreeMap::new()),
+    });
+    let l =
+        b.rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+    let url = format!("https://localhost:{}", l.local_addr().unwrap().port());
+    let d = stub.clone();
+    b.rt.spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let d = d.clone();
+            tokio::spawn(async move {
+                if let Ok(t) = tokio_rustls::TlsAcceptor::from(d.tls.clone())
+                    .accept(tcp)
+                    .await
+                {
+                    let _ = mgmt_conn(BufStream::new(t), &d).await;
+                }
+            });
+        }
+    });
+    let client = nv_stx_scenarios::mgmt::HttpsClient::new(
+        nv_stx_scenarios::mgmt::Endpoint::parse(&url).unwrap(),
+        tls::client(vec![ca.clone()]).unwrap(),
+        nv_stx_scenarios::mgmt::Secret::new(MGMT_TOKEN.into()).unwrap(),
+    );
+    let binding = run::MgmtBinding {
+        actor: None,
+        client: Arc::new(client),
+    };
+    (stub, ca, binding, url)
+}
+
+fn mgmt_scenario() -> Scenario {
+    Scenario::parse(MGMT_SCENARIO).unwrap()
+}
+
+fn mgmt_opts(binding: &run::MgmtBinding, vars: &[(&str, &str)]) -> Options {
+    Options {
+        vars: vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        mgmt: vec![binding.clone()],
+        ..opts()
+    }
+}
+
+const MGMT_VARS: [(&str, &str); 2] = [("tenant", "t1"), ("plugin", PLUGIN)];
+
+/// The token never reaches the evidence, and neither does a request or response body or a filled value.
+fn no_mgmt_secret_or_value(o: &RunOutput) {
+    let raw = String::from_utf8_lossy(&o.steps_raw).into_owned();
+    let text = raw.clone() + &serde_json::to_string(&o.record).unwrap();
+    assert!(!text.contains(MGMT_TOKEN), "the token reached the evidence");
+    for v in [PLUGIN, "pi-1", "\"settings\""] {
+        assert!(
+            !raw.contains(v),
+            "`{v}` (a body or filled value) reached steps.json.raw"
+        );
+    }
+}
+
+#[test]
+fn mgmt_steps_pass_and_a_saved_id_is_reused_in_later_paths() {
+    let b = bed(Faults::default());
+    let (stub, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &mgmt_opts(&binding, &MGMT_VARS),
+    ));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
+    assert_eq!(results(&o), [StepResult::AsExpected; 8]);
+    let observed: Vec<Option<u16>> = o.steps.iter().map(|s| s.observed_status).collect();
+    let want: [u16; 8] = [200, 201, 200, 200, 422, 403, 204, 204];
+    assert_eq!(observed, want.map(Some));
+    let log = stub.log.lock().unwrap().clone();
+    let lines: Vec<String> = log
+        .iter()
+        .map(|q| format!("{} {}", q.method, q.target))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "POST /v1/tenants/t1/plugin-installations",
+            "GET /v1/tenants/t1/plugin-installations/pi-1",
+            "PATCH /v1/tenants/t1/plugin-installations/pi-1",
+            "POST /v1/tenants/t1/plugin-installations",
+            "GET /v1/tenants/other/plugin-installations/pi-1",
+            "DELETE /v1/tenants/t1/plugin-installations/pi-1",
+        ]
+    );
+    assert_eq!(
+        log[0].body,
+        Some(serde_json::json!({ "plugin": PLUGIN, "settings": { "level": 3 } }))
+    );
+    assert_eq!(
+        log[0].idempotency_key.as_deref(),
+        Some("install-compress-zstd")
+    );
+    assert_eq!(
+        log[2].if_match.as_deref(),
+        Some("\"1\""),
+        "the saved version"
+    );
+    assert!(
+        stub.installs.lock().unwrap().is_empty(),
+        "the DELETE step removed it"
+    );
+    assert_eq!(o.steps[1].saved, ["installation"]);
+    assert_eq!(o.steps[2].saved, ["version"]);
+    assert_eq!(
+        (o.steps[1].method, o.steps[1].key.as_str()),
+        (Some("POST"), "/v1/tenants/{tenant}/plugin-installations"),
+        "the path as written"
+    );
+    assert_eq!(
+        o.steps[4].observed_code.as_deref(),
+        Some("validation_failed")
+    );
+    assert_eq!(o.steps[4].observed_pointers, ["/plugin"]);
+    assert_eq!(o.record.assertions.len(), 8);
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    assert_eq!(o.record.assertions[1].id, "install");
+    assert_eq!(o.record.assertions[4].id, "step-5-mgmt");
+    assert!(o.cleanup.is_empty(), "{:?}", o.cleanup);
+    no_mgmt_secret_or_value(&o);
+    let (_, verdict) = validated(&o, "mgmt-pass");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+#[test]
+fn a_mgmt_problem_code_mismatch_is_a_product_failure() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(
+        &b,
+        MgmtFaults {
+            code_override: Some("invalid_request"),
+            ..MgmtFaults::default()
+        },
+    );
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &mgmt_opts(&binding, &MGMT_VARS),
+    ));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.step, d.result, d.observed_status),
+        (5, StepResult::Mismatch, Some(422)),
+        "the status was right; the code was not"
+    );
+    assert_eq!(d.observed_code.as_deref(), Some("invalid_request"));
+    assert_eq!(results(&o)[5..], [StepResult::NotRun; 3]);
+    let failed: Vec<&str> = o
+        .record
+        .assertions
+        .iter()
+        .filter(|a| !a.passed)
+        .map(|a| a.id.as_str())
+        .collect();
+    assert_eq!(failed, ["step-5-mgmt"]);
+    // the S3 object the run put was cleaned up; a mgmt step is never undone
+    assert_eq!(o.cleanup.len(), 1);
+    assert_eq!(
+        (o.cleanup[0].key.as_str(), o.cleanup[0].deleted),
+        (MGMT_OBJECT, true)
+    );
+    no_mgmt_secret_or_value(&o);
+    validated(&o, "mgmt-code");
+}
+
+#[test]
+fn a_mgmt_negative_passes_refused_by_its_code_and_fails_when_accepted() {
+    // PRESERVE: the foreign-tenant read is refused 403 permission_denied
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &mgmt_opts(&binding, &MGMT_VARS),
+    ));
+    assert_eq!(o.record.outcome, Outcome::Pass);
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "foreign")
+        .unwrap();
+    assert_eq!(neg.polarity, evidence::Polarity::Negative);
+    assert_eq!(neg.paired_positive.as_deref(), Some("own"));
+    assert_eq!(neg.expected_guard.as_deref(), Some("permission_denied"));
+    assert_eq!(neg.observed_guard.as_deref(), Some("permission_denied"));
+    assert!(neg.passed);
+    validated(&o, "mgmt-neg-refused");
+    // DENY: a stub that serves the foreign route: the forbidden read was accepted
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(
+        &b,
+        MgmtFaults {
+            foreign_allowed: true,
+            ..MgmtFaults::default()
+        },
+    );
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &mgmt_opts(&binding, &MGMT_VARS),
+    ));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.step, d.result, d.observed_status),
+        (6, StepResult::Mismatch, Some(200))
+    );
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "foreign")
+        .unwrap();
+    assert_eq!(
+        neg.observed_guard.as_deref(),
+        Some(evidence::OBSERVED_ACCEPTED)
+    );
+    assert!(!neg.passed);
+    no_mgmt_secret_or_value(&o);
+    let (_, verdict) = validated(&o, "mgmt-neg-accepted");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+#[test]
+fn a_mgmt_501_is_unsupported() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(
+        &b,
+        MgmtFaults {
+            not_implemented: true,
+            ..MgmtFaults::default()
+        },
+    );
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &mgmt_opts(&binding, &MGMT_VARS),
+    ));
+    assert_eq!(o.record.outcome, Outcome::Unsupported);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.step, d.result, d.observed_status),
+        (2, StepResult::Unsupported, Some(501))
+    );
+    assert_eq!(d.observed_code.as_deref(), Some("feature_not_installed"));
+    assert_eq!(o.record.assertions.len(), 1, "only the put's");
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    validated(&o, "mgmt-501");
+}
+
+#[test]
+fn an_unfilled_placeholder_or_a_missing_binding_sends_nothing_and_is_a_harness_failure() {
+    let b = bed(Faults::default());
+    let (stub, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    // no value for {plugin}
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &mgmt_opts(&binding, &[("tenant", "t1")]),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (2, StepResult::NotSent));
+    let why = o.record.harness_failure.as_deref().unwrap_or_default();
+    assert!(
+        why.contains("nothing was sent") && why.contains("placeholder `{plugin}` has no value"),
+        "{why}"
+    );
+    assert!(stub.log.lock().unwrap().is_empty(), "nothing was sent");
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    validated(&o, "mgmt-unfilled");
+    // no management endpoint bound
+    let o = b.rt.block_on(run::run(
+        &mgmt_scenario(),
+        &b.ep,
+        &Options {
+            vars: mgmt_opts(&binding, &MGMT_VARS).vars,
+            ..opts()
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(o.deciding_step().unwrap().result, StepResult::NotSent);
+    assert!(stub.log.lock().unwrap().is_empty(), "nothing was sent");
+    // the CLI refuses that before any request
+    let sc = mgmt_scenario();
+    let e = run::check_mgmt(&sc, [None::<&str>; 0]).unwrap_err();
+    assert!(e.contains("no management endpoint is bound"), "{e}");
+    assert!(run::check_mgmt(&sc, [None::<&str>]).is_ok());
+    assert!(
+        run::check_mgmt(&sc, [None::<&str>, None])
+            .unwrap_err()
+            .contains("twice")
+    );
+    assert!(
+        run::check_mgmt(&sc, [Some("a")])
+            .unwrap_err()
+            .contains("not a declared")
+    );
+}
+
+#[test]
+fn the_cli_reads_the_mgmt_token_from_a_0600_file_and_never_prints_it() {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let dir = scratch("cli-mgmt");
+    let sc_dir = dir.join("mgt").join("plugin-installation");
+    std::fs::create_dir_all(&sc_dir).unwrap();
+    let sc_file = sc_dir.join("scenario.toml");
+    std::fs::write(&sc_file, MGMT_SCENARIO).unwrap();
+    // one --ca file trusts both the S3 double and the management stub
+    let ca = dir.join("ca.pem");
+    std::fs::write(
+        &ca,
+        pem("CERTIFICATE", &b.ca) + &pem("CERTIFICATE", &mgmt_ca),
+    )
+    .unwrap();
+    let private = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        p
+    };
+    let creds = private(
+        "creds",
+        &format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n"),
+    );
+    let token = private("token", &format!("{MGMT_TOKEN}\n"));
+    let cli = |out: &str, mgmt: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+            .args(["scenario", "run"])
+            .arg(&sc_file)
+            .arg("--endpoint")
+            .arg(b.ep.addr.to_string())
+            .args(["--host", "localhost", "--ca"])
+            .arg(&ca)
+            .arg("--creds")
+            .arg(&creds)
+            .args([
+                "--bucket",
+                "scen",
+                "--level",
+                "unit",
+                "--source-revision",
+                REVISION,
+            ])
+            .args(["--var", "tenant=t1", "--var"])
+            .arg(format!("plugin={PLUGIN}"))
+            .arg("--out")
+            .arg(dir.join(out))
+            .args(mgmt)
+            .output()
+            .unwrap()
+    };
+    let bind = ["--mgmt".to_owned(), format!("{url},{}", token.display())];
+    let o = cli("out", &bind);
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario mgt/plugin-installation: Pass; record"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(MGMT_TOKEN) && !stderr.contains(MGMT_TOKEN));
+    for f in [run::RECORD_FILE, run::STEPS_RAW] {
+        let text = std::fs::read_to_string(dir.join("out").join(f)).unwrap();
+        assert!(!text.contains(MGMT_TOKEN), "{f} holds the token");
+    }
+    let sent = stub.log.lock().unwrap().len();
+    assert_eq!(sent, 6, "the six mgmt steps reached the stub");
+    // DENY: no --mgmt for a scenario with mgmt steps, and a token file others can read, are usage errors; nothing runs
+    let o = cli("unbound", &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no management endpoint is bound"));
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let o = cli("wide", &bind);
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("0600") && !stderr.contains(MGMT_TOKEN),
+        "{stderr}"
+    );
+    assert_eq!(
+        stub.log.lock().unwrap().len(),
+        sent,
+        "the refused runs sent nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

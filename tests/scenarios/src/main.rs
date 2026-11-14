@@ -640,15 +640,22 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      [--dev-limitation <registered>]... [--source-revision <40-hex>] [--step-timeout-s <s>]\n       \
      nv-stx-scenarios scenario run <scenario.toml> --actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>... \
      --ca <ca.pem> --out <dir> [same options]  (one --actor per declared [[actor]]; never with --endpoint, --host, \
-     --creds or --bucket)";
+     --creds or --bucket)\n       \
+     mgmt steps add [--mgmt <https://host[:port]>,<0600 token file>] (no [[actor]]) or \
+     [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
+     [--var <name>=<value>]...";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
 /// a key the cleanup could not delete is named on stderr (`left behind: <key>`) and never changes the exit code.
 /// Credentials come only from the 0600 file (`Credentials::from_file`), never from argv, and are never printed. A
 /// scenario with `[[actor]]` binds each actor with `--actor <name>=<ip:port>,<sni>,<creds file>,<bucket>` (WP-D3-01
-/// task 3) under the shared `--ca`; the bound set must be exactly the declared one.
+/// task 3) under the shared `--ca`; the bound set must be exactly the declared one. `mgmt` steps (S2.9 part A) go to
+/// the management endpoint of `--mgmt <url>,<token file>` or, per actor, `--mgmt-actor <name>=<url>,<token file>`,
+/// under the same `--ca`; the session token comes only from its 0600 file (`mgmt::read_secret_file`) and is never
+/// printed. `--var <name>=<value>` seeds a placeholder.
 fn scenario_cmd(args: &[String]) -> ExitCode {
+    use nv_stx_scenarios::mgmt;
     use nv_stx_scenarios::s3load::tls;
     use nv_stx_scenarios::scenario::{Scenario, run};
     use nv_stx_scenarios::sigv4::Credentials;
@@ -711,7 +718,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             Bound::Single(run::Endpoint {
                 addr,
                 host,
-                tls,
+                tls: tls.clone(),
                 bucket,
                 region,
                 creds,
@@ -789,11 +796,68 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             .ok()
             .filter(|d| !d.is_zero())
             .ok_or("--step-timeout-s must be positive")?;
+        // every value of a repeatable flag
+        let all = |flag: &str| -> Result<Vec<&String>, String> {
+            args.iter()
+                .enumerate()
+                .filter(|(_, a)| *a == flag)
+                .map(|(i, _)| args.get(i + 1).ok_or(format!("{flag} needs a value")))
+                .collect()
+        };
+        let mgmt_client = |what: &str, v: &str| -> Result<Arc<mgmt::HttpsClient>, String> {
+            let (url, token) = v.split_once(',').ok_or_else(|| {
+                format!("{what}: expected <https://host[:port]>,<0600 token file>")
+            })?;
+            let endpoint = mgmt::Endpoint::parse(url).map_err(|e| format!("{what}: {e}"))?;
+            let token = mgmt::read_secret_file(std::path::Path::new(token))
+                .map_err(|e| format!("{what}: {e}"))?;
+            Ok(Arc::new(mgmt::HttpsClient::new(
+                endpoint,
+                tls.clone(),
+                token,
+            )))
+        };
+        let mut mgmt_bound = Vec::new();
+        let single = all("--mgmt")?;
+        let per_actor = all("--mgmt-actor")?;
+        if !single.is_empty() && !per_actor.is_empty() {
+            return Err("--mgmt and --mgmt-actor do not mix".to_owned());
+        }
+        for v in single {
+            mgmt_bound.push(run::MgmtBinding {
+                actor: None,
+                client: mgmt_client("--mgmt", v)?,
+            });
+        }
+        for v in per_actor {
+            let (name, rest) = v.split_once('=').ok_or_else(|| {
+                format!("--mgmt-actor `{v}` is not <name>=<https://host[:port]>,<token file>")
+            })?;
+            mgmt_bound.push(run::MgmtBinding {
+                actor: Some(name.to_owned()),
+                client: mgmt_client(&format!("--mgmt-actor {name}"), rest)?,
+            });
+        }
+        run::check_mgmt(&sc, mgmt_bound.iter().map(|m| m.actor.as_deref()))?;
+        let mut vars = std::collections::BTreeMap::new();
+        for v in all("--var")? {
+            let (name, value) = v
+                .split_once('=')
+                .ok_or_else(|| format!("--var `{v}` is not <name>=<value>"))?;
+            if !nv_stx_scenarios::scenario::valid_var_name(name) {
+                return Err(format!("--var `{name}` is not 1-64 of [a-z0-9_]"));
+            }
+            if vars.insert(name.to_owned(), value.to_owned()).is_some() {
+                return Err(format!("--var `{name}` is given twice"));
+            }
+        }
         let opts = run::Options {
             level,
             source_revision,
             dev_limitations,
             step_timeout,
+            vars,
+            mgmt: mgmt_bound,
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))

@@ -199,6 +199,7 @@ fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
         bucket_has_folders: false,
         folders: Vec::new(),
         caller_mapping: None,
+        role_bindings: Vec::new(),
     }
 }
 
@@ -257,6 +258,7 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
         bucket_has_folders: false,
         folders: Vec::new(),
         caller_mapping: None,
+        role_bindings: Vec::new(),
     };
     // PRESERVE: a named bucket answered with its context, or with `None` when the name is not a bucket here
     assert!(with(Some(ctx.clone())).check_against(&named).is_ok());
@@ -299,6 +301,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
             bucket_has_folders: false,
             folders: Vec::new(),
             caller_mapping: None,
+            role_bindings: Vec::new(),
         }
     };
     let doc: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
@@ -376,6 +379,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
         bucket_has_folders: false,
         folders: Vec::new(),
         caller_mapping: None,
+        role_bindings: Vec::new(),
     };
     assert!(a.check_against(&other).is_ok());
     // the document is never rendered
@@ -492,6 +496,7 @@ fn ct_md_65_policy_state_owners() {
             bucket_has_folders: false,
             folders: Vec::new(),
             caller_mapping: None,
+            role_bindings: Vec::new(),
         }
     };
     // PRESERVE: an owned bucket with its owner, with and without a namespace owner
@@ -540,6 +545,7 @@ fn ct_md_65_policy_state_bucket_versioning() {
         bucket_has_folders: false,
         folders: Vec::new(),
         caller_mapping: None,
+        role_bindings: Vec::new(),
     };
     for v in [
         Versioning::Unversioned,

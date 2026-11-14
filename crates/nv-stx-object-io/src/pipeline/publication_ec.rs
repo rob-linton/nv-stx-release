@@ -79,7 +79,7 @@ pub(super) fn stamp(
         });
     }
     for (j, p) in ec.parity.iter().enumerate() {
-        let mut entry = directory_entry(p, req.placement_generation)?;
+        let mut entry = directory_entry(p, &[], req.placement_generation)?;
         entry.stripe = Some(StripeRef {
             stripe_id: stripe_id.clone(),
             member_index: u32::try_from(k.saturating_add(j))
