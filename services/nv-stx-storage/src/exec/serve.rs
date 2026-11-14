@@ -1183,6 +1183,8 @@ impl<S: ExecSource> ExecHost<S> {
         #[cfg(feature = "bed-config-source")]
         if let Some(ack) = &bench {
             ack.set_sealer(Arc::clone(&self.sealer));
+            // measurement-only: the reserve drain profile reads its publications and places (when on)
+            super::reserve_prof::register_ack(ack);
         }
         // q87 MP2b: CP-017's upload gate waits for the local window (an answered one-sync Complete is published first)
         if let Some(b) = &bench {
@@ -2074,11 +2076,15 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
 }
 
 fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
+    // measurement-only: the reserve drain profile names this sealer's readings (when on)
+    super::reserve_prof::register(&sealer);
     let spawned = std::thread::Builder::new()
         .name("nvstx-audit-seal".into())
         .spawn(move || {
             loop {
+                let slept = super::reserve_prof::stamp();
                 std::thread::sleep(SEAL_TICK);
+                super::reserve_prof::slept(slept);
                 rt.block_on(sealer.run_once(meta.authority()));
             }
         });

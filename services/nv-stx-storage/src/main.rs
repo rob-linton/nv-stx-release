@@ -143,6 +143,9 @@ fn main() -> ExitCode {
     #[cfg(feature = "bed-config-source")]
     log::install(&pools::spool::LOG);
     log::startup();
+    // measurement-only: the reserve drain profile's knob, read once (off: nothing recorded, no thread)
+    #[cfg(feature = "data-path")]
+    exec::reserve_prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
