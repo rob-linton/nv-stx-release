@@ -1809,7 +1809,15 @@ pub struct PolicyStateAnswer {
     /// (S4.7, wire field 10) The verified caller's IdentityMapping subject row, read only when a folder is `Present`;
     /// `None`: no mapping (or no folder present).
     pub caller_mapping: Option<CallerSidMapping>,
+    /// (S4.7 slice 3, wire field 11) The verified caller's own `Active` NamespaceRoleBinding `0x43` rows in the
+    /// endpoint's namespace (principal subjects only; groups are not held), read in this snapshot and fenced by
+    /// `NsPolicy` (every stripe) or `BucketPolicy(b)`. At most [`ROLE_BINDINGS_ANSWERED_MAX`]; a namespace over the
+    /// read bound answers none (refused, never truncated), so only ownership decides there.
+    pub role_bindings: Vec<crate::records::role_binding::NamespaceRoleBinding>,
 }
+
+/// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
+pub const ROLE_BINDINGS_ANSWERED_MAX: usize = 32;
 
 impl PolicyStateAnswer {
     /// The answer holds every distinct requested key exactly once and no other key, and a bucket context only for a
@@ -1857,6 +1865,18 @@ impl PolicyStateAnswer {
         }
         self.check_namespace_authority()?;
         self.check_bucket_policy()?;
+        // SEAM-03 INV-MD-34: (S4.7 slice 3) a bounded set of active bindings, never a revoked one
+        if self.role_bindings.len() > ROLE_BINDINGS_ANSWERED_MAX
+            || self.role_bindings.iter().any(|b| {
+                use crate::records::role_binding::{BindingBody as _, RoleBindingState};
+                b.binding_state() != Some(RoleBindingState::Active)
+            })
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "role bindings over the bound or not active",
+            ));
+        }
         // SEAM-03 INV-MD-34: (S4.7) the folder gate, one answer per requested prefix, the nearest descriptor only
         folders::check_folders(
             self.bucket.is_some(),

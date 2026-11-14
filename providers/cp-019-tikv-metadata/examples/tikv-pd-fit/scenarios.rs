@@ -5674,6 +5674,7 @@ async fn s12_bed_seed_bucket_policy_state(
                     .map_err(|err| format!("guard set {err:?}"))?;
                 Ok(PolicySnapshot {
                     guards,
+                    role_grants: None,
                     scope: e,
                     bucket: Some(bucket),
                     policy_generation: ans.namespace_authority.policy_generation,

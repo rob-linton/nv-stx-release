@@ -142,6 +142,13 @@ pub(crate) struct Double {
     /// (bucket ops PR2b) The namespace owner every `ReadPolicyState` answers instead of the golden answer's; `None`
     /// keeps the golden one.
     pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
+    /// (S4.7 slice 3) The NamespaceRoleBinding `0x43` bodies every `ReadPolicyState` of a namespace answers (field 11),
+    /// as (namespace, body); CP-019 answers only the caller's own, so this double may answer more and the lb must still
+    /// count only the caller's.
+    pub(crate) role_bindings: Vec<(
+        [u8; 16],
+        nv_stx_metadata::records::role_binding::NamespaceRoleBinding,
+    )>,
     /// `ResolveRead` answers [`resolved_plan`] (a released 5-byte version); otherwise the availability failure.
     pub(crate) serves_plan: bool,
     /// With `serves_plan`: `Some(true)`, the plan's version stores [`PLAN_CONTENT_TYPE`] and [`PLAN_USER_METADATA`];
@@ -537,6 +544,7 @@ impl Double {
             envelopes: Mutex::new(Vec::new()),
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
+            role_bindings: Vec::new(),
             serves_plan: false,
             serves_marker: false,
             plan_lineage: false,
@@ -939,6 +947,12 @@ impl Double {
             (golden_req, base)
         });
         let mut a: PolicyStateAnswer = base.clone();
+        a.role_bindings = self
+            .role_bindings
+            .iter()
+            .filter(|(ns, _)| ns.as_slice() == namespace)
+            .map(|(_, b)| b.clone())
+            .collect();
         if let Some(owner) = self.namespace_owner {
             a.namespace_owner = owner.map(|o| PrincipalId::from_bytes(o).expect("owner"));
         }

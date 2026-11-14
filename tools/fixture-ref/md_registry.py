@@ -192,7 +192,14 @@ def body_schemas(fams):
             continue  # the document lists the body now: its row applies, this entry no longer does
         assert (dom, tag) in tags, f"pending body for unregistered {dom} family 0x{tag:02X}"
         for sid, ver, msg, src in entries:
-            assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
+            # §3.5: 0x03, or the owning seam's number for a body another seam owns: SEAM-14's role bindings carry 0x0E
+            # (the SEAM-03 owner nv-stx5's allocation of 14 November 2026), and nothing else may
+            if sid >> 8 == 0x0E:
+                assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
+                    f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            else:
+                assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
             assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
             seen.add(sid)
             out.setdefault((dom, tag), []).append((sid, ver, msg, src))
