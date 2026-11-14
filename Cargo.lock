@@ -2995,6 +2995,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
  "nv-stx-cp-014-xfs-store",
  "nv-stx-cp-015-nvidia-transport",
