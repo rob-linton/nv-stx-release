@@ -944,11 +944,27 @@ fn first_unserved_principal_facts() -> bool {
 }
 
 /// Kernel acceptance of an authorization decision (SEAM-14 §3.11; D36 P5-3d-3a G1), behind the feature
-/// `capabilities` like every other nv-stx-auth use in the kernel.
-#[cfg(feature = "capabilities")]
+/// `capabilities` like every other nv-stx-auth use in the kernel; (S4.18 B3a) the owner-read acceptance and the
+/// accepted type itself also behind `backup-read-mint` (nv-stx-storage's), which links nv-stx-auth without its
+/// `mint` half.
+#[cfg(any(feature = "capabilities", feature = "backup-read-mint"))]
 mod accept;
 #[cfg(feature = "capabilities")]
-pub use accept::{AcceptRefusal, AcceptedDecision, accept_decision};
+pub use accept::accept_decision;
+#[cfg(feature = "backup-read-mint")]
+pub use accept::accept_owner_read_decision;
+#[cfg(any(feature = "capabilities", feature = "backup-read-mint"))]
+pub use accept::{AcceptRefusal, AcceptedDecision};
+
+/// (S4.18 B3a) The backup read mint: the context storage's `repository.get` (0x0102) handler reads one repository
+/// object under (kernel feature `backup-read-mint`, nv-stx-storage's `dev-gate` alone).
+#[cfg(feature = "backup-read-mint")]
+mod backup_read;
+#[cfg(feature = "backup-read-mint")]
+pub use backup_read::{
+    ACTION_GET_OBJECT, ACTION_GET_OBJECT_VERSION, BackupReadTarget, backup_repository_root,
+    mint_backup_read_context,
+};
 
 #[cfg(test)]
 mod s3_input_tests;
@@ -1254,7 +1270,8 @@ pub fn mint_recovery_context(
     feature = "bootstrap-mint",
     feature = "namespace-profile-mint",
     feature = "cluster-session-mint",
-    feature = "backup-policy-mint"
+    feature = "backup-policy-mint",
+    feature = "backup-read-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
