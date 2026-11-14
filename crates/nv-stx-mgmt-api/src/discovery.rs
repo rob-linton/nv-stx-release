@@ -329,8 +329,22 @@ pub struct DataReadiness {
     pub ready: bool,
     /// `unconfigured` on an empty host.
     pub state: String,
-    /// Stable reason codes.
+    /// Stable reason codes: each one means "not ready".
     pub reasons: Vec<String>,
+    /// (WP-D3-17 L2b; the SEAM-19 key owner's condition (a)) Conditions an operator must see that never make the node
+    /// not ready, from the closed `nv_stx_config::readiness::AdvisoryCode` set: an unknown name does not decode.
+    /// Additive and optional: omitted when empty, and absent decodes as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<nv_stx_config::readiness::AdvisoryCode>,
+}
+
+impl DataReadiness {
+    /// Adds `advisory` once; `ready`, `state` and `reasons` are untouched (an advisory never makes the node not ready).
+    pub fn advise(&mut self, advisory: nv_stx_config::readiness::AdvisoryCode) {
+        if !self.advisories.contains(&advisory) {
+            self.advisories.push(advisory);
+        }
+    }
 }
 
 /// One role of [`Readiness`] (MVP §3 L236: readiness is kept per role).
@@ -446,6 +460,7 @@ impl Readiness {
                 ready: false,
                 state: "unconfigured".to_owned(),
                 reasons: vec!["no_storage_profile_installed".to_owned()],
+                advisories: Vec::new(),
             },
             roles: crate::node::empty_host_roles(),
             installed_count: 0,
@@ -1146,6 +1161,47 @@ mod tests {
             1
         );
         assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
+    }
+
+    /// WP-D3-17 L2b, the SEAM-19 key owner's condition (a): an advisory is never a reason. ALLOW: a ready data section
+    /// with a stale revocation feed stays `ready: true` with `reasons` empty, and `advisories` names
+    /// `revocation_feed_stale` (once, however often it is advised); the body round-trips. PRESERVE (additive): with no
+    /// advisory the member is omitted, and a body without it decodes as empty. DENY: an advisory outside the closed set
+    /// does not decode.
+    #[test]
+    fn l2b_a_stale_feed_is_an_advisory_never_a_reason() {
+        use nv_stx_config::readiness::AdvisoryCode;
+        let mut d = DataReadiness {
+            ready: true,
+            state: "ready".to_owned(),
+            reasons: Vec::new(),
+            advisories: Vec::new(),
+        };
+        // PRESERVE: omitted when empty, absent decodes as empty
+        let quiet = serde_json::to_value(&d).unwrap();
+        assert!(quiet.get("advisories").is_none(), "{quiet}");
+        assert_eq!(serde_json::from_value::<DataReadiness>(quiet).unwrap(), d);
+        // ALLOW
+        d.advise(AdvisoryCode::RevocationFeedStale);
+        d.advise(AdvisoryCode::RevocationFeedStale);
+        assert!(d.ready);
+        assert!(d.reasons.is_empty());
+        assert_eq!(d.advisories, vec![AdvisoryCode::RevocationFeedStale]);
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["ready"], true);
+        assert_eq!(v["reasons"], serde_json::json!([]));
+        assert_eq!(
+            v["advisories"],
+            serde_json::json!(["revocation_feed_stale"])
+        );
+        assert_eq!(
+            serde_json::from_value::<DataReadiness>(v.clone()).unwrap(),
+            d
+        );
+        // DENY: the set is closed
+        let mut unknown = v;
+        unknown["advisories"] = serde_json::json!(["revocation_feed_gone"]);
+        assert!(serde_json::from_value::<DataReadiness>(unknown).is_err());
     }
 
     /// The resume route's readiness (`ResumeReadiness`, owner ruling 13 November 2026): an unknown count is JSON

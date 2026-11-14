@@ -602,6 +602,56 @@ fn the_manifest_has_the_approved_shape() {
     }
 }
 
+/// F1 (EX-D0-04 generic host, SEAM-19 §3.4): cp-023's and authn-reference's releases each pack their account's
+/// `sysusers.d` fragment, the bytes of `packaging/providers/<instance>/sysusers.d/nv-stx-provider.conf` read from the
+/// tree here (not the `include_bytes!` the producer uses), listed 0444 in `files[]` at the path `nv-stx-helper` reads:
+/// `nv_stx_config::core_layout::RELEASE_SYSUSERS`, read from that crate's source because xtask may not link it. cp-020's
+/// release, whose unit the helper never starts, packs none. Which accounts the helper requires, with which groups, is
+/// the helper's own test (`nv-stx-helper` `install_tests`).
+#[test]
+fn the_release_packs_its_sysusers_fragment() {
+    let src = std::fs::read_to_string(tree("crates/nv-stx-config/src/core_layout.rs")).unwrap();
+    assert!(
+        src.contains(&format!(
+            "pub const RELEASE_SYSUSERS: &str = \"{SYSUSERS_PATH}\";"
+        )),
+        "SYSUSERS_PATH is not nv-stx-config's RELEASE_SYSUSERS"
+    );
+    for (name, pb, packed) in [
+        ("cp-023", CP023, true),
+        ("authn-reference", AUTHN, true),
+        ("cp-020", CP020, false),
+    ] {
+        let inst = instance(name).unwrap();
+        let (nvx, req, _) = produce(inst, &dist(pb), &format!("sysusers-{name}"));
+        let m: Value =
+            serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap())
+                .unwrap();
+        let listed: Vec<&Value> = m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["path"] == SYSUSERS_PATH)
+            .collect();
+        if !packed {
+            assert!(listed.is_empty(), "{name}: no fragment");
+            continue;
+        }
+        let want = std::fs::read(tree(&format!(
+            "packaging/providers/{name}/sysusers.d/nv-stx-provider.conf"
+        )))
+        .unwrap();
+        assert_eq!(listed.len(), 1, "{name}: one fragment");
+        assert_eq!(listed[0]["mode"], "0444", "{name}");
+        assert_eq!(listed[0]["size"], want.len(), "{name}");
+        assert_eq!(listed[0]["sha256"], sha256_hex(&want).as_str(), "{name}");
+        assert!(
+            nvx.windows(want.len()).any(|w| w == want.as_slice()),
+            "{name}: the .nvx carries the fragment's bytes"
+        );
+    }
+}
+
 /// D3 and nv-stx6's ruling 4: the inventory maps to `unsafe_inventory`; a first-party unsafe crate makes
 /// `forbid_unsafe` false (an unsafe exception the projection then carries), and each third-party native crate is one
 /// `ffi[]` entry whose reason names only the crate and its version. A reason that would not be plain text, or a path,
@@ -732,6 +782,7 @@ fn the_instance_selector_refuses_no_match_and_two_rows() {
             name: "probe",
             select,
             kind: ProductServiceKind::General,
+            sysusers: None,
         };
         let e = resolve_in(&ws, &[row], &row).unwrap_err();
         assert!(
@@ -744,6 +795,7 @@ fn the_instance_selector_refuses_no_match_and_two_rows() {
         name: "cp-023-twin",
         select: Selector::Cp("CP-023"),
         kind: ProductServiceKind::ManagementHandler,
+        sysusers: None,
     };
     let rows = [*instance("cp-023").unwrap(), twin];
     let e = resolve_in(&ws, &rows, &rows[0]).unwrap_err();

@@ -416,12 +416,27 @@ fn spawn(
     spawn_on(fake, dev, epoch, FAST)
 }
 
+/// The feed's alert threshold for these tests: below every test decision's lifetime (hundreds of milliseconds), so the
+/// lifetime check (WP-D3-17 L2b) raises no reason unless a test asks for it ([`spawn_with`]).
+const STALENESS_MS: u64 = 1;
+
 /// [`spawn`] on schedule `timing`.
 fn spawn_on(
     fake: &Fake,
     dev: Arc<Mutex<Option<Arc<DeviceDecision>>>>,
     epoch: Arc<AtomicU64>,
     timing: Timing,
+) -> ServiceDecisions {
+    spawn_with(fake, dev, epoch, timing, STALENESS_MS)
+}
+
+/// [`spawn_on`] with the feed's alert threshold `max_staleness_ms`.
+fn spawn_with(
+    fake: &Fake,
+    dev: Arc<Mutex<Option<Arc<DeviceDecision>>>>,
+    epoch: Arc<AtomicU64>,
+    timing: Timing,
+    max_staleness_ms: u64,
 ) -> ServiceDecisions {
     ServiceDecisions::spawn(ServiceLoop {
         node: node(),
@@ -432,6 +447,7 @@ fn spawn_on(
         trust: fake.trust(),
         timing,
         now_ms: source::wall_ms,
+        max_staleness_ms,
     })
 }
 
@@ -478,6 +494,36 @@ fn until(within: Duration, what: &str, mut f: impl FnMut() -> bool) {
 }
 
 const WITHIN: Duration = Duration::from_secs(5);
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition 3 at run time: a held decision whose issued lifetime is not above the
+/// feed's alert threshold raises the readiness advisory (with a WARN; condition (a): an advisory, never a reason, so the
+/// reasons stay empty) and is still served (an alert, never a refusal). PRESERVE: the same decision under a threshold
+/// below its lifetime raises nothing.
+#[test]
+fn l2b_service_a_lifetime_not_above_the_threshold_raises_the_advisory_and_still_serves() {
+    let fake = Fake::new(decide(900));
+    let d = spawn_with(&fake, held_device(), epoch1(), FAST, 120_000);
+    let role = RoleKey::new();
+    let pop = role.pop(&d, STORAGE, 7);
+    until(WITHIN, "the first decision", || {
+        d.offer(STORAGE, &pop).is_ok()
+    });
+    assert_eq!(
+        d.advisories(),
+        vec![nv_stx_identity::revocation::watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY]
+    );
+    assert!(d.reasons().is_empty(), "{:?}", d.reasons());
+    assert!(d.offer(STORAGE, &pop).is_ok(), "still served");
+    // PRESERVE
+    let fake = Fake::new(decide(900));
+    let d = spawn_with(&fake, held_device(), epoch1(), FAST, 100);
+    let pop = role.pop(&d, STORAGE, 7);
+    until(WITHIN, "the first decision", || {
+        d.offer(STORAGE, &pop).is_ok()
+    });
+    assert!(d.reasons().is_empty());
+    assert!(d.advisories().is_empty());
+}
 
 #[test]
 fn l2a_service_allow_a_checked_decision_is_served_and_renewed_at_two_thirds() {

@@ -14,6 +14,28 @@ use crate::errors::ExtError;
 use crate::hooks::{BoundedReason, GateOutcome, HookId};
 use crate::plan::{PlanOperation, PlanRef};
 
+/// (S4.23 slice 1c) The bucket's own binding a metadata gate runs under: its ID, its generation and its stored
+/// settings (canonical JSON; `None` for a configless binding). `Debug` shows the settings' length only (tenant data).
+#[derive(Clone, Copy)]
+pub struct BindingRef<'a> {
+    /// The `BindingId`'s 16 bytes.
+    pub binding: [u8; 16],
+    /// The binding's generation (≥ 1).
+    pub generation: u64,
+    /// The binding's stored settings, or `None` for a configless binding (the worker then gets `{}`).
+    pub settings_json: Option<&'a [u8]>,
+}
+
+impl std::fmt::Debug for BindingRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindingRef")
+            .field("binding", &self.binding)
+            .field("generation", &self.generation)
+            .field("settings_len", &self.settings_json.map(<[u8]>::len))
+            .finish()
+    }
+}
+
 /// The read-only request metadata a metadata gate sees: no body handle (INV-EXT-32).
 #[derive(Clone, Copy, Debug)]
 pub struct MetadataView<'a> {
@@ -78,6 +100,21 @@ pub trait HookDispatcher: Send + Sync {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError>;
+
+    /// (S4.23 slice 1c) As [`Self::metadata_gate`], for the bucket's own binding `binding`: a host that runs one worker
+    /// per binding answers on the worker of `binding`, launched with its settings. A host with no per-binding worker
+    /// (the zero-plugin host, the development gate provider) answers as [`Self::metadata_gate`], the default.
+    fn metadata_gate_bound(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+        binding: BindingRef<'_>,
+    ) -> Result<GateOutcome, ExtError> {
+        let _ = binding;
+        self.metadata_gate(ctx, hook, input, deadline)
+    }
 
     /// Runs the `object.pre-publish` gate `hook` on the exact candidate `input`, within `deadline` (WP-D2-02 slice 2,
     /// §3.20.2 `pre_publish`, without receipts yet). The caller runs it at W5, on the request's own thread, before the
