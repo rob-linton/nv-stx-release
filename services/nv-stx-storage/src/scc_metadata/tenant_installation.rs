@@ -362,6 +362,7 @@ impl super::ProductHandler {
             install,
             release_digest: input.release_digest,
             allowed_hooks: input.allowed_hooks,
+            schema_digest: self.staged_schema_digest(),
         };
         let idem = nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationIdempotency {
             actor: input.caller.principal,

@@ -117,6 +117,7 @@ fn req(binding: u8, hooks: &[u32]) -> BindingCreate {
             })
             .collect(),
         settings: None,
+        schema_digest: SCHEMA,
     }
 }
 
@@ -227,9 +228,23 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
     assert_eq!(rec.resource_id, vec![0xB1; 16]);
     assert_eq!(rec.status, 201);
     // a second key: a second binding, the head at 2; unstaged: Pending
-    let c2 = run(&mem, &s, &req(0xB2, &[8]), &idem(OWNER, 2, 0xD2), false).unwrap();
+    // (slice 2) it carries settings validated against the installation's schema: stored as sent
+    let settings = br#"{"mode":"observe"}"#.to_vec();
+    let r2 = BindingCreate {
+        settings: Some(settings.clone()),
+        ..req(0xB2, &[8])
+    };
+    let c2 = run(&mem, &s, &r2, &idem(OWNER, 2, 0xD2), false).unwrap();
     assert_eq!(c2.binding_set_generation, 2);
     assert_eq!(c2.effective, EffectiveState::Pending);
+    let b2 = mem
+        .get::<PluginBinding>(
+            &s,
+            &PluginBindingKey::binding(bucket(BK), c2.binding, 1).unwrap(),
+        )
+        .unwrap()
+        .record;
+    assert_eq!(b2.settings, Some(settings));
     // the installation was read with a lock (nv-stx5's item 3: a concurrent delete conflicts with this commit)
     let ik = TenantInstallationKey {
         install: InstallationId::from_bytes(INSTALL).unwrap(),
@@ -331,6 +346,15 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
                 ..installation()
             },
             req(0xB1, &[1]),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        ),
+        // (slice 2) settings validated against another schema than the installation pins
+        (
+            installation(),
+            BindingCreate {
+                schema_digest: [0; 32],
+                ..req(0xB1, &[1])
+            },
             nv_stx_errors::mgt::MGT_FIELD_INVALID,
         ),
     ];

@@ -994,6 +994,23 @@ pub(crate) async fn product_prestart(
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
                 #[cfg(not(feature = "dev-gate"))]
                 let staged = None;
+                // S2.7 task 3 slice 2: its descriptor, admitted now; a refused one stops the start (never configless)
+                #[cfg(feature = "dev-gate")]
+                let staged_descriptor = match &cfg.dev_gate_descriptor {
+                    None => None,
+                    Some(path) => {
+                        let bytes = std::fs::read(path).map_err(|e| {
+                            product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                        })?;
+                        let d = crate::scc_metadata::descriptor::StagedDescriptor::admit(&bytes)
+                            .map_err(|e| {
+                                product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                            })?;
+                        Some(Arc::new(d))
+                    }
+                };
+                #[cfg(not(feature = "dev-gate"))]
+                let staged_descriptor = None;
                 crate::scc_metadata::start(
                     &authority,
                     &start.catalog,
@@ -1001,7 +1018,10 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
-                    staged,
+                    crate::scc_metadata::Staged {
+                        release: staged,
+                        descriptor: staged_descriptor,
+                    },
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());

@@ -2076,7 +2076,7 @@
       "PluginBindingCreate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. No config, selectors, output, limits or replay policy in slice 1: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "required": ["installation_id", "release_digest", "subscriptions"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2096,7 +2096,8 @@
                 "deadline_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
               }
             }
-          }
+          },
+          "settings": { "type": "object" }
         }
       },
       "PluginBindingCreated": {

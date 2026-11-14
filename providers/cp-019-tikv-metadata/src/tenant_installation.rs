@@ -18,8 +18,8 @@
 //! - **Release.** The release must be the one staged on this node ([`crate::plugin_binding::ReleaseStaging`]), else
 //!   `EXT_PROVIDER_MISSING`; nothing is written (nv-stx3's (e): the digest is the only reference).
 //! - **One transaction.** The installation at generation 1 (insert-if-absent): Enabled, effective Pending (the cluster
-//!   summary; nv-stx3's (a)), `revocation_floor` 0 (b), the schema digest all-zero (the slice-1 release is configless,
-//!   (d)); the T2 event appended through `audit_t2::append_admin_audit` (a reserve floor is `TEL_AUDIT_RESERVE_FULL`
+//!   summary; nv-stx3's (a)), `revocation_floor` 0 (b), the schema digest the caller pins for the staged release (its
+//!   admitted descriptor's, or all-zero for a configless release, (d); slice 2); the T2 event appended through `audit_t2::append_admin_audit` (a reserve floor is `TEL_AUDIT_RESERVE_FULL`
 //!   and the whole transaction rolls back); and the `0x0B` record naming the installation. All or nothing.
 
 use nv_stx_errors::{NvStxError, err, ext, md};
@@ -46,6 +46,9 @@ pub struct InstallationCreate {
     pub release_digest: [u8; 32],
     /// 1..=26 subscribable hook codes, strictly increasing.
     pub allowed_hooks: Vec<u32>,
+    /// The staged release's schema digest (S2.7 task 3 slice 2): its admitted descriptor's `schema_digest`, or
+    /// all-zero for a configless release. Every binding of the installation pins it.
+    pub schema_digest: [u8; 32],
 }
 
 /// The route's idempotency binding and owner-check input as the agent filled them (SEAM-17 §3.2.1 fields 4, 9, 14).
@@ -232,8 +235,8 @@ where
         install_id: req.install.as_bytes().to_vec(),
         generation: 1,
         release_digest: req.release_digest.to_vec(),
-        // (nv-stx3's (d)) the slice-1 release is configless: the schema digest is all-zero
-        schema_digest: vec![0; 32],
+        // (nv-stx3's (d)) the staged release's schema digest as the caller admitted it; all-zero when configless
+        schema_digest: req.schema_digest.to_vec(),
         allowed_hooks: req.allowed_hooks.clone(),
         desired_state: DesiredState::Enabled as u32,
         effective_state: EffectiveState::Pending as u32,

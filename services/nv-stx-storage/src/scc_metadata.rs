@@ -547,6 +547,9 @@ pub(crate) struct ProductHandler {
     /// The release staged on this node (a bed `dev-gate` build's `[dev_gate] release_digest`; S3.6 replaces it), or
     /// `None`: every binding create is refused `EXT_PROVIDER_MISSING` (no binding this build cannot enforce).
     staged_release: Option<[u8; 32]>,
+    /// The staged release's admitted descriptor (`[dev_gate] descriptor`, slice 2), or `None`: the release is
+    /// configless, its installations pin the all-zero schema digest and its bindings carry no settings.
+    staged_descriptor: Option<Arc<descriptor::StagedDescriptor>>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -970,7 +973,25 @@ impl ProductHandler {
             boot_epoch,
             time,
             staged_release: None,
+            staged_descriptor: None,
         }
+    }
+
+    /// This handler with `descriptor` as the staged release's admitted descriptor (S2.7 task 3 slice 2).
+    pub(crate) fn with_staged_descriptor(
+        mut self,
+        descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    ) -> Self {
+        self.staged_descriptor = descriptor;
+        self
+    }
+
+    /// The schema digest an installation of the staged release pins: its descriptor's, or all-zero for a configless
+    /// release.
+    fn staged_schema_digest(&self) -> [u8; 32] {
+        self.staged_descriptor
+            .as_deref()
+            .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
     }
 
     /// This handler with `staged` as the release staged on this node (S2.7 task 3 slice 1; `None` refuses every
@@ -1250,7 +1271,7 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
-    staged_release: Option<[u8; 32]>,
+    staged: Staged,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
@@ -1267,8 +1288,17 @@ pub(crate) fn start(
             boot_epoch,
             time,
         )
-        .with_staged_release(staged_release),
+        .with_staged_release(staged.release)
+        .with_staged_descriptor(staged.descriptor),
     );
+}
+
+/// The release staged on this node and its admitted descriptor ([`start`]'s input; S2.7 task 3 slices 1 and 2).
+pub(crate) struct Staged {
+    /// `[dev_gate] release_digest`; `None` refuses every create `EXT_PROVIDER_MISSING`.
+    pub(crate) release: Option<[u8; 32]>,
+    /// `[dev_gate] descriptor`, admitted; `None`: the release is configless.
+    pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1307,6 +1337,7 @@ fn spawn(handler: ProductHandler) {
     }
 }
 
+pub(crate) mod descriptor;
 mod plugin_binding;
 mod tenant_installation;
 
