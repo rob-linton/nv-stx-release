@@ -1,15 +1,16 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
 //! Exactly fourteen tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
-//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_sessions_reset` and
-//! `dev_sessions_reseed` record the session's next workspace generation (the console reaches no card for them; the
-//! card side stays `pending`); `dev_os_actions_report`,
+//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
 //! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
 //! console never reaches a card for them, and none builds, captures, bootstraps, runs or performs anything on a card.
-//! `dev_faults_create` and `dev_faults_remove` are the two that reach a card: the console relays them to the card's
+//! Four reach a card. `dev_faults_create` and `dev_faults_remove`: the console relays them to the card's
 //! `dev.faults.arm` and `dev.faults.disarm` (SEAM-17 §3.18.5 `D/faults`), arming or disarming a failpoint fault there.
+//! `dev_sessions_reset` and `dev_sessions_reseed`: the console records the session's next workspace generation and,
+//! for an active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which replaces the
+//! session's disposable workspace there and drops every fault the session armed.
 //! `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool is
 //! read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
@@ -235,6 +236,9 @@ enum Effect {
     /// Arms a fault on a card through the console, which then fails, delays or kills what passes its failpoint; a
     /// repeat arms another (`dev_faults_create`).
     Arm,
+    /// Replaces the session's workspace on each card it pinned, through the console, dropping every fault the session
+    /// armed there; a repeat replaces it again at the next generation (`dev_sessions_reset`, `dev_sessions_reseed`).
+    Replace,
 }
 
 /// One tool: its MCP name, its fixed description, the `nv-stxctl` words it runs and the arguments it takes.
@@ -628,29 +632,35 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "dev_sessions_reset",
-        description: "WRITES. Runs `nv-stxctl console dev sessions reset <session_id> --output json` (POST \
-                      /dev/v1/sessions/{session_id}/reset on the PDK console): RECORDS the session's next workspace \
-                      generation, a reset; the console reaches no card for it, and the card side stays pending. Each \
-                      call records another generation; a created or active session of the caller's only (another \
-                      administrator's, or none, is not_found, exit 5). Needs a console-authority profile. A lost \
-                      answer is an error with kind outcome_unknown (exit 12): run dev_sessions_show and read \
+        description: "WRITES. REACHES THE CARDS. Runs `nv-stxctl console dev sessions reset <session_id> --output \
+                      json` (POST /dev/v1/sessions/{session_id}/reset on the PDK console): the console records the \
+                      session's next workspace generation and, for an active session, relays dev.workspace.reset to \
+                      each card the session pinned, which RESETS the session's disposable workspace there and DROPS \
+                      every fault the session armed. The answer gives each card's outcome (applied, refused, unknown; \
+                      pending for a created session or a card with no live channel). Each call is another \
+                      generation; a created or active session of the caller's only (another administrator's, or none, \
+                      is not_found, exit 5). Needs a console-authority profile. A lost answer is an error with kind \
+                      outcome_unknown (exit 12): the cards may have been reset, so run dev_sessions_show and read \
                       workspace_generation before resetting again.",
         words: &["console", "dev", "sessions", "reset"],
         args: Args::Session,
-        effect: Effect::Record,
+        effect: Effect::Replace,
     },
     ToolSpec {
         name: "dev_sessions_reseed",
-        description: "WRITES. Runs `nv-stxctl console dev sessions reseed <session_id> --output json` (POST \
-                      /dev/v1/sessions/{session_id}/reseed on the PDK console): RECORDS the session's next workspace \
-                      generation, a reseed; the console reaches no card for it, and the card side stays pending. Each \
-                      call records another generation; a created or active session of the caller's only (another \
-                      administrator's, or none, is not_found, exit 5). Needs a console-authority profile. A lost \
-                      answer is an error with kind outcome_unknown (exit 12): run dev_sessions_show and read \
+        description: "WRITES. REACHES THE CARDS. Runs `nv-stxctl console dev sessions reseed <session_id> --output \
+                      json` (POST /dev/v1/sessions/{session_id}/reseed on the PDK console): the console records the \
+                      session's next workspace generation and, for an active session, relays dev.workspace.reseed to \
+                      each card the session pinned, which RESEEDS the session's disposable workspace there and DROPS \
+                      every fault the session armed. The answer gives each card's outcome (applied, refused, unknown; \
+                      pending for a created session or a card with no live channel). Each call is another \
+                      generation; a created or active session of the caller's only (another administrator's, or none, \
+                      is not_found, exit 5). Needs a console-authority profile. A lost answer is an error with kind \
+                      outcome_unknown (exit 12): the cards may have been reseeded, so run dev_sessions_show and read \
                       workspace_generation before reseeding again.",
         words: &["console", "dev", "sessions", "reseed"],
         args: Args::Session,
-        effect: Effect::Record,
+        effect: Effect::Replace,
     },
 ];
 
@@ -1171,7 +1181,7 @@ impl ToolSpec {
             Effect::Create | Effect::Record => (false, false, false),
             Effect::RecordOnce => (false, false, true),
             Effect::Stop => (false, true, true),
-            Effect::Arm => (false, true, false),
+            Effect::Arm | Effect::Replace => (false, true, false),
         };
         json!({
             "name": self.name,

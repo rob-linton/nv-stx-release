@@ -822,15 +822,20 @@ fn listing_is_closed_and_only_the_fourteen_dev_tools_write() {
     let stop = find("dev_sessions_stop").unwrap().listing();
     assert_eq!(stop["annotations"]["idempotentHint"], json!(true));
     assert_eq!(stop["annotations"]["destructiveHint"], json!(true));
-    // each reset or reseed records another workspace generation, reaches no card and destroys nothing
+    // a reset or reseed replaces the session's workspace on its cards and drops the session's faults there
+    // (console reset_workspace relays dev.workspace.*; the card's workspace() clears the session's faults):
+    // destructive, and each call is another generation
     for name in ["dev_sessions_reset", "dev_sessions_reseed"] {
         let l = find(name).unwrap().listing();
         assert_eq!(l["annotations"]["readOnlyHint"], json!(false), "{name}");
-        assert_eq!(l["annotations"]["destructiveHint"], json!(false), "{name}");
+        assert_eq!(l["annotations"]["destructiveHint"], json!(true), "{name}");
         assert_eq!(l["annotations"]["idempotentHint"], json!(false), "{name}");
         let text = l["description"].as_str().unwrap();
-        assert!(text.contains("RECORDS"), "{text}");
-        assert!(text.contains("reaches no card"), "{text}");
+        assert!(text.starts_with("WRITES. REACHES THE CARDS."), "{text}");
+        assert!(
+            text.contains("DROPS every fault the session armed"),
+            "{text}"
+        );
     }
     // each report appends a record, and it destroys nothing
     let report = find("dev_os_actions_report").unwrap().listing();

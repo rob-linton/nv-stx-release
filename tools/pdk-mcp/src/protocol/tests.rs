@@ -682,7 +682,7 @@ fn tools_list_is_exactly_the_35_tools_with_closed_schemas() {
     }
 }
 
-/// The initialize instructions name the ten writing tools, say the record tools only record (none builds, captures,
+/// The initialize instructions name the fourteen writing tools and the four that reach a card, say the record tools only record (none builds, captures,
 /// bootstraps, runs or touches a card), that the core-bootstrap record takes no credential, and what no tool does.
 #[test]
 fn initialize_instructions_name_the_fourteen_writes_and_that_records_only_record() {
@@ -690,12 +690,12 @@ fn initialize_instructions_name_the_fourteen_writes_and_that_records_only_record
     let text = r[0]["result"]["instructions"].as_str().unwrap();
     for needle in [
         "except fourteen",
-        "dev_faults_create and dev_faults_remove are the two that reach a card",
+        "Four reach a card. dev_faults_create and dev_faults_remove",
         "ARM and DISARM a failpoint fault",
         "dev_sessions_create",
         "dev_sessions_stop",
-        "dev_sessions_reset and dev_sessions_reseed, which RECORD the session's next workspace generation and reach \
-         no card",
+        "dev_sessions_reset and dev_sessions_reseed reach the session's cards too",
+        "DROP every fault the session armed there",
         "dev_os_actions_report",
         "dev_artifacts_record",
         "dev_bundles_create",

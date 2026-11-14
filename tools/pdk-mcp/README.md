@@ -17,8 +17,8 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_sessions_list` | `nv-stxctl --output json [--profile <p>] console dev sessions list` | no |
 | `dev_sessions_show` | `nv-stxctl --output json [--profile <p>] console dev sessions show <session_id>` | no |
 | `dev_sessions_readiness` | `nv-stxctl --output json [--profile <p>] console dev sessions readiness <session_id>` | no |
-| `dev_sessions_reset` | `nv-stxctl --output json [--profile <p>] console dev sessions reset <session_id>` | yes: records the session's next workspace generation (reaches no card) |
-| `dev_sessions_reseed` | `nv-stxctl --output json [--profile <p>] console dev sessions reseed <session_id>` | yes: records the session's next workspace generation (reaches no card) |
+| `dev_sessions_reset` | `nv-stxctl --output json [--profile <p>] console dev sessions reset <session_id>` | yes: resets the session's workspace on each card it pinned and drops the session's faults there |
+| `dev_sessions_reseed` | `nv-stxctl --output json [--profile <p>] console dev sessions reseed <session_id>` | yes: reseeds the session's workspace on each card it pinned and drops the session's faults there |
 | `dev_sessions_create` | `nv-stxctl --output json [--profile <p>] console dev sessions create --card <nd_…> [--card …] --workspace <ws> --operations <a,b,…> [--endpoint-allow <e>]… [--ttl <ttl_s>]` | yes: creates a development session |
 | `dev_sessions_stop` | `nv-stxctl --output json [--profile <p>] console dev sessions stop <session_id>` | yes: stops a development session |
 | `dev_os_actions_list` | `nv-stxctl --output json [--profile <p>] console dev os-actions list <session_id>` | no |
@@ -126,9 +126,12 @@ become an option.
 
 - `dev_sessions_create` and `dev_sessions_stop` create and stop a development session
   (`POST /dev/v1/sessions` and `POST /dev/v1/sessions/{ds}/stop`);
-- `dev_sessions_reset` and `dev_sessions_reseed` record the session's next workspace generation
-  (`POST /dev/v1/sessions/{ds}/reset` and `…/reseed`): the console reaches no card for them, the card side stays
-  `pending`, and each call records another generation;
+- `dev_sessions_reset` and `dev_sessions_reseed` replace the session's disposable workspace on its cards
+  (`POST /dev/v1/sessions/{ds}/reset` and `…/reseed`): the console records the next workspace generation and, for an
+  active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which resets or reseeds the
+  workspace there and drops every fault the session armed; the answer gives each card's outcome (`applied`,
+  `refused`, `unknown`, or `pending` for a created session or a card with no live channel), and each call is another
+  generation;
 - `dev_os_actions_report` appends an OS-action record to a session (`POST /dev/v1/sessions/{ds}/os-actions`);
 - `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
   `dev_runs_submit` add an artifact, bundle, core-bootstrap, build or run record to a session
@@ -137,13 +140,16 @@ become an option.
   (`POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` and `…/runs/{seq}/cancel`);
 - `dev_faults_create` and `dev_faults_remove` arm and disarm a fault on a card the session pinned
   (`POST /dev/v1/sessions/{ds}/faults` and `DELETE /dev/v1/sessions/{ds}/faults/{seq}`): the console relays them to
-  the card's `dev.faults.arm` and `dev.faults.disarm`. They are the only tools that reach a card.
+  the card's `dev.faults.arm` and `dev.faults.disarm`. They, with `dev_sessions_reset` and `dev_sessions_reseed`,
+  are the only tools that reach a card.
 
 Their `tools/list` annotations say so (`readOnlyHint: false`), and their descriptions start with `WRITES.`.
 `dev_builds_cancel`, `dev_runs_cancel` and `dev_faults_remove` are destructive and idempotent: a repeat answers the
 cancelled or removed record unchanged, and a finished run (or a succeeded or failed build) is a conflict (exit 6).
 `dev_faults_create` is destructive and not idempotent: an armed fault fails, delays or kills what passes its failpoint
-on the card, and each call arms another. `dev_artifacts_record` is
+on the card, and each call arms another. `dev_sessions_reset` and `dev_sessions_reseed` are destructive and not
+idempotent: each call replaces the session's workspace on its cards again, at the next generation, and drops the
+faults the session armed there (their descriptions also say `REACHES THE CARDS.`). `dev_artifacts_record` is
 idempotent too: a digest the session already holds answers its first record and writes nothing. The report, the
 bundle, the core bootstrap, the build request and the run request are not idempotent: each call records another.
 Every other tool is read-only. No tool can log in, log out, change mode, deliver or reach anything over SSH.
@@ -161,7 +167,7 @@ records an SSH/OS action that the tooling has already performed by other means: 
 for it. Run the action first, then report it. A card the session did not pin is refused (`permission_denied`, exit 4),
 and a session that is not the caller's, or is stopped or expired, is `not_found` (exit 5).
 
-**Console authority.** The 26 `dev_*` tools run at console authority. The profile
+**Console authority.** The 30 `dev_*` tools run at console authority. The profile
 they use (`profile`, or the file's `default_profile`) must be a profile of authority `console` for a PDK console. Any
 other profile gets the CLI's own refusal.
 
