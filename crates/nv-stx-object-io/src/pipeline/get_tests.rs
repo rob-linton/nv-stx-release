@@ -2117,8 +2117,9 @@ fn lineage_body(artifact: [u8; 16]) -> nv_stx_metadata::records::derived_artifac
 }
 
 /// DENY (condition 3): a version whose field 24 names a lineage is refused `EXT_LINEAGE_DENIED` (403) on GET, current
-/// and by generation, whatever its DerivedArtifact 0x17 row holds: no row, a row naming another artifact, and (until
-/// slice 3's LineageGuard) a well-formed row. Nothing is read, leased or released.
+/// and by generation, when its DerivedArtifact 0x17 row does not clear it: no row, a row naming another artifact, and
+/// (slice 3b-i) a well-formed row naming a source that does not exist; read unpinned (current), it is refused whatever
+/// the row holds. Nothing is read, leased or released.
 /// PRESERVE: the same bytes as an ordinary version (no field 24) read back, before and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s35_deny_a_derived_version_is_refused_by_its_lineage_and_releases_nothing() {
@@ -2185,7 +2186,11 @@ async fn s35_deny_a_derived_version_is_refused_by_its_lineage_and_releases_nothi
         open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
         "mismatched",
     );
-    // DENY: a well-formed row, refused until slice 3's guard decides it
+    refused(
+        open(&w, &ctx, &by_generation).await.unwrap_err(),
+        "mismatched, by generation",
+    );
+    // DENY: a well-formed row whose one source (BUCKET "src" at 0x52..) does not exist
     w.meta.put(&wr.scope, &dak, &lineage_body(ARTIFACT));
     refused(
         open(&w, &ctx, &whole(b"derived")).await.unwrap_err(),
@@ -2209,6 +2214,222 @@ async fn s35_deny_a_derived_version_is_refused_by_its_lineage_and_releases_nothi
     w.meta.put(&wr.scope, &vk, &ordinary(&wr));
     let d = drain(&mut open(&w, &ctx, &whole(b"derived")).await.unwrap()).await;
     assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+}
+
+/// S3.5 slice 3b-i: a derived version at `wr` (field 24 = `artifact`) whose 0x17 row names `sources` (exact versions).
+fn derive(w: &World, wr: &Written, bytes: &[u8], artifact: [u8; 16], sources: &[&Written]) {
+    use nv_stx_metadata::records::derived_artifact::SourceDependency;
+    let mut v = version_body(
+        wr.generation,
+        EntryKind::Object,
+        Some(wr.root.clone()),
+        bytes.len() as u64,
+        Some(sha(bytes)),
+    );
+    v.lineage_ref = artifact.to_vec();
+    let key = ObjectKey::from_wire_bytes(&wr.key).unwrap();
+    w.meta.put(
+        &wr.scope,
+        &ObjectVersionKey {
+            bucket: bucket_id(wr.bucket),
+            key: key.clone(),
+            generation: wr.generation,
+        },
+        &v,
+    );
+    let mut row = lineage_body(artifact);
+    row.sources = sources
+        .iter()
+        .map(|s| SourceDependency {
+            bucket_id: bucket_id(s.bucket).as_bytes().to_vec(),
+            key: s.key.clone(),
+            generation: s.generation.as_bytes().to_vec(),
+        })
+        .collect();
+    row.sources.sort_by(|a, b| {
+        (&a.bucket_id, &a.key, &a.generation).cmp(&(&b.bucket_id, &b.key, &b.generation))
+    });
+    w.meta.put(
+        &wr.scope,
+        &nv_stx_metadata::authority::DerivedArtifactKey {
+            bucket: bucket_id(wr.bucket),
+            key,
+            generation: wr.generation,
+            artifact: nv_stx_types::id::DerivedArtifactId::from_bytes(artifact).unwrap(),
+        },
+        &row,
+    );
+}
+
+/// ALLOW (slice 3b-i, SEAM-16 INV-EXT-27): a derived version read pinned to its generation, whose 0x17 row names its
+/// own artifact and two sources that exist and are Released, reads back whole and by range.
+/// DENY beside it: the same version read unpinned (as the key's current version) is refused, nothing read or leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_allow_a_derived_version_with_released_sources_reads_pinned() {
+    const ARTIFACT: [u8; 16] = [0x49; 16];
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 11);
+    let src_a = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"src/a",
+        &data(3_000, 12),
+        &Opts::default(),
+    );
+    let src_b = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"src/b",
+        &data(4_000, 13),
+        &Opts::default(),
+    );
+    let wr = put(&w, &ctx, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&src_a, &src_b]);
+    let pinned = |range| {
+        get_req(
+            BUCKET,
+            b"derived",
+            VersionSelector::Generation(wr.generation),
+            range,
+        )
+    };
+    // ALLOW: whole, by generation
+    let d = drain(&mut open(&w, &ctx, &pinned(None)).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    // ALLOW: a range, by generation
+    let r = pinned(range(100, 5_100));
+    let d = drain(&mut open(&w, &ctx, &r).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[100..5_100]);
+    // DENY: unpinned, the lb never reads a derived version this way
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let e = open(&w, &ctx, &whole(b"derived")).await.unwrap_err();
+    assert!(matches!(e, GetError::LineageDenied), "unpinned: {e:?}");
+    assert_eq!(w.store.reads().len(), reads, "no record read when unpinned");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when unpinned");
+}
+
+/// DENY (slice 3b-i, SEAM-16 INV-EXT-28; SEAM-03 owner's condition 2(ii)): a derived version of namespace A whose row
+/// names a source that exists, Released, only in namespace B (the same bucket id, key and generation bytes) is refused
+/// `EXT_LINEAGE_DENIED`: the GET's snapshot is A's, so B's source is the missing source it reads as; nothing is read or
+/// leased. PRESERVE: the same source written in A, the derived version reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_whose_source_is_in_another_namespace() {
+    const ARTIFACT: [u8; 16] = [0x4C; 16];
+    let w = world();
+    let a = context(NS_A, BUCKET);
+    let b = context(NS_B, BUCKET);
+    let bytes = data(25_000, 16);
+    let src_bytes = data(3_000, 17);
+    let foreign = put(&w, &b, BUCKET, b"src/x", &src_bytes, &Opts::default());
+    let wr = put(&w, &a, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&foreign]);
+    let pinned = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let e = open(&w, &a, &pinned).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::LineageDenied),
+        "foreign source: {e:?}"
+    );
+    assert_eq!(e.into_error().code(), ext::EXT_LINEAGE_DENIED);
+    assert_eq!(w.store.reads().len(), reads, "no record read when refused");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when refused");
+    // PRESERVE: a source of A's own
+    let own = put(&w, &a, BUCKET, b"src/x", &src_bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&own]);
+    let d = drain(&mut open(&w, &a, &pinned).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (slice 3b-i, SEAM-05 INV-IO-49 through SEAM-16 INV-EXT-27): a derived version whose source is not Released
+/// (each non-Released state, and no release row), or whose source is itself derived, is refused `EXT_LINEAGE_DENIED`
+/// by generation; nothing is read or leased.
+/// PRESERVE: the source Released again, the derived version reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s35_deny_a_derived_version_whose_source_is_not_released() {
+    const ARTIFACT: [u8; 16] = [0x4A; 16];
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 14);
+    let src_bytes = data(3_000, 15);
+    let src = put(&w, &ctx, BUCKET, b"src/a", &src_bytes, &Opts::default());
+    let wr = put(&w, &ctx, BUCKET, b"derived", &bytes, &Opts::default());
+    derive(&w, &wr, &bytes, ARTIFACT, &[&src]);
+    let pinned = get_req(
+        BUCKET,
+        b"derived",
+        VersionSelector::Generation(wr.generation),
+        None,
+    );
+    let (reads, grants) = (w.store.reads().len(), w.pool.stats().grants);
+    let refused = |e: GetError, case: &str| {
+        assert!(matches!(e, GetError::LineageDenied), "{case}: {e:?}");
+        assert_eq!(e.into_error().code(), ext::EXT_LINEAGE_DENIED, "{case}");
+    };
+    for code in [
+        ReleaseStateCode::Pending,
+        ReleaseStateCode::Denied,
+        ReleaseStateCode::Indeterminate,
+        ReleaseStateCode::Error,
+        ReleaseStateCode::Expired,
+    ] {
+        release(&w, &src, code);
+        refused(
+            open(&w, &ctx, &pinned).await.unwrap_err(),
+            &format!("source {code:?}"),
+        );
+    }
+    // DENY: the source has no release row at all
+    w.meta.remove::<VersionReleaseRow>(
+        &src.scope,
+        &VersionReleaseRowKey {
+            bucket: bucket_id(src.bucket),
+            key: ObjectKey::from_wire_bytes(&src.key).unwrap(),
+            generation: src.generation,
+        },
+    );
+    refused(
+        open(&w, &ctx, &pinned).await.unwrap_err(),
+        "source with no release row",
+    );
+    // DENY: the source Released but itself derived (no transitive guard: fail closed)
+    release(&w, &src, ReleaseStateCode::Released);
+    derive(&w, &src, &src_bytes, [0x4B; 16], &[&wr]);
+    refused(
+        open(&w, &ctx, &pinned).await.unwrap_err(),
+        "source itself derived",
+    );
+    assert_eq!(w.store.reads().len(), reads, "no record read when refused");
+    assert_eq!(w.pool.stats().grants, grants, "no lease when refused");
+    // PRESERVE: an ordinary, Released source again, the derived version reads back
+    w.meta.put(
+        &src.scope,
+        &ObjectVersionKey {
+            bucket: bucket_id(src.bucket),
+            key: ObjectKey::from_wire_bytes(&src.key).unwrap(),
+            generation: src.generation,
+        },
+        &version_body(
+            src.generation,
+            EntryKind::Object,
+            Some(src.root.clone()),
+            src_bytes.len() as u64,
+            Some(sha(&src_bytes)),
+        ),
+    );
+    let d = drain(&mut open(&w, &ctx, &pinned).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
 }
 

@@ -112,11 +112,7 @@ impl DimensionRegistry {
     /// # Errors
     /// The first [`PatchRefusal`], in the change's order (sets, then unsets).
     pub fn check_bucket_patch(&self, patch: &LimitsPatch) -> Result<(), PatchRefusal> {
-        let usable = |d: DimensionCode| {
-            d.row()
-                .is_some_and(|r| r.settable() && r.scopes.contains(Scopes::B))
-                && self.is_enforced(d)
-        };
+        let usable = |d: DimensionCode| self.settable_at(d, Scopes::B);
         for (d, t) in &patch.set {
             // SEAM-21 INV-ADM-17: only an enforced dimension accepts a ceiling; never stored unenforced
             if !usable(*d) {

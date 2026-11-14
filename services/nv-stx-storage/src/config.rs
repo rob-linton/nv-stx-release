@@ -185,6 +185,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_write_direct: Option<bool>,
+    /// S6.29 q121 ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]; Rob, "ship whatever is fastest"): the PUT size gate. A PUT
+    /// (or part) of at least this many declared bytes writes its records `O_DIRECT`, a smaller one buffered; 0 is the
+    /// gate off (every PUT on `data_write_direct`). 4 MiB to 5 GiB or 0; absent: the engine's per-arch default
+    /// (`EngineLimits::DEFAULT`: 128 MiB on x86_64, off elsewhere, rwx4 counted). `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_direct_min_object_bytes: Option<u64>,
     /// S6.28 P1 DIAGNOSTIC (`data_zero_ahead_off`; XO GO of 13 November 2026, a measurement switch, not a lever):
     /// `true` turns CP-014's zero-ahead off on every pool for the card's on/off A/B. OFF when absent (zero-ahead on,
     /// unchanged). `data-path` builds only (every other build: unknown key, exit 78).
@@ -415,6 +422,29 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 /// the tests name it.
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
+
+/// S6.29 q121: the key of the PUT size gate (0 off, else 4 MiB to 5 GiB; the engine default when absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_DIRECT_MIN_OBJECT_BYTES_KEY: &str = "data_direct_min_object_bytes";
+
+/// S6.29 q121: the size gate the values name ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]): absent is the engine default, 0
+/// is off, anything else must lie in one record (4 MiB) to S3's largest PUT (5 GiB); refused at start (exit 78) outside
+/// it, never clamped.
+#[cfg(feature = "data-path")]
+fn direct_min_object_bytes(n: Option<u64>) -> Result<u64, StorageConfigError> {
+    use nv_stx_object_io::pipeline::engine::{
+        EngineLimits, MAX_PUT_SIZE, MIN_DIRECT_MIN_OBJECT_BYTES,
+    };
+    match n {
+        None => Ok(EngineLimits::DEFAULT.direct_min_object_bytes),
+        Some(0) => Ok(0),
+        Some(n) if (MIN_DIRECT_MIN_OBJECT_BYTES..=MAX_PUT_SIZE).contains(&n) => Ok(n),
+        Some(_) => Err(field(
+            DATA_DIRECT_MIN_OBJECT_BYTES_KEY,
+            "0 (off) or 4194304 (4 MiB) to 5368709120 (5 GiB)",
+        )),
+    }
+}
 
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
@@ -1625,6 +1655,9 @@ pub(crate) struct StorageConfig {
     /// direct writes of large records by default (Rob, 13 November 2026).
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
+    /// S6.29 q121: the PUT size gate in bytes ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]); 0 is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) direct_min_object_bytes: u64,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
@@ -2241,6 +2274,8 @@ fn parse_inner(
             v.data_write_direct,
             v.data_zero_ahead_off,
         )?,
+        #[cfg(feature = "data-path")]
+        direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "data-path")]
