@@ -2481,6 +2481,64 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The Destination family tag (§3.4.4 `0x0E`; SEAM-16 §3.8, §3.24; S4.18 B3a).
+pub const FAMILY_DESTINATION: u8 = 0x0E;
+
+/// Destination `0x0E` key (§3.4.4): `(dest_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestinationKey {
+    /// The destination ID (`id128`).
+    pub dest_id: [u8; 16],
+}
+
+impl ReadSetKey for DestinationKey {
+    const FAMILY: u8 = FAMILY_DESTINATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(&self.dest_id)?;
+        Ok(())
+    }
+}
+
+read_set_key!(DestinationKey);
+
+impl Record for crate::records::destination::Destination {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DESTINATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::destination::DESTINATION_SCHEMA_VERSION;
+    type Key = DestinationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::destination::DESTINATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<DestinationKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the destination it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::destination::Destination {
+    fn own_key(&self) -> Result<DestinationKey, MdError> {
+        let dest_id: [u8; 16] = self
+            .dest_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("dest_id is not 16 bytes"))?;
+        Ok(DestinationKey { dest_id })
+    }
+}
+
 /// The DerivedArtifact family tag (§3.4.4 `0x17`; SEAM-16 §3.17; S3.5 slice 2).
 pub const FAMILY_DERIVED_ARTIFACT: u8 = 0x17;
 
