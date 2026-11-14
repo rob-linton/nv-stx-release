@@ -3259,6 +3259,7 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     let digest_read = AtomicBool::new(false);
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
@@ -3282,6 +3283,7 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     // ALLOW: the lock is free: the wait passes at once
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {

@@ -463,7 +463,6 @@ pub(crate) fn resolve_id(request: &RequestId) -> [u8; 16] {
 
 /// (S4.21) The request ID of the one re-resolve after an evaluate's `STALE`: as [`resolve_id`], under the label
 /// "nv-stx/agent/session-reresolve/v1", so it never repeats the first lookup's ID on the shared session.
-#[cfg_attr(not(test), allow(dead_code))] // its product caller is the racks route (S4.21 step 2)
 pub(crate) fn reresolve_id(request: &RequestId) -> [u8; 16] {
     let mut input = b"nv-stx/agent/session-reresolve/v1\x00".to_vec();
     input.extend_from_slice(request.as_bytes());
@@ -531,7 +530,6 @@ impl ClusterVerifier {
     ///
     /// # Errors
     /// As [`ClusterVerifier::verify`].
-    #[allow(dead_code)] // its product caller is the racks route (S4.21 step 2)
     pub(crate) fn reverify(
         &self,
         presented: Option<&str>,
@@ -628,8 +626,7 @@ pub(crate) fn is_unavailable(code: ErrorCode) -> bool {
     code == auz::AUZ_TIME_UNTRUSTED || code == auz::AUZ_DEPENDENCY_UNAVAILABLE
 }
 
-// S4.21: the `internal.auz.evaluate` client (its product caller is the racks route, S4.21 step 2)
-#[cfg_attr(not(test), allow(dead_code))]
+// S4.21: the `internal.auz.evaluate` client (its product caller: the racks route, `super::racks_dispatch`)
 pub(crate) mod evaluate;
 
 #[cfg(test)]

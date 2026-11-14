@@ -1769,7 +1769,10 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                     }
                     // KMS 2e (ii-a2): CP-023's session carries routed dispatches, so it is never read behind their
                     // back; it is watched under its lock instead
-                    None if cfg.spec.instance == CP023.instance => {
+                    // S4.21: CP-020's management session carries the racks route's dispatches the same way
+                    None if cfg.spec.instance == CP023.instance
+                        || cfg.spec.instance == CP020.instance =>
+                    {
                         drop(watch);
                         watch_routes(control)
                     }
@@ -1937,10 +1940,28 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
     ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
     {
+        self.route_to(&CP023, request, relay)
+    }
+}
+
+impl ProviderSet {
+    /// One routed request on `spec`'s supervised session (CP-023, or CP-020's management session), held for the whole
+    /// dispatch (nested requests included); [`RouteFailure::NotSent`] when the instance is not hosted or not running.
+    fn route_to(
+        &self,
+        spec: &ProviderSpec,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
         use super::cluster_dispatch::RouteFailure;
         let slot = HOSTED
             .iter()
-            .position(|s| s.instance == CP023.instance)
+            .position(|s| s.instance == spec.instance)
             .ok_or(RouteFailure::NotSent)?;
         let control = self
             .running
@@ -1951,12 +1972,31 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             .map(|s| Arc::clone(&s.control))
             .ok_or(RouteFailure::NotSent)?;
         route_on(
+            spec.instance,
             &control,
             CP023_SESSION_WAIT,
-            || self.running_release(CP023.instance),
+            || self.running_release(spec.instance),
             request,
             relay,
         )
+    }
+}
+
+/// S4.21: the racks routes' handler, CP-020's supervised management session (`provider-mgmt/cp-020/mgmt.sock`).
+pub(crate) struct RackTelemetryRoute(pub(crate) Arc<ProviderSet>);
+
+impl super::cluster_dispatch::RouteHandler for RackTelemetryRoute {
+    fn dispatch(
+        &self,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
+        self.0.route_to(&CP020, request, relay)
     }
 }
 
@@ -1973,6 +2013,7 @@ const CP023_SESSION_WAIT: Duration = Duration::from_secs(4);
 /// `digest` nor `relay` called. `digest` gives the admitted release of the session held (its supervisor set it before
 /// storing the session).
 fn route_on(
+    instance: &'static str,
     control: &Control,
     wait: Duration,
     digest: impl FnOnce() -> Option<[u8; 32]>,
@@ -1986,9 +2027,9 @@ fn route_on(
     // bounded on the monotonic clock: never an unbounded wait behind another routed dispatch
     let Some(mut held) = super::cluster_session::lock_within(&control.session, wait) else {
         tracing::warn!(
-            provider = CP023.instance,
+            provider = instance,
             wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-            "cluster dispatch: CP-023's session stayed busy past the wait; answered 503 with nothing sent"
+            "cluster dispatch: the provider's session stayed busy past the wait; answered 503 with nothing sent"
         );
         return Err(RouteFailure::NotSent);
     };
