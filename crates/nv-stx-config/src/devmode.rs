@@ -15,7 +15,7 @@
 //!   (1 production, 2 development; SEAM-13 §3.10);
 //! - mode is never a configuration key (SEAM-19 INV-DEP-14), so no configuration struct carries a `NodeMode`.
 
-use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::generation::{DevelopmentEpoch, KeyEpoch};
 use serde::{Deserialize, Serialize};
 
 /// The node mode (SEAM-19 §3.21). The `u8` tag is the SEAM-23 channel status field 12 value; the serde text is the
@@ -79,3 +79,141 @@ impl NodeMode {
         }
     }
 }
+
+/// The requalification record a node in [`NodeMode::ProductionIneligible`] must complete before it may return to
+/// [`NodeMode::Production`] (SEAM-19 §3.21 `Requalification`; MVP §3 L256; ADMIN §9.5 L344). The shape is the one the
+/// SEAM-19 co-owner agreed for `0x8050` payload v2 key 5 (14 November 2026): `rotated_key_epoch` is the `key_epoch` of
+/// the `0x8013` IdentityFloors written in the same batch, and `fresh_admission` binds the exact verifier decision.
+/// Persisting it is `payload_version` 2 ([`crate::devmode_record`] reads and writes v1 only until then).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requalification {
+    /// Key 5.1: every development artifact and unsigned installation is removed.
+    pub dev_artifacts_removed: bool,
+    /// Key 5.2: a signed core is restored (its verification record says `Verified`).
+    pub verified_core_restored: bool,
+    /// Key 5.3: signed providers and configuration are restored.
+    pub verified_providers_and_config_restored: bool,
+    /// Key 5.4: node state is sanitized or reprovisioned.
+    pub state_sanitized_or_reprovisioned: bool,
+    /// Key 5.5: the identity key epoch after the credential rotation (SEAM-13).
+    pub rotated_key_epoch: KeyEpoch,
+    /// Key 5.6: the fresh, independent admission from `nv-stx-verifier`; never self-issued.
+    pub fresh_admission: Option<FreshAdmission>,
+}
+
+/// The verifier decision a requalification rests on (key 5.6), as raw bytes: this crate sits below `nv-stx-identity`,
+/// which verifies the decision itself (SEAM-13 §3.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshAdmission {
+    /// Key 5.6.1: the admission decision's ID.
+    pub admission_id: [u8; 16],
+    /// Key 5.6.2: when the verifier issued it, Unix milliseconds.
+    pub issued_at_ms: u64,
+    /// Key 5.6.3: SHA-256 of the exact decision bytes.
+    pub decision_sha256: [u8; 32],
+}
+
+/// What a requalification is checked against: the node's state when it was disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequalificationBaseline {
+    /// The identity key epoch held at disable; the rotation must move past it.
+    pub key_epoch_at_disable: KeyEpoch,
+    /// When the disable began, Unix milliseconds; the admission must be issued after it.
+    pub disabled_at_ms: u64,
+}
+
+/// One unmet requalification requirement (SEAM-19 §3.21). Exhaustive: a new requirement is a SEAM-19 change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequalificationMissing {
+    /// No requalification record at all.
+    NoRecord,
+    /// Key 5.1 false.
+    DevArtifactsPresent,
+    /// Key 5.2 false.
+    CoreNotRestored,
+    /// Key 5.3 false.
+    ProvidersOrConfigNotRestored,
+    /// Key 5.4 false.
+    StateNotSanitized,
+    /// Key 5.5 not above the key epoch held at disable: the credentials were not rotated.
+    CredentialsNotRotated,
+    /// Key 5.6 absent.
+    NoFreshAdmission,
+    /// Key 5.6 issued at or before the disable began: not a fresh admission.
+    AdmissionNotFresh,
+}
+
+/// Which requirements of `req` are unmet against `base`, in key order; empty means the record is complete. Pure and
+/// fail closed: an absent record is [`RequalificationMissing::NoRecord`], and a flag cleared by hand never makes a
+/// node eligible (CT-DEP-18, CT-ID-20). Completing the record is necessary, not sufficient: the agent also verifies the
+/// decision behind `fresh_admission` (verifier-issued, never self-issued, SEAM-13) before any transition.
+#[must_use]
+pub fn requalification_missing(
+    req: Option<&Requalification>,
+    base: &RequalificationBaseline,
+) -> Vec<RequalificationMissing> {
+    use RequalificationMissing as M;
+    let Some(r) = req else {
+        return vec![M::NoRecord];
+    };
+    let mut missing = Vec::new();
+    for (ok, m) in [
+        (r.dev_artifacts_removed, M::DevArtifactsPresent),
+        (r.verified_core_restored, M::CoreNotRestored),
+        (
+            r.verified_providers_and_config_restored,
+            M::ProvidersOrConfigNotRestored,
+        ),
+        (r.state_sanitized_or_reprovisioned, M::StateNotSanitized),
+        (
+            r.rotated_key_epoch > base.key_epoch_at_disable,
+            M::CredentialsNotRotated,
+        ),
+    ] {
+        if !ok {
+            missing.push(m);
+        }
+    }
+    match r.fresh_admission {
+        None => missing.push(M::NoFreshAdmission),
+        Some(a) if a.issued_at_ms <= base.disabled_at_ms => missing.push(M::AdmissionNotFresh),
+        Some(_) => {}
+    }
+    missing
+}
+
+/// The SEAM-17 §3.18.3 `reentry_requirements` wire names, in the view's order. SEAM-17 owns the names; each one's state
+/// is derived from the SEAM-19 requirements by [`reentry_states`].
+pub const REENTRY_REQUIREMENTS: [&str; 4] = [
+    "verified_core_restored",
+    "unsigned_artifacts_removed",
+    "credentials_rotated",
+    "fresh_admission",
+];
+
+/// Each SEAM-17 re-entry requirement with whether it is met, given the unmet SEAM-19 requirements `missing` (from
+/// [`requalification_missing`]). A requirement is met only when none of the SEAM-19 requirements it covers is missing,
+/// and nothing is met without a record:
+/// - `verified_core_restored`: keys 5.2 and 5.3 (signed core, and signed providers and configuration);
+/// - `unsigned_artifacts_removed`: keys 5.1 and 5.4 (development artifacts removed, state sanitized);
+/// - `credentials_rotated`: key 5.5;
+/// - `fresh_admission`: key 5.6, present and issued after the disable.
+#[must_use]
+pub fn reentry_states(missing: &[RequalificationMissing]) -> [(&'static str, bool); 4] {
+    use RequalificationMissing as M;
+    let covered: [&[M]; 4] = [
+        &[M::CoreNotRestored, M::ProvidersOrConfigNotRestored],
+        &[M::DevArtifactsPresent, M::StateNotSanitized],
+        &[M::CredentialsNotRotated],
+        &[M::NoFreshAdmission, M::AdmissionNotFresh],
+    ];
+    let no_record = missing.contains(&M::NoRecord);
+    let mut out = REENTRY_REQUIREMENTS.map(|name| (name, false));
+    for ((_, met), cov) in out.iter_mut().zip(covered) {
+        *met = !no_record && !cov.iter().any(|m| missing.contains(m));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

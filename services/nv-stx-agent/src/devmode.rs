@@ -73,7 +73,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
-use nv_stx_config::devmode::NodeMode;
+use nv_stx_config::devmode::{NodeMode, RequalificationMissing, reentry_states};
 use nv_stx_config::devmode_record::DevelopmentModeRecord;
 use nv_stx_errors::{ErrorCode, err, id, mgt};
 use nv_stx_identity::cert::IssueTime;
@@ -284,7 +284,7 @@ pub(crate) struct DevelopmentModeView {
     pub(crate) development_epoch: String,
     /// The unfinished transition, if any.
     pub(crate) transition: Option<TransitionView>,
-    /// False from the first enable until requalification (none in this build).
+    /// False from the first enable until requalification completes (SEAM-19 §3.21 gate; no record before slice 1b).
     pub(crate) production_eligible: bool,
     /// What a return to production needs.
     pub(crate) reentry_requirements: Vec<ReentryRequirement>,
@@ -1068,19 +1068,20 @@ impl DevMode {
             step: NodeMode::Disabling,
             remaining: DISABLE_STEPS.iter().map(|(s, _)| *s).collect(),
         });
+        // SEAM-19 §3.21 requalification, through the one pure gate (`nv_stx_config::devmode`). No record is held yet:
+        // persisting it is `0x8050` payload v2 (S5.5 slice 1b), so every requirement stays pending and a node that
+        // ever entered development stays production-ineligible (CT-DEP-18, CT-ID-20: a flag cleared by hand never
+        // reports production-ready).
+        let missing = [RequalificationMissing::NoRecord];
+        let requalified = entered && missing.is_empty();
         let reentry_requirements = if entered {
-            [
-                "verified_core_restored",
-                "unsigned_artifacts_removed",
-                "credentials_rotated",
-                "fresh_admission",
-            ]
-            .into_iter()
-            .map(|requirement| ReentryRequirement {
-                requirement,
-                state: "pending",
-            })
-            .collect()
+            reentry_states(&missing)
+                .into_iter()
+                .map(|(requirement, met)| ReentryRequirement {
+                    requirement,
+                    state: if met { "met" } else { "pending" },
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -1088,8 +1089,8 @@ impl DevMode {
             mode: state.mode,
             development_epoch: state.epoch.get().to_string(),
             transition,
-            // per SEAM-17 §3.18.3, false from the first enable until requalification, which this build never completes
-            production_eligible: !entered,
+            // per SEAM-17 §3.18.3, false from the first enable until requalification completes
+            production_eligible: !entered || requalified,
             reentry_requirements,
             verification_policy: match state.admission() {
                 AdmissionMode::Development { .. } => "development_unsigned_allowed",
