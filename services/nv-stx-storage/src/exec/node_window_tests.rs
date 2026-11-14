@@ -13,8 +13,8 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
 use super::node_window::{
-    NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD, WindowPort, floor_now, own_rows_clear,
-    saw_tso, window_mark,
+    LEAVE_BOUND, Left, NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD, WindowClock,
+    WindowPort, floor_now, own_rows_clear, saw_tso, window_mark,
 };
 
 fn ns(n: u8) -> NamespaceScope {
@@ -840,4 +840,171 @@ fn c8d_every_bed_start_installs_the_barrier_before_the_reclaimer() {
         !before.contains("window_source") && !before.contains("holder"),
         "never behind the holder count"
     );
+}
+
+/// What [`StepClock`] runs after each sleep, given the sleep's number.
+type SleepHook = Box<dyn FnMut(u32) + Send>;
+
+/// A window clock that moves only when slept on, running `on_sleep` after each sleep (S6.23 leave tests).
+#[derive(Default)]
+struct StepClock {
+    now: Mutex<Duration>,
+    sleeps: Mutex<u32>,
+    on_sleep: Mutex<Option<SleepHook>>,
+}
+
+impl WindowClock for StepClock {
+    fn now(&self) -> Duration {
+        *self.now.lock().unwrap()
+    }
+    fn sleep(&self, d: Duration) {
+        *self.now.lock().unwrap() += d;
+        let n = {
+            let mut k = self.sleeps.lock().unwrap();
+            *k += 1;
+            *k
+        };
+        if let Some(f) = self.on_sleep.lock().unwrap().as_mut() {
+            f(n);
+        }
+    }
+}
+
+fn leaver(port: &std::sync::Arc<MapPort>, clock: &std::sync::Arc<StepClock>) -> NodeWindows {
+    let w = NodeWindows::with_clock(
+        node(),
+        std::sync::Arc::clone(port) as _,
+        std::sync::Arc::clone(clock) as _,
+    );
+    w.ready();
+    w
+}
+
+/// S6.23 planned leave ALLOW (S6.22 design §5.2): node X lists buckets in two namespaces and stops; once its pending
+/// places publish, the leave rewrites both rows with no bucket, so node B's read of X's bucket passes at once instead
+/// of being refused until X restarts. DENY: a one-sync write arriving during the leave is not listed (it takes
+/// two-sync, counted) and no row is written for it.
+#[test]
+fn s623_a_planned_leave_publishes_its_window_and_holds_no_bucket_elsewhere() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let clock = std::sync::Arc::new(StepClock::default());
+    let x = leaver(&port, &clock);
+    let places = std::sync::Arc::new(Places::default());
+    places.take(bucket(1), 105);
+    places.take(bucket(2), 106);
+    assert!(x.ensure_listed(&ns(1), bucket(1), &*places));
+    assert!(x.ensure_listed(&ns(2), bucket(2), &*places));
+    let b = reader(&port, 0x6B);
+    // before the leave, B's read of bucket 1 is held by X's row (q90 Q3)
+    assert!(!b.hold_for(&ns(1), bucket(1), Duration::ZERO, &|_| {}));
+    // X's publications land while the leave waits
+    let p = std::sync::Arc::clone(&places);
+    *clock.on_sleep.lock().unwrap() = Some(Box::new(move |n| {
+        if n == 1 {
+            p.finish(bucket(1), 105);
+            p.finish(bucket(2), 106);
+        }
+    }));
+    let left = x.leave(&*places, LEAVE_BOUND);
+    assert_eq!(
+        left,
+        Left {
+            cleared: 2,
+            kept: 0,
+            open: 0,
+            waited: ROW_PERIOD,
+        }
+    );
+    assert!(port.row(&ns(1)).unwrap().0.buckets.is_empty());
+    assert!(port.row(&ns(2)).unwrap().0.buckets.is_empty());
+    // ALLOW: B's read passes with no wait
+    let slept = std::cell::Cell::new(0u32);
+    assert!(
+        b.hold_for(&ns(1), bucket(1), Duration::from_millis(500), &|_| slept
+            .set(slept.get() + 1))
+    );
+    assert_eq!(slept.get(), 0);
+    // DENY: nothing is listed after the leave began, already-confirmed bucket or new one
+    let writes = port.writes();
+    places.take(bucket(1), 200);
+    assert!(!x.ensure_listed(&ns(1), bucket(1), &*places));
+    places.take(bucket(3), 201);
+    assert!(!x.ensure_listed(&ns(1), bucket(3), &*places));
+    assert_eq!((x.two_sync_count(), port.writes()), (2, writes));
+}
+
+/// S6.23 planned leave DENY (fail closed): a place still pending at the bound keeps its bucket listed, so B keeps
+/// refusing it (X's restart replay publishes it); the drained bucket of the same row is dropped and B serves it. A leave
+/// before the crash replay finished rewrites nothing.
+#[test]
+fn s623_a_place_pending_at_the_bound_keeps_its_bucket_listed() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let clock = std::sync::Arc::new(StepClock::default());
+    let x = leaver(&port, &clock);
+    let places = Places::default();
+    places.take(bucket(1), 105);
+    places.take(bucket(2), 106);
+    assert!(x.ensure_listed(&ns(1), bucket(1), &places));
+    assert!(x.ensure_listed(&ns(1), bucket(2), &places));
+    places.finish(bucket(2), 106);
+    let bound = Duration::from_secs(1);
+    let left = x.leave(&places, bound);
+    assert_eq!((left.cleared, left.kept, left.open), (0, 1, 1));
+    assert!(left.waited >= bound);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!(listed(&row), vec![1]);
+    assert_eq!(
+        row.mark, 105,
+        "the pending place's floor still bounds the mark"
+    );
+    let b = reader(&port, 0x6B);
+    assert!(!b.hold_for(&ns(1), bucket(1), Duration::ZERO, &|_| {}));
+    assert!(b.hold_for(&ns(1), bucket(2), Duration::ZERO, &|_| {}));
+
+    // not ready (the crash replay has not finished): nothing is written
+    let port2 = std::sync::Arc::new(MapPort::with(|_| {}));
+    let early = NodeWindows::with_clock(
+        node(),
+        std::sync::Arc::clone(&port2) as _,
+        std::sync::Arc::clone(&clock) as _,
+    );
+    assert_eq!(early.leave(&places, bound), Left::default());
+    assert_eq!(port2.writes(), 0);
+}
+
+/// S6.23 planned leave DENY (#2429 holds): a writer lock refused the live publication of bucket 1's answered PUT
+/// (`hold_refused`, then its place is released). The leave keeps the held bucket listed with its mark at `HELD_FLOOR`,
+/// so the row is never written empty and B keeps refusing bucket 1 until a later start publishes it; it does not wait
+/// for the bound (a held bucket never drains in this process). The drained bucket 2 of the same row is dropped and B
+/// serves it.
+#[test]
+fn s623_a_leave_keeps_a_held_bucket_listed_and_never_writes_its_row_empty() {
+    use super::node_window::HELD_FLOOR;
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let clock = std::sync::Arc::new(StepClock::default());
+    let x = leaver(&port, &clock);
+    let places = Places::default();
+    places.take(bucket(1), 105);
+    places.take(bucket(2), 106);
+    assert!(x.ensure_listed(&ns(1), bucket(1), &places));
+    assert!(x.ensure_listed(&ns(1), bucket(2), &places));
+    x.hold_refused(bucket(1));
+    places.finish(bucket(1), 105);
+    places.finish(bucket(2), 106);
+    let left = x.leave(&places, LEAVE_BOUND);
+    assert_eq!(
+        left,
+        Left {
+            cleared: 0,
+            kept: 1,
+            open: 1,
+            waited: Duration::ZERO,
+        }
+    );
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!(listed(&row), vec![1], "the held bucket stays listed");
+    assert_eq!(row.mark, HELD_FLOOR);
+    let b = reader(&port, 0x6B);
+    assert!(!b.hold_for(&ns(1), bucket(1), Duration::ZERO, &|_| {}));
+    assert!(b.hold_for(&ns(1), bucket(2), Duration::ZERO, &|_| {}));
 }
