@@ -34,6 +34,19 @@
 //! `via` actor's endpoint (address, SNI/Host, bucket) signed with its own actor's credentials; the probes run once per
 //! distinct endpoint (address and name); cleanup sends each left key's `DELETE` the way its `put` went.
 //!
+//! Management steps (`op = "mgmt"`): each is one request through [`crate::mgmt::HttpsClient`] to the management
+//! endpoint bound to its actor ([`MgmtBinding`], `--mgmt` or `--mgmt-actor`), on its own connection, with the bearer
+//! token read from a 0600 file. Before anything is sent, its placeholders are filled from `--var` ([`Options::vars`])
+//! and earlier `save`s; a placeholder with no value, or a step with no bound endpoint, sends nothing and is
+//! `HarnessFailure` ([`StepResult::NotSent`]). A connect or TLS failure is `HarnessFailure`; an exchange that broke
+//! after the TLS session was up is `ProductFailure`, as for S3. A `501` where something else was expected is
+//! `Unsupported`; otherwise the expected status, then `expect.code` (the problem's `code`), `expect.pointer` (in the
+//! problem's `field_errors[].pointer`), `expect.json` and every `save` pointer must hold, else `ProductFailure`. A
+//! negative `mgmt` step is judged as an S3 one, its observed guard the problem's `code`. `steps.json.raw` records the
+//! path as written (placeholders unfilled), the status, the problem `code` and `field_errors[].pointer`s, and the
+//! names a `save` set; never a request or response body, a filled value or the token. Cleanup never undoes a `mgmt`
+//! step: a scenario deletes what it creates.
+//!
 //! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
 //! live: an object already there belongs to someone else. A sent `put` with an ambiguous outcome (5xx, another status,
@@ -44,8 +57,10 @@
 //! never changes the outcome. A scenario that deletes its keys, run to `Pass`, has an empty `cleanup`.
 
 use super::{
-    BodyExpect, NegativeFalsification, NegativePairing, Op, Probe, Scenario, object_index_for,
+    BodyExpect, NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step, fill, fill_json,
+    object_index_for,
 };
+use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
 use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_testkit::evidence::{
@@ -54,6 +69,7 @@ use nv_stx_testkit::evidence::{
     RunRecord, Timestamps,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,7 +137,53 @@ pub fn check_actors<'a>(
     Ok(())
 }
 
-/// What the record says about where the run happened, which the driver cannot observe itself.
+/// A management endpoint and its session token, bound to a declared `[[actor]]` (`None`: the implicit actor).
+#[derive(Debug, Clone)]
+pub struct MgmtBinding {
+    pub actor: Option<String>,
+    /// Its `Debug` never shows the token.
+    pub client: Arc<HttpsClient>,
+}
+
+/// Refuses management bindings that name an undeclared actor (or any actor when none is declared, or the implicit
+/// one when some are), bind one twice, or leave a `mgmt` step's actor unbound.
+pub fn check_mgmt<'a>(
+    sc: &Scenario,
+    names: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<(), String> {
+    let mut bound = std::collections::BTreeSet::new();
+    for n in names {
+        let shown = n.unwrap_or("(the implicit actor)");
+        match n {
+            None if !sc.actors.is_empty() => {
+                return Err(
+                    "the scenario declares [[actor]]: bind each mgmt actor with --mgmt-actor"
+                        .to_owned(),
+                );
+            }
+            Some(a) if !sc.actors.iter().any(|d| d.name == a) => {
+                return Err(format!("mgmt actor `{a}` is not a declared [[actor]]"));
+            }
+            _ => {}
+        }
+        if !bound.insert(n) {
+            return Err(format!("the mgmt endpoint of {shown} is bound twice"));
+        }
+    }
+    for (i, s) in sc.steps.iter().enumerate() {
+        if s.op == Op::Mgmt && !bound.contains(&s.actor.as_deref()) {
+            return Err(format!(
+                "step {}: no management endpoint is bound for {}",
+                i + 1,
+                s.actor.as_deref().unwrap_or("the scenario (--mgmt)")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What the record says about where the run happened, which the driver cannot observe itself, and what `mgmt` steps
+/// need.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub level: Level,
@@ -131,6 +193,10 @@ pub struct Options {
     pub dev_limitations: Vec<String>,
     /// Bounds each connect, and separately each step's exchange.
     pub step_timeout: Duration,
+    /// `--var`: the placeholder values the run starts with; each `save` adds to them.
+    pub vars: BTreeMap<String, String>,
+    /// The management endpoints `mgmt` steps go to, at most one per actor ([`check_mgmt`]).
+    pub mgmt: Vec<MgmtBinding>,
 }
 
 /// A step's result.
@@ -150,6 +216,9 @@ pub enum StepResult {
     /// A negative step was refused, but not by its expected guard (another error code, or none): the guard is
     /// unproven, so the run is `NoData` (SEAM-01 INV-WS-25).
     GuardUnproven,
+    /// A `mgmt` request could not be built (a placeholder with no value, no bound management endpoint): nothing was
+    /// sent, a harness failure.
+    NotSent,
     /// Not run: a probe or an earlier step stopped the run.
     NotRun,
 }
@@ -160,6 +229,7 @@ pub struct StepReport {
     /// 1-based.
     pub step: usize,
     pub op: &'static str,
+    /// The S3 key; for `mgmt`, the path as written, its placeholders unfilled.
     pub key: String,
     pub expected_status: u16,
     pub expected_body: Option<&'static str>,
@@ -180,6 +250,18 @@ pub struct StepReport {
     pub expected_guard: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_guard: Option<String>,
+    /// A `mgmt` step's method.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<&'static str>,
+    /// A `mgmt` answer's problem `code` (non-2xx only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_code: Option<String>,
+    /// A `mgmt` answer's problem `field_errors[].pointer`s (non-2xx only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed_pointers: Vec<String>,
+    /// The placeholder names a `mgmt` step's `save` set (never their values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved: Vec<String>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -410,6 +492,8 @@ async fn talk(
             None,
             format!("list-type=2&prefix={}", key.replace('/', "%2F")),
         ),
+        // `run_bound` sends a mgmt step through `mgmt_step`, never here
+        Op::Mgmt => return Err("a mgmt step is not an S3 request".to_owned()),
     };
     let body_len = if op == Op::Put { size } else { None };
     let (first, headers) = request_head(ep, method, obj, &query, body_len)?;
@@ -549,6 +633,257 @@ fn judge_negative(
     }
 }
 
+/// `v` percent-encoded outside the URI unreserved characters, for a path segment.
+fn encode_path(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A `mgmt` step's request and expected values, its placeholders filled.
+struct MgmtRequest {
+    path: String,
+    headers: Vec<(&'static str, String)>,
+    body: Option<Vec<u8>>,
+    /// `expect.json`: (pointer, expected value).
+    json: Vec<(String, String)>,
+}
+
+/// Fills a `mgmt` step's placeholders from `vars`. The error names the field and placeholder, never a value.
+fn mgmt_request(s: &Step, vars: &BTreeMap<String, String>) -> Result<MgmtRequest, String> {
+    let get = |n: &str| vars.get(n).cloned();
+    let path = fill(s.path.as_deref().unwrap_or_default(), |n| {
+        vars.get(n).map(|v| encode_path(v))
+    })
+    .map_err(|e| format!("path: {e}"))?;
+    let mut headers = Vec::new();
+    for (name, t) in [
+        ("Idempotency-Key", &s.idempotency_key),
+        ("If-Match", &s.if_match),
+    ] {
+        if let Some(t) = t {
+            let v = fill(t, get).map_err(|e| format!("{name}: {e}"))?;
+            if v.is_empty() || !v.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return Err(format!("{name}: the filled value is not visible ASCII"));
+            }
+            headers.push((name, v));
+        }
+    }
+    let body = s
+        .body
+        .as_ref()
+        .map(|b| fill_json(b, &get).and_then(|v| serde_json::to_vec(&v).map_err(|e| e.to_string())))
+        .transpose()
+        .map_err(|e| format!("body: {e}"))?;
+    let json = s
+        .expect
+        .iter()
+        .flat_map(|x| &x.json)
+        .map(|(p, t)| {
+            fill(t, get)
+                .map(|v| (p.clone(), v))
+                .map_err(|e| format!("expect.json {p}: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(MgmtRequest {
+        path,
+        headers,
+        body,
+        json,
+    })
+}
+
+/// The scalar at JSON Pointer `p` in `doc` as text: a string as it is, a number or boolean as its JSON text.
+fn scalar_at(doc: Option<&serde_json::Value>, p: &str) -> Option<String> {
+    match doc?.pointer(p)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        v @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_)) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
+/// Judges a positive `mgmt` step's status and problem `code`.
+fn judge_mgmt(
+    expected_status: u16,
+    want_code: Option<&str>,
+    status: u16,
+    code: Option<&str>,
+) -> (StepResult, Option<String>) {
+    if status != expected_status {
+        if status == 501 {
+            return (
+                StepResult::Unsupported,
+                Some(format!("answered 501, expected {expected_status}")),
+            );
+        }
+        return (
+            StepResult::Mismatch,
+            Some(format!(
+                "status {status} {}, expected {expected_status}",
+                code.unwrap_or("(no problem code)")
+            )),
+        );
+    }
+    match want_code {
+        Some(w) if code != Some(w) => (
+            StepResult::Mismatch,
+            Some(format!(
+                "problem code {}, expected {w}",
+                code.unwrap_or("(none)")
+            )),
+        ),
+        _ => (StepResult::AsExpected, None),
+    }
+}
+
+/// Checks `expect.pointer`, `expect.json` and the `save` pointers against the answer `doc`; returns the saved
+/// (name, value) pairs. The error never holds a value from the answer.
+fn check_answer(
+    s: &Step,
+    q: &MgmtRequest,
+    doc: Option<&serde_json::Value>,
+    pointers: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    if let Some(p) = s.expect.as_ref().and_then(|x| x.pointer.as_deref())
+        && !pointers.iter().any(|o| o == p)
+    {
+        return Err(format!("no problem field_errors[].pointer is `{p}`"));
+    }
+    for (p, want) in &q.json {
+        match scalar_at(doc, p) {
+            None => {
+                return Err(format!(
+                    "expect.json `{p}` is absent or not a string, number or boolean"
+                ));
+            }
+            Some(v) if v != *want => {
+                return Err(format!("expect.json `{p}` is not the expected value"));
+            }
+            Some(_) => {}
+        }
+    }
+    s.save
+        .iter()
+        .map(|(var, p)| {
+            scalar_at(doc, p).map(|v| (var.clone(), v)).ok_or_else(|| {
+                format!("save {var}: `{p}` is absent or not a string, number or boolean")
+            })
+        })
+        .collect()
+}
+
+/// Runs one `mgmt` step into `r`; a step judged as expected adds its `save`s to `vars`. See the module docs.
+async fn mgmt_step(
+    s: &Step,
+    r: &mut StepReport,
+    client: Option<&HttpsClient>,
+    vars: &mut BTreeMap<String, String>,
+    timeout: Duration,
+) {
+    let q = match mgmt_request(s, vars) {
+        Ok(q) => q,
+        Err(d) => {
+            r.result = StepResult::NotSent;
+            r.detail = Some(d);
+            return;
+        }
+    };
+    let Some(client) = client else {
+        r.result = StepResult::NotSent;
+        r.detail = Some("no management endpoint is bound for the step's actor".to_owned());
+        return;
+    };
+    let conn = match tokio::time::timeout(timeout, client.connect()).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(d)) => {
+            r.result = StepResult::NotReached;
+            r.detail = Some(d);
+            return;
+        }
+        Err(_) => {
+            r.result = StepResult::NotReached;
+            r.detail = Some(format!("no TLS session within {timeout:?}"));
+            return;
+        }
+    };
+    let headers: Vec<(&str, &str)> = q.headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let method = s.method.map_or("GET", |m| m.as_str());
+    let sent = client.send(conn, method, &q.path, &headers, q.body.as_deref());
+    let a = match tokio::time::timeout(timeout, sent).await {
+        Ok(Ok(a)) => a,
+        Ok(Err(d)) => {
+            r.result = StepResult::Broken;
+            r.detail = Some(d);
+            return;
+        }
+        Err(_) => {
+            r.result = StepResult::Broken;
+            r.detail = Some(format!("no complete answer within {timeout:?}"));
+            return;
+        }
+    };
+    let doc: Option<serde_json::Value> = serde_json::from_slice(&a.body).ok();
+    // a problem document is a non-2xx answer's; a 2xx resource may have fields of the same names
+    let problem = doc.as_ref().filter(|_| !(200..300).contains(&a.status));
+    let code = problem
+        .and_then(|d| d.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    r.observed_pointers = problem
+        .and_then(|d| d.get("field_errors"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("pointer").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    r.observed_status = Some(a.status);
+    r.observed_body_bytes = Some(a.body.len() as u64);
+    r.observed_code = code.clone();
+    let (result, detail) = match &s.negative {
+        None => judge_mgmt(
+            r.expected_status,
+            s.expect.as_ref().and_then(|x| x.code.as_deref()),
+            a.status,
+            code.as_deref(),
+        ),
+        Some(neg) => {
+            let answer = Answer {
+                status: a.status,
+                body_bytes: a.body.len() as u64,
+                body_sha256: [0; 32],
+                not_implemented: false,
+                code,
+            };
+            let (result, detail, observed) = judge_negative(r.expected_status, &neg.guard, &answer);
+            r.observed_guard = observed;
+            (result, detail)
+        }
+    };
+    if result != StepResult::AsExpected {
+        r.result = result;
+        r.detail = detail;
+        return;
+    }
+    match check_answer(s, &q, doc.as_ref(), &r.observed_pointers) {
+        Ok(saved) => {
+            r.result = StepResult::AsExpected;
+            r.saved = saved.iter().map(|(n, _)| n.clone()).collect();
+            vars.extend(saved);
+        }
+        Err(d) => {
+            r.result = StepResult::Mismatch;
+            r.detail = Some(d);
+        }
+    }
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ` for `t`, from [`amz_date`]'s `YYYYMMDDTHHMMSSZ`.
 fn utc(t: SystemTime) -> String {
     let d = amz_date(t);
@@ -577,6 +912,7 @@ pub async fn run_actors(
     opts: &Options,
 ) -> Result<RunOutput, String> {
     check_actors(sc, actors.iter().map(|a| a.name.as_str()))?;
+    check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
     let bound: Vec<(Option<&str>, Endpoint)> = actors
         .iter()
         .map(|a| (Some(a.name.as_str()), a.endpoint.clone()))
@@ -618,7 +954,11 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         .map(|(i, s)| StepReport {
             step: i + 1,
             op: s.op.as_str(),
-            key: s.key.clone(),
+            key: match s.op {
+                Op::Mgmt => s.path.clone(),
+                _ => s.key.clone(),
+            }
+            .unwrap_or_default(),
             expected_status: s.expected_status(),
             expected_body: s.expected_body().map(|_| "same-as-put"),
             observed_status: None,
@@ -630,8 +970,14 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             id: s.id.clone(),
             expected_guard: s.negative.as_ref().map(|n| n.guard.clone()),
             observed_guard: None,
+            method: s.method.map(|m| m.as_str()),
+            observed_code: None,
+            observed_pointers: Vec::new(),
+            saved: Vec::new(),
         })
         .collect();
+    // the placeholder values: `--var`, then each `save`
+    let mut vars = opts.vars.clone();
     // (actor, endpoint actor, key) a 2xx `put` created and no 2xx `delete` through the same endpoint has removed, in
     // first-`put` order: cleanup deletes these
     let mut live: Vec<(usize, usize, String)> = Vec::new();
@@ -639,12 +985,26 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     let mut unverified: Vec<(usize, usize, String)> = Vec::new();
     if pre_ok {
         for (i, s) in sc.steps.iter().enumerate() {
+            if s.op == Op::Mgmt {
+                let client = opts
+                    .mgmt
+                    .iter()
+                    .find(|m| m.actor.as_deref() == s.actor.as_deref())
+                    .map(|m| &*m.client);
+                let r = &mut steps[i];
+                mgmt_step(s, r, client, &mut vars, opts.step_timeout).await;
+                if r.result != StepResult::AsExpected {
+                    break;
+                }
+                continue;
+            }
+            let key = s.key.as_deref().unwrap_or_default();
             let (ai, vi) = (idx(s.actor.as_deref()), idx(s.endpoint_actor()));
             let ep = endpoint(ai, vi);
-            let oi = object_index_for(s.actor.as_deref(), &s.key);
+            let oi = object_index_for(s.actor.as_deref(), key);
             let want_body = match s.expected_body() {
                 Some(BodyExpect::SameAsPut) => sc
-                    .put_size_before(i, &s.key)
+                    .put_size_before(i, key)
                     .map(|n| (n, gen_data::sha256(sc.seed, oi, n))),
                 None => None,
             };
@@ -653,7 +1013,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 &ep,
                 (sc.seed, oi),
                 s.op,
-                &s.key,
+                key,
                 s.size,
                 want_body.map(|w| w.0),
                 opts.step_timeout,
@@ -685,13 +1045,13 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 }
             }
             // a key's object lives in the namespace of the endpoint that carried its `put`
-            let here = |(_, v, k): &(usize, usize, String)| *v == vi && *k == s.key;
+            let here = |(_, v, k): &(usize, usize, String)| *v == vi && k == key;
             match (s.op, r.observed_status) {
                 // a 2xx `put` wrote the object: this run owns it, so cleanup may delete it
                 (Op::Put, Some(st)) if (200..300).contains(&st) => {
                     unverified.retain(|e| !here(e));
                     if !live.iter().any(here) {
-                        live.push((ai, vi, s.key.clone()));
+                        live.push((ai, vi, key.to_owned()));
                     }
                 }
                 // a definite 4xx wrote nothing: an object already at that key is not this run's (XO-raised HIGH)
@@ -700,7 +1060,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 // may or may not exist, and if it does it may not be this run's, so it is recorded, never deleted
                 (Op::Put, _) if r.result != StepResult::NotReached => {
                     if !live.iter().any(here) && !unverified.iter().any(here) {
-                        unverified.push((ai, vi, s.key.clone()));
+                        unverified.push((ai, vi, key.to_owned()));
                     }
                 }
                 (Op::Delete, Some(st)) if (200..300).contains(&st) => {
@@ -801,6 +1161,16 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::NotSent, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} ({} {}): nothing was sent: {}",
+                    s.step,
+                    s.op,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some(_) => (Outcome::ProductFailure, None),
         }
     };
@@ -811,7 +1181,10 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             let passed = match r.result {
                 StepResult::AsExpected => true,
                 StepResult::Mismatch | StepResult::Broken | StepResult::GuardUnproven => false,
-                StepResult::Unsupported | StepResult::NotReached | StepResult::NotRun => {
+                StepResult::Unsupported
+                | StepResult::NotReached
+                | StepResult::NotSent
+                | StepResult::NotRun => {
                     return None;
                 }
             };
