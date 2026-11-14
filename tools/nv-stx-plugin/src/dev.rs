@@ -364,8 +364,8 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
 /// The binding's settings from an author's `--config` file: parsed as strict I-JSON (`nv_stx_package::json`, the
 /// parser of SEAM-19's manifest: no duplicate key, integers only, no `null`, as the PCFG descriptor types allow),
 /// required to be an object, re-serialised as RFC 8785 JCS by the same module's `jcs` (the artifact digest's
-/// canonicaliser), and held to the broker's 32 KiB bound. Local development only: the PCFG engine validates a real
-/// binding's settings against its descriptor; this does not.
+/// canonicaliser), and held to the broker's 32 KiB bound. The values against the worker's `#[config]` schema are
+/// [`checked_worker`]'s check, once the worker is built.
 pub(crate) fn canonical_settings(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let v = nv_stx_package::json::parse_strict(bytes, false)?;
     if !v.is_object() {
@@ -732,7 +732,7 @@ fn run_callback(
     name: &str,
     ask: impl FnOnce(&mut LocalDevWorker) -> Result<Value, ExtError>,
 ) -> Result<Value, Failure> {
-    let exe = worker_exe(a)?;
+    let exe = checked_worker(a, binding)?;
     let scratch = make_scratch()?;
     let run = (|| {
         let mut worker = binding
@@ -835,6 +835,51 @@ fn run_validate(a: &DevArgs, c: &ValidateArgs, binding: &DevBinding) -> Result<V
     })
 }
 
+/// The package name the worker's schema is wrapped under for the check below; the packed descriptor's `package_id`
+/// only has to equal the name the lint is given.
+const CHECK_PACKAGE: &str = "dev-config-check";
+
+/// [`worker_exe`], with an author's `--config` settings validated against the worker's own `#[config]` schema by the
+/// agent's PCFG engine (`nv_stx_mgmt_api::pcfg::settings`, SEAM-17 §3.16.6 step 7) before any worker is launched: the
+/// schema is the one `pack` packs, wrapped in the same packed descriptor and passed through the same V9 lint. A refusal
+/// names each field's pointer, reason and code, never its value. A worker without a `#[config]` schema, and a run
+/// without `--config` (the worker gets `{}`, a binding with no settings), are not checked.
+fn checked_worker(a: &DevArgs, binding: &DevBinding) -> Result<PathBuf, Failure> {
+    let exe = worker_exe(a)?;
+    if a.config.is_none() {
+        return Ok(exe);
+    }
+    let bytes = std::fs::read(&exe).map_err(|e| Failure::io(&exe, &e))?;
+    let Some(schema) = crate::pack::embedded_schema(&bytes)? else {
+        return Ok(exe);
+    };
+    let (packed, _, _) = crate::pack::descriptor(CHECK_PACKAGE, Some(&schema))?;
+    let descriptor: Value = serde_json::from_slice(&packed)
+        .map_err(|e| Failure::internal(format!("descriptor: {e}")))?;
+    let linted = nv_stx_mgmt_api::pcfg::linted_descriptor(packed.len(), &descriptor, CHECK_PACKAGE)
+        .map_err(|r| {
+            Failure::invalid(format!(
+                "the worker's #[config] schema is refused: {}",
+                r.detail()
+            ))
+        })?;
+    let settings: Value = serde_json::from_slice(&binding.config.settings_json)
+        .map_err(|e| Failure::internal(format!("settings: {e}")))?;
+    linted
+        .validate_settings(crate::pack::SCOPE, &settings)
+        .map_err(|errors| {
+            let fields: Vec<String> = errors
+                .iter()
+                .map(|e| format!("{} {} ({})", e.pointer, e.reason.as_str(), e.reason.code()))
+                .collect();
+            Failure::invalid(format!(
+                "--config does not satisfy the worker's #[config] schema: {}",
+                fields.join("; ")
+            ))
+        })?;
+    Ok(exe)
+}
+
 /// The worker to run: `--worker` as given (it must be an existing file), else the project's host build.
 fn worker_exe(a: &DevArgs) -> Result<PathBuf, Failure> {
     match &a.worker {
@@ -877,7 +922,7 @@ fn run_serve(a: &DevArgs, sock: &Path, binding: DevBinding) -> Result<Value, Fai
     // storage's [dev_gate].socket must be absolute, so the ready line names the absolute path
     let sock = std::path::absolute(sock).map_err(|e| Failure::io(sock, &e))?;
     let sock = sock.as_path();
-    let exe = worker_exe(a)?;
+    let exe = checked_worker(a, &binding)?;
     let scratch = make_scratch()?;
     let served = (|| {
         // a first launch proves the worker starts and gives the ready line its digest; each session then runs on a
@@ -972,7 +1017,7 @@ fn serve_session(
 fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Failure> {
     let hook = HookId::from_name(name)
         .ok_or_else(|| Failure::usage(format!("{name:?} is not a catalogued hook")))?;
-    let exe = worker_exe(a)?;
+    let exe = checked_worker(a, binding)?;
     let scratch = make_scratch()?;
     let run = (|| {
         let mut worker = binding
