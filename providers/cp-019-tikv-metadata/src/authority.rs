@@ -3434,12 +3434,13 @@ impl GuardedTxn for TikvTxn<'_> {
         R::Key: ScanKey,
     {
         check_scan_limit(limit)?;
-        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
-        self.gate.scan_of::<R>()?;
         // SEAM-03 INV-MD-07: the bounds are built by the codec under this transaction's own scope (the family header,
         // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
         // timestamp, never locked
         let b = r.bounds(&self.scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked; (S2.7 task 3) with the
+        // bounds, so a BindingAdmin scope reads only its bucket's rows
+        self.gate.scan_range::<R>(&b)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)

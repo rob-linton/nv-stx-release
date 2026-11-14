@@ -45,6 +45,11 @@ outbox-scan-mint = []
 # SEAM-01 `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers refuses every other enabler
 # (INV-WS-09)
 namespace-profile-mint = []
+# S2.7 task 3 (SEAM-02 owner nv-stx's ruling of 14 November 2026): `authority::mint_bucket_binding_grant`, the sealed
+# grant one forwarded `metadata.plugin_bindings.*` dispatch writes its bucket's PluginBinding `0x80` rows under. Granted
+# to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers
+# refuses every other enabler (INV-WS-09)
+bucket-binding-mint = []
 # S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4):
 # `authority::mint_cluster_session_read_grant`, the sealed read-only grant one `internal.auz.session_resolve` dispatch
 # reads its CredentialHashIndex 0x29, Session 0x28 and Principal 0x04 rows under. Granted to nv-stx-storage alone in

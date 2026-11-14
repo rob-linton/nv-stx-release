@@ -1620,6 +1620,111 @@ impl core::fmt::Debug for NamespaceProfileGrant {
     }
 }
 
+/// (S2.7 task 3; SEAM-03 owner nv-stx5's ruling and SEAM-02 owner nv-stx's ruling of 14 November 2026) A storage
+/// instance's authority to write one bucket's plugin bindings (PluginBinding `0x80` and its R23 head row) for a
+/// `metadata.plugin_bindings.*` dispatch that CP-023 forwarded over the supervisor channel. A separate type from
+/// [`NamespaceProfileGrant`], so neither grant opens the other's scope. It is NOT a [`RequestContext`] and names no
+/// principal; the dispatch's verified principal is the scope's actor (`MetadataScope::for_binding_admin`). The fields are
+/// private and the one constructor takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it
+/// from its live view only (`nv_stx_kernel::authority::mint_bucket_binding_grant`, kernel feature
+/// `bucket-binding-mint`).
+///
+/// The bucket is a claim, not a proof ([`BucketBindingGrant::bucket_named`]): CP-019 resolves it under the grant's
+/// namespace inside the write transaction, with the owner check, and a bucket that is not there is the concealed
+/// not-found, the same answer as a missing one.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints the namespace only.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{BucketBindingGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &BucketBindingGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::BucketBindingGrant;
+/// let _ = BucketBindingGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BucketBindingGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::BucketBindingGrant>();
+/// fn ns(g: &nv_stx_types::context::BucketBindingGrant) -> nv_stx_types::NamespaceScope { g.scope() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BucketBindingGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    namespace_epoch: NamespaceEpoch,
+    bucket: crate::id::BucketId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BucketBindingGrant {
+    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them);
+    /// `bucket` is the dispatch's claim.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: NamespaceScope,
+        namespace_epoch: NamespaceEpoch,
+        bucket: crate::id::BucketId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            namespace_epoch,
+            bucket,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The grant's tenant and namespace.
+    pub fn scope(&self) -> NamespaceScope {
+        NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The bucket the dispatch names: a claim the kernel did not prove. CP-019 resolves it under [`Self::scope`]'s
+    /// namespace in the write transaction, with the owner check; a mismatch is the concealed not-found.
+    pub fn bucket_named(&self) -> crate::id::BucketId {
+        self.bucket
+    }
+    /// The storage instance that minted it.
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BucketBindingGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BucketBindingGrant")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S1.18 cluster session verifier, step 3; SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4) A
 /// storage instance's authority to read, for ONE `internal.auz.session_resolve` dispatch from the agent, exactly the
 /// administrative rows one cluster session check needs: the CredentialHashIndex `0x29` row of an access-token hash,

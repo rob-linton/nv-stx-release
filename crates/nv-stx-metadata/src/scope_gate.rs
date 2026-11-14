@@ -60,7 +60,7 @@
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
+    BucketRecordKey, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
     FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
     FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
     FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
@@ -97,6 +97,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::BindingAdmin
     )
 }
 
@@ -178,6 +179,17 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 1-4) the bucket's binding rows and head row, its
+        // BucketRecord read only, the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each
+        // to the scope's bucket, actor and partition 0
+        ScopePurpose::BindingAdmin => matches!(
+            (family, op),
+            (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
+                | (FAMILY_BUCKET_RECORD, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -207,6 +219,12 @@ pub struct ScopeGate {
     /// family: the scope's tenant's TenantRecord `0x01` and, when the scope names an actor, that actor's Principal
     /// `0x04` under the same tenant.
     profile_admin: Vec<(u8, Vec<u8>)>,
+    /// `BindingAdmin` (S2.7 task 3): the key prefix of the scope's bucket's PluginBinding `0x80` rows, head row included
+    /// (`header ‖ 0x80 ‖ bucket_id`), and the exact key of its BucketRecord `0x03`; `None` for every other purpose.
+    binding: Option<(Vec<u8>, Vec<u8>)>,
+    /// `BindingAdmin` (nv-stx5's condition 5): the scope's deadline, checked at every gate call; `None` for every other
+    /// purpose (their transactions check the deadline as before).
+    deadline: Option<nv_stx_errors::Deadline>,
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
@@ -254,7 +272,9 @@ impl ScopeGate {
             _ => Vec::new(),
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
-            (ScopePurpose::NamespaceProfileAdmin, Some(actor)) if !header.is_empty() => {
+            (ScopePurpose::NamespaceProfileAdmin | ScopePurpose::BindingAdmin, Some(actor))
+                if !header.is_empty() =>
+            {
                 let mut p = header.clone();
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
@@ -278,6 +298,16 @@ impl ScopeGate {
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
         }
+        let binding = match (scope.purpose(), scope.binding_bucket()) {
+            (ScopePurpose::BindingAdmin, Some(bucket)) if !header.is_empty() => {
+                let mut p = header.clone();
+                p.push(FAMILY_PLUGIN_BINDING);
+                p.extend_from_slice(bucket.as_bytes());
+                Some((p, BucketRecordKey { bucket: *bucket }.encode(scope)?))
+            }
+            _ => None,
+        };
+        let deadline = (scope.purpose() == ScopePurpose::BindingAdmin).then(|| scope.deadline());
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -286,6 +316,8 @@ impl ScopeGate {
             wrote: false,
             profile_idem,
             profile_admin,
+            binding,
+            deadline,
         })
     }
 
@@ -304,6 +336,9 @@ impl ScopeGate {
     /// Under `NamespaceProfileAdmin`: `key` (of `family`, already checked to be this namespace's) is one the profile
     /// scope may name: any `0xC0` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose == ScopePurpose::BindingAdmin {
+            return self.binding_key(family, key);
+        }
         if self.purpose != ScopePurpose::NamespaceProfileAdmin {
             return Ok(());
         }
@@ -327,6 +362,47 @@ impl ScopeGate {
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `BindingAdmin` (S2.7 task 3, nv-stx5's conditions 1-4): `key` (of `family`, already checked to be this
+    /// namespace's) is one the binding scope may name: a `0x80` row under its bucket's prefix (the head row included);
+    /// exactly its bucket's `0x03` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it. A
+    /// scope with no bucket names no `0x80` or `0x03` row.
+    fn binding_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-02: (condition 1) the grant bucket's binding rows and head row only
+            FAMILY_PLUGIN_BINDING => self
+                .binding
+                .as_ref()
+                .is_some_and(|(p, _)| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-02: (condition 3) a point get of exactly the grant bucket's record
+            FAMILY_BUCKET_RECORD => self
+                .binding
+                .as_ref()
+                .is_some_and(|(_, b)| b.as_slice() == key),
+            // SEAM-03 INV-MD-02: (condition 2) only the scope's own actor's idempotency records
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: (condition 4) the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `BindingAdmin` (nv-stx5's condition 5): the scope's deadline has not passed. Every other purpose: nothing.
+    fn live(&self) -> Result<(), MdError> {
+        match self.deadline {
+            // SEAM-03 INV-MD-02: (condition 5) a spent BindingAdmin grant reaches nothing, at every gate call
+            Some(d) if d.expired(std::time::Instant::now()) => Err(violation()),
+            _ => Ok(()),
+        }
     }
 
     /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
@@ -368,6 +444,7 @@ impl ScopeGate {
     }
 
     fn admit(&self, domain: DomainClass, family: u8, op: FamilyOp) -> Result<(), MdError> {
+        self.live()?;
         if family_admitted(self.purpose, domain, family, op) {
             Ok(())
         } else {
@@ -409,6 +486,11 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read is bounded to its bucket: only `scan_range` sees
+        // the bounds, so every named range read is refused
+        if self.purpose == ScopePurpose::BindingAdmin {
+            return Err(violation());
+        }
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
     }
 
@@ -419,7 +501,38 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read needs its bounds checked (`scan_range`); a
+        // transaction that asks without them is refused, never widened to the namespace
+        if self.purpose == ScopePurpose::BindingAdmin {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)
+    }
+
+    /// Before a typed range read of `R` over `range`, the bounds the codec built under the transaction's own scope:
+    /// [`Self::scan_of`], and under `BindingAdmin` (nv-stx5's condition 1) both bounds inside the scope's bucket's `0x80`
+    /// prefix (`start` under it, `end` no later than its end). Transactions that know their bounds call this instead
+    /// of [`Self::scan_of`].
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set or, under `BindingAdmin`, outside the bucket's prefix.
+    // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
+    pub fn scan_range<R: Record>(&self, range: &crate::key::KeyRange) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::BindingAdmin {
+            return self.scan_of::<R>();
+        }
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        let Some((prefix, _)) = &self.binding else {
+            return Err(violation());
+        };
+        let end = crate::key::strinc(prefix)?;
+        if R::FAMILY != FAMILY_PLUGIN_BINDING
+            || !range.start.starts_with(prefix.as_slice())
+            || range.end.as_slice() > end.as_slice()
+        {
+            return Err(violation());
+        }
+        Ok(())
     }
 
     /// Before a write of `v` (`R`) at `key`. `expected` is the compare-and-set revision of `put_if_revision`
@@ -441,7 +554,14 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
-        if self.purpose == ScopePurpose::NamespaceProfileAdmin {
+        // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 2 and 4) under BindingAdmin the same for the idempotency
+        // record and the outbox; a binding row or head row is written as the binding protocol needs (R23)
+        let binding_row =
+            self.purpose == ScopePurpose::BindingAdmin && R::FAMILY == FAMILY_PLUGIN_BINDING;
+        if (self.purpose == ScopePurpose::NamespaceProfileAdmin
+            || self.purpose == ScopePurpose::BindingAdmin)
+            && !binding_row
+        {
             let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
                 expected.is_some()
             } else {
@@ -483,6 +603,7 @@ impl ScopeGate {
     pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
         self.own_key(R::FAMILY, key)?;
+        self.profile_key(R::FAMILY, key)?;
         self.wrote = true;
         Ok(())
     }
@@ -512,7 +633,8 @@ impl ScopeGate {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::ClusterSessionRead => Err(violation()),
+            | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::BindingAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

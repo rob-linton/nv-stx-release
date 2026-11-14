@@ -75,6 +75,22 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
 /// NamespaceProfileAdmin in the administrative domain (KMS 2e (ii-a2), nv-stx5's ruling B and the 0x04 read the owner
 /// check needs): TenantRecord 0x01 and Principal 0x04 point gets only (each pinned to one exact key by `ScopeGate`).
 const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
+/// BindingAdmin (S2.7 task 3, nv-stx5's ruling of 14 November 2026, conditions 1-4): PluginBinding 0x80 get, range
+/// read, put and delete (narrowed to the grant bucket by `ScopeGate`), BucketRecord 0x03 get, Idempotency 0x0B get and
+/// put (own actor, insert-if-absent), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put (partition 0). No
+/// administrative family, nothing else.
+const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x03, Get),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+    (0x80, Get),
+    (0x80, Scan),
+    (0x80, Put),
+    (0x80, Delete),
+];
 
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
@@ -158,6 +174,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         ScopePurpose::NamespaceProfileAdmin,
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
+                    (ScopePurpose::BindingAdmin, BINDING_ADMIN_ALLOWS),
                 ] {
                     let admin_reads = purpose == ScopePurpose::NamespaceProfileAdmin
                         && domain == DomainClass::Administrative
@@ -188,6 +205,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+            + BINDING_ADMIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -721,7 +739,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 18] = [
+const EVERY_PURPOSE: [ScopePurpose; 19] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -740,6 +758,7 @@ const EVERY_PURPOSE: [ScopePurpose; 18] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
+    ScopePurpose::BindingAdmin,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -760,7 +779,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::IdentityAdmin
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
-        | ScopePurpose::ClusterSessionRead => true,
+        | ScopePurpose::ClusterSessionRead
+        | ScopePurpose::BindingAdmin => true,
     }
 }
 
@@ -787,8 +807,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     }
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
-    // answer alike for it too (nv-stx5's rider 5)
-    assert_eq!(same, 17);
+    // answer alike for it too (nv-stx5's rider 5); 18 since S2.7 task 3: BindingAdmin refuses both as well
+    assert_eq!(same, 18);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1071,3 +1091,7 @@ fn kms2e_ii_a2_profile_scope_gets_only_its_tenants_0x01_and_its_actors_0x04() {
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S2.7 task 3) the BindingAdmin bucket, actor, partition and deadline rules
+#[path = "tests_binding_admin.rs"]
+mod binding_admin;

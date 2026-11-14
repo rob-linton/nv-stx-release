@@ -5468,6 +5468,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S2.7 task 3 (SEAM-02 owner's ruling of 14 November 2026): the bucket-binding grant, built only by the kernel's
+    // `mint_bucket_binding_grant` (kernel feature `bucket-binding-mint`)
+    ("BucketBindingGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -7965,6 +7968,7 @@ mod tests {
                 "buffers",
                 "recovery-mint",
                 "outbox-scan-mint",
+                "bucket-binding-mint",
             ] {
                 p.features.insert(feat.into(), vec![]);
             }
@@ -7976,7 +7980,8 @@ mod tests {
                 .insert("data-path".into(), vec![format!("nv-stx-kernel/{feat}")]);
             p
         };
-        for feat in ["outbox-scan-mint", "recovery-mint"] {
+        // S2.7 task 3 (nv-stx's SEAM-01 ruling of 14 November 2026): bucket-binding-mint is storage's alone too
+        for feat in ["outbox-scan-mint", "recovery-mint", "bucket-binding-mint"] {
             let ok = ws(vec![kernel(), via_feature("nv-stx-storage", feat)]);
             let f = check_feature_grants(&ok, &l);
             assert!(f.ok(), "storage {feat}: {f:?}");
@@ -8000,6 +8005,11 @@ mod tests {
             feature_closure(storage, "bed-config-source")
                 .contains("nv-stx-kernel/outbox-scan-mint"),
             "storage's data path enables the grant mint"
+        );
+        assert!(
+            feature_closure(storage, "provider-cp-019")
+                .contains("nv-stx-kernel/bucket-binding-mint"),
+            "storage's CP-019 build enables the bucket-binding mint"
         );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
