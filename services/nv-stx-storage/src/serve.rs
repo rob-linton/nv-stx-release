@@ -1320,6 +1320,8 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            // S6.29 q121: the PUT size gate (absent: the engine default)
+            .with_direct_min_object_bytes(cfg.direct_min_object_bytes)
             // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
             .with_stripe(cfg.bed_stripe)
             // S5.13 spans v2 follow-up: the span file's rotation size (absent: 2 MiB)

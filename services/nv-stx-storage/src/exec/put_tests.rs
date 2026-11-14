@@ -276,6 +276,7 @@ impl EncodedStore for MemStore {
                 media: batch.media,
                 records: &records,
                 stream: batch.stream,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
             },
         )
         .await
@@ -1700,6 +1701,7 @@ fn open_chunked<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
             max_inline_records: EngineLimits::DEFAULT.max_inline_records,
             // the record path (B4's inline bodies are proven in object-io and `put_abc_inline_*`)
             inline_max: 0,
+            direct_min_object_bytes: 0,
         },
         Seq(0xC1),
         fx.at(1),
@@ -4485,6 +4487,7 @@ mod bed_rerun {
                             media: MediaClass::Nvme,
                             records: &rec,
                             stream: None,
+                            io: nv_stx_encoded_store::store::WriteIo::Pool,
                         },
                     ))
                     .unwrap();

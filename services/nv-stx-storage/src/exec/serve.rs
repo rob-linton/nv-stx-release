@@ -1631,6 +1631,18 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S6.29 q121: the PUT size gate (`data_direct_min_object_bytes`, already bounded by the parser); 0 is off, every
+    /// PUT on the pool's `data_write_direct`. Logged at every start, the per-arch default included, so a run's gate is
+    /// read back from its log.
+    pub(crate) fn with_direct_min_object_bytes(mut self, n: u64) -> Self {
+        tracing::info!(
+            direct_min_object_bytes = n,
+            "exec: the PUT size gate is set (O_DIRECT at and above it, buffered below; 0 off)"
+        );
+        self.limits.direct_min_object_bytes = n;
+        self
+    }
+
     /// S6.27 (the bed's `[metadata] bed_stripe`, an A/B knob): the drive write variant of every PUT; every other host
     /// keeps the default, (ii) `Batch`.
     #[cfg_attr(
