@@ -206,3 +206,41 @@ fn poll_once_takes_a_ready_value_and_never_waits() {
     assert_eq!(poll_once(std::future::ready(7)), Some(7));
     assert_eq!(poll_once(std::future::pending::<u8>()), None);
 }
+
+/// Storage launch token (nv-stx3's review point 2): the storage launch never waits for the KMS launch. A KMS launch
+/// that hangs (here: blocked on a channel the test holds) leaves the storage launch to run at once, after this start's
+/// UnitControl requests; with no KMS launch at all, storage still launches.
+#[test]
+fn role_launches_storage_runs_while_kms_hangs_and_after_unit_control() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let unit_done = Arc::new(AtomicBool::new(false));
+    let u = Arc::clone(&unit_done);
+    let unit_control = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        u.store(true, Ordering::SeqCst);
+    });
+    let (release_kms, kms_gate) = mpsc::channel::<()>();
+    let (ran_tx, ran_rx) = mpsc::channel::<bool>();
+    let u = Arc::clone(&unit_done);
+    super::serve::run_role_launches(
+        Some(unit_control),
+        Some(move || {
+            let _ = kms_gate.recv();
+        }),
+        Some(move || {
+            ran_tx.send(u.load(Ordering::SeqCst)).unwrap();
+        }),
+    );
+    // the storage launch ran (on this thread, so already) after UnitControl, while the KMS launch is still blocked
+    assert_eq!(
+        ran_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(true),
+        "storage launched after UnitControl and without waiting for the KMS launch"
+    );
+    drop(release_kms);
+    // no KMS launch at all: storage still launches
+    let (ran_tx, ran_rx) = mpsc::channel::<()>();
+    super::serve::run_role_launches(None, None::<fn()>, Some(move || ran_tx.send(()).unwrap()));
+    assert!(ran_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+}
