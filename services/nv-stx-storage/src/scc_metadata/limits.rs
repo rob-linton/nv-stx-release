@@ -24,7 +24,7 @@ use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
     NamespaceLimitsWritten, PutScopeLimitsRequest, put_namespace_limits, read_scope_limits,
 };
-use nv_stx_cp_019_tikv_metadata::scope_usage::read_namespace_usage;
+use nv_stx_cp_019_tikv_metadata::scope_usage::{NamespaceUsage, read_namespace_usage};
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
 use prost::Message as _;
@@ -42,6 +42,8 @@ pub(crate) const OP_NAMESPACE_LIMITS_GET: &str = "metadata.namespace_limits.get"
 pub(crate) const OP_NAMESPACE_LIMITS_UPDATE: &str = "metadata.namespace_limits.update";
 /// (S4.19 slice (c)) A namespace's usage read.
 pub(crate) const OP_NAMESPACE_USAGE_GET: &str = "metadata.namespace_usage.get";
+/// (S4.19 slice (c)) A tenant's usage read: the sum of its namespaces'.
+pub(crate) const OP_TENANT_USAGE_GET: &str = "metadata.tenant_usage.get";
 
 /// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
 const LIMITS_OPERATION: &str = "namespaces.limits.update";
@@ -246,6 +248,49 @@ impl ProductHandler {
         }
     }
 
+    /// Fields 4 and 14, as the limits reads require them (CP-019's owner check): the caller and the principal state
+    /// generation its session was verified at.
+    fn usage_caller(
+        request: &DispatchRequest,
+    ) -> Result<(nv_stx_types::id::PrincipalId, u64), ErrorCode> {
+        let actor = request
+            .principal
+            .as_ref()
+            .and_then(|p| p.to_domain())
+            .map(|p| p.principal)
+            .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+        if request.principal_state_generation == 0 {
+            return Err(err::ERR_MALFORMED_MESSAGE);
+        }
+        Ok((actor, request.principal_state_generation))
+    }
+
+    /// One namespace's usage, read by CP-019 in one transaction under the namespace's `LimitsAdmin` scope (owner check
+    /// first).
+    fn namespace_usage(
+        &self,
+        scope: nv_stx_types::NamespaceScope,
+        actor: nv_stx_types::id::PrincipalId,
+        principal_state_generation: u64,
+        deadline_unix_ms: u64,
+    ) -> Result<NamespaceUsage, ErrorCode> {
+        let (grant, _) =
+            self.limits_grant(scope.tenant, Some(scope.namespace), deadline_unix_ms)?;
+        let commit = mint_commit()?;
+        let md_scope =
+            nv_stx_metadata::authority::MetadataScope::for_limits_admin(grant, commit, actor);
+        self.rt
+            .block_on(read_namespace_usage(
+                self.authority.authority(),
+                &md_scope,
+                principal_state_generation,
+            ))
+            .map_err(|e| {
+                tracing::warn!(code = %e.code(), "SCC usage read refused by CP-019");
+                e.code()
+            })
+    }
+
     /// `metadata.namespace_usage.get` (S4.19 slice (c); module docs): the namespace's `/usage` view, read by CP-019 in
     /// one transaction under the namespace's `LimitsAdmin` scope, owner-only as the limits reads. No ETag: usage is
     /// server-owned and never a write precondition.
@@ -253,56 +298,91 @@ impl ProductHandler {
         let Some(scope) = chain_scope(&request.target_chain) else {
             return problem(err::ERR_MALFORMED_MESSAGE, id);
         };
-        // fields 4 and 14, as the limits reads (CP-019's owner check)
-        let Some(actor) = request
-            .principal
-            .as_ref()
-            .and_then(|p| p.to_domain())
-            .map(|p| p.principal)
-        else {
-            return problem(err::ERR_MALFORMED_MESSAGE, id);
-        };
-        if request.principal_state_generation == 0 {
-            return problem(err::ERR_MALFORMED_MESSAGE, id);
-        }
-        let (grant, _) = match self.limits_grant(
-            scope.tenant,
-            Some(scope.namespace),
-            request.deadline_unix_ms,
-        ) {
-            Ok(g) => g,
-            Err(code) => return problem(code, id),
-        };
-        let commit = match mint_commit() {
+        let (actor, generation) = match Self::usage_caller(request) {
             Ok(c) => c,
             Err(code) => return problem(code, id),
         };
-        let md_scope =
-            nv_stx_metadata::authority::MetadataScope::for_limits_admin(grant, commit, actor);
-        let usage = match self.rt.block_on(read_namespace_usage(
-            self.authority.authority(),
-            &md_scope,
-            request.principal_state_generation,
-        )) {
+        let usage = match self.namespace_usage(scope, actor, generation, request.deadline_unix_ms) {
             Ok(u) => u,
-            Err(e) => {
-                tracing::warn!(code = %e.code(), "SCC usage read refused by CP-019");
-                return problem(e.code(), id);
-            }
+            Err(code) => return problem(code, id),
         };
-        match usage_view(
-            LimitsScope::Namespace,
-            usage.committed,
-            usage.reserved,
-            usage.uncounted_buckets,
-        ) {
-            Ok(body) => DispatchResponse {
-                status: 200,
-                body,
-                etag_revision: None,
-                audit_ref: Vec::new(),
-            },
-            Err(_) => problem(err::ERR_INTERNAL, id),
+        usage_answer(
+            usage_view(
+                LimitsScope::Namespace,
+                usage.committed,
+                usage.reserved,
+                usage.uncounted_buckets,
+                None,
+            ),
+            id,
+        )
+    }
+
+    /// `metadata.tenant_usage.get` (S4.19 slice (c), the SEAM-21 owner's ruling (B) condition 4; module docs): the sum
+    /// of the tenant's namespaces' usage. The owner check runs first at the tenant's own scope (CP-019's
+    /// `read_scope_limits`), so a tenant with no namespace is owner-only too; the namespaces are the verified catalog's
+    /// (none without one: `ERR_DEPENDENCY_UNAVAILABLE`, never an empty sum), at most [`TENANT_USAGE_NAMESPACES_MAX`];
+    /// each is read in its own transaction ([`Self::namespace_usage`]) and summed by [`sum_tenant`].
+    pub(super) fn tenant_usage_get(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        let Some(tenant) = tenant_of(&request.target_chain) else {
+            return problem(err::ERR_MALFORMED_MESSAGE, id);
+        };
+        let (actor, generation) = match Self::usage_caller(request) {
+            Ok(c) => c,
+            Err(code) => return problem(code, id),
+        };
+        // SEAM-14 INV-AUZ-62 OD-AUZ-30: owner-only before anything is enumerated (XO ruling, fail closed)
+        let owner = self
+            .limits_grant(tenant, None, request.deadline_unix_ms)
+            .and_then(|(grant, _)| Ok((grant, mint_commit()?)))
+            .and_then(|(grant, commit)| {
+                let md_scope = nv_stx_metadata::authority::MetadataScope::for_limits_admin(
+                    grant, commit, actor,
+                );
+                self.rt
+                    .block_on(read_scope_limits(
+                        self.authority.authority(),
+                        &md_scope,
+                        generation,
+                    ))
+                    .map(drop)
+                    .map_err(|e| e.code())
+            });
+        if let Err(code) = owner {
+            tracing::warn!(code = %code, "SCC tenant usage: the owner check refused");
+            return problem(code, id);
+        }
+        let Some(namespaces) = self.stand_ins.tenant_namespaces(&tenant) else {
+            return problem(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+        };
+        // SEAM-20 INV-ERR-01: over the bound is an explicit refusal, never a silently short sum
+        if namespaces.len() > TENANT_USAGE_NAMESPACES_MAX {
+            return problem(nv_stx_errors::md::MD_BOUND_EXCEEDED, id);
+        }
+        let reads = namespaces.into_iter().map(|namespace| {
+            self.namespace_usage(
+                nv_stx_types::NamespaceScope { tenant, namespace },
+                actor,
+                generation,
+                request.deadline_unix_ms,
+            )
+        });
+        match sum_tenant(reads) {
+            Ok(t) => usage_answer(
+                usage_view(
+                    LimitsScope::Tenant,
+                    t.committed,
+                    t.reserved,
+                    t.uncounted_buckets,
+                    Some(t.unreadable_namespaces),
+                ),
+                id,
+            ),
+            Err(code) => problem(code, id),
         }
     }
 
@@ -555,6 +635,69 @@ fn written_body(generation: u64) -> Vec<u8> {
 /// The dispatch answer to CP-019's result (as `super::profile_answer`): a commit or a replay is 200 with the
 /// generation, its ETag and the encoded T1 AuditRef of the first commit's row; `MD_AMBIGUOUS_COMMIT` carries `commit` to
 /// reconcile by; any other refusal is its registered problem document.
+/// The most namespaces one tenant usage read sums.
+pub(crate) const TENANT_USAGE_NAMESPACES_MAX: usize = 64;
+
+/// A tenant's usage: its namespaces' sums, and how many of them could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TenantUsage {
+    pub(crate) committed: u64,
+    pub(crate) reserved: u64,
+    pub(crate) uncounted_buckets: u64,
+    pub(crate) unreadable_namespaces: u64,
+}
+
+/// Sums the tenant's namespace reads (the SEAM-21 owner's ruling (B), condition 4): a namespace that could not be read
+/// is counted unreadable, never skipped as if empty, and makes the view partial. An owner-check refusal is never a
+/// partial answer: `AUZ_DENIED` from any namespace refuses the whole read.
+///
+/// # Errors
+/// `AUZ_DENIED` as above; `ERR_INTERNAL` for a sum that overflows.
+pub(crate) fn sum_tenant(
+    reads: impl IntoIterator<Item = Result<NamespaceUsage, ErrorCode>>,
+) -> Result<TenantUsage, ErrorCode> {
+    let mut t = TenantUsage {
+        committed: 0,
+        reserved: 0,
+        uncounted_buckets: 0,
+        unreadable_namespaces: 0,
+    };
+    for read in reads {
+        match read {
+            Ok(u) => {
+                t.committed = t
+                    .committed
+                    .checked_add(u.committed)
+                    .ok_or(err::ERR_INTERNAL)?;
+                t.reserved = t
+                    .reserved
+                    .checked_add(u.reserved)
+                    .ok_or(err::ERR_INTERNAL)?;
+                t.uncounted_buckets = t
+                    .uncounted_buckets
+                    .checked_add(u.uncounted_buckets)
+                    .ok_or(err::ERR_INTERNAL)?;
+            }
+            // SEAM-14 INV-AUZ-62: an owner refusal refuses everything; it is never folded into a partial sum
+            Err(code) if code == nv_stx_errors::auz::AUZ_DENIED => return Err(code),
+            Err(_) => t.unreadable_namespaces = t.unreadable_namespaces.saturating_add(1),
+        }
+    }
+    Ok(t)
+}
+
+fn usage_answer<E>(view: Result<Vec<u8>, E>, id: &[u8; 16]) -> DispatchResponse {
+    match view {
+        Ok(body) => DispatchResponse {
+            status: 200,
+            body,
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        },
+        Err(_) => problem(err::ERR_INTERNAL, id),
+    }
+}
+
 fn limits_answer(
     result: Result<NamespaceLimitsWritten, nv_stx_errors::NvStxError>,
     scope: nv_stx_types::NamespaceScope,

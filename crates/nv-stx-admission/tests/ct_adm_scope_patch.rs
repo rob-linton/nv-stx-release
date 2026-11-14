@@ -253,7 +253,7 @@ fn ct_adm_scope_view_reports_configured_and_pending_never_applied() {
 fn s419c_usage_view_coverage_is_complete_only_with_no_uncounted_bucket() {
     use nv_stx_admission::scope::{LimitsScope, usage_view};
     let doc = |c, r, u| -> serde_json::Value {
-        serde_json::from_slice(&usage_view(LimitsScope::Namespace, c, r, u).unwrap()).unwrap()
+        serde_json::from_slice(&usage_view(LimitsScope::Namespace, c, r, u, None).unwrap()).unwrap()
     };
     let partial = doc(100, 5, 2);
     assert_eq!(partial["scope"], "namespace");
@@ -267,4 +267,28 @@ fn s419c_usage_view_coverage_is_complete_only_with_no_uncounted_bucket() {
     let complete = doc(0, 0, 0);
     assert_eq!(complete["dimensions"][0]["usage"]["coverage"], "complete");
     assert_eq!(complete["dimensions"][0]["usage"]["uncounted_buckets"], "0");
+    // a namespace view never names unreadable namespaces
+    assert!(
+        complete["dimensions"][0]["usage"]
+            .get("unreadable_namespaces")
+            .is_none()
+    );
+    // a tenant's view: an unreadable namespace makes it partial even with no uncounted bucket (condition 4); none
+    // unreadable and none uncounted is complete
+    let tenant = |c, r, u, n| -> serde_json::Value {
+        serde_json::from_slice(&usage_view(LimitsScope::Tenant, c, r, u, Some(n)).unwrap()).unwrap()
+    };
+    let unread = tenant(0, 0, 0, 1);
+    assert_eq!(unread["scope"], "tenant");
+    assert_eq!(unread["dimensions"][0]["usage"]["coverage"], "partial");
+    assert_eq!(
+        unread["dimensions"][0]["usage"]["unreadable_namespaces"],
+        "1"
+    );
+    let whole = tenant(0, 0, 0, 0);
+    assert_eq!(whole["dimensions"][0]["usage"]["coverage"], "complete");
+    assert_eq!(
+        whole["dimensions"][0]["usage"]["unreadable_namespaces"],
+        "0"
+    );
 }

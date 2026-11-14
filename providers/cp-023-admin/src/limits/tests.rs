@@ -327,10 +327,10 @@ fn the_providers_route_table_serves_the_limits_operations() {
         OP_NAMESPACE_GET,
         OP_NAMESPACE_UPDATE,
         OP_NAMESPACE_USAGE_GET,
+        OP_TENANT_USAGE_GET,
     ] {
         assert!(serves(op), "{op}");
     }
-    assert!(!serves("tenants.usage.get"));
     assert!(!serves("namespaces.security_profile.update"));
     let fwd = Fwd::answering(Forwarded::Answered(ok(1, t1(TENANT, NS))));
     let body = prost::Message::encode_to_vec(&request(OP_NAMESPACE_UPDATE, true, Some(1)));
@@ -374,4 +374,33 @@ fn s419c_the_usage_read_reaches_cp019_for_the_namespaces_own_tenant_only() {
     let fwd = Fwd::answering(Forwarded::NotSent);
     let r = route(&request(OP_NAMESPACE_USAGE_GET, true, None), &fwd);
     assert_eq!(detail_code(&r), "ERR_DEPENDENCY_UNAVAILABLE");
+}
+
+/// S4.19 slice (c), tenant `/usage`. ALLOW: the tenant's own principal's read reaches CP-019's tenant usage read with
+/// the `[tenant]` chain and no If-Match, its 200 passed through. DENY (tenancy, nothing forwarded): a principal of
+/// another tenant and a system principal.
+#[test]
+fn s419c_the_tenant_usage_read_reaches_cp019_for_its_own_tenant_only() {
+    let answer = DispatchResponse {
+        status: 200,
+        body: br#"{"scope":"tenant","dimensions":[]}"#.to_vec(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    let fwd = Fwd::answering(Forwarded::Answered(answer));
+    let r = route(&request(OP_TENANT_USAGE_GET, false, None), &fwd);
+    assert_eq!((r.status, r.etag_revision), (200, None));
+    let seen = fwd.seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "metadata.tenant_usage.get");
+    assert_eq!(seen[0].target_chain.len(), 1);
+    assert_eq!(seen[0].if_match, None);
+    drop(seen);
+    for home in [&[0x62; 16][..], &[]] {
+        let fwd = Fwd::answering(Forwarded::NotSent);
+        let mut req = request(OP_TENANT_USAGE_GET, false, None);
+        req.principal = Some(principal(home));
+        assert_eq!(detail_code(&route(&req, &fwd)), "AUZ_DENIED", "{home:?}");
+        assert_eq!(fwd.sent(), 0);
+    }
 }

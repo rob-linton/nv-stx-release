@@ -2822,7 +2822,7 @@
       },
       "UsageView": {
         "additionalProperties": false,
-        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". Decimals are strings",
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction, and also carries unreadable_namespaces: any namespace that could not be read makes it \"partial\" (never skipped as if empty). Decimals are strings",
         "properties": {
           "dimensions": {
             "items": {
@@ -2836,7 +2836,8 @@
                     "committed": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
                     "coverage": { "enum": ["complete", "partial"], "type": "string" },
                     "reserved": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
-                    "uncounted_buckets": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+                    "uncounted_buckets": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                    "unreadable_namespaces": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
                   },
                   "required": ["committed", "reserved", "coverage", "uncounted_buckets"],
                   "type": "object"
@@ -2848,7 +2849,7 @@
             "maxItems": 64,
             "type": "array"
           },
-          "scope": { "enum": ["namespace"], "type": "string" }
+          "scope": { "enum": ["namespace", "tenant"], "type": "string" }
         },
         "required": ["scope", "dimensions"],
         "type": "object"
@@ -5641,6 +5642,45 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/tenants/{tenant_id}/usage": {
+      "get": {
+        "operationId": "tenants.usage.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UsageView" } }
+            },
+            "description": "The tenant's usage"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026, condition 4; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_usage.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Only the tenant's Active root reads it (403 AUZ_DENIED for any other principal of the tenant). The sum of the tenant's namespaces' usage, each read in its own transaction: coverage \"partial\" when any bucket is uncounted or any namespace could not be read (unreadable_namespaces, never skipped as if empty), the sums then a lower bound. No ETag: usage is server-owned",
+        "x-nv-stx-action": "mgmt:tenants.usage.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     }
   },
   "servers": [

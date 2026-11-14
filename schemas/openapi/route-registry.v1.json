@@ -2130,6 +2130,31 @@
       }
     },
     {
+      "operation": "tenants.usage.get",
+      "method": "GET",
+      "path_template": "/v1/tenants/{tenant_id}/usage",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.usage.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "UsageView",
+      "openapi": {
+        "summary": "A tenant's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026, condition 4; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_usage.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Only the tenant's Active root reads it (403 AUZ_DENIED for any other principal of the tenant). The sum of the tenant's namespaces' usage, each read in its own transaction: coverage \"partial\" when any bucket is uncounted or any namespace could not be read (unreadable_namespaces, never skipped as if empty), the sums then a lower bound. No ETag: usage is server-owned",
+        "success": { "status": 200, "description": "The tenant's usage" },
+        "problems": [400, 401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.usage.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/usage",

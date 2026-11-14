@@ -96,6 +96,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_NAMESPACE_USAGE_GET,
         ),
+        // ... and the tenant's, the sum of its namespaces' (condition 4)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_USAGE_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -1235,6 +1241,7 @@ impl MetadataHandler for ProductHandler {
             }
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
+            limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)

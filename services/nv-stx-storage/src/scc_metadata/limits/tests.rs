@@ -62,8 +62,7 @@ fn update_request() -> DispatchRequest {
 
 /// DENY by default: cp-023 under host method 0x0101 reaches the three limits operations and nothing near them; a
 /// tenant's change is not served (ruling R(2)); the agent's own dispatch and another provider reach none. ALLOW: the
-/// three rows, and (S4.19 slice (c)) the namespace usage read; a tenant's usage read is not served (CP-023 answers it
-/// planned).
+/// three rows, and (S4.19 slice (c)) the namespace and tenant usage reads.
 #[test]
 fn s419b_the_allowlist_names_the_three_limits_operations_for_cp023_only() {
     let cp = Origin::Provider {
@@ -81,13 +80,14 @@ fn s419b_the_allowlist_names_the_three_limits_operations_for_cp023_only() {
         OP_NAMESPACE_LIMITS_GET,
         OP_NAMESPACE_LIMITS_UPDATE,
         OP_NAMESPACE_USAGE_GET,
+        OP_TENANT_USAGE_GET,
     ] {
         assert!(allowed(&cp, op), "{op}");
         assert!(!allowed(&other, op), "{op}");
         assert!(!allowed(&Origin::Host, op), "{op}");
     }
     for op in [
-        "metadata.tenant_usage.get",
+        "metadata.tenant_usage.update",
         "metadata.tenant_limits.update",
         "metadata.namespace_limits.update.x",
         "metadata.bucket_limits.update",
@@ -271,4 +271,66 @@ fn s419b_limits_operation_and_action_are_the_registrys() {
         .find(|r| r.operation.0 == LIMITS_OPERATION)
         .unwrap();
     assert_eq!(row.audit_code.map(u32::from), Some(LIMITS_ACTION));
+}
+
+fn ns_usage(committed: u64, reserved: u64, buckets: u64, uncounted: u64) -> NamespaceUsage {
+    NamespaceUsage {
+        buckets,
+        uncounted_buckets: uncounted,
+        committed,
+        reserved,
+    }
+}
+
+/// S4.19 slice (c), the SEAM-21 owner's ruling (B) condition 4: a tenant's usage sums its namespaces'. DENY-style: a
+/// namespace that could not be read is counted unreadable (never skipped as if empty) and an uncounted bucket stays
+/// uncounted, so the sum is partial; an owner refusal from any namespace refuses the whole read, never a partial sum.
+/// ALLOW: no namespace (an owner-checked empty tenant) and namespaces that are all whole sum exactly.
+#[test]
+fn s419c_a_tenants_usage_sums_its_namespaces_and_never_skips_one() {
+    let t = sum_tenant([
+        Ok(ns_usage(100, 5, 2, 2)),
+        Err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+        Ok(ns_usage(7, 0, 0, 0)),
+    ])
+    .unwrap();
+    assert_eq!(
+        t,
+        TenantUsage {
+            committed: 107,
+            reserved: 5,
+            uncounted_buckets: 2,
+            unreadable_namespaces: 1,
+        }
+    );
+    assert_eq!(
+        sum_tenant([
+            Ok(ns_usage(1, 1, 1, 1)),
+            Err(nv_stx_errors::auz::AUZ_DENIED)
+        ]),
+        Err(nv_stx_errors::auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        sum_tenant([Ok(ns_usage(u64::MAX, 0, 0, 0)), Ok(ns_usage(1, 0, 0, 0))]),
+        Err(nv_stx_errors::err::ERR_INTERNAL)
+    );
+    let empty = sum_tenant([]).unwrap();
+    assert_eq!(
+        (
+            empty.committed,
+            empty.uncounted_buckets,
+            empty.unreadable_namespaces
+        ),
+        (0, 0, 0)
+    );
+    let whole = sum_tenant([Ok(ns_usage(3, 1, 0, 0)), Ok(ns_usage(4, 2, 0, 0))]).unwrap();
+    assert_eq!(
+        (
+            whole.committed,
+            whole.reserved,
+            whole.uncounted_buckets,
+            whole.unreadable_namespaces
+        ),
+        (7, 3, 0, 0)
+    );
 }

@@ -134,6 +134,8 @@ mod json {
         reserved: String,
         coverage: &'a str,
         uncounted_buckets: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unreadable_namespaces: Option<String>,
     }
 
     #[derive(Serialize)]
@@ -155,6 +157,9 @@ mod json {
     /// `uncounted_buckets`. Decimals are strings (SEAM-17 numbers-as-strings). A dimension nothing counts is left out,
     /// never shown as 0.
     ///
+    /// A tenant's view (`unreadable_namespaces` `Some`, condition 4) is the sum of its namespaces' and also names how
+    /// many of them could not be read: any makes it `"partial"`, never skipped as if empty.
+    ///
     /// # Errors
     /// `serde_json`'s, which these types never raise.
     pub fn usage_view(
@@ -162,6 +167,7 @@ mod json {
         committed: u64,
         reserved: u64,
         uncounted_buckets: u64,
+        unreadable_namespaces: Option<u64>,
     ) -> Result<Vec<u8>, serde_json::Error> {
         let code = DimensionCode::LOGICAL_TOTAL_BYTES;
         let (dimension, unit) = code
@@ -175,12 +181,13 @@ mod json {
                 usage: Usage {
                     committed: committed.to_string(),
                     reserved: reserved.to_string(),
-                    coverage: if uncounted_buckets == 0 {
+                    coverage: if uncounted_buckets == 0 && unreadable_namespaces.unwrap_or(0) == 0 {
                         "complete"
                     } else {
                         "partial"
                     },
                     uncounted_buckets: uncounted_buckets.to_string(),
+                    unreadable_namespaces: unreadable_namespaces.map(|n| n.to_string()),
                 },
             }],
         })
