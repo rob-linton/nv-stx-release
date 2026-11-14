@@ -7,8 +7,18 @@
 //! - **Scope.** Only a `NamespaceProfileAdmin` scope, built from a kernel-minted `NamespaceProfileGrant`, self-marked
 //!   with the dispatch's CommitId and naming the dispatch's principal as its actor
 //!   (`MetadataScope::for_namespace_profile`). The store's gate admits under it only this namespace's `0xC0` rows, the
-//!   actor's Idempotency `0x0B` rows and outbox partition 0 (`nv_stx_metadata::scope_gate`).
-//! - **One transaction.** First the actor's `0x0B` record for the key fingerprint is read: present with the same
+//!   actor's Idempotency `0x0B` rows and outbox partition 0, plus the owner check's two exact administrative rows
+//!   (`nv_stx_metadata::scope_gate`).
+//! - **Owner check, first** (SEAM-14 §3.11.1 rule 3, OD-AUZ-30, INV-AUZ-62: owner-only with no provider; nv-stx7's
+//!   interim authority and nv-stx5's rulings B and C of 14 November 2026). In the same transaction, before anything
+//!   else is read: the scope's tenant's TenantRecord `0x01` and the actor's Principal `0x04` under that tenant, both
+//!   with locking reads (a concurrent root transfer, suspension or generation move conflicts with this commit). The
+//!   update proceeds only if the tenant is Active, its `root_principal` is the actor, and the actor's row is Active at
+//!   the `principal_state_generation` its cluster session was verified at. A missing row, any other state, a row that
+//!   does not decode, another root or a moved generation are all the same `AUZ_DENIED`, never a 5xx or an MD code
+//!   that tells them apart. A store failure stays the store's (retryable). A `principal_state_generation` of 0 is
+//!   refused before the transaction opens.
+//! - **One transaction.** Then the actor's `0x0B` record for the key fingerprint is read: present with the same
 //!   binding digest, the stored outcome is answered and nothing is written (a replay); present with another digest,
 //!   `ERR_IDEMPOTENCY_KEY_REUSED` and nothing is written. Absent, the highest stored version is read (absent: version
 //!   0, a namespace created before slice 2e), compared with the caller's `If-Match`, and `If-Match + 1` is inserted if
@@ -21,15 +31,18 @@
 //!   decode) before anything is written; a stored row that does not decode, is stamped for another namespace or names
 //!   another version or key than its own fails the read, never reads as absent.
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope,
-    NamespaceSecurityProfileKey, OutboxEventDraft, OutboxPosition, ScopePurpose, TxnOptions,
+    NamespaceSecurityProfileKey, OutboxEventDraft, OutboxPosition, PrincipalKey, ScopePurpose,
+    TenantRecordKey, TxnOptions,
 };
+use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::namespace_security_profile::{
     EncryptionDefaultBody, NamespaceSecurityProfile,
 };
+use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::id::PrincipalId;
 
 use crate::bucket_admin::BucketAdminTxn;
@@ -47,6 +60,9 @@ pub struct ProfileIdempotency {
     pub operation: String,
     /// When the writer commits it (advisory), Unix ms, > 0.
     pub committed_unix_ms: i64,
+    /// (KMS 2e (ii-a2), dispatch field 14) The actor's Principal `0x04` `state_generation` its cluster session was
+    /// verified at; the owner check requires the row to be at exactly this generation. 0 is refused.
+    pub principal_state_generation: u64,
 }
 
 /// The committed outcome: the version, and where its T1 audit row sits.
@@ -81,6 +97,8 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: the scope is not a self-marked `NamespaceProfileAdmin` scope whose actor is `idem.actor`,
 ///   before anything is read.
+/// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0, before anything is read.
+/// - `AUZ_DENIED`: the owner check failed (module docs); nothing is written.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key fingerprint's record holds another binding digest; nothing is written.
 /// - `ERR_REVISION_CONFLICT`: the highest stored version is not `if_match`; nothing is written.
 /// - `MD_VALUE_MALFORMED`: `encryption` fails the record's checks, or a stored row fails its read; nothing is written.
@@ -108,6 +126,11 @@ where
     {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
+    // SEAM-14 INV-AUZ-62: (nv-stx's ruling D) the owner check needs the generation the session was verified at; 0 names
+    // none, so the route fails closed before any read
+    if idem.principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
@@ -130,6 +153,73 @@ fn malformed(why: &'static str) -> MdError {
     MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
 }
 
+/// The one refusal of the owner check, whatever failed (module docs "Owner check").
+fn denied() -> MdError {
+    NvStxError::builder(auz::AUZ_DENIED).build()
+}
+
+/// Whether a read failed on the record itself (it does not decode, is stamped for another owner, needs a capability or
+/// schema this reader lacks, or sits under a key it does not name), as opposed to the store: such a fault is answered
+/// as the owner check's denial, never as a code that tells it apart (nv-stx7's ruling C).
+fn record_fault(e: &MdError) -> bool {
+    const FAULTS: [ErrorCode; 5] = [
+        md::MD_VALUE_MALFORMED,
+        md::MD_OWNERSHIP_MISMATCH,
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY,
+        md::MD_SCHEMA_TOO_NEW,
+        md::MD_KEY_MALFORMED,
+    ];
+    FAULTS.contains(&e.code())
+}
+
+/// The owner check (module docs "Owner check"): the scope's tenant's TenantRecord `0x01` and the actor's Principal
+/// `0x04` under it, read with locks in this transaction, before anything else.
+///
+/// # Errors
+/// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
+async fn owner_check<T: BucketAdminTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    idem: &ProfileIdempotency,
+) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: the tenant comes from the verified scope, never the request (nv-stx5's ruling B)
+    let tenant = scope
+        .tenant_id()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let fault = |e: MdError| if record_fault(&e) { denied() } else { e };
+    // SEAM-14 INV-AUZ-62: locked reads, so a concurrent root transfer, suspension or generation move conflicts with
+    // this commit instead of racing it (nv-stx5's ruling C; 0x04 locked too, the same write-skew reason)
+    let t = txn
+        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
+        .await
+        .map_err(fault)?;
+    let p = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: Some(tenant),
+            principal: idem.actor,
+        })
+        .await
+        .map_err(fault)?;
+    let actor = idem.actor.as_bytes().as_slice();
+    // SEAM-14 INV-AUZ-62 OD-AUZ-30: owner-only with no provider: the Active tenant's root, Active at the generation its
+    // session was verified at, homed in that tenant; nothing else grants
+    let owner = matches!((&t, &p), (Some(t), Some(p))
+        if t.record.state == TENANT_ACTIVE
+            && t.record.root_principal.as_slice() == actor
+            && p.record.state == PRINCIPAL_ACTIVE
+            && p.record.state_generation == idem.principal_state_generation
+            && p.record.principal_id.as_slice() == actor
+            && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
+    if owner {
+        Ok(())
+    } else {
+        tracing::info!(
+            "namespace profile update refused: the caller is not this tenant's active root"
+        );
+        Err(denied())
+    }
+}
+
 async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
     txn: &mut T,
     scope: &MetadataScope,
@@ -138,6 +228,8 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
     idem: &ProfileIdempotency,
     audit: F,
 ) -> Result<ProfileUpdated, MdError> {
+    // SEAM-14 INV-AUZ-62: the owner check runs first, in this transaction (module docs)
+    owner_check(txn, scope, idem).await?;
     let key = IdempotencyRecordKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),

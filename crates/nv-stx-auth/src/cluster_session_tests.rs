@@ -48,6 +48,8 @@ fn record(tok: &IssuedToken) -> ClusterSessionView {
 fn standing() -> Option<ClusterStanding> {
     Some(ClusterStanding {
         state_generation: sgen(3),
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap()),
     })
 }
 
@@ -90,6 +92,9 @@ fn allow_an_in_window_session_of_this_cluster() {
     assert_eq!(v.audience, Audience::ClusterMgmt(cluster(9)));
     assert_eq!(v.principal_id, record(&tok).principal_id);
     assert_eq!(v.session_id, record(&tok).session_id);
+    // (KMS 2e (ii-a2)) the principal's kind and home are the standing's, from the same 0x04 read
+    let s = standing().unwrap();
+    assert_eq!((v.principal_kind, v.principal_home), (s.kind, s.home));
     // one millisecond before each deadline still verifies
     let edge = T0 + 15 * MINUTE_MS - 1;
     assert!(
@@ -250,6 +255,7 @@ fn deny_revoked_session_and_disabled_or_moved_principal() {
             "state generation moved",
             Some(ClusterStanding {
                 state_generation: sgen(4),
+                ..standing().unwrap()
             }),
         ),
     ] {

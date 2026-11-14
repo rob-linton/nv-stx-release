@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::dispatch::{
-    CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -195,9 +195,22 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.serve(key, &BindingConfigOffer::default(), |w| {
-            w.gate(hook, input, deadline)
-        })
+        self.gate_configured(key, &BindingConfigOffer::default(), hook, input, deadline)
+    }
+
+    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c).
+    ///
+    /// # Errors
+    /// As [`Self::gate`].
+    pub fn gate_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.serve(key, config, |w| w.gate(hook, input, deadline))
     }
 
     /// Delivers one `object.committed` event on the worker for `key` (S3.4), as a job under `lease` when one is given,
@@ -408,6 +421,35 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         self.gate(hook, input, deadline)
+    }
+
+    // S4.23 slice 1c: the bucket's own binding, its worker launched with the binding's settings; the binding travels
+    // with the call, as `observe_bound`'s does, and the release is the gate's own (the plan checked it pins this one)
+    fn metadata_gate_bound(
+        &self,
+        _ctx: &RequestContext,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+        binding: BindingRef<'_>,
+    ) -> Result<GateOutcome, ExtError> {
+        let digest = self
+            .key
+            .lock()
+            .map_err(|_| ExtError::ProviderUnavailable)?
+            .digest;
+        let key = WorkerKey {
+            binding: binding.binding,
+            generation: binding.generation,
+            digest,
+        };
+        let config = binding
+            .settings_json
+            .map_or_else(BindingConfigOffer::default, |s| BindingConfigOffer {
+                settings_json: s.to_vec(),
+            });
+        self.supervisor
+            .gate_configured(&key, &config, hook, input, deadline)
     }
 
     fn pre_publish(

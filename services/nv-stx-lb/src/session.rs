@@ -147,11 +147,253 @@ pub(crate) struct Inputs {
     topology: Topology,
     /// Who storage must be.
     peer: PeerRule,
+    /// WP-D3-17 L2b: the revocation feed storage's decision is checked against at HELLO_ACK and on every Dispatch
+    /// ([`PeerGate`]); `None` without `[identity.feed]`.
+    feed: Option<Arc<LbFeed>>,
     /// S5.6-3a: a `tcp://` target's dial (`path` is then its label); `None` for an `rpc.sock` target.
     tcp: Option<tls::TcpTarget>,
     /// S5.6-3a: the svc-plane CA certificates, DER, the `storage.rpc` TLS check verifies storage's chain to (the same
     /// certificates as `anchors`).
     svc_anchors: Vec<CertificateDer<'static>>,
+}
+
+/// WP-D3-17 L2b (S4.17; operator ruling q122, XO-approved): the lb's revocation feed, SEAM-13's
+/// [`FeedClient`](nv_stx_identity::revocation::client::FeedClient) over `[identity.feed]` (nv-stx-config's one parser).
+/// A stale feed is an alert (the client's watch: a WARN per crossing, a reminder every minute, the age gauge; and
+/// [`LbFeed::advisories`] in `STATUS=`), never a refusal; every entry it applied refuses storage's decision at HELLO_ACK
+/// and on every request of an established session. A bed and a product build alike (the XO's HIGH 2).
+pub(crate) struct LbFeed {
+    pub(crate) client: nv_stx_identity::revocation::client::FeedClient,
+    max_staleness_ms: u64,
+    /// The SEAM-19 key owner's condition 3: the last own decision loaded or refreshed lives no longer than the threshold.
+    lifetime_short: AtomicBool,
+}
+
+impl core::fmt::Debug for LbFeed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LbFeed")
+            .field("max_staleness_ms", &self.max_staleness_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LbFeed {
+    /// The readiness advisories the feed adds now: the stale alert, and the lifetime check's. Advisories, never reasons
+    /// (the SEAM-19 key owner's condition (a)).
+    pub(crate) fn advisories(&self) -> Vec<nv_stx_config::readiness::AdvisoryCode> {
+        use nv_stx_identity::revocation::watch;
+        let mut r = Vec::new();
+        if self.client.is_stale() {
+            r.push(watch::FEED_STALE_ADVISORY);
+        }
+        if self.lifetime_short.load(Ordering::Relaxed) {
+            r.push(watch::STALENESS_NOT_BELOW_LIFETIME_ADVISORY);
+        }
+        r
+    }
+
+    /// The lifetime check (the SEAM-19 key owner's condition 3) on the lb's own decision just loaded or refreshed.
+    pub(crate) fn check_lifetime(&self, issued_at_ms: u64, not_after_ms: u64) {
+        let short = nv_stx_identity::revocation::watch::check_lifetime(
+            self.max_staleness_ms,
+            issued_at_ms,
+            not_after_ms,
+        )
+        .is_some();
+        self.lifetime_short.store(short, Ordering::Relaxed);
+    }
+}
+
+/// The feed client's clock on a bed: [`admission::bed_clock`]'s milliseconds, the named stand-in for SEAM-06 trusted
+/// time (SEAM-13 §3.15a); 0 when the system clock cannot be read (every message is then future-dated and refused, so
+/// the feed stays stale: an alert, never a refusal).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn bed_feed_clock() -> u64 {
+    admission::bed_clock().map_or(0, |(ms, _)| ms)
+}
+
+/// The feed-signing keys `[identity.feed]` voters must name (WP-D3-17 L2b, the XO's HIGH 2): the bed's signers file
+/// (one key set for decisions and the feed, SEAM-13 §3.15a), or the product bundle's `feed-sign` members (§3.3 item 8,
+/// r11: each answer under its member's own feed-signing key), never configuration.
+pub(crate) struct FeedKeys {
+    /// `(member_id, uncompressed P-256 point)`, one per member.
+    pub(crate) members: Vec<([u8; 16], Vec<u8>)>,
+    /// The product rule (the agent's, `kms_relay::source::voters`): `identity.feed.cluster_id` must be the verified
+    /// bundle's cluster. The bed's feed cluster is the verifier's development cluster, as before.
+    pub(crate) cluster: Option<[u8; 16]>,
+}
+
+impl FeedKeys {
+    /// The bed's: the signers file's members, the lb's peer trust.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn bed(me: &Identity) -> FeedKeys {
+        FeedKeys {
+            members: me
+                .peers
+                .member_keys()
+                .iter()
+                .map(|m| (m.member_id, m.public_key.to_vec()))
+                .collect(),
+            cluster: None,
+        }
+    }
+
+    /// A product identity's: the verified bundle's feed-sign members and its cluster.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) fn product(bundle: &nv_stx_identity::trust::VerifiedTrustBundle) -> FeedKeys {
+        FeedKeys {
+            members: bundle
+                .member_keys(nv_stx_identity::trust::Capability::FeedSign)
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            cluster: Some(bundle.cluster_id()),
+        }
+    }
+}
+
+/// What the lb's start made of `[identity.feed]` (the SEAM-19 key owner's condition (b): absence is explicit).
+pub(crate) enum FeedSetup {
+    /// The feed runs; every target's inputs hold it.
+    Running(Arc<LbFeed>),
+    /// No `[identity.feed]` in a `dev-*` trust domain: the advisory `revocation_feed_unconfigured`, no feed.
+    Unconfigured,
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b): with `[identity.feed]` the feed starts ([`start_feed`]); without
+/// it, a `dev-*` trust domain starts with the advisory `revocation_feed_unconfigured`, any other is refused (exit 78).
+/// The domain is the lb's admitted identity's (the verified bundle's, or the bed's signers file's, always `dev-*`),
+/// never a configuration value.
+///
+/// # Errors
+/// No feed in a production trust domain, or [`start_feed`]'s refusal.
+pub(crate) fn configure_feed(
+    me: &Identity,
+    targets: &mut [Inputs],
+    cfg: Option<&nv_stx_config::bootstrap::IdentityFeed>,
+    keys: &FeedKeys,
+    now_ms: fn() -> u64,
+) -> Result<FeedSetup, LbConfigError> {
+    match cfg {
+        Some(c) => start_feed(me, targets, c, keys, now_ms).map(FeedSetup::Running),
+        // SEAM-13 INV-ID-10: the dev/prod decision is the admitted identity's trust domain (SEAM-13 binding)
+        None if nv_stx_identity::names::is_dev_trust_domain(&me.peers.trust_domain) => {
+            tracing::warn!(
+                advisory = nv_stx_config::readiness::AdvisoryCode::RevocationFeedUnconfigured.as_str(),
+                trust_domain = %me.peers.trust_domain,
+                "no [identity.feed] in a dev-* trust domain: the lb starts and consults no revocation feed"
+            );
+            Ok(FeedSetup::Unconfigured)
+        }
+        None => Err(field(
+            "identity.feed",
+            "required in a production trust domain (a node without the revocation feed would never see a \
+             revocation)",
+        )),
+    }
+}
+
+/// WP-D3-17 L2b: starts the lb's revocation feed client with its own `svc` leaf and key and the trust bundle's anchors
+/// for each verifier's leaf (the lb's twin of nv-stx-storage's `Identity::start_feed`), in a bed or a product build:
+/// the voters must name exactly `keys`' members, each read at its own address under a server check naming its node and
+/// under its own key. Every target's inputs get the feed. Checks the lb's own decision against the threshold
+/// (condition 3). Time is `now_ms`: the bed's system clock stand-in, or the product's synchronised kernel clock.
+///
+/// # Errors
+/// A field refusal naming the key.
+pub(crate) fn start_feed(
+    me: &Identity,
+    targets: &mut [Inputs],
+    cfg: &nv_stx_config::bootstrap::IdentityFeed,
+    keys: &FeedKeys,
+    now_ms: fn() -> u64,
+) -> Result<Arc<LbFeed>, LbConfigError> {
+    use nv_stx_identity::revocation::client::{
+        FeedClient, FeedClientConfig, FeedVoter, svc_leaf_client_config,
+    };
+    // the agent's rule: a product feed is the verified bundle's cluster's
+    if keys.cluster.is_some_and(|c| c != cfg.cluster_id) {
+        return Err(field(
+            "identity.feed.cluster_id",
+            "is not the trust bundle's cluster",
+        ));
+    }
+    let members = &keys.members;
+    // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (the signers file on a bed), each once
+    if cfg.voters.len() != members.len()
+        || members
+            .iter()
+            .any(|(id, _)| !cfg.voters.iter().any(|v| v.member_id == *id))
+    {
+        return Err(field(
+            "identity.feed.voters",
+            if keys.cluster.is_some() {
+                "must name each trust bundle feed-sign member exactly once"
+            } else {
+                "must name each admission_signers member exactly once"
+            },
+        ));
+    }
+    let anchors = targets
+        .first()
+        .map(|t| t.anchors.clone())
+        .ok_or(field("identity.feed", "no storage target"))?;
+    let chain: Vec<Vec<u8>> = me
+        .service_cert_chain
+        .iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
+    let mut voters = Vec::with_capacity(cfg.voters.len());
+    for v in &cfg.voters {
+        let (_, point) = members
+            .iter()
+            .find(|(id, _)| *id == v.member_id)
+            .ok_or(field("identity.feed.voters", "a member the feed keys lack"))?;
+        let tls = svc_leaf_client_config(
+            Arc::clone(&me.service_key),
+            SERVICE_KEY_NAME,
+            &chain,
+            anchors.clone(),
+            &me.peers.trust_domain,
+            v.node,
+        )
+        .map_err(|r| field("identity.feed", r))?;
+        voters.push(FeedVoter {
+            member_id: v.member_id,
+            node: v.node,
+            addr: v.addr,
+            public_key: point.clone(),
+            tls,
+        });
+    }
+    let max_staleness_ms = cfg.max_staleness_s.saturating_mul(1000);
+    // with the stale alert (q122)
+    let client = FeedClient::spawn_alerting(FeedClientConfig {
+        voters,
+        trust_domain: me.peers.trust_domain.clone(),
+        cluster_id: cfg.cluster_id,
+        bundle_generation: me.bundle_generation,
+        max_staleness_ms,
+        max_skew_ms: cfg.max_clock_skew_s.saturating_mul(1000),
+        now_ms,
+    })
+    .map_err(|_| field("identity.feed", "the feed client could not start"))?;
+    tracing::info!(
+        voters = cfg.voters.len(),
+        max_staleness_ms,
+        clock = CLOCK_SOURCE,
+        "lb revocation feed client started"
+    );
+    let feed = Arc::new(LbFeed {
+        client,
+        max_staleness_ms,
+        lifetime_short: AtomicBool::new(false),
+    });
+    feed.check_lifetime(me.issued_at_ms, me.not_after_ms);
+    for t in targets {
+        t.feed = Some(Arc::clone(&feed));
+    }
+    Ok(feed)
 }
 
 impl core::fmt::Debug for Inputs {
@@ -230,6 +472,8 @@ impl Inputs {
                     anchors: anchors.to_vec(),
                     topology: cfg.topology.clone(),
                     peer: PeerRule::Account { uid: storage_uid },
+                    // WP-D3-17 L2b: set by `start_feed` before any HELLO (the XO's HIGH 2)
+                    feed: None,
                     tcp: None,
                     svc_anchors: Vec::new(),
                 }
@@ -267,6 +511,7 @@ impl Inputs {
             anchors,
             topology,
             peer: PeerRule::SameUid,
+            feed: None,
             tcp: None,
             svc_anchors,
         })
@@ -1359,6 +1604,8 @@ struct VerifiedStorage {
     decision_instance: Option<[u8; 16]>,
     /// What the lb's capability issuer needs of its holder (P5-3d-3), all verified here.
     facts: StorageFacts,
+    /// (WP-D3-17 L2b) The verified decision, for the per-Dispatch revocation check ([`PeerGate`]).
+    decision: nv_stx_identity::decision::AdmissionDecision,
 }
 
 /// Storage as the session verified it at HELLO_ACK, kept on [`Ready`] for P5-3d-3's capability holder (SEAM-14 §3.15:
@@ -1401,6 +1648,7 @@ fn registered(code: IdCode) -> ErrorCode {
 fn verify_storage_credentials(
     me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    feed: Option<&LbFeed>,
     service_cert_chain: &[Vec<u8>],
     admission_result: &[u8],
     now: (u64, UnixTime),
@@ -1425,7 +1673,8 @@ fn verify_storage_credentials(
         registered(IdCode::CertChainInvalid),
     ))?;
     let members = me.peers.member_keys();
-    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a); a product feed is not enabled yet (P3a)
+    // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` (WP-D3-17 L2b) the feed's applied entries
+    // apply below; a product feed is not enabled yet (P3a)
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {
         trust_domain: &me.peers.trust_domain,
@@ -1440,8 +1689,15 @@ fn verify_storage_credentials(
         // SEAM-13 INV-ID-08: storage's decision must bind the key of the leaf it presented
         presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
     };
-    let v = verify_decision(admission_result, &ctx)
-        .map_err(|e| (crate::admission::decision_rule(e), registered(e.code())))?;
+    // SEAM-13 INV-ID-10: (WP-D3-17 L2b) every entry the feed applied refuses (ID_ADMISSION_REVOKED), whatever the feed's
+    // age; a stale feed is the watch's alert, never a refusal
+    let v = match feed {
+        None => verify_decision(admission_result, &ctx),
+        Some(f) => f
+            .client
+            .with_view(|view| view.verify_decision(admission_result, &ctx)),
+    }
+    .map_err(|e| (crate::admission::decision_rule(e), registered(e.code())))?;
     drop(members);
     // SEAM-08 INV-RPC-18: the peer's admitted role (decision key 31) is Storage
     if !v
@@ -1463,9 +1719,10 @@ fn verify_storage(
     ack: &ValidHelloAck,
     me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    feed: Option<&LbFeed>,
     now: (u64, UnixTime),
 ) -> Result<VerifiedStorage, IdRefusal> {
-    verify_storage_with(ack, &ack.hello.service_cert_chain, me, anchors, now)
+    verify_storage_with(ack, &ack.hello.service_cert_chain, me, anchors, feed, now)
 }
 
 /// S5.6-3a: over mTLS storage's TLS leaf must name, in its identity URI, the node of its verified decision and, in its
@@ -1520,6 +1777,7 @@ fn verify_storage_with(
     chain: &[Vec<u8>],
     me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    feed: Option<&LbFeed>,
     now: (u64, UnixTime),
 ) -> Result<VerifiedStorage, IdRefusal> {
     let h = &ack.hello;
@@ -1532,7 +1790,7 @@ fn verify_storage_with(
             registered(IdCode::CertChainInvalid),
         ));
     }
-    let (spki, v) = verify_storage_credentials(me, anchors, chain, &h.admission_result, now)?;
+    let (spki, v) = verify_storage_credentials(me, anchors, feed, chain, &h.admission_result, now)?;
     let svc = v.decision.service.as_ref().ok_or((
         "storage's decision is not a service decision",
         registered(IdCode::AdmissionMissing),
@@ -1592,6 +1850,7 @@ fn verify_storage_with(
         admission_generation: c.generation,
         not_after_ms: c.not_after_ms,
         decision_instance: svc.instance_id,
+        decision: v.decision.clone(),
     })
 }
 
@@ -2097,6 +2356,8 @@ pub(crate) struct Ready {
     own_admission: AdmissionRef,
     /// (operator q44 R-E) The session's bound GET relay pool, when storage accepted `BindRelayPool`.
     relay: Option<Arc<relay::Relay>>,
+    /// (WP-D3-17 L2b) The per-request revocation check of storage's decision, with a feed.
+    gate: Option<Arc<PeerGate>>,
 }
 
 /// What a completed handshake yields.
@@ -2106,12 +2367,44 @@ struct Handshake {
     permit_key: Option<PermitKey>,
     storage: StorageFacts,
     own: InstanceRef,
+    gate: Option<Arc<PeerGate>>,
+}
+
+/// WP-D3-17 L2b (operator ruling q122): what every request the lb opens on a Ready session is held to before it is sent:
+/// no entry the revocation feed applied revokes storage's decision verified at HELLO_ACK (its node at its key epoch,
+/// its device lineage, its admission or service generation, its certificate serial). One atomic load while the applied
+/// set has not grown; one pass over it when it grew (SEAM-13 INV-ID-31: no signature check per request). A revoked
+/// storage is refused within the feed's delivery time, stale feed or not; its session serves nothing more.
+pub(crate) struct PeerGate {
+    feed: Arc<LbFeed>,
+    check: nv_stx_identity::revocation::watch::RevocationCheck,
+    /// The refusal is logged once per session, never per request.
+    logged: AtomicBool,
+}
+
+impl PeerGate {
+    /// `Err` with the rule when storage's decision is revoked.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        // SEAM-13 INV-ID-11: a revoked storage is cut off on its established session
+        if self.check.revoked(&self.feed.client) {
+            if !self.logged.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    code = id_codes::ID_ADMISSION_REVOKED.get(),
+                    "storage's admission decision of this session is revoked by the feed: its requests are refused"
+                );
+            }
+            return Err("storage's admission decision is revoked");
+        }
+        Ok(())
+    }
 }
 
 /// The part of a Ready session the session task runs ([`streams`]): the socket, the machine and the parameters.
 pub(crate) struct Live {
     conn: Conn,
     negotiated: Negotiated,
+    /// (WP-D3-17 L2b) Checked by the stream client before every request it opens ([`streams::Client`]).
+    gate: Option<Arc<PeerGate>>,
 }
 
 impl Live {
@@ -2230,6 +2523,7 @@ impl Ready {
             own,
             own_admission,
             relay,
+            gate,
         } = self;
         let hop = if conn.sock.tls().is_some() {
             Hop::CrossMachine
@@ -2242,7 +2536,11 @@ impl Ready {
             0
         };
         (
-            Live { conn, negotiated },
+            Live {
+                conn,
+                negotiated,
+                gate,
+            },
             ExecPeer {
                 cap_key,
                 permit_key,
@@ -2482,6 +2780,7 @@ pub(crate) async fn establish_as(
                 own: hs.own,
                 own_admission: me.admission_ref,
                 relay,
+                gate: hs.gate,
             })
         }
     }
@@ -2752,9 +3051,11 @@ async fn handshake(
     // URIs must name the node and admission of its verified decision: the expected node is the admitted record's,
     // never a configured pin; then (slice 1c) its asserted instance must be its decision's key 39. A Unix session is
     // unchanged.
+    // WP-D3-17 L2b (SEAM-13 INV-ID-10): over either transport, every entry the feed applied refuses storage's decision
+    let feed = inputs.feed.as_deref();
     let verified = match conn.sock.tls() {
-        None => verify_storage(&ack, me, &inputs.anchors, now),
-        Some(t) => verify_storage_with(&ack, t.peer_chain(), me, &inputs.anchors, now)
+        None => verify_storage(&ack, me, &inputs.anchors, feed, now),
+        Some(t) => verify_storage_with(&ack, t.peer_chain(), me, &inputs.anchors, feed, now)
             .and_then(|s| mtls_names_decision(t.peer_chain(), &s).map(|()| s))
             .and_then(bind_decision_instance),
     };
@@ -2897,6 +3198,14 @@ async fn handshake(
         permit_key: ack.permit_key,
         storage: storage.facts,
         own,
+        // WP-D3-17 L2b: with a feed, every later request on this session re-reads the applied set (O(1))
+        gate: inputs.feed.as_ref().map(|f| {
+            Arc::new(PeerGate {
+                feed: Arc::clone(f),
+                check: nv_stx_identity::revocation::watch::RevocationCheck::new(storage.decision),
+                logged: AtomicBool::new(false),
+            })
+        }),
     })
 }
 
