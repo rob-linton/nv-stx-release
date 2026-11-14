@@ -128,6 +128,10 @@ pub enum RevisionRule {
     IfMatchRequired,
     /// No revision precondition.
     None,
+    /// (S2.7 task 3; SEAM-17 owners, 14 November 2026) A create: a `POST` to a collection that makes a new resource,
+    /// so there is no revision to match and an `If-Match` sent is refused; its `Idempotency-Key` is required, and a
+    /// retry returns the first result.
+    Create,
 }
 
 /// A SEAM-23 §3.5.3 action group, as §3.25 names them for `x-nv-stx-channel-group`.

@@ -33,11 +33,11 @@ use nv_stx_mgmt_api::dispatch::{
     self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind,
     ScopeRef,
 };
-use nv_stx_mgmt_api::route::{BodyKind, RouteSpec};
+use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::sha256;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{NamespaceId, RequestId};
+use nv_stx_types::id::{BucketId, NamespaceId, RequestId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -311,13 +311,24 @@ pub(crate) fn outer_request(
     {
         return Err(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413));
     }
-    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
-    let if_match_text = match input.if_match {
-        Ok(Some(t)) => t,
-        Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
-        Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+    let (if_match_text, if_match) = if row.revision == RevisionRule::Create {
+        // (S2.7 task 3; SEAM-17 owners, 14 November 2026) a create has no revision yet: an If-Match sent names a
+        // revision no resource has, so it fails as a stale one would (412), never ignored; the required
+        // Idempotency-Key below makes the retry safe instead
+        match input.if_match {
+            Ok(None) => (None, None),
+            Ok(Some(_)) | Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+        }
+    } else {
+        // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
+        let text = match input.if_match {
+            Ok(Some(t)) => t,
+            Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
+            Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+        };
+        let rev = revision_of(text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
+        (Some(text), Some(rev))
     };
-    let if_match = revision_of(if_match_text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
     // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16)
     let key = match input.idempotency_key {
         Ok(Some(k)) => k,
@@ -350,6 +361,28 @@ pub(crate) fn outer_request(
                 },
             ]
         }
+        // (S2.7 task 3) a bucket route: [tenant, namespace, bucket], the bucket looked up only under that namespace
+        // (CP-019); a malformed ID is the concealed not-found, as for the namespace
+        [("namespace_id", ns), ("bucket_id", bk)] => {
+            let ns = NamespaceId::parse_text(ns)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let bk = BucketId::parse_text(bk)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            vec![
+                ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                },
+                ScopeRef {
+                    kind: ScopeKind::Namespace as i32,
+                    id: ns.as_bytes().to_vec(),
+                },
+                ScopeRef {
+                    kind: ScopeKind::Bucket as i32,
+                    id: bk.as_bytes().to_vec(),
+                },
+            ]
+        }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
     };
@@ -375,7 +408,7 @@ pub(crate) fn outer_request(
         actor: *session.principal_id.as_bytes(),
         operation_id: row.operation.0,
         target: input.path,
-        if_match: Some(if_match_text.as_bytes()),
+        if_match: if_match_text.map(str::as_bytes),
         schema_digest: None,
         body_digest: super::idempotency::body_digest(input.body),
     }
@@ -387,7 +420,7 @@ pub(crate) fn outer_request(
         target_chain,
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
-        if_match: Some(if_match),
+        if_match,
         idempotency: Some(IdempotencyBinding {
             key_fingerprint: key_fingerprint.to_vec(),
             binding_digest: sha256(&binding).to_vec(),
