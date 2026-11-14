@@ -767,7 +767,10 @@ pub fn span_len(prefix_len: u64, stored_length: u64, align: u32) -> Result<u64, 
 | 0x0006 | MANIFEST_BINDING | yes | yes | `record_kind = 2` | `manifest_id[16] page_number u32 reserved u32 page_level u8 reserved[7]` (32 B); `page_number` is SEAM-02 `ManifestPageNo` (u32); reserved bytes must be 0 | [PROPOSED] |
 | 0x0007 | WRAPPED_DEK | yes | no | only when encrypted | `wrap_alg u16 wrapped_dek_len u16 reserved u32 key_id[16] key_version u64 wrapped_dek[wrapped_dek_len] sub-TLVs (PQ parameter/protocol identifiers)`; the wrap construction itself authenticates namespace, purpose, key/version and suite | [ARCH] authenticated wrapping (MVP §10 L713, L738); [PROPOSED] kept out of AAD so same-profile rewrap needs no re-encryption (MVP §10 L643) |
 | 0x0008 | OBJECT_META | yes | yes | only on a one-sync carrier record (the record that is the whole object; storage `object_meta_one_sync`, operator ruling q76) | §3.9.1 (v1 and v2, at most 7936 B) | [PROPOSED] (1.0, 9 November 2026) |
-| 0x0009-0x7FFF | reserved baseline | n/a | n/a | — | — | [PROPOSED] |
+| 0x0009 | SEGMENT_BINDING | yes | no | exactly on the records of a `RECYCLED` segment (segment header required bit `SEG_REQ_RECYCLED`), checked by `SegmentHeaderV1::owns_record` | `segment_id[16]` of the recycled segment the record was written into, never all zero; not in the AAD because it names a physical place, like the locator (`nv-stx-format::record::TLV_SEGMENT_BINDING`) | [PROPOSED] (1.0, 15 November 2026: as built on main) |
+| 0x000A | CHUNK_LINK | yes | yes | with the `object-meta` feature only: on the last record of every chunk of a chained one-sync body except the final chunk; at most one per record, only on a `DataChunk` record, never beside `OBJECT_META`; the record also sets required bit 3 `CHAINED` (§3.10) | magic `NVXCLINK`, `version u16` = 1, `earlier_count u16` (0..=15), `chunk_index u32` (0..=507), `commit_id[16] manifest_id[16]` (never all zero), then `prev` (128 B, present exactly when `chunk_index` > 0) and `earlier_count` earlier entries of 128 B; 48..=2096 B (`nv-stx-format::object_meta::TLV_CHUNK_LINK`, `MAX_CHUNK_LINK_LEN`). A reader without `object-meta` refuses it as an unknown critical TLV | [PROPOSED] (1.0, 15 November 2026: as built on main, q79 C1) |
+| 0x000B | reserved (EC escrow) | — | — | not written; no code on main | ruled for nv-stx's q125 work on 14 November 2026; layout defined when that work lands | [PROPOSED] (1.0, 15 November 2026: reserved) |
+| 0x000C-0x7FFF | reserved baseline | n/a | n/a | — | — | [PROPOSED] |
 | 0x8000-0x8FFF | confidential-layer authenticated extension context | set by writer | set by writer | never written by baseline | baseline readers: CRITICAL ⇒ reject `ProfileUnsupported` | [ARCH] reserved context (CONF §1.3 L74) |
 | 0xF000-0xFFFF | test-only | — | — | fixtures only | rejected on production-qualified pools | [PROPOSED] |
 
@@ -916,7 +919,7 @@ and no attachment path is defined for it [PROPOSED] (0.3).
 | 0 | `ENCRYPTED` | KEY_CONTEXT, WRAPPED_DEK and AEAD_PARAMS present; must match `encryption_code != 0x0201` |
 | 1 | `COMPRESSED` | must match `compression_code != 0x0101` |
 | 2 | `EC_FRAGMENT` | EC_FRAGMENT TLV present |
-| 3 | reserved | was `DEDUP_ELIGIBLE` in an earlier draft; moved to optional bit 0 because it does not change decoding. Never set in v1 |
+| 3 | `CHAINED` | (1.0, 15 November 2026: as built on main, q79 C10; `nv-stx-format::record::REQ_CHAINED`) the record belongs to a chained one-sync body: it carries a `CHUNK_LINK` TLV (§3.9) or a version 6 `OBJECT_META` TLV ending the chain, and the bit must agree with those TLVs or the record is refused (`PF_FORMAT_UNSUPPORTED`, INV-PF-25). Known only to readers built with `object-meta`; any other reader refuses it as an unknown required bit, so a rollback neither replays nor serves part of a chained body. (Bit 3 was `DEDUP_ELIGIBLE` in an earlier draft, moved to optional bit 0, and was never set before q79 C10.) |
 | 31 | `CONFIDENTIAL_PROFILE` | reserved for the confidential layer; baseline readers and writers reject |
 
 **Optional feature bits** (record header `optional_features`; unknown bits are ignored) [PROPOSED]:
