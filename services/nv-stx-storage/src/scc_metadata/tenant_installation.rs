@@ -385,3 +385,61 @@ impl super::ProductHandler {
         answer(result, input.tenant, id, commit)
     }
 }
+
+/// `allowed_hooks` checked against the hook catalogue (SEAM-16 INV-EXT-18; nv-stx3's request on #2394: one test per
+/// refusal and one that pins the order). The producer checks the catalogue; the L1 audit codec checks shape only.
+#[cfg(test)]
+mod hooks_tests {
+    use super::{HOOK_MODES, hooks_of};
+    use nv_stx_extension_api::hooks::HookId;
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// DENY: no hooks at all.
+    #[test]
+    fn s27_an_empty_hook_list_is_refused() {
+        assert_eq!(hooks_of(&[]), None);
+    }
+
+    /// DENY: a name the catalogue does not hold, alone or beside a good one.
+    #[test]
+    fn s27_a_hook_outside_the_catalogue_is_refused() {
+        assert!(HookId::from_name("no.such-hook").is_none());
+        assert_eq!(hooks_of(&names(&["no.such-hook"])), None);
+        assert_eq!(hooks_of(&names(&["put.admit", "no.such-hook"])), None);
+    }
+
+    /// DENY: a catalogue hook no package may subscribe to (`object.commit-check` is core only: mode 0).
+    #[test]
+    fn s27_an_unsubscribable_catalogue_hook_is_refused() {
+        let cc = HookId::from_name("object.commit-check").map(|h| h.code());
+        let mode = cc.and_then(|c| HOOK_MODES.get(usize::from(c)).copied());
+        assert_eq!(
+            mode,
+            Some(0),
+            "the oracle: a catalogue hook with no subscribable mode"
+        );
+        assert_eq!(hooks_of(&names(&["object.commit-check"])), None);
+        assert_eq!(
+            hooks_of(&names(&["put.admit", "object.commit-check"])),
+            None
+        );
+    }
+
+    /// ALLOW: subscribable hooks in any order come back as their codes, strictly increasing; a repeated hook is
+    /// refused, never silently deduplicated.
+    #[test]
+    fn s27_hooks_are_sorted_by_code_and_a_repeat_is_refused() {
+        assert_eq!(
+            hooks_of(&names(&["object.committed", "put.admit"])),
+            Some(vec![1, 8])
+        );
+        assert_eq!(
+            hooks_of(&names(&["put.admit", "object.committed"])),
+            Some(vec![1, 8])
+        );
+        assert_eq!(hooks_of(&names(&["put.admit", "put.admit"])), None);
+    }
+}

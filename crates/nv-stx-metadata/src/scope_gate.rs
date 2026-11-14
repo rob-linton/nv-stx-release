@@ -312,6 +312,11 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one); the
     /// key codec's errors.
     pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
+        // (S2.7, nv-stx3's L1) an InstallationAdmin scope is always one tenant's: a tenantless one would take the
+        // system audit header, so it is refused outright (only a test can build one)
+        if scope.purpose() == ScopePurpose::InstallationAdmin && scope.tenant_id().is_none() {
+            return Err(violation());
+        }
         let own_cursor = match scope.purpose() {
             ScopePurpose::FeedDelivery => {
                 let consumer = scope.delivery_consumer().ok_or_else(violation)?;
