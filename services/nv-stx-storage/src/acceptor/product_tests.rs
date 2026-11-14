@@ -3133,3 +3133,59 @@ fn l2b_stale_feed_never_extends_an_expired_decision_and_the_own_admission_follow
     assert_eq!(feed.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
     let _ = fs::remove_dir_all(&w.dir);
 }
+
+/// q122 at the SCC session (XO, 14 Nov 2026): `internal.auz.session_resolve`'s live view
+/// (`scc_metadata::session_live`, the whole of `ProductHandler::live`) over storage's shared own admission, its feed
+/// stale (never read) throughout.
+/// - ALLOW: the view carries storage's admission, and the same shared feed carries the `revocation_feed_stale` alert:
+///   a stale feed alerts and never refuses.
+/// - DENY: an entry revoking storage's own node, applied on the still-stale feed, leaves the view with no admission
+///   (the kernel refuses the grant), the alert still raised.
+#[cfg(all(
+    not(feature = "bed-file-identity"),
+    feature = "provider-cp-019",
+    feature = "data-path"
+))]
+#[test]
+fn q122_stale_feed_the_scc_session_live_view_keeps_the_admission_and_the_feed_alerts() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+    let w = World::new("q122-scc-live");
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let feed = l2b_stale_feed(&mut ident, &s);
+    let own = ident.own_admission();
+    let admitted = own
+        .admitted_now()
+        .expect("harness: storage's own decision is current");
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes(STORAGE_NODE).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    let local = nv_stx_kernel::authority::LocalService {
+        issuer,
+        admission: admitted,
+    };
+    // ALLOW: admitted on the stale feed, and the shared feed alerts
+    let live = crate::scc_metadata::session_live(&own, local);
+    assert_eq!(live.admission, Some(admitted));
+    assert!(feed.client.is_stale());
+    assert!(
+        feed.advisories()
+            .contains(&AdvisoryCode::RevocationFeedStale)
+    );
+    // DENY: storage's own node revoked by an applied entry, the feed still stale and still alerting
+    feed.client
+        .test_enforce(&[revoke_node(STORAGE_NODE)])
+        .unwrap();
+    assert_eq!(
+        crate::scc_metadata::session_live(&own, local).admission,
+        None
+    );
+    assert!(feed.client.is_stale());
+    assert!(
+        feed.advisories()
+            .contains(&AdvisoryCode::RevocationFeedStale)
+    );
+    let _ = fs::remove_dir_all(&w.dir);
+}

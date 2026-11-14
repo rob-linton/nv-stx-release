@@ -1,0 +1,603 @@
+//! MASTER_PLAN S6.23, the crash/restart case of cluster one-sync (S6.22 design §5.3, §14 "Writer killed, restarted
+//! within T: own replay publishes; zero lost"). Two storage nodes, X and Y, over ONE in-memory metadata store (the REAL
+//! publication, [`crate::exec::route_put::MdPublisher`] over [`Mem`], whose in-transaction head-age guard is under test)
+//! and ONE window map (the q90 rows: X's row as its processes write it, Y as a reader through the barrier). A crash is a
+//! new process of X over the same store and map: only the carriers (the answered PUTs' durable OBJECT_META) and what the
+//! store and map committed survive. A restart runs what `ExecHost::hosted` runs, in its order: the replay with an empty
+//! [`LeftUnpublished`], then `start_window`'s `hold_replayed`, `ready` and the settle. Test-only, never integration
+//! evidence (the real-TiKV, multi-card half is S6.26's).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_errors::{Deadline, ErrorCode, NvStxError, io, lk};
+use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_metadata::authority::{
+    MetadataScope, ObjectHeadKey, ObjectVersionKey, OutboxEventDraft, ScopePurpose,
+};
+use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::reconcile::MarkerState;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{
+    AuditEventKind, BucketId, CommitId, InternalGenerationId, NodeId, OutboxEventKind,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::scope::NamespaceScope;
+
+use super::{BUCKET, gen_id, job_of, live, meta, tid};
+use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+use crate::exec::bench_ack::{Job, object_meta_gate, publish_answered};
+use crate::exec::bench_replay::{
+    EventIds, Head, LeftUnpublished, Quarantine, RecoveryLive, ReplayPort, Replayed,
+    floor_may_advance, replay_namespace_quarantining,
+};
+use crate::exec::node_window::NodeWindows;
+use crate::exec::node_window_tests::{MapPort, Places};
+use crate::exec::put::{Publish, Reconciled};
+
+/// Node X (the writer that crashes) and node Y (the other member).
+const X: [u8; 16] = [0x5A; 16];
+const Y: [u8; 16] = [0x6B; 16];
+
+/// One process's metadata port: the product publication over the shared store, with the replay's own entry
+/// (`bench_ack::publish_replayed`).
+struct Proc<'a> {
+    mem: &'a Mem,
+    /// The writer-lock code the store's `Guard::NoWriterLock` answers every publication with (`None`: no lock).
+    lock: Option<ErrorCode>,
+    /// The head read answers "no head" (a read that raced a newer publication of another node).
+    stale_head: bool,
+    left: LeftUnpublished,
+}
+
+impl<'a> Proc<'a> {
+    fn new(mem: &'a Mem) -> Self {
+        Self {
+            mem,
+            lock: None,
+            stale_head: false,
+            left: LeftUnpublished::default(),
+        }
+    }
+}
+
+impl Publish for Proc<'_> {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        // the double does not evaluate SEAM-06 guards, so a held lock is answered here, as CP-019 answers it
+        if let Some(code) = self.lock {
+            return Err(NvStxError::builder(code).build());
+        }
+        crate::exec::route_put::MdPublisher(
+            self.mem,
+            None,
+            None,
+            None,
+            None,
+            None,
+            nv_stx_kernel::resources::metering::Metering::Disabled,
+        )
+        .publish(req)
+        .await
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &PutRequest,
+        _: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        panic!("the one-sync arm never reconciles (an absent marker would be withdrawn)");
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        let committed = self
+            .mem
+            .markers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.key().commit() == commit_id);
+        Ok(if committed {
+            MarkerState::Committed
+        } else {
+            MarkerState::Absent
+        })
+    }
+}
+
+impl ReplayPort for Proc<'_> {
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        if self.stale_head {
+            return Ok(None);
+        }
+        Ok(get(self.mem, ctx, bucket, key).map(|v| Head {
+            generation: <[u8; 16]>::try_from(v.generation.as_slice()).unwrap(),
+            committed_at_ns: Some(v.committed_at_ns),
+        }))
+    }
+
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        crate::exec::bench_ack::publish_replayed(self, rt.handle(), job)
+    }
+
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
+        block_on(<Self as Publish>::marker(
+            self,
+            &job.ctx,
+            &job.put,
+            job.commit_id,
+        ))
+    }
+
+    fn left_unpublished(&self, bucket: BucketId) {
+        self.left.note(bucket);
+    }
+
+    fn audit_quarantine(&self, _: &RequestContext, _: OutboxEventDraft) -> Result<(), NvStxError> {
+        Ok(())
+    }
+}
+
+/// What a GET of (`bucket`, `key`) resolves in `mem`: the head's current version row (`None`: no object).
+fn get(
+    mem: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    key: &ObjectKey,
+) -> Option<ObjectVersion> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let head = mem.get::<ObjectHead>(
+        &scope,
+        &ObjectHeadKey {
+            bucket,
+            key: key.clone(),
+        },
+    )?;
+    let generation =
+        InternalGenerationId::from_bytes(<[u8; 16]>::try_from(head.current.as_slice()).ok()?)
+            .ok()?;
+    mem.get::<ObjectVersion>(
+        &scope,
+        &ObjectVersionKey {
+            bucket,
+            key: key.clone(),
+            generation,
+        },
+    )
+}
+
+/// The (generation, commit) a GET of `key` in BUCKET resolves to, read under `job`'s context.
+fn read_back(mem: &Mem, job: &Job, key: &[u8]) -> Option<([u8; 16], [u8; 16])> {
+    let key = ObjectKey::from_wire_bytes(key).unwrap();
+    get(mem, &job.ctx, tid(BUCKET), &key).map(|v| {
+        (
+            <[u8; 16]>::try_from(v.generation.as_slice()).unwrap(),
+            <[u8; 16]>::try_from(v.commit_id.as_slice()).unwrap(),
+        )
+    })
+}
+
+/// The commit ID a meta of generation `g` carries (`meta`'s rule).
+fn commit_of(g: u8) -> [u8; 16] {
+    let mut c = [0xC0u8; 16];
+    c[15] = g;
+    c
+}
+
+/// One start's replay of `carriers` under `live` through `port`, drawing its event IDs from `base` up.
+fn replay(
+    port: &Proc<'_>,
+    live: &RecoveryLive,
+    carriers: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    base: u8,
+) -> Replayed {
+    replay_quarantining(port, live, carriers, base, &Quarantine::new())
+}
+
+/// [`replay`] of a start attempt that quarantines the carriers at `quarantine` (`bench_ack::replay_until_done`'s set).
+fn replay_quarantining(
+    port: &Proc<'_>,
+    live: &RecoveryLive,
+    carriers: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    base: u8,
+    quarantine: &Quarantine,
+) -> Replayed {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = base;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    port.left.clear();
+    replay_namespace_quarantining(
+        port,
+        live,
+        carriers,
+        &dl,
+        &mut ids,
+        &mut |_| false,
+        quarantine,
+        &[],
+    )
+    .map_err(|f| f.error)
+    .unwrap()
+}
+
+/// `start_window` of a restarted process of X after its replay through `port`: the buckets it left unpublished held,
+/// then ready and settled over the shared map. Answers the process's rows.
+fn start_window(map: &Arc<MapPort>, port: &Proc<'_>, scope: NamespaceScope) -> NodeWindows {
+    let w = NodeWindows::new(NodeId::from_bytes(X).unwrap(), Arc::clone(map) as _);
+    w.hold_replayed(port.left.take());
+    w.ready();
+    w.settle(&[scope], &Places::default());
+    w
+}
+
+/// Node Y's barrier for a read, DELETE, lock change or DeleteBucket of BUCKET, with no wait: `true` passes.
+fn y_passes(map: &Arc<MapPort>, scope: &NamespaceScope) -> bool {
+    let y = NodeWindows::new(NodeId::from_bytes(Y).unwrap(), Arc::clone(map) as _);
+    y.ready();
+    y.hold_for(scope, tid(BUCKET), Duration::ZERO, &|_| {})
+}
+
+/// X's process before the crash: BUCKET listed in its row (a committed row write before each write's order TSO),
+/// then the crash, with each answered PUT's publication lost. Answers the map.
+fn x_crashes_with_bucket_listed(scope: NamespaceScope) -> Arc<MapPort> {
+    let map = Arc::new(MapPort::with(|_| {}));
+    let p1 = NodeWindows::new(NodeId::from_bytes(X).unwrap(), Arc::clone(&map) as _);
+    p1.ready();
+    let places = Places::default();
+    places.take(tid(BUCKET), 105);
+    assert!(p1.ensure_listed(&scope, tid(BUCKET), &places));
+    let (row, _) = map.row(&scope).unwrap();
+    let bucket: BucketId = tid(BUCKET);
+    assert_eq!(row.buckets, vec![bucket.as_bytes().to_vec()]);
+    map
+}
+
+/// S6.23 ALLOW (crash, restart, read back) with its DENY (a newer publication of another node is never overwritten).
+/// X answers one-sync PUTs of k1 (order 100) and k2 (order 110) and crashes before either publication. While X is down
+/// Y's barrier refuses BUCKET (X's row lists it), and Y's newer write of k2 (order 200) publishes. X restarts: its replay
+/// publishes k1 under its original generation and CommitId and finds k2 superseded; its settle rewrites its row at the
+/// next epoch without BUCKET, so Y's barrier passes; a GET resolves X's k1 and Y's k2. DENY, the race the head read
+/// cannot see: a replay whose head read is stale (it answers no head) still publishes k2 through the in-transaction
+/// head-age guard, which supersedes it: Y's k2 stays current, and no version of X's k2 exists.
+#[test]
+fn s623_a_crashed_node_restarts_replays_its_acked_writes_and_never_overwrites_a_newer_one() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let carriers = || vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 110)];
+    let map = x_crashes_with_bucket_listed(scope);
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    // X is down: nothing of X published, and Y never serves BUCKET around it
+    assert_eq!(read_back(&mem, &reader, b"k1"), None);
+    assert!(!y_passes(&map, &scope), "Y refuses BUCKET while X is down");
+    // Y's newer write of k2, published (Y's own background publication)
+    let y = Proc::new(&mem);
+    ReplayPort::publish(&y, &job_of(meta(BUCKET, b"k2", 3, 200))).unwrap();
+    assert_eq!(
+        read_back(&mem, &reader, b"k2"),
+        Some((gen_id(3), commit_of(3)))
+    );
+
+    // DENY first: a stale-read replay of X's k2 alone, under a process that settles nothing
+    let stale = Proc {
+        stale_head: true,
+        ..Proc::new(&mem)
+    };
+    let r = replay(&stale, &live(), vec![meta(BUCKET, b"k2", 2, 110)], 10);
+    assert_eq!(r.refused, 0);
+    assert_eq!(
+        read_back(&mem, &reader, b"k2"),
+        Some((gen_id(3), commit_of(3))),
+        "Y's newer k2 stays current"
+    );
+    assert!(
+        mem.rows_of::<ObjectVersion>()
+            .iter()
+            .all(|v| v.generation != gen_id(2).to_vec()),
+        "no version of X's older k2 was written"
+    );
+
+    // X restarts
+    let x2 = Proc::new(&mem);
+    let r = replay(&x2, &live(), carriers(), 20);
+    assert_eq!(
+        (r.published, r.superseded, r.refused),
+        (1, 1, 0),
+        "k1 published, k2 superseded"
+    );
+    assert!(floor_may_advance(&r));
+    let w = start_window(&map, &x2, scope);
+    let (row, _) = map.row(&scope).unwrap();
+    assert_eq!(row.epoch, 2, "the restarted process's generation");
+    assert!(row.buckets.is_empty(), "nothing left unpublished");
+    assert!(y_passes(&map, &scope), "Y serves BUCKET again");
+    // read back: X's acked k1 under its own generation and commit; Y's k2 untouched
+    assert_eq!(
+        read_back(&mem, &reader, b"k1"),
+        Some((gen_id(1), commit_of(1)))
+    );
+    assert_eq!(
+        read_back(&mem, &reader, b"k2"),
+        Some((gen_id(3), commit_of(3)))
+    );
+    drop(w);
+    // a second crash and restart republishes nothing and changes nothing
+    let x3 = Proc::new(&mem);
+    let r = replay(&x3, &live(), carriers(), 30);
+    assert_eq!((r.published, r.current, r.superseded), (0, 1, 1));
+    assert_eq!(mem.rows_of::<ObjectVersion>().len(), 2);
+}
+
+/// S6.23 DENY (the restart settle must keep what the replay left unpublished): X answered k1 and crashed. Its first
+/// restart cannot publish k1 (its bucket is not in the start's live view, `refused`), so the write waits for a later
+/// start. The replay counts it refused, never published, keeps its segments off the floor and names its bucket; the
+/// settle keeps BUCKET listed at the next epoch with the mark held, so Y's barrier still refuses it: Y cannot serve an
+/// older k1 or commit a DELETE of k1 that the later start's publication would undo. Control (the settle before S6.23,
+/// nothing held): the same row would drop BUCKET and Y would pass. ALLOW: the next restart publishes k1, its settle
+/// drops BUCKET, Y passes and k1 reads back.
+#[test]
+fn s623_a_write_the_restart_could_not_publish_keeps_its_bucket_held_on_the_other_node() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = x_crashes_with_bucket_listed(scope);
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let carriers = || vec![meta(BUCKET, b"k1", 1, 100)];
+    // first restart: the bucket is not live for this start
+    let mut not_live = live();
+    not_live.buckets.clear();
+    let x2 = Proc::new(&mem);
+    let r = replay(&x2, &not_live, carriers(), 10);
+    assert_eq!((r.published, r.refused), (0, 1));
+    assert!(!floor_may_advance(&r), "its segments stay off the floor");
+    // control: what the settle did before S6.23 (the left set not handed over)
+    {
+        let control = Arc::new(MapPort::with(|_| {}));
+        let p1 = NodeWindows::new(NodeId::from_bytes(X).unwrap(), Arc::clone(&control) as _);
+        p1.ready();
+        let places = Places::default();
+        places.take(tid(BUCKET), 105);
+        assert!(p1.ensure_listed(&scope, tid(BUCKET), &places));
+        let p2 = NodeWindows::new(NodeId::from_bytes(X).unwrap(), Arc::clone(&control) as _);
+        p2.ready();
+        p2.settle(&[scope], &Places::default());
+        assert!(
+            y_passes(&control, &scope),
+            "control: with nothing held, the settle drops BUCKET and Y passes around the unpublished k1"
+        );
+    }
+    let w2 = start_window(&map, &x2, scope);
+    let (row, _) = map.row(&scope).unwrap();
+    assert_eq!(row.epoch, 2);
+    assert_eq!(row.buckets.len(), 1, "BUCKET stays listed");
+    assert!(!y_passes(&map, &scope), "Y still refuses BUCKET");
+    assert_eq!(read_back(&mem, &reader, b"k1"), None);
+    drop(w2);
+    // the next restart publishes it
+    let x3 = Proc::new(&mem);
+    let r = replay(&x3, &live(), carriers(), 20);
+    assert_eq!((r.published, r.refused), (1, 0));
+    let _w3 = start_window(&map, &x3, scope);
+    let (row, _) = map.row(&scope).unwrap();
+    assert_eq!((row.epoch, row.buckets.len()), (3, 0));
+    assert!(y_passes(&map, &scope));
+    assert_eq!(
+        read_back(&mem, &reader, b"k1"),
+        Some((gen_id(1), commit_of(1)))
+    );
+}
+
+/// S6.23 DENY (never counted as published): the restart's replay meets a writer lock on k1 (each of the four refusal
+/// codes, through the replay's real settle, `publish_replayed`): nothing is written and the marker stays absent, and
+/// the replay counts it refused, never published, so `floor_may_advance` is false (before S6.23 it counted it published
+/// and the floor passed its carrier: no later start would replay it), and names its bucket, which the settle keeps
+/// listed. ALLOW: the lock released, the next start publishes it and it reads back.
+#[test]
+fn s623_a_writer_lock_refusal_at_restart_is_left_for_a_later_start_never_counted_published() {
+    for code in [
+        lk::LK_LOCK_HELD,
+        lk::LK_LOCK_ORPHANED,
+        lk::LK_LOCK_RECOVERY_BLOCKED,
+        lk::LK_UNSUPPORTED_RECORD,
+    ] {
+        let mem = Mem::default();
+        let scope = live().scope;
+        let map = x_crashes_with_bucket_listed(scope);
+        let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+        let carriers = || vec![meta(BUCKET, b"k1", 1, 100)];
+        let locked = Proc {
+            lock: Some(code),
+            ..Proc::new(&mem)
+        };
+        let r = replay(&locked, &live(), carriers(), 10);
+        assert_eq!((r.published, r.refused), (0, 1), "{code}");
+        assert!(!floor_may_advance(&r), "{code}: off the floor");
+        assert_eq!(
+            ReplayPort::marker(&locked, &reader).unwrap(),
+            MarkerState::Absent,
+            "{code}"
+        );
+        assert_eq!(read_back(&mem, &reader, b"k1"), None, "{code}");
+        let held = start_window(&map, &locked, scope);
+        assert_eq!(map.row(&scope).unwrap().0.buckets.len(), 1, "{code}");
+        assert!(!y_passes(&map, &scope), "{code}");
+        drop(held);
+        // the lock released: the next start publishes it
+        let x3 = Proc::new(&mem);
+        let r = replay(&x3, &live(), carriers(), 20);
+        assert_eq!((r.published, r.refused), (1, 0), "{code}");
+        let _w = start_window(&map, &x3, scope);
+        assert!(y_passes(&map, &scope), "{code}");
+        assert_eq!(
+            read_back(&mem, &reader, b"k1"),
+            Some((gen_id(1), commit_of(1))),
+            "{code}"
+        );
+        assert_eq!(
+            BTreeSet::from_iter(
+                mem.rows_of::<ObjectVersion>()
+                    .iter()
+                    .map(|v| v.commit_id.clone())
+            ),
+            BTreeSet::from([commit_of(1).to_vec()]),
+            "{code}: one version"
+        );
+    }
+}
+
+/// S6.23 DENY (review MED-2, raised to HIGH under "never a loss window": a quarantined record keeps its bucket held):
+/// X answered k1 and crashed; its restart quarantines k1's record (refused on consecutive start attempts). Quarantine
+/// lives in memory only, so a later start may publish k1: the replay names its bucket as left unpublished, and the
+/// settle keeps BUCKET listed at the next epoch, so Y's barrier still refuses it (Y never serves an older k1 or commits a
+/// DELETE of k1 that the later publication would undo). Twice: a record that decodes, and one whose principal does not
+/// (its key never named, its bucket still held). ALLOW: the next start, with nothing quarantined, publishes k1, drops
+/// BUCKET from the row, Y passes and k1 reads back.
+#[test]
+fn s623_a_quarantined_record_keeps_its_bucket_held_on_the_other_node() {
+    for poison in [false, true] {
+        let mem = Mem::default();
+        let scope = live().scope;
+        let map = x_crashes_with_bucket_listed(scope);
+        let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+        let (mut m, receipt) = meta(BUCKET, b"k1", 1, 100);
+        if poison {
+            m.principal = vec![0xFF; 8];
+        }
+        let at = (receipt.locator.segment_id, receipt.locator.offset);
+        let x2 = Proc::new(&mem);
+        let r = replay_quarantining(
+            &x2,
+            &live(),
+            vec![(m, receipt)],
+            10,
+            &Quarantine::from([(at, io::IO_INTEGRITY_FAILURE)]),
+        );
+        assert_eq!((r.published, r.quarantined), (0, 1), "poison {poison}");
+        assert!(!floor_may_advance(&r), "poison {poison}: off the floor");
+        let w2 = start_window(&map, &x2, scope);
+        let (row, _) = map.row(&scope).unwrap();
+        assert_eq!(
+            (row.epoch, row.buckets.len()),
+            (2, 1),
+            "poison {poison}: BUCKET stays listed"
+        );
+        assert!(
+            !y_passes(&map, &scope),
+            "poison {poison}: Y still refuses BUCKET"
+        );
+        assert_eq!(read_back(&mem, &reader, b"k1"), None, "poison {poison}");
+        drop(w2);
+        if poison {
+            continue;
+        }
+        // ALLOW: the next start quarantines nothing and publishes k1
+        let x3 = Proc::new(&mem);
+        let r = replay(&x3, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 20);
+        assert_eq!((r.published, r.quarantined), (1, 0));
+        let _w3 = start_window(&map, &x3, scope);
+        let (row, _) = map.row(&scope).unwrap();
+        assert_eq!((row.epoch, row.buckets.len()), (3, 0));
+        assert!(y_passes(&map, &scope));
+        assert_eq!(
+            read_back(&mem, &reader, b"k1"),
+            Some((gen_id(1), commit_of(1)))
+        );
+    }
+}
+
+/// S6.23 DENY (review MED-3, raised to HIGH under "never a loss window": a LIVE writer-lock refusal is never floored):
+/// X's serving process answers a one-sync PUT of k1 (its place taken, BUCKET listed before its stamp), and a writer lock
+/// refuses its live publication (the product arm, `publish_answered`): the job settles `Ok` and its place is released.
+/// The replay-floor thread's pass (`serve::spawn_replay_floor`) then finds every ticket before its epoch settled, so
+/// before S6.23 it added the carrier's segment to the floor and no later start replayed k1: an acked write lost. Now
+/// k1's namespace stays off the floor (`BenchAck::floor_holds`) and the window row keeps BUCKET listed after the place
+/// is released, so Y's barrier refuses it. ALLOW: X crashes, the lock is released, the restart reads the carrier (its
+/// segment off the floor), publishes k1 under its own generation and commit, drops BUCKET, and k1 reads back.
+#[test]
+fn s623_a_live_writer_lock_refusal_stays_off_the_floor_and_the_restart_replays_it() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = Arc::new(MapPort::with(|_| {}));
+    // option (A)'s one-sync form: an answered PUT settles on the never-withdrawing arm
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let w = Arc::new(NodeWindows::new(
+        NodeId::from_bytes(X).unwrap(),
+        Arc::clone(&map) as _,
+    ));
+    w.ready();
+    ack.set_window(Arc::clone(&w));
+    // the live PUT of k1: its place, then BUCKET listed before its stamp (`BenchPut::start`)
+    let ticket = ack.admit(tid(BUCKET), b"k1").unwrap();
+    assert!(w.ensure_listed(&scope, tid(BUCKET), &*ack));
+    // the floor pass takes the segment its carrier was written to, then reads its epoch (above k1's ticket)
+    let epoch = ack.floor_epoch();
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    let locked = Proc {
+        lock: Some(lk::LK_LOCK_HELD),
+        ..Proc::new(&mem)
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    publish_answered(&locked, rt.handle(), &job, &ack).expect("Ok: the client has its answer");
+    // the place is released however the job ended (`Pending`'s Drop)
+    ack.finish(&ticket);
+    assert_eq!(ack.answered_publications_lock_refused(), 1);
+    assert_eq!(read_back(&mem, &job, b"k1"), None, "nothing written");
+    // the floor thread's pass: the barrier passes (k1's ticket is released), then its namespace is checked
+    assert!(
+        ack.settled_before(epoch, Duration::ZERO),
+        "the barrier alone would floor it"
+    );
+    let floored = !ack.floor_holds(scope.tenant.as_bytes(), scope.namespace.as_bytes());
+    assert!(!floored, "k1's segment stays off the replay floor");
+    // the row's next rewrite (a due tick) keeps BUCKET listed after the place is released
+    w.tick(&*ack, Instant::now() + Duration::from_secs(3600));
+    let (row, _) = map.row(&scope).unwrap();
+    assert_eq!(row.buckets.len(), 1, "BUCKET stays listed");
+    assert!(!y_passes(&map, &scope), "Y refuses BUCKET");
+    drop(w);
+    // ALLOW: X crashes; the restart reads only carriers in segments off the floor; the lock is released
+    let carriers = if floored {
+        Vec::new()
+    } else {
+        vec![meta(BUCKET, b"k1", 1, 100)]
+    };
+    let x2 = Proc::new(&mem);
+    let r = replay(&x2, &live(), carriers, 20);
+    assert_eq!((r.published, r.refused), (1, 0), "the restart replays k1");
+    let _w2 = start_window(&map, &x2, scope);
+    let (row, _) = map.row(&scope).unwrap();
+    assert_eq!((row.epoch, row.buckets.len()), (2, 0));
+    assert!(y_passes(&map, &scope));
+    assert_eq!(
+        read_back(&mem, &job, b"k1"),
+        Some((gen_id(1), commit_of(1))),
+        "the acked k1 reads back"
+    );
+}

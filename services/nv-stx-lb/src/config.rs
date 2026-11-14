@@ -360,9 +360,27 @@ pub(crate) const fn exec_sessions_sized(
     }
 }
 
-/// [`exec_sessions_sized`] for this build's profile.
+/// [`exec_sessions_sized`] for this build's profile: the build's ceiling (the const checks below and in `main`).
 pub(crate) const fn exec_sessions_for(lbs_per_storage: u32) -> Option<u32> {
     exec_sessions_sized(lbs_per_storage, STORAGE_MAX_SESSIONS, MAX_EXEC_SESSIONS)
+}
+
+/// Whether this lb runs a generic-host build on a big host (q114): exactly when [`default_exec_sessions`] chose the
+/// larger pool. nv-stx-storage sizes its sessions and GET pool by the same class (`pools::big_generic_host`, the same
+/// bounds), so storage holds 56 only where this is true and 40 everywhere else.
+pub(crate) fn big_generic_host() -> bool {
+    default_exec_sessions() == max_exec_sessions(true)
+}
+
+/// [`exec_sessions_sized`] for this host's class: storage's sessions and the exec pool's ceiling of a big generic host
+/// (56, 48) or of every smaller host and the card (40, 32), so every lb's share fits what its storage holds.
+pub(crate) fn exec_sessions_here(lbs_per_storage: u32) -> Option<u32> {
+    let big = big_generic_host();
+    exec_sessions_sized(
+        lbs_per_storage,
+        storage_max_sessions(big),
+        max_exec_sessions(big),
+    )
 }
 
 // the key's range is exactly the shares `exec_sessions_for` sizes, in both profiles
@@ -1279,7 +1297,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     // SEAM-08 INV-RPC-16: every lb on one storage within its share of storage's sessions, or the last to start is
     // closed at once (no wire signal) and cannot form its pool
     let lbs_per_storage = v.lbs_per_storage.unwrap_or(1);
-    let Some(share) = exec_sessions_for(lbs_per_storage) else {
+    let Some(share) = exec_sessions_here(lbs_per_storage) else {
         return Err(field("lbs_per_storage", LBS_PER_STORAGE_RANGE));
     };
     let exec_sessions = exec_sessions.min(share);
