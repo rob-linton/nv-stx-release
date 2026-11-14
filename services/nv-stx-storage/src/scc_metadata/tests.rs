@@ -245,10 +245,11 @@ fn hello_ack_offers_the_metadata_handler() {
     let [ScBody::HelloAck(ack)] = a.as_slice() else {
         panic!("{a:?}")
     };
-    // The agent's own checks accept it as the storage role it launched, offering exactly the metadata handler.
+    // The agent's own checks accept it as the storage role it launched, offering exactly the metadata handler and (S1.18
+    // step 4) the authorization handler, which serves `internal.auz.session_resolve` alone (`scc_session` tests).
     let checked = check_hello_ack(&token(), Role::Storage, ack).unwrap();
     assert!(may_product_dispatch(&checked, HandlerRole::Metadata));
-    assert!(!may_product_dispatch(&checked, HandlerRole::Authorization));
+    assert!(may_product_dispatch(&checked, HandlerRole::Authorization));
     assert!(!may_product_dispatch(&checked, HandlerRole::S3Adapter));
     // Deny: an agent that launched another role, or holds another launch's token, refuses this ack.
     assert!(check_hello_ack(&token(), Role::Kms, ack).is_err());

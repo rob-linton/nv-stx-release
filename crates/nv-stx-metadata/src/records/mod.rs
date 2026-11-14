@@ -48,6 +48,9 @@ pub mod namespace_security_profile;
 // KMS slice 2e (ii-a2): a cluster-authority management mutation's idempotency record, Idempotency 0x0B (pilot schema
 // 0x032E), written in the mutation's own transaction (SEAM-17 §3.6).
 pub mod idempotency;
+// S1.18 sub-item (the agent.mgmt.cluster session verifier): the cluster Session 0x28, CredentialHashIndex 0x29 and a
+// minimal Principal 0x04 body (pilot schemas 0x032F-0x0331), read only; the issuer is a later slice.
+pub mod cluster_session;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).

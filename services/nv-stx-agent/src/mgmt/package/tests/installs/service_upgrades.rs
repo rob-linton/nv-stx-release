@@ -8,7 +8,7 @@
 
 use nv_stx_mgmt_api::operation::{self as mop, OperationKind};
 use nv_stx_mgmt_api::package::STAGED_PATH;
-use nv_stx_mgmt_api::service_upgrade::SERVICE_UPGRADES_PATH;
+use nv_stx_mgmt_api::service_upgrade::{SERVICE_UPGRADES_PATH, ServiceUpgradeView};
 use nv_stx_package::manifest::FileMode;
 use nv_stx_package::{ArtifactManifest, ArtifactWriter, WriterFile};
 
@@ -597,8 +597,9 @@ fn a_replay_answers_again_after_a_restart_and_a_reused_key_conflicts() {
 /// SEAM-17 INV-MGT-21 (owner ruling of 13 November 2026: a service upgrade is a plugin/provider change, MVP §20
 /// "Plugin changes"). ALLOW: the plan's 201 and the start's 202 each carry exactly one warning, equal to the
 /// plugin-installation routes' own `plugin_change_warning()` (code `plugin_change_compatibility`, the MVP §20 L1456 text
-/// byte for byte, nothing to confirm), and their replays are the same bodies, warning included. DENY: the view (`GET`)
-/// is no change and has no `warnings` member, planned and installed.
+/// byte for byte, nothing to confirm) and pass the card's `ServiceUpgradeView::check_served`, and their replays are the
+/// same bodies, warning included. DENY: the view (`GET`) is no change and has no `warnings` member, planned and
+/// installed.
 #[test]
 fn the_plan_and_the_start_carry_the_plugin_change_warning_and_the_view_none() {
     let d = tmp("su-warning");
@@ -621,6 +622,9 @@ fn the_plan_and_the_start_carry_the_plugin_change_warning_and_the_view_none() {
             1,
             "{route}: {b}"
         );
+        // the card's own rule on what it serves, the warning rule included
+        let typed: ServiceUpgradeView = serde_json::from_str(b).unwrap();
+        assert_eq!(typed.check_served(), Ok(()), "{route}: {b}");
     };
     let body = plan_body("native-dependency", &native().to_string());
     let (s, _, planned) = plan(&h, Some(&admin), SU_KEY, &body);
