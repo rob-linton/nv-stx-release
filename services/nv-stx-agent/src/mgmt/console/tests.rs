@@ -1719,3 +1719,12 @@ mod renew;
 
 /// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
 mod unbind;
+
+/// S5.5 slice 2 (Q4): DENY: a credential of another MK key epoch (an MK rotation) or unreadable floors dial nothing.
+/// ALLOW: the credential at the floors' key epoch dials.
+#[test]
+fn the_channel_dials_only_a_credential_at_the_floors_key_epoch() {
+    assert!(credential_at_key_epoch(2, Some(2)));
+    assert!(!credential_at_key_epoch(1, Some(2)), "rotated: down");
+    assert!(!credential_at_key_epoch(2, None), "unreadable floors: down");
+}

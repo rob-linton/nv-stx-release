@@ -334,6 +334,12 @@ fn channel_target(
     })
 }
 
+/// Whether a credential issued at `credential` key epoch may dial under the floors' current `current` one: only at the
+/// same epoch, never when the floors cannot be read (S5.5 slice 2: an MK rotation leaves the channel down).
+fn credential_at_key_epoch(credential: u64, current: Option<u64>) -> bool {
+    current == Some(credential)
+}
+
 /// The MK's current `KeyEpoch` (SEAM-13 `IdentityFloors`), read for the create body and the seal's AAD.
 pub(crate) trait KeyEpochs: Send + Sync {
     /// The current key epoch, or `None` when the floors cannot be read.
@@ -542,6 +548,18 @@ impl ConsoleHost {
             );
             return;
         };
+        // S5.5 slice 2 (the SEAM-23 owner's Q4 ruling): after an MK recovery rotation the credential names the old MK;
+        // the channel stays down, fail closed with no grace, until a recovery re-authorization journals a credential at
+        // the floors' key epoch (the binding stays active). Unreadable floors dial nothing either
+        if !credential_at_key_epoch(target.key_epoch, self.epochs.key_epoch()) {
+            tracing::warn!(
+                binding_id = %b.binding_id.to_text(),
+                credential_key_epoch = target.key_epoch,
+                "nvcc/1 channel: the management credential was issued for another MK key epoch (an MK rotation); \
+                 not dialled until `nv-stxctl console renew` re-authorizes it"
+            );
+            return;
+        }
         let state = Arc::new(ChannelState::default());
         // S1.9 C2c: the task re-reads the binding and installs renewals through the journal, never through the host
         let renew = Arc::new(RenewStore::new(
