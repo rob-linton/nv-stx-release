@@ -19,6 +19,7 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
 };
+use nv_stx_dcbor::DValue;
 use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
 use nv_stx_identity::decision::codec::{
     CONTENT_TYPE, EXTERNAL_AAD, MAX_MEMBER_KEYS, decode_payload, encode_payload,
@@ -505,6 +506,61 @@ fn ct_id_03_object_checks() {
 
     // PRESERVE beside them.
     assert!(verify_decision(&bytes, &ctx(&keys)).is_ok());
+}
+
+/// S5.6-3a slice 1c, key 39 `instance_id` (nv-stx7's terms): kind 2 only, optional, exactly 16 bytes, never all zero.
+/// PRESERVE: a service decision without key 39 still verifies (no instance); with it, it signs, verifies and returns it.
+/// DENY, each `Malformed`: key 39 on a kind-1 device decision; a 15- or 17-byte value; an all-zero value (decoder and
+/// encoder). Each negative is one key away from a reference payload that decodes in the same test.
+#[test]
+fn ct_id_03_key_39_instance_id() {
+    let a = Member::new(0xA1);
+    let keys = [a.public()];
+    let instance_of = |d: &AdmissionDecision| {
+        verify_decision(&a.sign(d), &ctx(&keys))
+            .unwrap()
+            .decision
+            .service
+            .unwrap()
+            .instance_id
+    };
+    let mut d = service_decision(&a);
+    assert_eq!(instance_of(&d), None);
+    d.service.as_mut().unwrap().instance_id = Some([0x1D; 16]);
+    assert_eq!(instance_of(&d), Some([0x1D; 16]));
+
+    let v = vectors();
+    let with_39 = |name: &str, value: Vec<u8>| {
+        let c = v.cases.iter().find(|c| c.name == name).unwrap();
+        let DValue::Map(mut m) = nv_stx_dcbor::decode(&c.payload, 4096).unwrap() else {
+            panic!("{name}: not a map")
+        };
+        m.push((DValue::Uint(39), DValue::Bytes(value)));
+        DValue::Map(m)
+    };
+    let malformed = |p: DValue| matches!(decode_payload(&p), Err(DecisionError::Malformed(_)));
+    // PRESERVE beside the negatives: 16 non-zero bytes on the reference service payload
+    assert_eq!(
+        decode_payload(&with_39("v-service-generic-tpm", vec![0x1D; 16]))
+            .unwrap()
+            .service
+            .unwrap()
+            .instance_id,
+        Some([0x1D; 16])
+    );
+    assert!(malformed(with_39("v-device-bf3", vec![0x1D; 16])), "kind 1");
+    for bad in [vec![0x1D; 15], vec![0x1D; 17], vec![0; 16]] {
+        let n = bad.len();
+        assert!(
+            malformed(with_39("v-service-generic-tpm", bad)),
+            "{n} bytes"
+        );
+    }
+    d.service.as_mut().unwrap().instance_id = Some([0; 16]);
+    assert!(matches!(
+        sign_decision(&d, |_| None),
+        Err(DecisionError::Malformed(_))
+    ));
 }
 
 /// The encoder holds the decoder's rules, so this crate never signs what its own verifier refuses: a DPU decision

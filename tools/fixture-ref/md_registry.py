@@ -52,8 +52,8 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
 PENDING_BODIES = {
     # S4.7 S1 (WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 1): SEAM-14 §3.9 role bindings, both
     # messages in one file; never 0x032E-0x0332
-    ("administrative", 0x06): [(0x0333, 1, "RoleBinding", "role-binding.v1.proto")],
-    ("namespace", 0x43): [(0x0334, 1, "NamespaceRoleBinding", "role-binding.v1.proto")],
+    ("administrative", 0x06): [(0x0E02, 1, "RoleBinding", "role-binding.v1.proto")],
+    ("namespace", 0x43): [(0x0E01, 1, "NamespaceRoleBinding", "role-binding.v1.proto")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the

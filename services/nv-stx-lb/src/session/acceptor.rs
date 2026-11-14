@@ -4,6 +4,10 @@
 //! `validate_hello_finish`), SEAM-13's `peer_binding` and SEAM-14's capability key, independent of the lb's initiator
 //! code. It verifies the lb's HELLO_FINISH proof itself and reports what it saw; a [`Fault`] makes it misbehave in one
 //! way. Its own identity ([`StorageId`]) is written by nv-stx-identity's writers, through the shared `fixtures`.
+//!
+//! S5.6-3a slice 1a: it also serves `storage.rpc` ([`spawn_tls`]): the same session over a TLS 1.3 stream on loopback
+//! TCP, with the mTLS form of the handshake (no chain or key share in the HELLOs; each proof over the TLS session's
+//! `EXPORTER-nv-stx-peer-binding-v1`, from nv-stx-identity's `peer_binding::mtls_transport_binding`).
 #![allow(
     dead_code,
     clippy::expect_used,
@@ -55,6 +59,7 @@ pub(crate) const ROLE_STORAGE: u64 = 3;
 
 /// Storage's identity: a `[leaf, issuer]` chain from `issue_mgmt_chain` (serverAuth leaf), its key in a `MemStore`
 /// (`"svc"`), the issuer as PEM (the lb's trust bundle), and its decision signed by the bed's member.
+#[derive(Clone)]
 pub(crate) struct StorageId {
     pub(crate) store: MemStore,
     pub(crate) chain: Vec<Vec<u8>>,
@@ -123,6 +128,9 @@ pub(crate) enum Fault {
     Oversized,
     /// Never answers; waits for the lb to close.
     Silent,
+    /// (S5.6-3a, `storage.rpc` only) Storage's proof is made over another connection's transport binding (a replayed
+    /// channel-binding proof): every other field and the key are right.
+    ReplayedBinding,
 }
 
 /// What the acceptor does after its side of the handshake.
@@ -292,7 +300,12 @@ pub(crate) struct Script {
     /// (S4.6 Object Lock slice 2) Storage offers bit 23 `exec.object-lock-config`, as every storage of slice 2 does;
     /// off, it is an older storage that would read a lock-enabled create as a plain one and refuse ops 8/9.
     pub(crate) object_lock: bool,
+    /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
+    pub(crate) instance_id: [u8; 16],
 }
+
+/// (S5.6-3a slice 1c) The instance a conformant acceptor asserts in its HELLO_ACK.
+pub(crate) const STORAGE_INSTANCE: [u8; 16] = [0x1D; 16];
 
 /// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
 pub(crate) type EventsFor = std::sync::Arc<dyn Fn(&MetaSeen) -> Vec<Vec<u8>> + Send + Sync>;
@@ -336,6 +349,7 @@ impl Script {
             list_versions: true,
             delete_version: true,
             object_lock: true,
+            instance_id: STORAGE_INSTANCE,
         }
     }
 
@@ -392,6 +406,14 @@ pub(crate) struct Report {
     pub(crate) at_release: Option<usize>,
     /// The lb's EVENT bodies, in arrival order, with END_STREAM.
     pub(crate) lb_events: Vec<(Vec<u8>, bool)>,
+    /// (WP-D3-17 L2) The decision bytes the lb's HELLO carried.
+    pub(crate) lb_admission_result: Vec<u8>,
+    /// (S5.6-3a) The TLS handshake of a `storage.rpc` connection failed: no nvrpc/1 byte was read.
+    pub(crate) tls_failed: bool,
+    /// (S5.6-3a) Whether the lb's HELLO offered feature bit 19 `transport.local-relay`.
+    pub(crate) lb_offered_relay: Option<bool>,
+    /// (S5.6-3a) The lb's HELLO `payload_transports`.
+    pub(crate) lb_payload_transports: Option<Vec<u32>>,
 }
 
 /// Storage's offer: as storage's own (#576), `CORE_V1` required; P5-3d-1 scripts may add bit 15 and lower
@@ -435,7 +457,64 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
 }
 
-fn send(sock: &SeqpacketSocket, t: FrameType, body: &[u8]) {
+/// The acceptor's frame transport: a SEQPACKET socket (one frame per packet) or (S5.6-3a) a TLS stream.
+pub(crate) trait Wire {
+    /// Sends one whole frame; a failed send shows at the next read.
+    fn put(&self, p: &[u8]);
+    /// Reads one whole frame into `buf`, giving its length; `None` when the lb closed (or a read failed or timed out).
+    fn get(&self, buf: &mut [u8]) -> Option<usize>;
+}
+
+impl Wire for SeqpacketSocket {
+    fn put(&self, p: &[u8]) {
+        let _ = self.send(p);
+    }
+
+    fn get(&self, buf: &mut [u8]) -> Option<usize> {
+        loop {
+            match self.recv(buf) {
+                Ok(n) => return Some(n),
+                Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// (S5.6-3a) A `storage.rpc` connection: frames cut from the TLS stream by their headers, independent of the lb's
+/// `StreamDecoder`.
+pub(crate) struct TlsWire(
+    std::cell::RefCell<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>,
+);
+
+impl Wire for TlsWire {
+    fn put(&self, p: &[u8]) {
+        use std::io::Write as _;
+        let mut s = self.0.borrow_mut();
+        let _ = s.write_all(p).and_then(|()| s.flush());
+    }
+
+    fn get(&self, buf: &mut [u8]) -> Option<usize> {
+        use std::io::Read as _;
+        let mut s = self.0.borrow_mut();
+        let mut head = [0u8; HEADER_LEN];
+        s.read_exact(&mut head).ok()?;
+        let h = FrameHeader::decode(
+            &head,
+            DecodeLimits {
+                max_body: HARD_MAX_FRAME_BODY,
+                inline_payload: true,
+            },
+        )
+        .ok()?;
+        let n = HEADER_LEN.checked_add(usize::try_from(h.body_len()).ok()?)?;
+        buf.get_mut(..HEADER_LEN)?.copy_from_slice(&head);
+        s.read_exact(buf.get_mut(HEADER_LEN..n)?).ok()?;
+        Some(n)
+    }
+}
+
+fn send(sock: &dyn Wire, t: FrameType, body: &[u8]) {
     let h = FrameHeader::new(
         t,
         0,
@@ -446,25 +525,18 @@ fn send(sock: &SeqpacketSocket, t: FrameType, body: &[u8]) {
     .expect("header");
     let mut p = h.encode().to_vec();
     p.extend_from_slice(body);
-    let _ = sock.send(&p);
+    sock.put(&p);
 }
 
 /// One frame, or `None` when the lb closed (or a read failed or timed out).
-fn recv(sock: &SeqpacketSocket, buf: &mut [u8]) -> Option<(FrameHeader, Vec<u8>)> {
-    loop {
-        match sock.recv(buf) {
-            Ok(n) => {
-                let (h, body) = frame::decode_datagram(&buf[..n], DecodeLimits::PRE_HELLO).ok()?;
-                return Some((h, body.to_vec()));
-            }
-            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
+fn recv(sock: &dyn Wire, buf: &mut [u8]) -> Option<(FrameHeader, Vec<u8>)> {
+    let n = sock.get(buf)?;
+    let (h, body) = frame::decode_datagram(&buf[..n], DecodeLimits::PRE_HELLO).ok()?;
+    Some((h, body.to_vec()))
 }
 
 /// Reads until the lb closes, recording its SESSION_ERROR and GOAWAY.
-fn drain(sock: &SeqpacketSocket, buf: &mut [u8], r: &mut Report) {
+fn drain(sock: &dyn Wire, buf: &mut [u8], r: &mut Report) {
     while let Some((h, body)) = recv(sock, buf) {
         match h.frame_type() {
             FrameType::SessionError => {
@@ -578,6 +650,44 @@ pub(crate) struct LimitReport {
     pub(crate) refused: usize,
 }
 
+/// WP-D3-17 L2: binds `path` and serves every connection on its own thread with `make`'s script for `id` (a session the
+/// lb re-forms on a refreshed decision is accepted while its predecessor is still open), until `stop` is set or `max`
+/// connections were accepted; the reports in connection order once every session has ended.
+#[allow(
+    dead_code,
+    reason = "only lb_ready's make-before-break test serves concurrent sessions"
+)]
+pub(crate) fn spawn_each(
+    path: &Path,
+    id: StorageId,
+    make: impl Fn(&StorageId) -> Script + Send + 'static,
+    max: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<Vec<Report>> {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let mut sessions = Vec::new();
+        while sessions.len() < max && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let Ok(sock) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let (id, script, path) = (id.clone(), make(&id), path.clone());
+            sessions.push(std::thread::spawn(move || {
+                serve(&sock, &path, &id, &script)
+            }));
+        }
+        sessions
+            .into_iter()
+            .map(|t| t.join().expect("harness: a session thread"))
+            .collect()
+    })
+}
+
 /// Storage's session limit (nv-stx-storage `acceptor::MAX_SESSIONS`, a further connection closed at once with no
 /// wire signal): binds `path` and serves conformant handshakes ([`Script::conformant`], [`After::Close`]) to the first
 /// `limit` connections, holding each socket open until `stop`, and closes every later connection as soon as it is
@@ -650,6 +760,71 @@ fn accept_within(listener: &SeqpacketListener) -> Option<SeqpacketSocket> {
     Some(sock)
 }
 
+/// (S5.6-3a) Serves one `storage.rpc` connection on `listener` (loopback TCP) with `script` on a thread: the TLS 1.3
+/// handshake under `tls` (storage's server configuration), then the nvrpc/1 handshake in its mTLS form and `script`
+/// after it. The thread gives up after 30 s without a connection; a failed TLS handshake reports `tls_failed`.
+pub(crate) fn spawn_tls(
+    listener: std::net::TcpListener,
+    tls: std::sync::Arc<rustls::ServerConfig>,
+    id: StorageId,
+    script: Script,
+) -> std::thread::JoinHandle<Report> {
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking listener");
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let tcp = loop {
+            match listener.accept() {
+                Ok((t, _)) => break t,
+                Err(_) if start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Report::default(),
+            }
+        };
+        let failed = Report {
+            accepted: true,
+            tls_failed: true,
+            ..Report::default()
+        };
+        tcp.set_nonblocking(false).expect("blocking stream");
+        tcp.set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        let conn = rustls::ServerConnection::new(tls).expect("a TLS server connection");
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            if s.conn.complete_io(&mut s.sock).is_err() {
+                return failed;
+            }
+        }
+        let Ok(binding) = peer_binding::mtls_transport_binding(&*s.conn) else {
+            return failed;
+        };
+        let lb_chain: Vec<Vec<u8>> = s
+            .conn
+            .peer_certificates()
+            .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
+            .unwrap_or_default();
+        let wire = TlsWire(std::cell::RefCell::new(s));
+        serve_on(&wire, &Chan::Mtls { binding, lb_chain }, &id, &script)
+    })
+}
+
+/// How the lb reached the acceptor: what its transport binding is made of, and where the lb's chain is.
+enum Chan<'a> {
+    /// `rpc.sock`: the socket's path and the lb's `SO_PEERCRED`; the chain is the HELLO's.
+    Uds {
+        sock: &'a SeqpacketSocket,
+        path: &'a Path,
+    },
+    /// `storage.rpc`: the TLS session's peer-binding exporter and the lb's TLS chain.
+    Mtls {
+        binding: [u8; 32],
+        lb_chain: Vec<Vec<u8>>,
+    },
+}
+
 /// The real storage's usage check on the lb's chain (`cert::verify_chain_to_bundle` with `KeyUsage::client_auth()`),
 /// anchored at the chain's own last certificate.
 fn lb_chain_has_client_auth(chain: &[Vec<u8>]) -> bool {
@@ -673,6 +848,10 @@ fn lb_chain_has_client_auth(chain: &[Vec<u8>]) -> bool {
 }
 
 fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Report {
+    serve_on(sock, &Chan::Uds { sock, path }, id, s)
+}
+
+fn serve_on(sock: &dyn Wire, chan: &Chan<'_>, id: &StorageId, s: &Script) -> Report {
     let mut r = Report {
         accepted: true,
         ..Report::default()
@@ -690,16 +869,24 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             return r;
         }
         Fault::Oversized => {
-            let _ = sock.send(&vec![
+            sock.put(&vec![
                 0xA5u8;
                 HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 2
             ]);
             drain(sock, &mut buf, &mut r);
             return r;
         }
-        Fault::None | Fault::ReflectedProof | Fault::ForeignProofKey | Fault::BadShare => {}
+        Fault::None
+        | Fault::ReflectedProof
+        | Fault::ForeignProofKey
+        | Fault::BadShare
+        | Fault::ReplayedBinding => {}
     }
-    let cred = sock.peer_cred().expect("SO_PEERCRED");
+    let cred = match chan {
+        Chan::Uds { sock, .. } => Some(sock.peer_cred().expect("SO_PEERCRED")),
+        Chan::Mtls { .. } => None,
+    };
+    let mtls = matches!(chan, Chan::Mtls { .. });
     let mut machine = Session::new(Side::Acceptor, SessionConfig::default(), 0);
     let Some((h, body)) = recv(sock, &mut buf) else {
         return r;
@@ -710,27 +897,70 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
     );
     r.hello_seen = h.frame_type() == FrameType::Hello;
     let raw = proto::Hello::decode(body.as_slice()).expect("HELLO body");
-    let vh = match hello::validate_hello(raw, Transport::Uds, Side::Initiator) {
+    r.lb_offered_relay = raw
+        .features_supported
+        .map(|f| FeatureSet::from(f).contains(Feature::TRANSPORT_LOCAL_RELAY));
+    r.lb_payload_transports = Some(raw.payload_transports.clone());
+    let transport = if mtls {
+        Transport::Mtls
+    } else {
+        Transport::Uds
+    };
+    let vh = match hello::validate_hello(raw, transport, Side::Initiator) {
         Ok(v) => v,
         Err(e) => {
             r.hello_invalid = Some(e.name());
             return r;
         }
     };
-    r.lb_client_auth = Some(lb_chain_has_client_auth(&vh.service_cert_chain));
+    // over mTLS the lb's chain is its TLS chain, judged by the TLS handshake (its time is the injected clock's)
+    if !mtls {
+        r.lb_client_auth = Some(lb_chain_has_client_auth(&vh.service_cert_chain));
+    }
+    r.lb_admission_result = vh.admission_result.clone();
     let ours = storage_hello(s);
     let negotiated = hello::negotiate_hello(&ours, &vh).expect("negotiation");
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 32];
     rng.fill(&mut nonce).expect("nonce");
     let cap_key_id = 0x0102_0304;
-    let share = CapKeyShare::generate().expect("share");
-    let mut our_share = share.public_share().to_vec();
+    // an mTLS session carries no key share (SEAM-13); the capability key comes from the TLS exporter
+    let share = if mtls {
+        None
+    } else {
+        Some(CapKeyShare::generate().expect("share"))
+    };
+    let mut our_share = share
+        .as_ref()
+        .map(|s| s.public_share().to_vec())
+        .unwrap_or_default();
     if s.fault == Fault::BadShare {
         our_share.push(0);
     }
+    let (binding_transport, transport_binding, shares_digest) = match chan {
+        Chan::Uds { path, .. } => {
+            let (uid, gid, pid) = own_creds();
+            (
+                BindingTransport::UnixSeqpacket,
+                peer_binding::unix_transport_binding(path.as_os_str().as_bytes(), uid, gid, pid),
+                peer_binding::cap_key_shares_digest(&vh.cap_key_share, &our_share).expect("digest"),
+            )
+        }
+        Chan::Mtls { binding, .. } => (
+            BindingTransport::Mtls,
+            if s.fault == Fault::ReplayedBinding {
+                // another connection's exporter value
+                let mut other = *binding;
+                other[0] ^= 0x01;
+                other
+            } else {
+                *binding
+            },
+            peer_binding::MTLS_CAP_KEY_SHARES_DIGEST,
+        ),
+    };
     let fields = TranscriptFields {
-        transport: BindingTransport::UnixSeqpacket,
+        transport: binding_transport,
         initiator: Endpoint {
             node_id: *vh.admission_ref.service.node.as_bytes(),
             role: u16::try_from(ROLE_LB).expect("role"),
@@ -743,12 +973,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
         },
         initiator_nonce: vh.nonce,
         acceptor_nonce: nonce,
-        transport_binding: {
-            let (uid, gid, pid) = own_creds();
-            peer_binding::unix_transport_binding(path.as_os_str().as_bytes(), uid, gid, pid)
-        },
-        cap_key_shares_digest: peer_binding::cap_key_shares_digest(&vh.cap_key_share, &our_share)
-            .expect("digest"),
+        transport_binding,
+        cap_key_shares_digest: shares_digest,
     };
     let foreign = MemStore::default();
     foreign.generate("svc").expect("foreign key");
@@ -759,9 +985,11 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
     };
     let proof = peer_binding::sign_proof(store, "svc", &fields, side, s.trust_bundle_generation)
         .expect("proof");
-    let _cap_key =
-        SessionCapKey::derive_uds(share, &vh.cap_key_share, &vh.nonce, &nonce, cap_key_id)
-            .expect("cap key");
+    if let Some(share) = share {
+        let _cap_key =
+            SessionCapKey::derive_uds(share, &vh.cap_key_share, &vh.nonce, &nonce, cap_key_id)
+                .expect("cap key");
+    }
     let permit = PermitKey::generate(NonZeroU64::new(9).expect("gen")).expect("permit key");
     let mut ack = proto::HelloAck {
         hello: Some(proto::Hello {
@@ -773,7 +1001,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             features_required: Some(ours.offer.required().into()),
             role: u32::try_from(ROLE_STORAGE).expect("role"),
             instance: Some(proto::InstanceRef {
-                instance_id: vec![0x1D; 16],
+                instance_id: s.instance_id.to_vec(),
                 generation: 1,
             }),
             topology: Some(proto::Topology {
@@ -795,11 +1023,12 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             max_frame_body: s.max_frame_body(),
             max_streams: s.max_streams,
             initial_event_credits: 16,
-            payload_transports: vec![1],
+            // over mTLS the compat profile: inline payload only, no local transport offered
+            payload_transports: if mtls { Vec::new() } else { vec![1] },
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
             trust_bundle_generation: s.trust_bundle_generation,
-            service_cert_chain: s.chain.clone(),
+            service_cert_chain: if mtls { Vec::new() } else { s.chain.clone() },
             cap_key_share: our_share,
             // D36 (c): only a storage worker holds early windows
             max_early_windows: 0,
@@ -813,7 +1042,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
     send(sock, FrameType::HelloAck, &ack.encode_to_vec());
     r.cap_key_id = Some(cap_key_id);
     r.permit_key_generation = Some(permit.generation().get());
-    r.instance = Some((vec![0x1D; 16], 1));
+    r.instance = Some((s.instance_id.to_vec(), 1));
     r.admission_ref = Some((s.admission_id, STORAGE_GENERATION, STORAGE_NODE));
     machine.hello_verified(negotiated, 0).expect("hello order");
 
@@ -833,14 +1062,22 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
         "the machine took the HELLO_FINISH"
     );
     let finish = hello::validate_hello_finish(&body).expect("HELLO_FINISH");
-    let lb_spki = peer_binding::leaf_spki(&vh.service_cert_chain[0]).expect("lb leaf");
-    let lb_fields = TranscriptFields {
-        transport_binding: peer_binding::unix_transport_binding(
-            path.as_os_str().as_bytes(),
-            cred.uid,
-            cred.gid,
-            u32::try_from(cred.pid).expect("pid"),
+    let (lb_leaf, lb_binding) = match (chan, cred) {
+        (Chan::Uds { path, .. }, Some(cred)) => (
+            &vh.service_cert_chain[0],
+            peer_binding::unix_transport_binding(
+                path.as_os_str().as_bytes(),
+                cred.uid,
+                cred.gid,
+                u32::try_from(cred.pid).expect("pid"),
+            ),
         ),
+        (Chan::Mtls { binding, lb_chain }, _) => (&lb_chain[0], *binding),
+        (Chan::Uds { .. }, None) => panic!("a Unix session has SO_PEERCRED"),
+    };
+    let lb_spki = peer_binding::leaf_spki(lb_leaf).expect("lb leaf");
+    let lb_fields = TranscriptFields {
+        transport_binding: lb_binding,
         ..fields
     };
     let ok = peer_binding::verify_proof(
@@ -874,31 +1111,13 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
 }
 
 /// One frame after Ready, decoded at the session's own limits; `None` when the lb closed (or a read failed).
-fn recv_live(
-    sock: &SeqpacketSocket,
-    buf: &mut [u8],
-    machine: &Session,
-) -> Option<(FrameHeader, Vec<u8>)> {
-    loop {
-        match sock.recv(buf) {
-            Ok(n) => {
-                let (h, body) = frame::decode_datagram(&buf[..n], machine.decode_limits()).ok()?;
-                return Some((h, body.to_vec()));
-            }
-            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
+fn recv_live(sock: &dyn Wire, buf: &mut [u8], machine: &Session) -> Option<(FrameHeader, Vec<u8>)> {
+    let n = sock.get(buf)?;
+    let (h, body) = frame::decode_datagram(&buf[..n], machine.decode_limits()).ok()?;
+    Some((h, body.to_vec()))
 }
 
-fn send_live(
-    sock: &SeqpacketSocket,
-    machine: &Session,
-    t: FrameType,
-    flags: u16,
-    id: u64,
-    body: &[u8],
-) {
+fn send_live(sock: &dyn Wire, machine: &Session, t: FrameType, flags: u16, id: u64, body: &[u8]) {
     let h = FrameHeader::new(
         t,
         flags,
@@ -909,7 +1128,7 @@ fn send_live(
     .expect("header");
     let mut p = h.encode().to_vec();
     p.extend_from_slice(body);
-    let _ = sock.send(&p);
+    sock.put(&p);
 }
 
 /// A `FAILED` response carrying `code`'s `ErrorStatus`, encoded by nv-stx-errors.
@@ -951,7 +1170,7 @@ fn take_lb_frame(machine: &mut Session, h: FrameHeader, body: &[u8], r: &mut Rep
 /// (P5-3d-1) Serves META requests: each REQUEST is decoded and checked with `validate_meta_envelope` (the receiver's
 /// side, independent of the lb's sender), recorded, and answered from the script once its batch is full.
 fn meta(
-    sock: &SeqpacketSocket,
+    sock: &dyn Wire,
     machine: &mut Session,
     negotiated: FeatureSet,
     s: &Script,
@@ -1059,7 +1278,7 @@ fn meta(
 
 /// Sends one answer; `false` when the acceptor closes (or the lb ended the session).
 fn answer_one(
-    sock: &SeqpacketSocket,
+    sock: &dyn Wire,
     machine: &mut Session,
     id: u64,
     request_id: &[u8],

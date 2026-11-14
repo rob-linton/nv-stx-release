@@ -1,0 +1,21 @@
+{
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "description": "SEAM-17 §3.18.6 failpoint registry (S2.13 WP-D1-13): every failpoint a dev-failpoints build compiles, its process, the actions its site applies (any other action is refused at dev.faults.arm with ERR_UNSUPPORTED) and the seam that owns the step. A build without dev-failpoints compiles none and refuses every arm. The agent's compiled table (services/nv-stx-agent/src/mgmt/console/faults.rs FAILPOINTS) is tested against this file.",
+  "failpoints": [
+    {
+      "name": "mgt.journal.after_append_before_fsync",
+      "process": "nv-stx-agent",
+      "actions": ["delay", "error", "crash"],
+      "seam": "SEAM-19",
+      "site": "the host journal's batch append: the batch's bytes are written, its fdatasync not yet run; an error is a failed fdatasync (outcome unknown, the journal read-only until a restart)"
+    },
+    {
+      "name": "mgt.journal.after_persist_before_reply",
+      "process": "nv-stx-agent",
+      "actions": ["delay", "error", "crash"],
+      "seam": "SEAM-19",
+      "site": "the host journal's batch append: the batch is durable and committed, the caller not yet answered; an error is the lost reply of a durable write (outcome unknown, the journal read-only until a restart)"
+    }
+  ]
+}

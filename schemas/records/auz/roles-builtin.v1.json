@@ -9,8 +9,25 @@
       "name": "namespace.key-admin",
       "scope_kind": "namespace",
       "system_only": false,
-      "actions": ["mgmt:namespaces.security_profile.update"],
-      "never_combined_with": ["namespace.admin"]
+      "actions": [
+        "mgmt:namespaces.security_profile.update"
+      ],
+      "never_combined_with": [
+        "namespace.admin"
+      ]
+    },
+    {
+      "id": "0000000000000000000000000000010b",
+      "name": "namespace.admin",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "actions": [
+        "nvstx:GetBucketLimits",
+        "nvstx:PutBucketLimits"
+      ],
+      "never_combined_with": [
+        "namespace.key-admin"
+      ]
     }
   ]
 }

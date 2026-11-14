@@ -14,9 +14,10 @@ use std::path::PathBuf;
 
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
-    DispatchRefusal, DispatchRequest, DispatchResponse, MAX_REQUEST_BODY_BYTES,
-    MAX_REQUEST_ENCODED_BYTES, MAX_RESPONSE_ENCODED_BYTES, ScopeKind, ScopeRef, check_request,
-    decode_request, decode_response, is_operation_name, problem_response,
+    AuthorityKind, AuthorityScope, DispatchRefusal, DispatchRequest, DispatchResponse,
+    IdempotencyBinding, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_ENCODED_BYTES,
+    MAX_RESPONSE_ENCODED_BYTES, PrincipalContext, PrincipalKind, ScopeKind, ScopeRef,
+    check_request, decode_request, decode_response, is_operation_name, problem_response,
 };
 use prost::Message as _;
 
@@ -86,6 +87,7 @@ fn update() -> DispatchRequest {
         if_match: Some(7),
         body: br#"{"x":1}"#.to_vec(),
         deadline_unix_ms: 1_800_000_000_000,
+        ..DispatchRequest::default()
     }
 }
 
@@ -97,6 +99,35 @@ fn minimal() -> DispatchRequest {
         if_match: None,
         body: vec![],
         deadline_unix_ms: 1,
+        ..DispatchRequest::default()
+    }
+}
+
+/// The reference's cluster authority, `authority_body()`.
+fn cluster() -> AuthorityScope {
+    AuthorityScope {
+        kind: AuthorityKind::Cluster as i32,
+        id: (0x21u8..=0x30).collect(),
+    }
+}
+
+/// The reference's `principal_body()` with `kind` and `home`.
+fn principal(kind: PrincipalKind, home: Vec<u8>) -> PrincipalContext {
+    PrincipalContext {
+        principal_id: (0xA1u8..=0xB0).collect(),
+        kind: kind as i32,
+        home_tenant_id: home,
+        credential_id: (0xC1u8..=0xD0).collect(),
+        credential_generation: 3,
+        authority: Some(cluster()),
+    }
+}
+
+fn binding() -> IdempotencyBinding {
+    IdempotencyBinding {
+        key_fingerprint: (0xE1u8..=0xE8).collect(),
+        binding_digest: (0x01u8..=0x20).collect(),
+        actor_key_digest: vec![],
     }
 }
 
@@ -114,6 +145,26 @@ fn expected_request(name: &str) -> DispatchRequest {
         },
         "req-chain-8" => DispatchRequest {
             target_chain: vec![tenant(); 8],
+            ..update()
+        },
+        "req-caller" => DispatchRequest {
+            authority: Some(cluster()),
+            principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
+            idempotency: Some(binding()),
+            ..update()
+        },
+        "req-idem-actor-key-digest" => DispatchRequest {
+            authority: Some(cluster()),
+            principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
+            idempotency: Some(IdempotencyBinding {
+                actor_key_digest: (0x31u8..=0x50).collect(),
+                ..binding()
+            }),
+            ..update()
+        },
+        "req-caller-inner-hop" => DispatchRequest {
+            principal: Some(principal(PrincipalKind::ServiceAccount, vec![])),
+            idempotency: Some(binding()),
             ..update()
         },
         other => panic!("no expected request for {other}"),
@@ -134,6 +185,22 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
         | "req-chain-9" => DispatchRefusal::TargetChain,
         "req-deadline-zero" => DispatchRefusal::Deadline,
+        "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
+            DispatchRefusal::Authority
+        }
+        "req-principal-kind-0"
+        | "req-principal-kind-7"
+        | "req-principal-no-authority"
+        | "req-principal-other-cluster"
+        | "req-principal-node"
+        | "req-principal-generation-0"
+        | "req-principal-home-15"
+        | "req-principal-id-zero" => DispatchRefusal::Principal,
+        "req-idem-fingerprint-7"
+        | "req-idem-digest-31"
+        | "req-idem-digest-zero"
+        | "req-idem-actor-key-digest-31"
+        | "req-idem-actor-key-digest-33" => DispatchRefusal::Idempotency,
         "req-op-not-utf8" | "req-truncated" => DispatchRefusal::Malformed,
         other => panic!("no expected refusal for {other}"),
     }
@@ -144,6 +211,7 @@ fn expected_response(name: &str) -> DispatchResponse {
         status: 200,
         body: br#"{"a":1}"#.to_vec(),
         etag_revision: Some(3),
+        audit_ref: vec![],
     };
     match name {
         "resp-200" => base,
@@ -151,6 +219,15 @@ fn expected_response(name: &str) -> DispatchResponse {
             status: 204,
             body: vec![],
             etag_revision: None,
+            audit_ref: vec![],
+        },
+        "resp-audit-ref" => DispatchResponse {
+            audit_ref: (0x30u8..=0x43).collect(),
+            ..base
+        },
+        "resp-audit-ref-128" => DispatchResponse {
+            audit_ref: vec![0x5a; 128],
+            ..base
         },
         "resp-100" => DispatchResponse {
             status: 100,
@@ -174,6 +251,7 @@ fn expected_response_refusal(name: &str) -> DispatchRefusal {
     match name {
         "resp-no-status" | "resp-99" | "resp-600" => DispatchRefusal::Status,
         "resp-truncated" => DispatchRefusal::Malformed,
+        "resp-audit-ref-129" => DispatchRefusal::AuditRef,
         other => panic!("no expected refusal for {other}"),
     }
 }
@@ -183,10 +261,10 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 6);
-    assert_eq!(count("request", false), 17);
-    assert_eq!(count("response", true), 5);
-    assert_eq!(count("response", false), 4);
+    assert_eq!(count("request", true), 9);
+    assert_eq!(count("request", false), 33);
+    assert_eq!(count("response", true), 7);
+    assert_eq!(count("response", false), 5);
     for c in &all {
         match (c.op.as_str(), c.ok) {
             ("request", true) => {
@@ -274,6 +352,7 @@ fn ct_mgt_80_oversize_refused_before_decoding() {
         status: 200,
         body: vec![b'y'; 4 << 20],
         etag_revision: None,
+        audit_ref: vec![],
     };
     assert_eq!(decode_response(&big.encode_to_vec()), Ok(big));
 }
@@ -305,6 +384,7 @@ fn ct_mgt_80_debug_prints_no_body() {
         status: 200,
         body: b"SECRET-LOOKING".to_vec(),
         etag_revision: None,
+        audit_ref: vec![],
     };
     assert!(!format!("{s:?}").contains("SECRET"));
 }
@@ -332,4 +412,143 @@ fn ct_mgt_80_problem_response() {
     // Deny: a code whose effect needs a reconcile reference, and an all-zero request ID, render nothing.
     assert_eq!(problem_response(err::ERR_OUTCOME_UNKNOWN, &id), None);
     assert_eq!(problem_response(err::ERR_MALFORMED_MESSAGE, &[0; 16]), None);
+}
+
+/// An encoded SEAM-18 `AuditRef`: stream `kind` of namespace `(tenant, ns)`, at `position`.
+fn audit_ref(
+    kind: nv_stx_telemetry::audit::proto::StreamKind,
+    tenant: [u8; 16],
+    ns: [u8; 16],
+    position: Option<nv_stx_telemetry::audit::proto::audit_ref::Position>,
+) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, AuditStreamRef, ScopeKind as Tel, TelemetryScope,
+    };
+    AuditRef {
+        stream: Some(AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: Tel::Namespace as i32,
+                node_id: vec![],
+                tenant_id: tenant.to_vec(),
+                namespace_id: ns.to_vec(),
+            }),
+            stream_kind: kind as i32,
+            partition: vec![0, 5],
+        }),
+        event_id: vec![0xae; 16],
+        position,
+    }
+    .encode_to_vec()
+}
+
+/// INV-MGT-12 (nv-stx's and nv-stx3's rulings of 13 November 2026): a namespace route's committed 2xx carries the T1
+/// `AuditRef` of that namespace at an outbox position. DENY: none, another tier, a spool position, another namespace or
+/// tenant, bytes that are no `AuditRef`, or one without its event ID. ALLOW: the namespace's T1 reference; and a non-2xx
+/// answer is not checked.
+#[test]
+fn ct_mgt_80_route_audit_check() {
+    use nv_stx_mgmt_api::dispatch::{AuditRefusal, check_route_audit};
+    use nv_stx_telemetry::audit::proto::{
+        OutboxPosition, SpoolPosition, StreamKind, audit_ref::Position,
+    };
+    let (t, n) = ([0x61; 16], [0x81; 16]);
+    let outbox = || {
+        Some(Position::Outbox(OutboxPosition {
+            partition: 5,
+            commit_order: 9,
+        }))
+    };
+    let answer = |status: u32, a: Vec<u8>| DispatchResponse {
+        status,
+        body: vec![],
+        etag_revision: Some(2),
+        audit_ref: a,
+    };
+    let check = |a: Vec<u8>| check_route_audit(&answer(200, a), &t, &n);
+    assert_eq!(check(audit_ref(StreamKind::T1, t, n, outbox())), Ok(()));
+    assert_eq!(check(vec![]), Err(AuditRefusal::Missing));
+    assert_eq!(
+        check(audit_ref(StreamKind::T2, t, n, outbox())),
+        Err(AuditRefusal::Tier)
+    );
+    let spool = Some(Position::Spool(SpoolPosition {
+        node_id: vec![0x11; 16],
+        boot: 1,
+        seq: 1,
+    }));
+    assert_eq!(
+        check(audit_ref(StreamKind::T1, t, n, spool)),
+        Err(AuditRefusal::Tier)
+    );
+    assert_eq!(
+        check(audit_ref(StreamKind::T1, t, [0x82; 16], outbox())),
+        Err(AuditRefusal::Scope)
+    );
+    assert_eq!(
+        check(audit_ref(StreamKind::T1, [0x62; 16], n, outbox())),
+        Err(AuditRefusal::Scope)
+    );
+    assert_eq!(check(vec![0xff; 12]), Err(AuditRefusal::Malformed));
+    assert_eq!(
+        check(audit_ref(StreamKind::T1, t, n, None)),
+        Err(AuditRefusal::Malformed)
+    );
+    assert_eq!(check(vec![0x5a; 129]), Err(AuditRefusal::Malformed));
+    // a refusal (409) or a 5xx is not a committed success: not checked
+    assert_eq!(check_route_audit(&answer(409, vec![]), &t, &n), Ok(()));
+}
+
+/// The caller fields mirror SEAM-02 both ways: a domain `PrincipalContext` (tenant and system homes, every authority
+/// kind) survives `from_domain` then `to_domain`; a wire value with any field out of rule has no domain value.
+#[test]
+fn ct_mgt_80_caller_fields_mirror_seam02() {
+    use nv_stx_types::generation::CredentialGeneration;
+    use nv_stx_types::id::{ClusterId, ConsoleId, CredentialId, NodeId, PrincipalId, TenantId};
+    use nv_stx_types::principal::{
+        AuthorityScope as A, CredentialRef, PrincipalContext as P, PrincipalHome,
+        PrincipalKind as K,
+    };
+    let id = |b: u8| [b; 16];
+    for (kind, home, authority) in [
+        (
+            K::LocalUser,
+            PrincipalHome::Tenant(TenantId::from_bytes(id(0x61)).unwrap()),
+            A::Cluster(ClusterId::from_bytes(id(0x21)).unwrap()),
+        ),
+        (
+            K::ServiceAccount,
+            PrincipalHome::System,
+            A::Node(NodeId::from_bytes(id(0x31)).unwrap()),
+        ),
+        (
+            K::ExtensionJob,
+            PrincipalHome::System,
+            A::Console(ConsoleId::from_bytes(id(0x41)).unwrap()),
+        ),
+    ] {
+        let p = P {
+            principal: PrincipalId::from_bytes(id(0xa1)).unwrap(),
+            kind,
+            home,
+            credential: CredentialRef {
+                id: CredentialId::from_bytes(id(0xc1)).unwrap(),
+                generation: CredentialGeneration::new(3).unwrap(),
+            },
+            authority,
+        };
+        let w = PrincipalContext::from_domain(&p);
+        assert_eq!(w.to_domain(), Some(p), "{w:?}");
+        assert_eq!(
+            AuthorityScope::from_domain(&authority).to_domain(),
+            Some(authority)
+        );
+    }
+    let mut w = principal(PrincipalKind::LocalUser, tenant().id);
+    w.credential_generation = 0;
+    assert_eq!(w.to_domain(), None);
+    let w = AuthorityScope {
+        kind: AuthorityKind::Unspecified as i32,
+        id: vec![1; 16],
+    };
+    assert_eq!(w.to_domain(), None);
 }

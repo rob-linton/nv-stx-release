@@ -73,6 +73,8 @@ mod folder_security;
 pub(crate) mod holder_hint;
 mod identity_mapping;
 mod legal_hold;
+/// S3.5 slice 3b-i: the lb half of SEAM-16's LineageGuard (INV-EXT-27).
+mod lineage;
 mod list;
 mod list_buckets;
 mod md5x;
@@ -995,7 +997,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 header: &header,
                 args,
             };
-            return match self.delete_objects(b, body).await {
+            // boxed: with the bed features this future measured 16,400 bytes once LbReadPlan gained field 17 (S3.5
+            // slice 3a), over clippy::large_futures' 16 KiB
+            return match Box::pin(self.delete_objects(b, body)).await {
                 Ok(response) => Answer {
                     response,
                     head_only: target.head_only,
@@ -1370,7 +1374,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
-        authz_timer.end("lb.authz", decided.is_ok());
+        // S2.10 c: an allowed decision names the namespace policy generation it was made at
+        authz_timer.end_with(
+            "lb.authz",
+            decided.is_ok(),
+            decided.as_ref().ok().map(|d| {
+                nv_stx_telemetry::explain::SpanAttr::PolicyGeneration(
+                    d.view.policy_generation.get(),
+                )
+            }),
+        );
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
@@ -1726,6 +1739,13 @@ impl<C: MonotonicClock> Pipeline<C> {
                 let key_provider = body_key
                     .as_ref()
                     .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider);
+                // S3.5 slice 3b-i: the caller a derived version's sources are authorized for (the decision's own facts)
+                let caller = lineage::Caller::new(
+                    &ep.binding,
+                    verified.grant,
+                    verified.restriction.as_ref(),
+                    &now,
+                );
                 let r = relay::Relay {
                     p: &p,
                     ev,
@@ -1736,6 +1756,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     close: !keep_alive || last,
                     before_accepted: Some(&before_accepted),
                     resolved: None,
+                    caller: Some(caller),
                 };
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
@@ -1854,6 +1875,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                             bucket,
                             close: !keep_alive || last,
                             key: key_provider,
+                            caller,
                         };
                         match Box::pin(self.redecide(again, body)).await {
                             Ok(a) => Ok(a),
@@ -1939,6 +1961,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             close: a.close,
             before_accepted: None,
             resolved: None,
+            caller: Some(a.caller),
         };
         let relayed = if a.p.op() == S3OperationId::HeadObject {
             self.head(r).await.map(relay::Relayed::Response)
@@ -2027,4 +2050,6 @@ struct Redecide<'r, 'p> {
     close: bool,
     /// A PutObject's body key (the grant pinned to the request), `None` for a GetObject or HeadObject.
     key: Option<&'r dyn nv_stx_s3::sigv4::SigningKeyProvider>,
+    /// (S3.5 slice 3b-i) The request's caller, for a derived version's sources ([`relay::Relay::caller`]).
+    caller: lineage::Caller<'r>,
 }

@@ -1,4 +1,4 @@
-# SEAM-03 §3.6 RoleBinding 0x06 (schema_id 0x0333) and NamespaceRoleBinding 0x43 (0x0334) bodies v1 (S4.7 S1,
+# SEAM-03 §3.6 RoleBinding 0x06 (schema_id 0x0E02) and NamespaceRoleBinding 0x43 (0x0E01) bodies v1 (S4.7 S1,
 # WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 1): golden body fixtures laid from
 # schemas/records/md/role-binding.v1.proto by hand, without a protobuf library, so the Rust codec
 # (crates/nv-stx-metadata/src/records/role_binding.rs) is held to an independent encoder.

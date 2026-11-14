@@ -183,6 +183,9 @@ pub(crate) mod pre_publish;
 pub(crate) mod put_inspect;
 #[cfg(feature = "data-path")]
 pub(crate) mod receipts;
+// measurement-only: the T1 audit reserve's drain profile behind `NV_STX_PROF_RESERVE=1` (off: one relaxed load a site)
+#[cfg(feature = "data-path")]
+pub(crate) mod reserve_prof;
 // WP-D2-03 task 3: multipart.part-ready before a part's commit (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod part_ready;
@@ -200,6 +203,9 @@ pub(crate) mod source;
 // PILOT (XO item 2): one runtime worker kept awake while a PUT is in flight
 #[cfg(feature = "data-path")]
 pub(crate) mod warm;
+// S6.27 (operator decision q116): one malloc_trim(0) after each idle period of the exec server (`idle_trim_after_s`)
+#[cfg(feature = "data-path")]
+pub(crate) mod idle_trim;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
 // session tests (`meta_host/tests.rs`) borrow its GET envelope
 #[cfg(test)]

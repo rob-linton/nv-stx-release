@@ -112,6 +112,7 @@ fn version_sized(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &
         payload_sha256: vec![],
         inline_payload: vec![],
         upload_id: vec![],
+        lineage_ref: vec![],
         provider_attachment: vec![],
     };
     let vk = ObjectVersionKey {

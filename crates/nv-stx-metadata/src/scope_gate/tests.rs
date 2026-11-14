@@ -59,8 +59,19 @@ const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
 const METERING_RECONCILE_ALLOWS: &[(u8, FamilyOp)] =
     &[(0x61, Get), (0x61, Scan), (0x63, Get), (0x63, Scan)];
 /// NamespaceProfileAdmin (KMS 2e, nv-stx5 condition 5): NamespaceSecurityProfile 0xC0 get, range read and put (the put
-/// narrowed to insert-if-absent by `ScopeGate::put`); no delete, nothing else.
-const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[(0xC0, Get), (0xC0, Scan), (0xC0, Put)];
+/// narrowed to insert-if-absent by `ScopeGate::put`); (ii-a2, XO ruling of 13 November 2026) Idempotency 0x0B get and
+/// put (own actor, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and OutboxPartitionHead 0x71 get and put
+/// (compare-and-set), both partition 0 only. No delete, no other range read, nothing else.
+const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+    (0xC0, Get),
+    (0xC0, Scan),
+    (0xC0, Put),
+];
 
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
@@ -720,7 +731,7 @@ const EVERY_PURPOSE: [ScopePurpose; 18] = [
     ScopePurpose::IdentityAdmin,
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
-    ScopePurpose::AuthzPolicyRead,
+    ScopePurpose::ClusterSessionRead,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -741,7 +752,7 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::IdentityAdmin
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
-        | ScopePurpose::AuthzPolicyRead => true,
+        | ScopePurpose::ClusterSessionRead => true,
     }
 }
 
@@ -766,8 +777,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
             same += 1;
         }
     }
-    // harness: both answers occur, so the comparison is not vacuous. 17 since S4.7 S1: AuthzPolicyRead refuses both
-    // (the 0xC0 range read and the unchecked operations), so the two answer alike for it too
+    // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
+    // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
+    // answer alike for it too (nv-stx5's rider 5)
     assert_eq!(same, 17);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
@@ -812,7 +824,7 @@ fn kms2e_namespace_profile_admin_appends_only_its_own_0xc0() {
         g.put::<BucketRecord>(&bucket, &BucketRecord::default(), Some(None)),
         "BucketRecord insert",
     );
-    for family in [0x03, 0x10, 0x11, 0x61, 0x70] {
+    for family in [0x03, 0x0B, 0x10, 0x11, 0x61, 0x70, 0x71] {
         scope_violation(g.scan(family), "range read of another family");
     }
     // DENY: another namespace's 0xC0, read or inserted
@@ -834,3 +846,117 @@ fn kms2e_namespace_profile_admin_appends_only_its_own_0xc0() {
     );
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
+
+/// KMS 2e (ii-a2), XO ruling of 13 November 2026 (SEAM-17 §3.6 "Storage"): the profile scope also reaches the
+/// mutation's own idempotency record and its outbox emit, nothing more. ALLOW: its actor's 0x0B get and insert;
+/// partition 0's head get and compare-and-set (absent or at a revision) and an event insert there. DENY: another
+/// actor's 0x0B, a 0x0B overwrite or delete, a scope with no actor reaching any 0x0B, another partition's head or
+/// events, a plain head put, an event overwrite, an outbox consumer cursor, and another namespace's rows.
+#[test]
+fn kms2e_ii_a2_profile_scope_reaches_its_own_idempotency_record_and_outbox_partition_0_only() {
+    use crate::authority::IdempotencyRecordKey;
+    use crate::records::idempotency::IdempotencyRecord;
+    use nv_stx_types::id::{CommitId, PrincipalId};
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let commit = CommitId::from_bytes([0x77; 16]).unwrap();
+    let s =
+        MetadataScope::for_test_namespace_profile_as(tenant(), ns(2), commit, deadline(), actor);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let idem = |a: u8, sc: &MetadataScope| {
+        IdempotencyRecordKey {
+            actor_id: [a; 16],
+            idem_key: "a1b2c3d401020304".into(),
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let rec = IdempotencyRecord::default();
+    // ALLOW: the own actor's record, read and inserted
+    g.get::<IdempotencyRecord>(&idem(0x5A, &s)).unwrap();
+    g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, Some(None))
+        .unwrap();
+    // DENY: another actor's record; an overwrite (plain or compare-and-set); a delete
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B, &s)),
+        "another actor's 0x0B get",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5B, &s), &rec, Some(None)),
+        "another actor's 0x0B insert",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, None),
+        "0x0B plain put",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, Some(Some(3))),
+        "0x0B compare-and-set overwrite",
+    );
+    scope_violation(
+        g.delete::<IdempotencyRecord>(&idem(0x5A, &s)),
+        "0x0B delete",
+    );
+    // DENY: another namespace's record of the same actor
+    let other_ns =
+        MetadataScope::for_test_namespace_profile_as(tenant(), ns(3), commit, deadline(), actor);
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5A, &other_ns)),
+        "another namespace's 0x0B",
+    );
+    // DENY: a profile scope that names no actor reaches no 0x0B row at all
+    let no_actor = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let g0 = ScopeGate::new(&no_actor).unwrap();
+    scope_violation(
+        g0.get::<IdempotencyRecord>(&idem(0x5A, &s)),
+        "0x0B with no actor",
+    );
+
+    // ALLOW: outbox partition 0, as `emit` writes it
+    let head = |p: u16| OutboxPartitionHeadKey { partition: p }.encode(&s).unwrap();
+    let event = |p: u16| {
+        OutboxEventKey {
+            partition: p,
+            commit_order: 1,
+            event: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    let h = OutboxPartitionHead::default();
+    let ev = OutboxEvent::default();
+    g.get::<OutboxPartitionHead>(&head(0)).unwrap();
+    g.put::<OutboxPartitionHead>(&head(0), &h, Some(None))
+        .unwrap();
+    g.put::<OutboxPartitionHead>(&head(0), &h, Some(Some(4)))
+        .unwrap();
+    g.put::<OutboxEvent>(&event(0), &ev, Some(None)).unwrap();
+    // DENY: a plain head put, an event overwrite, another partition, a read of events, a cursor
+    scope_violation(
+        g.put::<OutboxPartitionHead>(&head(0), &h, None),
+        "plain head put",
+    );
+    scope_violation(
+        g.put::<OutboxEvent>(&event(0), &ev, Some(Some(1))),
+        "event overwrite",
+    );
+    scope_violation(g.get::<OutboxPartitionHead>(&head(1)), "partition 1 head");
+    scope_violation(
+        g.put::<OutboxPartitionHead>(&head(1), &h, Some(None)),
+        "partition 1 head write",
+    );
+    scope_violation(
+        g.put::<OutboxEvent>(&event(7), &ev, Some(None)),
+        "partition 7 event",
+    );
+    scope_violation(g.get::<OutboxEvent>(&event(0)), "an outbox event read");
+    scope_violation(g.delete::<OutboxEvent>(&event(0)), "an outbox event delete");
+    let cur = cursor_key(OTHER, 0).encode(&s).unwrap();
+    scope_violation(g.get::<OutboxConsumer>(&cur), "an outbox consumer cursor");
+    // still: no marker, no unchecked operation
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+}
+
+// (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
+#[path = "tests_cluster_session.rs"]
+mod cluster_session;

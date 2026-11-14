@@ -311,6 +311,48 @@ fn connect(voter: &FeedVoter) -> Result<Tls, &'static str> {
     Ok(StreamOwned::new(conn, tcp))
 }
 
+/// One request session on a verifier member's `verifier.api`, over the feed's own dial ([`FeedVoter`]: the member's
+/// address and the node-bound server check of [`svc_leaf_client_config`]), for a consumer's request-response calls
+/// (WP-D3-17 L1: the agent's `OpenChallenge` and `SubmitEvidence` with its `MK`). Each call carries the next request id
+/// and must be answered under it; the connect and every read and write are bounded by [`CONNECT_TIMEOUT`].
+pub struct VerifierSession {
+    s: Tls,
+    next: u64,
+}
+
+impl core::fmt::Debug for VerifierSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifierSession")
+            .field("next", &self.next)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifierSession {
+    /// A session to `voter`, its handshake complete.
+    ///
+    /// # Errors
+    /// The connect, the TLS setup or the handshake failed (a static reason, never peer bytes).
+    pub fn connect(voter: &FeedVoter) -> Result<VerifierSession, &'static str> {
+        let mut s = connect(voter)?;
+        while s.conn.is_handshaking() {
+            s.conn.complete_io(&mut s.sock).map_err(|_| "handshake")?;
+        }
+        Ok(VerifierSession { s, next: 1 })
+    }
+
+    /// Sends `m` and reads its answer.
+    ///
+    /// # Errors
+    /// A write, read or frame failure, or an answer under another request id.
+    pub fn call(&mut self, m: &Message) -> Result<Message, &'static str> {
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or("request id")?;
+        send(&mut self.s, id, m)?;
+        recv(&mut self.s, id)
+    }
+}
+
 /// One restart-read answer: `voter`'s snapshot bytes, over its own session.
 fn fetch_snapshot(voter: &FeedVoter) -> Result<Vec<u8>, &'static str> {
     let mut s = connect(voter)?;

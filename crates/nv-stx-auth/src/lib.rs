@@ -17,6 +17,7 @@ pub mod assertion;
 pub mod capability;
 /// The action and built-in role catalogues (SEAM-14 §3.9), hand-written until codegen (S4.7 S1, WP-D3-07).
 pub mod catalogue;
+pub mod cluster_session;
 pub mod decision;
 pub mod ed25519;
 pub mod error;

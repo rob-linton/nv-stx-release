@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use nv_stx_extension_api::errors::ExtError;
 
 use super::{UnitControl, UnitTarget, start_in_unit};
-use crate::supervisor::{LiveWorker, WorkerKey, WorkerLauncher};
+use crate::supervisor::{BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher};
 
 /// systemctl, by absolute path (never looked up on `PATH`).
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -256,7 +256,11 @@ impl SystemdLauncher {
 }
 
 impl WorkerLauncher for SystemdLauncher {
-    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+    fn launch(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+    ) -> Result<Box<dyn LiveWorker>, ExtError> {
         let control: Arc<dyn UnitControl> = self.units.clone();
         match start_in_unit(
             control,
@@ -264,6 +268,7 @@ impl WorkerLauncher for SystemdLauncher {
             &self.exe,
             key.digest,
             ACCEPT_DEADLINE,
+            config,
         ) {
             Ok(w) => {
                 if w.refused_peers() > 0 {
@@ -432,9 +437,38 @@ mod tests {
             digest: [0x5a; 32],
         };
         assert!(matches!(
-            launcher.launch(&key),
+            launcher.launch(&key, &BindingConfigOffer::default()),
             Err(ExtError::ProviderUnavailable)
         ));
+        assert!(calls(&dir).is_empty(), "{:?}", calls(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// DENY (S4.23 slice 1b, fail closed): a binding's settings the broker would refuse (here not a JSON object) start
+    /// no unit, even for the right release: systemctl is never run, and the gate answers EXT_PROVIDER_UNAVAILABLE.
+    #[test]
+    fn deny_the_systemd_launcher_starts_nothing_for_unreadable_settings() {
+        let (units, dir) = fake("launcher-config", "exit 0");
+        let exe = dir.join("systemctl.sh");
+        let d =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &std::fs::read(&exe).unwrap());
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(d.as_ref());
+        let launcher = SystemdLauncher::new(units, 1_000_000, exe).unwrap();
+        let key = WorkerKey {
+            binding: [1; 16],
+            generation: 1,
+            digest,
+        };
+        for bad in [&b"[]"[..], b"\xff{", b""] {
+            let config = BindingConfigOffer {
+                settings_json: bad.to_vec(),
+            };
+            assert!(matches!(
+                launcher.launch(&key, &config),
+                Err(ExtError::ProviderUnavailable)
+            ));
+        }
         assert!(calls(&dir).is_empty(), "{:?}", calls(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }

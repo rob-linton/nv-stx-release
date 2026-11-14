@@ -1,14 +1,24 @@
 //! `nv-stx-helper drain-queue --queue /run/nv-stx/helper/queue`: the helper's `UnitControl` verb (SEAM-19 §3.6,
 //! S1.18 slice 2a, nv-stx-59's rulings (1)-(3) and R-D; S2.2 task 5d-b-1, the plan "installation-driven provider
 //! control" decisions 1-2 and amendments A1-A3 of the SEAM-19 co-owners; WP-D3-07 slice 4c, the compiled provider-unit
-//! table).
+//! table; the KMS launch token, slice (a): role units and their per-launch instance token, SEAM-19 §3.6, §3.7,
+//! CT-DEP-54).
 //!
 //! One run:
 //! 1. takes one request and consumes the queue first (`queue.rs`);
 //! 2. parses it ([`HelperRequest`]): the file must be `<request_id>.json`;
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
-//!    result, and no systemctl call. The unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
+//!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
+//!    (`nv-stx-kms.service` only; [`authorize_role`]): `Start` and `Restart` need an `instance_token` (the §3.7
+//!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
+//!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
+//!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
+//!    so a role unit can always be stopped (the co-owners' Stop ruling, Q-c, 13 Nov 2026); every other op is refused.
+//!    A start or restart's `journal_seq` must also name the role's current `active` `RoleActivation` record (its last
+//!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
+//!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
+//!    `activating` record never authorizes a start. Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
 //!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
@@ -32,20 +42,34 @@
 //!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
 //!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment), then
 //!    `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs `systemctl stop <socket>` then
-//!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them);
+//!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them). A
+//!    role unit's `Start` or `Restart` writes the token to [`LAUNCH_DIR`]`/<unit>.env` (root 0600 in a root 0700
+//!    directory, exactly `NVSTX_INSTANCE_TOKEN=<64 hex>`) and the runtime drop-in
+//!    `/run/systemd/system/<unit>.d/`[`TOKEN_DROPIN`] holding only `EnvironmentFile=` of that file (never
+//!    `Environment=`, which `systemctl show` prints to any local user), each through a temporary name, `fsync` and
+//!    rename, then runs `systemctl daemon-reload` and `systemctl start|restart <unit>`; when any of that fails, the
+//!    drop-in and the file are removed and systemd reloaded, so a failed launch leaves no token. `Stop` runs
+//!    `systemctl stop <unit>`, then removes the drop-in and the file and reloads, whatever the stop did (an absent file
+//!    is nothing to remove, so a stop of a unit never started succeeds; a failed stop is reported, never as stopped,
+//!    and the files go all the same). The token is
+//!    on no argv and in no log field, refusal, result or done-ring line;
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
 //! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
-//! `install.rs`. Steps 1-3 and 6 are shared.
+//! `install.rs`. An `activate_generation` of a role (slice (b0)) also needs, at its `journal_seq`, the role's latest
+//! `RoleActivation` record, `activating` with the request's artifact ([`authorize_role_activation`]); its generation is
+//! the one written. `install_unit` (S1.4 (a)) checks the epoch the same way and then writes the unit's preset drop-in
+//! (`preset_dropin.rs`). Steps 1-3 and 6 are shared.
 //!
 //! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
 //! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
-//! journal cannot be read whole (a provider `Stop` excepted, as above).
+//! journal cannot be read whole (a provider `Stop` excepted, as above; a role unit's `Stop` does not read it).
 //!
 //! systemctl is `/usr/bin/systemctl` with a fixed argv, a cleared environment, stdin `/dev/null` and no shell, behind
-//! the [`Systemctl`] port. Nothing in a drop-in comes from the request.
+//! the [`Systemctl`] port. Nothing in a drop-in comes from the request; the one request value the helper writes is a
+//! role launch's token, to its root-only environment file.
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -59,18 +83,23 @@ use nv_stx_config::core_layout::AGENT_HOME;
 use nv_stx_config::devmode::NEVER_ENTERED;
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
-    ActivationTarget, HelperAction, HelperRequest, HelperResult, Outcome, UnitOp,
+    ActivationTarget, HelperAction, HelperRequest, HelperResult, LaunchToken, Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::InstallationState;
+use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
 use nv_stx_config::provider_run::{self, Fold};
+use nv_stx_config::role_activation::{self, ActivationState, RoleFold};
 use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, Frame, JOURNAL_HEADER};
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, ReadOnly, State};
 use nv_stx_journal::tombstone::RECORD_TYPE as TOMBSTONE;
+use nv_stx_package::manifest::{ArtifactKind, ExecutionClass};
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use rustix::fs::{Dir, Mode, OFlags};
+use nv_stx_types::topology::ServiceRole;
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, unlinkat};
 use rustix::io::Errno;
+use std::collections::BTreeMap;
 
 use crate::accounts::{self, AgentIds};
 use crate::exec_start;
@@ -101,6 +130,62 @@ const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
 /// The code of a request bound to an epoch that is no longer the persisted one (InstallRelease, ActivateGeneration).
 pub(crate) const MODE_EPOCH_STALE: &str = "DEP_MODE_EPOCH_STALE";
 
+/// A role unit the helper may start, restart (each with the launch's instance token) or stop (SEAM-19 §3.6, §3.7):
+/// a row of the compiled, closed [`ROLE_UNITS`] set, never a name or path taken from the request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RoleUnit {
+    /// The unit, as the request names it.
+    pub(crate) unit: &'static str,
+    /// The role: `roles/<role>/active` names its admitted release (§3.9).
+    pub(crate) role: &'static str,
+    /// The role's entrypoint below the release's `bin/` (the shipped unit's `ExecStart=`).
+    pub(crate) entrypoint: &'static str,
+    /// The launch environment file's name in [`LAUNCH_DIR`].
+    pub(crate) env_file: &'static str,
+    /// The role, as `RoleActivation` records and an `ActivateGeneration` role target name it.
+    pub(crate) service_role: ServiceRole,
+    /// The artifact kind of the role's releases (`install::activate_role` refuses any other).
+    pub(crate) kind: ArtifactKind,
+    /// The execution class of the role's releases (likewise).
+    pub(crate) class: ExecutionClass,
+    /// The account the shipped unit runs as (its `User=`, SEAM-19 §3.4): `install::activate_role` activates the role
+    /// only on a node whose `/etc/passwd` holds it (the interim role-eligibility signal, see `install::role_eligible`).
+    pub(crate) account: &'static str,
+}
+
+/// The role units a `UnitControl` may name: `nv-stx-kms.service` only (KMS launch token, slice (a)). Adding a role is
+/// a later, reviewed row.
+pub(crate) const ROLE_UNITS: &[RoleUnit] = &[RoleUnit {
+    unit: "nv-stx-kms.service",
+    role: "kms",
+    entrypoint: "nv-stx-kms",
+    env_file: "nv-stx-kms.service.env",
+    service_role: ServiceRole::Kms,
+    kind: ArtifactKind::KmsService,
+    class: ExecutionClass::KmsService,
+    account: "nvstx-kms",
+}];
+
+/// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
+pub(crate) fn role_unit(unit: &str) -> Option<&'static RoleUnit> {
+    ROLE_UNITS.iter().find(|r| r.unit == unit)
+}
+
+/// The row of `role`, if it has one in [`ROLE_UNITS`].
+pub(crate) fn role_row(role: ServiceRole) -> Option<&'static RoleUnit> {
+    ROLE_UNITS.iter().find(|r| r.service_role == role)
+}
+
+/// The root-only (root 0700) directory of the role units' launch environment files, below `/run/nv-stx/helper`; on
+/// tmpfs, so a token never outlives the boot.
+pub(crate) const LAUNCH_DIR: &str = "/run/nv-stx/helper/launch";
+
+/// systemd's runtime unit directory, relative to `/` (tmpfs; only root can write it).
+const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
+
+/// The role unit's runtime drop-in naming its launch environment file.
+pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
+
 /// The fixed systemctl calls, each on a unit of a compiled row; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
@@ -110,10 +195,13 @@ pub(crate) enum Call {
     StopService(&'static InterimProviderUnit),
     /// Restarts the service only if it runs (systemd's `try-restart`): a Start whose service drop-in changed.
     TryRestartService(&'static InterimProviderUnit),
+    StartRole(&'static RoleUnit),
+    RestartRole(&'static RoleUnit),
+    StopRole(&'static RoleUnit),
 }
 
 impl Call {
-    /// The argv, program first.
+    /// The argv, program first: only compiled unit names, never a request value (so never an instance token).
     pub(crate) fn argv(self) -> Vec<&'static str> {
         match self {
             Self::DaemonReload => vec![SYSTEMCTL, "daemon-reload"],
@@ -121,6 +209,9 @@ impl Call {
             Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
             Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
             Self::TryRestartService(u) => vec![SYSTEMCTL, "try-restart", u.service],
+            Self::StartRole(u) => vec![SYSTEMCTL, "start", u.unit],
+            Self::RestartRole(u) => vec![SYSTEMCTL, "restart", u.unit],
+            Self::StopRole(u) => vec![SYSTEMCTL, "stop", u.unit],
         }
     }
 }
@@ -138,6 +229,9 @@ pub(crate) trait JournalSource {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal>;
     /// The `0x8032` records, decoded.
     fn installations(&mut self) -> Result<Fold, Refusal>;
+    /// The `RoleActivation` records, folded per role and keyed by the role's code; a record that does not decode or a
+    /// generation that goes back refuses them all (fail closed).
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal>;
 }
 
 /// The real systemctl.
@@ -186,6 +280,10 @@ impl JournalSource for JournalReader<'_> {
 
     fn installations(&mut self) -> Result<Fold, Refusal> {
         self.journal()?.installations()
+    }
+
+    fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        self.journal()?.role_activations()
     }
 }
 
@@ -252,6 +350,23 @@ impl HostJournal {
                 f.payload_version,
                 f.payload.as_slice(),
             )
+        }))
+        .map_err(|e| {
+            Refusal::refused(format!(
+                "{}: {e} (newer than this reader supports, or damage)",
+                self.dir_shown
+            ))
+        })
+    }
+
+    /// The `RoleActivation` records, folded per role (`nv_stx_config::role_activation::fold`); a frame that does not
+    /// decode, or a generation that goes back, refuses them all.
+    pub(crate) fn role_activations(&self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
+        role_activation::fold(self.frames.iter().map(|f| role_activation::Frame {
+            seq: f.seq,
+            record_type: f.record_type,
+            payload_version: f.payload_version,
+            payload: f.payload.as_slice(),
         }))
         .map_err(|e| {
             Refusal::refused(format!(
@@ -476,28 +591,39 @@ impl Host {
     }
 }
 
+/// One account file `rel` beneath `root` (root-owned, not group- or other-writable, bounded, UTF-8).
+fn account_file(root: &OwnedFd, root_uid: u32, rel: &str) -> Result<String, Refusal> {
+    let fd = fsview::open_file(root, rel).map_err(|e| errno(rel, e))?;
+    let m = fsview::meta(&fd).map_err(|e| errno(rel, e))?;
+    if m.kind != Kind::Regular
+        || m.uid != root_uid
+        || m.group_writable()
+        || m.other_writable()
+        || m.size > MAX_ACCOUNT_FILE_BYTES
+    {
+        return Err(Refusal::refused(format!("/{rel} is not trusted")));
+    }
+    let b = fsview::read_bounded(fd, MAX_ACCOUNT_FILE_BYTES).map_err(|e| errno(rel, e))?;
+    String::from_utf8(b).map_err(|_| Refusal::refused(format!("/{rel} is not UTF-8")))
+}
+
+/// `/etc/passwd` beneath `root`, parsed (root-owned, not group- or other-writable).
+pub(crate) fn passwd_entries(
+    root: &OwnedFd,
+    root_uid: u32,
+) -> Result<Vec<accounts::PasswdEntry>, Refusal> {
+    accounts::parse_passwd(&account_file(root, root_uid, "etc/passwd")?)
+        .map_err(|e| Refusal::refused(e.rule))
+}
+
 /// `/etc/passwd` and `/etc/group`, parsed (root-owned, not group- or other-writable).
 fn account_files(
     root: &OwnedFd,
     root_uid: u32,
 ) -> Result<(Vec<accounts::PasswdEntry>, Vec<accounts::GroupEntry>), Refusal> {
-    let read = |rel: &str| -> Result<String, Refusal> {
-        let fd = fsview::open_file(root, rel).map_err(|e| errno(rel, e))?;
-        let m = fsview::meta(&fd).map_err(|e| errno(rel, e))?;
-        if m.kind != Kind::Regular
-            || m.uid != root_uid
-            || m.group_writable()
-            || m.other_writable()
-            || m.size > MAX_ACCOUNT_FILE_BYTES
-        {
-            return Err(Refusal::refused(format!("/{rel} is not trusted")));
-        }
-        let b = fsview::read_bounded(fd, MAX_ACCOUNT_FILE_BYTES).map_err(|e| errno(rel, e))?;
-        String::from_utf8(b).map_err(|_| Refusal::refused(format!("/{rel} is not UTF-8")))
-    };
-    let passwd =
-        accounts::parse_passwd(&read("etc/passwd")?).map_err(|e| Refusal::refused(e.rule))?;
-    let group = accounts::parse_group(&read("etc/group")?).map_err(|e| Refusal::refused(e.rule))?;
+    let passwd = passwd_entries(root, root_uid)?;
+    let group = accounts::parse_group(&account_file(root, root_uid, "etc/group")?)
+        .map_err(|e| Refusal::refused(e.rule))?;
     Ok((passwd, group))
 }
 
@@ -556,6 +682,16 @@ pub(crate) enum Plan {
         group: &'static str,
     },
     Stop(&'static InterimProviderUnit),
+    /// Start or restart a role unit with the launch's instance token in its environment.
+    RoleLaunch {
+        unit: &'static RoleUnit,
+        restart: bool,
+        /// The role's admitted release, equal to `expected_release`.
+        release: ArtifactDigest,
+        token: LaunchToken,
+    },
+    /// Stop a role unit and remove its instance token.
+    RoleStop(&'static RoleUnit),
 }
 
 /// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
@@ -620,8 +756,12 @@ pub(crate) fn authorize(
             "the request is not a unit_control request",
         ));
     };
+    // a role unit of the compiled set has its own rule (module doc, step 4)
+    if let Some(role) = role_unit(unit.as_str()) {
+        return authorize_role(h, agent, req, role, journal);
+    }
     // SEAM-19 INV-DEP-34: only nv-stx-provider@<hostable instance>.socket, closed charset, and only the socket of a
-    // compiled provider-unit row; no other unit
+    // compiled provider-unit row (or a role unit of the compiled set, above); no other unit
     let (Some(instance), Some(row)) = (
         provider_run::provider_socket_instance(unit.as_str()),
         interim_provider_unit(unit.as_str()),
@@ -813,6 +953,196 @@ fn authorize_unrecorded(
     })
 }
 
+/// The authority of a role-unit `UnitControl` (module doc, step 4; SEAM-19 §3.6, §3.7): the unit a row of
+/// [`ROLE_UNITS`]; `Start` or `Restart` with an instance token, `expected_release` equal to the role's admitted release
+/// (`roles/<role>/active`, §3.9) and the persisted epoch; `Stop` with no token and nothing else: it reads no journal and
+/// checks neither the epoch nor `expected_release`, so a role unit can always be stopped (the co-owners' Stop
+/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. A start or restart's
+/// `journal_seq` must name the role's current `active` `RoleActivation` record ([`current_activation`]).
+pub(crate) fn authorize_role(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    row: &'static RoleUnit,
+    journal: &mut dyn JournalSource,
+) -> Result<Plan, Refusal> {
+    let HelperAction::UnitControl {
+        op,
+        expected_release,
+        instance_token,
+        ..
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
+    let restart = match op {
+        UnitOp::Start => false,
+        UnitOp::Restart => true,
+        UnitOp::Stop => {
+            // a token is carried only by a role unit's start or restart (SEAM-19 §3.6)
+            if instance_token.is_some() {
+                return Err(Refusal::refused(format!(
+                    "an instance_token is accepted only with start or restart of {}, not stop",
+                    row.unit
+                )));
+            }
+            // a role unit can always be stopped (the co-owners' ruling Q-c, 13 November 2026): Stop reads no journal
+            // and checks neither the epoch nor expected_release; the compiled row above is its whole rule
+            return Ok(Plan::RoleStop(row));
+        }
+        other => {
+            return Err(Refusal::refused(format!(
+                "op {} is not start, restart or stop of role unit {}",
+                other.as_str(),
+                row.unit
+            )));
+        }
+    };
+    // every start or restart of a role unit carries a fresh per-launch token (SEAM-19 §3.7)
+    let Some(token) = instance_token else {
+        return Err(Refusal::refused(format!(
+            "{} of role unit {} needs an instance_token (SEAM-19 §3.7)",
+            op.as_str(),
+            row.unit
+        )));
+    };
+    let release = release::admitted_role_release(
+        &ReleaseRoot {
+            root: &h.root,
+            root_path: &h.root_path,
+            state: &CARD_STATE,
+            owner_uid: h.root_uid,
+        },
+        (row.role, row.entrypoint),
+    )
+    .map_err(|e| Refusal::refused(format!("role {} has no admitted release: {e}", row.role)))?;
+    if release != *expected_release {
+        return Err(Refusal::refused(format!(
+            "expected_release is not the admitted release {release} of role {}",
+            row.role
+        )));
+    }
+    // a stale expected_development_epoch is refused (§3.6 helper rules)
+    persisted_epoch(req, journal)?;
+    current_activation(h, agent, req, row, &release, journal)?;
+    Ok(Plan::RoleLaunch {
+        unit: row,
+        restart,
+        release,
+        token: token.clone(),
+    })
+}
+
+/// The request's `expected_development_epoch` must be the persisted one (§3.6 helper rules); an unreadable journal
+/// is the source's own refusal (fail closed).
+fn persisted_epoch(req: &HelperRequest, journal: &mut dyn JournalSource) -> Result<(), Refusal> {
+    let persisted = journal.persisted()?;
+    if persisted != req.expected_development_epoch {
+        return Err(Refusal::refused(format!(
+            "expected_development_epoch {} is not the persisted epoch {}",
+            req.expected_development_epoch.get(),
+            persisted.get()
+        )));
+    }
+    Ok(())
+}
+
+/// The co-owners' Q-a and ruling 2 (C3): a role start's or restart's `journal_seq` must name the role's current
+/// `active` `RoleActivation` record (its last `active` record, read by the helper itself), whose artifact must be the
+/// admitted release `roles/<role>/active` names and whose generation must be `roles/<role>/generation`. An
+/// `activating` or `failed` record, a superseded `active` record and a link or generation the record does not match
+/// (a partial switch included) are refused: a start never passes on `activating`.
+fn current_activation(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    row: &RoleUnit,
+    release: &ArtifactDigest,
+    journal: &mut dyn JournalSource,
+) -> Result<(), Refusal> {
+    let seq = req.journal_seq;
+    let role = row.role;
+    let folds = journal.role_activations()?;
+    let Some(active) = folds
+        .get(&row.service_role.code())
+        .and_then(|f| f.last_active.as_ref())
+    else {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} names no active RoleActivation record: role {role} was never activated"
+        )));
+    };
+    if active.seq != seq {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} is not role {role}'s current active RoleActivation record (seq {})",
+            active.seq
+        )));
+    }
+    if active.record.artifact != *release {
+        return Err(Refusal::refused(format!(
+            "the active RoleActivation record at seq {seq} is not the release roles/{role}/active names"
+        )));
+    }
+    let owners = Owners {
+        root_uid: h.root_uid,
+        root_gid: h.root_gid,
+        agent_uid: agent.uid,
+    };
+    let on_disk = install::role_generation(&h.root, &owners, role)?;
+    let want = active.record.generation.get();
+    if on_disk != Some(want) {
+        return Err(Refusal::refused(format!(
+            "roles/{role}/generation is {}, not generation {want} of the active RoleActivation record at seq {seq}",
+            on_disk.map_or_else(|| "absent".to_owned(), |g| g.to_string())
+        )));
+    }
+    Ok(())
+}
+
+/// The authority of `ActivateGeneration` for a role (the co-owners' Q2 lift; ruling 2): an activated role with a
+/// compiled row, and at the request's `journal_seq` the role's latest `RoleActivation` record, `activating`, with the
+/// request's `artifact`. Returns the row and the record's generation, which `install::activate_role` writes.
+fn authorize_role_activation(
+    req: &HelperRequest,
+    role: ServiceRole,
+    artifact: &ArtifactDigest,
+    journal: &mut dyn JournalSource,
+) -> Result<(&'static RoleUnit, u64), Refusal> {
+    // the co-owners' Q2 lift: kms only (the parser already refused every other role; checked again here)
+    let row = role_row(role)
+        .filter(|_| role_activation::activated(role))
+        .ok_or_else(|| {
+            Refusal::refused(format!("role {role:?} is reserved: only kms is activated"))
+        })?;
+    let seq = req.journal_seq;
+    let folds = journal.role_activations()?;
+    let Some(last) = folds.get(&role.code()).map(|f| &f.last) else {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} names no RoleActivation record of role {}",
+            row.role
+        )));
+    };
+    if last.seq != seq {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} is not role {}'s latest RoleActivation record (seq {})",
+            row.role, last.seq
+        )));
+    }
+    if last.record.state != ActivationState::Activating {
+        return Err(Refusal::refused(format!(
+            "the RoleActivation record at journal_seq {seq} is {}, not activating",
+            last.record.state.name()
+        )));
+    }
+    if last.record.artifact != *artifact {
+        return Err(Refusal::refused(format!(
+            "artifact is not the release of the activating RoleActivation record at journal_seq {seq}"
+        )));
+    }
+    Ok((row, last.record.generation.get()))
+}
+
 /// `release` as 64 lowercase hex, the form the providers parse and the release directory's name.
 fn release_hex(release: &ArtifactDigest) -> String {
     release
@@ -886,10 +1216,20 @@ fn unit_dir(h: &Host) -> Result<OwnedFd, Refusal> {
     dir.ok_or_else(|| Refusal::refused("the unit directory path is empty"))
 }
 
-/// Writes `<unit>.d/50-nv-stx.conf` beside the units: every component of the unit directory ([`unit_dir`]) and the
-/// `.d/` directory must be root-owned and not group- or other-writable; the file is root 0644, written through a
-/// temporary name and renamed.
+/// Writes `<unit>.d/50-nv-stx.conf` beside the units ([`write_dropin_named`]).
 fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
+    write_dropin_named(h, unit, DROPIN, text)
+}
+
+/// Writes `<unit>.d/<file>` beside the units: every component of the unit directory ([`unit_dir`]) and the `.d/`
+/// directory must be root-owned and not group- or other-writable; the file is root 0644, written through a temporary
+/// name, `fsync`ed, renamed, and the directory `fsync`ed. `unit` and `file` are compiled names, never request text.
+pub(crate) fn write_dropin_named(
+    h: &Host,
+    unit: &str,
+    file: &str,
+    text: &str,
+) -> Result<(), Refusal> {
     let trusted = |fd: &OwnedFd, what: &str| trusted_dir(h, fd, what);
     let units = unit_dir(h)?;
     let d = format!("{unit}.d");
@@ -899,7 +1239,7 @@ fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
     }
     let dir = fsview::open_dir(&units, &d).map_err(|e| errno(&d, e))?;
     trusted(&dir, &d)?;
-    queue::write_atomic(&dir, DROPIN, text.as_bytes(), 0o644, None)
+    queue::write_atomic(&dir, file, text.as_bytes(), 0o644, None)
 }
 
 /// Reads the current `<unit>.d/50-nv-stx.conf`, or `None` when there is none yet.
@@ -919,7 +1259,144 @@ fn read_dropin(h: &Host, unit: &str) -> Result<Option<Vec<u8>>, Refusal> {
     Ok(Some(bytes))
 }
 
-fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
+/// [`LAUNCH_DIR`], opened beneath `/run/nv-stx/helper` (root-owned, not group- or other-writable) and created when
+/// missing; it must be a root-owned directory of mode exactly 0700. A symlink or non-directory in its place is
+/// refused, never followed.
+fn launch_dir(h: &Host) -> Result<OwnedFd, Refusal> {
+    let helper = fsview::open_dir(&h.root, HELPER_REL).map_err(|e| errno(HELPER_REL, e))?;
+    trusted_dir(h, &helper, "/run/nv-stx/helper")?;
+    let name = LAUNCH_DIR.rsplit('/').next().unwrap_or(LAUNCH_DIR);
+    let created = match rustix::fs::mkdirat(&helper, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(errno(LAUNCH_DIR, e)),
+    };
+    let fd = match fsview::open_dir(&helper, name) {
+        Ok(fd) => fd,
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            return Err(Refusal::refused(format!(
+                "{LAUNCH_DIR} is not a root-only directory"
+            )));
+        }
+        Err(e) => return Err(errno(LAUNCH_DIR, e)),
+    };
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| errno(LAUNCH_DIR, e))?;
+    }
+    let m = fsview::meta(&fd).map_err(|e| errno(LAUNCH_DIR, e))?;
+    if m.kind != Kind::Directory || m.uid != h.root_uid || m.perm != 0o700 {
+        return Err(Refusal::refused(format!(
+            "{LAUNCH_DIR} is not a root-owned 0700 directory (uid {}, mode {:o})",
+            m.uid, m.perm
+        )));
+    }
+    Ok(fd)
+}
+
+/// `<unit>.d/` in systemd's runtime unit directory, created when missing: every component of
+/// [`RUNTIME_UNIT_DIR_REL`] must exist (systemd made it) and, like `<unit>.d/`, be root-owned and not group- or
+/// other-writable; a symlink is refused, never followed.
+fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
+    let mut dir: Option<OwnedFd> = None;
+    for (path, name) in fsview::prefixes(RUNTIME_UNIT_DIR_REL).zip(RUNTIME_UNIT_DIR_REL.split('/'))
+    {
+        let parent = dir.as_ref().unwrap_or(&h.root);
+        let fd = match fsview::open_dir(parent, name) {
+            Ok(fd) => fd,
+            Err(Errno::NOTDIR | Errno::LOOP) => {
+                return Err(Refusal::refused(format!(
+                    "/{path} is not a root-owned, non-writable directory"
+                )));
+            }
+            Err(e) => return Err(errno(path, e)),
+        };
+        trusted_dir(h, &fd, path)?;
+        dir = Some(fd);
+    }
+    let units = dir.ok_or_else(|| Refusal::refused("the runtime unit directory path is empty"))?;
+    let d = format!("{unit}.d");
+    match rustix::fs::mkdirat(&units, d.as_str(), Mode::from_raw_mode(0o755)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(errno(&d, e)),
+    }
+    let fd = match fsview::open_dir(&units, &d) {
+        Ok(fd) => fd,
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            return Err(Refusal::refused(format!(
+                "{d} is not a root-owned, non-writable directory"
+            )));
+        }
+        Err(e) => return Err(errno(&d, e)),
+    };
+    trusted_dir(h, &fd, &d)?;
+    Ok(fd)
+}
+
+/// The role unit's runtime drop-in: only `EnvironmentFile=` naming its launch environment file, so the token is in
+/// no unit property (`systemctl show -p Environment` is readable by every local user; an `EnvironmentFile=`'s
+/// contents are not) and in no file but the root 0600 one.
+pub(crate) fn token_dropin(unit: &RoleUnit) -> String {
+    format!(
+        "[Service]\nEnvironmentFile={LAUNCH_DIR}/{}\n",
+        unit.env_file
+    )
+}
+
+/// Places the launch's token: [`LAUNCH_DIR`]`/<env_file>` (root 0600, exactly `NVSTX_INSTANCE_TOKEN=<64 hex>`), then
+/// the runtime drop-in [`token_dropin`] (root 0644), each through a temporary name, `fsync` and rename. A failed
+/// write leaves no temporary file holding the token.
+fn place_token(h: &Host, unit: &RoleUnit, token: &LaunchToken) -> Result<(), Refusal> {
+    let launch = launch_dir(h)?;
+    let line = format!("{INSTANCE_TOKEN_ENV}={}\n", token.env_value());
+    if let Err(e) = queue::write_atomic(&launch, unit.env_file, line.as_bytes(), 0o600, None) {
+        let _ = unlinkat(
+            &launch,
+            format!(".{}.tmp", unit.env_file).as_str(),
+            AtFlags::empty(),
+        );
+        return Err(e);
+    }
+    let dir = runtime_dropin_dir(h, unit.unit)?;
+    queue::write_atomic(
+        &dir,
+        TOKEN_DROPIN,
+        token_dropin(unit).as_bytes(),
+        0o644,
+        None,
+    )
+}
+
+/// Unlinks `name` and its temporary name beneath `rel` (a missing directory or file is nothing to remove), then
+/// `fsync`s the directory.
+fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
+    let dir = match fsview::open_dir(&h.root, rel) {
+        Ok(d) => d,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(errno(rel, e)),
+    };
+    for n in [name.to_owned(), format!(".{name}.tmp")] {
+        match unlinkat(&dir, n.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(errno(&format!("{rel}/{n}"), e)),
+        }
+    }
+    rustix::fs::fsync(&dir).map_err(|e| errno(rel, e))
+}
+
+/// Removes the role unit's token: its runtime drop-in, then its launch environment file, then `systemctl
+/// daemon-reload`, each tried whatever the one before did; the first failure is returned.
+fn remove_token(h: &Host, unit: &RoleUnit, sys: &mut dyn Systemctl) -> Result<(), Refusal> {
+    let dropin = unlink_beneath(
+        h,
+        &format!("{RUNTIME_UNIT_DIR_REL}/{}.d", unit.unit),
+        TOKEN_DROPIN,
+    );
+    let file = unlink_beneath(h, LAUNCH_DIR.trim_start_matches('/'), unit.env_file);
+    let reload = ran(sys.run(Call::DaemonReload), Call::DaemonReload);
+    dropin.and(file).and(reload)
+}
+
+pub(crate) fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
     match s? {
         ChildStatus::Exited(0) => Ok(()),
         other => Err(Refusal::transient(format!(
@@ -973,6 +1450,48 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             ran(sys.run(Call::StopService(unit)), Call::StopService(unit))?;
             Ok(format!("{} and {} stopped", unit.socket, unit.service))
         }
+        Plan::RoleLaunch {
+            unit,
+            restart,
+            release,
+            token,
+        } => {
+            // the token reaches the launch only through the root 0600 file the runtime drop-in names (SEAM-19 §3.7);
+            // the argv is fixed, and no log field, refusal, result or done-ring line carries it. The start runs only
+            // after both files are durably in place and systemd reloaded the drop-in
+            let call = if *restart {
+                Call::RestartRole(unit)
+            } else {
+                Call::StartRole(unit)
+            };
+            let launched = place_token(h, unit, token)
+                .and_then(|()| ran(sys.run(Call::DaemonReload), Call::DaemonReload))
+                .and_then(|()| ran(sys.run(call), call));
+            if let Err(e) = launched {
+                // a launch that failed leaves no token behind
+                if let Err(c) = remove_token(h, unit, sys) {
+                    tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = unit.unit,
+                        f.detail = %c.detail, "drain-queue: the failed launch's instance token could not be removed");
+                }
+                return Err(e);
+            }
+            Ok(format!(
+                "{} {} for release {release}; the launch's instance token is in its environment",
+                unit.unit,
+                if *restart { "restarted" } else { "started" }
+            ))
+        }
+        Plan::RoleStop(unit) => {
+            // the token goes whatever the stop did: a unit that did not stop keeps the token it was launched with, and
+            // systemd cannot launch it again with one
+            let stopped = ran(sys.run(Call::StopRole(unit)), Call::StopRole(unit));
+            let removed = remove_token(h, unit, sys);
+            stopped.and(removed)?;
+            Ok(format!(
+                "{} stopped; its instance token is removed",
+                unit.unit
+            ))
+        }
     }
 }
 
@@ -1022,6 +1541,17 @@ fn act(
         } => epoch_current(req, journal).and_then(|()| {
             install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
         }),
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(role),
+            artifact,
+            generation,
+        } => epoch_current(req, journal)
+            .and_then(|()| authorize_role_activation(req, *role, artifact, journal))
+            .and_then(|(row, next)| {
+                install::activate_role(&h.root, &owners, row, artifact, *generation, next, ports)
+            }),
+        HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
+            .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
     }
 }
 
@@ -1084,6 +1614,11 @@ pub(crate) fn drain_queue_with(
 pub(crate) fn run_system() -> u8 {
     let result = Host::system()
         .and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalReader::new(&h)));
+    report(&result)
+}
+
+/// Logs a run's outcome (one event) and maps it to the exit status.
+pub(crate) fn report(result: &Result<Done, Refusal>) -> u8 {
     match result {
         Ok(d) => {
             tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.done = ?d,
@@ -1106,3 +1641,8 @@ mod tests;
 #[cfg(test)]
 #[path = "unit_control_unrecorded_tests.rs"]
 mod unrecorded_tests;
+
+/// The role-unit `UnitControl` and its per-launch instance token (KMS launch token, slice (a); CT-DEP-54).
+#[cfg(test)]
+#[path = "unit_control_role_tests.rs"]
+mod role_tests;

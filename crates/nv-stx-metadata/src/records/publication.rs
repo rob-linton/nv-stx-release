@@ -225,7 +225,8 @@ pub struct Representation {
 
 /// `0x0302`, family `0x11`. Fields 1-19 are the immutable core section; 20 is reserved for the core
 /// `published_under` and refused until defined; 21 is the optional core `payload_sha256` (R19, 0.24); 22 the inline
-/// payload (B4); 23 the optional upload link (q87 MP2); 64 is the optional provider attachment (R5, 0.20).
+/// payload (B4); 23 the optional upload link (q87 MP2); 24 the optional lineage link of a derived output (S3.5 slice 2);
+/// 64 is the optional provider attachment (R5, 0.20).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ObjectVersion {
     #[prost(bytes = "vec", tag = "1")]
@@ -282,6 +283,11 @@ pub struct ObjectVersion {
     /// [`ObjectVersion::upload_link`].
     #[prost(bytes = "vec", tag = "23")]
     pub upload_id: Vec<u8>,
+    /// S3.5 slice 2 (SEAM-16 §3.17): empty = absent (an ordinary version); otherwise the 16-byte `DerivedArtifactId`
+    /// (SEAM-02 kind 0x0047) of this derived output's DerivedArtifact `0x17` lineage row, only on kind OBJECT. The value
+    /// header requires `md.lineage` exactly when it is present (INV-MD-39). Read it through [`ObjectVersion::lineage`].
+    #[prost(bytes = "vec", tag = "24")]
+    pub lineage_ref: Vec<u8>,
     /// Empty = absent (no versioning/lock provider bound); otherwise the DM-CBE of one `ProviderAttachment`, whose
     /// provider bytes MD never interprets (R5).
     #[prost(bytes = "vec", tag = "64")]
@@ -514,8 +520,69 @@ impl Body for ObjectVersion {
                 return Err(bad("upload_id without manifest_root"));
             }
         }
+        // SEAM-03 INV-MD-38: S3.5 slice 2, the lineage link is absent or one non-zero id, and only an object has one
+        if !self.lineage_ref.is_empty() {
+            id(
+                &self.lineage_ref,
+                "lineage_ref is not a 16-byte non-zero id",
+            )?;
+            if kind != EntryKind::Object {
+                return Err(bad("lineage_ref on a delete marker"));
+            }
+        }
         Ok(())
     }
+}
+
+/// ObjectVersion's `lineage_ref` field number (S3.5 slice 2).
+const LINEAGE_REF_FIELD: u64 = 24;
+
+/// Whether the encoded ObjectVersion `body` carries field 24 `lineage_ref`, found by walking its top-level fields
+/// without decoding them (an inline payload is skipped by its length, never copied). For the value-header rule
+/// (`binding_settings::check_lineage_caps`) on every store write and read, before or without a typed decode.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for bytes that are not a sequence of protobuf fields.
+pub fn lineage_field_present(body: &[u8]) -> Result<bool, MdCodecError> {
+    fn varint(b: &[u8], at: &mut usize) -> Result<u64, MdCodecError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *b.get(*at).ok_or_else(|| bad("body does not decode"))?;
+            *at = at.saturating_add(1);
+            v |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(bad("body does not decode"))
+    }
+    let mut at = 0usize;
+    let mut found = false;
+    while at < body.len() {
+        let key = varint(body, &mut at)?;
+        let skip = match key & 7 {
+            0 => {
+                varint(body, &mut at)?;
+                0
+            }
+            1 => 8,
+            2 => {
+                let n = usize::try_from(varint(body, &mut at)?)
+                    .map_err(|_| bad("body does not decode"))?;
+                if key >> 3 == LINEAGE_REF_FIELD && n > 0 {
+                    found = true;
+                }
+                n
+            }
+            5 => 4,
+            _ => return Err(bad("body does not decode")),
+        };
+        at = at
+            .checked_add(skip)
+            .filter(|end| *end <= body.len())
+            .ok_or_else(|| bad("body does not decode"))?;
+    }
+    Ok(found)
 }
 
 impl ObjectVersion {
@@ -535,6 +602,24 @@ impl ObjectVersion {
     /// of absence; a body that never passed [`decode_body`] with another length is `None` too).
     pub fn upload_link(&self) -> Option<[u8; 16]> {
         <[u8; 16]>::try_from(self.upload_id.as_slice()).ok()
+    }
+
+    /// S3.5 slice 2: the `DerivedArtifactId` of this derived output's lineage row (field 24), or `None` for an ordinary
+    /// version (never 16 zero bytes in place of absence; any other length, from a body never checked, is `None` too).
+    pub fn lineage(&self) -> Option<nv_stx_types::id::DerivedArtifactId> {
+        <[u8; 16]>::try_from(self.lineage_ref.as_slice())
+            .ok()
+            .and_then(|b| nv_stx_types::id::DerivedArtifactId::from_bytes(b).ok())
+    }
+
+    /// The SEAM-02 §3.12 capability codes this version's value header must name (INV-MD-39): `md.lineage` exactly when
+    /// field 24 is present, none otherwise (an ordinary version's header is unchanged).
+    pub fn required_caps(&self) -> Vec<u16> {
+        if self.lineage_ref.is_empty() {
+            Vec::new()
+        } else {
+            vec![super::binding_settings::LINEAGE_CAP]
+        }
     }
 }
 

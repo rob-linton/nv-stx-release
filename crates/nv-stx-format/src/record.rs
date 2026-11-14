@@ -30,6 +30,11 @@ pub const ENCRYPTION_NONE: u16 = 0x0201;
 pub const REQ_ENCRYPTED: u32 = 1 << 0;
 pub const REQ_COMPRESSED: u32 = 1 << 1;
 pub const REQ_EC_FRAGMENT: u32 = 1 << 2;
+/// q79 C10 (XO must-fix, 14 November 2026): the record belongs to a chained body, a `CHUNK_LINK` link record or the
+/// version 6 `OBJECT_META` carrier ending the chain. A reader that does not know the bit (every build before C10, and
+/// any build without `object-meta`) refuses the record as an unknown required feature bit, so a rollback neither
+/// replays nor serves part of a chained body.
+pub const REQ_CHAINED: u32 = 1 << 3;
 pub const REQ_CONFIDENTIAL_PROFILE: u32 = 1 << 31;
 pub const OPT_DEDUP_ELIGIBLE: u32 = 1 << 0;
 
@@ -435,8 +440,24 @@ fn validate(
         }
         return Err(FormatError::ProfileUnsupported("CONFIDENTIAL_PROFILE"));
     }
-    if req & !(REQ_ENCRYPTED | REQ_COMPRESSED | REQ_EC_FRAGMENT) != 0 {
+    // q79 C10: REQ_CHAINED is known only with `object-meta`, the feature that reads the chained TLVs
+    let known = REQ_ENCRYPTED
+        | REQ_COMPRESSED
+        | REQ_EC_FRAGMENT
+        | if cfg!(feature = "object-meta") {
+            REQ_CHAINED
+        } else {
+            0
+        };
+    if req & !known != 0 {
         return Err(FormatError::Unsupported("unknown required feature bit"));
+    }
+    // SEAM-04 INV-PF-25: the CHAINED bit and the record's TLVs agree, or the record is refused (q79 C10)
+    #[cfg(feature = "object-meta")]
+    if (req & REQ_CHAINED != 0) != crate::object_meta::chained_tlvs(&h.tlvs) {
+        return Err(FormatError::Unsupported(
+            "CHAINED bit disagrees with the record's TLVs",
+        ));
     }
     if req & REQ_EC_FRAGMENT != 0 {
         return Err(FormatError::Unsupported(

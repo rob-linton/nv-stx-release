@@ -1,5 +1,6 @@
-//! The card's `dev.faults.arm` over `nvcc/1` (WP-D1-11; per SEAM-17 §3.18.4 and §3.18.6): validate one named
-//! failpoint and, in a `dev-failpoints` build only, arm it in the in-memory [`FaultRegistry`].
+//! The card's `dev.faults.arm` and `dev.faults.disarm` over `nvcc/1` (WP-D1-11, S2.13 WP-D1-13; per SEAM-17 §3.18.4
+//! and §3.18.6): validate one named failpoint and, in a `dev-failpoints` build only, arm it in the in-memory
+//! [`FaultRegistry`], which the failpoint sites consult ([`FaultRegistry::fire`]); disarm it again.
 //!
 //! The §3.12 checks have already passed ([`super::delegation::SessionAuth::authorize`]): `channel.dev` on a `pdk`
 //! binding, group `dev` delegated (the card has no finer `faults` permission than that group), the development binding
@@ -17,26 +18,50 @@
 //! 5. arming. A build without `dev-failpoints` (production and default) answers `ERR_UNSUPPORTED` (kind
 //!    `unsupported_feature`, per SEAM-17 §3.18.6), so the refusals above are the same on both builds. A
 //!    `dev-failpoints` build re-reads the mode under the development-mode state's read lock (`Development` at the
-//!    request's epoch, else `CON_MODE_EPOCH_STALE`) and, under that lock, arms the fault in the registry
-//!    ([`FaultRegistry`]).
+//!    request's epoch, else `CON_MODE_EPOCH_STALE`), then checks the failpoint against the build's registry
+//!    ([`FAILPOINTS`], `schemas/records/mgmt/failpoints.v1.json`): a name it does not compile, or an action its site
+//!    does not apply, is `ERR_UNSUPPORTED`; a target service other than the point's process is `CON_TARGET_MISMATCH`.
+//!    Then, under that lock, it arms the fault in the registry ([`FaultRegistry`]).
 //!
-//! Nothing is journalled or audited: the registry is process memory (SEAM-17 and SEAM-18 name no arming audit kind;
-//! SEAM-18's `dev.fault.injected` is a hit, which a later slice records when failpoint sites consult the registry).
+//! [`disarm`] runs the same way: the body decodes ([`DevFaultDisarm::decode`], else `ERR_MALFORMED_MESSAGE`); a build
+//! without `dev-failpoints` answers `ERR_UNSUPPORTED`; a `dev-failpoints` build re-reads the mode under the read lock
+//! (`CON_MODE_EPOCH_STALE`) and removes the session's entry under that `seq`, answering what it held: `disarmed`
+//! (live), `ended` (already ended at its `max_hits` or deadline, its count kept) or `absent`.
+//!
+//! Nothing is journalled or audited on the card: the registry is process memory. The console's `D/faults` writes the
+//! `con.*` audit record of every arm and disarm it relays (SEAM-18 C1). A hit is logged (warn, the failpoint, session,
+//! `seq`, the hit count and the action's kind; never a payload); SEAM-18's `dev.fault.injected` J1 record is not
+//! written yet (the hit happens inside the journal's own append).
 //!
 //! **The registry** (`dev-failpoints` only): at most `MAX_ARMED` (64) live entries (one more is `ERR_LIMIT_EXCEEDED`),
 //! keyed by (development session, console `seq`). A repeat with the same key and the same fault answers the same
 //! entry and changes nothing; the same key with another fault is `ERR_IDEMPOTENCY_KEY_REUSED`. An entry ends at its
-//! monotonic deadline or after `max_hits` hits; an ended entry is gone, so a later arm under its key arms afresh. The
-//! development-mode state clears the registry at every mode transition, under its write lock
+//! monotonic deadline or after `max_hits` hits; an ended entry leaves the live set (a later arm under its key arms
+//! afresh) and its count is kept in a bounded list of the last `MAX_ENDED` (64) ended entries, so a disarm still
+//! reports its hits. The development-mode state clears the registry at every mode transition, under its write lock
 //! ([`crate::devmode::DevMode`]), and a restart starts empty. Session stop (the console's `D/stop`) does not reach the
 //! card yet.
 //!
-//! Logs: one info per armed fault (failpoint, seq, lifetime); a warn per limit refusal. No body, key or token.
+//! **Firing** ([`FaultRegistry::fire`], `dev-failpoints` only): a site names its failpoint; the first live entry for
+//! it (in key order) whose trigger fires counts a hit and returns its action. Every live entry for the point that is
+//! looked at counts an evaluation first. Triggers: `always`; `nth{n}`, every n-th evaluation (n, 2n, …); `probability
+//! {p, seed}`, a SplitMix64 stream seeded with `seed` per entry, one draw per evaluation, firing when the draw modulo
+//! 1 000 000 is below p in millionths (exact: p has at most 6 fraction digits), so a seed replays the same hits;
+//! `after{ms}`, every evaluation from arm receipt + ms on. The journal's sites ([`journal_point`]) apply `delay{ms}`
+//! (the calling thread sleeps, holding the journal), `error{code}` (an I/O error naming the code: the append's
+//! outcome is unknown and the journal read-only until a restart, as for a real failure) and `crash` (the process
+//! aborts).
+//!
+//! Logs: one info per armed or disarmed fault (failpoint, seq, lifetime); a warn per limit refusal and per hit. No body,
+//! key or token.
 
 use tokio::time::Instant;
 
+#[cfg(feature = "dev-failpoints")]
+use nv_stx_console_proto::envelope::FaultAction;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelRequest, DevBinding, DevFaultArm, DevFaultArmed, valid_failpoint,
+    BodyDescriptor, ChannelRequest, DevBinding, DevFaultArm, DevFaultArmed, DevFaultDisarm,
+    DevFaultDisarmed, valid_failpoint,
 };
 use nv_stx_errors::{ErrorCode, con, err};
 use nv_stx_types::id::NodeId;
@@ -46,14 +71,88 @@ use crate::devmode::DevMode;
 /// The most live entries the registry holds.
 #[cfg(feature = "dev-failpoints")]
 pub(crate) const MAX_ARMED: usize = 64;
+/// The most ended entries whose hit counts the registry keeps for a later disarm (oldest dropped first).
+#[cfg(feature = "dev-failpoints")]
+pub(crate) const MAX_ENDED: usize = 64;
+
+/// The host journal's batch append, its bytes written and its `fdatasync` not yet run (SEAM-19's journal; S2.13).
+#[cfg(any(test, feature = "dev-failpoints"))]
+pub(crate) const MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC: &str =
+    "mgt.journal.after_append_before_fsync";
+/// The host journal's batch append, durable and committed, the caller not yet answered (S2.13).
+#[cfg(any(test, feature = "dev-failpoints"))]
+pub(crate) const MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY: &str =
+    "mgt.journal.after_persist_before_reply";
+
+/// An action kind a failpoint site may apply (the `FaultAction` codes without their arguments).
+#[cfg(any(test, feature = "dev-failpoints"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionKind {
+    Delay,
+    Error,
+    Crash,
+}
+
+#[cfg(any(test, feature = "dev-failpoints"))]
+impl ActionKind {
+    /// The `failpoints.v1.json` name.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Delay => "delay",
+            Self::Error => "error",
+            Self::Crash => "crash",
+        }
+    }
+}
+
+/// One failpoint this build compiles: its name, the process that serves it and the actions its site applies.
+#[cfg(any(test, feature = "dev-failpoints"))]
+#[derive(Debug)]
+pub(crate) struct Failpoint {
+    pub(crate) name: &'static str,
+    pub(crate) process: &'static str,
+    pub(crate) actions: &'static [ActionKind],
+}
+
+/// The failpoints a `dev-failpoints` agent compiles (SEAM-17 §3.18.6; `schemas/records/mgmt/failpoints.v1.json`,
+/// which a test holds this table to).
+#[cfg(any(test, feature = "dev-failpoints"))]
+pub(crate) const FAILPOINTS: &[Failpoint] = &[
+    Failpoint {
+        name: MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+        process: "nv-stx-agent",
+        actions: &[ActionKind::Delay, ActionKind::Error, ActionKind::Crash],
+    },
+    Failpoint {
+        name: MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+        process: "nv-stx-agent",
+        actions: &[ActionKind::Delay, ActionKind::Error, ActionKind::Crash],
+    },
+];
+
+/// The kind of `a`, if a site may apply it at all.
+#[cfg(feature = "dev-failpoints")]
+fn kind_of(a: &FaultAction) -> Option<ActionKind> {
+    match a {
+        FaultAction::Delay { .. } => Some(ActionKind::Delay),
+        FaultAction::Error { .. } => Some(ActionKind::Error),
+        FaultAction::Crash => Some(ActionKind::Crash),
+        FaultAction::KillProcess
+        | FaultAction::DropConnection
+        | FaultAction::ExhaustBudget { .. }
+        | FaultAction::WithholdDestination
+        | FaultAction::Reorder { .. } => None,
+    }
+}
 
 /// `dev.faults.arm` of `req` (received at `received`, handled at `now`) on the card `node`, after the §3.12 checks
 /// (module doc).
 ///
 /// # Errors
-/// `ERR_MALFORMED_MESSAGE`, `CON_TARGET_MISMATCH`, `ERR_UNSUPPORTED` (no `dev-failpoints`), and in a `dev-failpoints`
-/// build `CON_MODE_EPOCH_STALE`, `CON_REQUEST_EXPIRED` (the deadline passed before the arm), `ERR_LIMIT_EXCEEDED`,
-/// `ERR_IDEMPOTENCY_KEY_REUSED`; nothing is armed.
+/// `ERR_MALFORMED_MESSAGE`, `CON_TARGET_MISMATCH`, `ERR_UNSUPPORTED` (no `dev-failpoints`; in a `dev-failpoints` build,
+/// a failpoint or action the build does not have), and in a `dev-failpoints` build `CON_MODE_EPOCH_STALE`,
+/// `CON_REQUEST_EXPIRED` (the deadline passed before the arm), `ERR_LIMIT_EXCEEDED`, `ERR_IDEMPOTENCY_KEY_REUSED`;
+/// nothing is armed.
 pub(crate) fn arm(
     req: &ChannelRequest,
     received: Instant,
@@ -103,13 +202,25 @@ fn arm_checked(
     now: Instant,
     devmode: Option<&DevMode>,
 ) -> Result<DevFaultArmed, ErrorCode> {
-    use nv_stx_config::devmode::NodeMode;
     use nv_stx_console_proto::envelope::FaultArmState;
 
     let dm = devmode.ok_or(con::CON_MODE_EPOCH_STALE)?;
     let cell = dm.read();
-    if cell.mode != NodeMode::Development || cell.epoch.get() != dev.development_epoch.get() {
+    if cell.mode != nv_stx_config::devmode::NodeMode::Development
+        || cell.epoch.get() != dev.development_epoch.get()
+    {
         return Err(con::CON_MODE_EPOCH_STALE);
+    }
+    // Per SEAM-17 §3.18.6: the failpoint must exist in this build's registry, and its site must apply the action
+    let point = FAILPOINTS
+        .iter()
+        .find(|p| p.name == fault.failpoint)
+        .ok_or(err::ERR_UNSUPPORTED)?;
+    if !kind_of(&fault.action).is_some_and(|k| point.actions.contains(&k)) {
+        return Err(err::ERR_UNSUPPORTED);
+    }
+    if fault.target.service != point.process {
+        return Err(con::CON_TARGET_MISMATCH);
     }
     let deadline = received + std::time::Duration::from_millis(fault.lifetime.expires_ms);
     let key = ArmKey {
@@ -117,7 +228,7 @@ fn arm_checked(
         seq: fault.seq.get(),
     };
     let (failpoint, seq, lifetime) = (fault.failpoint.clone(), fault.seq.get(), fault.lifetime);
-    let (armed, fresh) = dm.faults().arm(key, fault, deadline, now)?;
+    let (armed, fresh) = dm.faults().arm(key, fault, received, deadline, now)?;
     drop(cell);
     if fresh {
         tracing::info!(
@@ -138,6 +249,69 @@ fn arm_checked(
     })
 }
 
+/// `dev.faults.disarm` of `req` at `now`, after the §3.12 checks (module doc).
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE`, `ERR_UNSUPPORTED` (no `dev-failpoints`), and in a `dev-failpoints` build
+/// `CON_MODE_EPOCH_STALE`; nothing is disarmed.
+pub(crate) fn disarm(
+    req: &ChannelRequest,
+    now: Instant,
+    devmode: Option<&DevMode>,
+) -> Result<DevFaultDisarmed, ErrorCode> {
+    let dev = req.dev.as_ref().ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let BodyDescriptor::Inline(body) = &req.body else {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    };
+    let d = DevFaultDisarm::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    disarm_checked(&d, dev, now, devmode)
+}
+
+/// Per SEAM-17 §3.18.6: a build without `dev-failpoints` holds no failpoint to disarm (`unsupported_feature`).
+#[cfg(not(feature = "dev-failpoints"))]
+fn disarm_checked(
+    _d: &DevFaultDisarm,
+    _dev: &DevBinding,
+    _now: Instant,
+    _devmode: Option<&DevMode>,
+) -> Result<DevFaultDisarmed, ErrorCode> {
+    Err(err::ERR_UNSUPPORTED)
+}
+
+/// Disarms under the development-mode state's read lock after the mode check, as [`arm_checked`] arms.
+#[cfg(feature = "dev-failpoints")]
+fn disarm_checked(
+    d: &DevFaultDisarm,
+    dev: &DevBinding,
+    now: Instant,
+    devmode: Option<&DevMode>,
+) -> Result<DevFaultDisarmed, ErrorCode> {
+    let dm = devmode.ok_or(con::CON_MODE_EPOCH_STALE)?;
+    let cell = dm.read();
+    if cell.mode != nv_stx_config::devmode::NodeMode::Development
+        || cell.epoch.get() != dev.development_epoch.get()
+    {
+        return Err(con::CON_MODE_EPOCH_STALE);
+    }
+    let key = ArmKey {
+        dev_session: *dev.dev_session_id.as_bytes(),
+        seq: d.seq.get(),
+    };
+    let (state, hits) = dm.faults().disarm(&key, now);
+    drop(cell);
+    tracing::info!(
+        f.seq = key.seq,
+        f.state = state.code(),
+        f.hits = hits,
+        "dev.faults.disarm: failpoint disarmed"
+    );
+    Ok(DevFaultDisarmed {
+        state,
+        hits,
+        critical_keys: Vec::new(),
+    })
+}
+
 /// A registry key: the development session (key 14.4) and the console's `seq` in it.
 #[cfg(feature = "dev-failpoints")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,9 +328,70 @@ pub(crate) struct Armed {
     pub(crate) armed_id: std::num::NonZeroU64,
     /// The fault as armed (critical keys dropped).
     pub(crate) fault: DevFaultArm,
+    /// The card's receipt of the arm (the origin of `after{ms}`).
+    pub(crate) armed_at: Instant,
     /// The monotonic deadline: receipt + `expires_ms`.
     pub(crate) deadline: Instant,
-    /// Hits so far (a later slice's failpoint sites count them; [`FaultRegistry::hit`]).
+    /// Hits so far.
+    pub(crate) hits: u64,
+    /// Evaluations of its failpoint so far (the `nth` count).
+    pub(crate) evals: u64,
+    /// The `probability` stream's state (the seed at arm).
+    rng: u64,
+}
+
+/// SplitMix64's next value of `state`.
+#[cfg(feature = "dev-failpoints")]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// `p` (a decoded `probability`'s exact decimal text, in (0, 1] with at most 6 fraction digits) in millionths.
+#[cfg(feature = "dev-failpoints")]
+fn millionths(p: &str) -> u64 {
+    let (int, frac) = p.split_once('.').unwrap_or((p, ""));
+    let whole: u64 = if int == "1" { 1_000_000 } else { 0 };
+    let mut f = 0u64;
+    for (i, b) in frac.bytes().take(6).enumerate() {
+        let scale = 10u64.pow(5u32.saturating_sub(u32::try_from(i).unwrap_or(5)));
+        f = f.saturating_add(u64::from(b.saturating_sub(b'0')).saturating_mul(scale));
+    }
+    whole.saturating_add(f).min(1_000_000)
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl Armed {
+    /// Counts one evaluation at `now` and says whether the trigger fires on it (module doc).
+    fn evaluate(&mut self, now: Instant) -> bool {
+        use nv_stx_console_proto::envelope::FaultTrigger;
+        self.evals = self.evals.saturating_add(1);
+        match &self.fault.trigger {
+            FaultTrigger::Always => true,
+            FaultTrigger::Nth { n } => *n != 0 && self.evals.is_multiple_of(*n),
+            FaultTrigger::Probability { p, .. } => {
+                splitmix64(&mut self.rng) % 1_000_000 < millionths(p)
+            }
+            FaultTrigger::After { ms } => {
+                now >= self.armed_at + std::time::Duration::from_millis(*ms)
+            }
+        }
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        now < self.deadline && self.hits < self.fault.lifetime.max_hits
+    }
+}
+
+/// What a site gets when its failpoint fires: the entry's key, its action and its hit count with this one.
+#[cfg(feature = "dev-failpoints")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fired {
+    pub(crate) key: ArmKey,
+    pub(crate) action: FaultAction,
     pub(crate) hits: u64,
 }
 
@@ -164,15 +399,35 @@ pub(crate) struct Armed {
 #[derive(Debug, Default)]
 struct Inner {
     entries: std::collections::BTreeMap<ArmKey, Armed>,
+    /// The last [`MAX_ENDED`] ended entries' hit counts, oldest first.
+    ended: std::collections::VecDeque<(ArmKey, u64)>,
     last_id: u64,
 }
 
 #[cfg(feature = "dev-failpoints")]
 impl Inner {
-    /// Drops every entry past its deadline or its `max_hits`.
+    /// Moves every entry past its deadline or its `max_hits` to the ended list.
     fn purge(&mut self, now: Instant) {
-        self.entries
-            .retain(|_, a| now < a.deadline && a.hits < a.fault.lifetime.max_hits);
+        let gone: Vec<ArmKey> = self
+            .entries
+            .iter()
+            .filter(|(_, a)| !a.live(now))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in gone {
+            self.end(k);
+        }
+    }
+
+    /// Moves the entry under `k` to the ended list, keeping its hits.
+    fn end(&mut self, k: ArmKey) {
+        if let Some(a) = self.entries.remove(&k) {
+            self.ended.retain(|(e, _)| *e != k);
+            self.ended.push_back((k, a.hits));
+            while self.ended.len() > MAX_ENDED {
+                self.ended.pop_front();
+            }
+        }
     }
 }
 
@@ -185,13 +440,14 @@ pub(crate) struct FaultRegistry {
 }
 
 impl FaultRegistry {
-    /// Empties the registry (a mode transition); the number of entries dropped.
+    /// Empties the registry (a mode transition); the number of live entries dropped.
     pub(crate) fn clear(&self) -> usize {
         #[cfg(feature = "dev-failpoints")]
         {
             let mut g = self.lock();
             let n = g.entries.len();
             g.entries.clear();
+            g.ended.clear();
             n
         }
         #[cfg(not(feature = "dev-failpoints"))]
@@ -200,14 +456,15 @@ impl FaultRegistry {
         }
     }
 
-    /// Drops every entry the development session `dev_session` armed (`dev.workspace.reset|reseed`); the number
-    /// dropped. Other sessions' entries stay.
+    /// Drops every entry the development session `dev_session` armed (`dev.workspace.reset|reseed`); the number of
+    /// live entries dropped. Other sessions' entries stay.
     pub(crate) fn clear_session(&self, dev_session: [u8; 16]) -> usize {
         #[cfg(feature = "dev-failpoints")]
         {
             let mut g = self.lock();
             let before = g.entries.len();
             g.entries.retain(|k, _| k.dev_session != dev_session);
+            g.ended.retain(|(k, _)| k.dev_session != dev_session);
             before - g.entries.len()
         }
         #[cfg(not(feature = "dev-failpoints"))]
@@ -235,14 +492,15 @@ impl FaultRegistry {
 
     #[cfg(feature = "dev-failpoints")]
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        // every mutation is one map operation, so a poisoned lock still holds a whole map
+        // every mutation is a few map operations that cannot unwind midway, so a poisoned lock still holds whole maps
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Arms `fault` under `key` with `deadline`, at `now`: the entry and whether it is new (`false`: the repeat of the
-    /// same arm, nothing changed). Call only under the development-mode state's read lock, after the mode check.
+    /// Arms `fault` under `key`, received at `received`, with `deadline`, at `now`: the entry and whether it is new
+    /// (`false`: the repeat of the same arm, nothing changed). Call only under the development-mode state's read lock,
+    /// after the mode check.
     ///
     /// # Errors
     /// `ERR_IDEMPOTENCY_KEY_REUSED` (the key holds another fault), `CON_REQUEST_EXPIRED` (`deadline` has passed),
@@ -252,6 +510,7 @@ impl FaultRegistry {
         &self,
         key: ArmKey,
         mut fault: DevFaultArm,
+        received: Instant,
         deadline: Instant,
         now: Instant,
     ) -> Result<(Armed, bool), ErrorCode> {
@@ -281,31 +540,79 @@ impl FaultRegistry {
             .and_then(std::num::NonZeroU64::new)
             .ok_or(err::ERR_LIMIT_EXCEEDED)?;
         g.last_id = id.get();
+        let rng = match &fault.trigger {
+            nv_stx_console_proto::envelope::FaultTrigger::Probability { seed, .. } => *seed,
+            _ => 0,
+        };
         let a = Armed {
             armed_id: id,
             fault,
+            armed_at: received,
             deadline,
             hits: 0,
+            evals: 0,
+            rng,
         };
+        // an ended entry under the key is superseded by the fresh arm
+        g.ended.retain(|(k, _)| *k != key);
         g.entries.insert(key, a.clone());
         Ok((a, true))
     }
 
-    /// One hit of the entry under `key` at `now`, for the failpoint sites a later slice hooks: whether it is armed
-    /// (live) now; the hit that reaches `max_hits` ends it.
-    #[cfg(feature = "dev-failpoints")]
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// One hit of the live entry under `key` at `now`, whatever its trigger: whether it was live; the hit that reaches
+    /// `max_hits` ends it. [`Self::fire`] counts its hits the same way (the tests' direct count of the lifetime).
+    #[cfg(all(test, feature = "dev-failpoints"))]
     pub(crate) fn hit(&self, key: &ArmKey, now: Instant) -> bool {
         let mut g = self.lock();
         g.purge(now);
-        let Some(a) = g.entries.get_mut(key) else {
-            return false;
-        };
+        Self::count_hit(&mut g, key).is_some()
+    }
+
+    /// Counts one hit on the live entry under `key`: its action and hit count, or `None` when it is not live.
+    #[cfg(feature = "dev-failpoints")]
+    fn count_hit(g: &mut Inner, key: &ArmKey) -> Option<(FaultAction, u64)> {
+        let a = g.entries.get_mut(key)?;
         a.hits = a.hits.saturating_add(1);
+        let out = (a.fault.action.clone(), a.hits);
         if a.hits >= a.fault.lifetime.max_hits {
-            g.entries.remove(key);
+            g.end(*key);
         }
-        true
+        Some(out)
+    }
+
+    /// The failpoint `point` is reached at `now` (module doc, "Firing"): the first live entry for it whose trigger
+    /// fires counts a hit, and its action is returned; `None` when nothing fires.
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn fire(&self, point: &str, now: Instant) -> Option<Fired> {
+        let mut g = self.lock();
+        g.purge(now);
+        let key = g
+            .entries
+            .iter_mut()
+            .filter(|(_, a)| a.fault.failpoint == point)
+            .find_map(|(k, a)| a.evaluate(now).then_some(*k))?;
+        let (action, hits) = Self::count_hit(&mut g, &key)?;
+        Some(Fired { key, action, hits })
+    }
+
+    /// Disarms the entry under `key` at `now`: what it was and its hits (module doc).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn disarm(
+        &self,
+        key: &ArmKey,
+        now: Instant,
+    ) -> (nv_stx_console_proto::envelope::FaultDisarmState, u64) {
+        use nv_stx_console_proto::envelope::FaultDisarmState;
+        let mut g = self.lock();
+        g.purge(now);
+        if let Some(a) = g.entries.remove(key) {
+            return (FaultDisarmState::Disarmed, a.hits);
+        }
+        if let Some(i) = g.ended.iter().position(|(k, _)| k == key) {
+            let hits = g.ended.remove(i).map_or(0, |(_, h)| h);
+            return (FaultDisarmState::Ended, hits);
+        }
+        (FaultDisarmState::Absent, 0)
     }
 
     /// The live entry under `key` at `now`.
@@ -314,5 +621,428 @@ impl FaultRegistry {
         let mut g = self.lock();
         g.purge(now);
         g.entries.get(key).cloned()
+    }
+}
+
+/// A failpoint site of the host journal (S2.13; `dev-failpoints` only): fires `point` in `registry` (none handed over:
+/// nothing) and applies the action. `delay{ms}` sleeps the calling thread (holding the journal); `error{code}` is an
+/// I/O error naming the code, which the journal treats as the real failure at that step; `crash` aborts the process.
+/// Every hit is logged first.
+///
+/// # Errors
+/// The injected `error{code}`.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) fn journal_point(
+    registry: Option<&FaultRegistry>,
+    point: &'static str,
+) -> std::io::Result<()> {
+    let Some(f) = registry.and_then(|r| r.fire(point, Instant::now())) else {
+        return Ok(());
+    };
+    let kind = kind_of(&f.action).map_or("unsupported", ActionKind::name);
+    tracing::warn!(
+        f.failpoint = point,
+        f.dev_session_id = %nv_stx_types::id::DevSessionId::from_bytes(f.key.dev_session)
+            .map_or_else(|_| "invalid".to_owned(), |d| d.to_text()),
+        f.seq = f.key.seq,
+        f.hits = f.hits,
+        f.action = kind,
+        "dev fault injected"
+    );
+    match f.action {
+        FaultAction::Delay { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        FaultAction::Error { code } => {
+            return Err(std::io::Error::other(format!(
+                "failpoint {point}: injected {code}"
+            )));
+        }
+        FaultAction::Crash => std::process::abort(),
+        // refused at arm time for the journal's points ([`FAILPOINTS`]): never armed here
+        FaultAction::KillProcess
+        | FaultAction::DropConnection
+        | FaultAction::ExhaustBudget { .. }
+        | FaultAction::WithholdDestination
+        | FaultAction::Reorder { .. } => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The compiled [`FAILPOINTS`] table is `schemas/records/mgmt/failpoints.v1.json`'s list, name for name, process
+    /// for process and action for action (both builds: the table is the registry a `dev-failpoints` build serves).
+    #[test]
+    fn the_compiled_failpoints_are_the_registry_file_s() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../schemas/records/mgmt/failpoints.v1.json"
+        ))
+        .unwrap();
+        assert_eq!(doc["x-nv-stx-seam"], "SEAM-17");
+        let file: Vec<(String, String, Vec<String>)> = doc["failpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_owned(),
+                    p["process"].as_str().unwrap().to_owned(),
+                    p["actions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| a.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        let compiled: Vec<(String, String, Vec<String>)> = FAILPOINTS
+            .iter()
+            .map(|p| {
+                (
+                    p.name.to_owned(),
+                    p.process.to_owned(),
+                    p.actions.iter().map(|a| a.name().to_owned()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(compiled, file);
+        for (name, _, _) in &file {
+            assert!(valid_failpoint(name), "{name}");
+            assert!(name.starts_with("mgt.journal."), "{name}");
+        }
+    }
+
+    /// SplitMix64 against its published reference values (seed 1234567: the first five outputs of the reference
+    /// implementation), so a `probability` seed replays the same stream on every build; p's millionths are exact.
+    #[cfg(feature = "dev-failpoints")]
+    #[test]
+    fn the_probability_stream_is_splitmix64_and_p_is_exact() {
+        let mut s = 1_234_567u64;
+        let got: Vec<u64> = (0..5).map(|_| splitmix64(&mut s)).collect();
+        assert_eq!(
+            got,
+            vec![
+                6_457_827_717_110_365_317,
+                3_203_168_211_198_807_973,
+                9_817_491_932_198_370_423,
+                4_593_380_528_125_082_431,
+                16_408_922_859_458_223_821,
+            ]
+        );
+        for (p, m) in [
+            ("1", 1_000_000),
+            ("1.000000", 1_000_000),
+            ("0.5", 500_000),
+            ("0.25", 250_000),
+            ("0.000001", 1),
+            ("0.123456", 123_456),
+        ] {
+            assert_eq!(millionths(p), m, "{p}");
+        }
+    }
+
+    /// The two `mgt.journal.*` points in the real host journal ([`crate::journal::store::Store`]), `dev-failpoints`
+    /// only. Each injection is asserted to have fired (its hit count, and the effect it must have).
+    #[cfg(feature = "dev-failpoints")]
+    mod journal_points {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        use nv_stx_console_proto::envelope::{
+            DevFaultArm, FaultAction, FaultCleanup, FaultDisarmState, FaultLifetime, FaultTarget,
+            FaultTrigger,
+        };
+        use nv_stx_types::id::NodeId;
+        use tokio::time::Instant;
+
+        use super::super::{
+            ArmKey, FaultRegistry, MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+            MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY, splitmix64,
+        };
+        use crate::journal::store::{PersistError, Store};
+
+        const NODE: [u8; 16] = [0x5a; 16];
+
+        struct Dir(PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn dir(tag: &str) -> Dir {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "nvstx-faults-{}-{}-{tag}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            Dir(p)
+        }
+
+        /// A fault on `point` of this card's agent: `action`, `trigger`, `max_hits`, 60 s.
+        fn fault(
+            seq: u32,
+            point: &str,
+            action: FaultAction,
+            trigger: FaultTrigger,
+            max_hits: u64,
+        ) -> DevFaultArm {
+            DevFaultArm {
+                seq: std::num::NonZeroU32::new(seq).unwrap(),
+                failpoint: point.to_owned(),
+                target: FaultTarget {
+                    node_id: NodeId::from_bytes(NODE).unwrap(),
+                    service: "nv-stx-agent".to_owned(),
+                    instance: None,
+                },
+                action,
+                trigger,
+                lifetime: FaultLifetime {
+                    max_hits,
+                    expires_ms: 60_000,
+                },
+                cleanup: FaultCleanup::Auto,
+                critical_keys: Vec::new(),
+            }
+        }
+
+        /// Arms `f` in `reg` at `at` (the registry call `dev.faults.arm` makes after its checks).
+        fn arm(reg: &FaultRegistry, f: DevFaultArm, at: Instant) -> ArmKey {
+            let key = ArmKey {
+                dev_session: [0x62; 16],
+                seq: f.seq.get(),
+            };
+            reg.arm(key, f, at, at + Duration::from_secs(60), at)
+                .unwrap();
+            key
+        }
+
+        fn rec(n: u8) -> Vec<(u16, u16, Vec<u8>)> {
+            vec![(0x8013, 1, vec![n; 8])]
+        }
+
+        fn store(d: &Dir, reg: &Arc<FaultRegistry>) -> Store {
+            let mut s = Store::open_settled(&d.0, NODE).unwrap();
+            s.set_failpoints(Arc::clone(reg));
+            s
+        }
+
+        /// ALLOW: `delay{40}` at either point is one hit per append (asserted fired: the append takes at least the
+        /// delay, and the disarm reports the hits), and the append is acknowledged as usual; `max_hits` 2 ends the
+        /// entry, so the third append is not delayed and the disarm answers `ended` with 2.
+        #[test]
+        fn a_delay_at_either_journal_point_is_a_hit_and_the_append_succeeds() {
+            for point in [
+                MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+            ] {
+                let d = dir("delay");
+                let reg = Arc::new(FaultRegistry::default());
+                let mut s = store(&d, &reg);
+                let key = arm(
+                    &reg,
+                    fault(
+                        1,
+                        point,
+                        FaultAction::Delay { ms: 40 },
+                        FaultTrigger::Always,
+                        2,
+                    ),
+                    Instant::now(),
+                );
+                for n in 0..2 {
+                    let t = std::time::Instant::now();
+                    s.append_batch(&rec(n)).unwrap();
+                    assert!(
+                        t.elapsed() >= Duration::from_millis(40),
+                        "{point}: hit {n} delayed"
+                    );
+                }
+                s.append_batch(&rec(9)).unwrap();
+                assert_eq!(s.read_only(), None, "{point}");
+                assert_eq!(
+                    reg.disarm(&key, Instant::now()),
+                    (FaultDisarmState::Ended, 2),
+                    "{point}"
+                );
+            }
+        }
+
+        /// DENY of the append: `error{code}` after the write and before the `fdatasync` is a failed sync (`Io` naming
+        /// the point and code, the journal read-only, nothing committed in memory); after the persist it is the lost
+        /// reply of a durable write (`Io`, read-only, but the batch is committed and found again at a reopen).
+        #[test]
+        fn an_error_after_append_is_a_failed_sync_and_after_persist_a_lost_reply() {
+            let code = "IO_COMMIT_AMBIGUOUS";
+            for (point, committed) in [
+                (MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC, false),
+                (MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY, true),
+            ] {
+                let d = dir("error");
+                let reg = Arc::new(FaultRegistry::default());
+                let mut s = store(&d, &reg);
+                s.append_batch(&rec(1)).unwrap();
+                let frames = s.frames().len();
+                let key = arm(
+                    &reg,
+                    fault(
+                        1,
+                        point,
+                        FaultAction::Error {
+                            code: code.to_owned(),
+                        },
+                        FaultTrigger::Always,
+                        1,
+                    ),
+                    Instant::now(),
+                );
+                match s.append_batch(&rec(2)) {
+                    Err(PersistError::Io(e)) => {
+                        let m = e.to_string();
+                        assert!(m.contains(point) && m.contains(code), "{m}");
+                    }
+                    other => panic!("{point}: {other:?}"),
+                }
+                assert!(s.read_only().is_some(), "{point}: read-only after Io");
+                assert_eq!(s.frames().len(), frames + usize::from(committed), "{point}");
+                assert_eq!(
+                    reg.disarm(&key, Instant::now()),
+                    (FaultDisarmState::Ended, 1),
+                    "{point}: the injection fired once"
+                );
+                drop(s);
+                let s = Store::open_settled(&d.0, NODE).unwrap();
+                if committed {
+                    assert_eq!(
+                        s.frames().last().map(|f| f.payload.clone()),
+                        Some(vec![2; 8]),
+                        "{point}: the durable batch is found again"
+                    );
+                }
+            }
+        }
+
+        /// The firing rules at the journal: a store with no registry handed over fires nothing (the armed entry counts
+        /// no hit); `nth{3}` hits only the third of five appends; `after{100}` fires from arm + 100 ms on, on the
+        /// injected clock; `probability{0.5, 7}` hits exactly where an independent SplitMix64 stream seeded 7 draws
+        /// below 500 000, and a second registry with the same seed replays the same hits; an entry for one point never
+        /// fires for the other.
+        #[test]
+        fn triggers_count_evaluations_and_a_seed_replays_its_hits() {
+            // no registry handed over: nothing fires
+            let d = dir("none");
+            let reg = Arc::new(FaultRegistry::default());
+            let key = arm(
+                &reg,
+                fault(
+                    1,
+                    MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+                    FaultAction::Delay { ms: 1 },
+                    FaultTrigger::Always,
+                    10,
+                ),
+                Instant::now(),
+            );
+            let mut bare = Store::open_settled(&d.0, NODE).unwrap();
+            bare.append_batch(&rec(1)).unwrap();
+            assert_eq!(
+                reg.disarm(&key, Instant::now()),
+                (FaultDisarmState::Disarmed, 0)
+            );
+            // nth{3} at the journal
+            let d = dir("nth");
+            let reg = Arc::new(FaultRegistry::default());
+            let mut s = store(&d, &reg);
+            let key = arm(
+                &reg,
+                fault(
+                    2,
+                    MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                    FaultAction::Delay { ms: 1 },
+                    FaultTrigger::Nth { n: 3 },
+                    10,
+                ),
+                Instant::now(),
+            );
+            for n in 0..5 {
+                s.append_batch(&rec(n)).unwrap();
+            }
+            assert_eq!(
+                reg.disarm(&key, Instant::now()),
+                (FaultDisarmState::Disarmed, 1)
+            );
+            // after{100}, on the injected clock
+            let reg = FaultRegistry::default();
+            let t = Instant::now();
+            arm(
+                &reg,
+                fault(
+                    3,
+                    MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                    FaultAction::Delay { ms: 1 },
+                    FaultTrigger::After { ms: 100 },
+                    10,
+                ),
+                t,
+            );
+            assert!(
+                reg.fire(
+                    MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                    t + Duration::from_millis(99)
+                )
+                .is_none()
+            );
+            assert!(
+                reg.fire(
+                    MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+                    t + Duration::from_millis(100)
+                )
+                .is_none(),
+                "another point"
+            );
+            assert_eq!(
+                reg.fire(
+                    MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                    t + Duration::from_millis(100)
+                )
+                .map(|f| f.hits),
+                Some(1)
+            );
+            // probability{0.5, 7}: the hits are the reference stream's
+            let mut stream = 7u64;
+            let want: Vec<bool> = (0..200)
+                .map(|_| splitmix64(&mut stream) % 1_000_000 < 500_000)
+                .collect();
+            assert!(want.iter().any(|h| *h) && want.iter().any(|h| !*h));
+            let run = || {
+                let reg = FaultRegistry::default();
+                let t = Instant::now();
+                arm(
+                    &reg,
+                    fault(
+                        4,
+                        MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                        FaultAction::Delay { ms: 1 },
+                        FaultTrigger::Probability {
+                            p: "0.5".to_owned(),
+                            seed: 7,
+                        },
+                        1_000_000,
+                    ),
+                    t,
+                );
+                (0..200)
+                    .map(|_| reg.fire(MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC, t).is_some())
+                    .collect::<Vec<bool>>()
+            };
+            assert_eq!(run(), want);
+            assert_eq!(run(), want, "the same seed replays the same hits");
+        }
     }
 }

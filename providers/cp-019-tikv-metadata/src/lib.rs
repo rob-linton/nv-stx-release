@@ -21,8 +21,6 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
-/// S4.7 S1 (WP-D3-07): the role bindings one authorization evaluation reads, under the kernel-minted policy-read scope.
-pub mod authz_read;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
 /// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.
@@ -38,6 +36,9 @@ pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
+/// S1.18 cluster session verifier, step 3: the read-only `0x29` → `0x28` → `0x04` lookup of one access-token hash and
+/// its conversion to nv-stx-auth's cluster types.
+pub mod cluster_session;
 /// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
 /// OD-MD-26).
 pub mod count_versions;

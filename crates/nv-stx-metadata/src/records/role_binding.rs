@@ -1,10 +1,13 @@
 //! SEAM-03 §3.6 / SEAM-14 §3.9 (S4.7 slice S1, WP-D3-07; SEAM-03 owner's schema ruling of 14 November 2026, item 1):
 //! the role-binding bodies, the hand-written prost mirror of `schemas/records/md/role-binding.v1.proto`.
 //!
-//! - [`RoleBinding`], administrative RoleBinding `0x06` (`schema_id` 0x0333, v1): scope System (under the system
+//! - [`RoleBinding`], administrative RoleBinding `0x06` (`schema_id` 0x0E02, v1): scope System (under the system
 //!   administrative scope) or Tenant (under that tenant's).
-//! - [`NamespaceRoleBinding`], namespace NamespaceRoleBinding `0x43` (0x0334, v1): scope Namespace, Bucket or Prefix of
+//! - [`NamespaceRoleBinding`], namespace NamespaceRoleBinding `0x43` (0x0E01, v1): scope Namespace, Bucket or Prefix of
 //!   the key's namespace.
+//!
+//! The IDs' high byte is SEAM-14's, the owner of the logical schema (SEAM-03 §3.6.11; the SEAM-03 owner nv-stx5's
+//! re-allocation of 14 November 2026, replacing 0x0333/0x0334 before any row was written).
 //!
 //! Both are keyed `binding_id:id128`, and the body's `binding_id` is its key's (R9's rule, `Record::self_key`, and
 //! [`decode_stored`]). Decoding and encoding use [`super::publication::decode_body`] / [`super::publication::encode_body`]:
@@ -22,10 +25,10 @@ use crate::error::MdCodecError;
 use crate::key::{AdminScope, DomainClass, read_header};
 use crate::value::{ValueProtection, decode_value};
 
-/// `schema_id` of the administrative RoleBinding body (the SEAM-03 owner's allocation; never 0x032E-0x0332).
-pub const ROLE_BINDING_SCHEMA_ID: u16 = 0x0333;
+/// `schema_id` of the administrative RoleBinding body (the SEAM-03 owner's allocation).
+pub const ROLE_BINDING_SCHEMA_ID: u16 = 0x0E02;
 /// `schema_id` of the NamespaceRoleBinding body.
-pub const NAMESPACE_ROLE_BINDING_SCHEMA_ID: u16 = 0x0334;
+pub const NAMESPACE_ROLE_BINDING_SCHEMA_ID: u16 = 0x0E01;
 /// `schema_version` of both bodies.
 pub const ROLE_BINDING_SCHEMA_VERSION: u16 = 1;
 /// The administrative RoleBinding family tag (§3.4.6 `0x06`).

@@ -37,29 +37,37 @@
 //!
 //! (KMS slice 2e (ii-a1); nv-stx5's SEAM-03 ruling of 13 November 2026, condition 5) [`ScopePurpose::NamespaceProfileAdmin`]
 //! is restricted to its own namespace's NamespaceSecurityProfile `0xC0` rows: point gets, range reads (the reverse scan
-//! for the highest version), and writes only as insert-if-absent (`put_if_revision` expecting absent). Every other
-//! family, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
+//! for the highest version), and writes only as insert-if-absent (`put_if_revision` expecting absent). (KMS 2e (ii-a2);
+//! XO ruling of 13 November 2026, SEAM-17 §3.6 "Storage") it also reaches the mutation's own idempotency record and T1
+//! audit row, nothing more: the scope's own actor's Idempotency `0x0B` rows (get, insert-if-absent; a scope with no
+//! actor reaches none), and outbox partition 0 as `emit` writes it (OutboxEvent `0x70` insert-if-absent, its
+//! OutboxPartitionHead `0x71` get and compare-and-set). Every other family, actor or partition, every range read but
+//! `0xC0`'s, every plain put (an overwrite), every delete and every marker is refused; its commit is self-marked.
 //!
-//! (S4.7 S1, WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 2) [`ScopePurpose::AuthzPolicyRead`] reads and
-//! nothing else, of exactly three ranges: the administrative RoleBinding `0x06` rows of the system scope
-//! (`01 20 00 06`), those of the scope's own tenant (`01 20 01 ‖ tenant ‖ 06`), and the NamespaceRoleBinding `0x43` rows
-//! of its own namespace. A point get names exactly one row of those ranges; a range read ([`ScopeGate::range`]) starts
-//! at one of the three prefixes (no resume, so no paging past the cap), asks at most
-//! [`AUTHZ_POLICY_READ_RANGE_CAP`] + 1 rows, and reads each range at most once per transaction. Every put, delete,
-//! marker and unchecked operation, every other family, tenant or namespace, `resolve` and read snapshots are refused.
+//! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
+//! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
+//! `0x29` (system scope, credential kind 1, one SHA-256 digest), Session `0x28` (system scope, one session ID) and
+//! Principal `0x04` (system or a tenant's administrative scope, one principal ID) rows, each key exactly that tuple
+//! with no trailing byte. Every range read, put, delete, marker and unchecked operation, every other family, and every
+//! namespace, staging, infrastructure or deployment key is refused. The gate checks each key alone: the order of the
+//! three reads (`0x29`, then the `0x28` it names, then the `0x04` that row names) and the `0x04` read's home scope are
+//! enforced by CP-019's `cluster_session::resolve`, which takes the home scope only from the `0x28` row, never from
+//! the caller.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    AUTHZ_POLICY_READ_RANGE_CAP, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB,
-    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_PLUGIN_BINDING,
-    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope,
-    OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose, Versioned,
+    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
+    FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
+    FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
+    FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
+    FAMILY_SESSION, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError,
+    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
+    Versioned,
 };
-use crate::key::{AdminScope, DomainClass, KeyBuf, ScopeHeader, read_header};
+use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
+use crate::records::cluster_session::KIND_ACCESS_TOKEN;
 use crate::records::outbox::OutboxConsumer;
-use crate::records::role_binding::{FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING};
 
 /// What a typed operation does to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +93,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::AuthzPolicyRead
+            | ScopePurpose::ClusterSessionRead
     )
 }
 
@@ -107,18 +115,15 @@ pub fn family_admitted(
             && family == FAMILY_CLUSTER_BOOTSTRAP
             && matches!(op, Get | Put);
     }
-    if purpose == ScopePurpose::AuthzPolicyRead {
-        // SEAM-03 INV-MD-02: (S4.7 S1, the SEAM-03 owner's ruling item 2) reads only, of the two binding families: no
-        // write, no delete, no other family
-        return matches!(
-            (domain, family, op),
-            (DomainClass::Administrative, FAMILY_ROLE_BINDING, Get | Scan)
-                | (
-                    DomainClass::Namespace,
-                    FAMILY_NAMESPACE_ROLE_BINDING,
-                    Get | Scan
-                )
-        );
+    if purpose == ScopePurpose::ClusterSessionRead {
+        // SEAM-03 INV-MD-02: (nv-stx5's ruling, conditions 3 and 4) the verifier's three administrative rows, point
+        // gets only: no range read, no write, no delete
+        return domain == DomainClass::Administrative
+            && matches!(
+                family,
+                FAMILY_CREDENTIAL_HASH_INDEX | FAMILY_SESSION | FAMILY_PRINCIPAL
+            )
+            && op == Get;
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -155,9 +160,15 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) the namespace's own 0xC0 rows; a write is admitted here and
         // narrowed to insert-if-absent by `ScopeGate::put`; no delete
-        ScopePurpose::NamespaceProfileAdmin => {
-            family == FAMILY_NAMESPACE_SECURITY_PROFILE && matches!(op, Get | Scan | Put)
-        }
+        // (KMS 2e (ii-a2)) plus the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each to
+        // the scope's actor and partition 0
+        ScopePurpose::NamespaceProfileAdmin => matches!(
+            (family, op),
+            (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -180,10 +191,13 @@ pub struct ScopeGate {
     /// Whether this transaction wrote (put or deleted) a row the gate admitted: a `FeedDelivery` commit writes its
     /// marker only then.
     wrote: bool,
-    /// `AuthzPolicyRead` (S4.7 S1): the three range prefixes (system `0x06`, own tenant `0x06`, own namespace `0x43`),
-    /// each with whether this transaction has range-read it; empty for every other purpose.
-    authz_ranges: Vec<(Vec<u8>, bool)>,
+    /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)): the key prefix of the scope's own actor's Idempotency `0x0B` rows
+    /// (`header ‖ 0x0B ‖ actor_id`); `None` when the scope names no actor, so no `0x0B` row is reachable.
+    profile_idem: Option<Vec<u8>>,
 }
+
+/// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
+const PROFILE_PARTITION: [u8; 2] = 0u16.to_be_bytes();
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
 type CursorSeen = Option<(u64, u64)>;
@@ -226,20 +240,14 @@ impl ScopeGate {
             }
             _ => Vec::new(),
         };
-        let authz_ranges = match (scope.purpose(), t, n) {
-            (ScopePurpose::AuthzPolicyRead, Some(t), Some(_)) => {
-                let admin = |a| -> Result<Vec<u8>, MdError> {
-                    Ok(KeyBuf::administrative(a, FAMILY_ROLE_BINDING)?.finish()?)
-                };
-                let mut ns = header.clone();
-                ns.push(FAMILY_NAMESPACE_ROLE_BINDING);
-                vec![
-                    (admin(AdminScope::System)?, false),
-                    (admin(AdminScope::Tenant(*t.as_bytes()))?, false),
-                    (ns, false),
-                ]
+        let profile_idem = match (scope.purpose(), scope.profile_actor()) {
+            (ScopePurpose::NamespaceProfileAdmin, Some(actor)) if !header.is_empty() => {
+                let mut p = header.clone();
+                p.push(FAMILY_IDEMPOTENCY);
+                p.extend_from_slice(actor.as_bytes());
+                Some(p)
             }
-            _ => Vec::new(),
+            _ => None,
         };
         Ok(Self {
             purpose: scope.purpose(),
@@ -247,52 +255,32 @@ impl ScopeGate {
             own_cursor,
             cursors: Vec::new(),
             wrote: false,
-            authz_ranges,
+            profile_idem,
         })
     }
 
-    /// Under `AuthzPolicyRead`: `key` is exactly one row of one of the three ranges, of `family` (a range prefix
-    /// ending in `family`, then one non-zero 16-byte binding ID, nothing after it).
-    fn authz_key(&self, family: u8, key: &[u8]) -> bool {
-        self.authz_ranges.iter().any(|(p, _)| {
-            p.last() == Some(&family)
-                && key.len() == p.len().saturating_add(16)
-                && key.starts_with(p.as_slice())
-                && key
-                    .get(p.len()..)
-                    .is_some_and(|id| id.iter().any(|b| *b != 0))
-        })
-    }
-
-    /// Before a range read of `R` whose bounds start at `start` and which asks for `limit` rows. Every purpose but
-    /// `AuthzPolicyRead` admits it here (its family is [`Self::scan_of`]'s question). Under `AuthzPolicyRead` the read
-    /// must start exactly at one of the three range prefixes of `R`'s family (a resumed page is refused, so nothing is
-    /// read past the cap), ask at most [`AUTHZ_POLICY_READ_RANGE_CAP`] + 1 rows (one over the cap, so the caller can
-    /// tell a full range from an over-full one), and read that range for the first time in this transaction.
-    ///
-    /// # Errors
-    /// `MD_SCOPE_VIOLATION` outside those rules.
-    // SEAM-03 INV-MD-08: (S4.7 S1, the SEAM-03 owner's ruling item 2) a hard cap per range, never paged around
-    pub fn range<R: Record>(&mut self, start: &[u8], limit: u32) -> Result<(), MdError> {
-        if self.purpose != ScopePurpose::AuthzPolicyRead {
+    /// Under `NamespaceProfileAdmin`: `key` (of `family`, already checked to be this namespace's) is one the profile
+    /// scope may name: any `0xC0` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::NamespaceProfileAdmin {
             return Ok(());
         }
-        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
-        if limit > AUTHZ_POLICY_READ_RANGE_CAP.saturating_add(1) {
-            return Err(violation());
-        }
-        let Some((_, read)) = self
-            .authz_ranges
-            .iter_mut()
-            .find(|(p, _)| p.as_slice() == start && p.last() == Some(&R::FAMILY))
-        else {
-            return Err(violation());
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            FAMILY_NAMESPACE_SECURITY_PROFILE => true,
+            // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: (KMS 2e (ii-a2)) the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
         };
-        if *read {
-            return Err(violation());
-        }
-        *read = true;
-        Ok(())
+        if ok { Ok(()) } else { Err(violation()) }
     }
 
     /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
@@ -302,10 +290,8 @@ impl ScopeGate {
         if !self.restricted() {
             return Ok(());
         }
-        if self.purpose == ScopePurpose::AuthzPolicyRead {
-            // SEAM-03 INV-MD-02: (S4.7 S1) exactly one row of the system's, the own tenant's or the own namespace's
-            // binding range; another tenant's or namespace's row cannot be named
-            return if self.authz_key(family, key) {
+        if self.purpose == ScopePurpose::ClusterSessionRead {
+            return if exact_session_key(family, key) {
                 Ok(())
             } else {
                 Err(violation())
@@ -347,6 +333,7 @@ impl ScopeGate {
     pub fn get<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
         self.own_key(R::FAMILY, key)?;
+        self.profile_key(R::FAMILY, key)?;
         if self.purpose == ScopePurpose::FeedDelivery
             && R::FAMILY == FAMILY_OUTBOX_CONSUMER
             && !self.own_cursor(key)
@@ -372,10 +359,6 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
-        // SEAM-03 INV-MD-08: (S4.7 S1) a policy-read scope range-reads only through `range`, which holds the cap
-        if self.purpose == ScopePurpose::AuthzPolicyRead {
-            return Err(violation());
-        }
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
     }
 
@@ -404,9 +387,19 @@ impl ScopeGate {
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
-        // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version is appended, never overwritten
-        if self.purpose == ScopePurpose::NamespaceProfileAdmin && expected != Some(None) {
-            return Err(violation());
+        self.profile_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
+        // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
+        // (INV-MD-31), never by a plain put
+        if self.purpose == ScopePurpose::NamespaceProfileAdmin {
+            let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
+                expected.is_some()
+            } else {
+                expected == Some(None)
+            };
+            if !cas {
+                return Err(violation());
+            }
         }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
@@ -469,7 +462,7 @@ impl ScopeGate {
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
-            | ScopePurpose::AuthzPolicyRead => Err(violation()),
+            | ScopePurpose::ClusterSessionRead => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -492,6 +485,31 @@ pub fn refuse_grant_scope(scope: &MetadataScope) -> Result<(), MdError> {
     Ok(())
 }
 
+/// Under `ClusterSessionRead`: `key` is exactly one row of `family` (module doc). A `0x29` key is the system scope's
+/// with credential kind 1 and one SHA-256 digest; a `0x28` key the system scope's with one session ID; a `0x04` key
+/// any administrative scope's with one principal ID. Nothing may follow the tuple, so no key names a range or prefix.
+/// Which `0x04` home is read, and that it follows the `0x28` row, is CP-019's resolve's to enforce (it takes the home
+/// only from that row), not this per-key check's.
+// SEAM-03 INV-MD-02: (nv-stx5's ruling, condition 4) exact gets only; a forged or widened key never reaches the store
+fn exact_session_key(family: u8, key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    if h.domain != DomainClass::Administrative || h.family != family || h.record_family != family {
+        return false;
+    }
+    let system = h.admin_scope == Some(AdminScope::System);
+    let tuple = match family {
+        FAMILY_CREDENTIAL_HASH_INDEX => {
+            system && r.byte().is_ok_and(|k| k == KIND_ACCESS_TOKEN) && r.digest_sha256().is_ok()
+        }
+        FAMILY_SESSION => system && r.id().is_ok(),
+        FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
+        _ => false,
+    };
+    tuple && r.finish().is_ok()
+}
+
 /// The cursor body of a `0x72` record, through its own codec (`None` for any other record or a body that fails it).
 fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
     if R::FAMILY != FAMILY_OUTBOX_CONSUMER {
@@ -505,6 +523,3 @@ fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
 // the hand-written allow-list over every family code (ruling D3), and the cursor rules
 #[cfg(test)]
 mod tests;
-// S4.7 S1: the AuthzPolicyRead ranges, keys, cap and read-only rule
-#[cfg(test)]
-mod tests_authz;

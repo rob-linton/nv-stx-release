@@ -26,12 +26,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, io, md};
-use nv_stx_format::object_meta::{MetaEarlierRecord, ObjectMetaV1};
+use nv_stx_format::object_meta::{ChunkLink, MetaChain, MetaEarlierRecord, ObjectMetaV1};
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_metadata::authority::OutboxEventDraft;
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::publication::ChunkIds;
 use nv_stx_object_io::pipeline::put::PutReady;
 use nv_stx_object_io::pipeline::reconcile::MarkerState;
 use nv_stx_types::Cbe;
@@ -248,6 +249,22 @@ pub(crate) trait ReplayPort {
         let _ = (earlier, carrier);
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// q79 C5: an OBJECT_META v6 carrier's whole chain ([`walk_chain`]): the receipts of every record before the
+    /// carrier, in object order, each read back and checked, and the chunk identities, in chunk order. Asked only for a
+    /// carrier whose publication is not settled, as [`Self::earlier`] is. A port without it answers an error: the
+    /// carrier is held (the record's own), never published short.
+    ///
+    /// # Errors
+    /// No checked chain for `carrier`.
+    fn chain(
+        &self,
+        chain: &MetaChain,
+        earlier: &[MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<(Vec<DurabilityReceipt>, Vec<ChunkIds>), NvStxError> {
+        let _ = (chain, earlier, carrier);
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
     /// q87 MP2b (design v2 H3): holds the upload of `m`, an answered Complete this start quarantined (never published),
     /// so an Abort answers NoSuchUpload and CP-017 reclaims none of its parts (object-io `hold_upload`).
     ///
@@ -266,8 +283,14 @@ pub(crate) trait ReplayPort {
         _key: &ObjectKey,
         _commit: CommitId,
         _generation: InternalGenerationId,
+        _upload: Option<nv_stx_types::id::UploadId>,
     ) {
     }
+    /// q79 C5 (C3b, lane nv-stx's ruling, condition 2): a quarantined v6 carrier `m` (named by `carrier`): its chunks,
+    /// when its chain reads back, are noted with its commit so the DELETE that withdraws it hands them to CP-017
+    /// ([`GivenUp::note_chunks`]). A chain that does not read back notes nothing (a leak, never a loss). A port without
+    /// a registry keeps nothing.
+    fn given_up_chain(&self, _m: &ObjectMetaV1, _carrier: &DurabilityReceipt) {}
     /// Commits `draft` (one `io.replay.record_quarantined` audit event, [`quarantine_draft`]) in a transaction of its
     /// own under the scope of `scope_ctx`, which lends the namespace only, never an actor. A port without one answers
     /// an error, and the start attempt fails (fail closed: a quarantine is never silent).
@@ -568,6 +591,9 @@ pub(crate) fn carrier_segments(
                 .chain(m.records.iter().map(|x| x.locator.segment_id))
                 // q79 slice 2 (#2172 review MED): a v5 carrier's earlier records, which may sit on other pools
                 .chain(m.earlier.iter().map(|x| x.locator.segment_id))
+                // q79 C5: a v6 carrier's last link record (the rest of its chain is held by the namespace's
+                // row-less hold, C0b, while the carrier is unpublished; serve's replay)
+                .chain(m.chain.iter().map(|c| c.prev.locator.segment_id))
         })
         .collect()
 }
@@ -596,20 +622,43 @@ pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 /// same records again (their segments stay off the replay floor), even one a DELETE already withdrew, because the
 /// intrinsic checks run before its marker read; the DELETE skips a commit whose marker exists.
 #[derive(Default)]
-pub(crate) struct GivenUp(std::sync::Mutex<GivenUpMap>);
+pub(crate) struct GivenUp(
+    std::sync::Mutex<GivenUpMap>,
+    std::sync::Mutex<GivenUpChunks>,
+);
 
-/// (bucket, key bytes) → the key's given-up `(CommitId, generation)`s, in the order noted.
-type GivenUpMap =
-    std::collections::BTreeMap<([u8; 16], Vec<u8>), Vec<(CommitId, InternalGenerationId)>>;
+/// q79 C5: a given-up chained PUT's commit → its staging lease and chunk manifests, in chunk order. q79 C8b: a chained
+/// part's → its lease, its one manifest and its part.
+type GivenUpChunks = HashMap<
+    CommitId,
+    (
+        nv_stx_types::id::StagingLeaseId,
+        Vec<ManifestId>,
+        Option<nv_stx_object_io::pipeline::gc_handoff::AnsweredPart>,
+    ),
+>;
+
+/// (bucket, key bytes) → the key's given-up `(CommitId, generation, upload)`s, in the order noted; `upload` is a
+/// given-up Complete's (q79 C8c), whose withdrawal wakes the upload's reclaim gate.
+type GivenUpMap = std::collections::BTreeMap<
+    ([u8; 16], Vec<u8>),
+    Vec<(
+        CommitId,
+        InternalGenerationId,
+        Option<nv_stx_types::id::UploadId>,
+    )>,
+>;
 
 impl GivenUp {
-    /// Notes `commit` (generation `generation`) of (`bucket`, `key`) as given up; noting it again changes nothing.
+    /// Notes `commit` (generation `generation`, of `upload` for a Complete) of (`bucket`, `key`) as given up; noting it
+    /// again changes nothing.
     pub(crate) fn note(
         &self,
         bucket: BucketId,
         key: &ObjectKey,
         commit: CommitId,
         generation: InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
     ) {
         let mut m = self
             .0
@@ -618,9 +667,44 @@ impl GivenUp {
         let v = m
             .entry((*bucket.as_bytes(), key.as_bytes().to_vec()))
             .or_default();
-        if !v.iter().any(|(c, _)| c == &commit) {
-            v.push((commit, generation));
+        if !v.iter().any(|(c, _, _)| c == &commit) {
+            v.push((commit, generation, upload));
         }
+    }
+
+    /// q79 C5: notes the chunks of the given-up chained PUT `commit` (its lease and chunk manifests).
+    pub(crate) fn note_chunks(
+        &self,
+        commit: CommitId,
+        lease: nv_stx_types::id::StagingLeaseId,
+        chunks: Vec<ManifestId>,
+        part: Option<nv_stx_object_io::pipeline::gc_handoff::AnsweredPart>,
+    ) {
+        self.1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(commit, (lease, chunks, part));
+    }
+
+    /// q79 C5: the noted chunks of each of `commits` that has them (the DELETE's `withdraw_chunks`, before its event
+    /// IDs are minted).
+    pub(crate) fn chunks_of(
+        &self,
+        commits: &[(CommitId, InternalGenerationId)],
+    ) -> Vec<(
+        CommitId,
+        nv_stx_types::id::StagingLeaseId,
+        Vec<ManifestId>,
+        Option<nv_stx_object_io::pipeline::gc_handoff::AnsweredPart>,
+    )> {
+        let m = self
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        commits
+            .iter()
+            .filter_map(|(c, _)| m.get(c).map(|(l, ch, p)| (*c, *l, ch.clone(), *p)))
+            .collect()
     }
 
     /// The given-up commits of (`bucket`, `key`), in the order noted.
@@ -633,8 +717,28 @@ impl GivenUp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(*bucket.as_bytes(), key.as_bytes().to_vec()))
-            .cloned()
+            .map(|v| v.iter().map(|(c, g, _)| (*c, *g)).collect())
             .unwrap_or_default()
+    }
+
+    /// q79 C8c: the upload of each of `list` (given-up commits of (`bucket`, `key`)), in order; `None` for a PUT's.
+    pub(crate) fn uploads_of(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        list: &[(CommitId, InternalGenerationId)],
+    ) -> Vec<Option<nv_stx_types::id::UploadId>> {
+        let m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let v = m.get(&(*bucket.as_bytes(), key.as_bytes().to_vec()));
+        list.iter()
+            .map(|(c, _)| {
+                v.and_then(|v| v.iter().find(|(n, _, _)| n == c))
+                    .and_then(|(_, _, u)| *u)
+            })
+            .collect()
     }
 
     /// Forgets `withdrawn` (a committed DELETE's list) of (`bucket`, `key`); a commit noted since stays.
@@ -650,7 +754,7 @@ impl GivenUp {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let k = (*bucket.as_bytes(), key.as_bytes().to_vec());
         if let Some(v) = m.get_mut(&k) {
-            v.retain(|(c, _)| !withdrawn.iter().any(|(w, _)| w == c));
+            v.retain(|(c, _, _)| !withdrawn.iter().any(|(w, _)| w == c));
             if v.is_empty() {
                 m.remove(&k);
             }
@@ -702,6 +806,89 @@ pub(crate) fn check_earlier(
     }
     Ok(out)
 }
+
+/// q79 C5 (design note S6.19-q79-design-chunked, "Replay"): an OBJECT_META v6 carrier's chain, walked backwards from
+/// the carrier. The final chunk's earlier records (`earlier`, the v6's list) are checked by `check` ([`check_earlier`]);
+/// then each link record from `chain.prev` is read by `read_link` (its receipt, payload and CHUNK_LINK value) and must
+/// be the very record its entry names (record, locator, length, payload SHA-256). Its CHUNK_LINK must decode, name
+/// chunk index exactly one lower each step (ending at 0, with `prev` absent only there: `ChunkLink::step`), list the 15
+/// earlier records of a full chunk (each checked by `check`), and the walk must cover exactly `chain.chunks` chunks.
+/// Returns every record's receipt before the carrier, in object order, and the chunk identities in chunk order (the
+/// last the v6's final chunk's).
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for a record that cannot be read or does not match, a missing or malformed link, an index
+/// gap, a wrong count, or IDs that do not decode: the carrier is held, never published short.
+pub(crate) fn walk_chain(
+    chain: &MetaChain,
+    earlier: &[MetaEarlierRecord],
+    mut read_link: impl FnMut(&MetaEarlierRecord) -> Result<LinkRead, NvStxError>,
+    mut check: impl FnMut(&[MetaEarlierRecord]) -> Result<Vec<DurabilityReceipt>, NvStxError>,
+) -> Result<(Vec<DurabilityReceipt>, Vec<ChunkIds>), NvStxError> {
+    let held = |what: &'static str| {
+        tracing::error!(
+            what,
+            "BENCH REPLAY: a v6 carrier's chain does not check; the carrier is held"
+        );
+        integrity()
+    };
+    let ids = |c: &[u8; 16], m: &[u8; 16]| -> Result<ChunkIds, NvStxError> {
+        Ok(ChunkIds {
+            commit_id: CommitId::from_bytes(*c).map_err(|_| held("chunk commit ID"))?,
+            manifest_id: ManifestId::from_bytes(*m).map_err(|_| held("chunk manifest ID"))?,
+        })
+    };
+    let chunks = usize::try_from(chain.chunks).map_err(|_| held("chunk count"))?;
+    if chunks < 2 || earlier.len() >= CHUNK_RECORDS {
+        return Err(held("chunk count or final chunk"));
+    }
+    let final_ids = ids(&chain.final_commit_id, &chain.final_manifest_id)?;
+    let final_earlier = check(earlier)?;
+    // chunk k's receipts (its 15 earlier records, then its link record) and IDs, k from chunks - 2 down to 0
+    let mut walked: Vec<(Vec<DurabilityReceipt>, ChunkIds)> = Vec::with_capacity(chunks - 1);
+    let mut next = Some(chain.prev.clone());
+    for k in (0..chunks - 1).rev() {
+        let entry = next.take().ok_or_else(|| held("missing prev"))?;
+        let (r, payload, value) = read_link(&entry).map_err(|_| held("link record unreadable"))?;
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
+        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with its own digest (nv-stx condition 3)
+        if *r.record_id.as_bytes() != entry.record_id
+            || r.locator != entry.locator
+            || u64::try_from(payload.len()).ok() != Some(r.logical_length)
+            || digest.as_ref() != entry.sha256.as_slice()
+        {
+            return Err(held("link record does not match its entry"));
+        }
+        let link = ChunkLink::decode(&value.ok_or_else(|| held("no CHUNK_LINK"))?)
+            .map_err(|_| held("CHUNK_LINK malformed"))?;
+        let want = u32::try_from(k).map_err(|_| held("chunk index"))?;
+        next = link
+            .step(want)
+            .map_err(|_| held("CHUNK_LINK index gap"))?
+            .cloned();
+        if link.earlier.len() != CHUNK_RECORDS - 1 {
+            return Err(held("a chunk that is not full"));
+        }
+        let mut receipts = check(&link.earlier)?;
+        receipts.push(r);
+        walked.push((receipts, ids(&link.commit_id, &link.manifest_id)?));
+    }
+    if next.is_some() {
+        return Err(held("chain longer than its count"));
+    }
+    let mut receipts = Vec::with_capacity(chunks * CHUNK_RECORDS);
+    let mut out_ids = Vec::with_capacity(chunks);
+    for (r, i) in walked.into_iter().rev() {
+        receipts.extend(r);
+        out_ids.push(i);
+    }
+    receipts.extend(final_earlier);
+    out_ids.push(final_ids);
+    Ok((receipts, out_ids))
+}
+
+/// q79 C5: the records of one chunk (one inline page).
+const CHUNK_RECORDS: usize = nv_stx_object_io::pipeline::engine::MAX_INLINE_RECORDS as usize;
 
 fn integrity() -> NvStxError {
     NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()
@@ -913,7 +1100,16 @@ pub(crate) fn replay_namespace_quarantining(
             }
             // S6.23 slice D2-1: a later DELETE of its key withdraws it (a meta whose IDs do not decode names no key)
             if let Ok(n) = named(&m) {
-                port.given_up(n.bucket, &n.key, n.commit_id, n.generation);
+                // q79 C8c: a given-up Complete's upload, so the DELETE's withdrawal wakes its reclaim gate
+                let upload = m
+                    .complete
+                    .as_ref()
+                    .and_then(|c| nv_stx_types::id::UploadId::from_bytes(c.upload_id).ok());
+                port.given_up(n.bucket, &n.key, n.commit_id, n.generation, upload);
+                // q79 C5: a chained PUT's withdrawal hands its chunks to CP-017 (C3b condition 2)
+                if m.chain.is_some() {
+                    port.given_up_chain(&m, &receipt);
+                }
             }
             audits.push(QuarantineAudit {
                 at,
@@ -1148,8 +1344,11 @@ fn replay_one(
         Decision::Publish => {
             // q79 slice 4: a v5 carrier (the body's last record) is replayed with the earlier records it lists, each
             // read back and checked against its entry before the replay (`ReplayPort::earlier`); a 2-sync meta never
-            let v5 = !m.carrier_is_object && !m.earlier.is_empty();
-            if !m.carrier_is_object && !v5 {
+            // q79 C5: a v6 carrier (a chained body's final record; its final chunk may be the carrier alone, with no
+            // earlier record) is replayed with its whole chain, walked only once its marker reads Absent
+            let v6 = !m.carrier_is_object && m.chain.is_some();
+            let v5 = !m.carrier_is_object && !m.earlier.is_empty() && !v6;
+            if !m.carrier_is_object && !v5 && !v6 {
                 tracing::error!(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
@@ -1184,7 +1383,12 @@ fn replay_one(
             // marker below reads Absent (an unsettled publication), so a start's cost never scales with the data already
             // published; until then its job carries the carrier's receipt alone, which only the marker read sees
             let pending_v5 = v5.then(|| (m.earlier.clone(), receipt.clone()));
-            let (ready, verdict) = if v5 {
+            let pending_v6 = m
+                .chain
+                .clone()
+                .filter(|_| v6)
+                .map(|c| (c, m.earlier.clone(), receipt.clone()));
+            let (ready, verdict) = if v5 || v6 {
                 PutReady::recovered_records(
                     n.commit_id,
                     receipt.logical_length,
@@ -1243,6 +1447,8 @@ fn replay_one(
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
+                chunks: Vec::new(),
+                staged_event_id: None,
                 part,
                 complete,
             };
@@ -1267,6 +1473,31 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
+                    // q79 C5: a chained body is published with every record its chain names, chunked under the identities
+                    // minted at its admit (a chunk already staged by an earlier attempt is resumed, never re-staged)
+                    let job = match pending_v6 {
+                        None => job,
+                        Some((chain, earlier, carrier)) => {
+                            let (mut receipts, chunks) =
+                                port.chain(&chain, &earlier, &carrier).map_err(own)?;
+                            receipts.push(carrier);
+                            let (ready, verdict) = PutReady::recovered_records(
+                                n.commit_id,
+                                carried,
+                                m.sha256,
+                                receipts,
+                            )
+                            .map_err(own)?;
+                            let (_, staged, _) = ids()?;
+                            Job {
+                                ready,
+                                verdict,
+                                chunks,
+                                staged_event_id: Some(staged),
+                                ..job
+                            }
+                        }
+                    };
                     let job = match pending_v5 {
                         None => job,
                         Some((earlier, carrier)) => {
@@ -1370,9 +1601,20 @@ pub(crate) struct MdReplay<'a> {
     /// q79 slice 4: reads back and checks ([`check_earlier`]) a v5 carrier's earlier records from the node's pools
     /// (`serve`'s `read_earlier`), called only for a carrier whose publication is not settled ([`ReplayPort::earlier`]).
     pub(crate) earlier: Box<EarlierReader<'a>>,
+    /// q79 C5: reads one link record of a v6 carrier's chain from the node's pools (`serve`'s `read_link`): its
+    /// receipt, payload and CHUNK_LINK value, checked by [`walk_chain`].
+    pub(crate) link: Box<LinkReader<'a>>,
     /// S6.23 slice D2-1: where a quarantined meta's commit is noted for its key's DELETE.
     pub(crate) given_up: std::sync::Arc<GivenUp>,
 }
+
+/// [`MdReplay::link`]: one link record (its entry, and the carrier's receipt for its namespace) to its receipt, payload
+/// and CHUNK_LINK value.
+pub(crate) type LinkReader<'a> =
+    dyn Fn(&MetaEarlierRecord, &DurabilityReceipt) -> Result<LinkRead, NvStxError> + 'a;
+
+/// One link record read back: its receipt, payload and CHUNK_LINK value (`None` when its header carries none).
+pub(crate) type LinkRead = (DurabilityReceipt, Vec<u8>, Option<Vec<u8>>);
 
 /// [`MdReplay::earlier`]: a v5 carrier's earlier records (and the carrier's receipt) to their checked receipts.
 pub(crate) type EarlierReader<'a> = dyn Fn(&[MetaEarlierRecord], &DurabilityReceipt) -> Result<Vec<DurabilityReceipt>, NvStxError>
@@ -1385,8 +1627,9 @@ impl ReplayPort for MdReplay<'_> {
         key: &ObjectKey,
         commit: CommitId,
         generation: InternalGenerationId,
+        upload: Option<nv_stx_types::id::UploadId>,
     ) {
-        self.given_up.note(bucket, key, commit, generation);
+        self.given_up.note(bucket, key, commit, generation, upload);
     }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         let Some(upto) = self.upto else {
@@ -1449,6 +1692,55 @@ impl ReplayPort for MdReplay<'_> {
         carrier: &DurabilityReceipt,
     ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
         (self.earlier)(earlier, carrier)
+    }
+
+    fn chain(
+        &self,
+        chain: &MetaChain,
+        earlier: &[MetaEarlierRecord],
+        carrier: &DurabilityReceipt,
+    ) -> Result<(Vec<DurabilityReceipt>, Vec<ChunkIds>), NvStxError> {
+        walk_chain(
+            chain,
+            earlier,
+            |e| (self.link)(e, carrier),
+            |es| (self.earlier)(es, carrier),
+        )
+    }
+
+    fn given_up_chain(&self, m: &ObjectMetaV1, carrier: &DurabilityReceipt) {
+        let (Some(chain), Ok(n)) = (m.chain.as_ref(), named(m)) else {
+            return;
+        };
+        match self.chain(chain, &m.earlier, carrier) {
+            Ok((receipts, chunks)) => {
+                if let Some(r) = receipts.first() {
+                    // q79 C8b: a chained part's leaves are pages of its one manifest (the final manifest ID)
+                    let part = m.part.as_ref().and_then(|p| {
+                        Some(nv_stx_object_io::pipeline::gc_handoff::AnsweredPart {
+                            upload: nv_stx_types::id::UploadId::from_bytes(p.upload_id).ok()?,
+                            part_number: u16::try_from(p.part_number).ok()?,
+                            leaves: u16::try_from(chain.chunks).ok()?,
+                        })
+                    });
+                    let manifests = match part {
+                        Some(_) => vec![n.manifest_id],
+                        None => chunks.iter().map(|c| c.manifest_id).collect(),
+                    };
+                    if m.part.is_some() && part.is_none() {
+                        // a part section that does not decode: a leak, never a loss (its first leaf's kind 9 stays)
+                        return;
+                    }
+                    self.given_up
+                        .note_chunks(n.commit_id, r.staging_lease_id, manifests, part);
+                }
+            }
+            // a leak, never a loss: chunk 0's own kind-6 handoff still names every chunk it staged
+            Err(_) => tracing::warn!(
+                commit_id = %hex16(n.commit_id.as_bytes()),
+                "BENCH REPLAY: a quarantined v6 carrier's chain does not read back; its DELETE hands no chunks over"
+            ),
+        }
     }
 
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {

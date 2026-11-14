@@ -2,8 +2,8 @@
 // x-nv-stx-seam-version: 1.0
 //
 // SEAM-03 §3.6 record bodies for SEAM-14 §3.9 role bindings (S4.7 slice S1, WP-D3-07; SEAM-03 owner's schema ruling of
-// 14 November 2026, item 1): the administrative RoleBinding `0x06` body (`schema_id` 0x0333, `schema_version` 1),
-// scope System or Tenant, and the namespace NamespaceRoleBinding `0x43` body (0x0334, v1), scope Namespace, Bucket or
+// 14 November 2026, item 1, re-allocated the same day): the administrative RoleBinding `0x06` body (`schema_id` 0x0E02,
+// `schema_version` 1), scope System or Tenant, and the namespace NamespaceRoleBinding `0x43` body (0x0E01, v1), scope Namespace, Bucket or
 // Prefix (SEAM-14 §3.3 placement table). Both are keyed `binding_id:id128`, and the body's `binding_id` equals the
 // key's (R9's rule, `Record::self_key`). Ownership (tenant, namespace) is in the §3.5 value header, never in the body
 // (INV-MD-05). Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED, including `conditions` past
@@ -47,7 +47,7 @@ message BindingCondition {
   }
 }
 
-// 0x0333, administrative family 0x06.
+// 0x0E02, administrative family 0x06.
 message RoleBinding {
   bytes binding_id = 1;                       // RoleBindingId (SEAM-02 0x00D4 `rb`), 16 B, never all-zero; the key's
   oneof subject {
@@ -64,7 +64,7 @@ message RoleBinding {
   optional uint64 not_after_ns = 11;          // Unix ns on trusted time, >= 1 when present; absent = no expiry
 }
 
-// 0x0334, namespace family 0x43: the RoleBinding fields, scope Namespace, Bucket or Prefix of the key's namespace.
+// 0x0E01, namespace family 0x43: the RoleBinding fields, scope Namespace, Bucket or Prefix of the key's namespace.
 message NamespaceRoleBinding {
   bytes binding_id = 1;
   oneof subject {

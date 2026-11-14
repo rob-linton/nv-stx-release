@@ -416,9 +416,9 @@ pub enum Permission {
 }
 
 /// SEAM-14 §3.9 `effective_permission` for a namespace target: whether `principal` may perform `target.action` on
-/// `target.namespace` at trusted time `now_ns` (Unix ns), given the bindings the caller read for it (CP-019
-/// `authz_read::bindings`: the system's and the target tenant's RoleBinding `0x06` rows and the namespace's `0x43`
-/// rows). Pure and fail closed: only a binding that passes every rule below grants, and nothing denies but the absence
+/// `target.namespace` at trusted time `now_ns` (Unix ns), given the bindings the caller read for it in one
+/// snapshot under their guards (the namespace's `0x43` rows: CP-019 `ReadPolicyState` field 11; the system's and the
+/// target tenant's RoleBinding `0x06` rows once their read scope lands). Pure and fail closed: only a binding that passes every rule below grants, and nothing denies but the absence
 /// of a grant (bindings are grant-only).
 ///
 /// A binding counts only when it is the principal's own, `Active`, not past `not_after_ns`, scoped System (for a

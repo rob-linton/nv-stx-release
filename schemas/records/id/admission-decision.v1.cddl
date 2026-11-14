@@ -27,6 +27,7 @@ service-admission-decision = {
   36 => service-scope,           ; scope
   37 => uint,                    ; config_generation
   38 => uint,                    ; development_epoch
+  ? 39 => bstr .size 16,         ; instance_id: SEAM-11 InstanceId of the admitted (node_id, role), never all zero
 }
 
 common = (

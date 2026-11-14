@@ -48,6 +48,10 @@ pub(crate) struct BuildArgs {
     pub(crate) builder_image: String,
     pub(crate) allow_cargo_offline: bool,
     pub(crate) jobs: Option<String>,
+    /// `--deployment-profile`: the build record's `deployment_profile`, `None` for `bluefield` (the default and the
+    /// absent value, so a BlueField record keeps its bytes) and `generic-host` for a generic host (SEAM-19 §3.28);
+    /// the package's manifest takes the record's value (nv-stx-package `dev_package_from_dist`)
+    pub(crate) deployment_profile: Option<String>,
     /// `--build-only`: stop after the build (slice 2b); without it `pack` goes on to the package (slice 3, pack.rs).
     pub(crate) build_only: bool,
 }
@@ -55,6 +59,7 @@ pub(crate) struct BuildArgs {
 /// Parses the build half of the `pack --dir` form (pack.rs takes the package flags off first).
 pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let (mut dir, mut target, mut kind, mut image, mut jobs) = (None, None, None, None, None);
+    let mut profile = None;
     let (mut build_only, mut offline) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -71,6 +76,7 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             "--builder-kind" => value(&mut kind)?,
             "--builder-image" => value(&mut image)?,
             "-j" => value(&mut jobs)?,
+            "--deployment-profile" => value(&mut profile)?,
             "--build-only" => build_only = true,
             "--allow-cargo-offline" => offline = true,
             other => return Err(format!("unknown pack --dir argument {other:?}")),
@@ -94,6 +100,15 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         builder_image: image.unwrap_or_else(|| "unknown".to_owned()),
         allow_cargo_offline: offline,
         jobs,
+        deployment_profile: match profile.as_deref() {
+            None | Some("bluefield") => None,
+            Some("generic-host") => Some("generic-host".to_owned()),
+            Some(other) => {
+                return Err(format!(
+                    "--deployment-profile must be bluefield or generic-host, not {other:?}"
+                ));
+            }
+        },
     })
 }
 
@@ -704,7 +719,7 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
         allow_cargo_offline: a.allow_cargo_offline,
         // Q2 (SEAM-01): a plugin runs on the node, so its record is `card`; `bluefield` is the absent profile
         artifact_class: "card".to_owned(),
-        deployment_profile: None,
+        deployment_profile: a.deployment_profile.clone(),
     };
     let out = root.join("target/dist").join(&a.target).join(&name);
     if out.exists() {
@@ -826,6 +841,21 @@ mod tests {
                 .unwrap_err()
                 .contains("--target")
         );
+    }
+
+    /// `--deployment-profile`: absent and `bluefield` keep the record's absent form, `generic-host` names it, any
+    /// other word is refused (SEAM-19 §3.28).
+    #[test]
+    fn deployment_profile_flag_names_the_record_profile() {
+        let base = ["--dir", "/p", "--target", PLUGIN_TARGET];
+        let with = |p: &str| parse_build(&v(&[&base[..], &["--deployment-profile", p]].concat()));
+        assert_eq!(parse_build(&v(&base)).unwrap().deployment_profile, None);
+        assert_eq!(with("bluefield").unwrap().deployment_profile, None);
+        assert_eq!(
+            with("generic-host").unwrap().deployment_profile.as_deref(),
+            Some("generic-host")
+        );
+        assert!(with("dpu").unwrap_err().contains("--deployment-profile"));
     }
 
     #[test]

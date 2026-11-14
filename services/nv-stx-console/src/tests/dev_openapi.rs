@@ -22,7 +22,7 @@ use serde_json::Value;
 use super::dev::device;
 use super::{PASSWORD, ask, client, login};
 use crate::api::actions::{self, ROUTE_ACTIONS, Required};
-use crate::api::dev::{CardRead, card_read_path};
+use crate::api::dev::{CardRead, FaultPath, card_read_path, fault_path};
 use crate::store::tests::scratch;
 use crate::store::{ConsoleStore, Rec, TxnError};
 use crate::{TLS_CERT_FILE, init, prepare};
@@ -152,7 +152,7 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         let new_session = serde_json::json!({
             "cards": [card],
             "workspace": "ws-openapi",
-            "permitted_operations": ["builds", "artifacts", "runs", "bundles", "core_bootstraps"],
+            "permitted_operations": ["builds", "artifacts", "runs", "bundles", "core_bootstraps", "faults"],
         });
         let (st, body) = ask(request("POST", "/dev/v1/sessions", &admin, Some(&new_session)))
             .await
@@ -179,6 +179,12 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     "target": "aarch64-unknown-linux-gnu", "abi": "nvx-abi-1",
                 }),
                 "bundles" => serde_json::json!({"label": "repro-1", "artifact_digests": [digest]}),
+                "faults" => serde_json::json!({
+                    "failpoint": "mgt.journal.after_persist_before_reply",
+                    "target": {"node_id": card, "service": "nv-stx-agent"},
+                    "action": {"delay": {"ms": 5}}, "trigger": "always",
+                    "lifetime": {"max_hits": 1, "expires_ms": 60000},
+                }),
                 "core-bootstraps" => serde_json::json!({
                     "host_key_fingerprint": format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz"),
                     "account": "ubuntu", "artifact_digest": digest,
@@ -233,6 +239,18 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert_eq!(m, "GET", "{what}");
                 continue;
             }
+            if let Some(FaultPath::Item(s, n)) = fault_path(&path) {
+                // routed by the parser api.rs dispatches on; answered 404 here only because no fault exists: the
+                // created session pins no card, so the create above is CON_TARGET_MISMATCH and records nothing
+                assert_eq!((s, n), (ds.as_str(), 1), "{what}");
+                assert!(m == "GET" || m == "DELETE", "{what}");
+                assert_eq!(st, 404, "{what}: {out}");
+                continue;
+            }
+            if template.ends_with("/faults") && m == "POST" {
+                let got: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!((st, got["detail_code"].clone()), (403, "CON_TARGET_MISMATCH".into()), "{what}");
+            }
             assert_ne!(st, 404, "{what}: a served operation is routed: {out}");
             if (200..300).contains(&st) {
                 assert_shape(&doc, op, st, &out, &what);
@@ -241,8 +259,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
             }
         }
         // 19 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
-        // four D/runs operations are served since WP-D1-09, and D/reset and D/reseed since WP-D1-04 task 5
-        assert_eq!((served, held), (29, 19));
+        // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, and the four
+        // D/faults operations since S2.13 WP-D1-13
+        assert_eq!((served, held), (33, 15));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
