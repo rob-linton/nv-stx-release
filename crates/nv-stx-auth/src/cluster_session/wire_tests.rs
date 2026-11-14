@@ -35,8 +35,77 @@ fn found() -> ResolvedSession {
         },
         standing: Some(ClusterStanding {
             state_generation: PrincipalStateGeneration::new(3).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes(HOME).unwrap()),
         }),
     }
+}
+
+/// The principal's home tenant.
+const HOME: [u8; 16] = [0x61; 16];
+
+/// KMS 2e (ii-a2), nv-stx7's SEAM-14 ruling. ALLOW: a standing carries the `0x04` row's kind and home (a tenant's, and
+/// the system home as 16 zero bytes) through the round trip. DENY, never defaulted: a standing without its kind, with an
+/// unknown kind, without its home or with a home of another length; and kind or home riding with no standing.
+#[test]
+fn kms2e_ii_a2_a_standing_carries_kind_and_home_or_is_refused() {
+    let cluster = ClusterId::from_bytes(C).unwrap();
+    let (back, _) = decode(&encode_found(&found(), cluster, &AT))
+        .unwrap()
+        .found
+        .unwrap();
+    let s = back.standing.unwrap();
+    assert_eq!(s.kind, PrincipalKind::LocalUser);
+    assert_eq!(
+        s.home,
+        PrincipalHome::Tenant(TenantId::from_bytes(HOME).unwrap())
+    );
+    let mut system = found();
+    system.standing.as_mut().unwrap().kind = PrincipalKind::ServiceAccount;
+    system.standing.as_mut().unwrap().home = PrincipalHome::System;
+    let (back, _) = decode(&encode_found(&system, cluster, &AT))
+        .unwrap()
+        .found
+        .unwrap();
+    assert_eq!(back.standing, system.standing);
+    let r = SessionResolveResult::decode(encode_found(&found(), cluster, &AT).as_slice()).unwrap();
+    assert_eq!(
+        (r.standing_kind, r.standing_home.as_slice()),
+        (1, &HOME[..])
+    );
+    type Spoil = fn(&mut SessionResolveResult);
+    let deny: [(&str, Spoil); 6] = [
+        ("no kind", |r| r.standing_kind = 0),
+        ("unknown kind", |r| r.standing_kind = 7),
+        ("no home", |r| r.standing_home.clear()),
+        ("15-byte home", |r| {
+            r.standing_home.pop();
+        }),
+        ("kind without a standing", |r| {
+            r.standing_state_generation = 0;
+            r.standing_home.clear();
+        }),
+        ("home without a standing", |r| {
+            r.standing_state_generation = 0;
+            r.standing_kind = 0;
+        }),
+    ];
+    for (why, edit) in deny {
+        let mut bad = r.clone();
+        edit(&mut bad);
+        assert_eq!(
+            decode(&bad.encode_to_vec()).unwrap_err(),
+            MalformedResult,
+            "{why}"
+        );
+    }
+    // PRESERVE: no standing carries neither, and decodes as no standing
+    let mut none = r.clone();
+    none.standing_state_generation = 0;
+    none.standing_kind = 0;
+    none.standing_home.clear();
+    let (back, _) = decode(&none.encode_to_vec()).unwrap().found.unwrap();
+    assert_eq!(back.standing, None);
 }
 
 /// ALLOW: a `FOUND` body decodes to the same view, standing, cluster and time; no standing travels as 0 and comes back
@@ -128,6 +197,14 @@ fn the_decoder_refuses_what_it_cannot_represent() {
             "{lower_ms}..{upper_ms}"
         );
     }
+    // (ii-a2) a NOT_FOUND carrying only a kind or a home is refused too: the miss stays one encoding
+    let miss = SessionResolveResult::decode(encode_not_found(&AT).as_slice()).unwrap();
+    let mut kind_miss = miss.clone();
+    kind_miss.standing_kind = 1;
+    assert!(decode(&kind_miss.encode_to_vec()).is_err());
+    let mut home_miss = miss;
+    home_miss.standing_home = HOME.to_vec();
+    assert!(decode(&home_miss.encode_to_vec()).is_err());
     r.outcome = SessionResolveOutcome::NotFound as i32;
     assert!(
         decode(&r.encode_to_vec()).is_err(),
