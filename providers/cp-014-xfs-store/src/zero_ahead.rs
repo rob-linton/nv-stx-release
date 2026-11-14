@@ -298,6 +298,15 @@ impl ZeroAhead {
         self.shared.cv.notify_all();
     }
 
+    /// Stops zeroing and waits for the zeroer to exit, so no zero write lands after this returns (the seal truncates
+    /// the segment behind it; SEAM-04 §3.7 OD-PF-16).
+    pub fn stop_and_join(&mut self) {
+        self.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
     /// What zero-ahead has done so far.
     pub fn progress(&self) -> ZeroProgress {
         let (zeroed_to, steps, failed, step) =
