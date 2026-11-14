@@ -34,7 +34,7 @@
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use nv_stx_auth::AuthError;
@@ -188,6 +188,42 @@ impl LocalLogin for NodeLogin {
     }
 }
 
+/// The product realm's login of `agent.mgmt.cluster`, attached at most once and late (S1.18 wiring): the agent's
+/// start-time realm confirm (`super::realm_confirm`) fills it after storage confirms the realm, while the listeners
+/// already serve. Unset, [`authenticator_for`] answers exactly as with no product realm (503, no hash, no SCC call). The
+/// one `OnceLock` is the only synchronisation: a login reads it once, so a login that raced the attach sees either no
+/// login or the whole one, and an attached login is never replaced.
+#[derive(Clone, Default)]
+pub(crate) struct ProductLoginSlot(Arc<OnceLock<Arc<dyn LocalLogin>>>);
+
+impl ProductLoginSlot {
+    /// A slot holding `login` already (`None`: unset), as the tests and [`super::local::ClaimHost::with_product_login`]
+    /// attach one.
+    #[cfg(test)]
+    pub(crate) fn attached(login: Option<Arc<dyn LocalLogin>>) -> Self {
+        let slot = Self::default();
+        if let Some(l) = login {
+            let _ = slot.0.set(l);
+        }
+        slot
+    }
+
+    /// The attached login (`None`: not yet).
+    pub(crate) fn get(&self) -> Option<&dyn LocalLogin> {
+        self.0.get().map(AsRef::as_ref)
+    }
+
+    /// Attaches `login` if the slot is unset; `false` (and `login` dropped) if a login is attached already.
+    pub(crate) fn attach(&self, login: Arc<dyn LocalLogin>) -> bool {
+        self.0.set(login).is_ok()
+    }
+
+    /// Whether a login is attached.
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 /// The local authenticator of `authority`'s realm (agreed with S1.17 task 4).
 ///
 /// # Errors
@@ -202,7 +238,7 @@ pub(crate) fn authenticator_for(
         // SEAM-14 INV-AUZ-04: a missing product realm fails the tenant login closed, never falling back to node accounts
         Authority::Cluster => host
             .product_login
-            .as_deref()
+            .get()
             .ok_or(AuthError::DependencyUnavailable),
     }
 }

@@ -19,6 +19,7 @@ use super::*;
 use crate::mgmt::cluster_login::{
     ClusterRefusal, LOGIN_QUEUE, OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE, ProductLogin,
 };
+use crate::mgmt::realm_confirm::{self, OP_REALM_CONFIRM, Refusal};
 
 /// The cluster's product realm.
 const REALM: [u8; 16] = [0x7e; 16];
@@ -86,6 +87,10 @@ struct Stand {
     lookups: AtomicUsize,
     issues: AtomicUsize,
     probes: AtomicUsize,
+    /// (S1.18 wiring) The answer to `internal.auz.realm_confirm`: `None` is storage's refusal (no realm row yet, 503
+    /// `AUZ_DEPENDENCY_UNAVAILABLE`), `Some(body)` a 200 with that body.
+    realm_answer: Mutex<Option<Vec<u8>>>,
+    confirms: AtomicUsize,
 }
 
 impl Stand {
@@ -102,7 +107,26 @@ impl Stand {
             lookups: AtomicUsize::new(0),
             issues: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
+            realm_answer: Mutex::new(Some(issue_wire::encode_realm_confirmed(
+                &REALM,
+                cluster(9).as_bytes(),
+            ))),
+            confirms: AtomicUsize::new(0),
         })
+    }
+
+    /// Storage's realm confirm: the request names nothing; the answer is [`Stand::realm_answer`].
+    fn realm_confirm(&self, req: &DispatchRequest) -> DispatchResponse {
+        self.confirms.fetch_add(1, Ordering::SeqCst);
+        assert!(req.body.is_empty(), "the agent never names a realm");
+        match self.realm_answer.lock().unwrap().clone() {
+            Some(body) => ok(body),
+            None => nv_stx_mgmt_api::dispatch::problem_response(
+                auz::AUZ_DEPENDENCY_UNAVAILABLE,
+                &<[u8; 16]>::try_from(req.request_id.as_slice()).unwrap(),
+            )
+            .unwrap(),
+        }
     }
 
     fn counts(&self) -> (usize, usize, usize) {
@@ -278,12 +302,31 @@ fn issuer_host(
     last: u8,
     stand: &Arc<Stand>,
 ) -> (Arc<ClaimHost>, Arc<Seen>, Arc<ProductLogin>) {
+    let (scc, seen) = stand_scc(stand);
+    let shared = Arc::clone(&scc) as Arc<dyn crate::mgmt::cluster_session::StorageScc>;
+    let product = Arc::new(
+        ProductLogin::new(
+            Arc::clone(&shared),
+            RealmId::from_bytes(REALM).unwrap(),
+            cluster(9),
+            PasswordPolicy::FLOOR,
+        )
+        .unwrap(),
+    );
+    let h = host_over(store, last, scc)
+        .with_product_login(Some(Arc::clone(&product) as Arc<dyn LocalLogin>));
+    (Arc::new(h), seen, product)
+}
+
+/// The stand-in storage role answering from `stand` on the agent's own `SupervisorStorageScc` (the real SCC codec).
+fn stand_scc(stand: &Arc<Stand>) -> (Arc<SupervisorStorageScc>, Arc<Seen>) {
     let profile = profile_storage();
     let st = Arc::clone(stand);
     let answer: Answer = Arc::new(move |req: &DispatchRequest| match req.operation.as_str() {
         OP_ACCOUNT_LOOKUP => st.lookup(req),
         OP_SESSION_ISSUE => st.issue(req),
         OP_SESSION_RESOLVE => st.resolve(req),
+        OP_REALM_CONFIRM => st.realm_confirm(req),
         _ => profile(req),
     });
     let seen = Arc::new(Seen::default());
@@ -301,29 +344,24 @@ fn issuer_host(
             }) as Box<dyn SccTransport + Send>)
         },
     ));
+    (scc, seen)
+}
+
+/// A host of node `last` (journal `store`) whose cluster listener verifies with [`ClusterVerifier`] and dispatches the
+/// security-profile route to a real CP-023 over `scc`, with no product login attached.
+fn host_over(store: &Arc<Mutex<Store>>, last: u8, scc: Arc<SupervisorStorageScc>) -> ClaimHost {
     let shared = Arc::clone(&scc) as Arc<dyn crate::mgmt::cluster_session::StorageScc>;
-    let product = Arc::new(
-        ProductLogin::new(
-            Arc::clone(&shared),
-            RealmId::from_bytes(REALM).unwrap(),
-            cluster(9),
-            PasswordPolicy::FLOOR,
-        )
-        .unwrap(),
-    );
-    let verifier = ClusterVerifier::with_monotonic(Arc::clone(&shared), Arc::new(Mono::default()));
+    let verifier = ClusterVerifier::with_monotonic(shared, Arc::new(Mono::default()));
     let dispatch = crate::mgmt::cluster_dispatch::ClusterDispatch::new(
         Arc::new(Cp023(Mutex::new(cp023()))),
         scc,
     );
     let j: Arc<Mutex<dyn Journal>> = Arc::clone(store) as Arc<Mutex<dyn Journal>>;
-    let h = ClaimHost::open(j, node(last), 1_762_400_000_000)
+    ClaimHost::open(j, node(last), 1_762_400_000_000)
         .unwrap()
         .0
         .with_cluster_verifier(Some(Arc::new(verifier)))
         .with_cluster_dispatch(Some(Arc::new(dispatch)))
-        .with_product_login(Some(Arc::clone(&product) as Arc<dyn LocalLogin>));
-    (Arc::new(h), seen, product)
 }
 
 /// A fresh journal and the [`issuer_host`] over it, with `account` in storage.
@@ -962,7 +1000,7 @@ fn s118_no_secret_or_login_name_reaches_a_log() {
     let pw = phc();
     let log = Arc::new(Mutex::new(String::new()));
     let captured = |f: &Fixture, user: &str, password: &str| {
-        tracing::subscriber::with_default(Capture(Arc::clone(&log)), || f.login(user, password))
+        tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || f.login(user, password))
     };
     let f = fixture("issuer-logs", 75, root(&pw));
     let (status, _, body) = captured(&f, USER, PW);
@@ -1023,4 +1061,266 @@ fn s118_a_login_names_debug_never_prints_it() {
     assert!(!shown.contains(USER), "{shown}");
     assert_eq!(shown, format!("LoginName(len={})", USER.len()));
     assert_eq!(n.as_str(), USER);
+}
+
+// ---- S1.18 wiring: the start-time realm confirm attaches the product login (serve.rs's path) ------------------------
+
+/// A host as serve.rs builds it: its cluster login is an unset [`ProductLoginSlot`] that only the realm confirm over the
+/// same stand-in storage SCC fills.
+struct Unwired {
+    _dir: TmpDir,
+    h: Arc<ClaimHost>,
+    seen: Arc<Seen>,
+    stand: Arc<Stand>,
+    scc: Arc<dyn crate::mgmt::cluster_session::StorageScc>,
+    slot: ProductLoginSlot,
+}
+
+fn unwired(tag: &str, last: u8, account: Account) -> Unwired {
+    let dir = tmp(tag);
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&dir.0, *node(last).as_bytes()).unwrap(),
+    ));
+    let stand = Stand::new(account);
+    let (scc, seen) = stand_scc(&stand);
+    let shared = Arc::clone(&scc) as Arc<dyn crate::mgmt::cluster_session::StorageScc>;
+    let slot = ProductLoginSlot::default();
+    let h = Arc::new(host_over(&store, last, scc).with_product_login_slot(slot.clone()));
+    Unwired {
+        _dir: dir,
+        h,
+        seen,
+        stand,
+        scc: shared,
+        slot,
+    }
+}
+
+impl Unwired {
+    fn login(&self) -> (u16, String, String) {
+        ask_on(
+            &self.h,
+            Authority::Cluster,
+            &login_request("local", USER, PW),
+        )
+    }
+
+    /// The operations storage was asked, in order.
+    fn operations(&self) -> Vec<String> {
+        self.seen
+            .dispatches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|d| d.2.operation.clone())
+            .collect()
+    }
+
+    /// One confirm attempt of the production loop's (`realm_confirm::attach`) for cluster 9.
+    fn attach_once(&self) -> Result<RealmId, (Refusal, Option<String>)> {
+        realm_confirm::attach(&self.slot, &self.scc, cluster(9), PasswordPolicy::FLOOR)
+    }
+}
+
+/// DENY then ALLOW (S1.18 wiring; must-have). Before the realm confirm, a cluster login on the real route is 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no hash computed (the node realm's counter does not move and no product login
+/// exists) and no SCC call at all. The production loop (`realm_confirm::run`) then sends exactly one
+/// `internal.auz.realm_confirm` to storage's Authorization role under the host's own origin with an empty body (the
+/// agent names no realm), and attaches. The same login is then `201` with an `nvx1a_` access token for the tenant root
+/// (a principal homed `Tenant(HOME_TENANT)`, as #2332's T1 writes the root; the issue carries that home), and the token
+/// passes `verify_cluster_access` on the security-profile PATCH (`200`). A second run attaches nothing more.
+#[test]
+fn s118_wiring_a_cluster_login_is_503_until_the_realm_confirm_and_201_after() {
+    let u = unwired("wiring-allow", 80, root(&phc()));
+    let node_hashes = u.h.node_login.computed();
+    let (status, _, body) = u.login();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(detail(&body), "AUZ_DEPENDENCY_UNAVAILABLE");
+    assert_eq!(u.h.node_login.computed(), node_hashes, "no hash computed");
+    assert!(u.operations().is_empty(), "no SCC call before the confirm");
+    assert!(!u.slot.is_attached());
+
+    let attached = rt().block_on(realm_confirm::run(
+        u.slot.clone(),
+        Arc::clone(&u.scc),
+        cluster(9),
+        PasswordPolicy::FLOOR,
+        |_| async {},
+    ));
+    assert_eq!(attached, Some(RealmId::from_bytes(REALM).unwrap()));
+    assert!(u.slot.is_attached());
+    {
+        let d = u.seen.dispatches.lock().unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, HandlerRole::Authorization.wire());
+        assert_eq!(d[0].1, Origin::Host);
+        assert_eq!(d[0].2.operation, OP_REALM_CONFIRM);
+        assert!(d[0].2.body.is_empty(), "the agent names no realm");
+    }
+
+    let (status, _, body) = u.login();
+    assert_eq!(status, 201, "{body}");
+    let token = json(&body)["access_token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("nvx1a_"), "{body}");
+    assert_eq!(
+        json(&body)["session"]["audience"],
+        format!("nv-stx-mgmt:cluster:{}", cluster(9).to_text())
+    );
+    assert_eq!(
+        u.h.node_login.computed(),
+        node_hashes,
+        "never the node realm"
+    );
+    {
+        let d = u.seen.dispatches.lock().unwrap();
+        let ops: Vec<&str> = d.iter().map(|x| x.2.operation.as_str()).collect();
+        assert_eq!(ops, [OP_REALM_CONFIRM, OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE]);
+        assert_eq!(
+            issue_wire::decode_lookup_request(&d[1].2.body).unwrap(),
+            (REALM, USER.to_owned()),
+            "the lookup names the confirmed realm"
+        );
+        let IssueAsk::Issue(i) = issue_wire::decode_issue_request(&d[2].2.body).unwrap() else {
+            panic!("a probe after a match");
+        };
+        assert_eq!(i.home, Some(HOME_TENANT), "the tenant root's home");
+        assert_eq!(i.realm_id, REALM);
+    }
+    let (status, _, body) = patch_with(&u.h, &format!("Bearer {token}"), "\"r1\"");
+    assert_eq!(status, 200, "{body}");
+
+    let again = rt().block_on(realm_confirm::run(
+        u.slot.clone(),
+        Arc::clone(&u.scc),
+        cluster(9),
+        PasswordPolicy::FLOOR,
+        |_| async {},
+    ));
+    assert_eq!(again, None);
+    assert_eq!(
+        u.stand.confirms.load(Ordering::SeqCst),
+        1,
+        "no second confirm"
+    );
+}
+
+/// DENY then ALLOW (S1.18 wiring): storage starts after the agent. While storage refuses the confirm (no realm row
+/// yet), the slot stays unset and the loop waits 1, 2, 4 s (the bounded backoff) between attempts; once storage
+/// confirms, it attaches. The refusal is logged once at WARN (the same refusal again only at DEBUG) and the attach
+/// once at INFO, naming the realm and the cluster.
+#[test]
+fn s118_wiring_the_confirm_retries_with_backoff_until_storage_confirms() {
+    let u = unwired("wiring-retry", 81, root(&phc()));
+    *u.stand.realm_answer.lock().unwrap() = None;
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(Mutex::new(String::new()));
+    let attached = tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
+        let (w, st, slot) = (Arc::clone(&waits), Arc::clone(&u.stand), u.slot.clone());
+        rt().block_on(realm_confirm::run(
+            u.slot.clone(),
+            Arc::clone(&u.scc),
+            cluster(9),
+            PasswordPolicy::FLOOR,
+            move |d| {
+                assert!(!slot.is_attached(), "attached before storage confirmed");
+                let mut w = w.lock().unwrap();
+                w.push(d);
+                if w.len() == 3 {
+                    *st.realm_answer.lock().unwrap() = Some(issue_wire::encode_realm_confirmed(
+                        &REALM,
+                        cluster(9).as_bytes(),
+                    ));
+                }
+                async {}
+            },
+        ))
+    });
+    assert_eq!(attached, Some(RealmId::from_bytes(REALM).unwrap()));
+    assert_eq!(
+        *waits.lock().unwrap(),
+        [1, 2, 4].map(std::time::Duration::from_secs).to_vec()
+    );
+    assert_eq!(u.stand.confirms.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        u.stand.counts(),
+        (0, 0, 0),
+        "no account read by the confirm"
+    );
+    let text = log.lock().unwrap().clone();
+    let lines = |level: &str, msg: &str| {
+        text.lines()
+            .filter(|l| l.starts_with(level) && l.contains(msg))
+            .count()
+    };
+    assert_eq!(
+        lines("WARN", "the product realm is not confirmed"),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        lines("DEBUG", "cluster login not attached yet"),
+        2,
+        "{text}"
+    );
+    assert_eq!(lines("INFO", "cluster login attached"), 1, "{text}");
+    assert!(text.contains(&RealmId::from_bytes(REALM).unwrap().to_text()));
+    assert!(text.contains("AUZ_DEPENDENCY_UNAVAILABLE"), "{text}");
+    assert!(!text.contains(PW) && !text.contains(USER), "{text}");
+}
+
+/// DENY (S1.18 wiring): a realm answer for another cluster, a malformed body (garbage, a zero realm, an unknown field)
+/// and storage's refusal each leave the slot unset, and a cluster login stays 503 with no account read. ALLOW on the
+/// same fixture: the answer for this cluster attaches, and the login is `201`. A start that serves no cluster listener,
+/// or whose cluster is unknown, leaves the slot unset and asks storage nothing.
+#[test]
+fn s118_wiring_another_clusters_realm_or_a_malformed_answer_attaches_nothing() {
+    let u = unwired("wiring-deny", 82, root(&phc()));
+    let mut unknown = issue_wire::encode_realm_confirmed(&REALM, cluster(9).as_bytes());
+    unknown.extend_from_slice(&[0x18, 0x01]);
+    for (what, answer, want) in [
+        (
+            "another cluster's realm",
+            Some(issue_wire::encode_realm_confirmed(
+                &REALM,
+                cluster(8).as_bytes(),
+            )),
+            Refusal::OtherCluster,
+        ),
+        ("garbage", Some(vec![0xFF; 9]), Refusal::Malformed),
+        (
+            "a zero realm",
+            Some(issue_wire::encode_realm_confirmed(
+                &[0; 16],
+                cluster(9).as_bytes(),
+            )),
+            Refusal::Malformed,
+        ),
+        ("an unknown field", Some(unknown), Refusal::Malformed),
+        ("storage's refusal", None, Refusal::Refused(503)),
+    ] {
+        *u.stand.realm_answer.lock().unwrap() = answer;
+        let got = u.attach_once().unwrap_err();
+        assert_eq!(got.0, want, "{what}");
+        assert!(!u.slot.is_attached(), "{what}");
+        let (status, _, body) = u.login();
+        assert_eq!(status, 503, "{what}: {body}");
+        assert_eq!(u.stand.counts(), (0, 0, 0), "{what}: no account read");
+    }
+    *u.stand.realm_answer.lock().unwrap() = Some(issue_wire::encode_realm_confirmed(
+        &REALM,
+        cluster(9).as_bytes(),
+    ));
+    assert_eq!(
+        u.attach_once().unwrap(),
+        RealmId::from_bytes(REALM).unwrap()
+    );
+    let (status, _, body) = u.login();
+    assert_eq!(status, 201, "{body}");
+
+    let before = u.operations().len();
+    for (serves, known) in [(false, Ok(cluster(9))), (true, Err("no bundle".to_owned()))] {
+        let slot = realm_confirm::start(serves, known, Arc::clone(&u.scc), PasswordPolicy::FLOOR);
+        assert!(!slot.is_attached());
+    }
+    assert_eq!(u.operations().len(), before, "nothing asked of storage");
 }

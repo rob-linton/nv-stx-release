@@ -91,7 +91,7 @@ fn take_looked() -> Option<Looked> {
 
 /// One host-origin dispatch to storage's Authorization role under a fresh request ID, with no wall-clock deadline
 /// (storage clamps it to its own now + 5 s; the SCC bounds the wait on the monotonic clock).
-fn send(
+pub(crate) fn send(
     scc: &dyn StorageScc,
     operation: &str,
     body: Vec<u8>,

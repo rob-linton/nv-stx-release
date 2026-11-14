@@ -1001,6 +1001,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         )
         .map(std::sync::Arc::new)
     });
+    // S1.18 wiring: agent.mgmt.cluster's product login, attached once storage confirms the product realm from its own
+    // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
+    let product_login = mgmt::realm_confirm::start(
+        !cluster_listeners.is_empty(),
+        crate::attest::agent_cluster(
+            &identity,
+            {
+                use nv_stx_identity::floors::FloorStore as _;
+                let f = node.floors.load().ok();
+                f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+            },
+            &node.node_id,
+        ),
+        std::sync::Arc::clone(&storage_scc)
+            as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+        *claim_host.password_policy(),
+    );
     let claim_host = std::sync::Arc::new(
         claim_host
             .with_broker(Some(std::sync::Arc::new(
@@ -1014,10 +1031,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::clone(&storage_scc)
                     as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
             )))
-            // S1.18 issuer: the product realm's login (mgmt::cluster_login::ProductLogin over this storage SCC) needs the
-            // cluster's product realm ID and cluster ID, which the agent has no source for until the 9b-3 root realm
-            // seed lands; until then no product login is attached and a cluster login fails closed, 503
-            .with_product_login(None)
+            // S1.18 issuer: the product realm's login (mgmt::cluster_login::ProductLogin over this storage SCC), late-bound
+            .with_product_login_slot(product_login)
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
             .with_cluster_dispatch(Some(std::sync::Arc::new(

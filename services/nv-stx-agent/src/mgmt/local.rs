@@ -119,9 +119,10 @@ pub(crate) struct ClaimHost {
     /// The node realm's local login (S1.5 PR-3): the authenticator over the same store, and its attempt throttle.
     pub(crate) node_login: super::session::NodeLogin,
     /// The product realm's login on `agent.mgmt.cluster` (S1.17 task 4; S1.18 issuer: `cluster_login::ProductLogin`,
-    /// over storage's SCC). `None` in production until the agent has the cluster's product realm ID (the 9b-3 root
-    /// realm seed), so a `Cluster` login fails closed (SEAM-14 INV-AUZ-04). Tests attach one.
-    pub(crate) product_login: Option<Arc<dyn super::session::LocalLogin>>,
+    /// over storage's SCC). Unset until the start-time realm confirm (`super::realm_confirm`, S1.18 wiring) has the
+    /// realm storage confirmed from its own bootstrap statement, so a `Cluster` login fails closed until then (SEAM-14
+    /// INV-AUZ-04). Tests attach one.
+    pub(crate) product_login: super::session::ProductLoginSlot,
     /// The packages store behind the upload routes (S1.7 PR-1); `None` when it could not be opened at start.
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
@@ -316,7 +317,7 @@ impl ClaimHost {
                 realm,
                 policy: PasswordPolicy::DEFAULT,
                 node_login,
-                product_login: None,
+                product_login: super::session::ProductLoginSlot::default(),
                 packages: None,
                 footprint: None,
                 metrics: None,
@@ -566,12 +567,24 @@ impl ClaimHost {
         self
     }
 
-    /// The product realm's login of `agent.mgmt.cluster` (S1.18 issuer: [`super::cluster_login::ProductLogin`]).
+    /// The product realm's login of `agent.mgmt.cluster` (S1.18 issuer: [`super::cluster_login::ProductLogin`]),
+    /// attached at once (tests; production fills the slot late, [`Self::with_product_login_slot`]).
+    #[cfg(test)]
     pub(crate) fn with_product_login(
         mut self,
         login: Option<Arc<dyn super::session::LocalLogin>>,
     ) -> Self {
-        self.product_login = login;
+        self.product_login = super::session::ProductLoginSlot::attached(login);
+        self
+    }
+
+    /// The product realm's login slot, filled late by the start-time realm confirm (S1.18 wiring,
+    /// [`super::realm_confirm::start`]).
+    pub(crate) fn with_product_login_slot(
+        mut self,
+        slot: super::session::ProductLoginSlot,
+    ) -> Self {
+        self.product_login = slot;
         self
     }
 
