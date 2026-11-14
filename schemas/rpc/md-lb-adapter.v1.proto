@@ -240,6 +240,9 @@ message ResolveReadRequest {
   bytes version = 4;              // PublicVersionSelector, DM-CBE
   optional bytes range = 5;       // ByteRange, DM-CBE; absent: the whole object
   uint32 window_pages = 6;        // 1..=16
+  // S3.5 slice 3a: the caller guards a derived (lineage) version's GET, HEAD and COPY source itself. When false (a
+  // caller from before the field), CP-019 refuses a version carrying lineage with EXT_LINEAGE_DENIED, never planning it
+  bool lineage_aware = 7;
 }
 
 // SEAM-02 InstanceRef, wire-identical to `nvstx.rpc.v1.InstanceRef` (SEAM-08 `schemas/rpc/v1/envelope.proto`, moving
@@ -290,6 +293,7 @@ message LbReadPlan {
   bytes content_type = 14;                     // 0.22: 0..=1,024 bytes as stored (R3); empty: absent
   repeated UserMetadataEntry user_metadata = 15; // 0.22: as stored, in the stored order; names plus values <= 2,048 bytes (R3)
   repeated Tag tags = 16;                      // S4.6 (pilot): the ObjectTags 0x15 set as stored; empty: none; else 1..=10, keys ascending; none for a delete marker
+  bytes lineage_ref = 17;                      // S3.5 slice 3a: ObjectVersion field 24, the DerivedArtifactId of a derived output; empty, or 16 bytes non-zero (strict); none for a delete marker
 }
 
 // S4.6 (pilot): one S3 tag; key 1..=128 and value 0..=256 Unicode characters of UTF-8.

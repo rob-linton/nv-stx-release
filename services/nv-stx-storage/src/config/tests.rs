@@ -103,6 +103,17 @@ pub(crate) fn valid_config(tag: &str) -> StorageConfig {
     parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
 }
 
+/// S1.17: [`valid_config`] parsed with `authz.cp018_provider = release` (`None`: the key absent), for a test of the
+/// start's admission step.
+#[cfg(feature = "provider-cp-018")]
+pub(crate) fn config_with_cp018(tag: &str, release: Option<&str>) -> StorageConfig {
+    let mut v = values(tag);
+    if let Some(r) = release {
+        v["authz"] = json!({ "cp018_provider": r });
+    }
+    parse_t(&file(v, ROLE)).expect("a valid configuration")
+}
+
 fn refused(v: Value) -> StorageConfigError {
     parse_t(&file(v, ROLE)).expect_err("refused")
 }
@@ -1605,9 +1616,59 @@ fn s42_the_bed_build_takes_the_cp018_provider_release() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// S4.2, DENY at the parser: a build without `bed-config-source` (no broker) refuses `[authz]` as an unknown key (exit
-/// 78). PRESERVE: the same values without it load.
-#[cfg(not(feature = "bed-config-source"))]
+/// S1.17 (WP-D0-17), ALLOW and PRESERVE: a product build with CP-018 linked (`default`, `generic`: no
+/// `bed-config-source`) takes `authz.cp018_provider` with the bed's key, parser and meaning; the oracle is the bed test's
+/// above. Absent admits no provider (`None`). DENY: the same malformed values and an unknown key in the table are
+/// refused at load (exit 78), never read as "no provider".
+#[cfg(all(feature = "provider-cp-018", not(feature = "bed-config-source")))]
+#[test]
+fn s117_a_product_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("p-cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_t(&file(values("p-cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("p-cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: CP018_PROVIDER_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("p-cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.2, DENY at the parser: a build without CP-018 linked (S1.17: before it, every build without `bed-config-source`)
+/// has nothing to admit and refuses `[authz]` as an unknown key (exit 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "provider-cp-018"))]
 #[test]
 fn s42_authz_is_refused_outside_a_bed_config_source_build() {
     let mut v = values("no-authz");

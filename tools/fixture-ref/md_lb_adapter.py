@@ -320,12 +320,14 @@ def lb_ctx(guards=None):
             + f_bytes(5, cred_ref()) + f_varint(6, 9) + f_bytes(7, gs))
 
 
-def resolve_read(ctx=b"default", bucket=BUCKET, key_=b"photos/cat.jpg", version=None, rng=None, window=4):
+def resolve_read(ctx=b"default", bucket=BUCKET, key_=b"photos/cat.jpg", version=None, rng=None, window=4, aware=False):
+    """`aware`: S3.5 slice 3a field 7 `lineage_aware`, a proto3 bool (omitted when false)."""
     ctx = lb_ctx() if ctx == b"default" else ctx
     version = sel_current() if version is None else version
     c = b"" if ctx is None else f_present(1, ctx)
     r = b"" if rng is None else f_present(5, rng)
-    return c + f_bytes(2, bucket) + f_bytes(3, key_) + f_bytes(4, version) + r + f_varint(6, window)
+    return (c + f_bytes(2, bucket) + f_bytes(3, key_) + f_bytes(4, version) + r + f_varint(6, window)
+            + f_varint(7, 1 if aware else 0))
 
 
 def instance_ref(iid=INSTANCE, gen=2):
@@ -367,16 +369,20 @@ def meta_entry(name, value):
 
 
 def lb_read_plan(pages=None, kind=1, release=1, seq=3, conf=90, etag=b"\x9a" * 16, length=5, gen=GEN,
-                 plan=PLAN_TOKEN, pubver=AUTO, lastmod=LAST_MODIFIED, ctype=CTYPE, meta=None):
+                 plan=PLAN_TOKEN, pubver=AUTO, lastmod=LAST_MODIFIED, ctype=CTYPE, meta=None, lineage=b""):
     """`pubver` AUTO: Versioned(GEN); None: field 12 absent (the null version); bytes: those DM-CBE bytes.
-    `meta` None: USER_META; a list of (name, value): those entries (SEAM-03 0.22 fields 12-15)."""
+    `meta` None: USER_META; a list of (name, value): those entries (SEAM-03 0.22 fields 12-15).
+    `lineage`: S3.5 slice 3a field 17 `lineage_ref` (omitted when empty, so an ordinary plan's bytes are unchanged)."""
     pages = [page()] if pages is None else pages
     pubver = public_version_versioned() if pubver is AUTO else pubver
     meta = USER_META if meta is None else meta
     return (f_bytes(1, plan) + f_bytes(2, gen) + f_varint(3, seq) + f_varint(4, kind) + f_varint(5, length)
             + f_bytes(6, etag) + f_varint(7, release) + f_repeated(8, pages) + f_varint(9, 6) + f_varint(10, 30_000)
             + f_varint(11, conf) + (b"" if pubver is None else f_present(12, pubver)) + f_varint(13, lastmod)
-            + f_bytes(14, ctype) + f_repeated(15, [meta_entry(n, v) for n, v in meta]))
+            + f_bytes(14, ctype) + f_repeated(15, [meta_entry(n, v) for n, v in meta]) + f_bytes(17, lineage))
+
+
+LINEAGE = bytes([0x51] * 16)  # S3.5 slice 3a: a DerivedArtifactId (SEAM-02 kind 0x0047), opaque 16 non-zero bytes
 
 
 def lb_read_plan_dm(**kw):
@@ -510,6 +516,9 @@ def cases():
         ("lookup-limits-namespace", LL, "-", "the namespace scope, no id", lookup_limits(scopes=[quota_scope(3, b"")])),
         ("limits-answer", LA, "-", "a bucket's four rate terms at generation 2, request_rate Max(100) up to ceiling", limits_answer()),
         ("limits-answer-no-document", LA, "-", "the four defaults, no document: generation 0 omitted", limits_answer(DEFAULT_TERMS, gen=0)),
+        # S3.5 slice 3a: ResolveReadRequest field 7 and LbReadPlan field 17 (the ordinary cases above are unchanged)
+        ("resolve-read-lineage-aware", RR, "-", "a lineage-aware caller: field 7 true (S3.5 slice 3a)", resolve_read(aware=True)),
+        ("lb-read-plan-lineage", PL, "4", "the lb-read-plan object plus a lineage link, field 17 (S3.5 slice 3a)", lb_read_plan(lineage=LINEAGE)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -693,6 +702,11 @@ def cases():
         ("la-five-terms", LA, "-", "five terms", limits_answer(RATE_TERMS + [limit_term(scope=quota_scope(3, b""))])),
         ("la-twice", LA, "-", "request_rate twice for the bucket", limits_answer([limit_term(), limit_term()])),
         ("la-scope-absent", LA, "-", "a term without its scope", limits_answer([limit_term(scope=None)])),
+        # S3.5 slice 3a: LbReadPlan field 17 is empty or exactly 16 non-zero bytes, and never on a delete marker
+        ("pl-lineage-ref-15", PL, "4", "lineage_ref of 15 bytes (S3.5 slice 3a)", lb_read_plan(lineage=LINEAGE[:15])),
+        ("pl-lineage-ref-17", PL, "4", "lineage_ref of 17 bytes (S3.5 slice 3a)", lb_read_plan(lineage=LINEAGE + b"\x51")),
+        ("pl-lineage-ref-zero", PL, "4", "lineage_ref all zero (S3.5 slice 3a)", lb_read_plan(lineage=bytes(16))),
+        ("pl-delete-marker-with-lineage", PL, "4", "a delete marker with a lineage_ref (S3.5 slice 3a)", lb_read_plan_dm(lineage=LINEAGE)),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

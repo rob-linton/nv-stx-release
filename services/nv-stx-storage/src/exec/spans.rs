@@ -42,7 +42,11 @@
 //! beyond the class, the counts and the timing, except one: `ext.hook` (WP-D1-07 task 6, SEAM-18 §3.14), the PUT's
 //! `put.admit` answered by a provider, adds an `ext` object of [`HookSpan`]'s catalogue names, the package's release
 //! digest and the outcome's code name, never a value taken from the request. The zero-plugin host runs no hook and
-//! writes no `ext.hook` line.
+//! writes no `ext.hook` line. And S2.10 c (WP-D1-10; SEAM-18 §3.14's required attributes): `exec.admit` adds
+//! `policy_generation` (the namespace policy generation the admitted context carries), and `kernel.quota.reserve` (the
+//! PUT's whole W1 step: ceiling probe and reservation) adds `quota`, the outcome only (`unlimited`, `reserved`,
+//! `admitted_local`, `refused`), never the reservation's ID or the bucket; both are written by
+//! `nv_stx_telemetry::explain::SpanAttr`, the form `nv-stxctl development explain` reads.
 //!
 //! View split (a bed build only; lane nv-stx8 S5.13, the XO's ruling of 12 November 2026: `cp019.view` was 48 % of the
 //! lb root's growth from GET c1 to c8 with no thread saturated, so split it into waiting on TiKV and waiting for a
@@ -76,6 +80,7 @@ use std::time::Instant;
 
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
+use nv_stx_telemetry::explain::SpanAttr;
 use nv_stx_telemetry::sampling::Sampler;
 use nv_stx_telemetry::trace::{TraceContext, TraceFlags};
 use nv_stx_types::id::RequestId;
@@ -174,14 +179,15 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
 }
 
 /// The provider call classes one Dispatch may record (module doc); a further class is not recorded. A committed PUT
-/// records nine (view, guards, admit, body, the writes, the permit wait, the permit view, publish, and the release on the
-/// paths that release), so 12 leaves room, also for a gated PUT's two hook lines (`put.admit`, `object.pre-publish`).
+/// records ten (view, guards, admit, the W1 quota step, body, the writes, the permit wait, the permit view, publish,
+/// and the release on the paths that release), so 13 leaves room, also for a gated PUT's two hook lines (`put.admit`,
+/// `object.pre-publish`).
 #[cfg(not(feature = "bed-config-source"))]
-pub(crate) const CHILD_OPS: usize = 12;
-/// A bed build: 12, plus the four [`ViewSplit`] lines of the Dispatch's view and the four of a GET's resolve (a gated
-/// PUT then records 15, a GET at most 13).
+pub(crate) const CHILD_OPS: usize = 13;
+/// A bed build: 13, plus the four [`ViewSplit`] lines of the Dispatch's view and the four of a GET's resolve (a gated
+/// PUT then records 16, a GET at most 13).
 #[cfg(feature = "bed-config-source")]
-pub(crate) const CHILD_OPS: usize = 20;
+pub(crate) const CHILD_OPS: usize = 21;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +199,9 @@ pub(crate) struct Child {
     pub(crate) failed: u32,
     /// The `ext.hook` attributes (SEAM-18 §3.14), only on that class's line.
     pub(crate) ext: Option<HookSpan>,
+    /// The one other attribute a class may carry (S2.10 c, module doc): `exec.admit`'s policy generation,
+    /// `kernel.quota.reserve`'s outcome. A fold keeps the first call's.
+    pub(crate) attr: Option<SpanAttr>,
 }
 
 /// What an `ext.hook` line names besides its timing (WP-D1-07 task 6; SEAM-18 §3.14): the hook, the release digest of
@@ -357,6 +366,14 @@ impl Timer {
         merge(c);
     }
 
+    /// [`Timer::end`] with the class's one attribute (S2.10 c; `None` writes none).
+    pub(crate) fn end_with(self, op: &'static str, ok: bool, attr: Option<SpanAttr>) {
+        let mut c = Child::new(op);
+        c.add(self, ok);
+        c.attr = attr;
+        merge(c);
+    }
+
     /// Records one hook call as its hook's `ext.hook` line in the Dispatch; `allowed` is whether the gate let the
     /// request through (`put.admit`'s `continue`, `object.pre-publish`'s `publish`), and a refusal counts as `failed`
     /// with the cause in the outcome.
@@ -379,6 +396,7 @@ impl Child {
             calls: 0,
             failed: 0,
             ext: None,
+            attr: None,
         }
     }
 
@@ -412,6 +430,9 @@ pub(crate) fn merge(c: Child) {
             have.calls = have.calls.saturating_add(c.calls);
             have.duration_ns = have.duration_ns.saturating_add(c.duration_ns);
             have.failed = have.failed.saturating_add(c.failed);
+            if have.attr.is_none() {
+                have.attr = c.attr;
+            }
         } else if v.len() < CHILD_OPS {
             v.push(c);
         }
@@ -665,6 +686,7 @@ mod split {
                     calls: acc.calls,
                     failed: u32::from(!ok && acc.calls > 0),
                     ext: None,
+                    attr: None,
                 });
             }
         }
@@ -717,10 +739,14 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
             h.outcome
         )
     });
+    let mut attr = String::new();
+    if let Some(a) = c.attr {
+        a.push_json(&mut attr);
+    }
     format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
          \"parent_span_id\":\"{}\",\"op\":\"{}\",\"start_unix_ns\":{},\"duration_ns\":{},\"calls\":{},\
-         \"failed\":{},\"status\":\"{}\"{ext}}}",
+         \"failed\":{},\"status\":\"{}\"{ext}{attr}}}",
         hex(&parent),
         c.op,
         c.start_unix_ns,
@@ -996,6 +1022,58 @@ mod tests {
         let l = child_line(&env, [0x34; 8], &plain);
         let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
         assert!(v.get("ext").is_none(), "{l}");
+    }
+
+    /// S2.10 c: `exec.admit`'s policy generation and `kernel.quota.reserve`'s outcome are written on their lines (a
+    /// fold keeps the first call's), and a class timed without one carries neither key.
+    #[test]
+    fn admit_and_quota_lines_carry_their_one_attribute() {
+        use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr};
+        let env = envelope(*rid().as_bytes());
+        let ((), got) = collect(|| {
+            Timer::start().end_with("exec.admit", true, Some(SpanAttr::PolicyGeneration(9)));
+            Timer::start().end_with(
+                "kernel.quota.reserve",
+                true,
+                Some(SpanAttr::Quota(QuotaOutcome::Reserved)),
+            );
+            Timer::start().end_with(
+                "kernel.quota.reserve",
+                true,
+                Some(SpanAttr::Quota(QuotaOutcome::Unlimited)),
+            );
+            Timer::start().end("cp014.write", true);
+        });
+        let v = |c: &Child| -> serde_json::Value {
+            let l = child_line(&env, [0x34; 8], c);
+            serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"))
+        };
+        assert_eq!(got.len(), 3);
+        assert_eq!(v(&got[0])["policy_generation"], 9);
+        assert_eq!(v(&got[1])["quota"], "reserved");
+        assert_eq!(v(&got[1])["calls"], 2);
+        assert!(v(&got[2]).get("policy_generation").is_none());
+        assert!(v(&got[2]).get("quota").is_none());
+        // the W1 outcome from its result and the decision it left on the PUT
+        use crate::exec::route_put::quota_outcome;
+        use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+        let q = |mode| Some(QuotaCommit { ceiling: 10, mode });
+        assert_eq!(quota_outcome(false, None), QuotaOutcome::Refused);
+        assert_eq!(quota_outcome(true, None), QuotaOutcome::Unlimited);
+        assert_eq!(
+            quota_outcome(
+                true,
+                q(QuotaMode::Reserved {
+                    reservation: None,
+                    amount: 0
+                })
+            ),
+            QuotaOutcome::Reserved
+        );
+        assert_eq!(
+            quota_outcome(true, q(QuotaMode::AdmittedLocal)),
+            QuotaOutcome::AdmittedLocal
+        );
     }
 
     /// A Dispatch's span names its request by the canonical `rq_` text the client's `x-amz-request-id` shows, with the
