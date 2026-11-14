@@ -277,8 +277,8 @@ pub(crate) trait ReplayPort {
     ) {
     }
     /// S6.23 restart replay: an answered PUT of `bucket` this replay left unpublished for a later start (its context
-    /// refused, or a writer lock refused its publication), so this node's window rows keep the bucket listed until a
-    /// start publishes it ([`LeftUnpublished`]). A port without a window keeps nothing.
+    /// refused, a writer lock refused its publication, or it was quarantined), so this node's window rows keep the
+    /// bucket listed until a start publishes it ([`LeftUnpublished`]). A port without a window keeps nothing.
     fn left_unpublished(&self, _bucket: BucketId) {}
     /// q79 C5 (C3b, lane nv-stx's ruling, condition 2): a quarantined v6 carrier `m` (named by `carrier`): its chunks,
     /// when its chain reads back, are noted with its commit so the DELETE that withdraws it hands them to CP-017
@@ -612,10 +612,10 @@ fn hex16(id: &[u8; 16]) -> String {
 pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 
 /// S6.23 restart replay: the buckets of answered PUTs this start's replay left unpublished for a later start (a refused
-/// context: no live view or stand-in, a bucket not Active, an expired admission; or a writer lock's refusal). A cluster
-/// node's window rows keep each one listed for the life of the process (`NodeWindows::hold_replayed`), so another node
-/// never serves a read of the bucket around such a write, nor commits a DELETE, lock change or DeleteBucket there that
-/// the later start's publication would undo. Filled by the attempt that succeeded: each attempt starts empty.
+/// context: no live view or stand-in, a bucket not Active, an expired admission; a writer lock's refusal; or a
+/// quarantined record, which a later start may publish). A cluster node's window rows keep each one listed for the life
+/// of the process (`NodeWindows::hold_replayed`), so another node never serves a read of the bucket around such a
+/// write, nor commits a DELETE, lock change or DeleteBucket there that the later start's publication would undo. Filled by the attempt that succeeded: each attempt starts empty.
 #[derive(Default)]
 pub(crate) struct LeftUnpublished(std::sync::Mutex<std::collections::BTreeSet<BucketId>>);
 
@@ -1122,6 +1122,13 @@ pub(crate) fn replay_namespace_quarantining(
                  attempts; never published, its bytes kept, the replay goes on (reported at every start)"
             );
             out.quarantined = out.quarantined.saturating_add(1);
+            // S6.23 (review MED-2, raised to HIGH: never a loss window): quarantine lives in memory, and a later start
+            // may publish the record, so its bucket stays held in this node's window rows like any answered PUT left
+            // unpublished: no other node serves an older version or commits a DELETE there that the later
+            // publication would undo. Its bucket ID alone, so a meta whose key or principal does not decode holds too
+            if let Ok(bucket) = BucketId::from_bytes(m.bucket) {
+                port.left_unpublished(bucket);
+            }
             if m.complete.is_some() {
                 hold_quarantined(port, live, &m, deadline);
             }

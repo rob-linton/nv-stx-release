@@ -149,6 +149,9 @@ struct State {
     /// q87 MP2b: each unfinished ticket's floor, `seen_tso` when it was admitted. Its write's order stamp is a TSO taken
     /// after its admission, so it is above its floor. (Not q90's `floors`, which a bed's node window lists.)
     lwm_floors: BTreeMap<u64, u64>,
+    /// S6.23: the (tenant, namespace) of every answered PUT whose live publication a writer lock refused in this
+    /// process ([`BenchAck::floor_holds`]): their closed segments never join the replay floor until a restart.
+    floor_held: BTreeSet<([u8; 16], [u8; 16])>,
 }
 
 /// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
@@ -1460,6 +1463,32 @@ impl BenchAck {
         self.epoch()
     }
 
+    /// S6.23 (review MED-3, raised to HIGH: never a loss window): whether the closed segments of the allocation of
+    /// (`tenant`, `namespace`) must stay off the replay floor for the rest of this process, after
+    /// [`Self::settled_before`] passed: a writer lock refused the live publication of an answered PUT of that namespace
+    /// ([`Self::hold_lock_refused`]). Its ticket was released (the barrier passes), but its carrier is unpublished, so
+    /// the next start's replay must read it again.
+    pub(crate) fn floor_holds(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> bool {
+        self.lock().floor_held.contains(&(*tenant, *namespace))
+    }
+
+    /// S6.23 (review MED-3, raised to HIGH): a writer lock refused `job`'s live publication after its answer (the marker
+    /// absent and unwritten). Its namespace's closed segments stay off the replay floor ([`Self::floor_holds`]), so the
+    /// next start's replay publishes it once the lock is gone (or leaves it again, S6.23 restart replay); on a cluster
+    /// node its bucket stays listed in this node's window rows for the life of the process
+    /// (`NodeWindows::hold_refused`), as a start's replay keeps what it left unpublished. Called before the job's ticket
+    /// is released, so a floor pass that saw the ticket settle sees this too (both under the state lock).
+    fn hold_lock_refused(&self, job: &Job) {
+        let scope = job.ctx.scope();
+        self.lock()
+            .floor_held
+            .insert((*scope.tenant.as_bytes(), *scope.namespace.as_bytes()));
+        #[cfg(feature = "bed-config-source")]
+        if let Some(w) = self.window.get() {
+            w.hold_refused(job.put.bucket);
+        }
+    }
+
     /// Option (A), S6.20 E5: blocks until every background publication holding a ticket below `epoch` (of any bucket)
     /// has finished, at most `bound`; whether it did. Finished means settled (committed, superseded, or given up as
     /// the named loss): a process whose answered PUT did not settle stops before this can see it.
@@ -2484,7 +2513,8 @@ pub(crate) fn transient(e: &NvStxError) -> bool {
 /// retried without end (one WARN once [`SETTLE_BUDGET`] has passed, one INFO when it then settles), so a long quorum
 /// loss stalls the publication and the process stays up; any other failure ends it once the budget has passed. S6.25
 /// note 1: a writer lock's refusal is never retried; over an absent marker it is an ERROR alarm and the job is dropped
-/// for this process (`Ok`, the marker still absent; the next start's replay retries it).
+/// for this process (`Ok`, the marker still absent; the next start's replay retries it: S6.23, the live arm keeps the
+/// namespace's segments off the replay floor, [`publish_answered`]).
 /// Each attempt runs within a fresh deadline under the PUT's kernel-minted scope (`Publish::publish_until`): the
 /// PUT's own deadline is spent once a stall outlasts it, and the store refuses a transaction past it.
 ///
@@ -2541,7 +2571,8 @@ enum Settled {
     Superseded,
     /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code) and the
     /// marker, read only, is absent. The job is dropped for this process: nothing was written (the marker stays absent,
-    /// never CASed), the head is untouched, and the next start's replay retries it.
+    /// never CASed), the head is untouched, and the next start's replay retries it: S6.23, the live arm keeps its
+    /// namespace's segments off the replay floor ([`BenchAck::floor_holds`]), the replay's counts it refused.
     LockRefused(nv_stx_errors::ErrorCode),
 }
 
@@ -2644,7 +2675,8 @@ fn settle_with(
                             marker_read_failure = ?read_failure.map(|r| r.code()),
                             "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
                              answer; dropped for this process (marker absent and unwritten, head untouched, never \
-                             retried here; the next start's replay retries it)"
+                             retried here; its namespace's segments are kept off the replay floor (on a cluster node its \
+                             bucket stays held in this node's window rows), so the next start's replay retries it)"
                         );
                         Ok(Settled::LockRefused(e.code()))
                     };
@@ -2750,9 +2782,11 @@ pub(crate) fn publish_answered(
                 Ok(())
             }
             // S6.25 note 1: counted; the ERROR alarm was logged by the settle. Dropped: terminal for this process (no
-            // retry, no re-queue; the marker stays absent, so the next start's replay retries it), and `Ok` for the
-            // same reason as a superseded one (the client has its answer; an `Err` would stop the process)
+            // retry, no re-queue), and `Ok` for the same reason as a superseded one (the client has its answer; an
+            // `Err` would stop the process). S6.23: the marker stays absent and its namespace's segments stay off the
+            // replay floor, so the next start's replay retries it; its bucket stays held in the window rows
             Settled::LockRefused(_) => {
+                ack.hold_lock_refused(job);
                 ack.answered_publications_lock_refused
                     .fetch_add(1, Ordering::Relaxed);
                 Ok(())

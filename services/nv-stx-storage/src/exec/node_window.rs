@@ -259,7 +259,8 @@ pub(crate) struct NodeWindows {
     dirty: AtomicBool,
     /// The crash replay finished: rows may be rewritten.
     ready: AtomicBool,
-    /// S6.23 restart replay: buckets of answered PUTs this start's replay left unpublished ([`Self::hold_replayed`]).
+    /// S6.23 restart replay: buckets of answered PUTs this start's replay left unpublished ([`Self::hold_replayed`]),
+    /// and of live ones a writer lock refused ([`Self::hold_refused`]).
     replay_held: Mutex<BTreeSet<BucketId>>,
     two_sync: AtomicU64,
     refusals: AtomicU64,
@@ -355,10 +356,30 @@ impl NodeWindows {
                  this node's window rows (other nodes wait on them, then refuse) until a later start publishes them"
             );
         }
-        *self
+        // added to, never replacing, what a live refusal held ([`Self::hold_refused`])
+        self.replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(buckets);
+    }
+
+    /// S6.23 (review MED-3, raised to HIGH): a writer lock refused the live publication of an answered PUT of `bucket`
+    /// (`BenchAck::hold_lock_refused`, before its place is released). The bucket joins the held set of
+    /// [`Self::hold_replayed`] for the life of this process: the row that lists it keeps it listed with its mark held,
+    /// until a later start publishes the write.
+    pub(crate) fn hold_refused(&self, bucket: BucketId) {
+        let added = self
             .replay_held
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = buckets;
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(bucket);
+        if added {
+            tracing::warn!(
+                bucket = ?bucket,
+                "S6.23: a writer lock refused an answered PUT's live publication; its bucket stays listed in this \
+                 node's window rows (other nodes wait on it, then refuse) until a later start publishes it"
+            );
+        }
     }
 
     /// The pending places among `asked` (`pending`'s), with every held bucket ([`Self::hold_replayed`]) among them at

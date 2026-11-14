@@ -2608,7 +2608,8 @@ fn settle_floor(
 /// PUT took a ticket, and before the close, so after the wait every carrier in them is settled. Only then are they added
 /// to their allocation's floor. A wait that runs out, or a write that fails, keeps them for the next pass; a process
 /// that stops first leaves them to the next start's scan. With no bench state no PUT carries an OBJECT_META, so
-/// nothing is waited for.
+/// nothing is waited for. S6.23: a namespace with an answered PUT a writer lock refused after its answer settled but
+/// unpublished ([`super::bench_ack::BenchAck::floor_holds`]) adds nothing to its floor for the rest of the process.
 ///
 /// S6.27 (SEAM-04 owner's Q2): every pool keeps its own floor: each pool's closed segments are taken from that pool and
 /// settled on its own allocations (`per_pool[i]` is pool `i` of `drives`), never one floor for the set.
@@ -2654,6 +2655,16 @@ fn spawn_replay_floor(
                             .map(|(_, s)| *s)
                             .collect();
                         if segs.is_empty() {
+                            continue;
+                        }
+                        // S6.23 (review MED-3, raised to HIGH): a writer lock refused an answered PUT of this
+                        // namespace after its answer; its ticket was released, but its carrier is unpublished. The
+                        // namespace's segments never join the floor in this process (dropped from the pass, not kept),
+                        // so the next start's replay reads and publishes it
+                        if bench
+                            .as_ref()
+                            .is_some_and(|b| b.floor_holds(&a.tenant, &a.namespace))
+                        {
                             continue;
                         }
                         let held = replay_read_scope(a, cap)
