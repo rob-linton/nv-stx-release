@@ -66,6 +66,14 @@
 //!   `--idempotency-key` a key is generated (WP-D1-14 task 3), and a failure ends with the key and its replay command;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
+//! - `console register --url https://<console>[:<port>] --ca-sha256 <64 hex> [--spki-sha256 <64 hex>]
+//!   [--groups <g>[,<g>]...] [--idempotency-key <key>]` (WP-D1-16 task 1, `/nv-dev-core` step 4): registers the card
+//!   with a console, `POST /v1/system/console-bindings` (node administrators only; SEAM-17 §3.17.2, SEAM-23 §3.5.1).
+//!   The body is checked by the node's own validator ([`nv_stx_mgmt_api::console::RegisterConsoleRequest::validate`])
+//!   before any connection, so a refused member (an `http://` URL, a missing or malformed anchor hash, a bad group
+//!   list) is exit 2 with nothing sent. The 202 view (binding ID, user code, the card's fingerprint) goes to stdout;
+//!   the console administrator approves only the request whose fingerprint matches the one read from the card
+//!   (CT-ID-17). Without `--idempotency-key` a key is generated, and a failure ends with its replay command;
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
 //!   the file, or else typed at a prompt on stdin with echo off when stdin is a terminal (WP-D1-14 (15)); `POST
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
@@ -148,7 +156,7 @@ use nv_stx_mgmt_api::auth::{ME_PATH, MeView};
 use nv_stx_mgmt_api::config::{
     CONFIG_PATH, NodeConfigView, VerificationPolicyView, export_request,
 };
-use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
+use nv_stx_mgmt_api::console::{CONSOLE_BINDINGS_PATH, ExpectedTrust, RegisterConsoleRequest};
 use nv_stx_mgmt_api::discovery::{
     CAPABILITIES_PATH, Capabilities, OPENAPI_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH,
 };
@@ -224,6 +232,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
      service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      console bindings show <binding_id>\n          \
+     console register --url https://<console>[:<port>] --ca-sha256 <64 hex> [--spki-sha256 <64 hex>] [--groups <g>[,<g>]...] [--idempotency-key <key>]   (key generated when absent)\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
      console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_...]... [--no-groups] [--actions <a,b>]   (--authority console; each given set is replaced whole)\n          \
@@ -348,6 +357,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
     ("console bindings show", "system.console_bindings.get"),
+    ("console register", "system.console_bindings.create"),
     ("login", "auth.sessions.create"),
     ("logout", "auth.sessions.delete_current"),
 ];
@@ -414,6 +424,14 @@ pub(crate) enum Command {
     },
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
+    /// `console register --url … --ca-sha256 … [--spki-sha256 …] [--groups …] [--idempotency-key <key>]` (WP-D1-16
+    /// task 1): `POST /v1/system/console-bindings`.
+    ConsoleRegister {
+        /// The body, already checked by [`RegisterConsoleRequest::validate`].
+        body: RegisterConsoleRequest,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `capabilities show` (S6-R5): `GET /v1/capabilities`.
     CapabilitiesShow,
     /// `backup|billing|platform status` (WP-D1-14 task 4, [`family`]): the family's row of `GET /v1/capabilities`.
@@ -1257,6 +1275,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
+        | Command::ConsoleRegister { .. }
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ObservabilityValidate { .. }
@@ -1588,6 +1607,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut output_file = None;
     // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
     let (mut instance, mut expected_generation) = (None, None);
+    // WP-D1-16 task 1: `console register`'s own options (with --idempotency-key)
+    let (mut url, mut ca_sha256, mut spki_sha256, mut groups) = (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -1671,6 +1692,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--output-file" => &mut output_file,
             "--instance" => &mut instance,
             "--expected-generation" => &mut expected_generation,
+            "--url" => &mut url,
+            "--ca-sha256" => &mut ca_sha256,
+            "--spki-sha256" => &mut spki_sha256,
+            "--groups" => &mut groups,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1691,6 +1716,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--instance and --expected-generation belong to `plugins install` only".to_owned(),
         );
     }
+    let registering = matches!(words.as_slice(), ["console", "register"]);
+    if !registering && (url, ca_sha256, spki_sha256, groups) != (None, None, None, None) {
+        return Err(
+            "--url, --ca-sha256, --spki-sha256 and --groups belong to `console register` only"
+                .to_owned(),
+        );
+    }
     let update = (file, if_match, key);
     // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
     // account verbs take the key
@@ -1699,6 +1731,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
     // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
+        || registering
         || matches!(
             words.as_slice(),
             ["accounts", "create"]
@@ -1712,7 +1745,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
              `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
-             `plugins install`, `service-upgrades plan|start`, `accounts create` and `accounts disable`"
+             `plugins install`, `service-upgrades plan|start`, `console register`, `accounts create` and \
+             `accounts disable`"
                 .to_owned(),
         );
     }
@@ -2029,6 +2063,37 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             key: valid_key(key)?,
         },
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
+        // WP-D1-16 task 1: the body is checked by the node's own validator before any connection; a refusal names
+        // the member, never its value (SEAM-17 §3.10.5)
+        (["console", "register"], None) => {
+            let (Some(u), Some(ca)) = (url, ca_sha256) else {
+                return Err(
+                    "console register needs --url https://<console>[:<port>] and --ca-sha256 <64 hex>"
+                        .to_owned(),
+                );
+            };
+            let body = RegisterConsoleRequest {
+                console_url: u.to_owned(),
+                expected_trust: ExpectedTrust {
+                    ca_sha256: Some(ca.to_owned()),
+                    spki_sha256: spki_sha256.map(str::to_owned),
+                },
+                requested_groups: groups.map(|g| g.split(',').map(str::to_owned).collect()),
+                channel_enabled: None,
+            };
+            if let Err(e) = body.validate() {
+                let flag = match e.0 {
+                    "console_url" => "--url (an https:// URL with a host, no userinfo)",
+                    "requested_groups" => "--groups (1-16 unique names, each 1-64 bytes)",
+                    _ => "--ca-sha256/--spki-sha256 (64 lowercase hex each)",
+                };
+                return Err(format!("console register: {} is refused: {flag}", e.0));
+            }
+            Command::ConsoleRegister {
+                body,
+                key: valid_key(key)?,
+            }
+        }
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
             return Err("an argument looks like a token: a secret is never an argument".to_owned());
@@ -3216,6 +3281,22 @@ pub(crate) fn run_paced(
             ));
             (client.service_upgrade_start(upgrade_id, &key), true)
         }
+        // WP-D1-16 task 1: the checked RegisterConsoleRequest, under the caller's key or a generated one
+        Command::ConsoleRegister { body, key } => {
+            payload = match serde_json::to_vec(body) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(console_register_replay_line(&key, body));
+            (client.console_register_head(&key, payload.len()), true)
+        }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
         }
@@ -3408,6 +3489,31 @@ pub(crate) fn install_replay_line(
         "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
          --expected-generation {expected_generation} --idempotency-key {key})"
     )
+}
+
+/// The stderr line a failed `console register` ends with (WP-D1-16 task 1): the key and the command that replays it.
+/// Every member is public (a URL, two certificate hashes, group names); none is a secret.
+pub(crate) fn console_register_replay_line(key: &str, body: &RegisterConsoleRequest) -> String {
+    let mut words = vec![
+        format!("idempotency key: {key} (replay: nv-stxctl ... console register --url"),
+        body.console_url.clone(),
+    ];
+    let options = [
+        ("--ca-sha256", body.expected_trust.ca_sha256.clone()),
+        ("--spki-sha256", body.expected_trust.spki_sha256.clone()),
+        (
+            "--groups",
+            body.requested_groups.as_ref().map(|g| g.join(",")),
+        ),
+    ];
+    for (flag, value) in options {
+        if let Some(v) = value {
+            words.push(flag.to_owned());
+            words.push(v);
+        }
+    }
+    words.push(format!("--idempotency-key {key})"));
+    words.join(" ")
 }
 
 /// The stderr line a failed `accounts create` ends with (WP-D1-14 task 3): the key and the command that replays it. A

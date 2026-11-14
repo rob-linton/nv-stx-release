@@ -1569,10 +1569,23 @@ pub struct NamespaceProfileGrant {
     namespace_epoch: NamespaceEpoch,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+    op: NamespaceAdminOp,
+}
+
+/// (S4.7 slice 5; nv-stx5's SEAM-03 condition of 14 November 2026) The one forwarded operation a
+/// [`NamespaceProfileGrant`] was minted for, from the dispatch's allowlisted operation. Each metadata scope built from a
+/// grant takes only its own operation's, so a grant for one never authorises the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceAdminOp {
+    /// `metadata.namespace_security_profile.update` (`0xC0`).
+    SecurityProfileUpdate,
+    /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
+    RoleBindingWrite,
 }
 
 impl NamespaceProfileGrant {
-    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them).
+    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them);
+    /// `op` is the dispatch's allowlisted operation.
     // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
     #[cfg(feature = "mint-context")]
     pub fn mint(
@@ -1581,6 +1594,7 @@ impl NamespaceProfileGrant {
         namespace_epoch: NamespaceEpoch,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
+        op: NamespaceAdminOp,
     ) -> Self {
         Self {
             tenant: scope.tenant,
@@ -1588,7 +1602,13 @@ impl NamespaceProfileGrant {
             namespace_epoch,
             minted_by,
             deadline,
+            op,
         }
+    }
+
+    /// The operation the grant was minted for.
+    pub fn op(&self) -> NamespaceAdminOp {
+        self.op
     }
 
     /// The grant's tenant and namespace.
@@ -1616,6 +1636,7 @@ impl core::fmt::Debug for NamespaceProfileGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NamespaceProfileGrant")
             .field("namespace", &self.namespace)
+            .field("op", &self.op)
             .finish_non_exhaustive()
     }
 }

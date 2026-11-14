@@ -3389,7 +3389,7 @@ mod bed_rerun {
                 store: &'w St,
                 scope: StoreScope,
                 stripe: Option<nv_stx_object_io::pipeline::put::StripePlan<'w>>,
-                ec: Option<nv_stx_object_io::pipeline::ec::EcPlan<'w>>,
+                ec: Option<crate::exec::ec::EcWiring<'w>>,
             }
 
             /// [`serve_bench_policy`] over any store and publication port, wired by `wire` from the PUT's admission (as
@@ -6327,7 +6327,11 @@ mod bed_rerun {
                             |a| {
                                 let (store, scope, ec, stripe) =
                                     route_wiring(&bed, &a.ctx, a.placement, coded);
-                                assert_eq!(ec.is_some(), coded, "the arm's EC plan");
+                                assert_eq!(
+                                    ec.as_ref().is_some_and(|w| w.coded.is_some()),
+                                    coded,
+                                    "the arm's EC plan"
+                                );
                                 Wiring {
                                     store,
                                     scope,
@@ -6703,6 +6707,577 @@ mod bed_rerun {
                     part_leaves_admitted(5 << 30, &EngineLimits::DEFAULT),
                     "S3's 5 GiB part at the product's record size"
                 );
+            }
+
+            /// EC-PLAIN-CASE (Rob q125): a 1000-byte PutObject (the admission vectors' stage token binds [0, 1024))
+            /// through the REAL `route_put_with` at the default one-sync start, set up as
+            /// `s412_m1_a_coded_put_under_the_default_one_sync_start_is_stored_as_k_plus_m` sets it up (bucket
+            /// unversioned and Active, REAL publication `Outbox`), with `limits`, wired by `wire`. Its background
+            /// publication, if any, is waited for. The answer and the metadata store.
+            fn ec_plain_route_put<'w, St: EncodedStore>(
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                limits: EngineLimits,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+            ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::tests::bed_view;
+
+                let len = body.len();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body)
+                    .as_ref()
+                    .to_vec();
+                let bucket: BucketId = tid(BUCKET);
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                {
+                    let key = bucket_key.encode_in(&ns(A)).unwrap();
+                    let value = encode_owned(&ns(A), &key, &record).unwrap();
+                    policy.insert(key, value);
+                }
+                let md = Arc::new(Outbox::default());
+                {
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let mut p = permit(len as u64, sha, vec![0x3D; 16], Vec::new());
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(body, crc32c(body)),
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: len as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let r = serve_bench_wired(
+                    &mut s,
+                    &*md,
+                    Some(b),
+                    rt,
+                    limits,
+                    policy,
+                    |t| t.declared_len = Some(len as u64),
+                    wire,
+                );
+                if r.is_ok() {
+                    // a PUT answered before its publication is published by now (none under the EC layout)
+                    ack.wait_bucket(bucket, READ_BARRIER);
+                }
+                (r, md)
+            }
+
+            /// The EC wiring of `ec`, with what the decision needs checked: the stripe built (`coded`) or not.
+            fn wiring_coded(ec: &Option<crate::exec::ec::EcWiring<'_>>) -> bool {
+                ec.as_ref().is_some_and(|w| w.coded.is_some())
+            }
+
+            /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on
+            /// six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a scaled record
+            /// size: a 1000-byte body with `record_size = 200`, so `ceil(1000 / 4) = 250 > 200`, the same `MultiStripe`
+            /// test as 16 MiB + 1 at the 4 MiB default (the full-size shape is `ec_tests`'
+            /// `ec_plain_case_a_full_size_session_multistripe`). ALLOW and GET-LOSS (Rob q125): acknowledged as 5
+            /// records, each 3 full copies on pools 0, 1 and 2 (never coded), read back with any 2 of them lost and
+            /// refused with all 3. Before q125 it was 1 copy and failed with its pool lost.
+            #[test]
+            fn ec_plain_case_a_route_multistripe() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
+                    route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
+                let bed = six_pools("ecp-a-route");
+                let mut plan_built = false;
+                let (r, md) = ec_plain_route_put(
+                    &rt,
+                    &body,
+                    EngineLimits {
+                        record_size: 200,
+                        ..RECORD_PATH
+                    },
+                    |a| {
+                        let (store, scope, ec, stripe) =
+                            route_wiring(&bed, &a.ctx, a.placement, true);
+                        plan_built = wiring_coded(&ec);
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    },
+                );
+                assert!(plan_built, "harness: the arm built the stripe");
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert_three_copies(&m, 5, "(a) MultiStripe through the route");
+            }
+
+            /// EC-PLAIN-CASE control (the oracle's own check, unchanged by Rob q125): the same route, wiring and
+            /// measurement as (a) and (d) on six pools that all take the writes, at the record path, with the 1000-byte
+            /// body `s412_m1` asserts is coded 4+2: coded, 4 data and 2 parity records, one placement each on six
+            /// distinct pools, one record per pool by CP-014's scan, read back with the pool of its first data record
+            /// lost. If it does not read so, the measurement is wrong, not the cases.
+            #[test]
+            fn ec_plain_case_control_route_coded() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00C0);
+                let bed = six_pools("ecp-control");
+                let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe) = route_wiring(&bed, &a.ctx, a.placement, true);
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert!(m.coded && m.descriptors == 1, "coded: {m:?}");
+                assert_eq!((m.data, m.parity), (4, 2), "{m:?}");
+                assert!(m.placements.iter().all(|p| p.len() == 1), "{m:?}");
+                assert_eq!(m.scanned, vec![1; 6], "one record per pool: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert_eq!(m.lost.len(), 1, "{m:?}");
+                assert_eq!(
+                    m.lost[0].1, "ok",
+                    "its first data record's pool lost: {m:?}"
+                );
+            }
+
+            /// EC-PLAIN-CASE (d) plan None, through the REAL `route_put_with` on six real CP-014 pools (so the start's
+            /// `parse_layout` accepts 4+2: six pool roots) of which pool 5's allocation of the namespace has no valid
+            /// placement (`WriteGate::not_placed`, as a pool at high-water or not placed for it): `write_scopes` gives
+            /// five, so `exec::ec::plan` answers `None`. A 1000-byte body at the record path, the same body `s412_m1`
+            /// codes 4+2 on six. ALLOW and GET-LOSS (Rob q125): 3 full copies on pools 0, 1 and 2, read back with any 2
+            /// of them lost. Before q125 it was 1 copy and failed with its pool lost.
+            #[test]
+            fn ec_plain_case_d_route_five_write_pools() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
+                    not_placed_for_writes, route_wiring_any,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00D1);
+                let mut bed = six_pools("ecp-d-route");
+                not_placed_for_writes(&mut bed, 5);
+                let mut wiring = (0, true);
+                let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe, n) =
+                        route_wiring_any(&bed, &a.ctx, a.placement, None);
+                    wiring = (n, wiring_coded(&ec));
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                assert_eq!(wiring, (5, false), "harness: five write pools, no stripe");
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert_three_copies(&m, 1, "(d) five write pools");
+            }
+
+            /// Rob q125 DENY: under `ec_layout = "4+2"` on six pool roots of which only 2 take the namespace's writes
+            /// (pools 2..5 not placed), fewer than m + 1 = 3, a 1000-byte PutObject through the REAL `route_put_with`
+            /// is refused FAILED `IO_ADMISSION_REJECTED`, which renders S3 `503 SlowDown`, before any byte: nothing is
+            /// on any pool by CP-014's own scan and no version row exists. Never written with fewer copies.
+            #[test]
+            fn q125_deny_fewer_than_m_plus_1_write_pools_is_refused_slowdown_and_writes_nothing() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, not_placed_for_writes, on_pools,
+                    route_wiring_any,
+                };
+                use nv_stx_errors::map::s3::{S3Resource, to_s3};
+                use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00E1);
+                let mut bed = six_pools("q125-deny");
+                for i in 2..6 {
+                    not_placed_for_writes(&mut bed, i);
+                }
+                let mut n = 0;
+                let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe, pools) =
+                        route_wiring_any(&bed, &a.ctx, a.placement, None);
+                    n = pools;
+                    assert!(
+                        ec.as_ref()
+                            .is_some_and(|w| w.coded.is_none() && w.copies.is_none()),
+                        "harness: neither a stripe nor 3 copy pools"
+                    );
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                assert_eq!(n, 2, "harness: two write pools");
+                let f = r.expect_err("fewer than m + 1 pools: refused");
+                assert_eq!(f.status, RpcStatus::Failed);
+                assert_eq!(f.error.code(), nv_stx_errors::io::IO_ADMISSION_REJECTED);
+                let s3 = to_s3(&f.error, S3Resource::Object);
+                assert_eq!((s3.code, s3.http), ("SlowDown", 503));
+                let pools = rt.block_on(on_pools(&bed));
+                assert!(
+                    pools.iter().all(Vec::is_empty),
+                    "nothing is on any pool: {pools:?}"
+                );
+                assert!(
+                    md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                    "nothing is published"
+                );
+            }
+
+            /// Rob q125 INLINE (XO ruling of 14 November 2026), ALLOW: with PD reporting `max-replicas` 3 (= m + 1, a
+            /// test reader), a 1000-byte PutObject at the default limits (inline up to 16 KiB) through the REAL
+            /// `route_put_with` stays inline in its version row: acknowledged, no record on any pool by CP-014's scan,
+            /// no RecordDirectory entry, and it reads back exact.
+            #[test]
+            fn q125_inline_body_stays_inline_when_pd_keeps_m_plus_1_replicas() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, on_pools, route_wiring_any,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00F3);
+                let bed = six_pools("q125-inline3");
+                let (r, md) = ec_plain_route_put(&rt, &body, EngineLimits::DEFAULT, |a| {
+                    let (store, scope, ec, stripe, _) =
+                        route_wiring_any(&bed, &a.ctx, a.placement, Some(3));
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                r.expect("acknowledged");
+                let pools = rt.block_on(on_pools(&bed));
+                assert!(pools.iter().all(Vec::is_empty), "no record: {pools:?}");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert!(m.placements.is_empty() && !m.coded, "inline: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+            }
+
+            /// Rob q125 INLINE, DENY of the inline path: with PD reporting `max-replicas` 1 (below m + 1 = 3), the same
+            /// 1000-byte PutObject is not inlined: it is acknowledged as 3 full copies on pools 0, 1 and 2 (never
+            /// refused for this), reads back with any 2 of them lost and is refused with all 3. PD's count unreadable
+            /// (`None`, the product reader today) is treated the same way.
+            #[test]
+            fn q125_inline_sized_body_is_three_copies_when_pd_keeps_fewer_replicas() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
+                    route_wiring_any,
+                };
+                for (replicas, tag) in [(Some(1), 0xF1), (None, 0xF0)] {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(4)
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let body = ec_plain_body(1000, 0xA11C_E5ED_0000_0000 | tag);
+                    let bed = six_pools(&format!("q125-inline-{tag:x}"));
+                    let (r, md) = ec_plain_route_put(&rt, &body, EngineLimits::DEFAULT, |a| {
+                        let (store, scope, ec, stripe, _) =
+                            route_wiring_any(&bed, &a.ctx, a.placement, replicas);
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    });
+                    r.expect("acknowledged, never refused for this");
+                    let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                    assert_three_copies(
+                        &m,
+                        1,
+                        &format!("inline-sized, PD max-replicas {replicas:?}"),
+                    );
+                }
+            }
+
+            /// EC-PLAIN-CASE (b) NotWholeObject, through the REAL `route_put_with` (`exec::ec::limits`): an UploadPart
+            /// of 1000 bytes (the body `s412_m1` codes 4+2 as a PutObject) at the record path, on six real CP-014 pools
+            /// with the PUT arm's own wiring (`route_wiring`, EC wiring and stripe plan built, as serve.rs builds them
+            /// for PUT and UploadPart alike), set up and committed two-sync as `c7_*` drives a part (REAL `MdPublisher`
+            /// over the in-memory store); then CompleteMultipartUpload over that one part (`complete_upload`, which
+            /// references the part's manifest and its records' entries). ALLOW and GET-LOSS (Rob q125): the part is
+            /// staged as 3 full copies on pools 0, 1 and 2, every entry with 3 placements, and the completed object
+            /// reads back with any 2 of them lost. Before q125 it was 1 copy and failed with its pool lost.
+            #[test]
+            fn ec_plain_case_b_route_upload_part() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    NamespaceKey, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions,
+                    commit_placed,
+                };
+                use nv_stx_metadata::records::multipart::UploadState;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::multipart::{
+                    CompleteAudit, CompleteRequest, ListedPart, UploadRequest, complete_upload,
+                    create_upload,
+                };
+
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
+                    route_wiring,
+                };
+                use crate::exec::tests::bed_view;
+
+                const LEN: usize = 1000;
+                let body = ec_plain_body(LEN, 0xA11C_E5ED_0000_00B1);
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let mut record = bed_view::bucket_record(BucketState::Active);
+                record.versioning = Versioning::Unversioned as i32;
+                let bucket_key = BucketRecordKey { bucket };
+                let mut policy = bed_view::store(BucketState::Active);
+                {
+                    let k = bucket_key.encode_in(&ns(A)).unwrap();
+                    let v = encode_owned(&ns(A), &k, &record).unwrap();
+                    policy.insert(k, v);
+                }
+                bed_view::with_upload(&mut policy, UploadState::Initiated, 0);
+                let mem = Mem::default();
+                let c = ctx();
+                {
+                    let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&bucket_key, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                rt.block_on(create_upload(
+                    &mem,
+                    &UploadRequest {
+                        ctx: &c,
+                        bucket,
+                        key: &key,
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                        generation: InternalGenerationId::from_bytes(raw(0x71)).unwrap(),
+                        commit_id: tid(0x72),
+                        now_ns: 1,
+                        placement_generation: 1,
+                        checksum_alg: 0,
+                        handoff_event_id: tid(0x74),
+                        versioning: None,
+                        retention_time: None,
+                    },
+                ))
+                .expect("harness: the upload is Initiated");
+                let bed = six_pools("ecp-b-part");
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(policy, &stand_ins);
+                let mut fx = Fx::from(spec());
+                let g = reserve_write(&mut fx, A, 1);
+                let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
+                let a = admitted(fx.admit(&env, fx.at(1)));
+                let placement = a.placement;
+                let (set, home, ec, stripe) = route_wiring(&bed, &a.ctx, placement, true);
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(&body, crc32c(&body)),
+                    ev(Event::StreamEnd(px::StreamEnd {
+                        total_len: LEN as u64,
+                    })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = crate::exec::route_put::MdPublisher(
+                    &mem,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    nv_stx_kernel::resources::metering::Metering::Disabled,
+                );
+                let meters = PutMeters::default();
+                let done = {
+                    route_put_with(
+                        PutArgs {
+                            session: &fx.s,
+                            admitted: a,
+                            lb: lb_peer(),
+                            lb_admission: lb_service().admission,
+                            reads: &reads,
+                            store: set,
+                            scope: home,
+                            reclaim: None,
+                            stripe: Some(stripe),
+                            ec,
+                            publisher: &publisher,
+                            rt: rt.handle(),
+                            keys: &KeyProviderHandle::Absent,
+                            meters: &meters,
+                            live: None,
+                            limits: RECORD_PATH,
+                            quota_ceilings: &QuotaCeilingCache::default(),
+                            bench: None,
+                            stamp: crate::stamp::tests::ANY,
+                            early_windows: 0,
+                            pre_publish: None,
+                            put_inspect: None,
+                            part_ready: None,
+                            put_zero_copy: false,
+                        },
+                        &mut s,
+                        Seq(0xC1),
+                    )
+                };
+                let staged = done
+                    .expect("the part is acknowledged")
+                    .outcome
+                    .and_then(|o| o.kind);
+                let Some(px::outcome::Kind::PartStaged(staged)) = staged else {
+                    panic!("the part is acknowledged PartStaged: {staged:?}");
+                };
+                let parts = [ListedPart {
+                    part_number: 2,
+                    etag: &staged.etag,
+                    checksum_alg: 0,
+                    checksum: &[],
+                }];
+                let completed = rt.block_on(complete_upload(
+                    &mem,
+                    &CompleteRequest {
+                        ctx: &c,
+                        bucket,
+                        key: &key,
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                        generation: InternalGenerationId::from_bytes(raw(0x75)).unwrap(),
+                        commit_id: tid(0x76),
+                        manifest_id: tid(0x77),
+                        parts: &parts,
+                        committed_at_ns: 2,
+                        placement_generation: 1,
+                        handoff_event_id: tid(0x78),
+                        committed_event_id: None,
+                        audit: CompleteAudit {
+                            audit_event_id: tid(0x79),
+                            outbox_event_id: tid(0x7A),
+                        },
+                        metadata: None,
+                        gated: None,
+                        gate: None,
+                        release: None,
+                        versioning: None,
+                        retention_time: None,
+                    },
+                ));
+                assert_eq!(
+                    completed.expect("Complete commits").logical_length,
+                    LEN as u64
+                );
+                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
+                assert_three_copies(&m, 1, "(b) an UploadPart, completed");
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject

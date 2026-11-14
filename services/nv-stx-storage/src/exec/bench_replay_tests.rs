@@ -67,6 +67,9 @@ use super::bench_replay::{
 
 // MASTER_PLAN S6.25: exactly one object.committed event and one job per acked one-sync PUT, over the real publication
 mod committed_once;
+// MASTER_PLAN S6.23: a crashed cluster node's restart replay, over the real publication and the q90 window rows
+#[cfg(feature = "bed-config-source")]
+mod restart_cluster;
 
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
